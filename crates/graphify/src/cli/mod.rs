@@ -12,17 +12,11 @@ macro_rules! w {
 }
 
 mod githead;
-// graphify-rs-ihc.21: stubs until its code PR
-#[allow(dead_code, unused_variables)]
 pub mod install;
 pub mod main;
-// graphify-rs-ihc.21: stubs until its code PR
-#[allow(dead_code, unused_variables)]
 pub mod maintenance;
 mod outfp;
 mod prof;
-// graphify-rs-ihc.21: stubs until its code PR
-#[allow(dead_code, unused_variables)]
 pub mod save_result;
 mod semantic;
 mod sigpipe;

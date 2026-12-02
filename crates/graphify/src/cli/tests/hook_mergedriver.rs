@@ -12,7 +12,6 @@ fn init(repo: &TempDir) {
 // hook install must register the graph.json union merge driver (config key + .gitattributes
 // line), do so idempotently, and hook uninstall must remove both (#1902).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_registers_merge_driver() {
     let repo = TempDir::new();
     init(&repo);
@@ -59,7 +58,6 @@ fn test_hook_registers_merge_driver() {
 
 // Registering the merge driver must preserve pre-existing .gitattributes entries.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_merge_driver_preserves_existing_attributes() {
     let repo = TempDir::new();
     init(&repo);
@@ -80,7 +78,6 @@ fn test_merge_driver_preserves_existing_attributes() {
 
 // Go's driver is `"<self>" merge-driver %O %A %B`, with the executable quoted (`%q`).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_registers_merge_driver() {
     let repo = TempDir::new();
     init(&repo);
@@ -99,7 +96,6 @@ fn test_install_registers_merge_driver() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_merge_driver_idempotent() {
     let repo = TempDir::new();
     init(&repo);
@@ -116,7 +112,6 @@ fn test_install_merge_driver_idempotent() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_preserves_existing_gitattributes() {
     let repo = TempDir::new();
     init(&repo);
@@ -128,7 +123,6 @@ fn test_install_preserves_existing_gitattributes() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_removes_merge_driver_keeps_other_attrs() {
     let repo = TempDir::new();
     init(&repo);

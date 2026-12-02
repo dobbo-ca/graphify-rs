@@ -8,7 +8,6 @@ use crate::testutil::TempDir;
 
 // Covers the frontmatter, body sections and the unique filename of a saved Q&A result.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_save_result_writes_memory_doc() {
     let base = TempDir::new();
     let dir = base.join("memory");
@@ -64,7 +63,6 @@ fn test_save_result_writes_memory_doc() {
 
 // Keeps a minimal save minimal.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_save_result_omits_optional_sections() {
     let dir = TempDir::new();
     let path = must(
@@ -88,7 +86,6 @@ fn test_save_result_omits_optional_sections() {
 
 // Covers argument parsing, including the variadic --nodes list and the required/validated flags.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_cmd_save_result_flags() {
     let cwd = TempDir::new();
     let mut out = Vec::<u8>::new();

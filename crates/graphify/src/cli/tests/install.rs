@@ -11,7 +11,6 @@ fn dest(home: &TempDir) -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_skill_idempotent_and_uninstall() {
     let home = TempDir::new();
     let dest = dest(&home);
@@ -40,7 +39,6 @@ fn test_install_skill_idempotent_and_uninstall() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_rejects_unknown_args() {
     let home = TempDir::new();
     let mut out = Vec::<u8>::new();
@@ -53,7 +51,6 @@ fn test_install_rejects_unknown_args() {
 // ---- upstream `test_install.py` ----
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_default_claude() {
     let home = TempDir::new();
     must(

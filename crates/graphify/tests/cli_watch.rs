@@ -42,7 +42,6 @@ impl Drop for Guard {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn watch_sigterm_d003() {
     let dir = std::env::temp_dir().join(format!("graphify-watch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

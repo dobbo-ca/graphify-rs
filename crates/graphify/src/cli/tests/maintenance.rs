@@ -25,7 +25,6 @@ fn read(path: &Path) -> String {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_install() {
     let root = TempDir::new();
     init(&root);
@@ -55,7 +54,6 @@ fn test_hook_install() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_install_rejects_non_repo() {
     let root = TempDir::new();
     let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
@@ -66,7 +64,6 @@ fn test_hook_install_rejects_non_repo() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_uninstall() {
     let root = TempDir::new();
     init(&root);
@@ -101,7 +98,6 @@ fn test_hook_uninstall() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_status() {
     let root = TempDir::new();
     init(&root);
@@ -139,7 +135,6 @@ fn test_hook_status() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_unknown_subcommand() {
     let root = TempDir::new();
     let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
@@ -157,7 +152,6 @@ fn test_hook_unknown_subcommand() {
 // Go calls `cmdBuild([]string{root})` and `cmdUpdate([]string{root})` (maintenance_test.go:140,
 // :153). It needs `.go` extraction: the golang grammar (graphify-rs-ihc.24).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_watch_tick() {
     let root = TempDir::new();
     let write = |rel: &str, content: &str| {
@@ -186,7 +180,6 @@ fn test_watch_tick() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn hook_script_quotes_exe_path() {
     // Review Focus 5: the hook text is Go `strconv.Quote` (`%q`) of `os.Executable()`.
     // Quote rules for `/tmp/a b"/é<0x01>/graphify`: the space and `/` are printable ASCII and stay;
@@ -211,7 +204,6 @@ fn hook_script_quotes_exe_path() {
 // ---- upstream `test_hooks.py` ----
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_creates_hook() {
     let root = TempDir::new();
     init(&root);
@@ -223,7 +215,6 @@ fn test_install_creates_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_is_executable() {
     let root = TempDir::new();
     init(&root);
@@ -234,7 +225,6 @@ fn test_install_is_executable() {
 // Go rewrites its own whole-file hook on reinstall (it prints "installed git hooks" again, not
 // "already installed"); the marker still appears once.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_idempotent() {
     let root = TempDir::new();
     init(&root);
@@ -245,7 +235,6 @@ fn test_install_idempotent() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_removes_hook() {
     let root = TempDir::new();
     init(&root);
@@ -257,7 +246,6 @@ fn test_uninstall_removes_hook() {
 
 // Go prints nothing for a hook that is absent.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_no_hook() {
     let root = TempDir::new();
     init(&root);
@@ -266,7 +254,6 @@ fn test_uninstall_no_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_status_installed() {
     let root = TempDir::new();
     init(&root);
@@ -275,7 +262,6 @@ fn test_status_installed() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_status_not_installed() {
     let root = TempDir::new();
     init(&root);
@@ -284,7 +270,6 @@ fn test_status_not_installed() {
 
 // Go's error text is `<root> is not a git repository` (upstream: RuntimeError "No git repository").
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_no_git_repo_raises() {
     let root = TempDir::new();
     let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
@@ -293,7 +278,6 @@ fn test_no_git_repo_raises() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_creates_post_checkout_hook() {
     let root = TempDir::new();
     init(&root);
@@ -304,7 +288,6 @@ fn test_install_creates_post_checkout_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_post_checkout_is_executable() {
     let root = TempDir::new();
     init(&root);
@@ -313,7 +296,6 @@ fn test_install_post_checkout_is_executable() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_removes_post_checkout_hook() {
     let root = TempDir::new();
     init(&root);
@@ -323,7 +305,6 @@ fn test_uninstall_removes_post_checkout_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_creates_post_merge_hook() {
     let root = TempDir::new();
     init(&root);
@@ -334,7 +315,6 @@ fn test_install_creates_post_merge_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_install_post_merge_is_executable() {
     let root = TempDir::new();
     init(&root);
@@ -343,7 +323,6 @@ fn test_install_post_merge_is_executable() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_removes_post_merge_hook() {
     let root = TempDir::new();
     init(&root);
@@ -353,7 +332,6 @@ fn test_uninstall_removes_post_merge_hook() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_status_shows_both_hooks() {
     let root = TempDir::new();
     init(&root);
@@ -365,7 +343,6 @@ fn test_status_shows_both_hooks() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_status_shows_post_merge_hook() {
     let root = TempDir::new();
     init(&root);
