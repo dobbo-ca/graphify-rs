@@ -106,7 +106,6 @@ fn check_no_stubs(nodes: &Nodes, labels: &[&str]) {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_references_bind_or_stub() {
     let results = vec![
         ref_result(
@@ -209,7 +208,6 @@ fn test_references_bind_or_stub() {
 
 // An inherits TypeRef without Stub drops when its base is outside the corpus.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_unresolved_base_without_stub_drops() {
     let mut r = ref_result("a/x.py", &[], &[tr_rel("Base", "inherits")]);
     r.type_refs[0].stub = false;
@@ -223,7 +221,6 @@ fn test_unresolved_base_without_stub_drops() {
 // return annotations and decorators give references; a plain unresolved base
 // and an unresolved name give a sourceless stub.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_python_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -330,7 +327,6 @@ class Real(Base):
 
 // Upstream fixture r3o: the import statement of an alias names its module.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_python_alias_binds_its_own_module() {
     let (_, edges) = resolve_src(&[
         ("a/models.py", "class User:\n    pass\n"),
@@ -355,7 +351,6 @@ fn test_python_alias_binds_its_own_module() {
 // leaves the plain import in force; two imports on one line keep their own
 // module; `from . import Name as N` is an alias too.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_python_alias_import_order() {
     let (_, edges) = resolve_src(&[
         ("pkg/__init__.py", "class Name:\n    pass\n"),
@@ -395,7 +390,6 @@ class K(Foo):
 // Upstream fixtures r6g, r6e: a plain import binds in its own module although
 // another module has the name; a qualified name is not the file's alias.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_python_plain_import_and_qualified_name() {
     let (_, edges) = resolve_src(&[
         ("p1.py", "class Config:\n    pass\n"),
@@ -425,7 +419,6 @@ fn test_python_plain_import_and_qualified_name() {
 // with it. Not copied: the same-package Dup left on a stub, no edge for a
 // variadic parameter.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_go_references() {
     let (nodes, edges) = resolve_src(&[
         ("go.mod", "example.com/m"),
@@ -512,7 +505,6 @@ func F[U any](l *Local, u U, vs ...Inner) (n int, err error) { return }
 // parameter type gives references; `struct S` and primitive types give
 // nothing. Not copied: upstream has no struct node, so its target is a stub.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_c_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -564,7 +556,6 @@ Pt (*getfp(Arg a))(Inner) { return 0; }
 // field types and the template arguments of a base give references; an
 // unresolved base gets a stub. Not copied: a stub for a template parameter.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_cpp_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -614,7 +605,6 @@ geo::Point Shape::far(Other o) { return geo::Point(); }
 // stub; a decorator binds or gets a stub. Not copied: a type position bound
 // to a function, an aliased decorator left on a stub.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_ts_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -675,7 +665,6 @@ function top(a: Point): Box { return null as any; }
 // annotations give references; an unresolved base gets a stub. Not copied:
 // a stub for a type parameter, a type position bound to an enum constant.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_java_references() {
     let (nodes, edges) = resolve_src(&[
         ("a/Base.java", "package a;\npublic class Base {}\n"),
@@ -742,7 +731,6 @@ enum En { A { Ghost15 f; }, B; Dep f; }
 
 // A type nested in the file must not bind to a top-level namesake elsewhere.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_java_nested_type_no_bind() {
     let (_, edges) = resolve_src(&[
         ("b/Config.java", "package b;\npublic class Config {}\n"),
@@ -764,7 +752,6 @@ fn test_java_nested_type_no_bind() {
 // Not copied: a stub for a type parameter, an associated type or its name,
 // a type position bound to a function, a trait's arguments as its base.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // rust test (ihc.32, on main): needs resolve
 fn test_rust_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -839,7 +826,6 @@ pub fn d(f: &dyn Fn(Early) -> Late, g: Box<dyn Tr<Item = Late>>, c: fn(M) -> N) 
 // bound to a function, an enum constant or a nested type, the head of a
 // qualified Kotlin type.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // csharp test (ihc.28): needs resolve
 fn test_c_sharp_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -924,7 +910,6 @@ public class Dc(Pc1 a) : Base<Pc2> { }
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_references() {
     let (nodes, edges) = resolve_src(&[
         (
@@ -1042,7 +1027,6 @@ val topProp: Tp3 = x
 // Not copied from upstream: stubs for type parameters, nested types
 // binding to a namesake elsewhere.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // scala test (ihc.36): needs resolve
 fn test_scala_references() {
     let (nodes, edges) = resolve_src(&[
         ("b.scala", "class Late\nclass Uniq\nclass Nest1\n"),
@@ -1128,7 +1112,6 @@ class Fn[-In, +Out, P] { def run(i: In, p: P): Out }
 
 // Not copied from upstream: stubs for self, static and parent.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_php_references() {
     let (nodes, edges) = resolve_src(&[
         ("b.php", "<?php\nclass Late {}\nclass Uniq {}\n"),
@@ -1206,7 +1189,6 @@ enum En: string implements IMiss2 { case A = 'a'; }
 
 // Upstream emits no type references for Ruby, only the superclass stub.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // ruby test (ihc.33): needs resolve
 fn test_ruby_references() {
     let (nodes, edges) = resolve_src(&[
         ("b.rb", "class Late; end\n"),
@@ -1231,7 +1213,6 @@ fn test_ruby_references() {
 // whose file or directory has the name of its last qualifier. Not copied:
 // upstream drops the qualifier and binds any corpus class of that name.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_qualified_name_needs_its_qualifier() {
     let (_, edges) = resolve_src(&[
         ("p2/Entry.java", "package p2;\npublic class Entry {}\n"),

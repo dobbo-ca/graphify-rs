@@ -8,7 +8,6 @@
 use crate::extract::resolve::recv_tail;
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn recv_tail_matches_regexp_seeds() {
     // (seed, what `[\p{L}\p{N}_]+$` finds in it)
     let seeds: &[(&[u8], &str)] = &[

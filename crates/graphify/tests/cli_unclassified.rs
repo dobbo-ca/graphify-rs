@@ -14,7 +14,6 @@ const COVERAGE_LINE: &str = "Unclassified: 40 file(s) no extractor handles (.swi
 // extension ride in graph.json's graph-level attributes.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_records_unclassified_corpus() {
     let root = TempDir::new();
     for i in 0..40 {
@@ -32,7 +31,6 @@ fn test_build_records_unclassified_corpus() {
 // A fully-classified corpus reports no unclassified line at all.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_fully_classified_corpus_has_no_unclassified_line() {
     let root = TempDir::new();
     root.write("main.go", "package p\n\nfunc A() {}\n");

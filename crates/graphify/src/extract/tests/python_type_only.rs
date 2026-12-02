@@ -44,7 +44,7 @@ fn stamped_lines(stamped: &BTreeMap<u32, bool>) -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
+#[ignore = "graphify-rs-ihc.18 follow-up: Go resolve.go:290 keeps one imports_from edge per (file, target) and the pySymbol imports edges (resolve.go:650) carry no type-only flag, so lines 7, 8, 10 and 12 are unstamped in Go too; the expectation is upstream's"]
 fn test_python_imports_under_type_checking_are_stamped() {
     let ext = extract_py(&[
         ("pkg/__init__.py", ""),
@@ -73,7 +73,7 @@ fn test_python_imports_under_type_checking_are_stamped() {
 
 /// The `else:` of the guard and `if not TYPE_CHECKING:` run at import time.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
+#[ignore = "graphify-rs-ihc.18 follow-up: Go resolve.go:290 merges the type-only import of line 4 into the runtime `import models` edge of line 2 (TypeOnly is the AND), so no line is stamped in Go; the expectation is upstream's"]
 fn test_python_imports_that_run_are_not_stamped() {
     let ext = extract_py(&[
         ("models.py", "class Item: ...\n"),

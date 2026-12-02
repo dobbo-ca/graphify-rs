@@ -141,7 +141,6 @@ fn test_extract_markdown_heading_code_span_belongs_to_that_heading() {
 // binds them per heading, INFERRED for bare names -> P3 (B48)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_mentions_resolve_to_references_edges_end_to_end() {
     let r = run(&[
         ("src/widget.py", WIDGET_PY),
@@ -169,7 +168,6 @@ fn test_mentions_resolve_to_references_edges_end_to_end() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_ambiguous_bare_name_yields_no_edge() {
     let r = run(&[
         ("a/thing.py", "class Thing:\n    pass\n"),
@@ -181,7 +179,6 @@ fn test_ambiguous_bare_name_yields_no_edge() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_dotted_mentions_need_qualifier_evidence() {
     let widget_py = format!("{WIDGET_PY}\n\ndef sleep():\n    pass\n");
     let gadget_py = format!("{GADGET_PY}\n\ndef toml():\n    pass\n");
@@ -211,7 +208,6 @@ fn test_dotted_mentions_need_qualifier_evidence() {
 // upstream 0.9.107 binds both -> P3 (B48)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_namespace_and_member_chains_resolve() {
     let r = run(&[
         (
@@ -239,7 +235,6 @@ fn test_namespace_and_member_chains_resolve() {
 // upstream 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_lowercase_word_does_not_link_to_an_unrelated_method() {
     let r = run(&[
         (
@@ -259,7 +254,6 @@ fn test_bare_lowercase_word_does_not_link_to_an_unrelated_method() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_method_mention_survives_when_the_document_cites_its_class() {
     let r = run(&[
         (
@@ -279,7 +273,6 @@ fn test_bare_method_mention_survives_when_the_document_cites_its_class() {
 // -> P3 (B48)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_method_with_parentheses_still_resolves() {
     let r = run(&[
         (
@@ -340,7 +333,6 @@ fn test_bare_function_mention_survives_when_the_document_cites_another_symbol_fr
 // pins Go v0.12.0 (no edge: `deploy()` ends in `()`); upstream 0.9.107 binds it -> P3 (B48)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_function_with_parentheses_still_resolves() {
     let r = run(&[
         ("deploy.py", "def deploy():\n    pass\n"),
@@ -351,7 +343,6 @@ fn test_bare_function_with_parentheses_still_resolves() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_function_survives_when_a_class_in_its_file_is_cited() {
     let r = run(&[
         (
@@ -393,7 +384,6 @@ fn test_function_evidence_cited_in_another_document_does_not_count() {
 // upstream 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_owner_cited_in_another_document_does_not_count() {
     let r = run(&[
         (
@@ -411,7 +401,6 @@ fn test_owner_cited_in_another_document_does_not_count() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_dotted_mention_resolves_when_method_name_is_a_builtin() {
     let r = run(&[
         (
@@ -484,7 +473,6 @@ fn test_two_bare_functions_from_one_file_with_no_other_citation_yield_no_edge() 
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_function_resolves_when_class_is_cited_after_it_in_document() {
     let r = run(&[
         (
@@ -503,7 +491,6 @@ fn test_bare_function_resolves_when_class_is_cited_after_it_in_document() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_function_survives_with_path_qualified_evidence() {
     let r = run(&[
         (
@@ -525,7 +512,6 @@ fn test_bare_function_survives_with_path_qualified_evidence() {
 // is no definition); upstream 0.9.107 binds it -> P3
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_nested_class_resolves_standalone() {
     let r = run(&[
         ("tree.py", "class Outer:\n    class Inner:\n        pass\n"),
@@ -536,7 +522,6 @@ fn test_nested_class_resolves_standalone() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_function_with_snake_case_or_camel_case_resolves_without_file_citation() {
     let r = run(&[
         (
@@ -634,7 +619,6 @@ fn test_extract_markdown_records_a_source_file_link_as_a_citation() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_link_to_unscanned_source_file_yields_no_edge_or_phantom() {
     // ../outside/script.py exists on disk upstream but is not in the corpus.
     let r = run(&[(
@@ -652,7 +636,6 @@ fn test_link_to_unscanned_source_file_yields_no_edge_or_phantom() {
 // definition `py`); upstream 0.9.107 links the page to the file node -> P3 (B47)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_wikilink_to_scanned_source_file_yields_only_a_file_edge() {
     let r = run(&[
         ("setup.py", "def setup():\n    pass\n"),
@@ -663,7 +646,6 @@ fn test_wikilink_to_scanned_source_file_yields_only_a_file_edge() {
 
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_single_word_pascal_case_function_resolves_standalone() {
     let r = run(&[
         ("worker.go", "package worker\n\nfunc Serve() {}\n"),
@@ -679,7 +661,6 @@ fn test_single_word_pascal_case_function_resolves_standalone() {
 // upstream 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_single_word_lowercase_function_still_needs_evidence() {
     let r = run(&[
         ("worker.go", "package worker\n\nfunc serve() {}\n"),
@@ -741,7 +722,6 @@ fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
 // no evidence); upstream 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_pascal_case_in_a_lowercase_convention_language_needs_evidence() {
     let r = run(&[
         ("build.py", "def Token():\n    pass\n"),

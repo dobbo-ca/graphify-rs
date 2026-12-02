@@ -26,7 +26,6 @@ fn extract_proj(proj: &str, files: &[&str]) -> Extraction {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_extract_kotlin() {
     let ext = extract_proj("ktproj", &["util/math.kt", "web/server.kt"]);
 
@@ -224,7 +223,6 @@ const IMPORT_MAIN: (&str, &str) = (
 
 // pins Go v0.12.0 (imports edge to an external dependency node labelled with the FQN); upstream 0.9.107 emits an imports edge to the corpus type node -> P3 (B24)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_imports_resolve_to_real_nodes() {
     let ext = run(&[IMPORT_MODEL_FILES[0], IMPORT_MODEL_FILES[1], IMPORT_MAIN]);
     for fqn in ["com.demo.model.Money", "com.demo.model.Ledger"] {
@@ -251,7 +249,6 @@ fn test_kotlin_imports_resolve_to_real_nodes() {
 
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B24)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_import_evidence_promotes_calls_to_extracted() {
     let ext = run(&[IMPORT_MODEL_FILES[0], IMPORT_MODEL_FILES[1], IMPORT_MAIN]);
     assert_eq!(
@@ -261,7 +258,6 @@ fn test_kotlin_import_evidence_promotes_calls_to_extracted() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_wildcard_import_emits_no_symbol_edge() {
     // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B24
     // Go records the package path `com.demo.model` as an external dependency node, never the
@@ -289,7 +285,6 @@ fn test_kotlin_wildcard_import_emits_no_symbol_edge() {
 
 // pins Go v0.12.0 (imports edge to an external node labelled with the FQN); upstream 0.9.107 emits an imports edge to the corpus type node -> P3 (B24)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_aliased_import_resolves_to_original_symbol() {
     // The edge only: Go has no edge metadata (`target_fqn`, `alias`).
     let ext = run(&[
@@ -324,7 +319,6 @@ const FQ_CORPUS: [(&str, &str); 3] = [
 
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B24)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_fully_qualified_calls_resolve() {
     // Go binds the receiver's last identifier (`lib`, `feature`, `Help`) to a path segment or
     // owner of the definition.
@@ -350,7 +344,6 @@ fn test_kotlin_fully_qualified_calls_resolve() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_fq_call_to_unknown_package_yields_no_edge() {
     // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B24
     // Go has no package table; `Thing` has no definition, so no edge and no node.
@@ -365,7 +358,6 @@ fn test_kotlin_fq_call_to_unknown_package_yields_no_edge() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_fq_call_to_ambiguous_name_yields_no_edge() {
     // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B24
     // Go qualifies a receiver by path tokens: `dup` names neither `dup1/` nor `dup2/`, so
@@ -387,7 +379,6 @@ fn test_kotlin_fq_call_to_ambiguous_name_yields_no_edge() {
 
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B24)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_object_member_call_resolves_across_files() {
     let ext = run(&[
         (
@@ -407,7 +398,6 @@ fn test_kotlin_object_member_call_resolves_across_files() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_object_member_call_same_file_control_unaffected() {
     let ext = run(&[(
         "Same.kt",
@@ -420,7 +410,6 @@ fn test_kotlin_object_member_call_same_file_control_unaffected() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_object_member_call_ambiguous_receiver_yields_no_edge() {
     let ext = run(&[
         (
@@ -445,7 +434,6 @@ fn test_kotlin_object_member_call_ambiguous_receiver_yields_no_edge() {
 
 // pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_one_line_class_with_fun_still_extracts() {
     let ext = run(&[("VM.kt", "class VM { fun f() = 1 }\nfun After() { }\n")]);
     find(&ext, "After()");
@@ -454,7 +442,6 @@ fn test_kotlin_one_line_class_with_fun_still_extracts() {
 
 // pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_multiline_kotlin_unchanged() {
     // The field reference is asserted without its `field` context: Go edges have none.
     let ext = run(&[(
@@ -480,7 +467,6 @@ fn test_multiline_kotlin_unchanged() {
 
 // pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_annotated_inferred_property_keeps_the_file() {
     // Not `failed_sources` (Python) and not the `attribute` context (Go edges have none).
     let ext = run(&[(
@@ -556,7 +542,6 @@ class Service {
 ];
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_literal_initializer_emits_nothing() {
     // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B43
     // Go records no call of a property initializer at all, a literal or not.
@@ -578,7 +563,6 @@ fn test_kotlin_literal_initializer_emits_nothing() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_function_body_calls_unchanged() {
     let ext = run(&INIT_CORPUS);
     assert!(has_edge(&ext, "Service.go()", "calls", "createRepo()"));
@@ -588,7 +572,6 @@ fn test_kotlin_function_body_calls_unchanged() {
 // ---- test_kotlin_generic_type_params.py ----
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_generic_class_and_method_type_params_mint_no_stub() {
     let ext = run(&[(
         "K.kt",
@@ -602,7 +585,6 @@ fn test_generic_class_and_method_type_params_mint_no_stub() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_user_and_container_types_still_referenced() {
     let ext = run(&[(
         "K.kt",
@@ -628,7 +610,6 @@ fn test_user_and_container_types_still_referenced() {
 
 // pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_named_object_and_plain_class_unchanged() {
     let ext = run(&[(
         "Mix.kt",

@@ -83,7 +83,6 @@ fn import_edges(srcs: &[(&str, &str)]) -> Vec<String> {
 
 // CommonJS require and re-exports each link to the target file.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_js_import_forms_resolve_to_files() {
     crate::extract::kinds::register_kinds();
     const CASES: [(&str, &str); 4] = [

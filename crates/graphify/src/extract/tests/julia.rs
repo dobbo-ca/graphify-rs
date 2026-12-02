@@ -20,7 +20,6 @@ fn extract_proj(proj: &str, files: &[&str]) -> Extraction {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // julia test (ihc.38): needs resolve
 fn test_extract_julia() {
     let ext = extract_proj("juliaproj", &["math.jl", "geometry.jl"]);
 

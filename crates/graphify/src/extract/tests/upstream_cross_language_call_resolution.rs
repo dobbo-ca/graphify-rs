@@ -43,7 +43,6 @@ fn test_tsx_callback_does_not_bind_to_kotlin_method() {
 
 // A bare Python call never binds to the lone same-named Kotlin function.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_python_call_does_not_bind_to_kotlin_function() {
     no_call_to(
         &[

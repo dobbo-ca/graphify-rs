@@ -39,7 +39,6 @@ fn gap_edges(rel: &str, code: &str) -> (HashSet<String>, HashSet<String>) {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // csharp test (ihc.28): needs resolve
 fn test_gap_c_sharp_null_conditional_call() {
     let (edges, _) = gap_edges(
         "a.cs",
@@ -52,7 +51,6 @@ fn test_gap_c_sharp_null_conditional_call() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // ruby test (ihc.33): needs resolve
 fn test_gap_ruby_bare_self_send() {
     let (edges, _) = gap_edges(
         "a.rb",
@@ -69,7 +67,6 @@ fn test_gap_ruby_bare_self_send() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_gap_js_member_assigned_function() {
     let (edges, nodes) = gap_edges(
         "a.js",
@@ -82,7 +79,6 @@ fn test_gap_js_member_assigned_function() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_gap_ts_abstract_method() {
     let (edges, nodes) = gap_edges(
         "a.ts",
@@ -95,7 +91,6 @@ fn test_gap_ts_abstract_method() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // scala test (ihc.36): needs resolve
 fn test_gap_scala_deferred_def() {
     let (edges, nodes) = gap_edges(
         "a.scala",
@@ -129,7 +124,6 @@ fn test_gap_abstract_with_same_file_override() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // ruby test (ihc.33): needs resolve
 fn test_gap_ruby_locals_not_self_sends() {
     for (name, body) in [
         ("opassign", "value ||= 3\n    value"),
@@ -178,7 +172,6 @@ fn test_gap_abstract_does_not_block_single_impl() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // also needs resolve (ihc.18)
 fn test_gap_abstract_cross_file_single_impl() {
     crate::extract::kinds::register_kinds();
     let root = TempDir::new();

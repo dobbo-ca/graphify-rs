@@ -62,7 +62,6 @@ fn resolved(results: &[Result], files: &[&str]) -> Vec<(String, String, String)>
 // TestResolveAmbiguousByImport checks that a call to a name defined in two files
 // resolves to the one the caller actually imports, instead of being skipped.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_ambiguous_by_import() {
     let results = vec![
         Result {
@@ -104,7 +103,6 @@ fn test_resolve_ambiguous_by_import() {
 // must not resolve to a Java `process` method (a phantom name collision), while
 // a call resolvable within its own family still binds.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_no_cross_family_call() {
     let results = vec![
         Result {
@@ -141,7 +139,6 @@ fn test_resolve_no_cross_family_call() {
 // tiebreaker: an ambiguous name with one definition in the caller's directory
 // resolves there, mirroring same-package calls in Go.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_ambiguous_by_same_dir() {
     let results = vec![
         Result {
@@ -176,7 +173,6 @@ fn test_resolve_ambiguous_by_same_dir() {
 // binds to neither (drop-on-ambiguity) instead of the last one parsed, while an
 // unambiguous same-file name still resolves.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_same_name_methods_in_one_file() {
     let results = vec![Result {
         defs: vec![
@@ -542,7 +538,6 @@ fn test_resolve_receiver_calls() {
 // TestSelfTargetCyclicInherits checks that a cyclic inherits graph is walked
 // once per class instead of fanning out at every level.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_self_target_cyclic_inherits() {
     let ids = ["a", "b", "c", "d", "e", "f"];
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
@@ -575,7 +570,6 @@ fn test_self_target_cyclic_inherits() {
 // spans several target batches and several edge parts: order, and a TypeOnly
 // that a later value import of the same target clears in an earlier part.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_import_edges_across_batches() {
     let n = 3 * IMP_PART / 2 + 7;
     let mut files = vec!["t.ts".to_string()];
@@ -644,7 +638,6 @@ fn test_resolve_import_edges_across_batches() {
 // TestResolveCallEdgesAcrossParts checks the call edges of a run that fills
 // more than one part: no part above impPart, and the order of the calls.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_call_edges_across_parts() {
     let n = 3 * IMP_PART / 2 + 7;
     let mut r = Result {
@@ -687,7 +680,6 @@ fn test_resolve_call_edges_across_parts() {
 // file inside one run, so a file that imports nothing must not bind an
 // ambiguous name through what the file before it imports.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_imported_set_per_file() {
     // Go sets GOMAXPROCS to 1: one run for all files.
     let files = strs(&["p/x.ts", "q/y.ts", "r/a.ts", "s/b.ts"]);
@@ -731,7 +723,6 @@ fn test_resolve_imported_set_per_file() {
 // TestResolveImportEdgesDedupByTargetID: two files whose paths make the same
 // id are one import target for the dedupe.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_import_edges_dedup_by_target_id() {
     let files = strs(&["a-b.ts", "a_b.ts", "m.ts"]);
     assert_eq!(
@@ -784,7 +775,6 @@ fn test_resolve_import_edges_dedup_by_target_id() {
 // TestResolveMarkdownEdgesAfterModuleRefs pins the order of the tail edges:
 // the markdown pass runs beside the calls, and its edges still come last.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_markdown_edges_after_module_refs() {
     let results = vec![
         Result {
@@ -817,7 +807,6 @@ fn test_resolve_markdown_edges_after_module_refs() {
 // TestResolveEdgeFiles checks that an edge Resolve makes names the file and
 // line of the record it came from, across files.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_edge_files() {
     let imp = |file_id: &str, file: &str, l: i64| Imp {
         file_id: file_id.to_string(),

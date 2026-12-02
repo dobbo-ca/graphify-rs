@@ -67,7 +67,6 @@ fn test_parse_build_args() {
 // so the pass stays opt-in.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_cargo_flag() {
     let root = TempDir::new();
     // A real Rust source file so CollectFiles finds a corpus; the crate edges come from the

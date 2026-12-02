@@ -35,7 +35,6 @@ fn build(root: &Path, workers: usize) -> (String, String, String) {
 // Also needs julia (graphify-rs-ihc.38) for the stall.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_parse_budget_same_at_any_gomaxprocs() {
     let mut want: Option<(String, String)> = None;
     for procs in [1, 8] {
@@ -75,7 +74,6 @@ fn test_parse_budget_same_at_any_gomaxprocs() {
 // must have landed as well.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn build_output_independent_of_workers() {
     let root = TempDir::new();
     copy_tree(&testdata().join("extract"), root.path());

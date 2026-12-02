@@ -19,7 +19,6 @@ pub(crate) fn any_node_clustered(path: &Path) -> bool {
 // plain build over the same corpus assigns communities.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_no_cluster() {
     let root = TempDir::new();
     write_tree(

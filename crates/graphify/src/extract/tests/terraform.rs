@@ -50,7 +50,6 @@ fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> &'a str {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_extract_terraform() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("tf");
@@ -122,7 +121,6 @@ output "o" {}
 // references and drops real nodes. Scope is the full directory path, so the same
 // resource address in different directories yields distinct nodes.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_extract_terraform_scope_by_full_path() {
     kinds::register_kinds();
     let src = br#"resource "aws_x" "r" {}"#;
@@ -158,7 +156,6 @@ fn test_extract_terraform_scope_by_full_path() {
 // source becomes an external concept node. Without this every module node is an
 // island with no edge to its implementation.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_extract_terraform_module_source() {
     kinds::register_kinds();
     let files = ["workspaces/ws/main.tf", "modules/proscia/main.tf"];

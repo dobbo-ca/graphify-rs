@@ -53,7 +53,6 @@ fn has_edge(edges: &Edges, e: [&str; 3]) -> bool {
 
 // C items behind a preprocessor conditional or an extern "C" block are extracted.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_c_items_inside_conditionals() {
     let guard = "#ifndef GUARD_H\n#define GUARD_H\n#include <stdio.h>\n#include \"other.h\"\n"
         .to_string()
@@ -88,7 +87,6 @@ fn test_c_items_inside_conditionals() {
 // C++ items behind a conditional, in an extern "C" block, and methods behind
 // a conditional in a class body are extracted.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cpp_items_inside_conditionals() {
     let hpp = "#ifndef W_HPP\n#define W_HPP\n#include \"dep.hpp\"\nnamespace ns {\n#ifdef FEATURE\n"
         .to_string()
@@ -127,7 +125,6 @@ fn test_cpp_items_inside_conditionals() {
 // A signature split by a conditional is a parse error; the definitions under
 // the ERROR node are still extracted.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_c_items_under_parse_error() {
     let src = "#ifdef A\nint split(int a) {\n#else\nint split(long a) {\n#endif\n  return after();\n}\nint after(void) { return 0; }\n";
     let (nodes, _) = resolve_src(&[("e.c", src)]);
@@ -139,7 +136,6 @@ fn test_c_items_under_parse_error() {
 
 // A function defined in both branches of a conditional is one call target.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_call_to_function_defined_in_both_branches() {
     let a = "int x1(void) { return 0; }\n#ifdef A\nint dup(void) { return x1(); }\n#else\nint dup(void) { return x1(); }\n#endif\n";
     let (_, edges) = resolve_src(&[("a.c", a), ("b.c", "int user(void) { return dup(); }\n")]);
@@ -150,7 +146,6 @@ fn test_call_to_function_defined_in_both_branches() {
 // A struct without a body is a reference, and a typedef struct in a C++
 // header is a definition.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_struct_forward_decl_and_typedef() {
     let (nodes, _) = resolve_src(&[
         (
@@ -171,7 +166,6 @@ fn test_struct_forward_decl_and_typedef() {
 
 // An overload declared abstract and then defined keeps its concrete target.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // scala test (ihc.36): needs resolve
 fn test_abstract_then_concrete_overload_still_binds() {
     let (_, edges) = resolve_src(&[
         (

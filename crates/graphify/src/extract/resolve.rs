@@ -1,20 +1,96 @@
-//! Port of `resolve.go`: stitches the per-file results into one extraction. Filled by
-//! graphify-rs-ihc.18 (plan Task 17); the signatures are shared API.
+//! Port of `resolve.go`: stitches the per-file results into one extraction (plan Task 17).
+//!
+//! Go runs the index builds, the import edges and the markdown pass on goroutines beside each
+//! other; each reads only finished inputs, so here they run one after another. The call binding
+//! runs on `workers` threads, one run of files each, and the runs are joined in file order, so
+//! the output does not depend on `workers`. Go's `map` iteration never reaches the output: every
+//! map below is only looked up (`jm.bound` is ranged over into a set).
 
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use gostd::path;
+use gostd::regexp::Regexp;
+use gostd::strings::{equal_fold, to_lower};
+
+use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
+use super::dispatch::resolve_c_sharp_dispatch;
+use super::extract::{DYN_DEFERRED, DYN_IMPORT, Imp, ImportAlias, Result};
+use super::java::resolve_java_chains;
+use super::javascript::JS_NEW_RECV;
+use super::jsmodules::{JsMods, js_like};
+use super::nulllabel_resolve::resolve_null_labels;
+use super::python::py_spec_stem;
 use crate::idutil::make_id;
-use crate::model::{Edge, Extraction, Node};
-
-use super::extract::{Imp, Result};
+use crate::langfamily;
+use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
 pub(crate) type Corpus = HashSet<String>;
 
+/// A Go `[2]string` map key.
+type Key2 = [String; 2];
+
+/// Go `callSite`: caller, callee, location.
+type CallSite = (String, String, Loc);
+
+fn k2(a: &str, b: &str) -> Key2 {
+    [a.to_string(), b.to_string()]
+}
+
+/// `m[k]` of a Go `map[string][]string`: empty when absent.
+fn ids<'m>(m: &'m HashMap<String, Vec<String>>, k: &str) -> &'m [String] {
+    m.get(k).map_or(&[], Vec::as_slice)
+}
+
+/// `m[[2]string{a, b}]` of a Go `map[[2]string][]string`.
+fn ids2<'m>(m: &'m HashMap<Key2, Vec<String>>, a: &str, b: &str) -> &'m [String] {
+    m.get(&k2(a, b)).map_or(&[], Vec::as_slice)
+}
+
+/// `m[k]` of a Go `map[string]string`: "" when absent.
+fn text<'m>(m: &'m HashMap<String, String>, k: &str) -> &'m str {
+    m.get(k).map_or("", String::as_str)
+}
+
+/// Go `jsResolveExts`: tried in order when resolving a relative JS/TS import.
+const JS_RESOLVE_EXTS: [&str; 9] = [
+    ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".d.ts",
+];
+
 /// Go `extract.Resolve`: the call, import and reference edges that need the whole corpus.
 /// `files` are the slash-relative paths of the corpus; `workers` is Go's GOMAXPROCS (plan R5).
 pub fn resolve(results: &[Result], files: &[String], workers: usize) -> Extraction {
-    todo!("graphify-rs-ihc.18")
+    let (nodes, edges) = resolve_parts(results, files, workers);
+    join(nodes, edges)
+}
+
+/// Go `extract.Join`: the parts copied into one extraction.
+pub fn join(nodes: Vec<Vec<Node>>, edges: Vec<Vec<Edge>>) -> Extraction {
+    let mut out = Extraction {
+        nodes: Vec::with_capacity(nodes.iter().map(Vec::len).sum()),
+        edges: Vec::with_capacity(edges.iter().map(Vec::len).sum()),
+    };
+    for p in nodes {
+        out.nodes.extend(p);
+    }
+    for p in edges {
+        out.edges.extend(p);
+    }
+    out
+}
+
+/// One import edge held until the calls are bound (Go `impRec`).
+struct ImpRec<'r> {
+    imp: &'r Imp,
+    tgt: String,
+    /// `Relation::default()` is Go's 0: imports_from, or imports when external.
+    rel: Relation,
+    type_only: bool,
+    external: bool,
+    deferred: bool,
 }
 
 /// Go `extract.ResolveParts`: [`resolve`] without the join, the parts in the order `resolve`
@@ -24,12 +100,1532 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    todo!("graphify-rs-ihc.18")
+    let corpus: Corpus = files.iter().cloned().collect();
+
+    let quals = def_qualifiers(results);
+    let owner = def_owners(results);
+    let mut methods: HashMap<String, Vec<String>> = HashMap::new(); // owner\0name -> method ids
+    for r in results {
+        for d in &r.defs {
+            let o = text(&owner, &d.id);
+            if o.is_empty() {
+                continue;
+            }
+            let ms = methods.entry(format!("{o}\x00{}", d.name)).or_default();
+            if !contains(ms, &d.id) {
+                ms.push(d.id.clone());
+            }
+        }
+    }
+
+    // Definitions by name (global) and by file and name (local); each definition's file.
+    let mut global: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut id_file: HashMap<String, String> = HashMap::new();
+    // Concrete-only indexes, kept for names that have a bodiless declaration.
+    let mut local_c: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut global_c: HashMap<String, Vec<String>> = HashMap::new();
+    let mut value: HashSet<String> = HashSet::new();
+    let mut export: HashSet<String> = HashSet::new();
+    {
+        let mut abstract_: HashSet<&str> = HashSet::new();
+        for r in results {
+            for d in &r.defs {
+                if d.is_abstract {
+                    abstract_.insert(&d.name);
+                }
+            }
+        }
+        for r in results {
+            for d in &r.defs {
+                let key = k2(&d.file, &d.name);
+                // One definition in both branches of an #ifdef is one candidate.
+                let l = local.entry(key.clone()).or_default();
+                if !contains(l, &d.id) {
+                    l.push(d.id.clone());
+                    global.entry(d.name.clone()).or_default().push(d.id.clone());
+                }
+                id_file.insert(d.id.clone(), d.file.clone());
+                if d.value {
+                    value.insert(d.id.clone());
+                }
+                if d.export {
+                    export.insert(d.id.clone());
+                }
+                if !d.is_abstract && abstract_.contains(d.name.as_str()) {
+                    let lc = local_c.entry(key).or_default();
+                    if !contains(lc, &d.id) {
+                        lc.push(d.id.clone());
+                        global_c
+                            .entry(d.name.clone())
+                            .or_default()
+                            .push(d.id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Go import path -> the files of that package.
+    let mut go_mods: BTreeMap<String, String> = BTreeMap::new();
+    for r in results {
+        for (dir, m) in &r.go_mods {
+            go_mods.insert(dir.clone(), m.clone());
+        }
+    }
+    let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
+    for f in files {
+        // Importers never see a package's test files.
+        if go_mods.is_empty() || !f.ends_with(".go") || f.ends_with("_test.go") {
+            continue;
+        }
+        let pkg = path::dir(f);
+        let dir = go_mod_dir(&go_mods, f);
+        if !dir.is_empty() {
+            let rel: &str = if dir != "." {
+                pkg.strip_prefix(dir.as_str()).unwrap_or(pkg.as_str())
+            } else {
+                pkg.as_str()
+            };
+            let ip = path::join(&[&go_mods[&dir], rel]);
+            go_pkgs.entry(ip).or_default().push(f.clone());
+        }
+    }
+
+    // The corpus files of each import, the per-file lists the calls read, and which imports
+    // are external.
+    let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut external: HashMap<Key2, bool> = HashMap::new();
+    let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
+    for r in results {
+        let mut per = Vec::with_capacity(r.imps.len());
+        for im in &r.imps {
+            let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+            external.insert(k2(&im.file, &im.spec), t.is_empty());
+            // function import() runs late
+            if !t.is_empty()
+                && (im.dynamic == 0
+                    || (im.dynamic == DYN_DEFERRED && im.file_id == make_id(&[&im.file])))
+            {
+                imp_targets
+                    .entry(im.file.clone())
+                    .or_default()
+                    .push(t.clone());
+            }
+            per.push(t);
+        }
+        targets.push(per);
+    }
+    let (imp_nodes, imp_edges) = import_edges(results, &targets);
+    drop(targets);
+
+    let md_edges = resolve_markdown(results, files, &corpus, &quals, &global, &value);
+
+    // A Python module gives a name it imports to its own importers.
+    let mut reexports: HashMap<Key2, &ImportAlias> = HashMap::new();
+    for r in results {
+        for a in &r.import_aliases {
+            if !a.in_func {
+                reexports.insert(k2(&r.file, &a.local), a);
+            }
+        }
+    }
+    let py = Py {
+        corpus: &corpus,
+        local: &local,
+        owner: &owner,
+        reexports: &reexports,
+    };
+    let (guided, resolved) = resolve_import_guided(results, &id_file, py);
+
+    // Upstream indexes all nodes, not defs (Go `newIndex`).
+    let mut new_ids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut new_file: HashMap<String, String> = HashMap::new();
+    let mut new_pos: HashMap<String, usize> = HashMap::new();
+    let mut new_here: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut new_callers: HashSet<String> = HashSet::new();
+    {
+        let mut names: HashSet<&str> = HashSet::new();
+        for r in results {
+            if let Some(k) = r.call_text.iter().position(|t| t == JS_NEW_RECV)
+                && k > 0
+            {
+                for n in &r.calls {
+                    if n.recv as usize == k {
+                        names.insert(&r.call_text[n.callee as usize]);
+                        new_callers.insert(r.call_text[n.caller_id as usize].clone());
+                    }
+                }
+            }
+        }
+        for r in results {
+            if !js_like(&r.file) {
+                continue;
+            }
+            // member labels carry the owner
+            for d in &r.defs {
+                if names.contains(d.name.as_str()) && !new_file.contains_key(&d.id) {
+                    new_ids
+                        .entry(d.name.clone())
+                        .or_default()
+                        .push(d.id.clone());
+                    new_here
+                        .entry(k2(&r.file, &d.name))
+                        .or_default()
+                        .push(d.id.clone());
+                    new_file.insert(d.id.clone(), r.file.clone());
+                }
+            }
+            for (i, n) in r.nodes.iter().enumerate() {
+                if new_file.contains_key(&n.id) {
+                    new_pos.insert(n.id.clone(), i);
+                } else if n.file_type != "rationale" {
+                    let l = n.label.trim_matches(['(', ')']).trim_start_matches('.');
+                    if names.contains(l) {
+                        new_ids.entry(l.to_string()).or_default().push(n.id.clone());
+                        new_here
+                            .entry(k2(&r.file, l))
+                            .or_default()
+                            .push(n.id.clone());
+                        new_file.insert(n.id.clone(), r.file.clone());
+                        new_pos.insert(n.id.clone(), i);
+                    }
+                }
+            }
+        }
+    }
+
+    // Inheritance: a declared supertype name binds the way a call does.
+    let mut inherit: Vec<Edge> = Vec::new();
+    let imported = ImportedSet::new(&imp_targets);
+    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut open_super: HashSet<String> = HashSet::new();
+    let mut edged_super: HashSet<String> = HashSet::new();
+    let mut jm = JsMods::new(results, &corpus, &local, &id_file);
+    let js_alias = jm.aliases();
+    // Every node id, true for a function; made for the first reference.
+    let node_fn: OnceCell<HashMap<&str, bool>> = OnceCell::new();
+    let node = |id: &str| -> Option<bool> {
+        node_fn
+            .get_or_init(|| {
+                let mut m = HashMap::new();
+                for r in results {
+                    for n in &r.nodes {
+                        m.insert(n.id.as_str(), n.label.ends_with(')'));
+                    }
+                }
+                m
+            })
+            .get(id)
+            .copied()
+    };
+    let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
+    let mut stub_seen: HashSet<String> = HashSet::new();
+    let mut stubs: Vec<Node> = Vec::new();
+    // C typedef name -> each tag it stands for and the file that says so.
+    let mut ctags: HashMap<String, Vec<Key2>> = HashMap::new();
+    for r in results {
+        for a in &r.type_aliases {
+            let (name, tag) = a.split_once(' ').unwrap_or((a, ""));
+            ctags
+                .entry(name.to_string())
+                .or_default()
+                .push(k2(tag, &r.file));
+        }
+    }
+    for r in results {
+        let js = !r.type_refs.is_empty() && js_like(&r.file);
+        let bound = if js { jm.bound(r) } else { HashMap::new() };
+        let mut alias: HashMap<&str, Vec<&ImportAlias>> = HashMap::new(); // local name -> imports
+        for a in &r.import_aliases {
+            // An import inside a function binds no module-level name.
+            if !r.type_refs.is_empty() && !a.in_func {
+                alias.entry(&a.local).or_default().push(a);
+            }
+        }
+        for t in &r.type_refs {
+            let is_ref = t.relation == "references";
+            let mut name = t.name.clone();
+            let (mut no_tag, mut via_tag) = (false, false);
+            let ext0 = path::ext(&t.file);
+            if is_ref
+                && (ext0 == ".c" || ext0 == ".h")
+                && ctags.get(&name).is_some_and(|v| !v.is_empty())
+                && type_defs(ids2(&local, &t.file, &name), &name, &id_file).is_empty()
+            {
+                let (tag, ok) = ctag(&ctags, &imported, &t.file, &name);
+                (no_tag, via_tag) = (!ok, ok);
+                if ok {
+                    name = tag;
+                }
+            }
+            let ext = to_lower(path::ext(&t.file));
+            let qual_files = ext == ".java" || ext == ".php";
+            let c_fam = is_c_source(&ext) || is_c_header(&ext);
+            // A supertype or a type position names a type; a decorator can name a function.
+            let cands = |ids: &[String], name: &str| -> Vec<String> {
+                let mut ids = type_defs(ids, name, &id_file);
+                if is_ref && !t.deco {
+                    ids = keep(&ids, is_type);
+                }
+                // `org.x.Bar`, `\\Ext\\Lib\\Base`: only a type whose file or directory has the
+                // name of the last qualifier is meant.
+                if qual_files && !t.qual.is_empty() {
+                    let q = to_lower(&t.qual[t.qual.rfind(['.', '\\']).map_or(0, |i| i + 1)..]);
+                    ids = keep(&ids, |id| {
+                        let f = text(&id_file, id);
+                        to_lower(&stem_name(f)) == q || to_lower(&path::base(&path::dir(f))) == q
+                    });
+                }
+                // A type of another C or C++ source file is not in scope, but for one this
+                // file includes and for the struct behind a typedef.
+                if c_fam && !via_tag {
+                    ids = keep(&ids, |id| {
+                        let f = text(&id_file, id);
+                        f == t.file
+                            || imported.has(&t.file, f)
+                            || !is_c_source(&to_lower(path::ext(f)))
+                    });
+                }
+                ids
+            };
+            let mut tgt = String::new();
+            let mut stub_only = no_tag;
+            let own = ids2(&local, &t.file, &name);
+            let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
+            if js && is_ref && !t.deco {
+                // A type position binds a type the file imports by name.
+                tgt = bound.get(&t.name).cloned().unwrap_or_default();
+                if !tgt.is_empty() && !is_type(&tgt) {
+                    tgt.clear();
+                }
+            } else if js && is_ref {
+                // A decorator: the file's own name, an import, or the one definition of the
+                // corpus.
+                let own_ids = type_defs(own, &name, &id_file);
+                if let Some(id) = own_ids.first() {
+                    tgt = id.clone();
+                } else {
+                    tgt = bound.get(&t.name).cloned().unwrap_or_default();
+                    if tgt.is_empty() {
+                        // A definition in a namespace of the file is no Def.
+                        for n in &r.nodes {
+                            if (n.label == name || n.label == format!("{name}()"))
+                                && n.id != t.from_id
+                            {
+                                tgt = n.id.clone();
+                                break;
+                            }
+                        }
+                        let g = type_defs(ids(&global, &name), &name, &id_file);
+                        if tgt.is_empty() && g.len() == 1 {
+                            tgt = g[0].clone();
+                        }
+                    }
+                }
+            } else if js {
+                tgt = jm.supertype(t, r, &bound);
+            } else if go_qual {
+                // pkg.T names T in the package of that import path only.
+                let im = Imp {
+                    file: t.file.clone(),
+                    spec: t.qual.clone(),
+                    ..Imp::default()
+                };
+                let files = import_targets(&im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+                tgt = unique(&cands(ids(&global, &name), &name), |id| {
+                    contains(&files, text(&id_file, id))
+                });
+                stub_only = true;
+            } else {
+                let c = cands(own, &name);
+                if c.len() == 1 {
+                    tgt = c[0].clone();
+                } else if !type_defs(own, &name, &id_file).is_empty() {
+                    // The file's own N is no type: N names nothing elsewhere.
+                    stub_only = c.is_empty();
+                } else if t.qual.is_empty() {
+                    // `from m import Real as R`: R names Real in the files that import
+                    // statement resolved to, or nothing. The last import of R that binds wins.
+                    let as_ = alias.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+                    let mut i = as_.len();
+                    while i > 0 && tgt.is_empty() {
+                        i -= 1;
+                        let a = as_[i];
+                        for im in &r.imps {
+                            if im.loc != a.loc
+                                || py_spec_stem(&im.spec) != a.module_stem
+                                || !contains(&im.names, &a.imported)
+                            {
+                                continue;
+                            }
+                            let files =
+                                import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+                            tgt = unique(&cands(ids(&global, &a.imported), &a.imported), |id| {
+                                contains(&files, text(&id_file, id))
+                            });
+                        }
+                        stub_only = a.imported != name;
+                        if !stub_only {
+                            break;
+                        }
+                    }
+                }
+            }
+            if tgt.is_empty() && !stub_only && is_ref && t.file.ends_with(".go") {
+                // A Go package is a directory: its own T comes first.
+                let dir = path::dir(&t.file);
+                tgt = unique(&cands(ids(&global, &name), &name), |id| {
+                    path::dir(text(&id_file, id)) == dir
+                });
+            }
+            if tgt.is_empty() && !js && !stub_only {
+                tgt = disambiguate(
+                    &cands(ids(&global, &name), &name),
+                    &t.file,
+                    &id_file,
+                    &imported,
+                );
+            }
+            if tgt.is_empty()
+                || tgt == t.from_id
+                || langfamily::cross(&t.file, text(&id_file, &tgt))
+            {
+                if t.relation == "inherits" {
+                    open_super.insert(t.from_id.clone());
+                    // Upstream draws no edge to a builtin.
+                    if t.stub || !tgt.is_empty() {
+                        edged_super.insert(t.from_id.clone());
+                    }
+                }
+                if !t.stub || tgt == t.from_id {
+                    continue;
+                }
+                // The stub id is the id a definition of Name in this file has; a node that
+                // already has that id owns it.
+                let label = if go_qual {
+                    format!("{}.{}", t.qual, t.name)
+                } else {
+                    t.name.clone()
+                };
+                tgt = make_id(&[&t.file, &label]);
+                if node(&tgt).is_some() {
+                    continue;
+                }
+                if stub_seen.insert(tgt.clone()) {
+                    stubs.push(Node {
+                        id: tgt.clone(),
+                        label,
+                        file_type: "code".to_string(),
+                        ..Node::default()
+                    });
+                }
+            } else if t.relation == "inherits" {
+                supers
+                    .entry(t.from_id.clone())
+                    .or_default()
+                    .push(tgt.clone());
+            }
+            let confidence = if js || is_ref {
+                Confidence::EXTRACTED
+            } else {
+                Confidence::INFERRED
+            };
+            inherit.push(Edge {
+                source: t.from_id.clone(),
+                target: tgt,
+                relation: rel(&t.relation),
+                confidence,
+                source_file: file_of(&t.file),
+                source_location: t.loc,
+                ..Edge::default()
+            });
+        }
+    }
+
+    let cs = new_cs_index(
+        results,
+        &inherit,
+        &owner,
+        &local,
+        &id_file,
+        &methods,
+        &supers,
+        &open_super,
+    );
+
+    // A Python file imports each top-level definition its from-imports name.
+    let mut py_syms: Vec<Edge> = Vec::new();
+    {
+        let mut py_mod: HashMap<Key2, String> = HashMap::new();
+        for r in results {
+            let mut seen: HashSet<String> = HashSet::new();
+            for a in &r.import_aliases {
+                let tgt = py.symbol(&r.file, &a.spec, &a.imported, &mut py_mod);
+                if tgt.is_empty() || text(&id_file, &tgt) == r.file || seen.contains(&tgt) {
+                    continue;
+                }
+                seen.insert(tgt.clone());
+                py_syms.push(Edge {
+                    source: make_id(&[&r.file]),
+                    target: tgt,
+                    relation: Relation::IMPORTS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&r.file),
+                    source_location: a.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+
+    // Go `refd`: the signature already links these.
+    let mut refd: HashSet<Key2> = HashSet::new();
+    for e in &inherit {
+        if new_callers.contains(&e.source) {
+            refd.insert(k2(&e.source, &e.target));
+        }
+    }
+
+    // Calls: each run of files binds against the indexes above, side by side; the edges are
+    // joined in file order.
+    let n_calls: usize = results.iter().map(|r| r.calls.len()).sum();
+    let per_run = n_calls / workers.max(1) + 1;
+    let mut runs: Vec<&[Result]> = Vec::new();
+    let (mut lo, mut n) = (0, 0);
+    for (hi, r) in results.iter().enumerate() {
+        n += r.calls.len();
+        if n >= per_run || hi + 1 == results.len() {
+            runs.push(&results[lo..=hi]);
+            (lo, n) = (hi + 1, 0);
+        }
+    }
+    let jm_lock = Mutex::new(jm);
+    let binder = Binder {
+        resolved: &resolved,
+        py,
+        global: &global,
+        local: &local,
+        global_c: &global_c,
+        local_c: &local_c,
+        id_file: &id_file,
+        owner: &owner,
+        export: &export,
+        quals: &quals,
+        methods: &methods,
+        supers: &supers,
+        open_super: &open_super,
+        imp_targets: &imp_targets,
+        external: &external,
+        cs: &cs,
+        js_alias: &js_alias,
+        new_ids: &new_ids,
+        new_here: &new_here,
+        new_file: &new_file,
+        new_pos: &new_pos,
+        refd: &refd,
+        jm: &jm_lock,
+    };
+    let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
+        let binder = &binder;
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|&run| {
+                std::thread::Builder::new()
+                    .stack_size(crate::STACK_BYTES)
+                    .spawn_scoped(s, move || binder.bind(run))
+                    .expect("spawn a call binding thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut jm = jm_lock
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(results.len() + 1);
+    let mut edges: Vec<Vec<Edge>> = Vec::with_capacity(results.len() + imp_edges.len() + 8);
+    for r in results {
+        nodes.push(r.nodes.clone());
+        edges.push(r.edges.clone());
+    }
+    edges.push(guided); // import-guided
+    for parts in call_edges {
+        edges.extend(parts);
+    }
+    edges.push(inherit);
+    edges.push(jm.edges(&mut |s: &str| file_of(s)));
+    edges.push(py_syms);
+    // A method whose type is in the sibling file of the same stem.
+    let mut owned: Vec<Edge> = Vec::new();
+    for r in results {
+        let mut in_sibling: HashMap<&str, &str> = HashMap::new(); // method id -> type id
+        for d in &r.defs {
+            let o = text(&owner, &d.id);
+            if !d.owner.is_empty() && !o.contains('\x00') {
+                in_sibling.insert(&d.id, o);
+            }
+        }
+        if in_sibling.is_empty() {
+            continue;
+        }
+        for e in &r.edges {
+            // the file's contains edge gives the location
+            if let Some(&o) = in_sibling.get(e.target.as_str())
+                && !o.is_empty()
+                && e.relation == Relation::CONTAINS
+            {
+                let mut e = e.clone();
+                e.source = o.to_string();
+                owned.push(e);
+            }
+        }
+    }
+    edges.push(owned);
+
+    // A Go corpus has as many import edges as all the rest, so they go in parts too.
+    for recs in imp_edges {
+        let mut part = Vec::with_capacity(recs.len());
+        for e in recs {
+            let mut relation = e.rel;
+            if relation == Relation::default() {
+                relation = if e.external {
+                    Relation::IMPORTS
+                } else {
+                    Relation::IMPORTS_FROM
+                };
+            }
+            let mut edge = Edge {
+                source: e.imp.file_id.clone(),
+                target: e.tgt,
+                relation,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(&e.imp.file),
+                source_location: e.imp.loc,
+                ..Edge::default()
+            };
+            if relation == Relation::DYNAMIC_IMPORT {
+                edge.source_location = Loc::default(); // upstream writes none
+            }
+            edge.set_type_only(e.type_only);
+            edge.set_deferred(e.deferred);
+            part.push(edge);
+        }
+        edges.push(part);
+    }
+    let mut out_nodes: Vec<Node> = imp_nodes;
+    out_nodes.extend(stubs);
+    let mut out_edges: Vec<Edge> = Vec::new();
+
+    // Terraform module sources: a local source resolves to the target directory node (made
+    // once, with contains edges to its files); any other source is an external concept node.
+    let mut dir_files: HashMap<String, Vec<String>> = HashMap::new();
+    for f in files {
+        dir_files.entry(path::dir(f)).or_default().push(f.clone());
+    }
+    let mut mod_seen: HashSet<String> = HashSet::new();
+    for r in results {
+        for m in &r.mod_refs {
+            let mut target = m.source.clone();
+            if is_local_source(&m.source) {
+                target = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
+                if let Some(files_in) = dir_files.get(&target) {
+                    let dir_id = make_id(&["tfmodule", &target]);
+                    if mod_seen.insert(dir_id.clone()) {
+                        out_nodes.push(Node {
+                            id: dir_id.clone(),
+                            label: target.clone(),
+                            file_type: "code".to_string(),
+                            source_file: target.clone(),
+                            source_location: "L1".to_string(),
+                            ..Node::default()
+                        });
+                        for ff in files_in {
+                            out_edges.push(Edge {
+                                source: dir_id.clone(),
+                                target: make_id(&[ff]),
+                                relation: Relation::CONTAINS,
+                                confidence: Confidence::EXTRACTED,
+                                source_file: file_of(&target),
+                                ..Edge::default()
+                            });
+                        }
+                    }
+                    out_edges.push(Edge {
+                        source: m.from_id.clone(),
+                        target: dir_id,
+                        relation: Relation::REFERENCES,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&m.file),
+                        source_location: m.loc,
+                        ..Edge::default()
+                    });
+                    continue;
+                }
+                // A local source outside the corpus stays a concept node of the cleaned path.
+            }
+            let ext_id = make_id(&["tfmodule", &target]);
+            if mod_seen.insert(ext_id.clone()) {
+                out_nodes.push(Node {
+                    id: ext_id.clone(),
+                    label: target.clone(),
+                    file_type: "concept".to_string(),
+                    ..Node::default()
+                });
+            }
+            out_edges.push(Edge {
+                source: m.from_id.clone(),
+                target: ext_id,
+                relation: Relation::REFERENCES,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(&m.file),
+                source_location: m.loc,
+                ..Edge::default()
+            });
+        }
+    }
+
+    nodes.push(out_nodes);
+    edges.push(out_edges);
+    edges.push(md_edges);
+
+    // Stage C: complete partial null-label ids; it writes to the nodes, so it gets a joined copy.
+    if results.iter().any(|r| !r.null_labels.is_empty()) {
+        let mut out = join(std::mem::take(&mut nodes), std::mem::take(&mut edges));
+        resolve_null_labels(results, &mut out);
+        nodes = vec![out.nodes];
+        edges = vec![out.edges];
+    }
+
+    let chains = resolve_java_chains(
+        results,
+        &owner,
+        &id_file,
+        &methods,
+        &supers,
+        &edged_super,
+        &edges,
+    );
+    edges.push(chains);
+
+    // C# interface dispatch: join a single-implementer interface's method to the implementing
+    // method so directed walks do not stop at the interface.
+    let dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
+    edges.push(dispatch);
+    (nodes, edges)
 }
 
-/// Go `extract.Join`: the parts copied into one extraction.
-pub fn join(nodes: Vec<Vec<Node>>, edges: Vec<Vec<Edge>>) -> Extraction {
-    todo!("graphify-rs-ihc.18")
+/// The import edges and the external dependency nodes (the goroutine of `resolve.go:175`, run
+/// in the same order). `targets` holds the targets of each import, per result.
+fn import_edges<'r>(
+    results: &'r [Result],
+    targets: &[Vec<Vec<String>>],
+) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
+    fn push<'r>(parts: &mut Vec<Vec<ImpRec<'r>>>, n: &mut usize, e: ImpRec<'r>) {
+        if (*n).is_multiple_of(IMP_PART) {
+            parts.push(Vec::with_capacity(IMP_PART));
+        }
+        parts[*n / IMP_PART].push(e);
+        *n += 1;
+    }
+    let mut imp_nodes: Vec<Node> = Vec::new();
+    let mut parts: Vec<Vec<ImpRec<'r>>> = Vec::new();
+    let mut ext_seen: HashSet<String> = HashSet::new();
+    // A file can import from one module twice (a type import and a value import); only one
+    // imports_from edge survives, so TypeOnly is the AND over every import of that target.
+    let mut imp_edge: HashMap<u64, u32> = HashMap::new();
+    let mut src_num: HashMap<&str, u32> = HashMap::new();
+    let mut tgt_num: HashMap<String, u32> = HashMap::new();
+    let mut tgt_ids: HashMap<&str, (String, u32)> = HashMap::new();
+    let mut dyn_seen: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut n = 0usize;
+    let dep_node = |spec: &str, id: &str| Node {
+        id: id.to_string(),
+        label: spec.to_string(),
+        file_type: "concept".to_string(),
+        ..Node::default()
+    };
+    for (r, tg) in results.iter().zip(targets) {
+        // a file-level import hides dynamic_import
+        let mut file_has: Option<HashSet<String>> = None;
+        if r.imps.iter().any(|im| im.dynamic == DYN_IMPORT) {
+            let mut fh = HashSet::new();
+            for (im, ts) in r.imps.iter().zip(tg) {
+                if im.dynamic == DYN_IMPORT
+                    || (im.dynamic == DYN_DEFERRED && im.file_id != make_id(&[&im.file]))
+                    || (im.dynamic == 0 && js_self_fallback(im, ts))
+                {
+                    continue;
+                }
+                for t in ts {
+                    fh.insert(make_id(&[t]));
+                }
+                if ts.is_empty() && im.dynamic == DYN_DEFERRED {
+                    fh.insert(make_id(&[&im.spec]));
+                }
+            }
+            file_has = Some(fh);
+        }
+        for (im, targets) in r.imps.iter().zip(tg) {
+            let next = src_num.len() as u32;
+            let src = *src_num.entry(&im.file_id).or_insert(next);
+            if im.dynamic == 0 && js_self_fallback(im, targets) {
+                continue;
+            }
+            if im.dynamic != 0 {
+                let relation = if im.dynamic == DYN_DEFERRED {
+                    Relation::IMPORTS_FROM
+                } else {
+                    Relation::DYNAMIC_IMPORT
+                };
+                let mut tgts: Vec<String> = targets.iter().map(|t| make_id(&[t])).collect();
+                let external = tgts.is_empty();
+                if external {
+                    let dep = make_id(&[&im.spec]);
+                    if dep.is_empty() {
+                        continue;
+                    }
+                    if ext_seen.insert(dep.clone()) {
+                        imp_nodes.push(dep_node(&im.spec, &dep));
+                    }
+                    tgts.push(dep);
+                }
+                for t in tgts {
+                    let key = (im.file_id.clone(), t.clone(), relation);
+                    if dyn_seen.contains(&key)
+                        || (relation == Relation::DYNAMIC_IMPORT
+                            && file_has.as_ref().is_some_and(|f| f.contains(&t)))
+                    {
+                        continue;
+                    }
+                    dyn_seen.insert(key);
+                    // deferred wins, as upstream
+                    if let Some(&tn) = tgt_num.get(&t)
+                        && let Some(&i) = imp_edge.get(&((u64::from(src) << 32) | u64::from(tn)))
+                        && im.dynamic == DYN_DEFERRED
+                    {
+                        let e = &mut parts[i as usize / IMP_PART][i as usize % IMP_PART];
+                        // import() site wins
+                        (e.deferred, e.imp, e.type_only) = (true, im, false);
+                        continue;
+                    }
+                    push(
+                        &mut parts,
+                        &mut n,
+                        ImpRec {
+                            imp: im,
+                            tgt: t,
+                            rel: relation,
+                            type_only: false,
+                            external,
+                            deferred: im.dynamic == DYN_DEFERRED,
+                        },
+                    );
+                }
+                continue;
+            }
+            for target in targets {
+                let (tid, tnum) = match tgt_ids.get(target.as_str()) {
+                    Some(v) => v.clone(),
+                    None => {
+                        let id = make_id(&[target]);
+                        let next = tgt_num.len() as u32;
+                        let num = *tgt_num.entry(id.clone()).or_insert(next);
+                        tgt_ids.insert(target, (id.clone(), num));
+                        (id, num)
+                    }
+                };
+                if dyn_seen.contains(&(im.file_id.clone(), tid.clone(), Relation::IMPORTS_FROM)) {
+                    continue;
+                }
+                let ekey = (u64::from(src) << 32) | u64::from(tnum);
+                if let Some(&i) = imp_edge.get(&ekey) {
+                    if !im.type_only {
+                        parts[i as usize / IMP_PART][i as usize % IMP_PART].type_only = false;
+                    }
+                    continue;
+                }
+                imp_edge.insert(ekey, n as u32);
+                push(
+                    &mut parts,
+                    &mut n,
+                    ImpRec {
+                        imp: im,
+                        tgt: tid,
+                        rel: Relation::default(),
+                        type_only: im.type_only,
+                        external: false,
+                        deferred: false,
+                    },
+                );
+            }
+            let dep = make_id(&[&im.spec]);
+            // A bare `from . import x` has no module name to mint a node from.
+            if !targets.is_empty() || dep.is_empty() {
+                continue;
+            }
+            if ext_seen.insert(dep.clone()) {
+                imp_nodes.push(dep_node(&im.spec, &dep));
+            }
+            push(
+                &mut parts,
+                &mut n,
+                ImpRec {
+                    imp: im,
+                    tgt: dep,
+                    rel: Relation::default(),
+                    type_only: false,
+                    external: true,
+                    deferred: false,
+                },
+            );
+        }
+    }
+    (imp_nodes, parts)
+}
+
+/// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
+struct Binder<'a, 'j> {
+    resolved: &'a HashSet<CallSite>,
+    py: Py<'a>,
+    global: &'a HashMap<String, Vec<String>>,
+    local: &'a HashMap<Key2, Vec<String>>,
+    global_c: &'a HashMap<String, Vec<String>>,
+    local_c: &'a HashMap<Key2, Vec<String>>,
+    id_file: &'a HashMap<String, String>,
+    owner: &'a HashMap<String, String>,
+    export: &'a HashSet<String>,
+    quals: &'a HashMap<String, QualSet>,
+    methods: &'a HashMap<String, Vec<String>>,
+    supers: &'a HashMap<String, Vec<String>>,
+    open_super: &'a HashSet<String>,
+    imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
+    external: &'a HashMap<Key2, bool>,
+    cs: &'a CsIndex<'j>,
+    js_alias: &'a HashMap<Key2, String>,
+    new_ids: &'a HashMap<String, Vec<String>>,
+    new_here: &'a HashMap<Key2, Vec<String>>,
+    new_file: &'a HashMap<String, String>,
+    new_pos: &'a HashMap<String, usize>,
+    refd: &'a HashSet<Key2>,
+    jm: &'a Mutex<JsMods<'j>>,
+}
+
+impl Binder<'_, '_> {
+    /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
+    fn bind(&self, results: &[Result]) -> Vec<Vec<Edge>> {
+        fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
+            match edges.last() {
+                None => edges.push(Vec::new()),
+                Some(p) if p.len() == IMP_PART => edges.push(Vec::with_capacity(IMP_PART)),
+                Some(_) => {}
+            }
+            if let Some(p) = edges.last_mut() {
+                p.push(e);
+            }
+        }
+        let (owner, id_file) = (self.owner, self.id_file);
+        let corpus = self.py.corpus;
+        let mut edges: Vec<Vec<Edge>> = Vec::new();
+        let imported = ImportedSet::new(self.imp_targets);
+        let mut py_mod: HashMap<Key2, String> = HashMap::new();
+        let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
+        let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
+        let mut csm = CsMemo::default();
+        for r in results {
+            let rf = file_of(&r.file);
+            let java = r.file.ends_with(".java");
+            let named: OnceCell<HashSet<String>> = OnceCell::new();
+            let sym_imp = |id: &str| {
+                named
+                    .get_or_init(|| {
+                        let mut jm = self
+                            .jm
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        jm.bound(r).into_values().collect()
+                    })
+                    .contains(id)
+            };
+            for (i, n) in r.calls.iter().enumerate() {
+                let mut c = r.call(n);
+                if !self.resolved.is_empty()
+                    && self
+                        .resolved
+                        .contains(&(c.caller_id.clone(), c.callee.clone(), c.loc))
+                {
+                    continue;
+                }
+                // resolve_java_chains binds these.
+                if java && c.recv.starts_with('#') {
+                    continue;
+                }
+                let mut tgt = String::new();
+                let mut conf = Confidence::INFERRED;
+                let is_new = c.recv == JS_NEW_RECV;
+                if is_new {
+                    c.recv.clear();
+                }
+                let (sup, mut is_self) = match self_recv(&c.recv) {
+                    Some(s) => (s, true),
+                    None => (false, false),
+                };
+                let lr = lang_recv(&c.recv);
+                if !lr.is_empty() && path::ext(&r.file) != lr {
+                    is_self = false;
+                }
+                // A Python import names the module of the receiver, or the module and name of
+                // a bare callee.
+                let cm = r.call_mods.get(i).map_or("", String::as_str);
+                if !cm.is_empty() {
+                    let trimmed = cm.strip_suffix(':').unwrap_or(cm);
+                    let (spec, name, from) = match trimmed.split_once(':') {
+                        Some((s, n)) => (s, n, true),
+                        None => (trimmed, "", false),
+                    };
+                    if c.recv.is_empty() && from {
+                        tgt = self.py.symbol(&r.file, spec, name, &mut py_mod);
+                    } else if c.recv.is_empty() {
+                    } else if !from {
+                        tgt = self.py.symbol(&r.file, spec, &c.callee, &mut py_mod);
+                    } else if self.py.symbol(&r.file, spec, name, &mut py_mod).is_empty() {
+                        // The name is the submodule unless the package binds it to anything
+                        // but that submodule.
+                        let sub = format!("{}.{name}", spec.strip_suffix('.').unwrap_or(spec));
+                        let pkg = py_mod.get(&k2(&r.file, spec)).cloned().unwrap_or_default();
+                        let a = self.py.reexports.get(&k2(&pkg, name));
+                        if a.is_none_or(|a| {
+                            let m = format!(
+                                "{}.{}",
+                                a.spec.strip_suffix('.').unwrap_or(&a.spec),
+                                a.imported
+                            );
+                            resolve_py_module(&pkg, &m, corpus)
+                                == resolve_py_module(&r.file, &sub, corpus)
+                        }) {
+                            tgt = self.py.symbol(&r.file, &sub, &c.callee, &mut py_mod);
+                        }
+                    }
+                    if !tgt.is_empty() {
+                        conf = Confidence::EXTRACTED;
+                    } else if c.recv.is_empty() && cm.ends_with(':') {
+                        // An import in the function binds the callee to nothing else. A module
+                        // off the import path binds by its stem, as the name alone did.
+                        let stem = &spec[spec.rfind('.').map_or(0, |i| i + 1)..];
+                        if from && !stem.is_empty() {
+                            tgt = unique(ids(self.global, name), |id| {
+                                text(owner, id).is_empty() && stem_name(text(id_file, id)) == stem
+                            });
+                        }
+                        if tgt.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                if !tgt.is_empty() {
+                } else if !c.recv.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
+                    (tgt, conf) = self
+                        .cs
+                        .bind(&mut csm, &r.file, &c.caller_id, &c.callee, &c.recv);
+                } else if is_self {
+                    let mut slf = c.caller_id.clone();
+                    // A Python def inside a method closes over the method's self. Such a def is
+                    // no definition of the corpus.
+                    let mut k = 0;
+                    while path::ext(&r.file) == ".py"
+                        && !slf.is_empty()
+                        && text(id_file, &slf).is_empty()
+                        && k < 16
+                    {
+                        slf = text(owner, &slf).to_string();
+                        k += 1;
+                    }
+                    tgt = self_target(
+                        text(owner, &slf),
+                        &c.callee,
+                        sup,
+                        self.methods,
+                        self.supers,
+                        self.open_super,
+                    );
+                } else {
+                    let lkey = k2(&r.file, &c.callee);
+                    let mut here: Cow<'_, [String]> =
+                        Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
+                    let mut all: Cow<'_, [String]> = Cow::Borrowed(ids(self.global_c, &c.callee));
+                    if all.is_empty() {
+                        here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
+                        all = Cow::Borrowed(ids(self.global, &c.callee));
+                    }
+                    if c.recv.is_empty() && langfamily::of(&r.file) == "jsts" {
+                        // A bare JS/TS call names no class method; a member of an exported
+                        // object is a module export.
+                        let free =
+                            |id: &str| text(owner, id).is_empty() || self.export.contains(id);
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Borrowed(
+                            bare_js
+                                .entry(c.callee.clone())
+                                .or_insert_with(|| keep(&all, free))
+                                .as_slice(),
+                        );
+                    }
+                    if is_new {
+                        all = Cow::Borrowed(ids(self.new_ids, &c.callee));
+                        here = Cow::Borrowed(self.new_here.get(&lkey).map_or(&[], Vec::as_slice));
+                        if here.len() > 1 {
+                            // upstream: last same-label node wins
+                            let ns_prefix = format!("{}_", make_id(&[&r.file, "ns"]));
+                            let d = keep(&here, |id| !id.starts_with(&ns_prefix));
+                            if !d.is_empty() {
+                                here = Cow::Owned(d);
+                            }
+                            // Go `slices.MaxFunc`: the first of the greatest.
+                            let pos = |id: &str| self.new_pos.get(id).copied().unwrap_or(0);
+                            let mut best = &here[0];
+                            for id in &here[1..] {
+                                if pos(id) > pos(best) {
+                                    best = id;
+                                }
+                            }
+                            let best = best.clone();
+                            here = Cow::Owned(vec![best]);
+                        }
+                    }
+                    if !c.recv.is_empty() {
+                        let q = recv_tail(&c.recv);
+                        here = Cow::Owned(keep(&here, |id| {
+                            !q.is_empty() && qual_has(self.quals, id, q)
+                        }));
+                        // all depends on the callee alone and can run to thousands of ids, so
+                        // the filtered list is kept per qualifier.
+                        let key = format!("{}\x00{q}", c.callee);
+                        all = Cow::Borrowed(
+                            kept.entry(key)
+                                .or_insert_with(|| {
+                                    if q.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        keep(&all, |id| qual_has(self.quals, id, q))
+                                    }
+                                })
+                                .as_slice(),
+                        );
+                    }
+                    // Two types in one file can each own a method of the same name; a bare call
+                    // then has no unambiguous local target, so fall through to disambiguate.
+                    if c.recv.is_empty() && (!is_new || all.len() <= 1) {
+                        tgt = self.js_alias.get(&lkey).cloned().unwrap_or_default();
+                        // new binds by class name
+                        if is_new
+                            && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt)
+                        {
+                            tgt.clear();
+                        }
+                    }
+                    if tgt.is_empty() && here.len() == 1 {
+                        tgt = here[0].clone();
+                    }
+                    if tgt.is_empty() && is_new && all.len() > 1 {
+                        // no directory tie-break upstream
+                        tgt = unique(&all, sym_imp);
+                        if tgt.is_empty() {
+                            tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
+                        }
+                    } else if tgt.is_empty() {
+                        tgt = disambiguate(&all, &r.file, id_file, &imported);
+                    }
+                }
+                // Never bind a call to a definition in a different language family.
+                let component_alias = langfamily::component(&r.file)
+                    && c.recv.is_empty()
+                    && self
+                        .js_alias
+                        .get(&k2(&r.file, &c.callee))
+                        .is_some_and(|a| *a == tgt);
+                if !tgt.is_empty()
+                    && langfamily::cross(&r.file, text(id_file, &tgt))
+                    && !component_alias
+                {
+                    tgt.clear();
+                }
+                // new needs import evidence
+                if is_new && !tgt.is_empty() {
+                    let nf = text(self.new_file, &tgt);
+                    let cross = nf != r.file;
+                    if tgt == text(owner, &c.caller_id)
+                        || text(owner, &tgt) == c.caller_id
+                        || (nf != r.file
+                            && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt))
+                        || (cross
+                            && ((!sym_imp(&tgt) && !imported.has(&r.file, text(id_file, &tgt)))
+                                || self.refd.contains(&k2(&c.caller_id, &tgt))))
+                        || (c.caller_id == make_id(&[&r.file]) && sym_imp(&tgt))
+                    {
+                        tgt.clear();
+                    }
+                }
+                // A call on an external module has no definition to bind, so it lands on the
+                // module's import node.
+                if tgt.is_empty()
+                    && !cm.is_empty()
+                    && self
+                        .external
+                        .get(&k2(&r.file, cm))
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    add(
+                        &mut edges,
+                        Edge {
+                            source: c.caller_id,
+                            target: make_id(&[cm]),
+                            relation: Relation::CALLS,
+                            confidence: Confidence::EXTRACTED,
+                            source_file: rf,
+                            source_location: c.loc,
+                            ..Edge::default()
+                        },
+                    );
+                    continue;
+                }
+                if tgt.is_empty() || tgt == c.caller_id {
+                    continue;
+                }
+                let score = if conf == Confidence::INFERRED && equal_fold(path::ext(&r.file), ".cs")
+                {
+                    0.85
+                } else {
+                    0.0
+                };
+                add(
+                    &mut edges,
+                    Edge {
+                        source: c.caller_id,
+                        target: tgt,
+                        relation: Relation::CALLS,
+                        confidence: conf,
+                        source_file: rf,
+                        source_location: c.loc,
+                        confidence_score: score,
+                        ..Edge::default()
+                    },
+                );
+            }
+        }
+        edges
+    }
+}
+
+/// Go `impPart` (`resolve.go:1048`): how many import edges [`resolve_parts`] puts in one part.
+pub(crate) const IMP_PART: usize = 4096;
+
+/// Go `mdExts`: the markdown suffixes a link target may resolve to in the corpus.
+const MD_EXTS: [&str; 3] = [".md", ".mdx", ".markdown"];
+
+/// Go `mdCodeSymbol`: the identifier shape a backtick span must have to name a definition.
+static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*$")
+});
+
+/// Go `mdCodeSep`: splits a qualified code span into its segments.
+static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\."));
+
+/// Go `resolveMarkdown`: the `references` edges of markdown links and backtick symbols, and the
+/// `contains` edges of a directory's index.md to the other markdown files there.
+fn resolve_markdown(
+    results: &[Result],
+    files: &[String],
+    corpus: &Corpus,
+    quals: &HashMap<String, QualSet>,
+    sym_defs: &HashMap<String, Vec<String>>,
+    value: &HashSet<String>,
+) -> Vec<Edge> {
+    let mut out = Vec::new();
+    let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
+    for r in results {
+        for m in &r.md_refs {
+            let tgt = resolve_md_target(&m.file, &m.target, corpus);
+            if !tgt.is_empty() {
+                out.push(Edge {
+                    source: m.from_id.clone(),
+                    target: make_id(&[no_ext(&tgt)]),
+                    relation: Relation::REFERENCES,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&m.file),
+                    source_location: m.loc,
+                    ..Edge::default()
+                });
+                continue;
+            }
+            // Not a markdown link: a backtick symbol naming one code definition.
+            let id = unique_code_def(&m.target, sym_defs, quals, value);
+            if id.is_empty() || !seen_sym.insert(format!("{}\x00{id}", m.from_id)) {
+                continue;
+            }
+            out.push(Edge {
+                source: m.from_id.clone(),
+                target: id,
+                relation: Relation::REFERENCES,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(&m.file),
+                source_location: m.loc,
+                ..Edge::default()
+            });
+        }
+    }
+
+    // dir index.md --contains--> each sibling markdown concept in that directory.
+    for f in files {
+        if !is_markdown(f) || equal_fold(&stem_name(f), "index") {
+            continue;
+        }
+        let dir = path::dir(f);
+        let Some(idx) = MD_EXTS
+            .iter()
+            .map(|ext| path::join(&[&dir, &format!("index{ext}")]))
+            .find(|cand| corpus.contains(cand))
+        else {
+            continue;
+        };
+        out.push(Edge {
+            source: make_id(&[no_ext(&idx)]),
+            target: make_id(&[no_ext(f)]),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: file_of(&idx),
+            ..Edge::default()
+        });
+    }
+    out
+}
+
+/// Go `qualSet`: the tokens one definition answers to: the path tokens, shared by every
+/// definition of its file, and the labels and owner that are its own.
+#[derive(Clone, Default)]
+struct QualSet {
+    path: Option<Arc<HashSet<String>>>,
+    own: Vec<String>,
+}
+
+impl QualSet {
+    fn has(&self, q: &str) -> bool {
+        self.path.as_ref().is_some_and(|p| p.contains(q)) || contains(&self.own, q)
+    }
+}
+
+/// Go `quals[id].has(q)`: a missing id answers to nothing.
+fn qual_has(quals: &HashMap<String, QualSet>, id: &str, q: &str) -> bool {
+    quals.get(id).is_some_and(|s| s.has(q))
+}
+
+/// Go `defQualifiers`: each code definition id to the tokens a qualified mention may cite it
+/// by: the labels of the nodes containing it and the segments of its source path.
+fn def_qualifiers(results: &[Result]) -> HashMap<String, QualSet> {
+    let mut label: HashMap<&str, &str> = HashMap::new();
+    let mut parent: HashMap<&str, &str> = HashMap::new(); // contained id -> containing id
+    for r in results {
+        for n in &r.nodes {
+            label.insert(&n.id, &n.label);
+        }
+        for e in &r.edges {
+            if e.relation == Relation::CONTAINS {
+                parent.insert(&e.target, &e.source);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for r in results {
+        let mut path_toks: Option<Arc<HashSet<String>>> = None;
+        let mut file = "";
+        for d in &r.defs {
+            if path_toks.is_none() || d.file != file {
+                file = &d.file;
+                let mut s = HashSet::new();
+                for seg in d.file.split('/') {
+                    s.insert(seg.to_string());
+                    s.insert(no_ext(seg).to_string());
+                }
+                path_toks = Some(Arc::new(s));
+            }
+            let mut toks = QualSet {
+                path: path_toks.clone(),
+                own: Vec::new(),
+            };
+            // Walk the containment chain, bounded so a cyclic edge can't hang.
+            let mut id = parent.get(d.id.as_str()).copied().unwrap_or("");
+            let mut n = 0;
+            while !id.is_empty() && n < 16 {
+                let l = label.get(id).copied().unwrap_or("");
+                if !l.is_empty() && !toks.has(l) {
+                    toks.own.push(l.to_string());
+                }
+                id = parent.get(id).copied().unwrap_or("");
+                n += 1;
+            }
+            if !d.owner.is_empty() && !toks.has(&d.owner) {
+                toks.own.push(d.owner.clone());
+            }
+            out.insert(d.id.clone(), toks);
+        }
+    }
+    out
+}
+
+/// Go `selfRecv`: the receivers that name the caller's own instance or type; `true` marks one
+/// that starts the lookup at the parent type.
+fn self_recv(recv: &str) -> Option<bool> {
+    match recv {
+        "self" | "this" | "cls" | "$this" | "@self" | "Self" | "static" => Some(false),
+        "super" | "super()" | "parent" | "base" => Some(true),
+        _ => None,
+    }
+}
+
+/// Go `langRecv`: limits a receiver that is a plain identifier in most languages to the one
+/// where it is a keyword.
+fn lang_recv(recv: &str) -> &'static str {
+    match recv {
+        "static" | "parent" => ".php",
+        "base" => ".cs",
+        _ => "",
+    }
+}
+
+/// Go `recvTail` (`resolve.go:1198`): the last identifier of a receiver (`a.b` is `b`); a
+/// receiver ending in anything else (`f()`, `a[0]`) has none. Go scans bytes and reads an invalid
+/// UTF-8 byte as U+FFFD, which is no letter or number; a `&str` has none to read.
+pub(crate) fn recv_tail(s: &str) -> &str {
+    let mut i = s.len();
+    for c in s.chars().rev() {
+        if c != '_' && !gostd::unicode::is_letter(c) && !gostd::unicode::is_number(c) {
+            break;
+        }
+        i -= c.len_utf8();
+    }
+    &s[i..]
+}
+
+/// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
+/// method its receiver type within the package directory.
+fn def_owners(results: &[Result]) -> HashMap<String, String> {
+    let mut owner: HashMap<String, String> = HashMap::new();
+    // path without extension, type name -> top-level types of that name, for the owner names
+    // only: foo.cpp finds its class in foo.h.
+    let mut sibling: HashMap<Key2, Vec<&super::extract::Def>> = HashMap::new();
+    for r in results {
+        for d in &r.defs {
+            if !d.owner.is_empty() {
+                sibling.insert(k2(no_ext(&d.file), &d.owner), Vec::new());
+            }
+        }
+    }
+    for r in results {
+        for d in &r.defs {
+            if let Some(v) = sibling.get_mut(&k2(no_ext(&d.file), &d.name))
+                && d.id == make_id(&[&d.file, &d.name])
+            {
+                v.push(d);
+            }
+        }
+    }
+    for r in results {
+        for e in &r.edges {
+            if e.relation == Relation::CONTAINS {
+                owner.insert(e.target.clone(), e.source.clone());
+            }
+        }
+        for d in &r.defs {
+            if !d.owner.is_empty() {
+                owner.insert(
+                    d.id.clone(),
+                    format!("{}\x00{}", path::dir(&d.file), d.owner),
+                );
+                let fam = langfamily::of(&d.file);
+                let mut found: Vec<String> = Vec::new();
+                for s in sibling
+                    .get(&k2(no_ext(&d.file), &d.owner))
+                    .map_or(&[][..], Vec::as_slice)
+                {
+                    // a forward declaration repeats the id
+                    if s.file != d.file
+                        && !fam.is_empty()
+                        && fam == langfamily::of(&s.file)
+                        && !contains(&found, &s.id)
+                    {
+                        found.push(s.id.clone());
+                    }
+                }
+                if found.len() == 1 {
+                    owner.insert(d.id.clone(), found.swap_remove(0));
+                }
+            } else if text(&owner, &d.id) == make_id(&[&d.file]) {
+                owner.remove(&d.id);
+            }
+        }
+    }
+    owner
+}
+
+/// Go `noExt`: the path without its extension.
+fn no_ext(file: &str) -> &str {
+    file.strip_suffix(path::ext(file)).unwrap_or(file)
+}
+
+/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
+/// the method of that name on `cls`, else on the nearest ancestor reached over resolved
+/// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
+/// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
+pub(crate) fn self_target(
+    cls: &str,
+    name: &str,
+    super_call: bool,
+    methods: &HashMap<String, Vec<String>>,
+    supers: &HashMap<String, Vec<String>>,
+    open_super: &HashSet<String>,
+) -> String {
+    let mut level: Vec<&str> = vec![cls];
+    // Each class once, or a cyclic chain fans out per level.
+    let mut seen: HashSet<&str> = HashSet::from([cls]);
+    // Bounded so a cyclic inherits chain can't hang.
+    let mut depth = 0;
+    while !cls.is_empty() && !level.is_empty() && depth < 16 {
+        let mut hits: Vec<String> = Vec::new();
+        for c in &level {
+            for id in ids(methods, &format!("{c}\x00{name}")) {
+                if !contains(&hits, id) {
+                    hits.push(id.clone());
+                }
+            }
+        }
+        if super_call && depth == 0 {
+            hits.clear();
+        }
+        if hits.len() == 1 {
+            return hits.swap_remove(0);
+        }
+        if hits.len() > 1 {
+            return String::new();
+        }
+        let mut next: Vec<&str> = Vec::new();
+        for c in &level {
+            if open_super.contains(*c) {
+                return String::new();
+            }
+            for p in ids(supers, c) {
+                if seen.insert(p) {
+                    next.push(p);
+                }
+            }
+        }
+        level = next;
+        depth += 1;
+    }
+    String::new()
 }
 
 /// Go `keep` (`resolve.go:1309`): the ids `pred` holds for, in order.
@@ -37,9 +1633,240 @@ pub(crate) fn keep(ids: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
     ids.iter().filter(|id| pred(id)).cloned().collect()
 }
 
-/// Go `contains` (`resolve.go:1643`): whether `ids` holds `id`.
-pub(crate) fn contains(ids: &[String], id: &str) -> bool {
-    ids.iter().any(|x| x == id)
+/// Go `uniqueCodeDef`: the one code definition a backtick span names, or "" when the span is
+/// no identifier or zero or several definitions match.
+fn unique_code_def(
+    sym: &str,
+    index: &HashMap<String, Vec<String>>,
+    quals: &HashMap<String, QualSet>,
+    value: &HashSet<String>,
+) -> String {
+    if !MD_CODE_SYMBOL.match_string(sym) {
+        return String::new();
+    }
+    let segs = MD_CODE_SEP.split(sym, -1);
+    let Some((name, prefix)) = segs.split_last() else {
+        return String::new();
+    };
+    let mut hit = "";
+    for id in ids(index, name) {
+        if value.contains(id) || !prefix.iter().all(|q| qual_has(quals, id, q)) {
+            continue;
+        }
+        if !hit.is_empty() {
+            return String::new(); // several definitions match
+        }
+        hit = id;
+    }
+    hit.to_string()
+}
+
+/// Go `resolveMDTarget` (`resolve.go:1356`): the corpus file a markdown link target names (an
+/// `#anchor` dropped; a leading `/` from the corpus root, else from the linking file's
+/// directory; the target as written, then each markdown extension; then the same with the
+/// target `%`-unescaped), or "" for an external, in-page or off-corpus target.
+pub(crate) fn resolve_md_target(from_file: &str, target: &str, corpus: &Corpus) -> String {
+    let target = target.find('#').map_or(target, |i| &target[..i]); // drop in-page anchor
+    if target.is_empty() || is_external_link(target) {
+        return String::new();
+    }
+    // Raw first so literal %XX note names (and wikilinks) stay verbatim.
+    let hit = lookup_md(from_file, target, corpus);
+    if !hit.is_empty() {
+        return hit;
+    }
+    if let Ok(u) = gostd::url::path_unescape(target)
+        && u != target.as_bytes()
+    {
+        return lookup_md(from_file, &crate::detect::go_lossy(&u), corpus);
+    }
+    String::new()
+}
+
+/// Go `lookupMD`.
+fn lookup_md(from_file: &str, target: &str, corpus: &Corpus) -> String {
+    let base = match target.strip_prefix('/') {
+        Some(t) => path::clean(t),
+        None => path::clean(&path::join(&[&path::dir(from_file), target])),
+    };
+    if corpus.contains(&base) {
+        return base;
+    }
+    for ext in MD_EXTS {
+        let t = format!("{base}{ext}");
+        if corpus.contains(&t) {
+            return t;
+        }
+    }
+    String::new()
+}
+
+/// Go `isExternalLink`.
+fn is_external_link(target: &str) -> bool {
+    let lower = to_lower(target);
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Go `isMarkdown`.
+fn is_markdown(p: &str) -> bool {
+    MD_EXTS.iter().any(|ext| equal_fold(path::ext(p), ext))
+}
+
+/// Go `stemName` (and `defStem`): a file's base name without its extension.
+fn stem_name(p: &str) -> String {
+    no_ext(&path::base(p)).to_string()
+}
+
+/// The texts `pySymbol` and `resolveImportGuided` read.
+#[derive(Clone, Copy)]
+struct Py<'a> {
+    corpus: &'a Corpus,
+    local: &'a HashMap<Key2, Vec<String>>,
+    owner: &'a HashMap<String, String>,
+    reexports: &'a HashMap<Key2, &'a ImportAlias>,
+}
+
+impl Py<'_> {
+    /// Go `pySymbol`: the one top-level definition `from spec import name` binds in the Python
+    /// file `from`, through the names that module itself imports, or "". `mods` remembers the
+    /// file of each module.
+    fn symbol(
+        &self,
+        from: &str,
+        spec: &str,
+        name: &str,
+        mods: &mut HashMap<Key2, String>,
+    ) -> String {
+        let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
+        // Bounded so a cyclic re-export can't hang.
+        for _ in 0..8 {
+            let key = k2(&from, &spec);
+            let f = match mods.get(&key) {
+                Some(f) => f.clone(),
+                None => {
+                    let f = resolve_py_module(&from, &spec, self.corpus);
+                    mods.insert(key, f.clone());
+                    f
+                }
+            };
+            if f.is_empty() {
+                return String::new();
+            }
+            // A method or a nested type of that name is not what the import binds.
+            let (mut hit, mut n) = ("", 0);
+            for id in ids2(self.local, &f, &name) {
+                if text(self.owner, id).is_empty() {
+                    (hit, n) = (id, n + 1);
+                }
+            }
+            if n > 0 {
+                return if n > 1 {
+                    String::new()
+                } else {
+                    hit.to_string()
+                };
+            }
+            let Some(a) = self.reexports.get(&k2(&f, &name)) else {
+                return String::new();
+            };
+            (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
+        }
+        String::new()
+    }
+}
+
+/// Go `resolveImportGuided`: EXTRACTED calls edges for Python calls backed by explicit
+/// `from M import N [as L]` evidence, and the call sites it bound.
+fn resolve_import_guided(
+    results: &[Result],
+    id_file: &HashMap<String, String>,
+    py: Py<'_>,
+) -> (Vec<Edge>, HashSet<CallSite>) {
+    let mut py_mod: HashMap<Key2, String> = HashMap::new();
+    // (module_stem, symbol) -> def ids, only for a stem some import names.
+    let mut want: HashSet<&str> = HashSet::new();
+    for r in results {
+        for a in &r.import_aliases {
+            if !a.in_func {
+                want.insert(&a.module_stem);
+            }
+        }
+    }
+    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    if !want.is_empty() {
+        for r in results {
+            for d in &r.defs {
+                let stem = stem_name(&d.file);
+                if stem.is_empty() || !want.contains(stem.as_str()) {
+                    continue;
+                }
+                index
+                    .entry(format!("{stem}\x00{}", d.name))
+                    .or_default()
+                    .push(d.id.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut resolved: HashSet<CallSite> = HashSet::new();
+    for r in results {
+        if r.import_aliases.is_empty() {
+            continue;
+        }
+        let mut aliases: HashMap<&str, &ImportAlias> = HashMap::new();
+        for a in &r.import_aliases {
+            if !a.in_func {
+                aliases.insert(&a.local, a); // last write wins, mirroring upstream alias dict
+            }
+        }
+        let rf = file_of(&r.file);
+        for (i, n) in r.calls.iter().enumerate() {
+            let c = r.call(n);
+            if !c.recv.is_empty() {
+                continue;
+            }
+            let Some(&a) = aliases.get(c.callee.as_str()) else {
+                continue;
+            };
+            // The call walk binds the callee to an import inside the function, or to this one by
+            // the path of its module: both go before the stem.
+            let cm = r.call_mods.get(i).map_or("", String::as_str);
+            if !cm.is_empty()
+                && (cm != format!("{}:{}", a.spec, a.imported)
+                    || !py
+                        .symbol(&r.file, &a.spec, &a.imported, &mut py_mod)
+                        .is_empty())
+            {
+                continue;
+            }
+            let found = ids(&index, &format!("{}\x00{}", a.module_stem, a.imported));
+            if found.len() != 1 || found[0] == c.caller_id {
+                continue;
+            }
+            // Import evidence still must not bind a call across language families.
+            if langfamily::cross(&r.file, text(id_file, &found[0])) {
+                continue;
+            }
+            resolved.insert((c.caller_id.clone(), c.callee.clone(), c.loc));
+            out.push(Edge {
+                source: c.caller_id,
+                target: found[0].clone(),
+                relation: Relation::CALLS,
+                confidence: Confidence::EXTRACTED,
+                confidence_score: 1.0,
+                source_file: rf,
+                source_location: c.loc,
+                ..Edge::default()
+            });
+        }
+    }
+    (out, resolved)
+}
+
+/// Go `isLocalSource`: a Terraform module source that is a local path.
+fn is_local_source(s: &str) -> bool {
+    s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
 }
 
 /// Go `typeDefs` (`resolve.go:1570`): the ids that are `make_id(file of id, name)`, i.e. a type
@@ -55,6 +1882,126 @@ pub(crate) fn type_defs(
     })
 }
 
+/// Go `disambiguate`: one candidate wins outright; among several, a unique one in a file the
+/// caller imports, then a unique one in the caller's directory; else "".
+fn disambiguate(
+    ids: &[String],
+    caller_file: &str,
+    id_file: &HashMap<String, String>,
+    imported: &ImportedSet<'_>,
+) -> String {
+    match ids.len() {
+        0 => return String::new(),
+        1 => return ids[0].clone(),
+        _ => {}
+    }
+    let id = unique(ids, |id| imported.has(caller_file, text(id_file, id)));
+    if !id.is_empty() {
+        return id;
+    }
+    let dir = path::dir(caller_file);
+    unique(ids, |id| path::dir(text(id_file, id)) == dir)
+}
+
+/// Go `importedSet`: the set of corpus files a file imports, from the target lists of its
+/// imports. It holds one set at a time: calls come file by file.
+struct ImportedSet<'a> {
+    targets: &'a HashMap<String, Vec<Vec<String>>>,
+    memo: RefCell<Option<(String, HashSet<String>)>>,
+}
+
+impl<'a> ImportedSet<'a> {
+    fn new(targets: &'a HashMap<String, Vec<Vec<String>>>) -> Self {
+        ImportedSet {
+            targets,
+            memo: RefCell::new(None),
+        }
+    }
+
+    /// Go `s.of(file)[t]`.
+    fn has(&self, file: &str, t: &str) -> bool {
+        let mut memo = self.memo.borrow_mut();
+        if memo.as_ref().is_none_or(|(f, _)| f != file) {
+            let mut set = HashSet::new();
+            for ts in self.targets.get(file).map_or(&[][..], Vec::as_slice) {
+                set.extend(ts.iter().cloned());
+            }
+            *memo = Some((file.to_string(), set));
+        }
+        memo.as_ref().is_some_and(|(_, s)| s.contains(t))
+    }
+}
+
+/// Go `ctag`: the tag a C file means by a typedef name: what the typedefs it can see say, else
+/// what all of the corpus says. `false` when they disagree or name no tag.
+fn ctag(
+    ctags: &HashMap<String, Vec<Key2>>,
+    imported: &ImportedSet<'_>,
+    file: &str,
+    name: &str,
+) -> (String, bool) {
+    let all = ctags.get(name).map_or(&[][..], Vec::as_slice);
+    let vis: Vec<Key2> = all
+        .iter()
+        .filter(|r| r[1] == file || imported.has(file, &r[1]))
+        .cloned()
+        .collect();
+    let recs = if vis.is_empty() { all } else { &vis[..] };
+    let Some(first) = recs.first() else {
+        return (String::new(), false);
+    };
+    if recs.iter().any(|r| r[0].is_empty() || r[0] != first[0]) {
+        return (String::new(), false);
+    }
+    (first[0].clone(), true)
+}
+
+/// Go `cSource`: the extensions of C and C++ source files.
+fn is_c_source(ext: &str) -> bool {
+    matches!(ext, ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm")
+}
+
+/// Go `cHeader`: the extensions of C and C++ headers.
+fn is_c_header(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".h" | ".hh" | ".hpp" | ".hxx" | ".inl" | ".ipp" | ".tcc"
+    )
+}
+
+/// Go `contains` (`resolve.go:1643`): whether `ids` holds `id`.
+pub(crate) fn contains(ids: &[String], id: &str) -> bool {
+    ids.iter().any(|x| x == id)
+}
+
+/// Go `unique`: the only id matching `pred`, or "" if zero or more than one do.
+fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
+    let mut found = "";
+    for id in ids {
+        if pred(id) {
+            if !found.is_empty() {
+                return String::new();
+            }
+            found = id;
+        }
+    }
+    found.to_string()
+}
+
+/// Go `goModDir` (`resolve.go:1667`): the directory of the nearest go.mod above file `f`, or "".
+pub(crate) fn go_mod_dir(go_mods: &BTreeMap<String, String>, f: &str) -> String {
+    let mut dir = path::dir(f);
+    loop {
+        if go_mods.contains_key(&dir) {
+            return dir;
+        }
+        if dir == "." || dir == "/" {
+            return String::new();
+        }
+        dir = path::dir(&dir);
+    }
+}
+
 /// Go `importTargets` (`resolve.go:1686`): the corpus files `im` imports, in order, without the
 /// importing file and without repeats. Go passes nil maps where a caller has no Go data; pass
 /// empty ones (`&Default::default()`). `go_targets` is Go's `goTargets`, a cache the call fills
@@ -66,51 +2013,240 @@ pub(crate) fn import_targets(
     go_mods: &BTreeMap<String, String>,
     go_targets: &mut HashMap<[String; 2], Vec<String>>,
 ) -> Vec<String> {
-    todo!("graphify-rs-ihc.18")
+    let from = im.file.as_str();
+    let mut out: Vec<String> = Vec::new();
+    let add = |out: &mut Vec<String>, t: String| {
+        if !t.is_empty() && t != from && !contains(out, &t) {
+            out.push(t);
+        }
+    };
+    match path::ext(from) {
+        ".py" => {
+            add(&mut out, resolve_py_module(from, &im.spec, corpus));
+            let spec = im.spec.strip_suffix('.').unwrap_or(&im.spec);
+            for name in &im.names {
+                add(
+                    &mut out,
+                    resolve_py_module(from, &format!("{spec}.{name}"), corpus),
+                );
+            }
+        }
+        ".rs" => {
+            if im.names.is_empty() {
+                add(&mut out, resolve_rust_path(from, &im.spec, corpus));
+            }
+            for name in &im.names {
+                add(
+                    &mut out,
+                    resolve_rust_path(from, &format!("{}::{name}", im.spec), corpus),
+                );
+            }
+        }
+        ".go" => {
+            let own = go_mod_dir(go_mods, from);
+            let pkg = go_targets
+                .entry([im.spec.clone(), own.clone()])
+                .or_insert_with(|| {
+                    let mut all = ids(go_pkgs, &im.spec).to_vec();
+                    // Two checkouts of one module: bind inside the importer's own.
+                    let mine = keep(&all, |f| go_mod_dir(go_mods, f) == own);
+                    if !mine.is_empty() {
+                        all = mine;
+                    }
+                    let mut pkg: Vec<String> = Vec::new();
+                    for f in all {
+                        if !f.is_empty() && !contains(&pkg, &f) {
+                            pkg.push(f);
+                        }
+                    }
+                    pkg
+                });
+            if !contains(pkg, from) {
+                return pkg.clone();
+            }
+            for f in pkg.iter() {
+                add(&mut out, f.clone());
+            }
+        }
+        _ => {
+            let mut spec = im.spec.clone();
+            if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
+                spec = format!("./{spec}");
+            }
+            if path::ext(from) == ".rb" && path::ext(&spec) != ".rb" {
+                spec.push_str(".rb");
+            }
+            if let Some(base) = rel_base(&im.file, &spec) {
+                // TypeScript names the output file: `./x.js` is x.ts on disk.
+                if js_like(&im.file) && !corpus.contains(&base) {
+                    let tos: &[&str] = match path::ext(&base) {
+                        ".js" => &[".ts", ".tsx"],
+                        ".jsx" => &[".tsx"],
+                        _ => &[],
+                    };
+                    for to in tos {
+                        let t = format!("{}{to}", no_ext(&base));
+                        if corpus.contains(&t) {
+                            return vec![t];
+                        }
+                    }
+                }
+                let t = resolve_module_path(&base, corpus);
+                if !t.is_empty() {
+                    return vec![t];
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Go `impPart` (`resolve.go:1048`): how many import edges [`resolve_parts`] puts in one part.
-pub(crate) const IMP_PART: usize = 4096;
-
-/// Go `recvTail` (`resolve.go:1198`): the last identifier of a receiver (`a.b` is `b`); a
-/// receiver ending in anything else (`f()`, `a[0]`) has none. Go scans bytes and reads an invalid
-/// UTF-8 byte as U+FFFD, which is no letter or number; a `&str` has none to read.
-pub(crate) fn recv_tail(s: &str) -> &str {
-    todo!("graphify-rs-ihc.18")
+/// Go `jsSelfFallback`: a './x.js' that fell back to the importing file itself, which upstream
+/// drops.
+fn js_self_fallback(im: &Imp, targets: &[String]) -> bool {
+    let ext = path::ext(&im.spec);
+    targets.len() == 1
+        && targets[0] == im.file
+        && (ext == ".js" || ext == ".jsx")
+        && path::ext(&im.file) != ext
 }
 
-/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
-/// the method of that name on `cls`, else on the nearest ancestor reached over resolved inherits
-/// edges. A super call starts at the parents. It returns "" on a tie or when the chain passes a
-/// base outside the corpus. `methods` is keyed `class + "\0" + name`.
-pub(crate) fn self_target(
-    cls: &str,
-    name: &str,
-    super_call: bool,
-    methods: &HashMap<String, Vec<String>>,
-    supers: &HashMap<String, Vec<String>>,
-    open_super: &HashSet<String>,
-) -> String {
-    todo!("graphify-rs-ihc.18")
+/// Go `resolveRustPath`: the corpus file of the deepest module a `crate::`, `self::` or
+/// `super::` path names; any other path is external ("").
+fn resolve_rust_path(from: &str, spec: &str, corpus: &Corpus) -> String {
+    let mut segs: Vec<&str> = spec
+        .strip_suffix("::*")
+        .unwrap_or(spec)
+        .split("::")
+        .collect();
+    let dir = path::dir(from);
+    // Children of mod.rs, lib.rs and main.rs sit beside it; any other file keeps them in a
+    // directory named after itself.
+    let b = path::base(from);
+    let mut own = if b != "mod.rs" && b != "lib.rs" && b != "main.rs" {
+        path::join(&[&dir, b.strip_suffix(".rs").unwrap_or(&b)])
+    } else {
+        dir.clone()
+    };
+    let bases: Vec<String> = match segs[0] {
+        "crate" => {
+            let mut root = dir.clone();
+            loop {
+                if corpus.contains(&path::join(&[&root, "lib.rs"]))
+                    || corpus.contains(&path::join(&[&root, "main.rs"]))
+                {
+                    break;
+                }
+                if root == "." || root == "/" {
+                    return String::new();
+                }
+                root = path::dir(&root);
+            }
+            segs.remove(0);
+            vec![root]
+        }
+        // A crate root that is not lib.rs/main.rs (src/bin/x.rs) also keeps its children
+        // beside it.
+        "self" => {
+            segs.remove(0);
+            vec![own, dir]
+        }
+        "super" => {
+            while segs.first() == Some(&"super") {
+                own = path::dir(&own);
+                segs.remove(0);
+            }
+            vec![own]
+        }
+        _ => return String::new(),
+    };
+    for base in &bases {
+        for n in (1..=segs.len()).rev() {
+            let p = path::join(&[base, &path::join(&segs[..n])]);
+            let file = format!("{p}.rs");
+            if corpus.contains(&file) {
+                return file;
+            }
+            let file = format!("{p}/mod.rs");
+            if corpus.contains(&file) {
+                return file;
+            }
+        }
+    }
+    String::new()
 }
 
-/// Go `goModDir` (`resolve.go:1667`): the directory of the nearest go.mod above file `f`, or "".
-pub(crate) fn go_mod_dir(go_mods: &BTreeMap<String, String>, f: &str) -> String {
-    todo!("graphify-rs-ihc.18")
+/// Go `resolvePyModule`: a dotted Python module to a corpus file. Leading dots walk up from the
+/// importer's directory. An absolute module is probed from the corpus root and from each
+/// ancestor directory that is not itself a package, and binds only when exactly one holds it.
+fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
+    let rel = module.trim_start_matches('.');
+    let dots = module.len() - rel.len();
+    let rel = rel.replace('.', "/");
+    let probe = |dir: &str| -> String {
+        let base = path::join(&[dir, &rel]);
+        let py = format!("{base}.py");
+        if !rel.is_empty() && corpus.contains(&py) {
+            return py;
+        }
+        let init = path::join(&[&base, "__init__.py"]);
+        if corpus.contains(&init) {
+            return init;
+        }
+        String::new()
+    };
+    let mut dir = path::dir(from);
+    if dots > 0 {
+        return probe(&path::join(&[&dir, &"../".repeat(dots - 1)]));
+    }
+    let mut found = probe(".");
+    // Go loops until "."; an absolute path would loop forever at "/" there.
+    while dir != "." && dir != "/" {
+        // A package's siblings are not importable by bare name.
+        if !corpus.contains(&path::join(&[&dir, "__init__.py"])) {
+            let hit = probe(&dir);
+            if !hit.is_empty() {
+                if !found.is_empty() {
+                    return String::new();
+                }
+                found = hit;
+            }
+        }
+        dir = path::dir(&dir);
+    }
+    found
 }
 
-/// Go `resolveMDTarget` (`resolve.go:1356`): the corpus file a markdown link target names (an
-/// `#anchor` dropped; a leading `/` from the corpus root, else from the linking file's
-/// directory; the target as written, then each markdown extension; then the same with the
-/// target `%`-unescaped), or "" for an external, in-page or off-corpus target.
-// graphify-rs-ihc.17: stub named by the markdown_test.go port; filled by graphify-rs-ihc.18
-#[allow(dead_code, unused_variables)]
-pub(crate) fn resolve_md_target(from_file: &str, target: &str, corpus: &Corpus) -> String {
-    todo!("graphify-rs-ihc.18")
+/// Go `relBase`: the corpus path a relative specifier names, before any probing; `None` for a
+/// bare specifier (an external package).
+fn rel_base(from_file: &str, spec: &str) -> Option<String> {
+    // The `@/` alias is the de-facto project-root convention in Next.js/Vite/modern-TS repos.
+    if let Some(s) = spec.strip_prefix("@/") {
+        return Some(path::clean(s));
+    }
+    if !spec.starts_with('.') && !spec.starts_with('/') {
+        return None;
+    }
+    Some(path::clean(&path::join(&[&path::dir(from_file), spec])))
 }
 
 /// Go `resolveModulePath` (`resolve.go:1877`): the corpus file a JS/TS module path names (the
 /// path itself, then the extensions, then a directory index), or "" when nothing matches.
 pub(crate) fn resolve_module_path(base: &str, corpus: &Corpus) -> String {
-    todo!("graphify-rs-ihc.18")
+    if corpus.contains(base) {
+        return base.to_string();
+    }
+    for ext in JS_RESOLVE_EXTS {
+        let t = format!("{base}{ext}");
+        if corpus.contains(&t) {
+            return t;
+        }
+    }
+    for ext in JS_RESOLVE_EXTS {
+        let t = format!("{base}/index{ext}");
+        if corpus.contains(&t) {
+            return t;
+        }
+    }
+    String::new()
 }

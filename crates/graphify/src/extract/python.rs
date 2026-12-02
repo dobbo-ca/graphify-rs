@@ -764,7 +764,7 @@ fn py_module_stem(module: Node<'_>, src: &[u8]) -> String {
 }
 
 /// Go `pySpecStem`.
-fn py_spec_stem(spec: &str) -> String {
+pub(crate) fn py_spec_stem(spec: &str) -> String {
     let text = spec.trim_matches('.');
     match text.rfind('.') {
         Some(i) => text[i + 1..].to_string(),

@@ -51,7 +51,6 @@ fn test_parse_build_args_semantic() {
 // deterministic-core invariant the semantic stage must never disturb).
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_off_is_deterministic() {
     let root = TempDir::new();
     write_tree(

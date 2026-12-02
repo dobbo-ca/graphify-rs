@@ -48,7 +48,6 @@ pub(super) fn has_edge(ext: &Extraction, src: &str, relation: &str, tgt: &str) -
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // csharp test (ihc.28): needs resolve
 fn test_extract_c_sharp() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("csharpproj");

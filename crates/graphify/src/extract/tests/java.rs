@@ -7,7 +7,6 @@ use crate::extract::resolve;
 use crate::testutil::testdata;
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_java() {
     crate::extract::kinds::register_kinds();
     let root = testdata().join("extract").join("javaproj");

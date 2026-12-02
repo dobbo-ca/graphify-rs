@@ -51,7 +51,6 @@ fn refs_from(ext: &Extraction, src: &str) -> usize {
 // siblings.
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_markdown() {
     let root = testdata().join("extract").join("mdproj");
     let fs = files(&[
@@ -210,7 +209,6 @@ fn test_split_frontmatter() {
 // off-corpus targets.
 // nogrammar test (ihc.17): needs resolve (resolveMDTarget is resolve.go:1356)
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_md_target() {
     let corpus: Corpus = ["index.md", "tables/orders.md", "a%20b.md", "c d.md"]
         .iter()
@@ -265,7 +263,6 @@ fn test_resolve_md_target() {
 // unresolved backtick symbol do not.
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_markdown_headings_refs() {
     let doc = concat!(
         "# Top\n\n",
@@ -336,7 +333,6 @@ fn test_extract_markdown_headings_refs() {
 // noise token with no matching definition both drop.
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_backtick_code_symbol() {
     let doc = "# Doc\n\nUses `UniqueSymbolXyz`, `Dupe` and `true` inline.\n";
     let r = extract_markdown("notes.md", doc.as_bytes());
@@ -377,7 +373,6 @@ fn test_resolve_backtick_code_symbol() {
 // (so `time.sleep` never binds to a repo's own `sleep`).
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_resolve_qualified_code_symbol() {
     let doc = "# Doc\n\nSee `pkg.Widget`, `Widget::render`, `time.sleep` and `other.Widget`.\n";
     let r = extract_markdown("notes.md", doc.as_bytes());
@@ -433,7 +428,6 @@ fn test_resolve_qualified_code_symbol() {
 // link targets plus the escaped-pipe wikilink alias used inside tables.
 // nogrammar test (ihc.17): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_markdown_spaced_and_escaped_links() {
     for doc in [
         "[a](<My Note.md>)\n",

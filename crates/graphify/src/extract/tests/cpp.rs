@@ -8,7 +8,6 @@ use crate::extract::{file_from_bytes, resolve};
 use crate::testutil::testdata;
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_cpp() {
     crate::extract::kinds::register_kinds();
     let root = testdata().join("extract").join("cppproj");

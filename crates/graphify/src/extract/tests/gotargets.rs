@@ -11,7 +11,6 @@ use crate::testutil::Rng;
 // gave: a file importing its own package, two checkouts of one module, and
 // repeated files included.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_go_import_targets_match_per_import_filter() {
     let mut rng = Rng::new(3);
     for round in 0..300 {

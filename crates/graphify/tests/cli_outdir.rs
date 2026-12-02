@@ -52,7 +52,6 @@ fn test_out_dir_honours_env() {
 // a stray second one rooted at the cwd.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_from_subdir_updates_repo_graph() {
     let dir = TempDir::new();
     dir.write("a.go", "package a\n\nfunc Alpha() {}\n");
@@ -73,7 +72,6 @@ fn test_update_from_subdir_updates_repo_graph() {
 // redirecting the scan (and clobbering) that unrelated tree.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_scan_root_ignores_foreign_marker() {
     let dir = TempDir::new();
     let victim = TempDir::new();
@@ -100,7 +98,6 @@ fn test_scan_root_ignores_foreign_marker() {
 // graph with a subtree-only one.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_build_from_subdir_keeps_subdir_out() {
     let dir = TempDir::new();
     dir.write("a.go", "package a\n\nfunc Alpha() {}\n");
@@ -124,7 +121,6 @@ fn test_build_from_subdir_keeps_subdir_out() {
 // subdir one.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_explicit_subdir_redirects_to_root() {
     for env_on in [false, true] {
         let dir = TempDir::new();
@@ -164,7 +160,6 @@ fn test_update_explicit_subdir_redirects_to_root() {
 // `update .` never widens to the parent of GRAPHIFY_OUT when no trusted marker exists.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_dot_with_sibling_out_keeps_root() {
     for marker in ["", "."] {
         let base = TempDir::new();
@@ -192,7 +187,6 @@ fn test_update_dot_with_sibling_out_keeps_root() {
 // the work tree.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_scan_root_stays_inside_git_work_tree() {
     for explicit in [false, true] {
         let base = TempDir::new();
@@ -229,7 +223,6 @@ fn test_scan_root_stays_inside_git_work_tree() {
 // no stray sub/graphify-out.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_watch_tick_idle_after_redirect() {
     let dir = TempDir::new();
     dir.write("sub/a.go", "package a\n\nfunc Alpha() {}\n");

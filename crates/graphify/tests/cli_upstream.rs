@@ -84,7 +84,6 @@ fn test_cargo_flag_without_a_manifest_still_writes_the_graph() {
 
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cargo_flag_with_a_manifest_still_adds_crate_nodes() {
     let repo = TempDir::new();
     repo.write("app.py", "def hello():\n    return 1\n");
@@ -155,7 +154,6 @@ fn test_export_unknown_format_fails() {
 // pins Go v0.12.0 (every node has `"community": null`); upstream 0.9.107 omits the key -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_no_cluster_writes_raw_graph() {
     let dir = TempDir::new();
     dir.write("sample.py", "def f():\n    return 1\n");
@@ -188,7 +186,6 @@ fn corpus(root: &Path) {
 // 4 scanned files` -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cli_update_re_extracts_only_changed_files() {
     let tmp = TempDir::new();
     let root = tmp.join("tree");
@@ -223,7 +220,6 @@ fn test_cli_update_re_extracts_only_changed_files() {
 // `Incremental:` line -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cli_update_force_keeps_the_full_path() {
     let tmp = TempDir::new();
     let root = tmp.join("tree");
@@ -244,7 +240,6 @@ fn test_cli_update_force_keeps_the_full_path() {
 // rebuild.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_no_cluster_first_build_matches_a_rebuild() {
     let tmp = TempDir::new();
     let root = tmp.join("alice_home/proj");
