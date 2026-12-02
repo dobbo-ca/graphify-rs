@@ -227,7 +227,6 @@ module "this" {
 "#;
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_chain_resolved() {
     kinds::register_kinds();
     let root = br#"
@@ -253,7 +252,6 @@ module "label" {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_chain_partial_stop() {
     kinds::register_kinds();
     let root = br#"
@@ -283,7 +281,6 @@ module "label" {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_inherit_partial_parent() {
     kinds::register_kinds();
     let src = br#"
@@ -313,7 +310,6 @@ module "this" {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_inherit_exact_parent() {
     kinds::register_kinds();
     let src = br#"
@@ -338,7 +334,6 @@ module "this" {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_wrapper_context_child() {
     kinds::register_kinds();
     let root = br#"
@@ -378,7 +373,6 @@ module "this" {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_null_label_fixture() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("tf").join("label");

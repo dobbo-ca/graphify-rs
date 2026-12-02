@@ -168,7 +168,6 @@ fn test_kotlin_call_to_an_overloaded_java_method_resolves() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_kotlin_call_to_an_overloaded_kotlin_object_method_resolves() {
     let edges = calls(&[
         ("util/Settings.kt", SETTINGS_KT),
@@ -248,7 +247,6 @@ fn test_an_in_repo_base_that_extends_an_external_class_still_taints_its_children
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_a_top_level_function_is_still_called_from_a_class_with_an_external_base() {
     let edges = calls(&[
         ("util/Top.kt", "package util\nfun topHelper() {}\n"),
@@ -264,7 +262,6 @@ fn test_a_top_level_function_is_still_called_from_a_class_with_an_external_base(
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // kotlin test (ihc.37): needs resolve
 fn test_a_member_imported_by_name_survives_an_external_base_in_kotlin() {
     let edges = calls(&[
         ("util/Settings.kt", SETTINGS_KT),

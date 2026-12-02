@@ -6,7 +6,6 @@ use crate::idutil::make_id;
 use crate::testutil::testdata;
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_python() {
     crate::extract::kinds::register_kinds();
     let root = testdata().join("extract").join("pyproj");
@@ -260,7 +259,6 @@ const NO_GATE: &[(&str, &str)] = &[
 // A member call on a plainly imported external module is a call to the module
 // node, unless the receiver could name anything else.
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_python_external_module_calls() {
     crate::extract::kinds::register_kinds();
     let c = |src: &'static str, tgt: &'static str| [src, "calls", tgt];

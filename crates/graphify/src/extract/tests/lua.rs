@@ -15,7 +15,6 @@ use crate::testutil::testdata;
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_lua() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("luaproj");
@@ -154,7 +153,6 @@ fn assert_external_imports(srcs: &[(&str, &str)], modules: &[&str]) {
 // pins Go v0.12.0 (external node `config.lazy`, no module-path resolution); upstream 0.9.107 emits an imports edge to the `config.lazy.lua` file node -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_bare_require_emits_import_edge() {
     assert_external_imports(
         &[
@@ -168,7 +166,6 @@ fn test_lua_bare_require_emits_import_edge() {
 // pins Go v0.12.0 (external node `config.lazy`, no module-path resolution); upstream 0.9.107 emits an imports edge to the `config.lazy.lua` file node -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_assigned_require_still_emits_import_edge() {
     assert_external_imports(
         &[
@@ -182,7 +179,6 @@ fn test_lua_assigned_require_still_emits_import_edge() {
 // pins Go v0.12.0 (external nodes `config.options` and `config.keymaps`, no module-path resolution); upstream 0.9.107 emits imports edges to the two file nodes -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_multiple_bare_requires_each_emit_an_import_edge() {
     assert_external_imports(
         &[
@@ -200,7 +196,6 @@ fn test_lua_multiple_bare_requires_each_emit_an_import_edge() {
 // pins Go v0.12.0 (external node `config.lazy`: the spec is never mapped to `lua/config/lazy.lua`); upstream 0.9.107 emits an imports edge to the `lua/config/lazy.lua` file node -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_bare_require_resolves_lua_directory_layout() {
     let srcs = [
         ("init.lua", "require(\"config.lazy\")\n"),
@@ -216,7 +211,6 @@ fn test_lua_bare_require_resolves_lua_directory_layout() {
 // pins Go v0.12.0 (external node `config.lazy`, no module-path resolution); upstream 0.9.107 emits an imports edge to the `config.lazy.lua` file node -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_bare_require_without_parens_single_quotes() {
     assert_external_imports(
         &[
@@ -230,7 +224,6 @@ fn test_lua_bare_require_without_parens_single_quotes() {
 // pins Go v0.12.0 (`foo.require("mod")` and `bar:require("mod")` are imports of `mod`: the callee name `require` is all it checks); upstream 0.9.107 emits no import -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_method_style_require_is_not_an_import() {
     assert_external_imports(
         &[
@@ -244,7 +237,6 @@ fn test_lua_method_style_require_is_not_an_import() {
 // pins Go v0.12.0 (external node `config.lazy`, no module-path resolution); upstream 0.9.107 emits an imports edge to the `config.lazy.lua` file node -> P3
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_bare_require_without_parens_double_quotes() {
     assert_external_imports(
         &[
@@ -259,7 +251,6 @@ fn test_lua_bare_require_without_parens_double_quotes() {
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_self_colon_call_resolves_to_sibling_method() {
     let ext = run(&[(
         "animal.lua",
@@ -280,7 +271,6 @@ fn test_lua_self_colon_call_resolves_to_sibling_method() {
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_self_colon_call_resolves_dot_defined_sibling() {
     let ext = run(&[(
         "animal.lua",
@@ -301,7 +291,6 @@ fn test_lua_self_colon_call_resolves_dot_defined_sibling() {
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_self_colon_call_does_not_bind_to_unrelated_bare_function() {
     let ext = run(&[(
         "animal.lua",
@@ -321,7 +310,6 @@ fn test_lua_self_colon_call_does_not_bind_to_unrelated_bare_function() {
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_colon_call_on_unknown_receiver_is_fail_closed() {
     let ext = run(&[(
         "animal.lua",
@@ -342,7 +330,6 @@ fn test_lua_colon_call_on_unknown_receiver_is_fail_closed() {
 
 // lua test (ihc.39): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lua_dot_and_plain_calls_still_resolve() {
     let ext = run(&[(
         "mod.lua",

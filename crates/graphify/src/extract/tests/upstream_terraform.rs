@@ -173,7 +173,6 @@ fn test_meta_heads_not_emitted() {
 // directory; directory-scoped IDs must let the edge resolve at build time. Go has no
 // `build_from_json` here: the merge is `Resolve`, which joins the per-file nodes and edges.
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // hcl test (ihc.31): needs resolve
 fn test_cross_file_references_resolve_after_merge() {
     let defn = "resource \"azurerm_resource_group\" \"main\" { name = \"rg\" }\n";
     let user = r#"resource "azurerm_network_interface" "nic" {

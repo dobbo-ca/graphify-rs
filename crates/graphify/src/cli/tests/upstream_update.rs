@@ -151,7 +151,6 @@ fn add_caller_of_fa(root: &Path) {
 // spy saw no batch -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_unchanged_copied_checkout_re_extracts_nothing() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -165,7 +164,6 @@ fn test_unchanged_copied_checkout_re_extracts_nothing() {
 // batch of a.py and uses.py -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_only_changed_files_are_re_extracted() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -187,7 +185,6 @@ fn test_only_changed_files_are_re_extracted() {
 // spy saw no batch -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_mtime_bump_with_identical_content_is_not_re_extracted() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -204,7 +201,6 @@ fn test_mtime_bump_with_identical_content_is_not_re_extracted() {
 // batch of new.py -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_added_file_is_re_extracted_and_deleted_file_drops_its_nodes() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -225,7 +221,6 @@ fn test_added_file_is_re_extracted_and_deleted_file_drops_its_nodes() {
 // `incremental=True, force=True` run takes the full path -> P3
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_force_keeps_the_full_path() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -235,7 +230,6 @@ fn test_force_keeps_the_full_path() {
 
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_incremental_second_run_matches_a_full_rebuild() {
     let edit = |root: &Path| {
         write_tree(
@@ -266,7 +260,6 @@ fn test_incremental_second_run_matches_a_full_rebuild() {
 
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cross_file_call_edge_survives_an_incremental_update() {
     let tmp = TempDir::new();
     let root = built(&tmp);
@@ -284,7 +277,6 @@ fn test_cross_file_call_edge_survives_an_incremental_update() {
 
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_cross_file_call_edge_survives_a_copied_checkout() {
     // graphify-out/.graphify_root of the copy still names the original tree.
     let tmp = TempDir::new();
@@ -306,7 +298,6 @@ fn test_cross_file_call_edge_survives_a_copied_checkout() {
 // with and without a changed source (its two parameters).
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_update_recreates_missing_graph_with_all_sources() {
     for change_one_source in [false, true] {
         let tmp = TempDir::new();

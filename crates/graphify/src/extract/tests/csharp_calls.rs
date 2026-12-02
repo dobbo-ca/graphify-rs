@@ -1794,7 +1794,6 @@ const ODD_TYPES: [&str; 15] = [
 ];
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"] // csharp test (ihc.28): needs resolve
 fn test_c_sharp_odd_type_spellings() {
     for (i, typ) in ODD_TYPES.iter().enumerate() {
         let src = format!(

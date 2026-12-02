@@ -20,7 +20,6 @@ fn extract_proj(proj: &str, files: &[&str]) -> Extraction {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_c() {
     let ext = extract_proj("cproj", &["util/math.c", "web/server.c"]);
 

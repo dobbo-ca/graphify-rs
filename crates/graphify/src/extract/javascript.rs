@@ -82,7 +82,7 @@ static JS_NEW_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 });
 
 /// Go `jsNewRecv`: marks the call of a `new X()`, which binds only with import evidence.
-const JS_NEW_RECV: &str = "\x00new";
+pub(crate) const JS_NEW_RECV: &str = "\x00new";
 
 /// Go `jsRationalePrefixes`: the leading comment tokens that mark an explanatory comment worth
 /// capturing as a rationale node (mirrors upstream `_JS_RATIONALE_PREFIXES`; covers `//` line

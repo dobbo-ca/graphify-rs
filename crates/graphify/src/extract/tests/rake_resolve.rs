@@ -24,7 +24,6 @@ fn resolve_files(root: &TempDir, files: &[&str]) -> Extraction {
 // (#1784). Mirrors the ruby cross-file boot()->add() shape in ruby_test.go.
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_rake_cross_resolves_to_rb() {
     let root = TempDir::new();
     root.write("lib/helpers.rb", b"def add(a, b)\n  a + b\nend\n");

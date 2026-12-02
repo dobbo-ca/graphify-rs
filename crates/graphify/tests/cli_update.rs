@@ -13,7 +13,6 @@ use common::{TempDir, ok_in, read, s};
 #[cfg(unix)]
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_report_title_matches_between_build_and_update() {
     let holder = TempDir::new();
     let dir = holder.join("d");
@@ -69,7 +68,6 @@ fn test_report_title_matches_between_build_and_update() {
 // holds the result of a version without C), the env var makes update re-parse and restore C.
 #[test]
 // cli test (ihc.20): needs resolve
-#[ignore = "graphify-rs-ihc.18"]
 fn test_force_bypasses_cache_env() {
     use graphify::cache;
     let root = TempDir::new();

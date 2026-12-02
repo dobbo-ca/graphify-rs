@@ -15,7 +15,6 @@ use crate::testutil::testdata;
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_ruby() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("rubyproj");
@@ -164,7 +163,6 @@ fn assert_one_inferred_call(ext: &Extraction, owner: &str) {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_self_send_in_a_class_is_a_call() {
     let ext = run(&[(
         "w.rb",
@@ -179,7 +177,6 @@ fn test_bare_self_send_in_a_class_is_a_call() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_bare_call_between_module_methods_is_a_call() {
     // The whole module layer used to be a set of leaves with no internal edges.
     let ext = run(&[(
@@ -200,7 +197,6 @@ fn test_bare_call_between_module_methods_is_a_call() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_local_variable_read_is_not_a_call() {
     // `build` is assigned first, so the later bare `build` is a variable read,
     // not a send — even though a method named `build` exists. No edge.
@@ -213,7 +209,6 @@ fn test_a_local_variable_read_is_not_a_call() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_parameter_read_is_not_a_call() {
     // A parameter named like a method shadows it; the bare read is the parameter.
     let ext = run(&[(
@@ -225,7 +220,6 @@ fn test_a_parameter_read_is_not_a_call() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_block_parameter_read_is_not_a_call() {
     // `item` is a block parameter inside the method, not a send.
     let ext = run(&[(
@@ -238,7 +232,6 @@ fn test_a_block_parameter_read_is_not_a_call() {
 // pins Go v0.12.0 (Resolve keeps one calls edge per call site: two); upstream 0.9.107 emits one -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_self_send_and_bare_send_do_not_duplicate_an_edge() {
     let ext = run(&[(
         "s.rb",
@@ -261,7 +254,6 @@ const MAIN_TYPED_RB: &str = "def process_all\n  worker = Child.new\n  worker.run
 // pins Go v0.12.0 (holds because Go types no receiver: `worker.run` binds to nothing; the method is `Parent.run()`, a contains edge); upstream 0.9.107 emits `method` and withholds the edge only for an unsafe file -> P3 B28
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_typed_member_call_stays_unresolved_when_any_ruby_file_is_unsafe() {
     let ext = run(&[
         ("child.rb", CHILD_RB),
@@ -279,7 +271,6 @@ fn test_typed_member_call_stays_unresolved_when_any_ruby_file_is_unsafe() {
 // pins Go v0.12.0 (holds because Go types no receiver: `worker.run` binds to nothing; the method is `Parent.run()`, a contains edge); upstream 0.9.107 emits `method` and withholds the edge only for an external owner alias -> P3 B28
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_typed_member_call_stays_unresolved_with_external_owner_alias() {
     let ext = run(&[
         ("child.rb", CHILD_RB),
@@ -301,7 +292,6 @@ fn test_typed_member_call_stays_unresolved_with_external_owner_alias() {
 // pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 refuses a receiver of unknown type and resolves a known one -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_no_false_positive_when_type_unknown() {
     // A member call on a receiver with no known type must NOT be resolved.
     let ext = run(&[
@@ -345,7 +335,6 @@ fn test_plain_module_gets_a_node_with_methods() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_constant_receiver_module_function_call_resolves() {
     // #1634 + #1640: `TaxCalculator.rate_for` resolves across files to a module_function.
     let ext = run(&[
@@ -373,7 +362,6 @@ fn test_constant_receiver_module_function_call_resolves() {
 // pins Go v0.12.0 (holds because Go extracts no `def self.call` and no class nested in a module); upstream 0.9.107 refuses an ambiguous receiver -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_ambiguous_constant_receiver_emits_no_edge() {
     let ext = run(&[
         (
@@ -399,7 +387,6 @@ fn test_ambiguous_constant_receiver_emits_no_edge() {
 // pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 emits none for `extend self` either -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extend_self_and_nonconstant_args_emit_no_mixin() {
     // `extend self` and `include some_var` are not constant module references.
     let ext = run(&[("m.rb", "module M\n  extend self\n  def go; end\nend\n")]);
@@ -411,7 +398,6 @@ fn test_extend_self_and_nonconstant_args_emit_no_mixin() {
 // pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 emits none for an undefined module either -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_include_of_undefined_or_ambiguous_module_emits_no_edge() {
     // Undefined module (no node) -> no edge.
     let ext = run(&[("x.rb", "class X\n  include NotDefinedAnywhere\nend\n")]);
@@ -425,7 +411,6 @@ fn test_include_of_undefined_or_ambiguous_module_emits_no_edge() {
 // pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 refuses `extend ActiveSupport::Concern` for a local `Concern` -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_qualified_external_mixin_does_not_bind_to_local() {
     let ext = run(&[
         (
@@ -469,7 +454,6 @@ fn test_ruby_suffixed_toplevel_functions_extraction() {
 // pins Go v0.12.0 (holds because Go has no nested class and no `def self.call`: no `Thing::Base` node); upstream 0.9.107 refuses a framework-qualified receiver for a local `Base` -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_framework_qualified_receiver_does_not_bind_same_named_local_class() {
     let ext = run(&[
         (
@@ -493,7 +477,6 @@ fn test_framework_qualified_receiver_does_not_bind_same_named_local_class() {
 // pins Go v0.12.0 (INFERRED, bound by the unique name `helper`); upstream 0.9.107 emits EXTRACTED 1.0 through the ancestry -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_instance_call_walks_unique_ancestry() {
     let ext = run(&[
         ("base.rb", "class Base < Grand\nend\n"),
@@ -508,7 +491,6 @@ fn test_inherited_instance_call_walks_unique_ancestry() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stays_inferred_for_dynamic_superclass_constant_write() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :stale; end\nend\n"),
@@ -522,7 +504,6 @@ fn test_inherited_call_stays_inferred_for_dynamic_superclass_constant_write() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stays_inferred_for_multiple_constant_write() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :stale; end\nend\n"),
@@ -536,7 +517,6 @@ fn test_inherited_call_stays_inferred_for_multiple_constant_write() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stays_inferred_for_external_owner_eval() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :base; end\nend\n"),
@@ -552,7 +532,6 @@ fn test_inherited_call_stays_inferred_for_external_owner_eval() {
 // pins Go v0.12.0 (two `helper` definitions in one directory bind to nothing); upstream 0.9.107 stops at the nearer ambiguous method and emits no EXTRACTED edge -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stops_at_ambiguous_nearer_method() {
     let ext = run(&[
         (
@@ -575,7 +554,6 @@ fn test_inherited_call_stops_at_ambiguous_nearer_method() {
 // pins Go v0.12.0 (holds because Go extracts no `def self.call`: there is no `Child.call()` node); upstream 0.9.107 does not cross the method kind -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_does_not_cross_method_kind() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :instance; end\nend\n"),
@@ -590,7 +568,6 @@ fn test_inherited_call_does_not_cross_method_kind() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stays_inferred_across_lookup_barrier() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :base; end\nend\n"),
@@ -604,7 +581,6 @@ fn test_inherited_call_stays_inferred_across_lookup_barrier() {
 
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_call_stays_inferred_for_reopened_class() {
     let ext = run(&[
         ("base.rb", "class Base\n  def helper; :base; end\nend\n"),
@@ -620,7 +596,6 @@ fn test_inherited_call_stays_inferred_for_reopened_class() {
 // pins Go v0.12.0 (holds because Go extracts no `def self.call` and no `def Child.helper`: there is no `Child.call()` node); upstream 0.9.107 emits no EXTRACTED edge for an external owner -> P3
 // ruby test (ihc.33): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_inherited_singleton_call_stays_inferred_for_external_owner() {
     let ext = run(&[
         (

@@ -13,7 +13,6 @@ use crate::testutil::testdata;
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_extract_php() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("phpproj");
@@ -84,7 +83,6 @@ fn test_extract_php() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_language_constructs_not_calls() {
     kinds::register_kinds();
     let src = "<?php\n\
@@ -206,7 +204,6 @@ fn members(ext: &Extraction, class: &str) -> BTreeSet<String> {
 // pins Go v0.12.0 (the call is attributed to the enclosing method `Service.run()`; no closure node); upstream 0.9.107 attributes it to the `{closure#1}()` node -> P3 B45
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_method_scope_closure_call_attributes_to_closure_not_method() {
     let ext = run(&[(
         "svc.php",
@@ -243,7 +240,6 @@ fn refs(body: &str) -> BTreeSet<(String, String)> {
 // pins Go v0.12.0 (relation references, from the property type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_property_default_scope_member_is_referenced() {
     let got = refs("class Settings {\n    private Role $fallback = Role::Viewer;\n}\n");
     assert!(
@@ -255,7 +251,6 @@ fn test_property_default_scope_member_is_referenced() {
 // pins Go v0.12.0 (relation references, from the promoted parameter type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_promoted_constructor_parameter_default_is_referenced() {
     let got = refs(
         "class Guard {\n    public function __construct(private Role $default = Role::Viewer) {}\n}\n",
@@ -269,7 +264,6 @@ fn test_promoted_constructor_parameter_default_is_referenced() {
 // pins Go v0.12.0 (relation references, from the return type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` in the body -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_method_body_reference_still_works() {
     let got = refs("class Check {\n    public function pick(): Role { return Role::Viewer; }\n}\n");
     assert!(
@@ -282,7 +276,6 @@ fn test_method_body_reference_still_works() {
 // pins Go v0.12.0 (holds only because Go has no references_constant relation); upstream 0.9.107 emits none for `self::`, `static::` and `parent::` either -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_self_static_parent_scope_emits_no_spurious_edge() {
     let src = "<?php\nnamespace App;\nclass Base { const SEED = 1; }\n\
                class C extends Base {\n\
@@ -299,7 +292,6 @@ fn test_self_static_parent_scope_emits_no_spurious_edge() {
 // pins Go v0.12.0 (relation references, from the property type `Role`); upstream 0.9.107 emits references_constant from the `\App\Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_qualified_scope_resolves_to_local_class() {
     let got = refs("class S {\n    private Role $f = \\App\\Role::Viewer;\n}\n");
     assert!(
@@ -336,7 +328,6 @@ const BAG: &str = "<?php\n\
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_construct_in_another_file_does_not_bind_to_user_method() {
     let ext = run(&[
         ("Bag.php", BAG),
@@ -372,7 +363,6 @@ fn test_construct_in_another_file_does_not_bind_to_user_method() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_user_method_node_survives_the_filter() {
     let ext = run(&[("Bag.php", BAG)]);
     let labels = label_set(&ext);
@@ -384,7 +374,6 @@ fn test_user_method_node_survives_the_filter() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_construct_does_not_bind_in_file() {
     let ext = run(&[(
         "Bag.php",
@@ -430,7 +419,6 @@ fn test_construct_does_not_bind_in_file() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_construct_is_matched_case_insensitively() {
     let ext = run(&[
         ("Bag.php", BAG),
@@ -460,7 +448,6 @@ fn test_construct_is_matched_case_insensitively() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_calls_inside_construct_arguments_still_resolve() {
     let ext = run(&[(
         "Repo.php",
@@ -494,7 +481,6 @@ fn test_calls_inside_construct_arguments_still_resolve() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_non_construct_function_call_still_resolves() {
     let ext = run(&[
         (
@@ -546,7 +532,6 @@ const CONSTRUCT_CASES: [(&str, &str); 6] = [
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_construct_named_methods_keep_only_real_member_calls() {
     for (name, statement) in CONSTRUCT_CASES {
         let bag = format!(
@@ -578,7 +563,6 @@ fn test_construct_named_methods_keep_only_real_member_calls() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_builtin_named_self_call_does_not_bind_to_another_class() {
     let ext = run(&[(
         "Bag.php",
@@ -593,7 +577,6 @@ fn test_builtin_named_self_call_does_not_bind_to_another_class() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_builtin_named_self_call_does_not_bind_to_a_free_function() {
     let ext = run(&[(
         "Bag.php",
@@ -608,7 +591,6 @@ fn test_builtin_named_self_call_does_not_bind_to_a_free_function() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_builtin_named_this_call_without_a_class_owner_stays_unresolved() {
     let ext = run(&[(
         "Bag.php",
@@ -640,7 +622,6 @@ const CLASS_B: &str = "<?php\n\
 // pins Go v0.12.0 (`_x` and `x` are one node `B._x()`, the first declared); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_both_methods_are_nodes_with_distinct_ids() {
     let ext = run(&[("b.php", CLASS_B)]);
     assert_eq!(
@@ -652,7 +633,6 @@ fn test_both_methods_are_nodes_with_distinct_ids() {
 // pins Go v0.12.0 (`_x` and `x` are one node `B._x()`; its call to itself is dropped); upstream 0.9.107 emits `.x()` -> `._x()` -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_calls_bind_to_the_right_method_and_no_self_loop() {
     let ext = run(&[("b.php", CLASS_B)]);
     let calls = pairs(&ext, "calls");
@@ -669,7 +649,6 @@ const USE_SRCS: [&str; 2] = [
 // pins Go v0.12.0 (the call binds to the merged node `B._x()`, by the receiver name `b` matching the file `b.php`); upstream 0.9.107 emits `outside()` -> `.x()` only -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_external_call_binds_to_the_public_method() {
     for use_src in USE_SRCS {
         let ext = run(&[("b.php", CLASS_B), ("use.php", use_src)]);
@@ -684,7 +663,6 @@ fn test_external_call_binds_to_the_public_method() {
 // pins Go v0.12.0 (the first declaration names the merged node, so the two orders differ); upstream 0.9.107 emits the same two nodes in either order -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_order_does_not_matter() {
     let a = members(
         &run(&[(
@@ -707,7 +685,6 @@ fn test_order_does_not_matter() {
 // pins Go v0.12.0 (`_x` and `x` are one node `T._x()`); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_trait_with_the_same_pattern() {
     let ext = run(&[(
         "t.php",
@@ -735,7 +712,6 @@ const BODY_SRCS: [&str; 3] = [
 // pins Go v0.12.0 (`_x` and `x` are one node `I._x()`); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_interface_enum_and_abstract_bodies() {
     for src in BODY_SRCS {
         let ext = run(&[("i.php", src)]);
@@ -750,7 +726,6 @@ fn test_interface_enum_and_abstract_bodies() {
 // pins Go v0.12.0 (`_run` and `Run` are one node `K._run()`: ids fold case; a call by either name binds to it); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_method_names_are_case_insensitive() {
     let ext = run(&[(
         "k.php",
@@ -775,7 +750,6 @@ fn test_method_names_are_case_insensitive() {
 // pins Go v0.12.0 (holds only because Go records no `new` expression); upstream 0.9.107 emits a calls edge to the constructed class -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_dynamic_and_self_construction_produce_no_junk() {
     let ext = run(&[(
         "Caller.php",
@@ -797,7 +771,6 @@ fn test_dynamic_and_self_construction_produce_no_junk() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_static_call_resolves_to_the_actual_method_not_the_class() {
     let ext = run(&[
         (
@@ -831,7 +804,6 @@ fn greet_edge(ext: &Extraction) -> bool {
 // pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 also resolves a typed receiver and refuses the untyped one -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_an_untyped_parameter_resolves_to_nothing() {
     let ext = run(&[
         ("Greeter.php", GREETER),
@@ -847,7 +819,6 @@ fn test_an_untyped_parameter_resolves_to_nothing() {
 // pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 resolves a single declared type and refuses a union -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_union_typed_receiver_resolves_to_nothing() {
     let ext = run(&[
         ("Greeter.php", GREETER),
@@ -867,7 +838,6 @@ fn test_a_union_typed_receiver_resolves_to_nothing() {
 // pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 types the first link of a chain and refuses a longer one -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_longer_chain_resolves_to_nothing() {
     let ext = run(&[
         ("Greeter.php", GREETER),
@@ -883,7 +853,6 @@ fn test_a_longer_chain_resolves_to_nothing() {
 // pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 refuses to guess between two classes of one name -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_two_classes_of_the_same_name_resolve_to_neither() {
     let ext = run(&[
         ("a/Greeter.php", GREETER),
@@ -900,7 +869,6 @@ fn test_two_classes_of_the_same_name_resolve_to_neither() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_a_static_call_keeps_its_own_path() {
     let ext = run(&[
         (
@@ -926,7 +894,6 @@ const HELPER: &str = "<?php\nnamespace App;\nclass Helper {\n\
 // pins Go v0.12.0 (INFERRED, confidence_score 0.0); upstream 0.9.107 emits EXTRACTED 1.0 -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_same_namespace_static_call_is_extracted_not_inferred() {
     let ext = run(&[
         ("Helper.php", HELPER),
@@ -945,7 +912,6 @@ fn test_same_namespace_static_call_is_extracted_not_inferred() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_self_and_static_scope_resolve_to_enclosing_class() {
     let ext = run(&[
         (
@@ -975,7 +941,6 @@ fn test_self_and_static_scope_resolve_to_enclosing_class() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_self_scope_does_not_resolve_to_other_class() {
     let ext = run(&[
         (
@@ -995,7 +960,6 @@ fn test_self_scope_does_not_resolve_to_other_class() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_parent_scope_resolves_through_inheritance() {
     let ext = run(&[
         (
@@ -1014,7 +978,6 @@ fn test_parent_scope_resolves_through_inheritance() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_dynamic_scope_produces_no_phantom_edge() {
     let ext = run(&[(
         "Caller.php",
@@ -1029,7 +992,6 @@ fn test_dynamic_scope_produces_no_phantom_edge() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_lowercase_class_name_still_resolves() {
     let ext = run(&[
         (
@@ -1051,7 +1013,6 @@ fn test_lowercase_class_name_still_resolves() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_fully_qualified_scope_resolves_by_last_segment() {
     let ext = run(&[
         ("Helper.php", HELPER),
@@ -1095,7 +1056,6 @@ fn edges_from<'a>(ext: &'a Extraction, src: &str, relation: &str) -> Vec<&'a Edg
 // pins Go v0.12.0 (inherits binds the one internal `Page` by name; the `use Filament\Pages\Page` is not read); upstream 0.9.107 emits an external stub `Filament\Pages\Page` -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
     let ext = run(&[
         (
@@ -1136,7 +1096,6 @@ fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
 // Go binds the `Page` of the importing file's directory, not the one the `use` names.
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_ambiguous_base_disambiguated_by_use() {
     let ext = run(&[
         (
@@ -1163,7 +1122,6 @@ fn test_php_ambiguous_base_disambiguated_by_use() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_aliased_import_edge_shares_target_with_plain_import() {
     let ext = run(&[
         (
@@ -1192,7 +1150,6 @@ fn test_php_aliased_import_edge_shares_target_with_plain_import() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_distinct_aliases_for_same_named_classes_do_not_collapse() {
     let ext = run(&[(
         "src/A.php",
@@ -1230,7 +1187,6 @@ fn test_php_distinct_aliases_for_same_named_classes_do_not_collapse() {
 // pins Go v0.12.0 (the base `Baz` is a stub node with no source file: `use ... as` is not read); upstream 0.9.107 binds `Baz` to `Foo\Bar` -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_use_alias_resolves() {
     let ext = run(&[
         ("src/Foo/Bar.php", "<?php\nnamespace Foo;\nclass Bar {}\n"),
@@ -1250,7 +1206,6 @@ fn test_php_use_alias_resolves() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_fully_qualified_base_resolves() {
     let ext = run(&[
         (
@@ -1272,7 +1227,6 @@ fn test_php_fully_qualified_base_resolves() {
 
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_plain_no_namespace_inheritance_preserved() {
     let ext = run(&[
         ("src/Base.php", "<?php\nclass Base {}\n"),
@@ -1295,7 +1249,6 @@ fn test_php_plain_no_namespace_inheritance_preserved() {
 // pins Go v0.12.0 (the `use` is an import of an external node `App\Entities\Pivot`, never of the corpus class `Pivot`); upstream 0.9.107 targets the `Pivot` class node -> P3
 // php test (ihc.34): needs resolve
 #[test]
-#[ignore = "graphify-rs-ihc.18"]
 fn test_php_import_resolves_when_target_name_prefixes_sibling_classes() {
     let mut srcs: Vec<(String, String)> = vec![
         (
