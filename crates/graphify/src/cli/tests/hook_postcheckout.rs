@@ -15,7 +15,6 @@ fn read_hook(repo: &TempDir, h: &str) -> String {
 // The post-checkout hook must skip the rebuild when HEAD did not move or when only files were
 // checked out; post-commit/post-merge stay unconditional.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_post_checkout_hook_guards() {
     let repo = TempDir::new();
     git_run(repo.path(), &["init"]);
@@ -51,7 +50,6 @@ fn test_post_checkout_hook_guards() {
 // Go's hooks are whole files (no chaining), so only the last test holds: reinstall recognises the
 // block and rewrites it in place, leaving the same file.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_the_block_is_still_recognised_and_updated_in_place() {
     let repo = TempDir::new();
     git_run(repo.path(), &["init"]);

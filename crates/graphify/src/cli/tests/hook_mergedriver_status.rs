@@ -21,7 +21,6 @@ fn utf8(p: &Path) -> &str {
 // mergeDriverStatus must report "not registered" before install and "registered" after a full
 // hookInstall wires both the config key and the .gitattributes line (#1902).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_merge_driver_status() {
     let repo = TempDir::new();
     init(&repo);
@@ -42,7 +41,6 @@ fn test_merge_driver_status() {
 // Uninstalling the merge driver must strip only the graphify line and preserve other
 // pre-existing .gitattributes entries (#1902).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_preserves_other_attributes() {
     let repo = TempDir::new();
     init(&repo);
@@ -66,7 +64,6 @@ fn test_uninstall_preserves_other_attributes() {
 // When the graphify line is the only entry, uninstall must delete the .gitattributes file rather
 // than leave an empty one behind (#1902).
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_uninstall_removes_empty_gitattributes() {
     let repo = TempDir::new();
     init(&repo);
@@ -82,7 +79,6 @@ fn test_uninstall_removes_empty_gitattributes() {
 
 // In-repo core.hooksPath is honoured; out-of-repo is refused and flagged inactive.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_install_honours_hooks_path() {
     let repo = TempDir::new();
     init(&repo);
@@ -112,7 +108,6 @@ fn test_hook_install_honours_hooks_path() {
 
 // A linked worktree has a .git file; install must use the common-dir hooks.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_install_linked_worktree() {
     let repo = TempDir::new();
     init(&repo);
@@ -148,7 +143,6 @@ fn test_hook_install_linked_worktree() {
 
 // A hand-edited or relocated hook must show as out of date in status.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hook_status_out_of_date() {
     let repo = TempDir::new();
     init(&repo);
@@ -173,7 +167,6 @@ fn test_hook_status_out_of_date() {
 
 // A legitimate POSIX core.hooksPath (Husky-style) must still install.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_posix_custom_hookspath_still_works() {
     let repo = TempDir::new();
     init(&repo);
@@ -186,7 +179,6 @@ fn test_posix_custom_hookspath_still_works() {
 // #3869: an absolute core.hooksPath outside the repo must not be created. Go prints no
 // "refusing hooks path" warning; the default hooks dir is used and named in the message.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hookspath_outside_repo_falls_back_to_default() {
     let base = TempDir::new();
     git_run(base.path(), &["init", "repo"]);
@@ -202,7 +194,6 @@ fn test_hookspath_outside_repo_falls_back_to_default() {
 
 // #3869: a relative core.hooksPath that resolves outside the repo is refused.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_hookspath_relative_escape_falls_back_to_default() {
     let base = TempDir::new();
     git_run(base.path(), &["init", "repo"]);
@@ -216,7 +207,6 @@ fn test_hookspath_relative_escape_falls_back_to_default() {
 // A linked worktree's hooks live under the common git dir, outside the worktree root. That default
 // must still be used when core.hooksPath is unset.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_linked_worktree_keeps_its_default_hooks_dir() {
     let base = TempDir::new();
     let main = base.join("main");
@@ -237,7 +227,6 @@ fn test_linked_worktree_keeps_its_default_hooks_dir() {
 
 // No core.hooksPath -> normal .git/hooks install, no rejection.
 #[test]
-#[ignore = "graphify-rs-ihc.21"]
 fn test_default_hooks_dir_unaffected() {
     let repo = TempDir::new();
     init(&repo);
