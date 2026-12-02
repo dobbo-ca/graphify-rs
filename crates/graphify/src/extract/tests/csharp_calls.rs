@@ -1763,7 +1763,6 @@ public class Use {
 /// Where Go differs on purpose the case says why. The case "fallback-counts-other-languages"
 /// also parses a Python file (`svc.py`, graphify-rs-ihc.25).
 #[test]
-#[ignore = "graphify-rs-ihc.25"] // csharp test (ihc.28): a case parses Python; also needs resolve (ihc.18)
 fn test_c_sharp_typed_calls() {
     for tc in CASES {
         let got = cs_call_edges(tc.files);

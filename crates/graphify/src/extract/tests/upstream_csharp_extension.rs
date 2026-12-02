@@ -840,7 +840,6 @@ fn test_interface_hierarchy_is_not_walked_transitively() {
 
 // Also parses the Java grammar.
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // csharp test (ihc.28): parses Java; also needs resolve (ihc.18)
 fn test_java_interface_and_implementation_are_untouched() {
     let ext = run(&[
         (
@@ -871,7 +870,6 @@ fn test_case_only_member_difference_is_not_a_match() {
 
 // Also parses the Java grammar.
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // csharp test (ihc.28): parses Java; also needs resolve (ihc.18)
 fn test_a_non_csharp_implementer_is_not_dispatched_to() {
     let ext = run(&[
         ("IReport.cs", "public interface IReport { void Build(); }\n"),
@@ -885,7 +883,6 @@ fn test_a_non_csharp_implementer_is_not_dispatched_to() {
 
 // Also parses the Java grammar.
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // csharp test (ihc.28): parses Java; also needs resolve (ihc.18)
 fn test_mixed_corpus_links_only_the_csharp_pair() {
     let ext = run(&[
         ("IReport.cs", "public interface IReport { void Build(); }\n"),

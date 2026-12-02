@@ -288,7 +288,6 @@ fn test_bare_method_with_parentheses_still_resolves() {
 // upstream 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_bare_lowercase_word_does_not_link_to_an_unrelated_function() {
     let r = run(&[
         (
@@ -309,7 +308,6 @@ fn test_bare_lowercase_word_does_not_link_to_an_unrelated_function() {
 // pins Go v0.12.0 (only token: `palette()` ends in `()`); upstream 0.9.107 binds both -> P3 (B48)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_bare_function_mention_survives_when_the_document_cites_another_symbol_from_its_file() {
     let r = run(&[
         (
@@ -361,7 +359,6 @@ fn test_bare_function_survives_when_a_class_in_its_file_is_cited() {
 // 0.9.107 emits no edge -> P3 (B08)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_function_evidence_cited_in_another_document_does_not_count() {
     let r = run(&[
         (
@@ -425,7 +422,6 @@ fn test_dotted_mention_resolves_when_method_name_is_a_builtin() {
 
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_bare_function_survives_when_file_is_cited() {
     let r = run(&[
         (
@@ -450,7 +446,6 @@ fn test_bare_function_survives_when_file_is_cited() {
 // edge -> P3 (B08)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_two_bare_functions_from_one_file_with_no_other_citation_yield_no_edge() {
     let r = run(&[
         (
@@ -544,7 +539,6 @@ fn test_bare_function_with_snake_case_or_camel_case_resolves_without_file_citati
 // The edge is the document's (Go has one source per document for both headings).
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_bare_function_mention_survives_when_symbol_itself_cited_with_parentheses() {
     let r = run(&[
         (
@@ -571,7 +565,6 @@ fn test_bare_function_mention_survives_when_symbol_itself_cited_with_parentheses
 // make_id("web/charts.js")); upstream 0.9.107 targets the file node -> P3 (B47)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions() {
     let r = run(&[
         (
@@ -676,7 +669,6 @@ fn test_single_word_lowercase_function_still_needs_evidence() {
 // `()`); upstream 0.9.107 binds palette() from the first section only -> P3 (B08, B48)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
     let charts_js = concat!(
         "export function palette() { return 'dark'; }\n",
@@ -748,7 +740,6 @@ fn test_pascal_case_in_a_lowercase_convention_language_needs_evidence() {
 
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_file_span_is_evidence_but_not_a_doc_file_edge() {
     let r = run(&[
         (
@@ -777,7 +768,6 @@ fn test_file_span_is_evidence_but_not_a_doc_file_edge() {
 // from the Authentication section -> P3 (B08)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_source_file_link_in_heading_does_not_license_sibling_heading() {
     let r = run(&[
         (
@@ -802,7 +792,6 @@ fn test_source_file_link_in_heading_does_not_license_sibling_heading() {
 
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_missing_source_link_does_not_reference_other_files() {
     let r = run(&[
         (
@@ -820,7 +809,6 @@ fn test_missing_source_link_does_not_reference_other_files() {
 // make_id("web/charts.js")); upstream 0.9.107 targets the file node -> P3 (B47)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_reference_style_use_licenses_its_own_section() {
     let r = run(&[
         (
@@ -846,7 +834,6 @@ fn test_reference_style_use_licenses_its_own_section() {
 // from the Authentication section -> P3 (B08)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_reference_definition_section_does_not_license_bare_mention() {
     let r = run(&[
         (
@@ -872,7 +859,6 @@ fn test_reference_definition_section_does_not_license_bare_mention() {
 
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
-#[ignore = "graphify-rs-ihc.26"]
 fn test_reference_style_use_shared_by_multiple_sections() {
     let r = run(&[
         (

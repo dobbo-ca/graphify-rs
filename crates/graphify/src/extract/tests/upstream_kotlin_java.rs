@@ -80,7 +80,6 @@ fn pair(s: &str, t: &str) -> (String, String) {
 // ---- controls ----
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_kotlin_call_to_a_non_overloaded_java_method_resolves() {
     let edges = calls(&[
         ("util/Logger.java", LOGGER_JAVA),
@@ -96,7 +95,6 @@ fn test_kotlin_call_to_a_non_overloaded_java_method_resolves() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_two_classes_with_the_same_name_stay_ambiguous() {
     let edges = calls(&[
         (
@@ -119,7 +117,6 @@ fn test_two_classes_with_the_same_name_stay_ambiguous() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_inherited_in_repo_members_still_resolve() {
     let edges = calls(&[
         (
@@ -152,7 +149,6 @@ fn test_inherited_in_repo_members_still_resolve() {
 // ---- overloads ----
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_kotlin_call_to_an_overloaded_java_method_resolves() {
     let edges = calls(&[
         ("util/Logger.java", LOGGER_JAVA),
@@ -186,7 +182,6 @@ fn test_kotlin_call_to_an_overloaded_kotlin_object_method_resolves() {
 
 // pins Go v0.12.0 (the bare call binds to the only `getString`); upstream 0.9.107 emits no edge -> P3 (B25)
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_an_external_base_does_not_bind_a_bare_call_to_an_unrelated_class() {
     let edges = calls(&[
         ("util/Prefs.java", PREFS_JAVA),
@@ -203,7 +198,6 @@ fn test_an_external_base_does_not_bind_a_bare_call_to_an_unrelated_class() {
 
 // pins Go v0.12.0 (the bare call binds to the only `getString`); upstream 0.9.107 emits no edge -> P3 (B25)
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_a_java_class_with_an_external_base_gets_the_same_guard() {
     let edges = calls(&[
         ("util/Prefs.java", PREFS_JAVA),
@@ -219,7 +213,6 @@ fn test_a_java_class_with_an_external_base_gets_the_same_guard() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_an_in_repo_base_that_extends_an_external_class_still_taints_its_children() {
     let edges = calls(&[
         ("util/Prefs.java", PREFS_JAVA),
@@ -277,7 +270,6 @@ fn test_a_member_imported_by_name_survives_an_external_base_in_kotlin() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // kotlin-java test (ihc.37): also needs resolve (ihc.18)
 fn test_a_member_imported_by_name_survives_an_external_base_in_java() {
     let edges = calls(&[
         (

@@ -103,7 +103,6 @@ fn test_gap_scala_deferred_def() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.26"] // also needs resolve (ihc.18)
 fn test_gap_abstract_with_same_file_override() {
     let (edges, _) = gap_edges(
         "a.ts",
@@ -148,7 +147,6 @@ fn test_gap_ruby_locals_not_self_sends() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.26"] // also needs resolve (ihc.18)
 fn test_gap_abstract_does_not_block_single_impl() {
     // An untyped receiver binds nothing, so the calls go through a
     // qualifier (the file stem) and a bare name.
