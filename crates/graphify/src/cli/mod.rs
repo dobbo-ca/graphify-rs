@@ -25,6 +25,9 @@ mod prof;
 #[allow(dead_code, unused_variables)]
 pub mod save_result;
 mod semantic;
+// graphify-rs-ihc.22: stubs until its code PR
+#[allow(dead_code, unused_variables)]
+pub mod serve;
 mod sigpipe;
 
 use std::ffi::OsString;
@@ -142,7 +145,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"merge-driver" => main::cmd_merge_driver(rest, stdout, stderr),
         b"validate" => main::cmd_validate(rest, stdout, stderr),
         // Go `cmdServe` (`serve.go`): plan Task 22.
-        b"serve" => todo!("graphify-rs-ihc.22"),
+        b"serve" => serve::cmd_serve(rest, stdout, stderr),
         b"save-result" => save_result::cmd_save_result(rest, stdout, stderr),
         b"-h" | b"--help" | b"help" => usage(stdout),
         other => Err(Error::Msg(format!(
