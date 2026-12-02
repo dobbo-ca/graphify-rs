@@ -742,7 +742,7 @@ fn arg_int(args: &Args, key: &str, def: i64) -> i64 {
 }
 
 /// Go `int(f)` on amd64 (`CVTTSD2SQ`): toward zero, and `i64::MIN` for NaN or out of range,
-/// where Rust `as` saturates.
+/// where Rust `as` saturates. Same on every arch (Go arm64 saturates): see D-010 in parity/DIVERGENCES.md.
 fn go_int(f: f64) -> i64 {
     const LIM: f64 = 9_223_372_036_854_775_808.0;
     if (-LIM..LIM).contains(&f) {
