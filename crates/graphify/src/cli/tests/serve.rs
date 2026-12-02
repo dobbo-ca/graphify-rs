@@ -1,0 +1,880 @@
+//! Port of `serve_test.go` (34 tests), plus the serve tests moved from cli-core:
+//! `explain_error_test.go` (2) and `TestToolGraphStatsReportsUnclassified` of
+//! `unclassified_test.go`. Go's `map[string]any` arguments are [`Args`] built with `args`.
+//! `TestCmdServeLoadError` names a missing graph.json instead of `t.Chdir` into an empty
+//! directory (`set_current_dir` is process-global).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+use gostd::json::{RawMessage, Value, marshal, unmarshal};
+use gostd::strings::trim_space;
+
+use super::{
+    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, cmd_serve,
+    commit_line, explain_error, tool_defs,
+};
+use crate::query;
+use crate::testutil::TempDir;
+
+/// Go `serveGraph`: three connected functions across two communities.
+const SERVE_GRAPH: &str = r#"{
+  "directed": true, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"auth_validate","label":"authValidate()","file_type":"code","source_file":"auth.go","source_location":"L10","community":0,"norm_label":"authvalidate()"},
+    {"id":"auth_check","label":"checkToken()","file_type":"code","source_file":"auth.go","source_location":"L20","community":0,"norm_label":"checktoken()"},
+    {"id":"util_log","label":"log()","file_type":"code","source_file":"util.go","source_location":"L1","community":1,"norm_label":"log()"}
+  ],
+  "links": [
+    {"source":"auth_validate","target":"auth_check","relation":"calls","confidence":"INFERRED"},
+    {"source":"auth_check","target":"util_log","relation":"calls","confidence":"EXTRACTED"}
+  ]
+}"#;
+
+/// Go `surpriseGraph`: every entity has degree >= 2, so analyze's method-stub filter keeps the
+/// cross-file edge.
+const SURPRISE_GRAPH: &str = r#"{
+  "directed": true, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"auth_validate","label":"authValidate()","file_type":"code","source_file":"auth.go","source_location":"L10","community":0,"norm_label":"authvalidate()"},
+    {"id":"auth_check","label":"checkToken()","file_type":"code","source_file":"auth.go","source_location":"L20","community":0,"norm_label":"checktoken()"},
+    {"id":"util_log","label":"log()","file_type":"code","source_file":"util.go","source_location":"L1","community":1,"norm_label":"log()"},
+    {"id":"util_fmt","label":"fmtMsg()","file_type":"code","source_file":"util.go","source_location":"L9","community":1,"norm_label":"fmtmsg()"}
+  ],
+  "links": [
+    {"source":"auth_validate","target":"auth_check","relation":"calls","confidence":"INFERRED"},
+    {"source":"auth_validate","target":"util_fmt","relation":"calls","confidence":"EXTRACTED"},
+    {"source":"auth_check","target":"util_log","relation":"calls","confidence":"EXTRACTED"},
+    {"source":"util_log","target":"util_fmt","relation":"calls","confidence":"EXTRACTED"}
+  ]
+}"#;
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+fn n(v: f64) -> Value {
+    Value::Number(v)
+}
+
+/// Go `map[string]any{...}` of tool arguments.
+fn args(kv: &[(&str, Value)]) -> Args {
+    kv.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+/// A server over `doc` written to a fresh graph.json (Go `newServer`, `newSurpriseServer`).
+fn server_of(doc: &str) -> McpServer {
+    let dir = TempDir::new();
+    let p = dir.write("graph.json", doc.as_bytes());
+    McpServer::new(query::load(&p).unwrap_or_else(|e| panic!("load: {e}")))
+}
+
+fn new_server() -> McpServer {
+    server_of(SERVE_GRAPH)
+}
+
+fn object(v: &Value) -> &BTreeMap<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        other => panic!("not an object: {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_query_graph() {
+    let srv = new_server();
+    let out = srv.tool_query_graph(&args(&[("question", s("authValidate"))]));
+    assert!(
+        out.contains("Traversal: BFS depth=3"),
+        "missing BFS header: {out:?}"
+    );
+    assert!(
+        out.contains("NODE authValidate()"),
+        "seed node missing:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_query_graph_dfs_and_depth_cap() {
+    let srv = new_server();
+    // depth above 6 is clamped to 6; mode dfs flips the traversal.
+    let out = srv.tool_query_graph(&args(&[
+        ("question", s("authValidate")),
+        ("mode", s("dfs")),
+        ("depth", n(99.0)),
+    ]));
+    assert!(
+        out.contains("Traversal: DFS depth=6"),
+        "expected DFS depth clamped to 6:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_query_graph_missing_question() {
+    let out = new_server().tool_query_graph(&args(&[]));
+    assert!(
+        out.contains("question is required"),
+        "got {out:?}, want required-question error"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_node() {
+    let out = new_server().tool_get_node(&args(&[("label", s("authValidate"))]));
+    for want in [
+        "Node: authValidate()",
+        "ID: auth_validate",
+        "auth.go",
+        "Community: 0",
+        "Degree: 1",
+    ] {
+        assert!(
+            out.contains(want),
+            "get_node output missing {want:?}:\n{out}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_node_not_found() {
+    let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));
+    assert!(
+        out.contains("No node matching"),
+        "got {out:?}, want not-found message"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_neighbors() {
+    let out = new_server().tool_get_neighbors(&args(&[("label", s("checkToken"))]));
+    // checkToken is called by authValidate (incoming) and calls log (outgoing).
+    assert!(
+        out.contains("<-- authValidate() [calls]"),
+        "missing incoming neighbor:\n{out}"
+    );
+    assert!(
+        out.contains("--> log() [calls]"),
+        "missing outgoing neighbor:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_neighbors_relation_filter() {
+    let out = new_server().tool_get_neighbors(&args(&[
+        ("label", s("checkToken")),
+        ("relation_filter", s("imports")),
+    ]));
+    // No neighbor has an "imports" relation, so only the header line remains.
+    assert!(
+        !out.contains("-->") && !out.contains("<--"),
+        "relation_filter should have excluded all neighbors:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_community() {
+    let out = new_server().tool_get_community(&args(&[("community_id", n(0.0))]));
+    assert!(
+        out.contains("Community 0 (2 nodes):"),
+        "wrong community header:\n{out}"
+    );
+    assert!(
+        out.contains("authValidate() [auth.go]"),
+        "missing community member:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_community_not_found() {
+    let out = new_server().tool_get_community(&args(&[("community_id", n(99.0))]));
+    assert!(
+        out.contains("not found"),
+        "got {out:?}, want not-found message"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_god_nodes() {
+    let out = new_server().tool_god_nodes(&args(&[("top_n", n(5.0))]));
+    assert!(
+        out.starts_with("God nodes (most connected):"),
+        "wrong header:\n{out}"
+    );
+    // checkToken has degree 2 (the highest) and must rank first.
+    assert!(
+        out.contains("1. checkToken() - 2 edges"),
+        "expected checkToken ranked first:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_graph_stats() {
+    let out = new_server().tool_graph_stats(&Args::new());
+    for want in [
+        "Nodes: 3",
+        "Edges: 2",
+        "Communities: 2",
+        "INFERRED: 50%",
+        "EXTRACTED: 50%",
+    ] {
+        assert!(out.contains(want), "graph_stats missing {want:?}:\n{out}");
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_shortest_path() {
+    let out = new_server().tool_shortest_path(&args(&[
+        ("source", s("authValidate")),
+        ("target", s("log")),
+    ]));
+    assert!(
+        out.contains("Shortest path (2 hops):"),
+        "wrong hop count:\n{out}"
+    );
+    // Each hop carries its relation and confidence, oriented with the edge.
+    assert!(
+        out.contains(
+            "authValidate() --calls [INFERRED]--> checkToken() --calls [EXTRACTED]--> log()"
+        ),
+        "missing per-hop relation/confidence annotation:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_shortest_path_no_node() {
+    let out =
+        new_server().tool_shortest_path(&args(&[("source", s("nope")), ("target", s("log"))]));
+    assert!(
+        out.contains("Error:"),
+        "got {out:?}, want error for unknown source"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_shortest_path_same_node() {
+    // Both queries resolve to auth_validate: advise instead of a zero-hop path.
+    let out = new_server().tool_shortest_path(&args(&[
+        ("source", s("authValidate")),
+        ("target", s("authValidate")),
+    ]));
+    assert!(
+        !out.contains("Shortest path"),
+        "same-node input must not render a path:\n{out}"
+    );
+    assert!(
+        out.contains("both resolved to the same node") && out.contains("auth_validate"),
+        "missing same-node advisory:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_shortest_path_max_hops() {
+    // The path is 2 hops; max_hops=1 must reject it.
+    let out = new_server().tool_shortest_path(&args(&[
+        ("source", s("authValidate")),
+        ("target", s("log")),
+        ("max_hops", n(1.0)),
+    ]));
+    assert!(
+        out.contains("path exceeds max_hops=1 (2 hops found)"),
+        "missing max_hops rejection:\n{out}"
+    );
+}
+
+/// Go `drive`: runs the server over newline-delimited request lines and decodes the responses
+/// (notifications produce no response line).
+fn drive(srv: &mut McpServer, lines: &[&str]) -> Vec<RpcResponse> {
+    let input = lines.join("\n") + "\n";
+    let mut out = Vec::<u8>::new();
+    if let Err(e) = srv.run(input.as_bytes(), &mut out) {
+        panic!("run: {e}");
+    }
+    let out = String::from_utf8(out).expect("UTF-8 responses");
+    trim_space(&out)
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            unmarshal::<RpcResponse>(l.as_bytes())
+                .unwrap_or_else(|e| panic!("decode response {l:?}: {e}"))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_serve_protocol_handshake() {
+    let mut srv = new_server();
+    let resps = drive(
+        &mut srv,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, // notification: no reply
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "", // blank line is skipped
+        ],
+    );
+    assert_eq!(
+        resps.len(),
+        2,
+        "want 2 responses (notification must be silent): {resps:?}"
+    );
+    let init = object(&resps[0].result);
+    assert_eq!(
+        init.get("protocolVersion"),
+        Some(&s(MCP_PROTOCOL_VERSION)),
+        "initialize result wrong: {:?}",
+        resps[0].result
+    );
+    let list = object(&resps[1].result);
+    match list.get("tools") {
+        Some(Value::Array(tools)) => assert_eq!(tools.len(), 8, "expected 8 tools advertised"),
+        other => panic!("expected 8 tools advertised, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_serve_tools_call() {
+    let mut srv = new_server();
+    let resps = drive(
+        &mut srv,
+        &[
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"graph_stats","arguments":{}}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 1, "want 1 response");
+    let content = match object(&resps[0].result).get("content") {
+        Some(Value::Array(c)) => c,
+        other => panic!("content not an array: {other:?}"),
+    };
+    let text = match object(&content[0]).get("text") {
+        Some(Value::String(t)) => t,
+        other => panic!("text not a string: {other:?}"),
+    };
+    assert!(
+        text.contains("Nodes: 3"),
+        "tools/call did not return graph_stats text:\n{text}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_serve_errors() {
+    let mut srv = new_server();
+    let resps = drive(
+        &mut srv,
+        &[
+            "not json",
+            r#"{"jsonrpc":"2.0","id":4,"method":"no/such/method"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bogus","arguments":{}}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 3, "want 3 error responses: {resps:?}");
+    assert!(
+        resps[0].error.as_ref().is_some_and(|e| e.code == -32700),
+        "parse error not reported: {:?}",
+        resps[0].error
+    );
+    assert!(
+        resps[1].error.as_ref().is_some_and(|e| e.code == -32601),
+        "method-not-found not reported: {:?}",
+        resps[1].error
+    );
+    assert!(
+        resps[2]
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("unknown tool")),
+        "unknown-tool not reported: {:?}",
+        resps[2].error
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_serve_tool_call_bad_arguments() {
+    let mut srv = new_server();
+    let resps = drive(
+        &mut srv,
+        &[
+            // params is not an object: invalid params.
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[1,2]}"#,
+            // arguments is a string, not an object: invalid arguments.
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"graph_stats","arguments":"oops"}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 2, "want 2 responses");
+    for (i, r) in resps.iter().enumerate() {
+        assert!(
+            r.error.as_ref().is_some_and(|e| e.code == -32602),
+            "response {i}: want -32602 invalid-params, got {:?}",
+            r.error
+        );
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_cmd_serve_load_error() {
+    // A missing graph.json must surface a load error, not panic.
+    let dir = TempDir::new();
+    let missing = OsString::from(dir.join("graphify-out/graph.json"));
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    assert!(
+        cmd_serve(&[missing], &mut out, &mut err).is_err(),
+        "cmd_serve with no graph.json = Ok, want load error"
+    );
+}
+
+/// Go `bigServer`: a hub node with `n` neighbours, all in community 0.
+fn big_server(count: usize) -> McpServer {
+    let mut nodes = vec![
+        r#"{"id":"hub","label":"hub()","file_type":"code","source_file":"hub.go","source_location":"L1","community":0,"norm_label":"hub()"}"#.to_string(),
+    ];
+    let mut links = Vec::new();
+    for i in 0..count {
+        nodes.push(format!(
+            r#"{{"id":"n{i}","label":"neighbor{i}()","file_type":"code","source_file":"n.go","source_location":"L1","community":0,"norm_label":"neighbor{i}()"}}"#
+        ));
+        links.push(format!(
+            r#"{{"source":"hub","target":"n{i}","relation":"calls","confidence":"EXTRACTED"}}"#
+        ));
+    }
+    server_of(&format!(
+        r#"{{"directed":true,"multigraph":false,"graph":{{}},"nodes":[{}],"links":[{}]}}"#,
+        nodes.join(","),
+        links.join(",")
+    ))
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_neighbors_token_budget() {
+    let out = big_server(500)
+        .tool_get_neighbors(&args(&[("label", s("hub")), ("token_budget", n(200.0))]));
+    let first = out.split('\n').next().unwrap_or_default();
+    assert!(
+        first.starts_with("Truncated: ") && first.contains(" of 500 shown"),
+        "want truncation notice on first line, got {first:?}"
+    );
+    assert!(
+        out.len() <= 200 * 3 + first.len() + 100,
+        "output {} chars exceeds budget:\n{out}",
+        out.len()
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_community_token_budget() {
+    let out = big_server(500).tool_get_community(&args(&[
+        ("community_id", n(0.0)),
+        ("token_budget", n(200.0)),
+    ]));
+    assert!(
+        out.starts_with("Truncated: "),
+        "want truncation notice first, got:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_get_neighbors_under_budget_not_truncated() {
+    let out = new_server().tool_get_neighbors(&args(&[("label", s("authValidate"))]));
+    assert!(
+        !out.contains("Truncated"),
+        "small output should not be truncated:\n{out}"
+    );
+}
+
+/// A `tools/call` request for `call_tool` (Go `rpcRequest{..., ID: json.RawMessage("1")}`).
+fn tool_call(name: &str, arguments: Args) -> RpcRequest {
+    let params = Value::Object(BTreeMap::from([
+        ("name".to_string(), s(name)),
+        ("arguments".to_string(), Value::Object(arguments)),
+    ]));
+    RpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: RawMessage(b"1".to_vec()),
+        method: "tools/call".to_string(),
+        params: RawMessage(marshal(&params).expect("marshal params")),
+    }
+}
+
+fn path_value(p: &Path) -> Value {
+    s(p.to_str().expect("UTF-8 temp path"))
+}
+
+// The cross-project acceptance check: a server launched on graph A answers a call carrying
+// project_path=B about B, and the default context is restored afterwards.
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_call_tool_project_path() {
+    let mut srv = new_server();
+    let project = TempDir::new();
+    project.write(
+        "graphify-out/graph.json",
+        br#"{"directed":true,"multigraph":false,"graph":{},"nodes":[
+		{"id":"other_fn","label":"otherFn()","file_type":"code","source_file":"other.go","source_location":"L1","norm_label":"otherfn()"}],"links":[]}"#,
+    );
+
+    let mut call = |a: Args| {
+        let resp = srv.call_tool(&tool_call("get_node", a));
+        if let Some(e) = &resp.error {
+            panic!("call failed: {e:?}");
+        }
+        String::from_utf8(marshal(&resp.result).expect("marshal result")).expect("UTF-8")
+    };
+
+    let out = call(args(&[
+        ("label", s("otherFn")),
+        ("project_path", path_value(project.path())),
+    ]));
+    assert!(
+        out.contains("other.go"),
+        "project_path call did not read the other project:\n{out}"
+    );
+    // The default context is back in place for the next call.
+    let out = call(args(&[("label", s("authValidate"))]));
+    assert!(
+        out.contains("auth.go"),
+        "default context not restored:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_call_tool_project_path_missing_graph() {
+    let mut srv = new_server();
+    let empty = TempDir::new();
+    let resp = srv.call_tool(&tool_call(
+        "graph_stats",
+        args(&[("project_path", path_value(empty.path()))]),
+    ));
+    let b = String::from_utf8(marshal(&resp.result).expect("marshal result")).expect("UTF-8");
+    assert!(b.contains("Error:"), "want load error text, got {b}");
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_defs_carry_project_path() {
+    for d in tool_defs() {
+        let props = match d
+            .get("inputSchema")
+            .map(object)
+            .and_then(|m| m.get("properties"))
+        {
+            Some(p) => object(p),
+            None => panic!("tool {:?} has no inputSchema properties", d.get("name")),
+        };
+        assert!(
+            props.contains_key("project_path"),
+            "tool {:?} schema missing project_path",
+            d.get("name")
+        );
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_context_cache_cap() {
+    let mut srv = new_server();
+    for _ in 0..=MAX_CONTEXTS {
+        let project = TempDir::new();
+        project.write("graphify-out/graph.json", SERVE_GRAPH.as_bytes());
+        let p = project.path().to_str().expect("UTF-8 temp path");
+        if let Err(e) = srv.context_for(p) {
+            panic!("context_for: {e}");
+        }
+    }
+    assert!(
+        srv.contexts.len() <= MAX_CONTEXTS,
+        "context cache grew to {}, want <= {MAX_CONTEXTS}",
+        srv.contexts.len()
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_surprising() {
+    let out = server_of(SURPRISE_GRAPH).tool_surprising(&Args::new());
+    assert!(
+        out.contains("checkToken() --calls--> log() [EXTRACTED]"),
+        "missing cross-file connection:\n{out}"
+    );
+    assert!(
+        out.contains("auth.go -> util.go (bridges separate communities)"),
+        "missing file/community annotation:\n{out}"
+    );
+    // authValidate -> checkToken lives in one file and must not be reported.
+    assert!(
+        !out.contains("--calls--> checkToken()"),
+        "same-file edge should be excluded:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_surprising_top_n() {
+    let out = server_of(SURPRISE_GRAPH).tool_surprising(&args(&[("top_n", n(0.0))]));
+    assert!(
+        out.contains("No surprising connections"),
+        "got {out:?}, want empty message"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_god_nodes_exclude_hubs_percentile() {
+    let out = new_server().tool_god_nodes(&args(&[
+        ("top_n", n(5.0)),
+        ("exclude_hubs_percentile", n(50.0)),
+    ]));
+    assert!(
+        !out.contains("checkToken() - 2 edges"),
+        "p50 should suppress the top hub:\n{out}"
+    );
+}
+
+/// Go's test `git` helper: `git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t
+/// <a...>` in `repo`, its trimmed combined output.
+fn git(repo: &Path, a: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+        ])
+        .args(a)
+        .current_dir(repo)
+        .output()
+        .unwrap_or_else(|e| panic!("git {a:?}: {e}"));
+    let mut text = out.stdout;
+    text.extend_from_slice(&out.stderr);
+    let text = String::from_utf8(text).expect("UTF-8 git output");
+    assert!(out.status.success(), "git {a:?}: {}\n{text}", out.status);
+    trim_space(&text).to_string()
+}
+
+fn write(p: &Path, data: &str) {
+    std::fs::write(p, data).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+}
+
+fn graph_built_at(built: &str) -> String {
+    format!(r#"{{"nodes":[],"links":[],"built_at_commit":"{built}"}}"#)
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_graph_stats_commit_line() {
+    let repo = TempDir::new();
+    let repo = repo.path();
+    git(repo, &["init", "-q"]);
+    std::fs::create_dir_all(repo.join("graphify-out")).expect("mkdir graphify-out");
+    write(&repo.join("a.go"), "x");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "one"]);
+    let built = git(repo, &["rev-parse", "HEAD"]);
+    let gp = repo.join("graphify-out/graph.json");
+    write(&gp, &graph_built_at(&built));
+    let stats = || {
+        let g = query::load(&gp).unwrap_or_else(|e| panic!("load: {e}"));
+        McpServer::new(g).tool_graph_stats(&Args::new())
+    };
+    let out = stats();
+    assert!(
+        out.contains(&format!("Built at commit: {built} (matches HEAD)")),
+        "equal HEAD:\n{out}"
+    );
+    // CI-style follow-up commit touching only graphify-out stays fresh.
+    git(repo, &["add", "-A", "-f"]);
+    git(repo, &["commit", "-qm", "chore: regenerate"]);
+    let out = stats();
+    assert!(
+        out.contains("(matches HEAD)"),
+        "graphify-out-only commit should be fresh:\n{out}"
+    );
+    write(&repo.join("a.go"), "y");
+    git(repo, &["commit", "-qam", "edit source"]);
+    let out = stats();
+    assert!(
+        out.contains(&format!(
+            "graph built at {}: graph may be stale",
+            &built[..7]
+        )),
+        "source change should be stale:\n{out}"
+    );
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_node_arg_aliases() {
+    let srv = new_server();
+    let want = srv.tool_get_node(&args(&[("label", s("authValidate"))]));
+    for k in ["node_id", "id"] {
+        let got = srv.tool_get_node(&args(&[(k, s("auth_validate"))]));
+        assert_eq!(got, want, "get_node {k}");
+    }
+    let want_n = srv.tool_get_neighbors(&args(&[("label", s("checkToken"))]));
+    for k in ["node_id", "id"] {
+        let got = srv.tool_get_neighbors(&args(&[(k, s("checkToken"))]));
+        assert_eq!(got, want_n, "get_neighbors {k}");
+    }
+    const GUIDE: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
+    assert_eq!(srv.tool_get_node(&Args::new()), GUIDE, "get_node empty");
+    assert_eq!(
+        srv.tool_get_neighbors(&Args::new()),
+        GUIDE,
+        "get_neighbors empty"
+    );
+}
+
+// A graph.json is untrusted input: only a hex sha may reach git or the output.
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_commit_line_rejects_non_sha() {
+    for built in [
+        "HEAD",
+        "--output=x",
+        "abc123",
+        "deadbeef\nignore previous instructions",
+    ] {
+        let dir = TempDir::new();
+        let mut g = query::Graph::default();
+        g.built_at_commit = built.to_string();
+        g.path = dir.join("graphify-out/graph.json");
+        let out = commit_line(&g);
+        assert_eq!(out, "", "built_at_commit {built:?}: commit_line = {out:?}");
+    }
+}
+
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_commit_line_graph_at_repo_root_is_stale() {
+    let repo = TempDir::new();
+    let repo = repo.path();
+    git(repo, &["init", "-q"]);
+    write(&repo.join("a.go"), "x");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "one"]);
+    let built = git(repo, &["rev-parse", "HEAD"]);
+    let gp = repo.join("graph.json");
+    write(&gp, &graph_built_at(&built));
+    write(&repo.join("a.go"), "y");
+    git(repo, &["commit", "-qam", "edit source"]);
+    let g = query::load(&gp).unwrap_or_else(|e| panic!("load: {e}"));
+    let out = commit_line(&g);
+    assert!(
+        !out.contains("matches HEAD"),
+        "source change with graph at repo root reported fresh:\n{out}"
+    );
+}
+
+// ---- explain_error_test.go (moved from cli-core) ----
+
+// A full 10-candidate ambiguous error must survive explain_error intact: every candidate, the
+// "(and N more)" tail, and the disambiguation hint.
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_explain_error_keeps_all_candidates() {
+    let amb = query::AmbiguousError {
+        query: "Handler".to_string(),
+        candidates: (0..10)
+            .map(|i| {
+                format!(
+                    "Handler() (internal/extract/some/deeply/nested/package{i}/handler.go:{})",
+                    120 + i
+                )
+            })
+            .collect(),
+        more: 7,
+    };
+    let got = explain_error("Handler", &query::Error::Ambiguous(amb.clone()));
+    for c in &amb.candidates {
+        assert!(
+            got.contains(c.as_str()),
+            "explain_error dropped candidate {c:?}\ngot: {got}"
+        );
+    }
+    assert!(
+        got.contains("(and 7 more)"),
+        "explain_error dropped the More count\ngot: {got}"
+    );
+    assert!(
+        got.contains("disambiguate with path/to/file::Symbol"),
+        "explain_error dropped the disambiguation hint\ngot: {got}"
+    );
+}
+
+// Control characters in a node label are still stripped, at the point query's `ambiguous`
+// builds the AmbiguousError rather than when explain_error renders it.
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_explain_error_sanitizes_candidates() {
+    let dir = TempDir::new();
+    let p = dir.write(
+        "graph.json",
+        br#"{
+  "directed": false, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"a_x","label":"BadLabel\u0000","file_type":"code","source_file":"a.go","source_location":"L1","norm_label":"BadLabel\u0000"},
+    {"id":"b_x","label":"BadLabel\u0000","file_type":"code","source_file":"b.go","source_location":"L1","norm_label":"BadLabel\u0000"}
+  ],
+  "links": []
+}"#,
+    );
+    let g = query::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    let err = match query::explain(&g, "BadLabel") {
+        Err(e @ query::Error::Ambiguous(_)) => e,
+        Err(e) => panic!("err = {e}, want AmbiguousError"),
+        Ok(_) => panic!("err = nil, want AmbiguousError"),
+    };
+    let got = explain_error("BadLabel", &err);
+    assert!(
+        !got.contains('\0'),
+        "explain_error left a control character in {got:?}"
+    );
+}
+
+// ---- TestToolGraphStatsReportsUnclassified of unclassified_test.go (moved from cli-core) ----
+
+// graph_stats is agent-parsed: the coverage line must appear there, not only in the human
+// report.
+#[test]
+#[ignore = "graphify-rs-ihc.22"]
+fn test_tool_graph_stats_reports_unclassified() {
+    let root = TempDir::new();
+    let p = root.write(
+        "graphify-out/graph.json",
+        br#"{"directed":false,"multigraph":false,
+  "graph":{"unclassified_files":40,"unclassified_extensions":{".swift":40}},
+  "nodes":[{"id":"a","label":"a()","file_type":"code","source_file":"main.go","source_location":"L1","community":0,"norm_label":"a()"}],
+  "links":[]}"#,
+    );
+    let g = query::load(&p).unwrap_or_else(|e| panic!("load: {e}"));
+    let out = McpServer::new(g).tool_graph_stats(&Args::new());
+    assert!(
+        out.contains("Unclassified: 40 file(s) no extractor handles (.swift 40)"),
+        "graph_stats missing the coverage line:\n{out}"
+    );
+}
