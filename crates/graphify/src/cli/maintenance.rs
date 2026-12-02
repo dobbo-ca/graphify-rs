@@ -1,9 +1,10 @@
 //! Port of `maintenance.go`: `hook` and `watch`.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -87,13 +88,80 @@ pub(super) fn write_file(path: &Path, data: &[u8], perm: u32) -> Result<(), Erro
     f.write_all(data).map_err(|e| path_error("write", path, &e))
 }
 
-/// Go `os.MkdirAll(path, 0o755)`.
+/// Go `os.MkdirAll(path, 0o755)`: stat, recurse on the parent (its error names the parent), then
+/// `Mkdir`; a failed `Mkdir` of a path that is now a directory is not an error.
 pub(super) fn mkdir_all(path: &Path) -> Result<(), Error> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(path)
-        .map_err(|e| path_error("mkdir", path, &e))
+    if let Ok(m) = fs::metadata(path) {
+        if m.is_dir() {
+            return Ok(());
+        }
+        return Err(path_error("mkdir", path, &io::Error::from_raw_os_error(20)));
+    }
+    let b = path.as_os_str().as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1] == b'/' {
+        i -= 1;
+    }
+    while i > 0 && b[i - 1] != b'/' {
+        i -= 1;
+    }
+    // Go's `i` is the index of the separator, or 0 when there is none.
+    let parent = Path::new(OsStr::from_bytes(&b[..i.saturating_sub(1)]));
+    if !parent.as_os_str().is_empty() {
+        mkdir_all(parent)?;
+    }
+    match DirBuilder::new().mode(0o755).create(path) {
+        Ok(()) => Ok(()),
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) => Ok(()),
+        Err(e) => Err(path_error("mkdir", path, &e)),
+    }
+}
+
+/// Go `os.RemoveAll`: `Remove` (unlink, then rmdir) first; a missing path is not an error; else
+/// the parent is opened and the entry removed from it.
+pub(super) fn remove_all(path: &str) -> Result<(), Error> {
+    if path.is_empty() {
+        return Ok(());
+    }
+    let p = Path::new(path);
+    let e = match fs::remove_file(p) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let e = match fs::remove_dir(p) {
+        Ok(()) => return Ok(()),
+        // Go `Remove`: the rmdir error, unless it is ENOTDIR.
+        Err(e1) if e1.raw_os_error() != Some(20) => e1,
+        Err(_) => e,
+    };
+    if e.kind() == ErrorKind::NotFound {
+        return Ok(());
+    }
+    // Go `splitPath`.
+    let t = path.trim_end_matches('/');
+    let t = if t.is_empty() { &path[..1] } else { t };
+    let (parent, base) = match t.rfind('/') {
+        Some(0) => ("/", &t[1..]),
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => (".", t),
+    };
+    let f = match fs::File::open(parent) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(path_error("open", Path::new(parent), &e)),
+    };
+    // unlinkat on a parent that is not a directory fails with ENOTDIR.
+    if f.metadata().is_ok_and(|m| !m.is_dir()) {
+        return Err(path_error(
+            "unlinkat",
+            Path::new(&format!("{parent}/{base}")),
+            &io::Error::from_raw_os_error(20),
+        ));
+    }
+    match fs::remove_dir_all(p) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(path_error("unlinkat", p, &e)),
+        _ => Ok(()),
+    }
 }
 
 /// Go `cmdHook`: `hook install|uninstall|status [path]`.
@@ -260,11 +328,16 @@ fn register_merge_driver(root: &str, self_: &str) -> Result<(), Error> {
 fn ensure_merge_attr(root: &str) -> Result<(), Error> {
     let path = join(&[root, ".gitattributes"]);
     let path = Path::new(&path);
-    let mut data = match fs::read(path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+    // Go `os.ReadFile`: a failed open is "open", a failed read (a directory: EISDIR) is "read".
+    let mut data = Vec::new();
+    match fs::File::open(path) {
+        Ok(mut f) => {
+            f.read_to_end(&mut data)
+                .map_err(|e| path_error("read", path, &e))?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(path_error("open", path, &e)),
-    };
+    }
     if data.split(|&b| b == b'\n').any(is_attr_line) {
         return Ok(()); // already registered
     }
@@ -391,9 +464,10 @@ fn merge_driver_status(root: &Path) -> String {
 
 /// Go `watchTick`: whether any collected file differs from the cache on disk.
 fn watch_tick(root: &Path) -> Result<bool, Error> {
-    let files = detect::collect_files(root).map_err(msg)?;
-    let out = out_dir_for(&s(root));
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rep = detect::collect_files_report(root, workers).map_err(msg)?;
+    let files = &rep.files;
+    let out = out_dir_for(&s(root));
     let prev = cache::load(
         Path::new(&join(&[&out, cache::FILE_NAME])),
         &cache_stamp(),
@@ -405,11 +479,13 @@ fn watch_tick(root: &Path) -> Result<bool, Error> {
     );
     let none = cache::StatEntry::default();
     let mut seen = HashSet::new();
-    for f in &files {
+    for f in files {
         // filepath.ToSlash is the identity on unix.
         seen.insert(f.as_str());
         let ps = prev_stat.get(f);
-        let Some((h, _, _)) = cache::hash_file(&root.join(f), ps.unwrap_or(&none), ps.is_some())
+        // The lossy name is only the cache key (D-008); I/O takes the raw path.
+        let raw = rep.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
+        let Some((h, _, _)) = cache::hash_file(&root.join(raw), ps.unwrap_or(&none), ps.is_some())
         else {
             return Ok(true); // unreadable now but collected — treat as a change
         };

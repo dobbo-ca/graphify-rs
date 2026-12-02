@@ -352,3 +352,59 @@ fn test_status_shows_post_merge_hook() {
     uninstall_ok(root.path());
     assert!(status_ok(root.path()).contains("post-merge: not installed"));
 }
+
+// ---- Go os.MkdirAll / os.RemoveAll / os.ReadFile error paths (a regular file stands where a
+// directory is expected, so the triggers hold for root too) ----
+
+#[test]
+fn test_mkdir_all_go_errors() {
+    use super::mkdir_all;
+    let root = TempDir::new();
+    let f = root.write("f", b"x");
+    let want = format!("mkdir {}: not a directory", f.display());
+    assert_eq!(mkdir_all(&f).unwrap_err().to_string(), want);
+    // the error names the parent that is a file, not the requested path
+    assert_eq!(mkdir_all(&f.join("a/b")).unwrap_err().to_string(), want);
+    let deep = root.join("p/q/r");
+    must("mkdir_all", mkdir_all(&deep));
+    must("mkdir_all again", mkdir_all(&deep));
+    assert!(deep.is_dir());
+}
+
+#[test]
+fn test_remove_all_go_semantics() {
+    use super::remove_all;
+    let root = TempDir::new();
+    let f = root.write("f", b"x");
+    must(
+        "missing",
+        remove_all(&format!("{}/nope", root.path().display())),
+    );
+    must("regular file", remove_all(f.to_str().unwrap()));
+    assert!(!f.exists());
+    let g = root.write("g", b"x");
+    let gs = g.to_str().unwrap();
+    assert_eq!(
+        remove_all(&format!("{gs}/x")).unwrap_err().to_string(),
+        format!("unlinkat {gs}/x: not a directory")
+    );
+    assert_eq!(
+        remove_all(&format!("{gs}/x/y")).unwrap_err().to_string(),
+        format!("open {gs}/x: not a directory")
+    );
+    root.write("d/e/h", b"x");
+    must("tree", remove_all(root.join("d").to_str().unwrap()));
+    assert!(!root.join("d").exists());
+}
+
+#[test]
+fn test_ensure_merge_attr_read_error_is_read() {
+    use super::ensure_merge_attr;
+    let root = TempDir::new();
+    std::fs::create_dir(root.join(".gitattributes")).unwrap();
+    let r = root.path().to_str().unwrap();
+    assert_eq!(
+        ensure_merge_attr(r).unwrap_err().to_string(),
+        format!("read {r}/.gitattributes: is a directory")
+    );
+}

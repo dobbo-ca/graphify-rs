@@ -660,6 +660,9 @@ fn generic_keyword_hit(name: &str) -> bool {
 pub struct WalkReport {
     /// Collected source files, relative to the root (R3), in `filepath.WalkDir` order.
     pub files: Vec<String>,
+    /// For a collected file whose name is not UTF-8 (D-008): its `files` entry (`go_lossy`) to the
+    /// raw relative path, which is the one that exists on disk.
+    pub raw: std::collections::HashMap<String, PathBuf>,
     /// `"<path>: <error>"` for each entry the walk could not read.
     pub walk_errors: Vec<String>,
     /// Files seen but dropped for an extension no extractor handles.
@@ -768,6 +771,10 @@ pub(super) fn collect_files_report_in(
         if is_sensitive(&rel) || (!in_memory_dir(slash_rel) && ign.ignored(slash_rel, false)) {
             return Walk::Continue;
         }
+        if std::str::from_utf8(rel_b).is_err() {
+            rep.raw
+                .insert(rel.clone(), PathBuf::from(OsStr::from_bytes(rel_b)));
+        }
         rep.files.push(rel);
         Walk::Continue
     };
@@ -797,6 +804,7 @@ fn join_nodes(mut nodes: Vec<WalkNode>) -> WalkReport {
     let mut open = |out: &mut WalkReport, id: usize| -> Frame {
         let n = std::mem::take(&mut nodes[id]);
         out.walk_errors.extend(n.rep.walk_errors);
+        out.raw.extend(n.rep.raw);
         out.skipped += n.rep.skipped;
         for (k, v) in n.rep.skipped_exts {
             *out.skipped_exts.entry(k).or_insert(0) += v;

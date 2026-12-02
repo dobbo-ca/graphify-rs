@@ -1,13 +1,12 @@
 //! Port of `install.go`: `install [--uninstall]`.
 
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use gostd::filepath::{dir, join};
 
-use super::maintenance::{mkdir_all, write_file};
-use super::{Error, Out, path_error};
+use super::maintenance::{mkdir_all, remove_all, write_file};
+use super::{Error, Out};
 use crate::detect::go_lossy;
 
 /// Go `cmdInstall`.
@@ -41,13 +40,7 @@ fn install_in(home: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), Err
     let path = join(&[&home, ".claude", "skills", "graphify", "SKILL.md"]);
     let skill_dir = dir(&path);
     if !args.is_empty() {
-        // Go `os.RemoveAll`: a missing directory is not an error.
-        match std::fs::remove_dir_all(&skill_dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(path_error("unlinkat", Path::new(&skill_dir), &e));
-            }
-            _ => {}
-        }
+        remove_all(&skill_dir)?;
         return w!(stdout, "removed {skill_dir}\n");
     }
     mkdir_all(Path::new(&skill_dir))?;
