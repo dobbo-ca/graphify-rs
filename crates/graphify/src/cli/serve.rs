@@ -672,7 +672,7 @@ fn commit_line(g: &query::Graph) -> String {
     }
     format!(
         "HEAD is {}, graph built at {}: graph may be stale\n",
-        short(&head),
+        short(head),
         short(built)
     )
 }
