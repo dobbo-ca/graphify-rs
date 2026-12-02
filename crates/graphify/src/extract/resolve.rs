@@ -826,7 +826,7 @@ fn import_edges<'r>(
     targets: &[Vec<Vec<String>>],
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
     fn push<'r>(parts: &mut Vec<Vec<ImpRec<'r>>>, n: &mut usize, e: ImpRec<'r>) {
-        if *n % IMP_PART == 0 {
+        if (*n).is_multiple_of(IMP_PART) {
             parts.push(Vec::with_capacity(IMP_PART));
         }
         parts[*n / IMP_PART].push(e);
