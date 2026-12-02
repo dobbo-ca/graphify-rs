@@ -83,7 +83,6 @@ fn object(v: &Value) -> &BTreeMap<String, Value> {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_query_graph() {
     let srv = new_server();
     let out = srv.tool_query_graph(&args(&[("question", s("authValidate"))]));
@@ -98,7 +97,6 @@ fn test_tool_query_graph() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_query_graph_dfs_and_depth_cap() {
     let srv = new_server();
     // depth above 6 is clamped to 6; mode dfs flips the traversal.
@@ -114,7 +112,6 @@ fn test_tool_query_graph_dfs_and_depth_cap() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_query_graph_missing_question() {
     let out = new_server().tool_query_graph(&args(&[]));
     assert!(
@@ -124,7 +121,6 @@ fn test_tool_query_graph_missing_question() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_node() {
     let out = new_server().tool_get_node(&args(&[("label", s("authValidate"))]));
     for want in [
@@ -142,7 +138,6 @@ fn test_tool_get_node() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_node_not_found() {
     let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));
     assert!(
@@ -152,7 +147,6 @@ fn test_tool_get_node_not_found() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_neighbors() {
     let out = new_server().tool_get_neighbors(&args(&[("label", s("checkToken"))]));
     // checkToken is called by authValidate (incoming) and calls log (outgoing).
@@ -167,7 +161,6 @@ fn test_tool_get_neighbors() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_neighbors_relation_filter() {
     let out = new_server().tool_get_neighbors(&args(&[
         ("label", s("checkToken")),
@@ -181,7 +174,6 @@ fn test_tool_get_neighbors_relation_filter() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_community() {
     let out = new_server().tool_get_community(&args(&[("community_id", n(0.0))]));
     assert!(
@@ -195,7 +187,6 @@ fn test_tool_get_community() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_community_not_found() {
     let out = new_server().tool_get_community(&args(&[("community_id", n(99.0))]));
     assert!(
@@ -205,7 +196,6 @@ fn test_tool_get_community_not_found() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_god_nodes() {
     let out = new_server().tool_god_nodes(&args(&[("top_n", n(5.0))]));
     assert!(
@@ -220,7 +210,6 @@ fn test_tool_god_nodes() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_graph_stats() {
     let out = new_server().tool_graph_stats(&Args::new());
     for want in [
@@ -235,7 +224,6 @@ fn test_tool_graph_stats() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_shortest_path() {
     let out = new_server().tool_shortest_path(&args(&[
         ("source", s("authValidate")),
@@ -255,7 +243,6 @@ fn test_tool_shortest_path() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_shortest_path_no_node() {
     let out =
         new_server().tool_shortest_path(&args(&[("source", s("nope")), ("target", s("log"))]));
@@ -266,7 +253,6 @@ fn test_tool_shortest_path_no_node() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_shortest_path_same_node() {
     // Both queries resolve to auth_validate: advise instead of a zero-hop path.
     let out = new_server().tool_shortest_path(&args(&[
@@ -284,7 +270,6 @@ fn test_tool_shortest_path_same_node() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_shortest_path_max_hops() {
     // The path is 2 hops; max_hops=1 must reject it.
     let out = new_server().tool_shortest_path(&args(&[
@@ -318,7 +303,6 @@ fn drive(srv: &mut McpServer, lines: &[&str]) -> Vec<RpcResponse> {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_serve_protocol_handshake() {
     let mut srv = new_server();
     let resps = drive(
@@ -350,7 +334,6 @@ fn test_serve_protocol_handshake() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_serve_tools_call() {
     let mut srv = new_server();
     let resps = drive(
@@ -375,7 +358,6 @@ fn test_serve_tools_call() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_serve_errors() {
     let mut srv = new_server();
     let resps = drive(
@@ -408,7 +390,6 @@ fn test_serve_errors() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_serve_tool_call_bad_arguments() {
     let mut srv = new_server();
     let resps = drive(
@@ -431,7 +412,6 @@ fn test_serve_tool_call_bad_arguments() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_cmd_serve_load_error() {
     // A missing graph.json must surface a load error, not panic.
     let dir = TempDir::new();
@@ -465,7 +445,6 @@ fn big_server(count: usize) -> McpServer {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_neighbors_token_budget() {
     let out = big_server(500)
         .tool_get_neighbors(&args(&[("label", s("hub")), ("token_budget", n(200.0))]));
@@ -482,7 +461,6 @@ fn test_tool_get_neighbors_token_budget() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_community_token_budget() {
     let out = big_server(500).tool_get_community(&args(&[
         ("community_id", n(0.0)),
@@ -495,7 +473,6 @@ fn test_tool_get_community_token_budget() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_get_neighbors_under_budget_not_truncated() {
     let out = new_server().tool_get_neighbors(&args(&[("label", s("authValidate"))]));
     assert!(
@@ -525,7 +502,6 @@ fn path_value(p: &Path) -> Value {
 // The cross-project acceptance check: a server launched on graph A answers a call carrying
 // project_path=B about B, and the default context is restored afterwards.
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_call_tool_project_path() {
     let mut srv = new_server();
     let project = TempDir::new();
@@ -560,7 +536,6 @@ fn test_call_tool_project_path() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_call_tool_project_path_missing_graph() {
     let mut srv = new_server();
     let empty = TempDir::new();
@@ -573,7 +548,6 @@ fn test_call_tool_project_path_missing_graph() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_defs_carry_project_path() {
     for d in tool_defs() {
         let props = match d
@@ -593,7 +567,6 @@ fn test_tool_defs_carry_project_path() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_context_cache_cap() {
     let mut srv = new_server();
     for _ in 0..=MAX_CONTEXTS {
@@ -612,7 +585,6 @@ fn test_context_cache_cap() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_surprising() {
     let out = server_of(SURPRISE_GRAPH).tool_surprising(&Args::new());
     assert!(
@@ -631,7 +603,6 @@ fn test_tool_surprising() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_surprising_top_n() {
     let out = server_of(SURPRISE_GRAPH).tool_surprising(&args(&[("top_n", n(0.0))]));
     assert!(
@@ -641,7 +612,6 @@ fn test_tool_surprising_top_n() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_god_nodes_exclude_hubs_percentile() {
     let out = new_server().tool_god_nodes(&args(&[
         ("top_n", n(5.0)),
@@ -685,7 +655,6 @@ fn graph_built_at(built: &str) -> String {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_graph_stats_commit_line() {
     let repo = TempDir::new();
     let repo = repo.path();
@@ -727,7 +696,6 @@ fn test_graph_stats_commit_line() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_node_arg_aliases() {
     let srv = new_server();
     let want = srv.tool_get_node(&args(&[("label", s("authValidate"))]));
@@ -751,7 +719,6 @@ fn test_node_arg_aliases() {
 
 // A graph.json is untrusted input: only a hex sha may reach git or the output.
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_commit_line_rejects_non_sha() {
     for built in [
         "HEAD",
@@ -769,7 +736,6 @@ fn test_commit_line_rejects_non_sha() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_commit_line_graph_at_repo_root_is_stale() {
     let repo = TempDir::new();
     let repo = repo.path();
@@ -795,7 +761,6 @@ fn test_commit_line_graph_at_repo_root_is_stale() {
 // A full 10-candidate ambiguous error must survive explain_error intact: every candidate, the
 // "(and N more)" tail, and the disambiguation hint.
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_explain_error_keeps_all_candidates() {
     let amb = query::AmbiguousError {
         query: "Handler".to_string(),
@@ -829,7 +794,6 @@ fn test_explain_error_keeps_all_candidates() {
 // Control characters in a node label are still stripped, at the point query's `ambiguous`
 // builds the AmbiguousError rather than when explain_error renders it.
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_explain_error_sanitizes_candidates() {
     let dir = TempDir::new();
     let p = dir.write(
@@ -861,7 +825,6 @@ fn test_explain_error_sanitizes_candidates() {
 // graph_stats is agent-parsed: the coverage line must appear there, not only in the human
 // report.
 #[test]
-#[ignore = "graphify-rs-ihc.22"]
 fn test_tool_graph_stats_reports_unclassified() {
     let root = TempDir::new();
     let p = root.write(

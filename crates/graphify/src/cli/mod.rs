@@ -19,8 +19,6 @@ mod outfp;
 mod prof;
 pub mod save_result;
 mod semantic;
-// graphify-rs-ihc.22: stubs until its code PR
-#[allow(dead_code, unused_variables)]
 pub mod serve;
 mod sigpipe;
 
