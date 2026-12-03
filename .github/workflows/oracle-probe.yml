@@ -25,7 +25,7 @@ jobs:
           # go.mod says go 1.25.0, so the test binary runs with GODEBUG default=go1.25, as the oracle.
           test "$(sed -n 3p go.mod)" = 'go 1.25.0'
           go mod download && go mod verify
-          echo "DefaultGODEBUG: $(go list -f '{{.DefaultGODEBUG}}' ./internal/extract)"
-          go list -f '{{.DefaultGODEBUG}}' ./internal/extract | tr ',' '\n' | grep -qx 'urlstrictcolons=0'
+          echo "DefaultGODEBUG: $(go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify)"
+          go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify | tr ',' '\n' | grep -qx 'urlstrictcolons=0'
           cp "$GITHUB_WORKSPACE/rs/parity/probe/ihc43/ihc43_probe_test.go" internal/extract/
           go test -count=1 -run '^TestIhc43Probe$' -v ./internal/extract
