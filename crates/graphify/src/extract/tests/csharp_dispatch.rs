@@ -102,7 +102,6 @@ fn test_c_sharp_dispatch_two_implementers() {
 /// A non-C# implementer is a name collision, not an implementation. Parses Java too
 /// (graphify-rs-ihc.27).
 #[test]
-#[ignore = "graphify-rs-ihc.27"] // csharp test (ihc.28): parses Java; also needs resolve (ihc.18)
 fn test_c_sharp_dispatch_cross_language() {
     kinds::register_kinds();
     let files = ["IReport.cs", "Report.java"];
