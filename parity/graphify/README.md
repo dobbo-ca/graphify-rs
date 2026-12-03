@@ -39,7 +39,7 @@ with `tool.poetry`); every file whose extension belongs to a group not in `group
 ## The switch
 
 The Rust side only has to match what it implements. `rs-commands.txt` lists those subcommands, one per line
-(it is empty while `build` is not on main).
+(every subcommand in `commands.txt` is listed).
 
 - `gate-go` runs every line; `gate-rs` runs `run.sh /out rs-commands.txt`.
 - The job always runs `gate-go` and uploads it as the artifact `graphify-gate-go` (transcripts, per-corpus times, MANIFEST).
