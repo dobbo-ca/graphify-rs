@@ -3,6 +3,7 @@
 //! `GRAPHIFY_FORCE=1` step of `TestForceBypassesCache` (`crates/graphify/tests/cli_update.rs`).
 //! Go's `runtime.NumCPU()` worker counts are a parameter here (R5): these pass 8.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::core_util::{graph_node_count, write_tree};
@@ -79,7 +80,7 @@ fn test_incremental_update() {
     let files = collect_files(r).expect("collect files");
     let prev = cache::load(&cache_path, &cache_stamp(), WORKERS);
     let prev_stat = cache::load_stat(&stat_path, &cache_stamp());
-    let (_, _, _, stats) = assemble(r, &files, Some(&prev), &prev_stat, WORKERS);
+    let (_, _, _, stats) = assemble(r, &files, &HashMap::new(), Some(&prev), &prev_stat, WORKERS);
     let n = files.len() as i64;
     assert!(
         stats.parsed == 0 && stats.reused == n && stats.dropped == 0,
@@ -105,7 +106,7 @@ fn test_incremental_update() {
     let files = collect_files(r).expect("collect files");
     let prev = cache::load(&cache_path, &cache_stamp(), WORKERS);
     let prev_stat = cache::load_stat(&stat_path, &cache_stamp());
-    let (_, _, _, stats) = assemble(r, &files, Some(&prev), &prev_stat, WORKERS);
+    let (_, _, _, stats) = assemble(r, &files, &HashMap::new(), Some(&prev), &prev_stat, WORKERS);
     let n = files.len() as i64;
     assert!(
         stats.parsed == 1 && stats.reused == n - 1,
@@ -125,7 +126,14 @@ fn test_incremental_update() {
         "update after a change kept the old cache file"
     );
     let prev = cache::load(&cache_path, &cache_stamp(), WORKERS);
-    let (_, _, _, stats) = assemble(r, &files, Some(&prev), &StatIndex::new(), WORKERS);
+    let (_, _, _, stats) = assemble(
+        r,
+        &files,
+        &HashMap::new(),
+        Some(&prev),
+        &StatIndex::new(),
+        WORKERS,
+    );
     assert_eq!(stats.parsed, 0, "cache after a change: reparsed");
 }
 
@@ -362,5 +370,38 @@ fn test_update_says_stale_cache_is_rebuilt() {
     assert!(
         !stderr.contains(NOTICE) && stdout.contains("(0 reparsed, 2 reused"),
         "second update: stdout = {stdout:?}, stderr = {stderr:?}, want all reused and no notice"
+    );
+}
+
+// D-008: a non-UTF-8 name is read through its raw path. Go keys its caches by the raw name, which
+// the lossy key read back from JSON never equals, so the file misses the cache every time.
+#[test]
+fn test_assemble_non_utf8_name() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = TempDir::new();
+    let body = "def f():\n    pass\n";
+    if std::fs::write(root.path().join(OsStr::from_bytes(b"\xff.py")), body).is_err() {
+        return; // the filesystem refuses non-UTF-8 names (APFS)
+    }
+    let rep = crate::detect::collect_files_report(root.path(), WORKERS).expect("walk");
+    assert_eq!(rep.files, ["\u{FFFD}.py"]);
+    let none = StatIndex::new();
+    let (_, cache, stat, stats) = assemble(root.path(), &rep.files, &rep.raw, None, &none, WORKERS);
+    assert!(
+        stats.parsed == 1 && stats.warnings.is_empty(),
+        "first pass: {stats:?}"
+    );
+    let (_, _, _, stats) = assemble(
+        root.path(),
+        &rep.files,
+        &rep.raw,
+        Some(&cache),
+        &stat,
+        WORKERS,
+    );
+    assert!(
+        stats.parsed == 1 && stats.reused == 0 && stats.dropped == 1,
+        "second pass: {stats:?}, want 1 reparsed / 0 reused / 1 removed, as Go"
     );
 }

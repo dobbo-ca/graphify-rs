@@ -8,12 +8,14 @@ list=/parity/graphify/rs-commands.txt
 has() { grep -v '^[[:space:]]*#' "$list" | grep -qx -- "$1"; }
 fail=0
 bad() { echo "DIFF: $1"; fail=1; }
+# the first 40 lines of a unified diff of two files, so the log shows the text
+show() { diff -a -u "$1" "$2" | head -40; }
 echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
   [ -e "$f" ] || continue
-  cmp "$go/t/${f##*/}" "$f" || bad "t/${f##*/}"
+  cmp "$go/t/${f##*/}" "$f" || { bad "t/${f##*/}"; show "$go/t/${f##*/}" "$f"; }
 done
 
 # graphify-out per corpus, only once `build` is listed; export files only once `export` is
@@ -23,7 +25,8 @@ if has build; then
   # shellcheck disable=SC2086
   diff -r $ex "$go/corpus" "$rs/corpus" || bad corpus
   # D-008: graph.json only
-  cmp "$go/corpus/nonutf8/graph.json" "$rs/corpus/nonutf8/graph.json" || bad corpus/nonutf8/graph.json
+  g=corpus/nonutf8/graph.json
+  cmp "$go/$g" "$rs/$g" || { bad "$g"; show "$go/$g" "$rs/$g"; }
 fi
 
 # hook files

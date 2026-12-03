@@ -1,6 +1,7 @@
 //! Port of `largefirst_test.go` (2 tests). Go swaps the `parseFile` var; [`assemble_with`] takes
 //! it as a parameter. Go's `runtime.NumCPU()` workers are a parameter too (R5): these pass 8.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,9 +27,19 @@ fn test_assemble_large_first() {
             root.write(f, body(n).as_bytes());
         }
     }
-    assert_eq!(large_first(root.path(), &files), [3, 1], "large_first");
-    let (results, new_cache, _, stats) =
-        assemble(root.path(), &files, None, &StatIndex::new(), WORKERS);
+    assert_eq!(
+        large_first(root.path(), &files, &HashMap::new()),
+        [3, 1],
+        "large_first"
+    );
+    let (results, new_cache, _, stats) = assemble(
+        root.path(),
+        &files,
+        &HashMap::new(),
+        None,
+        &StatIndex::new(),
+        WORKERS,
+    );
     assert!(
         stats.parsed == 5 && new_cache.len() == 5,
         "parsed {}, cache {}, want 5 and 5",
@@ -74,6 +85,7 @@ fn test_assemble_large_files_in_flight() {
     let (_, _, _, stats) = assemble_with(
         root.path(),
         &files,
+        &HashMap::new(),
         None,
         &StatIndex::new(),
         WORKERS,
