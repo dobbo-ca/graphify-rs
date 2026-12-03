@@ -1,17 +1,25 @@
 //! Port of `serve.go`: `serve [graph.json] [--graph path]`, a minimal MCP server speaking
 //! newline-delimited JSON-RPC 2.0 over stdio. Owner: graphify-rs-ihc.22 (plan Task 22).
-//! Filled by its code PR.
+//!
+//! `renderPathChain`, `modelOf` and `parseGraphFlag` are also ported in `main.rs`
+//! (graphify-rs-ihc.20) for `path` and `god-nodes`; the copies here leave that file alone.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 
-use gostd::json::{RawMessage, Value};
+use gostd::filepath::{abs, base, dir, join};
+use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
+use gostd::strings::{to_lower, trim_space};
 
-use super::{Error, Out};
-use crate::{model, query};
+use super::githead::git_head;
+use super::{Error, Out, msg, path_error};
+use crate::detect::go_lossy;
+use crate::security::sanitize_label;
+use crate::{analyze, model, query};
 
 /// Go `mcpProtocolVersion`: the MCP revision this server speaks.
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -19,18 +27,55 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Go `maxContexts`: how many other projects' graphs stay loaded.
 const MAX_CONTEXTS: usize = 8;
 
+/// Go `nodeArgHelp`.
+const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
+
 /// A tool call's arguments (Go `map[string]any`).
 type Args = BTreeMap<String, Value>;
 
 /// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout.
 pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
-    todo!("graphify-rs-ihc.22")
+    let args = args
+        .iter()
+        .map(|a| go_lossy(a.as_encoded_bytes()))
+        .collect();
+    let (positionals, mut graph_path) = parse_graph_flag(args);
+    if positionals.len() > 1 {
+        return Err(Error::Msg(
+            "usage: graphify serve [graph.json] [--graph path]".to_string(),
+        ));
+    }
+    if let Some(p) = positionals.into_iter().next() {
+        graph_path = p;
+    }
+    serve(Path::new(&graph_path), io::stdin().lock(), stdout)
 }
 
 /// Go `cmdServe` after its argument parsing: loads `graph`, then answers the requests on
 /// `stdin` until it ends.
 pub fn serve(graph: &Path, stdin: impl BufRead, stdout: Out<'_>) -> Result<(), Error> {
-    todo!("graphify-rs-ihc.22")
+    let g = query::load(graph).map_err(msg)?;
+    McpServer::new(g).run(stdin, stdout)
+}
+
+/// Go `parseGraphFlag` (as `main.rs` ports it): the positionals and the `--graph` value,
+/// `defaultGraphPath()` when there is none. A trailing `--graph` is a positional, as in Go.
+fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
+    let mut graph_path = join(&[&super::main::out_dir(), "graph.json"]);
+    let mut positionals = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(a) = args.next() {
+        if a == "--graph"
+            && let Some(v) = args.next()
+        {
+            graph_path = v;
+        } else if let Some(v) = a.strip_prefix("--graph=") {
+            graph_path = v.to_string();
+        } else {
+            positionals.push(a);
+        }
+    }
+    (positionals, graph_path)
 }
 
 /// Go `graphCtx`: everything a tool call needs about one project's graph.
@@ -40,6 +85,19 @@ struct GraphCtx {
     communities: BTreeMap<i64, Vec<String>>,
     /// The graph as a `model::Graph`, for `analyze`.
     god: model::Graph,
+}
+
+impl GraphCtx {
+    /// Go `newGraphCtx`.
+    fn new(g: query::Graph) -> GraphCtx {
+        let communities = communities_of(&g);
+        let god = model_of(&g);
+        GraphCtx {
+            g,
+            communities,
+            god,
+        }
+    }
 }
 
 /// Go `mcpServer`. `ctx` is the graph in scope for the current call (Go's embedded `graphCtx`);
@@ -94,86 +152,792 @@ gostd::json_fields!(decode RpcError, "main.rpcError", {
     message => "message",
 });
 
+/// The anonymous struct `callTool` decodes `params` into.
+#[derive(Default)]
+struct ToolParams {
+    name: String,
+    arguments: RawMessage,
+}
+
+gostd::json_fields!(decode ToolParams, "struct { Name string; Arguments json.RawMessage }", {
+    name => "name",
+    arguments => "arguments",
+});
+
+/// A tool handler (Go `toolHandlers` value).
+type Handler = fn(&McpServer, &Args) -> String;
+
+/// Go `toolHandlers`.
+fn tool_handler(name: &str) -> Option<Handler> {
+    let h: Handler = match name {
+        "query_graph" => McpServer::tool_query_graph,
+        "get_node" => McpServer::tool_get_node,
+        "get_neighbors" => McpServer::tool_get_neighbors,
+        "get_community" => McpServer::tool_get_community,
+        "god_nodes" => McpServer::tool_god_nodes,
+        "surprising_connections" => McpServer::tool_surprising,
+        "graph_stats" => McpServer::tool_graph_stats,
+        "shortest_path" => McpServer::tool_shortest_path,
+        _ => return None,
+    };
+    Some(h)
+}
+
 impl McpServer {
     /// Go `newMCPServer`.
     fn new(g: query::Graph) -> McpServer {
-        todo!("graphify-rs-ihc.22")
+        McpServer {
+            ctx: Rc::new(GraphCtx::new(g)),
+            contexts: BTreeMap::new(),
+        }
     }
 
-    /// Go `contextFor`: loads (and caches) the graph of another project directory.
+    /// Go `contextFor`: loads (and caches) the graph of another project directory. The fixed
+    /// `graphify-out/graph.json` suffix keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
-        todo!("graphify-rs-ihc.22")
+        let key = abs(Path::new(project)).map_err(msg)?;
+        if let Some(c) = self.contexts.get(&key) {
+            return Ok(Rc::clone(c));
+        }
+        let g = query::load(&key.join("graphify-out").join("graph.json")).map_err(msg)?;
+        if self.contexts.len() >= MAX_CONTEXTS {
+            // Go's own shortcut: flush all instead of LRU eviction.
+            self.contexts.clear();
+        }
+        let c = Rc::new(GraphCtx::new(g));
+        self.contexts.insert(key, Rc::clone(&c));
+        Ok(c)
     }
 
-    /// Go `run`: reads newline-delimited requests from `r` and writes the responses to `out`.
-    fn run(&mut self, r: impl BufRead, out: Out<'_>) -> Result<(), Error> {
-        todo!("graphify-rs-ihc.22")
+    /// Go `run`: reads newline-delimited requests from `r` and writes each response to `out`
+    /// (Go `json.NewEncoder(out).Encode`). Notifications get no reply; blank lines are skipped.
+    fn run(&mut self, mut r: impl BufRead, out: Out<'_>) -> Result<(), Error> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = r.read_until(b'\n', &mut line);
+            if !trim_space(&go_lossy(&line)).is_empty()
+                && let Some(resp) = self.handle(&line)
+            {
+                let mut buf = Vec::new();
+                Encoder::new(&mut buf).encode(&resp).map_err(msg)?;
+                out.write_all(&buf)
+                    .and_then(|()| out.flush())
+                    .map_err(|e| path_error("write", Path::new("/dev/stdout"), &e))?;
+            }
+            match read {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => return Err(path_error("read", Path::new("/dev/stdin"), &e)),
+            }
+        }
     }
 
     /// Go `handle`: the response to one message, `None` for a notification.
     fn handle(&mut self, line: &[u8]) -> Option<RpcResponse> {
-        todo!("graphify-rs-ihc.22")
+        let Ok(req) = unmarshal::<RpcRequest>(line) else {
+            return Some(RpcResponse {
+                jsonrpc: "2.0".to_string(),
+                error: Some(RpcError {
+                    code: -32700,
+                    message: "parse error".to_string(),
+                }),
+                ..Default::default()
+            });
+        };
+        let notification = req.id.0.is_empty();
+        match req.method.as_str() {
+            "initialize" => Some(reply(
+                &req,
+                object(vec![
+                    ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
+                    ("capabilities", object(vec![("tools", object(vec![]))])),
+                    (
+                        "serverInfo",
+                        object(vec![
+                            ("name", s("graphify")),
+                            ("version", s(super::main::VERSION)),
+                        ]),
+                    ),
+                ]),
+            )),
+            "tools/list" => Some(reply(
+                &req,
+                object(vec![(
+                    "tools",
+                    Value::Array(tool_defs().into_iter().map(Value::Object).collect()),
+                )]),
+            )),
+            "tools/call" => Some(self.call_tool(&req)),
+            "notifications/initialized" | "notifications/cancelled" => None,
+            _ if notification => None,
+            m => Some(fail(&req, -32601, &format!("method not found: {m}"))),
+        }
     }
 
-    /// Go `callTool`.
+    /// Go `callTool`: routes a `tools/call` request to its handler. A `project_path` argument
+    /// retargets this one call at another project's graph and is not passed to the handler.
     fn call_tool(&mut self, req: &RpcRequest) -> RpcResponse {
-        todo!("graphify-rs-ihc.22")
+        let Ok(p) = unmarshal::<ToolParams>(&req.params.0) else {
+            return fail(req, -32602, "invalid params");
+        };
+        let Some(h) = tool_handler(&p.name) else {
+            return fail(req, -32602, &format!("unknown tool: {}", p.name));
+        };
+        let mut args = Args::new();
+        if !p.arguments.0.is_empty() && unmarshal_into(&p.arguments.0, &mut args).is_err() {
+            return fail(req, -32602, "invalid arguments");
+        }
+        let project = arg_string(&args, "project_path").to_string();
+        let prev = if project.is_empty() {
+            None
+        } else {
+            match self.context_for(&project) {
+                Ok(c) => Some(std::mem::replace(&mut self.ctx, c)),
+                Err(e) => return text_result(req, format!("Error: {e}")),
+            }
+        };
+        args.remove("project_path");
+        let text = h(self, &args);
+        if let Some(prev) = prev {
+            self.ctx = prev;
+        }
+        text_result(req, text)
     }
 
     /// Go `toolQueryGraph`.
     fn tool_query_graph(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let question = arg_string(args, "question");
+        if question.is_empty() {
+            return "Error: question is required.".to_string();
+        }
+        let dfs = arg_string(args, "mode") == "dfs";
+        let depth = arg_int(args, "depth", 3).clamp(1, 6);
+        query::ask(
+            &self.ctx.g,
+            question,
+            dfs,
+            depth,
+            arg_token_budget(args),
+            &arg_strings(args, "context_filter"),
+        )
     }
 
     /// Go `toolGetNode`.
     fn tool_get_node(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let label = node_arg(args);
+        if label.is_empty() {
+            return NODE_ARG_HELP.to_string();
+        }
+        let ex = match query::explain(&self.ctx.g, label) {
+            Ok(ex) => ex,
+            Err(e) => return explain_error(label, &e),
+        };
+        let n = &ex.node;
+        let comm = n.community.map_or_else(String::new, |c| c.to_string());
+        [
+            format!("Node: {}", sanitize_label(label_or_id(n))),
+            format!("  ID: {}", sanitize_label(&n.id)),
+            format!(
+                "  Source: {} {}",
+                sanitize_label(&n.source_file),
+                sanitize_label(&n.source_location)
+            ),
+            format!("  Type: {}", sanitize_label(&n.file_type)),
+            format!("  Community: {}", sanitize_label(&comm)),
+            format!("  Degree: {}", self.ctx.god.degree(&n.id)),
+        ]
+        .join("\n")
     }
 
     /// Go `toolGetNeighbors`.
     fn tool_get_neighbors(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let label = node_arg(args);
+        if label.is_empty() {
+            return NODE_ARG_HELP.to_string();
+        }
+        let ex = match query::explain(&self.ctx.g, label) {
+            Ok(ex) => ex,
+            Err(e) => return explain_error(label, &e),
+        };
+        let rel_filter = to_lower(arg_string(args, "relation_filter"));
+        let mut items = Vec::new();
+        for nb in &ex.neighbors {
+            if !rel_filter.is_empty() && !to_lower(&nb.relation).contains(&rel_filter) {
+                continue;
+            }
+            let arrow = if nb.direction == "<-" { "<--" } else { "-->" };
+            items.push(format!(
+                "  {arrow} {} [{}]",
+                sanitize_label(&nb.label),
+                sanitize_label(&nb.relation)
+            ));
+        }
+        let header = format!("Neighbors of {}:", sanitize_label(label_or_id(&ex.node)));
+        budget_lines(&header, &items, arg_token_budget(args))
     }
 
-    /// Go `toolGetCommunity`.
+    /// Go `toolGetCommunity`. Go sorts the community's slice in place; the order is not read
+    /// anywhere else (`analyze::surprising` only maps node to community), so a sorted copy.
     fn tool_get_community(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let cid = arg_int(args, "community_id", -1);
+        let mut nodes = match self.ctx.communities.get(&cid) {
+            Some(nodes) if !nodes.is_empty() => nodes.clone(),
+            _ => return format!("Community {cid} not found."),
+        };
+        nodes.sort();
+        let items: Vec<String> = nodes
+            .iter()
+            .map(|id| {
+                let (label, src) = match self.ctx.god.node(id) {
+                    Some(n) => (n.label.as_str(), n.source_file.as_str()),
+                    None => (id.as_str(), ""),
+                };
+                format!("  {} [{}]", sanitize_label(label), sanitize_label(src))
+            })
+            .collect();
+        let header = format!("Community {cid} ({} nodes):", nodes.len());
+        budget_lines(&header, &items, arg_token_budget(args))
     }
 
     /// Go `toolGodNodes`.
     fn tool_god_nodes(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let nodes = analyze::god_nodes(
+            &self.ctx.god,
+            arg_int(args, "top_n", 10),
+            arg_int(args, "exclude_hubs_percentile", 0),
+        );
+        let mut lines = vec!["God nodes (most connected):".to_string()];
+        for (i, n) in nodes.iter().enumerate() {
+            lines.push(format!(
+                "  {}. {} - {} edges",
+                i + 1,
+                sanitize_label(&n.label),
+                n.degree
+            ));
+        }
+        lines.join("\n")
     }
 
-    /// Go `toolSurprising`.
+    /// Go `toolSurprising`: the report's cross-file "surprising connections".
     fn tool_surprising(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let found = analyze::surprising(
+            &self.ctx.god,
+            &self.ctx.communities,
+            arg_int(args, "top_n", 5),
+        );
+        if found.is_empty() {
+            return "No surprising connections - all connections are within the same source files."
+                .to_string();
+        }
+        let mut lines =
+            vec!["Surprising connections (cross-file, ranked by how non-obvious):".to_string()];
+        for (i, c) in found.iter().enumerate() {
+            let note = if c.note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", c.note)
+            };
+            lines.push(format!(
+                "  {}. {} --{}--> {} [{}]",
+                i + 1,
+                sanitize_label(&c.source),
+                c.relation,
+                sanitize_label(&c.target),
+                c.confidence
+            ));
+            lines.push(format!(
+                "     {} -> {}{note}",
+                c.source_files[0], c.source_files[1]
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Go `toolGraphStats`.
-    fn tool_graph_stats(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+    fn tool_graph_stats(&self, _args: &Args) -> String {
+        let g = &self.ctx.g;
+        let total = g.links.len().max(1);
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for l in &g.links {
+            let c = if l.confidence.is_empty() {
+                "EXTRACTED"
+            } else {
+                l.confidence.as_str()
+            };
+            *counts.entry(c).or_default() += 1;
+        }
+        // Go `int(float64(counts[k])/float64(total)*100 + 0.5)`.
+        let pct = |k: &str| {
+            go_int(counts.get(k).copied().unwrap_or(0) as f64 / total as f64 * 100.0 + 0.5)
+        };
+        let mut out = format!(
+            "Nodes: {}\nEdges: {}\nCommunities: {}\nEXTRACTED: {}%\nINFERRED: {}%\nAMBIGUOUS: {}%\n",
+            g.nodes.len(),
+            g.links.len(),
+            self.ctx.communities.len(),
+            pct("EXTRACTED"),
+            pct("INFERRED"),
+            pct("AMBIGUOUS")
+        );
+        // Corpus coverage: how much of the repo no extractor could read.
+        let u = g.unclassified_summary();
+        if !u.is_empty() {
+            out += &u;
+            out.push('\n');
+        }
+        out + &commit_line(g)
     }
 
     /// Go `toolShortestPath`.
     fn tool_shortest_path(&self, args: &Args) -> String {
-        todo!("graphify-rs-ihc.22")
+        let (src, tgt) = (arg_string(args, "source"), arg_string(args, "target"));
+        let undirected = matches!(args.get("undirected"), Some(Value::Bool(true)));
+        match query::path_edges(
+            &self.ctx.g,
+            src,
+            tgt,
+            arg_int(args, "max_hops", 8),
+            undirected,
+        ) {
+            Ok(res) => format!(
+                "Shortest path ({} hops):\n  {}",
+                res.edges.len(),
+                render_path_chain(&res)
+            ),
+            Err(e @ query::Error::NoDirectedPath(_)) => format!("{e}; retry with undirected=true"),
+            // advisory, not a hard error
+            Err(e @ (query::Error::SameNode(_) | query::Error::MaxHops(_))) => e.to_string(),
+            Err(e) => format!("Error: {e}"),
+        }
     }
 }
 
-/// Go `commitLine`: whether the graph still matches the repo, as a line (or `""`).
+/// Go `communitiesOf`: community id to node ids, from each node's persisted community.
+fn communities_of(g: &query::Graph) -> BTreeMap<i64, Vec<String>> {
+    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for n in &g.nodes {
+        if let Some(c) = n.community {
+            out.entry(c).or_default().push(n.id.clone());
+        }
+    }
+    out
+}
+
+/// Go `modelOf`: a `model::Graph` of the loaded graph.json, for `analyze`.
+fn model_of(g: &query::Graph) -> model::Graph {
+    let mut m = model::Graph::new();
+    for n in &g.nodes {
+        m.add_node(model::Node {
+            id: n.id.clone(),
+            label: n.label.clone(),
+            file_type: n.file_type.clone(),
+            source_file: n.source_file.clone(),
+            source_location: n.source_location.clone(),
+            ..Default::default()
+        });
+    }
+    for l in &g.links {
+        m.add_edge(model::Edge {
+            source: l.source.clone(),
+            target: l.target.clone(),
+            relation: model::rel(&l.relation),
+            confidence: model::conf(&l.confidence),
+            ..Default::default()
+        });
+    }
+    m
+}
+
+/// Go `mcpServer.reply`.
+fn reply(req: &RpcRequest, result: Value) -> RpcResponse {
+    RpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: req.id.clone(),
+        result,
+        error: None,
+    }
+}
+
+/// Go `mcpServer.fail`.
+fn fail(req: &RpcRequest, code: i64, message: &str) -> RpcResponse {
+    RpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: req.id.clone(),
+        result: Value::Null,
+        error: Some(RpcError {
+            code,
+            message: message.to_string(),
+        }),
+    }
+}
+
+/// Go `mcpServer.textResult`: a tool's text in the MCP content envelope.
+fn text_result(req: &RpcRequest, text: String) -> RpcResponse {
+    reply(
+        req,
+        object(vec![(
+            "content",
+            Value::Array(vec![object(vec![
+                ("type", s("text")),
+                ("text", Value::String(text)),
+            ])]),
+        )]),
+    )
+}
+
+/// Go `map[string]any{...}`.
+fn map(kv: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
+    kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+fn object(kv: Vec<(&str, Value)>) -> Value {
+    Value::Object(map(kv))
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+/// Go `argTokenBudget`: `token_budget`, 2000 when absent or below 1.
+fn arg_token_budget(args: &Args) -> i64 {
+    match arg_int(args, "token_budget", 2000) {
+        b if b < 1 => 2000,
+        b => b,
+    }
+}
+
+/// Go `budgetLines`: `header` and the `items` that fit in about 3 characters per token, with a
+/// truncation notice first when some are cut.
+fn budget_lines(header: &str, items: &[String], token_budget: i64) -> String {
+    let char_budget = token_budget.wrapping_mul(3);
+    let (mut used, mut shown) = (header.len() as i64, items.len());
+    for (i, l) in items.iter().enumerate() {
+        used = used.wrapping_add(l.len() as i64 + 1);
+        if used > char_budget {
+            shown = i;
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(shown + 2);
+    if shown < items.len() {
+        out.push(format!(
+            "Truncated: {shown} of {} shown (~{token_budget}-token budget; raise token_budget or narrow the query)",
+            items.len()
+        ));
+    }
+    out.push(header.to_string());
+    out.extend_from_slice(&items[..shown]);
+    out.join("\n")
+}
+
+/// Go `commitLine`: whether the graph still matches the repo. A graph built at an ancestor of
+/// HEAD is fresh when nothing outside the graph dir changed since.
 fn commit_line(g: &query::Graph) -> String {
-    todo!("graphify-rs-ihc.22")
+    let built = g.built_at_commit.as_str();
+    // Go `shaRe` (`^[0-9a-f]{7,40}$`): graph.json is untrusted, only a sha reaches git and the
+    // client.
+    if !(7..=40).contains(&built.len())
+        || !built
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return String::new();
+    }
+    let d = dir(&go_lossy(g.path.as_os_str().as_encoded_bytes()));
+    let head = git_head(Path::new(&d));
+    if head.is_empty() {
+        return format!("Built at commit: {built}\n");
+    }
+    // Go `exec.Command(...).Run() == nil`; Go gives the child null stdio.
+    let git = |a: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .args(a)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    };
+    // Only a graphify-out dir is safe to exclude: any other dir may hold source.
+    let head = head.as_str();
+    let mut diff = vec!["diff", "--quiet", built, head, "--", ":/"];
+    if base(&d) == "graphify-out" {
+        diff.push(":(exclude).");
+    }
+    if built == head || (git(&["merge-base", "--is-ancestor", built, head]) && git(&diff)) {
+        return format!("Built at commit: {built} (matches HEAD)\n");
+    }
+    format!(
+        "HEAD is {}, graph built at {}: graph may be stale\n",
+        short(head),
+        short(built)
+    )
 }
 
-/// Go `explainError`: a `query::explain` failure for MCP callers.
+/// Go `s[:7]` when longer: bytes, so a cut through a character is U+FFFD per byte (R3).
+fn short(s: &str) -> String {
+    go_lossy(&s.as_bytes()[..s.len().min(7)])
+}
+
+/// Go `renderPathChain`: the path as `a --calls [INFERRED]--> b`, with `<--rel--` for a hop
+/// whose stored edge points against the direction of travel.
+fn render_path_chain(res: &query::PathResult) -> String {
+    let mut b = sanitize_label(label_or_id(&res.nodes[0]));
+    for (i, e) in res.edges.iter().enumerate() {
+        let next = sanitize_label(label_or_id(&res.nodes[i + 1]));
+        let conf = if e.confidence.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", e.confidence)
+        };
+        if e.forward {
+            b += &format!(" --{}{conf}--> {next}", e.relation);
+        } else {
+            b += &format!(" <--{}{conf}-- {next}", e.relation);
+        }
+    }
+    b
+}
+
+/// Go `explainError`: a `query::explain` failure for MCP callers. An ambiguous query keeps its
+/// candidate list (already sanitized by `query`) so the caller can disambiguate.
 fn explain_error(label: &str, err: &query::Error) -> String {
-    todo!("graphify-rs-ihc.22")
+    match err {
+        query::Error::Ambiguous(amb) => amb.to_string(),
+        _ => format!("No node matching '{label}' found."),
+    }
 }
 
-/// Go `toolDefs`: the tool definitions `tools/list` advertises.
+/// Go `labelOrID`.
+fn label_or_id(n: &query::Node) -> &str {
+    if n.label.is_empty() { &n.id } else { &n.label }
+}
+
+/// Go `nodeArg`: the first non-empty of `label`, `node_id`, `id`.
+fn node_arg(args: &Args) -> &str {
+    ["label", "node_id", "id"]
+        .into_iter()
+        .map(|k| arg_string(args, k))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+/// Go `argString`: a string argument, `""` when absent or not a string.
+fn arg_string<'a>(args: &'a Args, key: &str) -> &'a str {
+    match args.get(key) {
+        Some(Value::String(v)) => v,
+        _ => "",
+    }
+}
+
+/// Go `argInt`: a number argument as Go `int(v)`, `def` when absent or not a number.
+fn arg_int(args: &Args, key: &str, def: i64) -> i64 {
+    match args.get(key) {
+        Some(Value::Number(v)) => go_int(*v),
+        _ => def,
+    }
+}
+
+/// Go `int(f)` on amd64 (`CVTTSD2SQ`): toward zero, and `i64::MIN` for NaN or out of range,
+/// where Rust `as` saturates. Same on every arch (Go arm64 saturates): see D-010 in parity/DIVERGENCES.md.
+fn go_int(f: f64) -> i64 {
+    const LIM: f64 = 9_223_372_036_854_775_808.0;
+    if (-LIM..LIM).contains(&f) {
+        f as i64
+    } else {
+        i64::MIN
+    }
+}
+
+/// Go `argStrings`: a string-array argument, skipping non-string elements.
+fn arg_strings(args: &Args, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Go `toolDefs`: the tool definitions `tools/list` advertises. Every tool also takes
+/// `project_path`.
 fn tool_defs() -> Vec<BTreeMap<String, Value>> {
-    todo!("graphify-rs-ihc.22")
+    let schema = |props: Vec<(&str, Value)>, required: &[&str]| {
+        let mut props = map(props);
+        props.insert(
+            "project_path".to_string(),
+            typed(
+                "string",
+                "Optional: path to another project containing graphify-out/graph.json (default: the project serve was launched with)",
+            ),
+        );
+        let mut schema = map(vec![
+            ("type", s("object")),
+            ("properties", Value::Object(props)),
+        ]);
+        if !required.is_empty() {
+            schema.insert(
+                "required".to_string(),
+                Value::Array(required.iter().copied().map(s).collect()),
+            );
+        }
+        Value::Object(schema)
+    };
+    let str_ = || object(vec![("type", s("string"))]);
+    let int = || object(vec![("type", s("integer"))]);
+    let tool = |name: &str, description: &str, input: Value| {
+        map(vec![
+            ("name", s(name)),
+            ("description", s(description)),
+            ("inputSchema", input),
+        ])
+    };
+    vec![
+        tool(
+            "query_graph",
+            "Search the knowledge graph using BFS or DFS. Returns relevant nodes and edges as text context.",
+            schema(
+                vec![
+                    (
+                        "question",
+                        typed("string", "Natural language question or keyword search"),
+                    ),
+                    (
+                        "mode",
+                        object(vec![
+                            ("type", s("string")),
+                            ("enum", Value::Array(vec![s("bfs"), s("dfs")])),
+                            (
+                                "description",
+                                s("bfs=broad context, dfs=trace a specific path"),
+                            ),
+                        ]),
+                    ),
+                    ("depth", typed("integer", "Traversal depth (1-6)")),
+                    ("token_budget", typed("integer", "Max output tokens")),
+                    (
+                        "context_filter",
+                        object(vec![
+                            ("type", s("array")),
+                            ("items", str_()),
+                            (
+                                "description",
+                                s(
+                                    "Optional: restrict traversal to these edge relations (e.g. [\"calls\"])",
+                                ),
+                            ),
+                        ]),
+                    ),
+                ],
+                &["question"],
+            ),
+        ),
+        tool(
+            "get_node",
+            "Get full details for a specific node by label or ID.",
+            schema(vec![("label", str_()), ("node_id", str_())], &[]),
+        ),
+        tool(
+            "get_neighbors",
+            "Get all direct neighbors of a node with edge details.",
+            schema(
+                vec![
+                    ("label", str_()),
+                    ("node_id", str_()),
+                    (
+                        "relation_filter",
+                        typed("string", "Optional: filter by relation type"),
+                    ),
+                    (
+                        "token_budget",
+                        typed("integer", "Max output tokens (default 2000)"),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool(
+            "get_community",
+            "Get all nodes in a community by community ID.",
+            schema(
+                vec![
+                    (
+                        "community_id",
+                        typed("integer", "Community ID (0-indexed by size)"),
+                    ),
+                    (
+                        "token_budget",
+                        typed("integer", "Max output tokens (default 2000)"),
+                    ),
+                ],
+                &["community_id"],
+            ),
+        ),
+        tool(
+            "god_nodes",
+            "Return the most connected nodes - the core abstractions of the knowledge graph.",
+            schema(
+                vec![
+                    ("top_n", int()),
+                    (
+                        "exclude_hubs_percentile",
+                        typed(
+                            "integer",
+                            "Suppress nodes whose degree exceeds this percentile (0-100) of the degree distribution, matching cluster()'s hub exclusion",
+                        ),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool(
+            "surprising_connections",
+            "Return non-obvious cross-file connections, ranked by how surprising they are (bridging separate communities ranks highest). Use to discover what unexpectedly couples two subsystems.",
+            schema(vec![("top_n", int())], &[]),
+        ),
+        tool(
+            "graph_stats",
+            "Return summary statistics: node count, edge count, communities, confidence breakdown.",
+            schema(vec![], &[]),
+        ),
+        tool(
+            "shortest_path",
+            "Find the shortest path between two concepts in the knowledge graph, following edge direction. Each hop is annotated with its relation and confidence.",
+            schema(
+                vec![
+                    ("source", typed("string", "Source concept label or keyword")),
+                    ("target", typed("string", "Target concept label or keyword")),
+                    (
+                        "max_hops",
+                        typed(
+                            "integer",
+                            "Reject paths longer than this many hops (default 8)",
+                        ),
+                    ),
+                    (
+                        "undirected",
+                        typed(
+                            "boolean",
+                            "Ignore edge direction (default false: follow edges forwards only)",
+                        ),
+                    ),
+                ],
+                &["source", "target"],
+            ),
+        ),
+    ]
+}
+
+/// `{"type": t, "description": description}`.
+fn typed(t: &str, description: &str) -> Value {
+    object(vec![("type", s(t)), ("description", s(description))])
 }
 
 #[cfg(test)]
