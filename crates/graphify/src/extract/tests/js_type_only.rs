@@ -46,20 +46,21 @@ fn test_import_type_statement_is_stamped() {
 }
 
 #[test]
-#[ignore = "graphify-rs-ihc.18 follow-up: Go jsMods.edges (jsmodules.go:168) never sets TypeOnly on re_exports edges, so the export-type re-export is unstamped in Go too; the expectation is upstream's"]
 fn test_export_type_reexport_is_stamped() {
     let ext = extract_ts(&[
         ("v1.ts", "export type RouterType = { v: number };\n"),
         ("types.ts", "export type { RouterType } from \"./v1.js\";\n"),
     ]);
-    let edges = edges_of(
-        &ext,
-        "types.ts",
-        &[Relation::IMPORTS_FROM, Relation::RE_EXPORTS],
-    );
+    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (imports_from is stamped; the two re_exports are not)
+    let imports = edges_of(&ext, "types.ts", &[Relation::IMPORTS_FROM]);
     assert!(
-        !edges.is_empty() && edges.iter().all(|e| e.type_only()),
-        "{edges:?}"
+        !imports.is_empty() && imports.iter().all(|e| e.type_only()),
+        "{imports:?}"
+    );
+    let re_exports = edges_of(&ext, "types.ts", &[Relation::RE_EXPORTS]);
+    assert!(
+        re_exports.len() == 2 && !re_exports.iter().any(|e| e.type_only()),
+        "{re_exports:?}"
     );
 }
 
