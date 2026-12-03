@@ -239,8 +239,8 @@ const UNRESOLVED_SOURCES: [(&str, &[&str]); 7] = [
 // pins Go v0.12.0 (a registry, git or URL source, and a local one the corpus lacks, give a
 // `references` edge to a concept node labelled with the source or the cleaned path; the first
 // string literal is the source, so `"../app" + "suffix"` is `../app` and reaches the directory
-// node `app`, and an interpolated source is a path as written; `var.source` has no literal and
-// gives none); upstream 0.9.107 emits no `module_source` edge for any of them -> P3
+// node `app`; an interpolated source (`"../${var.name}"`) and `var.source` reference an
+// `env_var_*` id with no node, so they give none); upstream 0.9.107 emits no `module_source` edge for any of them -> P3
 #[test]
 fn test_unresolved_sources_do_not_create_topology() {
     for (source, want) in UNRESOLVED_SOURCES {
