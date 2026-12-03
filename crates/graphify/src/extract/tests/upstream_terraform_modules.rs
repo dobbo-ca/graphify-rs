@@ -230,7 +230,8 @@ const UNRESOLVED_SOURCES: [(&str, &[&str]); 7] = [
         &["https://example.com/module.zip"],
     ),
     ("\"../missing\"", &["missing"]),
-    ("\"../${var.name}\"", &["${var.name}"]),
+    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (the `references` edge reaches `env_var_name`, which has no node)
+    ("\"../${var.name}\"", &[]),
     ("var.source", &[]),
     ("\"../app\" + \"suffix\"", &["app"]),
 ];
@@ -238,10 +239,9 @@ const UNRESOLVED_SOURCES: [(&str, &[&str]); 7] = [
 // pins Go v0.12.0 (a registry, git or URL source, and a local one the corpus lacks, give a
 // `references` edge to a concept node labelled with the source or the cleaned path; the first
 // string literal is the source, so `"../app" + "suffix"` is `../app` and reaches the directory
-// node `app`, and an interpolated source is a path as written; `var.source` has no literal and
-// gives none); upstream 0.9.107 emits no `module_source` edge for any of them -> P3
+// node `app`; an interpolated source (`"../${var.name}"`) and `var.source` reference an
+// `env_var_*` id with no node, so they give none); upstream 0.9.107 emits no `module_source` edge for any of them -> P3
 #[test]
-#[ignore = "graphify-rs-ihc.18 follow-up: the hcl extractor makes no ModRef for the interpolated source `../${var.name}` (tf_attr_string finds no string_lit in it, as Go terraform.go:414), so resolve has nothing to bind; check the pinned Go value against the oracle"]
 fn test_unresolved_sources_do_not_create_topology() {
     for (source, want) in UNRESOLVED_SOURCES {
         let caller = format!("module \"app\" {{ source = {source} }}\n");
