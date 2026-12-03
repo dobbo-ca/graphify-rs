@@ -6,11 +6,11 @@
 //! `merge-driver`, `validate`) read the graph through the `query` package (graphify-rs-ihc.13);
 //! `path` and `god-nodes` use `renderPathChain` and `modelOf` of `serve.go`, ported here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -226,10 +226,12 @@ pub(crate) struct AssembleStats {
 
 /// Go `assemble`: one result per file in `files` order, re-parsing only files whose hash differs
 /// from `prev` (`None`: Go's nil cache, a cold build, which parses the large files first).
+/// `raw` is [`WalkReport::raw`]: the on-disk path of each non-UTF-8 name (D-008).
 /// `workers` is Go's `runtime.NumCPU()` (R5).
 pub(crate) fn assemble(
     root: &Path,
     files: &[String],
+    raw: &HashMap<String, PathBuf>,
     prev: Option<&Cache>,
     prev_stat: &StatIndex,
     workers: usize,
@@ -237,6 +239,7 @@ pub(crate) fn assemble(
     assemble_with(
         root,
         files,
+        raw,
         prev,
         prev_stat,
         workers,
@@ -282,8 +285,7 @@ impl Drop for BigHeld<'_> {
 }
 
 /// Go `os.ReadFile` with Go's error text (`open <path>: ...` or `read <path>: ...`).
-fn read_file(path: &str) -> io::Result<Vec<u8>> {
-    let p = Path::new(path);
+fn read_file(p: &Path) -> io::Result<Vec<u8>> {
     let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?;
     let mut b = Vec::new();
     f.read_to_end(&mut b)
@@ -300,6 +302,7 @@ fn read_file(path: &str) -> io::Result<Vec<u8>> {
 pub(crate) fn assemble_with(
     root: &Path,
     files: &[String],
+    raw: &HashMap<String, PathBuf>,
     prev: Option<&Cache>,
     prev_stat: &StatIndex,
     workers: usize,
@@ -310,7 +313,7 @@ pub(crate) fn assemble_with(
     let workers = workers.min(files.len()).max(1);
     // Cold build only: an update parses few files and already stats each.
     let big = if prev.is_none() {
-        large_first(root, files)
+        large_first(root, files, raw)
     } else {
         Vec::new()
     };
@@ -329,11 +332,19 @@ pub(crate) fn assemble_with(
 
     let one = |i: usize| -> Slot {
         let key = &files[i];
-        let (ps, ps_ok) = prev_stat.get(key).map_or((&no_stat, false), |p| (p, true));
-        let Some((h, stat, src)) = cache::hash_file(&root.join(key), ps, ps_ok) else {
+        // D-008: a non-UTF-8 name is read through its raw path. Go keys both caches by the raw
+        // name, which never equals the lossy key read back from JSON, so such a file misses.
+        let raw_key = raw.get(key);
+        let (ps, ps_ok) = match raw_key {
+            Some(_) => (&no_stat, false),
+            None => prev_stat.get(key).map_or((&no_stat, false), |p| (p, true)),
+        };
+        let path = root.join(raw_key.map_or(Path::new(key), PathBuf::as_path));
+        let Some((h, stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
             return Slot::Skipped(format!("  warning: skipped {key}\n"));
         };
-        if let Some(e) = prev.and_then(|p| p.get(key))
+        if raw_key.is_none()
+            && let Some(e) = prev.and_then(|p| p.get(key))
             && e.hash == h
         {
             return Slot::Done(Box::new(e.clone()), stat, true);
@@ -341,7 +352,9 @@ pub(crate) fn assemble_with(
         // Not a cache hit, so it must parse. If the stat fastpath skipped the read, read now.
         let src = match src {
             Some(b) => b,
-            None => match read_file(&join(&[&root_s, key])) {
+            None => match read_file(
+                &raw_key.map_or_else(|| PathBuf::from(join(&[&root_s, key])), |r| root.join(r)),
+            ) {
                 Ok(b) => b,
                 Err(e) => return Slot::Skipped(format!("  warning: skipped {key} ({e})\n")),
             },
@@ -407,13 +420,21 @@ pub(crate) fn assemble_with(
         }
     }
     if let Some(prev) = prev {
-        stats.dropped = prev.keys().filter(|f| !new_cache.contains_key(*f)).count() as i64;
+        // Go's new cache holds a non-UTF-8 file under its raw name, so its lossy key is dropped.
+        stats.dropped = prev
+            .keys()
+            .filter(|f| !new_cache.contains_key(*f) || raw.contains_key(*f))
+            .count() as i64;
     }
     (results, new_cache, new_stat, stats)
 }
 
 /// Go `largeFirst`: the indexes of the files of [`BIG_FILE`] bytes or more, largest first.
-pub(crate) fn large_first(root: &Path, files: &[String]) -> Vec<usize> {
+pub(crate) fn large_first(
+    root: &Path,
+    files: &[String],
+    raw: &HashMap<String, PathBuf>,
+) -> Vec<usize> {
     // As cache.HashFile: more stat threads only add time in the kernel.
     const WORKERS: usize = 4;
     let mut sizes = vec![0u64; files.len()];
@@ -423,7 +444,12 @@ pub(crate) fn large_first(root: &Path, files: &[String]) -> Vec<usize> {
                 s.spawn(move || {
                     (w..files.len())
                         .step_by(WORKERS)
-                        .map(|i| (i, fs::metadata(root.join(&files[i])).map_or(0, |m| m.len())))
+                        .map(|i| {
+                            let f = raw
+                                .get(&files[i])
+                                .map_or(Path::new(&files[i]), PathBuf::as_path);
+                            (i, fs::metadata(root.join(f)).map_or(0, |m| m.len()))
+                        })
                         .collect::<Vec<_>>()
                 })
             })
@@ -522,7 +548,14 @@ pub(crate) fn write_outputs(
         export::read_shrink_guard(Path::new(&graph_path))
     };
     if sem.enabled {
-        let ext = match enrich(root, extract::join(nodes, edges), sem, stdout, stderr) {
+        let ext = match enrich(
+            root,
+            &walk.raw,
+            extract::join(nodes, edges),
+            sem,
+            stdout,
+            stderr,
+        ) {
             Ok(ext) => ext,
             Err(e) => {
                 drop_cache(&mut saved);
@@ -692,8 +725,14 @@ pub(crate) fn cmd_build_with(
         return Err(no_files(root));
     }
     let mut manifests = start_manifests(root, opts.no_manifests);
-    let (mut results, new_cache, new_stat, stats) =
-        assemble(Path::new(root), files, None, &StatIndex::new(), workers);
+    let (mut results, new_cache, new_stat, stats) = assemble(
+        Path::new(root),
+        files,
+        &rep.raw,
+        None,
+        &StatIndex::new(),
+        workers,
+    );
     for w in &stats.warnings {
         w!(stderr, "{w}")?;
     }
@@ -937,8 +976,14 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     if force || env_force() {
         (prev, prev_stat) = (None, StatIndex::new());
     }
-    let (mut results, new_cache, new_stat, stats) =
-        assemble(Path::new(&root), files, prev.as_ref(), &prev_stat, workers);
+    let (mut results, new_cache, new_stat, stats) = assemble(
+        Path::new(&root),
+        files,
+        &rep.raw,
+        prev.as_ref(),
+        &prev_stat,
+        workers,
+    );
     for w in &stats.warnings {
         w!(stderr, "{w}")?;
     }

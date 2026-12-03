@@ -1,6 +1,7 @@
 //! Port of `cmd/graphify/semantic.go`: the opt-in `--semantic` stage of `build`.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gostd::filepath::join;
 
@@ -36,13 +37,14 @@ const PROSE_TYPES: [&str; 5] = ["document", "note", "learning", "decision", "adr
 /// extraction, loading and saving the semantic cache beside graph.json.
 pub(crate) fn enrich(
     root: &str,
+    raw: &HashMap<String, PathBuf>,
     ext: Extraction,
     opts: &SemanticOpts,
     stdout: Out<'_>,
     stderr: Out<'_>,
 ) -> Result<Extraction, Error> {
     let backend = new_semantic_backend(&opts.backend)?;
-    let notes = collect_notes(root, &ext);
+    let notes = collect_notes(root, raw, &ext);
     if notes.is_empty() {
         return Ok(ext);
     }
@@ -76,13 +78,18 @@ fn new_semantic_backend(name: &str) -> Result<Box<dyn Backend>, Error> {
     }
 }
 
-/// Go `collectNotes`: a note per prose node with a readable source file.
-fn collect_notes(root: &str, ext: &Extraction) -> Vec<Note> {
+/// Go `collectNotes`: a note per prose node with a readable source file. `raw` gives the on-disk
+/// path of a non-UTF-8 name (D-008).
+fn collect_notes(root: &str, raw: &HashMap<String, PathBuf>, ext: &Extraction) -> Vec<Note> {
     ext.nodes
         .iter()
         .filter(|n| !n.source_file.is_empty() && PROSE_TYPES.contains(&n.file_type.as_str()))
         .filter_map(|n| {
-            let body = std::fs::read(join(&[root, &n.source_file])).ok()?;
+            let body = match raw.get(&n.source_file) {
+                Some(r) => std::fs::read(Path::new(root).join(r)),
+                None => std::fs::read(join(&[root, &n.source_file])),
+            }
+            .ok()?;
             Some(Note {
                 id: n.id.clone(),
                 file: n.source_file.clone(),
