@@ -284,12 +284,9 @@ fn quote(s: &str) -> String {
 }
 
 fn diff_nodes(go: &Graph, rs: &Graph, out: &mut Vec<Diff>) {
-    let by_id = |g: &Graph| {
-        g.nodes
-            .iter()
-            .map(|n| (n.id.as_str(), n))
-            .collect::<BTreeMap<_, _>>()
-    };
+    fn by_id(g: &Graph) -> BTreeMap<&str, &Node> {
+        g.nodes.iter().map(|n| (n.id.as_str(), n)).collect()
+    }
     let (a, b) = (by_id(go), by_id(rs));
     let ids: BTreeSet<_> = a.keys().chain(b.keys()).copied().collect();
     let mk = |op, key: &str, files: Vec<String>, detail: String| Diff {
