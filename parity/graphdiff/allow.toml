@@ -1,0 +1,2 @@
+# graphdiff allowlist (format: README.md). One [[rule]] per recorded divergence (parity/DIVERGENCES.md).
+# Empty: graphify-rs must equal graphify-go v0.12.0 on node and edge sets.

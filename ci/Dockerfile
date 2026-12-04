@@ -215,8 +215,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build go build -o /out/graphify ./
 FROM src AS graphify-rs-bin
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo build --locked --release -p graphify \
-    && mkdir -p /out && cp target/release/graphify /out/graphify
+    sh ci/fresh.sh && cargo build --locked --release -p graphify -p graphdiff \
+    && mkdir -p /out && cp target/release/graphify target/release/graphdiff /out/
 
 # Corpora: one stage each, one RUN holding the URL and the full SHA, no repo file copied in, so
 # the BuildKit cache key is the SHA alone.
@@ -311,3 +311,47 @@ COPY --from=gate-go /out /go
 COPY --from=gate-rs /out /rs
 COPY parity/graphify /parity/graphify
 RUN sh /parity/graphify/compare.sh /go /rs
+
+# ---- graphdiff and upstream stages (spec section 7; parity/README.md) ------------------------------
+
+# The graph.json comparator (parity/graphdiff).
+# graphdiff is built with graphify in graphify-rs-bin: two stages building at once raced on the
+# shared /usr/local/cargo/git cache mount (config.lock: No such file or directory).
+FROM graphify-rs-bin AS graphdiff-bin
+
+# Go's graph.json against Rust's, per corpus, with the allowlist parity/graphdiff/allow.toml. Every
+# difference must match a rule and every rule must match something. Needs `build` in rs-commands.txt.
+FROM debian:bookworm-slim AS graphdiff
+COPY --from=graphdiff-bin /out/graphdiff /usr/local/bin/graphdiff
+COPY --from=gate-go /out /go
+COPY --from=gate-rs /out /rs
+COPY parity/graphdiff/allow.toml /allow.toml
+RUN set -e; args=; for d in /go/corpus/*/; do c=$(basename "$d"); \
+      args="$args $c /go/corpus/$c/graph.json /rs/corpus/$c/graph.json"; done; \
+    echo "graphdiff /allow.toml$args"; graphdiff /allow.toml $args
+
+# Upstream Python graphify 0.9.126, AST only (`graphify update <dir>` needs no LLM; it writes
+# <dir>/graphify-out/graph.json), on the filtered corpora. A corpus it fails on is logged and skipped.
+# nonutf8 is skipped: Python cannot walk those file names.
+FROM python:3.12-slim-bookworm AS upstream-run
+RUN pip install --no-cache-dir graphifyy==0.9.126
+COPY --from=graphify-corpus /corpus /corpus
+ENV GRAPHIFY_NO_TIPS=1
+RUN mkdir /up; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \
+      ( cd "$d" && timeout 1500 graphify update . ) > "/up/$c.log" 2>&1 \
+        && cp "$d/graphify-out/graph.json" "/up/$c.json" \
+        || echo "upstream failed on $c: $(tail -3 "/up/$c.log")"; done
+
+# Upstream against graphify-rs by (label, source_file): counts only, no gate.
+FROM debian:bookworm-slim AS upstream-compare
+COPY --from=graphdiff-bin /out/graphdiff /usr/local/bin/graphdiff
+COPY --from=upstream-run /up /up
+COPY --from=gate-rs /out /rs
+RUN set -e; args=; for d in /rs/corpus/*/; do c=$(basename "$d"); \
+      if [ -f "/up/$c.json" ]; then args="$args $c /up/$c.json /rs/corpus/$c/graph.json"; \
+      else echo "== $c: upstream produced no graph (see the build log)" >> /summary.txt; fi; done; \
+    graphdiff --upstream $args >> /summary.txt; cat /summary.txt
+
+# What the `upstream` job uploads as the artifact upstream-summary.
+FROM scratch AS upstream-export
+COPY --from=upstream-compare /summary.txt /

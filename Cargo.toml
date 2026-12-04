@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gostd", "crates/gostd-gen", "crates/bedrock", "crates/graphify"]
+members = ["crates/gostd", "crates/gostd-gen", "crates/bedrock", "crates/graphify", "parity/graphdiff"]
 # fuzz/ is its own workspace (libfuzzer-sys, own Cargo.lock): see README.
 exclude = ["fuzz"]
 

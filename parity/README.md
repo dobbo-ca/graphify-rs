@@ -602,3 +602,39 @@ The upstream cases all use the single-file API (`save`, `load`, `hash_file`); no
 | `cli-serve` (`graphify-rs-ihc.22`): graphify-go `cmd/graphify/serve_test.go` | 34 | 34 (`src/cli/tests/serve.rs`; `TestCmdServeLoadError` names a missing graph.json instead of `t.Chdir` into an empty directory) | 34 | - |
 | `cli-serve`: moved from cli-core, graphify-go `cmd/graphify/explain_error_test.go` and `TestToolGraphStatsReportsUnclassified` of `unclassified_test.go` | 2 + 1 | 3 (`src/cli/tests/serve.rs`) | 3 | - |
 | `cli-serve`: upstream `test_serve.py`, `tests/test_mcp_graph_view_cache.py`, `tests/test_query_mcp_direction.py` | 161, 6, 6 | 0 | 0 | not traced against `serve.go`: upstream's server is the Python MCP SDK one (HTTP, hot reload, graph-view cache, its own tool texts) |
+
+## graphdiff and upstream (P3)
+
+Both run only in CI (`ci.yml`), never on a developer machine. Stages are in `ci/Dockerfile`.
+
+### graphdiff: Go against Rust, by node and edge sets
+
+The byte gate (`graphify-parity`, above) stays as it is: it is the proof for the `go-parity-v0.12.0` tag.
+Once a P3 divergence (a D-entry in `DIVERGENCES.md`) changes a corpus's output, that corpus can no longer
+be byte-equal; the byte gate is then pinned or disabled for that corpus, and `graphdiff` is the gate for it.
+Nothing is disabled yet.
+
+- Where: the step `graphdiff` of the `graphify-parity` job (schedule and `workflow_dispatch`), after the byte
+  diff. It runs even if the byte diff failed, so the log shows whether each difference is recorded. It runs
+  once `rs-commands.txt` lists `build`. Stage `graphdiff` in `ci/Dockerfile`.
+- What: for every corpus, `graphify-out/graph.json` from `gate-go` against `gate-rs`. Nodes by `id`, compared on
+  `label`, `file_type`, `source_file`, `source_location`. Edges (`links`) by `source`, `target`, `relation`,
+  compared on `confidence` and `source_file`. Communities, cohesion and the report are not compared.
+- Gate: every difference must match a rule in `parity/graphdiff/allow.toml`, and every rule must match at least
+  one difference (no stale allowances). Otherwise the step fails (exit 1) and the log lists each difference.
+  The allowlist is empty, so it passes exactly when the graphs are equal.
+- Format of the allowlist and the report: `parity/graphdiff/README.md`.
+- Code: `parity/graphdiff` (a workspace member; depends only on `gostd`). Its tests run in the `test` job.
+
+### upstream: Python graphify 0.9.126, no gate
+
+- Where: the job `upstream` of `ci.yml`, `workflow_dispatch` only, `continue-on-error: true` (it never fails the
+  run). Stages `upstream-run`, `upstream-compare`, `upstream-export` in `ci/Dockerfile`.
+- What: `pip install graphifyy==0.9.126` in `python:3.12-slim-bookworm`, then `graphify update .` (AST only, no
+  LLM) in each filtered corpus (the same `/corpus/*` the byte gate uses; `nonutf8` is skipped). A corpus upstream
+  fails on is named in the build log and in the summary.
+- Output: `graphdiff --upstream` matches by (label, source_file), because node ids differ from upstream by design.
+  An edge is its relation plus the (label, source_file) of both ends. Per corpus it prints node and edge counts
+  of both sides, nodes only in upstream and only in graphify-rs, and per relation `only in upstream / only in rs`
+  edge counts. The text goes to the job summary and to the artifact `upstream-summary` (`summary.txt`).
+- It is a map for choosing P3 work, not a check: differences are expected.

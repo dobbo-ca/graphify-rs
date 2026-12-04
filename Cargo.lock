@@ -86,6 +86,13 @@ name = "gostd-gen"
 version = "0.1.0"
 
 [[package]]
+name = "graphdiff"
+version = "0.1.0"
+dependencies = [
+ "gostd",
+]
+
+[[package]]
 name = "graphify"
 version = "0.1.0"
 dependencies = [
