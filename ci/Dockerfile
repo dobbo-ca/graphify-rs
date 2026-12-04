@@ -215,8 +215,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build go build -o /out/graphify ./
 FROM src AS graphify-rs-bin
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo build --locked --release -p graphify \
-    && mkdir -p /out && cp target/release/graphify /out/graphify
+    sh ci/fresh.sh && cargo build --locked --release -p graphify -p graphdiff \
+    && mkdir -p /out && cp target/release/graphify target/release/graphdiff /out/
 
 # Corpora: one stage each, one RUN holding the URL and the full SHA, no repo file copied in, so
 # the BuildKit cache key is the SHA alone.
@@ -315,11 +315,9 @@ RUN sh /parity/graphify/compare.sh /go /rs
 # ---- graphdiff and upstream stages (spec section 7; parity/README.md) ------------------------------
 
 # The graph.json comparator (parity/graphdiff).
-FROM src AS graphdiff-bin
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo build --locked --release -p graphdiff \
-    && mkdir -p /out && cp target/release/graphdiff /out/graphdiff
+# graphdiff is built with graphify in graphify-rs-bin: two stages building at once raced on the
+# shared /usr/local/cargo/git cache mount (config.lock: No such file or directory).
+FROM graphify-rs-bin AS graphdiff-bin
 
 # Go's graph.json against Rust's, per corpus, with the allowlist parity/graphdiff/allow.toml. Every
 # difference must match a rule and every rule must match something. Needs `build` in rs-commands.txt.
