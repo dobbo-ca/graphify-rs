@@ -29,6 +29,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "deflate"
+version = "0.2.0"
+source = "git+https://github.com/dobbo-ca/deflate-rs?rev=ae5a0e743fd7169be12892710270860deb457d00#ae5a0e743fd7169be12892710270860deb457d00"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -85,6 +90,7 @@ name = "graphify"
 version = "0.1.0"
 dependencies = [
  "bedrock",
+ "deflate",
  "gositter",
  "gositter-grammars",
  "gostd",

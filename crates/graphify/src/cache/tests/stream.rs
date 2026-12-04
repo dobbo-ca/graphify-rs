@@ -351,7 +351,11 @@ fn test_load_drops_bad_calls() {
     // Not in writeCache's layout: the whole-file decoder.
     let mut data = Vec::new();
     indent(&mut data, &fs::read(&path).unwrap(), "", " ").unwrap();
-    fs::write(&path, data).unwrap();
+    fs::write(
+        &path,
+        deflate::zlib::encode(&data, deflate::DEFAULT_COMPRESSION).unwrap(),
+    )
+    .unwrap();
     let got = load(&path, "s", WORKERS);
     assert!(
         got.len() == 1 && got.get("ok.go").is_some_and(|e| e.hash == "h"),

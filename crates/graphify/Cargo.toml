@@ -17,6 +17,8 @@ gostd = { path = "../gostd" }
 # gositter-rs (pure-Rust tree-sitter runtime and its 21 grammars), pinned by rev. Bump both together.
 gositter = { git = "https://github.com/dobbo-ca/gositter-rs", rev = "12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4" }
 gositter-grammars = { git = "https://github.com/dobbo-ca/gositter-rs", rev = "12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4" }
+# deflate-rs (pure-Rust zlib), pinned by rev: compresses .graphify_cache.json.
+deflate = { git = "https://github.com/dobbo-ca/deflate-rs", rev = "ae5a0e743fd7169be12892710270860deb457d00" }
 
 [lints]
 workspace = true

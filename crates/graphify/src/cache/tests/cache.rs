@@ -310,6 +310,45 @@ fn test_stale() {
     );
 }
 
+/// The cache file is a zlib stream; a plain-JSON file (schema 25 and older) is a clean miss and
+/// still reads as stale; a corrupt or truncated stream is a clean miss; `stale` reads a
+/// compressed file.
+#[test]
+fn test_compressed_cache() {
+    let dir = TempDir::new();
+    let path = dir.join(FILE_NAME);
+    let c = cache_of(vec![("a.go", entry("h")), ("b.go", entry("i"))]);
+    save(&path, &stamp("dev"), &c).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[0], 0x78, "not a zlib header");
+    assert_eq!(load(&path, &stamp("dev"), WORKERS), c);
+    assert!(!stale(&path, &stamp("dev")));
+    assert!(stale(&path, &stamp("other")));
+
+    // Truncated, and a flipped byte in the middle.
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(load(&path, &stamp("dev"), WORKERS).is_empty(), "truncated");
+    let mut bad = bytes.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xff;
+    fs::write(&path, &bad).unwrap();
+    assert!(load(&path, &stamp("dev"), WORKERS).is_empty(), "corrupt");
+    fs::write(&path, [0x78]).unwrap();
+    assert!(
+        load(&path, &stamp("dev"), WORKERS).is_empty(),
+        "header only"
+    );
+
+    // An old plain-JSON cache: a miss, and stale.
+    fs::write(
+        &path,
+        br#"{"v":"dev-s25","files":{"a.go":{"hash":"h","result":{}}}}"#,
+    )
+    .unwrap();
+    assert!(load(&path, "dev-s25", WORKERS).is_empty(), "plain JSON");
+    assert!(stale(&path, &stamp("dev")));
+}
+
 // ---- upstream `test_cache.py` and `test_stat_index_portability.py` ----
 
 /// The hash `hash_file` gives a file read whole (no previous entry).
