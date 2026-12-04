@@ -350,9 +350,20 @@ fn test_update_says_stale_cache_is_rebuilt() {
     write_tree(r, &[("a.go", "package p\n"), ("b.go", "package p\n")]);
     build(r, &[]);
     let cache_path = root.join(&format!("graphify-out/{FILE_NAME}"));
-    let data = std::fs::read_to_string(&cache_path).expect("read cache");
+    // The cache is zlib-compressed (D-012): decode, change the stamp, encode again.
+    let limits = deflate::Limits {
+        max_output: usize::MAX,
+        max_alloc: usize::MAX,
+    };
+    let raw = std::fs::read(&cache_path).expect("read cache");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let data =
+        String::from_utf8(deflate::zlib::decode(&raw, &limits, &cancel).expect("decode cache"))
+            .expect("cache is UTF-8");
     let old = data.replacen(&cache_stamp(), &format!("{VERSION}-s13"), 1);
     assert!(old != data, "stamp not found in the cache file");
+    let old =
+        deflate::zlib::encode(old.as_bytes(), deflate::DEFAULT_COMPRESSION).expect("encode cache");
     std::fs::write(&cache_path, old).expect("write cache");
 
     const NOTICE: &str = "rebuilding it once";

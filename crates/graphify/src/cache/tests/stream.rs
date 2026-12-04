@@ -313,7 +313,10 @@ fn test_load_split_matches_whole_decode() {
         "loadSplit decoded pieces cut inside an entry"
     );
     let dir = TempDir::new();
-    let path = dir.write(FILE_NAME, bad);
+    let path = dir.write(
+        FILE_NAME,
+        &deflate::zlib::encode(bad, deflate::DEFAULT_COMPRESSION).unwrap(),
+    );
     let got = load(&path, "s1", WORKERS);
     assert!(
         got.len() == 20000 && got == whole(bad),
@@ -350,11 +353,24 @@ fn test_load_drops_bad_calls() {
     );
     // Not in writeCache's layout: the whole-file decoder.
     let mut data = Vec::new();
-    indent(&mut data, &fs::read(&path).unwrap(), "", " ").unwrap();
-    fs::write(&path, data).unwrap();
+    indent(&mut data, &unzlib(&fs::read(&path).unwrap()), "", " ").unwrap();
+    fs::write(
+        &path,
+        deflate::zlib::encode(&data, deflate::DEFAULT_COMPRESSION).unwrap(),
+    )
+    .unwrap();
     let got = load(&path, "s", WORKERS);
     assert!(
         got.len() == 1 && got.get("ok.go").is_some_and(|e| e.hash == "h"),
         "whole load = {got:?}, want ok.go only"
     );
+}
+
+/// The cache file's bytes before zlib compression.
+fn unzlib(b: &[u8]) -> Vec<u8> {
+    let limits = deflate::Limits {
+        max_output: usize::MAX,
+        max_alloc: usize::MAX,
+    };
+    deflate::zlib::decode(b, &limits, &std::sync::atomic::AtomicBool::new(false)).unwrap()
 }

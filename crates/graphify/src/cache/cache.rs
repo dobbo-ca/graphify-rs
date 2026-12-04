@@ -5,7 +5,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -14,6 +14,8 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use deflate::Limits;
+use deflate::zlib;
 use gostd::json::{marshal, unmarshal_into};
 use gostd::sha256;
 
@@ -122,7 +124,7 @@ fn stat_sig_fresh(prev: &StatEntry, size: i64, mtime: i64, granularity_ns: i64) 
 pub type StatIndex = BTreeMap<String, StatEntry>;
 
 /// Go `schema` (cache.go:106): the on-disk cache layout revision.
-const SCHEMA: u32 = 25;
+const SCHEMA: u32 = 26;
 
 /// Go `cache.Stamp` (cache.go:112): the cache identity for a binary, its version plus the
 /// on-disk schema revision (`<version>-s<schema>`).
@@ -186,20 +188,40 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> (usize, io::Result<()>) {
     (n, Ok(()))
 }
 
-/// Go `cache.Load` (cache.go:140): a missing, unreadable or differently-stamped file is an
-/// empty cache. `workers` is the number of decoders of the split decode (Go: `min(GOMAXPROCS,
-/// 8)`).
+/// Never set: the zlib reader's cancel flag.
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// The file at `path` as a stream of its zlib-decoded bytes. `None` when it cannot be opened, is
+/// not zlib (the first byte of a zlib stream is 0x78; plain JSON, a cache from before schema 26,
+/// starts with `{`) or has a bad zlib header.
+fn open_zlib(path: &Path) -> Option<zlib::Reader<'static, BufReader<File>>> {
+    let mut f = BufReader::new(File::open(path).ok()?);
+    if io::BufRead::fill_buf(&mut f).ok()?.first() != Some(&0x78) {
+        return None;
+    }
+    // The cache has no size bound of its own.
+    let limits = Limits {
+        max_output: usize::MAX,
+        max_alloc: usize::MAX,
+    };
+    zlib::Reader::new(f, &limits, &NO_CANCEL).ok()
+}
+
+/// Go `cache.Load` (cache.go:140): a missing, unreadable, corrupt, plain-JSON (older schema) or
+/// differently-stamped file is an empty cache. `workers` is the number of decoders of the split
+/// decode (Go: `min(GOMAXPROCS, 8)`).
 pub fn load(path: &Path, stamp: &str, workers: usize) -> Cache {
-    if let Ok(f) = File::open(path)
-        && let Some(c) = load_split(f, stamp, workers)
+    if let Some(r) = open_zlib(path)
+        && let Some(c) = load_split(r, stamp, workers)
     {
         return c;
     }
-    let Ok(data) = fs::read(path) else {
+    let Some(mut r) = open_zlib(path) else {
         return Cache::new();
     };
+    let mut data = Vec::new();
     let mut f = CacheFile::default();
-    if unmarshal_into(&data, &mut f).is_err() || f.v != stamp {
+    if r.read_to_end(&mut data).is_err() || unmarshal_into(&data, &mut f).is_err() || f.v != stamp {
         return Cache::new();
     }
     drop_bad_calls(&mut f.files);
@@ -207,15 +229,19 @@ pub fn load(path: &Path, stamp: &str, workers: usize) -> Cache {
 }
 
 /// Go `cache.Stale` (cache.go:163): whether the file at `path` is a cache written under another
-/// stamp. A missing file and one that is not a cache are not stale.
+/// stamp. A missing file and one that is not a cache are not stale. A plain-JSON file (from
+/// before schema 26) is read as it is: its stamp is an old one.
 pub fn stale(path: &Path, stamp: &str) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
     let mut want = br#"{"v":"#.to_vec();
     append_json_string(&mut want, stamp);
     let mut got = vec![0; want.len()];
-    let (n, _) = read_full(&mut f, &mut got);
+    let n = match open_zlib(path) {
+        Some(mut z) => read_full(&mut z, &mut got).0,
+        None => match File::open(path) {
+            Ok(mut f) => read_full(&mut f, &mut got).0,
+            Err(_) => return false,
+        },
+    };
     got[..n].starts_with(br#"{"v":""#) && got[..n] != want[..]
 }
 
@@ -345,21 +371,30 @@ fn entry_end(b: &[u8], mut from: usize) -> Option<usize> {
     }
 }
 
-/// Go `cache.Save` (cache.go:321): writes the cache as compact JSON under `stamp`.
-pub fn save(path: &Path, stamp: &str, c: &Cache) -> Result<(), Error> {
+/// Writes the cache through `fill` as one zlib stream (default level) to `path`, atomically.
+fn write_zlib(
+    path: &Path,
+    fill: impl FnOnce(&mut dyn Write) -> Result<(), Error>,
+) -> Result<(), Error> {
     write_atomic(path, 0o644, |w| {
-        write_entries(w, stamp, c.iter()).map_err(|e| io::Error::other(e.0))
+        let mut z = zlib::Writer::new(w, deflate::DEFAULT_COMPRESSION).map_err(io::Error::from)?;
+        fill(&mut z).map_err(|e| io::Error::other(e.0))?;
+        // finish() writes the trailer; the flush of the inner writer is write_atomic's.
+        z.finish()?;
+        Ok(())
     })
     .map_err(err)
+}
+
+/// Go `cache.Save` (cache.go:321): writes the cache as compact JSON under `stamp`, zlib-compressed.
+pub fn save(path: &Path, stamp: &str, c: &Cache) -> Result<(), Error> {
+    write_zlib(path, |w| write_entries(w, stamp, c.iter()))
 }
 
 /// Go `cache.SaveDrain` (cache.go:330): [`save`], deleting each entry from `c` once it is
 /// written. `c` is left empty, or partly emptied on an error.
 pub fn save_drain(path: &Path, stamp: &str, c: &mut Cache) -> Result<(), Error> {
-    write_atomic(path, 0o644, |w| {
-        write_cache(w, stamp, c, true).map_err(|e| io::Error::other(e.0))
-    })
-    .map_err(err)
+    write_zlib(path, |w| write_cache(w, stamp, c, true))
 }
 
 /// Go `writeCache` (cache.go:340): streams the cache, entry by entry in sorted key order, as
