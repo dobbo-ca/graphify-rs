@@ -30,14 +30,23 @@ use crate::extract::{self, Result as ExtractResult};
 use crate::model::Graph;
 use crate::{STACK_BYTES, analyze, cluster, export, fsutil, graph, query, report, security, ts};
 
-/// Go `version`: build metadata, injected via `-ldflags` at release time.
-pub(crate) const VERSION: &str = "dev";
+/// Go `version`: build metadata, injected at release time (Go `-ldflags`) from `GRAPHIFY_VERSION`.
+pub(crate) const VERSION: &str = match option_env!("GRAPHIFY_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
 
 /// Go `commit`.
-pub(crate) const COMMIT: &str = "none";
+pub(crate) const COMMIT: &str = match option_env!("GRAPHIFY_COMMIT") {
+    Some(v) => v,
+    None => "none",
+};
 
 /// Go `date`.
-pub(crate) const DATE: &str = "unknown";
+pub(crate) const DATE: &str = match option_env!("GRAPHIFY_DATE") {
+    Some(v) => v,
+    None => "unknown",
+};
 
 /// Go `rootFileName`: the sidecar in the out directory that records the scanned tree.
 pub(crate) const ROOT_FILE_NAME: &str = ".graphify_root";
