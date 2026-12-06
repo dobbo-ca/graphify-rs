@@ -1,5 +1,5 @@
-//! Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`, `importers`, `tests` and
-//! `outline` (graphify-rs-a9n.1, graphify-rs-a9n.2).
+//! Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`, `importers`, `tests`,
+//! `outline` (graphify-rs-a9n.1, graphify-rs-a9n.2) and `show` (graphify-rs-a9n.3).
 //!
 //! Port of upstream graphify 0.9.127 `graphify/terse.py`. They read graph.json and the source
 //! tree, never build, and print one answer per line, as `rg` does. graphify-go has no such
@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::process::Command;
+use std::rc::Rc;
 
 use gostd::filepath::{is_abs, join};
 
@@ -54,6 +55,7 @@ fn usage(cmd: &str) -> &'static str {
         "chain" => "usage: graphify chain FROM TO [--graph path]",
         "importers" => "usage: graphify importers FILE_OR_MODULE [--graph path]",
         "tests" => "usage: graphify tests NAME [--graph path]",
+        "show" => "usage: graphify show NAME [--graph path]",
         _ => "usage: graphify outline FILE [--graph path]",
     }
 }
@@ -125,6 +127,7 @@ pub(super) fn cmd_lookup(
         "chain" => chain(&v, &p[0], &p[1], stdout, stderr),
         "importers" => importers(&v, &p[0], stdout, stderr),
         "tests" => tests(&v, &p[0], stdout, stderr),
+        "show" => show(&v, &p[0], stdout, stderr),
         _ => outline(&v, &p[0], stdout, stderr),
     }
 }
@@ -136,7 +139,7 @@ struct View<'a> {
     /// The source tree the graph was built from, for the `file:line` text.
     root: String,
     by_id: HashMap<&'a str, &'a Node>,
-    files: RefCell<HashMap<String, Vec<String>>>,
+    files: RefCell<HashMap<String, Rc<Vec<String>>>>,
 }
 
 impl<'a> View<'a> {
@@ -166,23 +169,43 @@ impl<'a> View<'a> {
             .map_or_else(|| id.to_string(), |n| n.label.clone())
     }
 
+    /// The lines of `file` (cached); empty when unreadable.
+    fn lines(&self, file: &str) -> Rc<Vec<String>> {
+        // The path comes from graph.json: keep it inside the root.
+        if file.is_empty() || is_abs(file) || file.split(['/', '\\']).any(|c| c == "..") {
+            return Rc::default();
+        }
+        self.files
+            .borrow_mut()
+            .entry(file.to_string())
+            .or_insert_with(|| Rc::new(self.read_lines(file)))
+            .clone()
+    }
+
+    /// The lines of a source file under the root. A path that resolves outside the root (a
+    /// symlink in the tree) and a binary file (a NUL in the first 8000 bytes, as git decides)
+    /// read as empty.
+    fn read_lines(&self, file: &str) -> Vec<String> {
+        let path = join(&[&self.root, file]);
+        let inside = match (fs::canonicalize(&path), fs::canonicalize(&self.root)) {
+            (Ok(p), Ok(r)) => p.starts_with(r),
+            _ => false,
+        };
+        let Ok(b) = fs::read(&path).map(|b| if inside { b } else { Vec::new() }) else {
+            return Vec::new();
+        };
+        if b[..b.len().min(8000)].contains(&0) {
+            return Vec::new();
+        }
+        go_lossy(&b).lines().map(str::to_string).collect()
+    }
+
     /// The trimmed text of `file` at the 1-based `line`; `""` when unreadable.
     fn text(&self, file: &str, line: Option<u32>) -> String {
-        let Some(line) = line.filter(|l| *l > 0 && !file.is_empty()) else {
+        let Some(line) = line.filter(|l| *l > 0) else {
             return String::new();
         };
-        // The path comes from graph.json: keep it inside the root.
-        if is_abs(file) || file.split(['/', '\\']).any(|c| c == "..") {
-            return String::new();
-        }
-        let mut files = self.files.borrow_mut();
-        let lines = files.entry(file.to_string()).or_insert_with(|| {
-            fs::read(join(&[&self.root, file])).map_or_else(
-                |_| Vec::new(),
-                |b| go_lossy(&b).lines().map(str::to_string).collect(),
-            )
-        });
-        lines
+        self.lines(file)
             .get(line as usize - 1)
             .map_or_else(String::new, |l| l.trim().to_string())
     }
@@ -665,6 +688,179 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         || name.ends_with("Test.java")
         || name.ends_with("Tests.java")
         || name.ends_with("Tests.cs")
+}
+
+/// How many lines `show` prints before it says where to read on.
+const SHOW_CAP: usize = 200;
+
+/// The 1-based inclusive end line of `n`: the recorded `end_line` attribute (a string in
+/// `attributes`), else the line before the next symbol of its file that is not one of its own
+/// descendants (`contains`, `method`, `case_of`, `defines` edges), else the end of the file.
+/// A code symbol's estimate is then cut to its own body: it ends at the first line that is
+/// indented less than the symbol, or at a `}` or `end` in the symbol's own column, and
+/// trailing blank, comment, attribute and decorator lines (the next symbol's) are dropped.
+fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
+    let start = node_line(n).unwrap_or(1) as usize;
+    let recorded = n
+        .attributes
+        .get("end_line")
+        .and_then(|e| e.parse::<usize>().ok())
+        .filter(|e| *e >= start);
+    let mut end = recorded.unwrap_or_else(|| {
+        let mut kids: HashSet<&str> = HashSet::from([n.id.as_str()]);
+        loop {
+            let before = kids.len();
+            for l in v.g.links.iter().filter(|l| {
+                matches!(
+                    l.relation.as_str(),
+                    "contains" | "method" | "case_of" | "defines"
+                )
+            }) {
+                if kids.contains(l.source.as_str()) {
+                    kids.insert(&l.target);
+                }
+            }
+            if kids.len() == before {
+                break;
+            }
+        }
+        let next =
+            v.g.nodes
+                .iter()
+                .filter(|m| m.source_file == n.source_file && !kids.contains(m.id.as_str()))
+                .filter(|m| !NON_SYMBOL.contains(&m.file_type.as_str()) && !is_file_node(m))
+                .filter_map(node_line)
+                .map(|l| l as usize)
+                .filter(|l| *l > start)
+                .min();
+        next.map_or(lines.len(), |l| l - 1)
+    });
+    end = end.min(lines.len());
+    if recorded.is_none() && n.file_type == "code" && start >= 1 && start <= end {
+        end = own_body(lines, start, end);
+    }
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    end
+}
+
+/// The leading whitespace of a line, in characters.
+fn indent(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+/// A line that is not code of the symbol above it: a comment, an attribute or a decorator.
+fn is_prelude(t: &str) -> bool {
+    t.starts_with("//")
+        || t.starts_with("/*")
+        || t.starts_with("*/")
+        || t.starts_with("* ")
+        || t == "*"
+        || t.starts_with('#')
+        || t.starts_with('@')
+}
+
+/// `end` cut back to the body of the symbol that starts at `start` (both 1-based).
+fn own_body(lines: &[String], start: usize, end: usize) -> usize {
+    let ind = indent(&lines[start - 1]);
+    let head = &lines[start - 1];
+    // a symbol whose braces close on its own line has no more body
+    let (open, close) = (head.matches('{').count(), head.matches('}').count());
+    if open > 0 && open == close {
+        return start;
+    }
+    let mut cut = end;
+    for i in start + 1..=end {
+        let l = &lines[i - 1];
+        let t = l.trim();
+        if t.is_empty() || indent(l) > ind {
+            continue;
+        }
+        if indent(l) == ind && (t.starts_with('}') || t == "end" || t.starts_with("end ")) {
+            cut = i; // the closing line is part of the body
+            break;
+        }
+        // a signature or a bracket that continues the symbol
+        if indent(l) == ind && (t.starts_with([')', ']', '{']) || t.starts_with("where ")) {
+            continue;
+        }
+        cut = i - 1;
+        break;
+    }
+    // the next symbol's comment, attribute or decorator, in or below the symbol's own column
+    while cut > start {
+        let l = &lines[cut - 1];
+        let t = l.trim();
+        if t.is_empty() || (indent(l) <= ind && is_prelude(t)) {
+            cut -= 1;
+        } else {
+            break;
+        }
+    }
+    cut
+}
+
+/// The first line of `n`'s declaration: `start` moved up over the decorators and attributes
+/// (`@x`, `#[x]`) that sit directly above it in the same column.
+fn decorated_start(lines: &[String], start: usize) -> usize {
+    let ind = indent(&lines[start - 1]);
+    let mut s = start;
+    while s > 1 {
+        let l = &lines[s - 2];
+        let t = l.trim();
+        if indent(l) == ind && (t.starts_with('@') || t.starts_with("#[")) {
+            s -= 1;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// `show NAME`: the symbol's source, from its start line to its end line.
+fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let node = resolve_one(v, stderr, name)?;
+    let file = &node.source_file;
+    let lines = v.lines(file);
+    let Some(start) = node_line(node)
+        .map(|l| l as usize)
+        .filter(|l| *l >= 1 && *l <= lines.len())
+    else {
+        w!(
+            stderr,
+            "no source for {}: {}\n",
+            node.label,
+            fmt_loc(file, node_line(node))
+        )?;
+        return Err(Error::Exit(EXIT_NOT_FOUND));
+    };
+    let end = end_line(v, node, &lines);
+    let name = simple(symbol(&node.label));
+    if node.file_type == "code"
+        && !is_file_node(node)
+        && !name.is_empty()
+        && !lines[start - 1].contains(name)
+    {
+        w!(
+            stderr,
+            "warning: {file}:{start} does not mention {name}: the file changed after the graph was built; run `graphify update`\n"
+        )?;
+    }
+    let start = decorated_start(&lines, start);
+    w!(stdout, "{file}:{start}-{end}\n")?;
+    for l in &lines[start - 1..end.min(start - 1 + SHOW_CAP)] {
+        w!(stdout, "{l}\n")?;
+    }
+    if end - start + 1 > SHOW_CAP {
+        w!(
+            stdout,
+            "... {} more lines; read on from {file}:{}\n",
+            end - start + 1 - SHOW_CAP,
+            start + SHOW_CAP
+        )?;
+    }
+    Ok(())
 }
 
 fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {

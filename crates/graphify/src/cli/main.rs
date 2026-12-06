@@ -1057,13 +1057,36 @@ fn encode_indented(stdout: Out<'_>, v: &impl gostd::json::Marshal) -> Result<(),
     w!(stdout, "{}", go_lossy(&buf))
 }
 
-/// Go `cmdQuery`: `query <pattern>` (`run` checks the pattern is there).
+/// Exit code of a lookup refusal: 3 ambiguous, 4 no match (graphify-rs-0td.17, upstream
+/// `EXIT_AMBIGUOUS` and `EXIT_NOT_FOUND`). A refusal that is not one of these is `None`.
+fn refusal(e: &query::Error) -> Option<i32> {
+    match e {
+        query::Error::Ambiguous(_) | query::Error::SameNode(_) => Some(3),
+        query::Error::Other(s) if s.starts_with("no node matching") => Some(4),
+        _ => None,
+    }
+}
+
+/// `e` as a command error: a refusal prints `graphify: <e>` and exits 3 or 4, anything else is
+/// the usual exit 1.
+fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
+    let Some(code) = refusal(&e) else {
+        return msg(e);
+    };
+    match w!(stderr, "graphify: {e}\n") {
+        Err(e) => e,
+        Ok(()) => Error::Exit(code),
+    }
+}
+
+/// Go `cmdQuery`: `query <pattern>` (`run` checks the pattern is there). No match exits 4.
 pub fn cmd_query(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     let pattern = go_lossy(args[0].as_encoded_bytes());
     let g = query_load(&default_graph_path())?;
     let matches = query::query(&g, &pattern).map_err(msg)?;
     if matches.is_empty() {
-        return w!(stdout, "no matches\n");
+        w!(stdout, "no matches\n")?;
+        return Err(Error::Exit(4));
     }
     for m in &matches {
         w!(stdout, "{:<40} {}\n", m.label, m.location)?;
@@ -1082,39 +1105,50 @@ fn ask_budget(s: &str) -> Result<i64, Error> {
     Ok(n)
 }
 
-/// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--context REL] [--graph path]`.
-pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+/// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--context REL] [--seed X]... [--graph
+/// path]`. Any other flag is ignored, as Go and upstream do.
+pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let Some(question) = args.first() else {
         return Err(Error::Msg(
-            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--context REL] [--graph path]"#
+            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--context REL] [--seed X]... [--graph path]"#
                 .to_string(),
         ));
     };
-    let (mut dfs, mut budget, mut relations) = (false, 2000, Vec::new());
+    let (mut dfs, mut budget, mut relations, mut seeds) = (false, 2000, Vec::new(), Vec::new());
     let mut graph_path = default_graph_path();
     let rest = &args[1..];
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
-        let next = rest.get(i + 1);
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (a, None),
+        };
         if a == "--dfs" {
             dfs = true;
-        } else if let (Some(v), "--budget") = (next, a) {
-            budget = ask_budget(v)?;
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--budget=") {
-            budget = ask_budget(v)?;
-        } else if let (Some(v), "--context") = (next, a) {
-            relations.push(v.clone());
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--context=") {
-            relations.push(v.to_string());
-        } else if let (Some(v), "--graph") = (next, a) {
-            graph_path = v.clone();
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--graph=") {
-            graph_path = v.to_string();
+        } else if matches!(flag, "--budget" | "--context" | "--seed" | "--graph") {
+            let v = match inline {
+                Some(v) => Some(v.to_string()),
+                None if i + 1 < rest.len() => {
+                    i += 1;
+                    Some(rest[i].clone())
+                }
+                None => None,
+            };
+            match (flag, v) {
+                ("--seed", None) => {
+                    return Err(Error::Msg(
+                        "--seed needs a value (node id, label or file path)".to_string(),
+                    ));
+                }
+                // as Go and upstream: a flag with no value, and any other flag, is ignored
+                (_, None) => {}
+                ("--budget", Some(v)) => budget = ask_budget(&v)?,
+                ("--context", Some(v)) => relations.push(v),
+                ("--seed", Some(v)) => seeds.push(v),
+                (_, Some(v)) => graph_path = v,
+            }
         }
         i += 1;
     }
@@ -1122,11 +1156,13 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(
         graph_path = safe_graph_path(&graph_path)?;
     }
     let g = query_load(&graph_path)?;
-    w!(
-        stdout,
-        "{}\n",
-        query::ask(&g, question, dfs, 2, budget, &relations)
-    )
+    let out = query::ask_cli(&g, question, dfs, 2, budget, &relations, &seeds)
+        .map_err(|e| lookup_err(e, stderr))?;
+    w!(stdout, "{out}\n")?;
+    if out == "No matching nodes found." || out.starts_with(query::NO_SEED_MATCH) {
+        return Err(Error::Exit(4));
+    }
+    Ok(())
 }
 
 /// Go `safeGraphPath`: a user-supplied `--graph` path must resolve inside the graphify-out
@@ -1136,15 +1172,19 @@ fn safe_graph_path(path: &str) -> Result<String, Error> {
 }
 
 /// Go `cmdExplain`: `explain <node> [--graph path]`.
-pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
-    let (positionals, graph_path) = parse_graph_flag(strs(args));
+pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let mut args = strs(args);
+    let n = args.len();
+    args.retain(|a| a != "--all");
+    let all = args.len() != n;
+    let (positionals, graph_path) = parse_graph_flag(args);
     if positionals.len() != 1 {
         return Err(Error::Msg(
-            "usage: graphify explain <node> [--graph path]".to_string(),
+            "usage: graphify explain <node> [--all] [--graph path]".to_string(),
         ));
     }
     let g = load_graph_at(graph_path)?;
-    let ex = query::explain(&g, &positionals[0]).map_err(msg)?;
+    let ex = query::explain(&g, &positionals[0]).map_err(|e| lookup_err(e, stderr))?;
     w!(
         stdout,
         "{}  [{}]\n  {}\n",
@@ -1152,7 +1192,11 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
         ex.node.file_type,
         loc_of(&ex.node)
     )?;
-    for line in explain_lines(&ex.neighbors) {
+    for line in if all {
+        explain_lines_cap(&ex.neighbors, usize::MAX)
+    } else {
+        explain_lines(&ex.neighbors)
+    } {
         w!(stdout, "{line}\n")?;
     }
     Ok(())
@@ -1167,10 +1211,15 @@ const EXPLAIN_FILE_CAP: usize = 20;
 /// Go `explainLines`: the first [`EXPLAIN_CONN_CAP`] neighbours in full, then the rest folded
 /// into (direction, source file) counts (`main.go:976-1016`).
 pub(crate) fn explain_lines(nbrs: &[query::Neighbor]) -> Vec<String> {
+    explain_lines_cap(nbrs, EXPLAIN_CONN_CAP)
+}
+
+/// [`explain_lines`] with the full-connection cap `cap` (`--all` is `usize::MAX`).
+fn explain_lines_cap(nbrs: &[query::Neighbor], cap: usize) -> Vec<String> {
     if nbrs.is_empty() {
         return vec!["  (no connections)".to_string()];
     }
-    let (head, tail) = nbrs.split_at(nbrs.len().min(EXPLAIN_CONN_CAP));
+    let (head, tail) = nbrs.split_at(nbrs.len().min(cap));
     let mut out: Vec<String> = head
         .iter()
         .map(|n| {
@@ -1267,7 +1316,7 @@ fn model_of(g: &query::Graph) -> Graph {
 }
 
 /// Go `cmdPath`: `path <from> <to> [--undirected] [--graph path]`.
-pub fn cmd_path(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let mut args = strs(args);
     let n = args.len();
     args.retain(|a| a != "--undirected");
@@ -1283,7 +1332,7 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<
         Err(e @ query::Error::NoDirectedPath(_)) => {
             return Err(Error::Msg(format!("{e}; retry with --undirected")));
         }
-        r => r.map_err(msg)?,
+        r => r.map_err(|e| lookup_err(e, stderr))?,
     };
     w!(stdout, "{}\n", render_path_chain(&res))
 }

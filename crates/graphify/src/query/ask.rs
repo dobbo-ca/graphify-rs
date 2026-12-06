@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use gostd::regexp::Regexp;
 use gostd::strings::{fields, to_lower};
 
-use super::query::{Graph, Link, Node};
+use super::query::{Error, Graph, Link, Node};
 use crate::security::sanitize_label;
 
 /// Go `map[string]map[string]bool` adjacency: node id to its neighbour ids.
@@ -28,9 +28,82 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
-    let terms = query_terms(question);
-    let scored = score_nodes(g, &terms);
-    let seeds = pick_seeds(g, &scored, 3, 0.2);
+    ask_inner(g, question, dfs, depth, token_budget, relations, None)
+}
+
+/// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
+pub const NO_SEED_MATCH: &str = "No unique node match for --seed: ";
+
+/// `graphify ask` (graphify-rs-0td.16, graphify-rs-a9n.6): [`ask`] with explicit `--seed`s and a
+/// leading `[!] TRUNCATED` notice when the budget cuts nodes. Each seed resolves like an
+/// `explain` argument; a seed that matches no node or more than one is skipped and named as
+/// unresolved, and no seed resolving is the [`NO_SEED_MATCH`] answer. Unresolved seeds are named in the header.
+/// With no `seeds` the traversal starts where `ask` does.
+pub fn ask_cli(
+    g: &Graph,
+    question: &str,
+    dfs: bool,
+    depth: i64,
+    token_budget: i64,
+    relations: &[String],
+    seeds: &[String],
+) -> Result<String, Error> {
+    if seeds.is_empty() {
+        return Ok(ask_inner(
+            g,
+            question,
+            dfs,
+            depth,
+            token_budget,
+            relations,
+            Some(None),
+        ));
+    }
+    let (mut ids, mut unresolved) = (Vec::<String>::new(), Vec::<String>::new());
+    for s in seeds {
+        match g.resolve(s) {
+            Ok(Some(n)) if !ids.contains(&n.id) => ids.push(n.id.clone()),
+            Ok(Some(_)) => {}
+            // no match or a tie: skipped like upstream `serve.py:2044-2058`
+            Ok(None) | Err(_) => unresolved.push(s.clone()),
+        }
+    }
+    if ids.is_empty() {
+        return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
+    }
+    Ok(ask_inner(
+        g,
+        question,
+        dfs,
+        depth,
+        token_budget,
+        relations,
+        Some(Some((ids, unresolved))),
+    ))
+}
+
+/// `explicit`: `None` is plain [`ask`]; `Some(None)` is `ask_cli` without seeds; `Some(Some(..))`
+/// starts at the given node ids and lists the unresolved seeds. `Some(_)` adds the notice.
+type Explicit = Option<Option<(Vec<String>, Vec<String>)>>;
+
+fn ask_inner(
+    g: &Graph,
+    question: &str,
+    dfs: bool,
+    depth: i64,
+    token_budget: i64,
+    relations: &[String],
+    explicit: Explicit,
+) -> String {
+    let notice = explicit.is_some();
+    let (seeds, unresolved) = match explicit.flatten() {
+        Some(x) => x,
+        None => {
+            let terms = query_terms(question);
+            let scored = score_nodes(g, &terms);
+            (pick_seeds(g, &scored, 3, 0.2), Vec::new())
+        }
+    };
     if seeds.is_empty() {
         return "No matching nodes found.".to_string();
     }
@@ -42,8 +115,15 @@ pub fn ask(
         ("BFS", bfs_traverse(g, &adj, &deg, &seeds, depth))
     };
     let seed_labels: Vec<&str> = seeds.iter().map(|id| node_label(g, id)).collect();
+    let skipped = if unresolved.is_empty() {
+        String::new()
+    } else {
+        // a Python list repr, as upstream `serve.py:2118-2123`
+        let names: Vec<String> = unresolved.iter().map(|u| format!("'{u}'")).collect();
+        format!(" | Unresolved seeds (skipped): [{}]", names.join(", "))
+    };
     let header = format!(
-        "Traversal: {mode} depth={depth} | Start: [{}] | {} nodes found\n\n",
+        "Traversal: {mode} depth={depth} | Start: [{}] | {} nodes found{skipped}\n\n",
         seed_labels.join(", "),
         nodes.len()
     );
@@ -60,7 +140,17 @@ pub fn ask(
                 .push(l);
         }
     }
-    header + &subgraph_to_text(g, &adj, &deg, &pairs, &nodes, &edges, token_budget, &seeds)
+    let (flag, body) = subgraph_to_text(
+        g,
+        &adj,
+        &deg,
+        &pairs,
+        &nodes,
+        &edges,
+        (token_budget, notice),
+        &seeds,
+    );
+    flag + &header + &body
 }
 
 /// Go `wordRe`: Unicode-aware, as Python's `\w+`.
@@ -563,9 +653,9 @@ fn subgraph_to_text(
     pairs: &HashMap<(&str, &str), Vec<&Link>>,
     nodes: &BTreeSet<String>,
     edges: &[(String, String)],
-    token_budget: i64,
+    (token_budget, notice): (i64, bool),
     seeds: &[String],
-) -> String {
+) -> (String, String) {
     let char_budget = token_budget * 3;
     let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
     let mut ordered: Vec<&str> = seeds
@@ -655,6 +745,17 @@ fn subgraph_to_text(
         let budget = char_budget as usize;
         let cut = match b[..budget].iter().rposition(|&c| c == b'\n') {
             Some(i) if i > 0 => i,
+            // no whole line fits: `ask_cli` answers in full with an `[i]` line, as upstream
+            // `serve.py:1873-1885`; plain `ask` cuts the bytes, as Go
+            _ if notice => {
+                let need = output.len().div_ceil(3);
+                return (
+                    format!(
+                        "[i] Complete answer over budget: it needs ~{need} tokens, the budget is ~{token_budget}. Showing all of it.\n\n"
+                    ),
+                    output,
+                );
+            }
             _ => budget,
         };
         let total = lines.iter().filter(|l| l.starts_with("NODE ")).count();
@@ -665,12 +766,35 @@ fn subgraph_to_text(
         if output.starts_with("NODE ") {
             shown += 1;
         }
-        return format!(
-            "{head}\n... (truncated — {} more nodes cut by ~{token_budget}-token budget. Narrow the question or use `graphify explain` for a specific symbol)",
-            total - shown
+        let cut_nodes = total - shown;
+        // the smallest budget that keeps every node line: the node text and its newline
+        let node_chars: usize = lines
+            .iter()
+            .filter(|l| l.starts_with("NODE "))
+            .map(|l| l.len() + 1)
+            .sum::<usize>();
+        let every = output.len().div_ceil(3);
+        let full = node_chars.min(output.len()).div_ceil(3);
+        let flag = if !notice {
+            String::new()
+        } else if cut_nodes > 0 {
+            format!(
+                "[!] TRUNCATED: showing {shown} of {total} nodes (~{token_budget}-token budget); the answer may be among the {cut_nodes} cut nodes. To see all {total}, raise --budget to {full}, or use `graphify explain` for one symbol.\n\n"
+            )
+        } else {
+            format!(
+                "[!] TRUNCATED: showing all {total} nodes but cut edge lines (~{token_budget}-token budget); to see every edge, raise --budget to {every}.\n\n"
+            )
+        };
+        return (
+            flag,
+            format!(
+                "{head}\n... (truncated — {} more nodes cut by ~{token_budget}-token budget. Narrow the question or use `graphify explain` for a specific symbol)",
+                total - shown
+            ),
         );
     }
-    output
+    (String::new(), output)
 }
 
 /// Go `attributesText`: a node's attributes as one lowercased "key value ..." string; empty for
