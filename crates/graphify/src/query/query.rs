@@ -61,8 +61,9 @@ pub struct Graph {
     pub(super) by_id: BTreeMap<String, usize>,
     /// Go `adj`: undirected adjacency of every link's endpoints.
     pub(super) adj: BTreeMap<String, BTreeSet<String>>,
-    /// Go `edge`: directed (source, target) to the index in `links` of its first link.
-    pub(super) edge: BTreeMap<(String, String), usize>,
+    /// Go `edge`: directed (source, target) to the indexes in `links` of its links, in link
+    /// order (Go keeps the first; parallel relations are kept for B62, D-121).
+    pub(super) edge: BTreeMap<(String, String), Vec<usize>>,
 }
 
 /// Go's struct decoding of `Graph` (json `nodes`, `links`, `graph`, `built_at_commit`; `Path`
@@ -129,6 +130,7 @@ pub struct Link {
     pub target: String,
     pub relation: String,
     pub confidence: String,
+    pub confidence_score: f64,
     pub source_file: String,
     pub source_location: String,
 }
@@ -138,6 +140,7 @@ gostd::json_fields!(decode Link, "query.Link", {
     target => "target",
     relation => "relation",
     confidence => "confidence",
+    confidence_score => "confidence_score",
     source_file => "source_file",
     source_location => "source_location",
 });
@@ -180,8 +183,15 @@ impl Graph {
 
     /// Go `g.edge[[2]string{a, b}]`.
     fn edge_of(&self, a: &str, b: &str) -> Option<&Link> {
+        self.edges_of(a, b).next()
+    }
+
+    /// Every link from `a` to `b`, in link order.
+    fn edges_of(&self, a: &str, b: &str) -> impl Iterator<Item = &Link> {
         self.edge
             .get(&(a.to_string(), b.to_string()))
+            .into_iter()
+            .flatten()
             .map(|&i| &self.links[i])
     }
 
@@ -379,13 +389,16 @@ impl Graph {
         m
     }
 
-    /// Go `Graph.bfsPath`: the node ids of a shortest path from `a_id` to `b_id` (both
-    /// included), following edge direction unless `undirected`.
-    fn bfs_path(&self, a_id: &str, b_id: &str, undirected: bool) -> Option<Vec<String>> {
-        let mut prev: HashMap<&str, &str> = HashMap::from([(a_id, "")]);
+    /// Go `Graph.bfsPath`, layered (B62, D-121): the shortest routes of node ids from `a_id` to
+    /// `b_id` (both included), following edge direction unless `undirected`. Go keeps the first
+    /// route found; this keeps every route, up to [`MAX_ROUTES`] + 1, the first being Go's.
+    fn bfs_routes(&self, a_id: &str, b_id: &str, undirected: bool) -> Vec<Vec<String>> {
+        let mut dist: HashMap<&str, usize> = HashMap::from([(a_id, 0)]);
+        let mut preds: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut queue = VecDeque::from([a_id]);
         while let Some(cur) = queue.pop_front() {
-            if cur == b_id {
+            let d = dist[cur];
+            if dist.get(b_id).is_some_and(|&db| d >= db) {
                 break;
             }
             // BTreeSet: already in sort.Strings order.
@@ -397,23 +410,23 @@ impl Graph {
                         _ => continue,
                     }
                 }
-                if !prev.contains_key(nb.as_str()) {
-                    prev.insert(nb, cur);
-                    queue.push_back(nb);
+                match dist.get(nb.as_str()) {
+                    None => {
+                        dist.insert(nb, d + 1);
+                        preds.entry(nb).or_default().push(cur);
+                        queue.push_back(nb);
+                    }
+                    Some(&dn) if dn == d + 1 => preds.entry(nb).or_default().push(cur),
+                    Some(_) => {}
                 }
             }
         }
-        if !prev.contains_key(b_id) {
-            return None;
+        let mut routes = Vec::new();
+        if dist.contains_key(b_id) {
+            let mut tail = vec![b_id];
+            collect_routes(&preds, a_id, &mut tail, &mut routes);
         }
-        let mut ids = Vec::new();
-        let mut cur = b_id;
-        while !cur.is_empty() {
-            ids.push(cur.to_string());
-            cur = prev.get(cur).copied().unwrap_or("");
-        }
-        ids.reverse();
-        Some(ids)
+        routes
     }
 }
 
@@ -434,7 +447,7 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
         let (s, t) = (l.source.clone(), l.target.clone());
         g.adj.entry(s.clone()).or_default().insert(t.clone());
         g.adj.entry(t.clone()).or_default().insert(s.clone());
-        g.edge.entry((s, t)).or_insert(i);
+        g.edge.entry((s, t)).or_default().push(i);
     }
     Ok(g)
 }
@@ -501,6 +514,8 @@ pub struct Neighbor {
     pub location: String,
     pub file: String,
     pub degree: i64,
+    /// The edge's confidence tag, `INFERRED 0.85` or a bare `EXTRACTED` (B62, D-121).
+    pub confidence: String,
 }
 
 /// Go `Explanation`: a node plus its neighbours.
@@ -542,6 +557,7 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             location,
             file,
             degree: g.adj.get(other).map_or(0, |s| s.len() as i64),
+            confidence: conf_tag(l),
         });
     }
     // Most-connected neighbours first; (relation, label, direction) breaks ties.
@@ -599,19 +615,156 @@ fn one_of<'a>(s: &str, hits: Vec<&'a Node>) -> Result<Option<&'a Node>, Error> {
     }
 }
 
-/// Go `PathEdge`: the edge traversed to reach a path step.
+/// Go `PathEdge`: the edge traversed to reach a path step. A pair with parallel links joins
+/// their relations (sorted) and confidence tags with `/`, forward links preferred (B62, D-121).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathEdge {
     pub relation: String,
     pub confidence: String,
     pub forward: bool,
+    /// The links behind this step, for [`PathResult::confidence_line`].
+    pub links: Vec<Link>,
 }
 
-/// Go `PathResult`: `edges[i]` joins `nodes[i]` to `nodes[i + 1]`.
+/// Go `PathResult`: `edges[i]` joins `nodes[i]` to `nodes[i + 1]`. `routes` is how many
+/// equal-length routes there were (capped, see `capped`); the one returned is the weakest.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathResult {
     pub nodes: Vec<Node>,
     pub edges: Vec<PathEdge>,
+    pub routes: usize,
+    pub capped: bool,
+}
+
+/// Enough equal-length routes to find the weakest without enumerating an exponential number.
+const MAX_ROUTES: usize = 256;
+
+/// Upstream `_CONFIDENCE_RANK`; anything else is 0, "unknown".
+fn conf_rank(c: &str) -> u8 {
+    match c {
+        "EXTRACTED" => 3,
+        "INFERRED" => 2,
+        "AMBIGUOUS" => 1,
+        _ => 0,
+    }
+}
+
+/// A usable score: EXTRACTED is 1.0 by definition and a missing score reads 0 (D-121).
+fn score_of(l: &Link) -> Option<f64> {
+    let s = l.confidence_score;
+    (l.confidence != "EXTRACTED" && s.is_finite() && s > 0.0).then_some(s)
+}
+
+/// Upstream `_confidence_tag`: `INFERRED 0.75` for a scored non-EXTRACTED link, else the bare
+/// confidence.
+fn conf_tag(l: &Link) -> String {
+    match score_of(l) {
+        Some(s) => format!("{} {s:.2}", l.confidence),
+        None => l.confidence.clone(),
+    }
+}
+
+/// Sorted distinct non-empty `parts` joined with `/`.
+fn join_distinct(parts: impl Iterator<Item = String>) -> String {
+    let set: BTreeSet<String> = parts.filter(|p| !p.is_empty()).collect();
+    set.into_iter().collect::<Vec<_>>().join("/")
+}
+
+/// Weakest-first key of a link at 1-based hop `hop`: (rank, no score, score, hop). Scores are
+/// positive and finite, so their bits order like the numbers.
+type Key = (u8, bool, u64, usize);
+
+fn link_key(l: &Link, hop: usize) -> Key {
+    let s = score_of(l);
+    (
+        conf_rank(&l.confidence),
+        s.is_none(),
+        s.map_or(0, f64::to_bits),
+        hop,
+    )
+}
+
+impl PathResult {
+    /// Upstream `_path_weakest`: the weakest link of the path and its key.
+    fn weakest(&self) -> Option<(Key, Link)> {
+        let mut best: Option<(Key, Link)> = None;
+        for (i, e) in self.edges.iter().enumerate() {
+            let none = [Link::default()];
+            let links = if e.links.is_empty() {
+                &none[..]
+            } else {
+                &e.links[..]
+            };
+            for l in links {
+                let k = link_key(l, i + 1);
+                if best.as_ref().is_none_or(|(b, _)| k < *b) {
+                    best = Some((k, l.clone()));
+                }
+            }
+        }
+        best
+    }
+
+    /// Upstream `_path_confidence_line`, then `(weakest of N equal-length routes)` when several
+    /// routes tie; `""` for a path with no hops.
+    pub fn confidence_line(&self) -> String {
+        let Some((k, l)) = self.weakest() else {
+            return String::new();
+        };
+        let rel = if l.relation.is_empty() {
+            "related"
+        } else {
+            &l.relation
+        };
+        let mut s = if k.0 == 0 {
+            format!(
+                "Path confidence: unknown (hop {}: {rel} has no confidence tag)",
+                k.3
+            )
+        } else {
+            let score = if k.1 {
+                String::new()
+            } else {
+                format!(", score {}", l.confidence_score)
+            };
+            format!(
+                "Path confidence: {} (weakest hop {}: {rel}{score})",
+                l.confidence, k.3
+            )
+        };
+        if self.routes > 1 {
+            let n = if self.capped {
+                "256+".to_string()
+            } else {
+                self.routes.to_string()
+            };
+            s += &format!(" (weakest of {n} equal-length routes)");
+        }
+        s
+    }
+
+    /// Go `renderPathChain`: the path as `a --calls [INFERRED 0.85]--> b`, with `<--rel--` for
+    /// a hop whose stored edge points against the direction of travel. One renderer for the CLI
+    /// and MCP (B62).
+    pub fn chain(&self) -> String {
+        let label_or_id =
+            |n: &Node| sanitize_label(if n.label.is_empty() { &n.id } else { &n.label });
+        let mut b = label_or_id(&self.nodes[0]);
+        for (i, e) in self.edges.iter().enumerate() {
+            let next = label_or_id(&self.nodes[i + 1]);
+            let conf = if e.confidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", e.confidence)
+            };
+            if e.forward {
+                b += &format!(" --{}{conf}--> {next}", e.relation);
+            } else {
+                b += &format!(" <--{}{conf}-- {next}", e.relation);
+            }
+        }
+        b
+    }
 }
 
 /// Go `SameNodeError`.
@@ -732,7 +885,8 @@ fn file_nodes<'g>(in_: &[&'g Node]) -> Vec<&'g Node> {
 }
 
 /// Go `PathEdges`: the shortest path from `from` to `to`, following edge direction unless
-/// `undirected` (a `contains` edge is walkable upward); `max_hops > 0` caps it.
+/// `undirected` (a `contains` edge is walkable upward); `max_hops > 0` caps it. Of several
+/// equal-length routes the weakest is returned (B62, D-121).
 pub fn path_edges(
     g: &Graph,
     from: &str,
@@ -753,43 +907,93 @@ pub fn path_edges(
             id: a.id.clone(),
         }));
     }
-    let Some(ids) = g.bfs_path(&a.id, &b.id, undirected) else {
+    let mut routes = g.bfs_routes(&a.id, &b.id, undirected);
+    let Some(first) = routes.first() else {
         return Err(no_path_err(a, b, undirected));
     };
-    let hops = ids.len() as i64 - 1;
+    let hops = first.len() as i64 - 1;
     if max_hops > 0 && hops > max_hops {
         return Err(Error::MaxHops(MaxHopsError { max_hops, hops }));
     }
-    let nodes = ids
+    let capped = routes.len() > MAX_ROUTES;
+    routes.truncate(MAX_ROUTES);
+    let n = routes.len();
+    // min_by_key keeps the first of equals, which is Go's route.
+    let mut best = routes
         .iter()
-        .map(|id| {
-            g.node(id).cloned().unwrap_or_else(|| Node {
-                id: id.clone(),
-                ..Node::default()
-            })
-        })
-        .collect();
-    let edges = ids
-        .windows(2)
-        .map(|w| {
-            let (u, v) = (&w[0], &w[1]);
-            if let Some(l) = g.edge_of(u, v) {
-                path_edge(l, true)
-            } else if let Some(l) = g.edge_of(v, u) {
-                path_edge(l, false)
-            } else {
-                PathEdge::default()
-            }
-        })
-        .collect();
-    Ok(PathResult { nodes, edges })
+        .map(|ids| g.path_result(ids))
+        .min_by_key(|r| r.weakest().map(|(k, _)| k))
+        .unwrap_or_default();
+    best.routes = n;
+    best.capped = capped;
+    Ok(best)
 }
 
-fn path_edge(l: &Link, forward: bool) -> PathEdge {
+impl Graph {
+    /// The nodes and hops of the route `ids`.
+    fn path_result(&self, ids: &[String]) -> PathResult {
+        let nodes = ids
+            .iter()
+            .map(|id| {
+                self.node(id).cloned().unwrap_or_else(|| Node {
+                    id: id.clone(),
+                    ..Node::default()
+                })
+            })
+            .collect();
+        let edges = ids
+            .windows(2)
+            .map(|w| {
+                let (u, v) = (&w[0], &w[1]);
+                let fwd: Vec<&Link> = self.edges_of(u, v).collect();
+                if fwd.is_empty() {
+                    path_edge(self.edges_of(v, u).collect(), false)
+                } else {
+                    path_edge(fwd, true)
+                }
+            })
+            .collect();
+        PathResult {
+            nodes,
+            edges,
+            ..PathResult::default()
+        }
+    }
+}
+
+fn path_edge(ls: Vec<&Link>, forward: bool) -> PathEdge {
+    let rel = join_distinct(ls.iter().map(|l| l.relation.clone()));
     PathEdge {
-        relation: l.relation.clone(),
-        confidence: l.confidence.clone(),
+        relation: if rel.is_empty() && !ls.is_empty() {
+            "related".to_string()
+        } else {
+            rel
+        },
+        confidence: join_distinct(ls.iter().map(|l| conf_tag(l))),
         forward,
+        links: ls.into_iter().cloned().collect(),
+    }
+}
+
+/// Descends `preds` from `tail`'s last node to `a`, pushing each complete route (a to b).
+fn collect_routes<'a>(
+    preds: &HashMap<&'a str, Vec<&'a str>>,
+    a: &str,
+    tail: &mut Vec<&'a str>,
+    out: &mut Vec<Vec<String>>,
+) {
+    if out.len() > MAX_ROUTES {
+        return;
+    }
+    let cur = tail[tail.len() - 1];
+    if cur == a {
+        out.push(tail.iter().rev().map(|s| s.to_string()).collect());
+        return;
+    }
+    for &p in preds.get(cur).into_iter().flatten() {
+        tail.push(p);
+        collect_routes(preds, a, tail, out);
+        tail.pop();
     }
 }
 

@@ -1303,8 +1303,13 @@ fn explain_lines_cap(nbrs: &[query::Neighbor], cap: usize) -> Vec<String> {
     let mut out: Vec<String> = head
         .iter()
         .map(|n| {
+            let conf = if n.confidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", n.confidence)
+            };
             format!(
-                "  {} {:<12} {:<32} {}",
+                "  {} {:<12} {:<32} {}{conf}",
                 n.direction, n.relation, n.label, n.location
             )
         })
@@ -1344,29 +1349,6 @@ fn explain_lines_cap(nbrs: &[query::Neighbor], cap: usize) -> Vec<String> {
         out.push(format!("    ... and {rest} more files"));
     }
     out
-}
-
-/// Go `renderPathChain` (`serve.go:512`): the path as `a --calls [INFERRED]--> b`, with
-/// `<--rel--` for a hop whose stored edge points against the direction of travel.
-fn render_path_chain(res: &query::PathResult) -> String {
-    let label_or_id = |n: &query::Node| {
-        security::sanitize_label(if n.label.is_empty() { &n.id } else { &n.label })
-    };
-    let mut b = label_or_id(&res.nodes[0]);
-    for (i, e) in res.edges.iter().enumerate() {
-        let next = label_or_id(&res.nodes[i + 1]);
-        let conf = if e.confidence.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", e.confidence)
-        };
-        if e.forward {
-            b += &format!(" --{}{conf}--> {next}", e.relation);
-        } else {
-            b += &format!(" <--{}{conf}-- {next}", e.relation);
-        }
-    }
-    b
 }
 
 /// Go `modelOf` (`serve.go:113`): a `model::Graph` of the loaded graph.json, for
@@ -1414,7 +1396,8 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
         }
         r => r.map_err(|e| lookup_err(e, stderr))?,
     };
-    w!(stdout, "{}\n", render_path_chain(&res))
+    w!(stdout, "{}\n", res.chain())?;
+    w!(stdout, "{}\n", res.confidence_line())
 }
 
 /// Go `cmdGodNodes`: `god-nodes [--top N] [--graph path] [--json]`.

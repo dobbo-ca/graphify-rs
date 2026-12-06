@@ -146,7 +146,7 @@ fn test_cmd_path_annotates_hops() {
     ok(&r, "path a c --undirected");
     assert_eq!(
         r.stdout,
-        "a() --calls [INFERRED]--> b() <--imports [EXTRACTED]-- c()\n"
+        "a() --calls [INFERRED]--> b() <--imports [EXTRACTED]-- c()\nPath confidence: INFERRED (weakest hop 1: calls)\n"
     );
 }
 
@@ -194,7 +194,7 @@ fn test_cmd_path_directed_contains_reverse() {
     ok(&r, "path run() b.py");
     assert_eq!(
         r.stdout,
-        "run() --calls [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\n"
+        "run() --calls [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
@@ -207,7 +207,7 @@ const PATCH_GRAPH: &str = concat!(
     r#""links": [{"source": "create_patch", "target": "validate", "relation": "calls", "confidence": "EXTRACTED"}]}"#,
 );
 
-// pins Go v0.12.0 (the chain line only); upstream 0.9.107 also prints `Shortest path (1 hops):`
+// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (1 hops):`
 // -> P3
 #[test]
 fn test_forward_arrow() {
@@ -220,11 +220,11 @@ fn test_forward_arrow() {
     ok(&r, "path");
     assert_eq!(
         r.stdout,
-        "createPatchHandler() --calls [EXTRACTED]--> validateSanitySession()\n"
+        "createPatchHandler() --calls [EXTRACTED]--> validateSanitySession()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
-// pins Go v0.12.0 (the chain line only); upstream 0.9.107 also prints `Shortest path (1 hops):`
+// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (1 hops):`
 // -> P3
 #[test]
 fn test_reverse_arrow() {
@@ -242,7 +242,7 @@ fn test_reverse_arrow() {
     ok(&r, "path --undirected");
     assert_eq!(
         r.stdout,
-        "validateSanitySession() <--calls [EXTRACTED]-- createPatchHandler()\n"
+        "validateSanitySession() <--calls [EXTRACTED]-- createPatchHandler()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
@@ -277,7 +277,7 @@ fn test_path_deterministic_across_hash_seeds() {
 }
 
 // A file-to-file dependency that only closes through a contained symbol still resolves.
-// pins Go v0.12.0 (the chain line only); upstream 0.9.107 also prints `Shortest path (2 hops):`
+// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (2 hops):`
 // -> P3
 #[test]
 fn test_path_routes_through_a_contains_edge_to_reach_the_file() {
@@ -298,6 +298,6 @@ fn test_path_routes_through_a_contains_edge_to_reach_the_file() {
     ok(&r, "path a.py b.py");
     assert_eq!(
         r.stdout,
-        "a.py --imports [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\n"
+        "a.py --imports [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: imports)\n"
     );
 }

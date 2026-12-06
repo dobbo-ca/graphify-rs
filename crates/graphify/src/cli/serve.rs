@@ -368,9 +368,10 @@ impl McpServer {
             }
             let arrow = if nb.direction == "<-" { "<--" } else { "-->" };
             items.push(format!(
-                "  {arrow} {} [{}]",
+                "  {arrow} {} [{}] [{}]",
                 sanitize_label(&nb.label),
-                sanitize_label(&nb.relation)
+                sanitize_label(&nb.relation),
+                sanitize_label(&nb.confidence)
             ));
         }
         let header = format!("Neighbors of {}:", sanitize_label(label_or_id(&ex.node)));
@@ -501,9 +502,10 @@ impl McpServer {
             undirected,
         ) {
             Ok(res) => format!(
-                "Shortest path ({} hops):\n  {}",
+                "Shortest path ({} hops):\n  {}\n{}",
                 res.edges.len(),
-                render_path_chain(&res)
+                res.chain(),
+                res.confidence_line()
             ),
             Err(e @ query::Error::NoDirectedPath(_)) => format!("{e}; retry with undirected=true"),
             // advisory, not a hard error
@@ -680,26 +682,6 @@ fn commit_line(g: &query::Graph) -> String {
 /// Go `s[:7]` when longer: bytes, so a cut through a character is U+FFFD per byte (R3).
 fn short(s: &str) -> String {
     go_lossy(&s.as_bytes()[..s.len().min(7)])
-}
-
-/// Go `renderPathChain`: the path as `a --calls [INFERRED]--> b`, with `<--rel--` for a hop
-/// whose stored edge points against the direction of travel.
-fn render_path_chain(res: &query::PathResult) -> String {
-    let mut b = sanitize_label(label_or_id(&res.nodes[0]));
-    for (i, e) in res.edges.iter().enumerate() {
-        let next = sanitize_label(label_or_id(&res.nodes[i + 1]));
-        let conf = if e.confidence.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", e.confidence)
-        };
-        if e.forward {
-            b += &format!(" --{}{conf}--> {next}", e.relation);
-        } else {
-            b += &format!(" <--{}{conf}-- {next}", e.relation);
-        }
-    }
-    b
 }
 
 /// Go `explainError`: a `query::explain` failure for MCP callers. An ambiguous query keeps its
