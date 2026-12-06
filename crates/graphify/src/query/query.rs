@@ -832,7 +832,7 @@ impl fmt::Display for AmbiguousError {
 const MAX_CANDIDATES: usize = 10;
 
 /// Go `ambiguous`: `total` is the number of matches before capping.
-fn ambiguous(s: &str, hits: &[&Node], total: usize) -> AmbiguousError {
+pub(super) fn ambiguous(s: &str, hits: &[&Node], total: usize) -> AmbiguousError {
     let mut e = AmbiguousError {
         query: sanitize_label(s),
         candidates: Vec::new(),

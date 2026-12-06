@@ -14,7 +14,7 @@ macro_rules! w {
 mod githead;
 mod gitref;
 pub mod install;
-mod lookup;
+pub(crate) mod lookup;
 pub mod main;
 pub mod maintenance;
 mod outfp;
