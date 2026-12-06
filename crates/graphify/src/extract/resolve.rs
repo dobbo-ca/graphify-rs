@@ -2319,6 +2319,7 @@ fn is_local_source(s: &str) -> bool {
 
 /// Go `typeDefs` (`resolve.go:1570`): the ids that are `make_id(file of id, name)`, i.e. a type
 /// `name` defined at the top of its file, in order. An id with no file is `make_id("", name)`.
+/// A salted id (`<plain>_<12 hex>`, D-040 and D-041) counts as its plain id.
 pub(crate) fn type_defs(
     ids: &[String],
     name: &str,
@@ -2326,7 +2327,13 @@ pub(crate) fn type_defs(
 ) -> Vec<String> {
     keep(ids, |id| {
         let file = id_file.get(id).map_or("", String::as_str);
-        make_id(&[file, name]) == id
+        let plain = make_id(&[file, name]);
+        id.strip_prefix(plain.as_str()).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('_').is_some_and(|h| {
+                    h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        })
     })
 }
 

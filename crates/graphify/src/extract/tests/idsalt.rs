@@ -180,6 +180,25 @@ fn test_js_underscore_twins_keep_the_import_call_on_the_public_one() {
     assert!(labels(&ext).contains("save()"));
     assert!(has_edge(&ext, "go()", "calls", "save()"));
     assert!(!has_edge(&ext, "go()", "calls", "_save()"));
+    // The import binds through `type_defs`, which sees the salted id (upstream: EXTRACTED).
+    assert!(has_edge(&ext, "b.js", "imports", "save()"));
+    let go = ext.nodes.iter().find(|n| n.label == "go()").unwrap();
+    let call = ext
+        .edges
+        .iter()
+        .find(|e| e.source == go.id && e.relation.as_str() == "calls")
+        .unwrap();
+    assert_eq!(call.confidence, crate::model::Confidence::EXTRACTED);
+}
+
+#[test]
+fn test_python_inherits_a_type_declared_after_its_function_twin() {
+    let ext = run(&[(
+        "m.py",
+        "def foo():\n    pass\n\nclass Foo:\n    pass\n\nclass Bar(Foo):\n    pass\n",
+    )]);
+    assert_unique_ids(&ext);
+    assert!(has_edge(&ext, "Bar", "inherits", "Foo"));
 }
 
 #[test]
@@ -238,6 +257,7 @@ fn test_symbol_that_takes_another_files_id_is_salted() {
             .iter()
             .any(|t| ext.nodes.iter().any(|n| n.id == *t && n.label == "Js"))
     );
+    assert!(has_edge(&ext, "b.js", "imports", "Js"));
     assert!(
         !main_to.contains(&"a_js_js"),
         "main() points at the file a_js.js"
