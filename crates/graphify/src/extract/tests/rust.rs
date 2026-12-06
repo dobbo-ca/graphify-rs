@@ -1998,3 +1998,40 @@ fn test_rust_extern_static_is_a_node() {
     )]);
     assert!(has_edge(&ext, "lib.rs", "contains", "ERRNO"));
 }
+
+// ---- graphify-rs-a9n.7: enum variants ----
+// Upstream 0.9.127 `extractors/rust.py:833-856`: a node per `enum_variant` (label = variant name)
+// and a `case_of` edge from the enum.
+
+#[test]
+fn test_rust_enum_variants_are_case_of_nodes() {
+    let ext = run(&[(
+        "shape.rs",
+        "pub enum Shape {\n    Circle(f64),\n    Square { side: f64 },\n    Empty,\n}\n\
+         pub struct Mem;\nimpl Mem {\n    pub fn empty() -> Self { Mem }\n}\n\
+         pub enum Kind {\n    Empty,\n}\n",
+    )]);
+    for v in ["Circle", "Square", "Empty"] {
+        assert!(
+            has_edge(&ext, "Shape", "case_of", v),
+            "missing Shape case_of {v}"
+        );
+    }
+    // The same variant name under two enums is two nodes.
+    let empties = ext.nodes.iter().filter(|n| n.label == "Empty").count();
+    assert_eq!(empties, 2);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    // A variant is no call target: `Shape::Circle(1.0)` stays a constructor, not a call.
+    assert!(!has_edge(&ext, "Mem.empty()", "calls", "Empty"));
+}
+
+#[test]
+fn test_rust_enum_variant_and_method_that_fold_to_one_id_stay_two_nodes() {
+    let ext = run(&[(
+        "state.rs",
+        "pub enum State {\n    Idle,\n}\nimpl State {\n    pub fn idle() -> State { State::Idle }\n}\n",
+    )]);
+    assert!(has_edge(&ext, "State", "case_of", "Idle"));
+    assert!(has_edge(&ext, "State", "contains", "State.idle()"));
+}

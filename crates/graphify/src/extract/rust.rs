@@ -334,6 +334,7 @@ impl Ex<'_> {
                     }
                 }
                 "impl_item" | "trait_item" => self.rust_late_members(c),
+                "enum_item" => self.rust_variants(c),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
                         self.rust_late(body);
@@ -341,6 +342,43 @@ impl Ex<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Upstream `enum_variant`: a node per variant and a `case_of` edge from the enum.
+    fn rust_variants(&mut self, n: Node<'_>) {
+        let name = field_text(n, "name", self.src);
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let enum_id = self.b.id(&[&name]);
+        for i in 0..body.named_child_count() {
+            let Some(v) = body.named_child(i) else {
+                continue;
+            };
+            if v.kind() != "enum_variant" {
+                continue;
+            }
+            let vname = field_text(v, "name", self.src);
+            if vname.is_empty() {
+                continue;
+            }
+            let id = self.b.id(&[&name, &vname]);
+            // A method of the enum that folds to the same id (`Idle`, `idle()`) keeps it.
+            let id = self.free_id(id, "variant");
+            self.b.add_node(&id, &vname, line(v));
+            self.b.res.edges.push(Edge {
+                source: enum_id.clone(),
+                target: id,
+                relation: Relation::CASE_OF,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(v),
+                ..Edge::default()
+            });
         }
     }
 
