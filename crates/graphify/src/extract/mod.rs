@@ -19,6 +19,7 @@ mod golang;
 mod java;
 mod javascript;
 mod jsmodules;
+mod jsnew;
 mod json;
 mod julia;
 pub mod kinds;

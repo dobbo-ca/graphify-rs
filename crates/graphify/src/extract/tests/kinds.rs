@@ -24,6 +24,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("golang", include_str!("../golang.rs")),
     ("java", include_str!("../java.rs")),
     ("javascript", include_str!("../javascript.rs")),
+    ("jsnew", include_str!("../jsnew.rs")),
     ("jsmodules", include_str!("../jsmodules.rs")),
     ("json", include_str!("../json.rs")),
     ("julia", include_str!("../julia.rs")),
