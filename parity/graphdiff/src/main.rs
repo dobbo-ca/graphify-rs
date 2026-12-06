@@ -605,6 +605,21 @@ mod tests {
         assert!(!rules.is_empty());
     }
 
+    /// Every allowlist rule must cite a row of the divergence register: a rebase that drops a
+    /// row while keeping its rules would allow differences that nothing documents.
+    #[test]
+    fn committed_allowlist_ids_are_registered() {
+        let register = include_str!("../../DIVERGENCES.md");
+        for r in parse_rules(include_bytes!("../allow.toml")).unwrap() {
+            let row = format!("\n| {} |", r.id);
+            assert!(
+                register.contains(&row),
+                "allow.toml rule {} has no row in DIVERGENCES.md",
+                r.id
+            );
+        }
+    }
+
     fn node(id: &str, label: &str, file: &str) -> Node {
         Node {
             id: id.into(),
