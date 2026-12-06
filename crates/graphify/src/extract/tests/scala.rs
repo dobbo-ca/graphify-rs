@@ -673,3 +673,25 @@ fn smoke_extract_scala_sources() {
         );
     }
 }
+
+/// Bead graphify-rs-0gc.58 (upstream #2044): a Scala 3 extension method belongs to its receiver
+/// type when the file declares it, else to the file. Diverges from upstream (D-123): no stub.
+#[test]
+fn test_scala_extension_methods_scoped_to_receiver() {
+    let ext = run(&[(
+        "scext.scala",
+        "case class Circle(r: Double)\n\
+         \n\
+         object Ops {\n\
+         \x20 extension (c: Circle)\n\
+         \x20   def area: Double = c.r * c.r\n\
+         \x20   def grow(f: Double): Circle = Circle(c.r * f)\n\
+         }\n\
+         \n\
+         extension (s: String)\n\
+         \x20 def shout: String = s.toUpperCase\n",
+    )]);
+    assert!(has_edge(&ext, "Circle", "contains", "Circle.area()"));
+    assert!(has_edge(&ext, "Circle", "contains", "Circle.grow()"));
+    assert!(has_edge(&ext, "scext.scala", "contains", "shout()"));
+}

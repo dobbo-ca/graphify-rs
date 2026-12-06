@@ -23,25 +23,70 @@ static SCALA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, gositter_grammars::scala::language(), |root| {
         let mut b = Builder::new(rel);
+        let local = scala_local_types(root, src);
         for i in 0..root.child_count() {
             if let Some(n) = root.child(i) {
-                b.scala_item(n, src);
+                b.scala_item(n, &local, src);
             }
         }
         b.res
     })
 }
 
+/// The names of the types this file declares, nested ones included.
+fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(
+            n.kind(),
+            "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+        ) {
+            out.insert(field_text(n, "name", src));
+        }
+        for i in 0..n.child_count() {
+            stack.extend(n.child(i));
+        }
+    }
+    out
+}
+
+/// The type a Scala 3 `extension` extends: the type of the single parameter of the first
+/// non-`using` clause, generic and qualified types reduced to their last name. `None` when it
+/// names no type or one of the extension's own type parameters.
+fn scala_extension_receiver(n: Node<'_>, src: &[u8]) -> Option<String> {
+    let clause = (0..n.child_count()).filter_map(|i| n.child(i)).find(|c| {
+        c.kind() == "parameters"
+            && !(0..c.child_count()).any(|j| c.child(j).is_some_and(|u| u.kind() == "using"))
+    })?;
+    let param = (0..clause.named_child_count())
+        .filter_map(|i| clause.named_child(i))
+        .find(|c| c.kind() == "parameter")?;
+    let mut t = param.child_by_field_name("type")?;
+    if t.kind() == "generic_type" {
+        t = t.child_by_field_name("type")?;
+    }
+    if t.kind() == "stable_type_identifier" {
+        t = t.named_child(t.named_child_count().checked_sub(1)?)?;
+    }
+    if t.kind() != "type_identifier" {
+        return None;
+    }
+    let name = node_text(t, src).into_owned();
+    (!scala_type_params(n, &HashSet::new(), src).contains(&name)).then_some(name)
+}
+
 impl Builder {
     /// Go `scalaItem` handles one compilation-unit-level item, descending into braced package
     /// clauses so package-organised sources still surface their definitions.
-    fn scala_item(&mut self, n: Node<'_>, src: &[u8]) {
+    fn scala_item(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
         let mut stack = vec![n];
         while let Some(n) = stack.pop() {
             match n.kind() {
                 "function_definition" => self.scala_func(n, src),
+                "extension_definition" => self.scala_extension(n, local, src),
                 "class_definition" | "object_definition" | "trait_definition"
-                | "enum_definition" | "package_object" => self.scala_type(n, src),
+                | "enum_definition" | "package_object" => self.scala_type(n, local, src),
                 "import_declaration" => self.scala_import(n, src),
                 "package_clause" => {
                     // Braced `package foo { ... }` nests definitions in a template body.
@@ -72,7 +117,7 @@ impl Builder {
 
     /// Go `scalaType` records a class/object/trait/enum and the methods in its template body,
     /// scoping each method under the type's name.
-    fn scala_type(&mut self, n: Node<'_>, src: &[u8]) {
+    fn scala_type(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
@@ -100,34 +145,69 @@ impl Builder {
                 }
                 _ => {}
             }
-            if m.kind() != "function_definition" && m.kind() != "function_declaration" {
+            if m.kind() == "extension_definition" {
+                self.scala_extension(m, local, src);
                 continue;
             }
-            let mname = field_text(m, "name", src);
-            if mname.is_empty() {
-                continue;
+            self.scala_member(&type_id, &name, m, &skip, src);
+        }
+    }
+
+    /// One method of the type `name` (node `type_id`): a node, a contains edge, its signature
+    /// refs and calls.
+    fn scala_member(
+        &mut self,
+        type_id: &str,
+        name: &str,
+        m: Node<'_>,
+        skip: &HashSet<String>,
+        src: &[u8],
+    ) {
+        if m.kind() != "function_definition" && m.kind() != "function_declaration" {
+            return;
+        }
+        let mname = field_text(m, "name", src);
+        if mname.is_empty() {
+            return;
+        }
+        let mid = self.id(&[name, &mname]);
+        self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        self.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        // Register under the bare method name so `x.method()` call sites resolve.
+        self.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname,
+            file: self.file.clone(),
+            is_abstract: m.kind() == "function_declaration",
+            ..Def::default()
+        });
+        self.scala_signature(&mid, m, skip, src);
+        self.scala_calls(m.child_by_field_name("body"), &mid, src);
+    }
+
+    /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else
+    /// it is a file-level function (upstream mints a stub for `T`; here it attaches to the file).
+    fn scala_extension(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
+        let recv = scala_extension_receiver(n, src).filter(|r| local.contains(r));
+        let skip = scala_type_params(n, &HashSet::new(), src);
+        for i in 0..n.child_count() {
+            let Some(m) = n.child(i) else { continue };
+            match &recv {
+                Some(r) => {
+                    let type_id = self.id(&[r]);
+                    self.scala_member(&type_id, r, m, &skip, src);
+                }
+                None if m.kind() == "function_definition" => self.scala_func(m, src),
+                None => {}
             }
-            let mid = self.id(&[&name, &mname]);
-            self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-            self.res.edges.push(Edge {
-                source: type_id.clone(),
-                target: mid.clone(),
-                relation: Relation::CONTAINS,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
-            // Register under the bare method name so `x.method()` call sites resolve.
-            self.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.file.clone(),
-                is_abstract: m.kind() == "function_declaration",
-                ..Def::default()
-            });
-            self.scala_signature(&mid, m, &skip, src);
-            self.scala_calls(m.child_by_field_name("body"), &mid, src);
         }
     }
 
