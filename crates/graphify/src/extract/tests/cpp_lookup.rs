@@ -545,7 +545,7 @@ fn enum_members_are_nodes_with_case_of() {
 
 #[test]
 fn enum_members_with_one_normalised_id_stay_separate() {
-    let (_, edges) = graph(&[("e.h", "enum E { A_, A };\n")]);
+    let (_, edges) = graph(&[("e.hpp", "enum E { A_, A };\n")]);
     assert!(
         has(&edges, "E", "case_of", "A_") && has(&edges, "E", "case_of", "A"),
         "{edges:?}"
