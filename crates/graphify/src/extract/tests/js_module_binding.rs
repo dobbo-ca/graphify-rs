@@ -236,3 +236,21 @@ fn require_base_class_is_inherited() {
         "{o:?}"
     );
 }
+
+// A class named like its file keeps its own qualifier: `Widget.make()` and `w.draw()` bind.
+#[test]
+fn class_named_like_its_file_still_binds() {
+    let o = resolve_src(&[
+        (
+            "Widget.ts",
+            "export class Widget { static make() { return 1; } draw() { return 2; } }\n",
+        ),
+        (
+            "use.ts",
+            "import { Widget } from './Widget';\nexport function run() { Widget.make(); const w = new Widget(); return w.draw(); }\n",
+        ),
+    ]);
+    let c = calls_from(&o, "use.ts:run()");
+    assert!(c.iter().any(|t| t.ends_with("Widget.make()")), "{o:?}");
+    assert!(c.iter().any(|t| t.ends_with("Widget.draw()")), "{o:?}");
+}

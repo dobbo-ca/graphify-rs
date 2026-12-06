@@ -2104,13 +2104,13 @@ fn def_qualifiers(results: &[Result]) -> HashMap<String, QualSet> {
             let mut n = 0;
             while !id.is_empty() && n < 16 {
                 let l = label.get(id).copied().unwrap_or("");
-                if !l.is_empty() && !toks.has(l) {
+                if !l.is_empty() && !contains(&toks.own, l) {
                     toks.own.push(l.to_string());
                 }
                 id = parent.get(id).copied().unwrap_or("");
                 n += 1;
             }
-            if !d.owner.is_empty() && !toks.has(&d.owner) {
+            if !d.owner.is_empty() && !contains(&toks.own, &d.owner) {
                 toks.own.push(d.owner.clone());
             }
             out.insert(d.id.clone(), toks);
