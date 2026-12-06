@@ -2454,6 +2454,6 @@ fn shebang_ext_versioned_interpreters() {
         (b"#!/usr/bin/env python3.\n", ""),
         (b"#!/usr/bin/env 3\n", ""),
     ] {
-        assert_eq!(shebang_ext(src), want, "{}", String::from_utf8_lossy(src));
+        assert_eq!(shebang_ext(src), want, "{}", crate::detect::go_lossy(src));
     }
 }
