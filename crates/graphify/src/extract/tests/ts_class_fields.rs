@@ -32,3 +32,104 @@ fn class_fields_and_parameter_properties_are_nodes() {
     assert!(!defs.iter().any(|d| d.1 == "WorkersOpts.cb"), "{defs:?}");
     assert!(r.nodes.iter().any(|n| n.label == "WorkersOpts.cb()"));
 }
+
+fn labels(file: &str, src: &str) -> Vec<(String, String)> {
+    crate::extract::kinds::register_kinds();
+    let r = file_from_bytes(file, src.as_bytes());
+    let label = |id: &str| {
+        r.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| n.label.clone())
+    };
+    r.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "defines")
+        .map(|e| (label(&e.source), label(&e.target)))
+        .collect()
+}
+
+// Review of #198: a field never takes the id of a later declaration; it steps aside.
+#[test]
+fn field_does_not_take_the_id_of_a_later_function() {
+    crate::extract::kinds::register_kinds();
+    let src = "export class Other { size = 1; }\nexport function Other_size() { return 3; }\nexport function useIt() { return Other_size(); }\n";
+    let results = vec![file_from_bytes("src/store.ts", src.as_bytes())];
+    let files = vec!["src/store.ts".to_string()];
+    let ext = crate::extract::resolve(&results, &files, 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| n.label.clone())
+    };
+    let edges: Vec<_> = ext
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                label(&e.source),
+                e.relation.as_str().to_string(),
+                label(&e.target),
+            )
+        })
+        .collect();
+    assert!(
+        ext.nodes.iter().any(|n| n.label == "Other_size()"),
+        "{edges:?}"
+    );
+    assert!(
+        ext.nodes.iter().any(|n| n.label == "Other.size"),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&("useIt()".into(), "calls".into(), "Other_size()".into())),
+        "{edges:?}"
+    );
+    assert!(!edges.iter().any(|e| e.1 == "calls" && e.2 == "Other.size"));
+}
+
+// Review of #198: every field gets a node, even when a method or another field took its id.
+#[test]
+fn every_field_gets_a_node() {
+    let d = labels(
+        "src/s.ts",
+        "class Store { static create = 1; #items = []; items() {} create() {} secret = 0; #secret = 1; }\n",
+    );
+    for f in ["create", "#items", "secret", "#secret"] {
+        assert!(
+            d.contains(&("Store".into(), format!("Store.{f}"))),
+            "{f}: {d:?}"
+        );
+    }
+    assert_eq!(d.len(), 4, "{d:?}");
+}
+
+// Review of #198: `.tsx`, `.mts`, `.cts`, abstract and declare fields; quoted keys lose their
+// quotes; computed and numeric keys are no fields.
+#[test]
+fn field_kinds_and_extensions() {
+    for f in ["src/a.tsx", "src/a.mts", "src/a.cts"] {
+        let d = labels(
+            f,
+            "abstract class A { abstract ab: number; declare dc: string; 'q-key': number; [Symbol.iterator] = 1; 42 = 2; real = 3; }\n",
+        );
+        for n in ["ab", "dc", "q-key", "real"] {
+            assert!(
+                d.contains(&("A".into(), format!("A.{n}"))),
+                "{f} {n}: {d:?}"
+            );
+        }
+        assert_eq!(d.len(), 4, "{f}: {d:?}");
+    }
+}
+
+// Review of #198: a decorated field sits on its name's line, not the decorator's.
+#[test]
+fn decorated_field_is_on_the_name_line() {
+    crate::extract::kinds::register_kinds();
+    let src = "class D {\n  @Prop({\n    a: 1,\n  })\n  status!: number;\n}\n";
+    let r = file_from_bytes("src/d.ts", src.as_bytes());
+    let n = r.nodes.iter().find(|n| n.label == "D.status").unwrap();
+    assert_eq!(n.source_location, "L5");
+}

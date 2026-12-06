@@ -161,6 +161,9 @@ struct Js {
     js_enum_pending: Vec<(String, String, Loc)>,
     /// Type id, type name, property name and line, until [`Js::flush_props`].
     js_prop_pending: Vec<(String, String, String, Loc)>,
+    /// Class id, class name, field name, natural id and line of each field, until
+    /// [`Js::flush_field_nodes`].
+    js_field_pending: Vec<(String, String, String, String, Loc)>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -181,6 +184,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_owned: None,
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
+            js_field_pending: Vec::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -242,6 +246,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
         js.flush_enum_members();
         js.flush_props();
         js_rationale(&mut js.b, src);
+        js.flush_field_nodes();
         js.b.res
     })
 }
@@ -819,24 +824,22 @@ impl Js {
         for (bd, id) in scans {
             self.js_member_scan(bd, &class_id, &name, &id, src);
         }
-        // After the methods, so a method keeps an id it shares with a field.
         self.js_field_nodes(&class_id, &name, body, src);
     }
 
-    /// A node `Class.field` with a `defines` edge from the class for each data field and each
-    /// constructor parameter property (beyond upstream; as the C++ members of a9n.16). A field
-    /// with a function value is a method already; no Def, so no call binds to a field.
+    /// Keeps each data field and constructor parameter property of a class for
+    /// [`Js::flush_field_nodes`]. A field with a function value is a method already.
     fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
-        let mut names: Vec<(String, Node<'_>)> = Vec::new();
+        let mut found: Vec<Node<'_>> = Vec::new();
         for i in 0..body.named_child_count() {
             let Some(m) = body.named_child(i) else {
                 continue;
             };
             match m.kind() {
-                "public_field_definition" | "field_definition"
+                "public_field_definition"
                     if !m.child_by_field_name("value").is_some_and(js_func_value) =>
                 {
-                    names.push((field_text(m, "name", src), m));
+                    found.extend(m.child_by_field_name("name"));
                 }
                 "method_definition" if field_text(m, "name", src) == "constructor" => {
                     let Some(ps) = m.child_by_field_name("parameters") else {
@@ -848,29 +851,62 @@ impl Js {
                             && (child_by_kind(p, "accessibility_modifier").is_some()
                                 || child_by_kind(p, "readonly").is_some())
                         {
-                            names.push((field_text(p, "pattern", src), p));
+                            found.extend(p.child_by_field_name("pattern"));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        for (fname, m) in names {
+        for nn in found {
+            // A string key loses its quotes; a computed or numeric key is no field name.
+            let fname = match nn.kind() {
+                "property_identifier" | "private_property_identifier" | "identifier" => {
+                    node_text(nn, src).into_owned()
+                }
+                "string" => unquote(&node_text(nn, src)),
+                _ => continue,
+            };
             if degenerate_name(&fname) {
                 continue;
             }
             let fid = self.b.id(&[class, &fname]);
-            if self.b.seen.contains(&fid) {
+            self.js_field_pending.push((
+                class_id.to_string(),
+                class.to_string(),
+                fname,
+                fid,
+                line(nn),
+            ));
+        }
+    }
+
+    /// A node `Class.field` with a `defines` edge from the class for each field
+    /// [`Js::js_field_nodes`] kept (beyond upstream; as the C++ members of a9n.16). It runs after
+    /// every other node of the file: a field never takes an id another declaration has, nor one
+    /// a later declaration needs, but steps aside to `<id>_field`. The same name twice in one
+    /// class (a field and a parameter property) is one node. No Def: no call binds to a field.
+    fn flush_field_nodes(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for (class_id, class, fname, fid, loc) in std::mem::take(&mut self.js_field_pending) {
+            if !done.insert((class_id.clone(), fname.clone())) {
                 continue;
             }
-            self.b.add_node(&fid, &format!("{class}.{fname}"), line(m));
+            let mut id = fid;
+            if self.b.seen.contains(&id) {
+                id = make_id(&[&id, "field"]);
+                if self.b.seen.contains(&id) {
+                    continue;
+                }
+            }
+            self.b.add_node(&id, &format!("{class}.{fname}"), loc);
             self.b.res.edges.push(Edge {
-                source: class_id.to_string(),
-                target: fid,
+                source: class_id,
+                target: id,
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
-                source_location: line(m),
+                source_location: loc,
                 ..Edge::default()
             });
         }
