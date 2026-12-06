@@ -5,9 +5,10 @@ use std::path::Path;
 
 use gostd::filepath::{dir, join};
 
-use super::maintenance::{mkdir_all, remove_all, write_file};
-use super::{Error, Out};
+use super::maintenance::{mkdir_all, remove_all};
+use super::{Error, Out, msg};
 use crate::detect::go_lossy;
+use crate::fsutil;
 
 /// Go `cmdInstall`.
 pub fn cmd_install(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
@@ -44,7 +45,9 @@ fn install_in(home: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), Err
         return w!(stdout, "removed {skill_dir}\n");
     }
     mkdir_all(Path::new(&skill_dir))?;
-    write_file(Path::new(&path), crate::skills::GRAPHIFY.as_bytes(), 0o644)?;
+    // D-112: temp file + rename, so a symlink planted at SKILL.md is replaced, not written through.
+    fsutil::write_file_atomic(Path::new(&path), crate::skills::GRAPHIFY.as_bytes(), 0o644)
+        .map_err(msg)?;
     w!(stdout, "installed skill to {path}\n")
 }
 

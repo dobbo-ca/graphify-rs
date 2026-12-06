@@ -125,6 +125,10 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"watch" => maintenance::cmd_watch(rest, stdout, stderr),
         b"hook" => maintenance::cmd_hook(rest, stdout, stderr),
         b"install" => install::cmd_install(rest, stdout, stderr),
+        // D-112: a lone --help/-h prints usage (Go reads it as the pattern/question/node).
+        b"query" | b"ask" | b"explain" if matches!(rest, [a] if a == "--help" || a == "-h") => {
+            usage(stdout)
+        }
         b"query" if rest.is_empty() => return must_arg(stderr, "query <pattern>"),
         b"query" => main::cmd_query(rest, stdout, stderr),
         b"ask" => main::cmd_ask(rest, stdout, stderr),

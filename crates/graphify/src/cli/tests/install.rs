@@ -59,3 +59,28 @@ fn test_install_default_claude() {
     );
     assert!(dest(&home).exists());
 }
+
+// D-112: a symlink planted at SKILL.md is replaced, not written through (Go os.WriteFile follows it).
+#[test]
+fn test_install_does_not_write_through_symlink() {
+    let home = TempDir::new();
+    let dest = dest(&home);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let victim = home.join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    std::os::unix::fs::symlink(&victim, &dest).unwrap();
+    let mut out = Vec::<u8>::new();
+    must("install", install_in(home.path(), &[], &mut out));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    assert!(
+        !std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(&dest)
+            .unwrap()
+            .contains("name: graphify")
+    );
+}

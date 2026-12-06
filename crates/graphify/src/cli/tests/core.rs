@@ -81,3 +81,25 @@ fn unknown_command_quoted() {
         "graphify: unknown command \"a\\tb\"\n"
     );
 }
+
+// D-112: a lone --help or -h after query, ask or explain prints the usage (exit 0), not a search.
+#[test]
+fn lone_help_prints_usage() {
+    for cmd in ["query", "ask", "explain"] {
+        for flag in ["--help", "-h"] {
+            let a = [
+                OsString::from("graphify"),
+                OsString::from(cmd),
+                OsString::from(flag),
+            ];
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            assert_eq!(run(&a, &mut out, &mut err), 0, "{cmd} {flag}: exit code");
+            let out = String::from_utf8(out).expect("stdout is UTF-8");
+            assert!(
+                out.starts_with("graphify - code knowledge graph"),
+                "{cmd} {flag}: {out:?}"
+            );
+            assert!(err.is_empty(), "{cmd} {flag}: stderr = {err:?}");
+        }
+    }
+}
