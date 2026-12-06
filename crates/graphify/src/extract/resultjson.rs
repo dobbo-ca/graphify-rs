@@ -144,12 +144,16 @@ impl Result {
         if !self.default.is_empty() {
             fields(b, &[(r#","Default":"#, &self.default)]);
         }
+        if !self.go_pkg.is_empty() {
+            fields(b, &[(r#","GoPkg":"#, &self.go_pkg)]);
+        }
         for (key, v) in [
             (r#","DefaultMembers":"#, &self.default_members),
             (r#","Exports":"#, &self.exports),
             (r#","TypeAliases":"#, &self.type_aliases),
             (r#","JavaRets":"#, &self.java_rets),
             (r#","CsTypes":"#, &self.cs_types),
+            (r#","GoTyped":"#, &self.go_typed),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

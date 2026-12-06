@@ -39,6 +39,8 @@ pub(crate) struct Builder {
     pub(crate) js_ns_defs: Vec<Def>,
     /// Go `strs`: text -> its number in `res.call_text`.
     strs: HashMap<String, u32>,
+    /// Go: the import path of each package name a file imports (`http` -> `net/http`).
+    pub(crate) go_imps: HashMap<String, String>,
 }
 
 impl Builder {
@@ -58,6 +60,7 @@ impl Builder {
             js_ns: Vec::new(),
             js_ns_defs: Vec::new(),
             strs: HashMap::new(),
+            go_imps: HashMap::new(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
         b

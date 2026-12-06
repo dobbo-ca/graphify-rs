@@ -152,6 +152,14 @@ pub fn resolve_parts(
     // Concrete-only indexes, kept for names that have a bodiless declaration.
     let mut local_c: HashMap<Key2, Vec<String>> = HashMap::new();
     let mut global_c: HashMap<String, Vec<String>> = HashMap::new();
+    // Go interface method id -> its interface: a receiver binds to it only by that name.
+    let mut abs_go: HashMap<String, String> = HashMap::new();
+    // Go file -> the name in its `package` clause.
+    let go_pkg_of: HashMap<String, String> = results
+        .iter()
+        .filter(|r| !r.go_pkg.is_empty())
+        .map(|r| (r.file.clone(), r.go_pkg.clone()))
+        .collect();
     let mut value: HashSet<String> = HashSet::new();
     let mut export: HashSet<String> = HashSet::new();
     {
@@ -173,6 +181,9 @@ pub fn resolve_parts(
                     global.entry(d.name.clone()).or_default().push(d.id.clone());
                 }
                 id_file.insert(d.id.clone(), d.file.clone());
+                if d.is_abstract && !d.owner.is_empty() && d.file.ends_with(".go") {
+                    abs_go.insert(d.id.clone(), d.owner.clone());
+                }
                 if d.value {
                     value.insert(d.id.clone());
                 }
@@ -630,6 +641,9 @@ pub fn resolve_parts(
     }
     let jm_lock = Mutex::new(jm);
     let binder = Binder {
+        abs_go: &abs_go,
+        go_pkg_of: &go_pkg_of,
+        go_pkgs: &go_pkgs,
         resolved: &resolved,
         py,
         global: &global,
@@ -1018,6 +1032,9 @@ fn import_edges<'r>(
 
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
+    abs_go: &'a HashMap<String, String>,
+    go_pkg_of: &'a HashMap<String, String>,
+    go_pkgs: &'a HashMap<String, Vec<String>>,
     resolved: &'a HashSet<CallSite>,
     py: Py<'a>,
     global: &'a HashMap<String, Vec<String>>,
@@ -1084,6 +1101,14 @@ impl Binder<'_, '_> {
                     })
                     .contains(id)
             };
+            let typed_recv: HashMap<usize, &str> = r
+                .go_typed
+                .iter()
+                .filter_map(|t| {
+                    let (i, q) = t.split_once(' ')?;
+                    Some((i.parse().ok()?, q))
+                })
+                .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 if !self.resolved.is_empty()
@@ -1111,6 +1136,8 @@ impl Binder<'_, '_> {
                 if is_new {
                     c.recv.clear();
                 }
+                // The package qualifier of a receiver the Go walk typed.
+                let go_typed = typed_recv.get(&i).copied();
                 let (sup, mut is_self) = match self_recv(&c.recv) {
                     Some(s) => (s, true),
                     None => (false, false),
@@ -1244,7 +1271,8 @@ impl Binder<'_, '_> {
                     let mut here: Cow<'_, [String]> =
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
                     let mut all: Cow<'_, [String]> = Cow::Borrowed(ids(self.global_c, &c.callee));
-                    if all.is_empty() {
+                    // A Go receiver typed as an interface binds to the interface method.
+                    if all.is_empty() || r.file.ends_with(".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
@@ -1302,19 +1330,49 @@ impl Binder<'_, '_> {
                     }
                     if !c.recv.is_empty() {
                         let q = recv_tail(&c.recv);
-                        here = Cow::Owned(keep(&here, |id| {
-                            !q.is_empty() && qual_has(self.quals, id, q)
-                        }));
+                        // An interface method answers to a receiver typed as its interface, not to
+                        // a path segment or a variable of that name: `store.Put()` on an untyped
+                        // `store` is no `Store.Put`. A qualified type (`p.Store`) names an
+                        // interface of the package at the import path `p` stands for, found
+                        // through go.mod as imports are (`?`: no such path, no interface).
+                        let pkg: &[String] = match go_typed {
+                            Some(p) if !p.is_empty() && p != "?" => ids(self.go_pkgs, p),
+                            _ => &[],
+                        };
+                        let ok = |id: &str| {
+                            qual_has(self.quals, id, q)
+                                && self.abs_go.get(id).is_none_or(|o| {
+                                    o == q
+                                        && go_typed.is_some_and(|p| {
+                                            // no qualifier: a type of the package of the caller,
+                                            // the same directory and `package` clause (`p_test`
+                                            // is no `p`)
+                                            if p.is_empty() {
+                                                let f = text(id_file, id);
+                                                let (a, b) = (
+                                                    self.go_pkg_of.get(f),
+                                                    self.go_pkg_of.get(&r.file),
+                                                );
+                                                path::dir(f) == path::dir(&r.file)
+                                                    && a.is_some()
+                                                    && a == b
+                                            } else {
+                                                contains(pkg, text(id_file, id))
+                                            }
+                                        })
+                                })
+                        };
+                        here = Cow::Owned(keep(&here, |id| !q.is_empty() && ok(id)));
                         // all depends on the callee alone and can run to thousands of ids, so
                         // the filtered list is kept per qualifier.
-                        let key = format!("{}\x00{q}", c.callee);
+                        let key = format!("{}\x00{q}\x00{go_typed:?}", c.callee);
                         all = Cow::Borrowed(
                             kept.entry(key)
                                 .or_insert_with(|| {
                                     if q.is_empty() {
                                         Vec::new()
                                     } else {
-                                        keep(&all, |id| qual_has(self.quals, id, q))
+                                        keep(&all, ok)
                                     }
                                 })
                                 .as_slice(),
