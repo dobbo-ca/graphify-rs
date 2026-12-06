@@ -684,6 +684,34 @@ fn test_ts_chained_paren_decorator() {
     );
 }
 
+// Upstream tests/test_ts_decorator_chains.py: a recovered non-call
+// parenthesised expression gets no edge; a chain split over lines and a
+// trailing comment still name their call.
+#[test]
+fn test_ts_paren_decorator_recovery() {
+    let (_, edges) = resolve_src(&[(
+        "m.ts",
+        r#"class Model {
+  @(A, B)
+  x: string;
+  @(Link()
+    .toMany())
+  y: string;
+  @(Simple() /* c */)
+  z: string;
+}
+"#,
+    )]);
+    check_edges(
+        &edges,
+        &[
+            ["m.ts:Model", "references", ":toMany"],
+            ["m.ts:Model", "references", ":Simple"],
+        ],
+        &[["m.ts:Model", "references", ":B"]],
+    );
+}
+
 // Upstream 0.9.88 on fixtures java1 to java5: field, parameter, return,
 // record component and annotation-element types, generic arguments and
 // annotations give references; an unresolved base gets a stub. Not copied:

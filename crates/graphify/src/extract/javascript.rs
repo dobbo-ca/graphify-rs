@@ -1235,14 +1235,27 @@ impl Js {
     fn js_decorator(&mut self, id: &str, d: Node<'_>, src: &[u8]) {
         let mut e = first_named(d);
         // `@(Link().toMany())`: the parenthesised chain names its last call
-        // (the last named child that is no ERROR).
+        // (upstream `_ts_decorator_target_name`: the last call_expression child;
+        // without a call, none when an ERROR is present, else the first child
+        // that is neither ERROR nor comment).
         if let Some(x) = e
             && x.kind() == "parenthesized_expression"
         {
-            e = (0..x.named_child_count())
-                .rev()
+            let kids: Vec<Node<'_>> = (0..x.named_child_count())
                 .filter_map(|i| x.named_child(i))
-                .find(|c| c.kind() != "ERROR");
+                .collect();
+            e = kids
+                .iter()
+                .rev()
+                .find(|c| c.kind() == "call_expression")
+                .copied()
+                .or_else(|| {
+                    if kids.iter().any(|c| c.kind() == "ERROR") {
+                        None
+                    } else {
+                        kids.iter().find(|c| c.kind() != "comment").copied()
+                    }
+                });
         }
         if let Some(x) = e
             && x.kind() == "call_expression"
