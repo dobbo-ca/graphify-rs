@@ -127,7 +127,7 @@ fn interface_methods_are_no_markdown_symbols() {
     assert!(
         !edges
             .iter()
-            .any(|e| e.0 == "NOTES" && e.2.ends_with(".status()")),
+            .any(|e| e.0 == "NOTES.md" && e.2.ends_with(".status()")),
         "{edges:?}"
     );
     let edges = resolved(&[
@@ -169,4 +169,36 @@ fn merged_class_method_keeps_its_location_and_overloads_one_edge() {
         .filter(|e| e.relation.as_str() == "contains" && e.target == find.id)
         .count();
     assert_eq!(k, 1);
+}
+
+// Review of #184: a signature never takes another node's id, whatever the declaration order;
+// it steps aside, so no call binds to an interface node by accident.
+#[test]
+fn interface_signature_steps_aside_from_other_nodes() {
+    crate::extract::kinds::register_kinds();
+    let before = "export function foo_bar() { return 1; }\nexport interface Foo { bar(): Y }\n";
+    let after = "export interface Foo { bar(): Y }\nexport function foo_bar() { return 1; }\n";
+    let cls = "class Foo_bar { baz() {} }\ninterface Foo { bar_baz(): Y }\n";
+    for (name, src, own, own_label) in [
+        ("before", before, "src_o_ts_foo_bar", "foo_bar()"),
+        ("after", after, "src_o_ts_foo_bar", "foo_bar()"),
+        ("class", cls, "src_o_ts_foo_bar_baz", "Foo_bar.baz()"),
+    ] {
+        let r = file_from_bytes("src/o.ts", src.as_bytes());
+        let n = r.nodes.iter().find(|n| n.id == own).unwrap();
+        assert_eq!(n.label, own_label, "{name}");
+        assert!(
+            r.nodes.iter().any(|n| n.label.starts_with("Foo.bar")),
+            "{name}: {:?}",
+            r.nodes
+        );
+        // The stepped-aside signature's refs are its own, not the other node's.
+        assert!(
+            !r.type_refs
+                .iter()
+                .any(|t| t.from_id == own && t.name == "Y"),
+            "{name}"
+        );
+        assert!(r.type_refs.iter().any(|t| t.name == "Y"), "{name}");
+    }
 }
