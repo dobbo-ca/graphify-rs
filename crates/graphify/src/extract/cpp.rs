@@ -107,8 +107,8 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         c.cpp_reserve_stubs();
         c.cpp_flush_decls();
         c.cpp_flush_enums();
-        c.cpp_flush_globals();
         c.cpp_flush_fields();
+        c.cpp_flush_globals();
         c.b.res
     })
 }
@@ -318,7 +318,7 @@ impl Cpp {
                     }
                     self.b.id(&p)
                 })
-                .find(|id| !self.b.seen.contains(id))
+                .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
                 .expect("unbounded range");
             self.b.add_node(&id, &g.name, g.loc);
             self.b.contains(&id, g.loc);

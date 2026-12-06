@@ -727,3 +727,36 @@ fn namespace_variables_are_scoped_and_structured_bindings_have_every_name() {
     }
     assert!(ids_of(&nodes, "signal_like").is_empty(), "{nodes:?}");
 }
+
+// Review of #215: a variable steps aside from a data member and from a base-class stub.
+#[test]
+fn a_variable_never_takes_a_field_or_a_stub_id() {
+    let (nodes, edges) = raw(&[
+        (
+            "fld.hpp",
+            "extern int box2;\nstruct Box2 { Box2(); int var; int other(); };\nstruct Cfg { int var_; };\nCfg cfg;\n",
+        ),
+        (
+            "stub.cpp",
+            "int handler = 0;\nclass Widget : public Handler_var { public: int run() { return 1; } };\n",
+        ),
+    ]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    for (field, owner, var) in [("var", "Box2", "box2"), ("var_", "Cfg", "cfg")] {
+        let f = ids_of(&nodes, field);
+        let o = ids_of(&nodes, owner);
+        assert!(
+            f.len() == 1 && has_edge(o[0], "defines", f[0]),
+            "{field}: {nodes:?} {edges:?}"
+        );
+        assert!(!ids_of(&nodes, var).contains(&f[0]), "{nodes:?}");
+    }
+    let stub = ids_of(&nodes, "Handler_var");
+    let widget = ids_of(&nodes, "Widget");
+    assert!(
+        stub.len() == 1 && has_edge(widget[0], "inherits", stub[0]),
+        "{nodes:?} {edges:?}"
+    );
+    assert_eq!(ids_of(&nodes, "handler").len(), 1, "{nodes:?}");
+}
