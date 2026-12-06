@@ -221,15 +221,24 @@ const IMPORT_MAIN: (&str, &str) = (
     "package com.demo.app\n\nimport com.demo.model.Money\nimport com.demo.model.Ledger\n\nfun main() {\n    val m = Money(5)\n    val l = Ledger()\n}\n",
 );
 
-// pins Go v0.12.0 (imports edge to an external dependency node labelled with the FQN); upstream 0.9.107 emits an imports edge to the corpus type node -> P3 (B24)
 #[test]
 fn test_kotlin_imports_resolve_to_real_nodes() {
     let ext = run(&[IMPORT_MODEL_FILES[0], IMPORT_MODEL_FILES[1], IMPORT_MAIN]);
-    for fqn in ["com.demo.model.Money", "com.demo.model.Ledger"] {
-        assert!(has_edge(&ext, "Main.kt", "imports", fqn), "{fqn}");
+    for name in ["Money", "Ledger"] {
+        assert!(has_edge(&ext, "Main.kt", "imports", name), "{name}");
     }
-    assert!(!has_edge(&ext, "Main.kt", "imports", "Money"));
-    assert!(!has_edge(&ext, "Main.kt", "imports", "Ledger"));
+    assert!(!has_edge(
+        &ext,
+        "Main.kt",
+        "imports",
+        "com.demo.model.Money"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Main.kt",
+        "imports",
+        "com.demo.model.Ledger"
+    ));
     // Every Kotlin import edge points at an existing node.
     let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
     let imports: Vec<_> = ext
@@ -283,7 +292,6 @@ fn test_kotlin_wildcard_import_emits_no_symbol_edge() {
     }
 }
 
-// pins Go v0.12.0 (imports edge to an external node labelled with the FQN); upstream 0.9.107 emits an imports edge to the corpus type node -> P3 (B24)
 #[test]
 fn test_kotlin_aliased_import_resolves_to_original_symbol() {
     // The edge only: Go has no edge metadata (`target_fqn`, `alias`).
@@ -296,10 +304,15 @@ fn test_kotlin_aliased_import_resolves_to_original_symbol() {
         ),
     ]);
     assert!(
-        has_edge(&ext, "Main.kt", "imports", "com.demo.model.Money"),
+        has_edge(&ext, "Main.kt", "imports", "Money"),
         "`import a.b.C as D` still imports C"
     );
-    assert!(!has_edge(&ext, "Main.kt", "imports", "Money"));
+    assert!(!has_edge(
+        &ext,
+        "Main.kt",
+        "imports",
+        "com.demo.model.Money"
+    ));
 }
 
 const FQ_CORPUS: [(&str, &str); 3] = [
@@ -377,7 +390,6 @@ fn test_kotlin_fq_call_to_ambiguous_name_yields_no_edge() {
     );
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B24)
 #[test]
 fn test_kotlin_object_member_call_resolves_across_files() {
     let ext = run(&[
@@ -392,7 +404,7 @@ fn test_kotlin_object_member_call_resolves_across_files() {
     ]);
     assert_eq!(
         edge_conf(&ext, "Start()", "calls", "Config.load()"),
-        Confidence::INFERRED,
+        Confidence::EXTRACTED,
         "`Config.load()` in another file binds to `object Config`'s method"
     );
 }
