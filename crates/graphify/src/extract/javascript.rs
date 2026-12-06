@@ -892,6 +892,11 @@ impl Js {
         if let Some(c) = child_by_kind(n, "extends_type_clause") {
             self.js_heritage(&id, c, src);
         }
+        if n.kind() == "enum_declaration"
+            && let Some(body) = n.child_by_field_name("body")
+        {
+            self.js_enum_members(&id, body, src);
+        }
         // An interface references its property types; its method signatures
         // wait for their nodes (graphify-go-vi5.9).
         if let Some(body) = n.child_by_field_name("body")
@@ -904,6 +909,43 @@ impl Js {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
                 }
             }
+        }
+    }
+
+    /// A node per member of an enum body, `case_of` the enum (upstream `engine.py:7820`). A bare
+    /// member is a `property_identifier`; `A = 1` is an `enum_assignment` whose name may be a
+    /// quoted string.
+    fn js_enum_members(&mut self, enum_id: &str, body: Node<'_>, src: &[u8]) {
+        for i in 0..body.named_child_count() {
+            let Some(m) = body.named_child(i) else {
+                continue;
+            };
+            let name_node = match m.kind() {
+                "property_identifier" => Some(m),
+                "enum_assignment" => m.child_by_field_name("name"),
+                _ => None,
+            };
+            let Some(nn) = name_node else { continue };
+            let text = node_text(nn, src);
+            let name = text.trim_matches(['\'', '"', '`']);
+            if name.is_empty() {
+                continue;
+            }
+            let mid = make_id(&[enum_id, name]);
+            // TS is case-sensitive but the id folds case: the first member keeps the node.
+            if self.b.seen.contains(&mid) {
+                continue;
+            }
+            self.b.add_node(&mid, name, line(m));
+            self.b.res.edges.push(Edge {
+                source: enum_id.to_string(),
+                target: mid,
+                relation: Relation::CASE_OF,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(m),
+                ..Edge::default()
+            });
         }
     }
 
