@@ -1,8 +1,8 @@
 //! `--ref <rev>` (graphify-rs-a9n.5): the graph of another git revision, without a checkout.
 //!
 //! The revision's graph is built once, in a temporary worktree that is removed afterwards, and
-//! cached in `graphify-out/refs/<sha>/graph.json`. A commit never changes, so the sha is the
-//! whole cache key; the file `version` there holds the graphify version that built it, and a
+//! cached in `graphify-out/refs/<sha>/<scan root>/graph.json`. A commit never changes, so the
+//! sha and the scan root's path in the repository (`@` for the top) are the whole cache key; the file `version` there holds the graphify version that built it, and a
 //! different version rebuilds. Source text and the call cross-check read the revision through
 //! `git show` and `git grep`, so the working tree is never read.
 //!
@@ -68,11 +68,27 @@ fn remove_stale(repo: &str) {
     let Ok(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
         return;
     };
+    let tmp = fs::canonicalize(std::env::temp_dir()).ok();
     for dir in list.lines().filter_map(|l| l.strip_prefix("worktree ")) {
-        let name = Path::new(dir).file_name().and_then(|n| n.to_str());
-        let Some(pid) = name
+        // only what this tool made: `<temp dir>/graphify-ref-<12 hex>-<pid>`
+        let path = Path::new(dir);
+        let in_tmp = path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|p| Some(p) == tmp);
+        let Some(pid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|_| in_tmp)
             .and_then(|n| n.strip_prefix("graphify-ref-"))
-            .and_then(|n| n.rsplit('-').next())
+            .and_then(|n| n.split_once('-'))
+            .filter(|(sha, pid)| {
+                sha.len() == 12
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map(|(_, pid)| pid)
         else {
             continue;
         };
@@ -137,7 +153,12 @@ pub(super) fn open(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    let cache = Path::new(out_dir).join("refs").join(&sha);
+    // the graph of `sub/` is not the graph of the top: the scan root is part of the key
+    let scan = prefix.trim_end_matches('/');
+    let cache = Path::new(out_dir)
+        .join("refs")
+        .join(&sha)
+        .join(if scan.is_empty() { "@" } else { scan });
     let graph = cache.join("graph.json");
     let stamp = cache.join("version");
     let rev_out = |graph: &Path| Rev {

@@ -86,7 +86,7 @@ fn the_graph_of_a_revision_is_built_once_and_cached_by_sha() {
         first.stderr
     );
     let cached = d.join(&format!(
-        "graphify-out/refs/{}/graph.json",
+        "graphify-out/refs/{}/@/graph.json",
         sha(d.path(), "HEAD~1")
     ));
     assert!(cached.exists(), "{}", cached.display());
@@ -178,6 +178,8 @@ fn exe(path: &Path, text: &str) {
 #[test]
 fn ref_runs_no_hook_and_leaves_the_current_graph_alone() {
     let d = repo();
+    // a local hooksPath beats a global one, so a global setting cannot hide a regression
+    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
     let marker = TempDir::new();
     let mark = marker.join("hook-ran");
     exe(
@@ -229,7 +231,11 @@ fn ref_runs_no_smudge_filter() {
 #[test]
 fn ref_removes_a_worktree_an_interrupted_run_left() {
     let d = repo();
-    let stale = std::env::temp_dir().join("graphify-ref-deadbeef0000-99999999");
+    // a dead pid that differs per test run, so a leftover of a failed run cannot collide
+    let stale = std::env::temp_dir().join(format!(
+        "graphify-ref-deadbeef0000-{}",
+        4_000_000_000u32 - std::process::id()
+    ));
     git(
         d.path(),
         &[
@@ -285,4 +291,70 @@ fn ref_takes_a_commit_message_search() {
     let d = repo();
     let r = go(&d, &["def", "Old", "--ref", ":/v1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn ref_leaves_a_user_worktree_that_only_looks_like_ours() {
+    let d = repo();
+    let uwt = TempDir::new();
+    // the right name pattern in the wrong place, and the wrong name in the right place
+    let theirs = [
+        uwt.join("graphify-ref-deadbeef0000-4000000001"),
+        std::env::temp_dir().join(format!("graphify-ref-notes-{}", std::process::id())),
+    ];
+    for t in &theirs {
+        git(
+            d.path(),
+            &["worktree", "add", "--detach", t.to_str().unwrap(), "HEAD"],
+        );
+        std::fs::write(t.join("notes.txt"), "mine").unwrap();
+    }
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for t in &theirs {
+        assert!(t.join("notes.txt").exists(), "{} was removed", t.display());
+        git(
+            d.path(),
+            &["worktree", "remove", "--force", t.to_str().unwrap()],
+        );
+    }
+}
+
+#[test]
+fn the_cache_is_per_scan_root_with_graphify_out_outside_the_repository() {
+    // one GRAPHIFY_OUT, no current graph: the scan root is the working directory
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write("a.go", "package a\n\nfunc Top() int { return Sub() }\n");
+    d.write(
+        "sub/s.go",
+        "package s\n\nfunc Sub() int { return 1 }\n\nfunc Use() int { return Sub() }\n",
+    );
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    let out = TempDir::new();
+    let out_dir = out.join("o");
+    let env = [("GRAPHIFY_OUT", out_dir.to_str().unwrap())];
+    let sub = run_in(&d.join("sub"), &["def", "Sub", "--ref", "HEAD"], &env);
+    assert_eq!(sub.code, Some(0), "{}", sub.stderr);
+    assert_eq!(sub.stdout, "s.go:3  func Sub() int { return 1 }\n");
+    // the top, after `sub/` filled its entry
+    let top = run_in(d.path(), &["def", "Top", "--ref", "HEAD"], &env);
+    assert_eq!(top.code, Some(0), "{}", top.stderr);
+    assert_eq!(top.stdout, "a.go:3  func Top() int { return Sub() }\n");
+    let at = run_in(d.path(), &["def", "Sub", "--ref", "HEAD"], &env);
+    assert_eq!(at.stdout, "sub/s.go:3  func Sub() int { return 1 }\n");
+    // the same answers from a fresh cache at the top
+    let fresh = TempDir::new();
+    let fresh_out = fresh.join("o");
+    let env2 = [("GRAPHIFY_OUT", fresh_out.to_str().unwrap())];
+    let again = run_in(d.path(), &["callers", "Sub", "--ref", "HEAD"], &env2);
+    let warm = run_in(d.path(), &["callers", "Sub", "--ref", "HEAD"], &env);
+    assert_eq!(warm.stdout, again.stdout, "{}", warm.stdout);
+    // and `sub/` again after the top
+    let sub2 = run_in(&d.join("sub"), &["show", "Sub", "--ref", "HEAD"], &env);
+    assert!(sub2.stdout.starts_with("s.go:3-"), "{}", sub2.stdout);
 }
