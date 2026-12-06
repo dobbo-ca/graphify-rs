@@ -19,7 +19,7 @@ use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::resolve_c_sharp_dispatch;
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Imp, ImportAlias, Result};
 use super::java::resolve_java_chains;
-use super::javascript::JS_NEW_RECV;
+use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::py_spec_stem;
@@ -1069,6 +1069,14 @@ impl Binder<'_, '_> {
                 }
                 let mut tgt = String::new();
                 let mut conf = Confidence::INFERRED;
+                // `this.field.m()` with a declared field type: bind to that type's `m` below.
+                let mut typed = String::new();
+                if let Some(rest) = c.recv.strip_prefix(TS_TYPED_RECV)
+                    && let Some((t, orig)) = rest.split_once('\0')
+                {
+                    typed = t.to_string();
+                    c.recv = orig.to_string();
+                }
                 let is_new = c.recv == JS_NEW_RECV;
                 if is_new {
                     c.recv.clear();
@@ -1127,6 +1135,36 @@ impl Binder<'_, '_> {
                         if tgt.is_empty() {
                             continue;
                         }
+                    }
+                }
+                if tgt.is_empty() && !typed.is_empty() {
+                    let mut cls: Vec<String> = ids2(self.local, &r.file, &typed).to_vec();
+                    if cls.is_empty() {
+                        let g = ids(self.global, &typed);
+                        cls = keep(g, |id| {
+                            sym_imp(id) || imported.has(&r.file, text(id_file, id))
+                        });
+                        if cls.is_empty() {
+                            cls = g.to_vec();
+                        }
+                    }
+                    // The class or interface that has the method, itself or by inheritance.
+                    let hits: Vec<String> = cls
+                        .iter()
+                        .map(|k| {
+                            self_target(
+                                k,
+                                &c.callee,
+                                false,
+                                self.methods,
+                                self.supers,
+                                self.open_super,
+                            )
+                        })
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if hits.len() == 1 {
+                        tgt.clone_from(&hits[0]);
                     }
                 }
                 if !tgt.is_empty() {

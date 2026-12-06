@@ -82,6 +82,10 @@ static JS_NEW_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     .collect()
 });
 
+/// Prefix of a call receiver `this.field` whose declared type is known: `\0ty:` + type name +
+/// `\0` + the receiver text. The resolver strips it and falls back to the text.
+pub(crate) const TS_TYPED_RECV: &str = "\x00ty:";
+
 /// Go `jsNewRecv`: marks the call of a `new X()`, which binds only with import evidence.
 pub(crate) const JS_NEW_RECV: &str = "\x00new";
 
@@ -183,6 +187,11 @@ struct Js {
     /// Interface method signatures, made into nodes by [`Js::flush_iface_methods`] once every
     /// other declaration of the file has its id.
     js_iface_pending: Vec<IfacePending>,
+    /// Class id to field name to declared type name (a TS field, parameter property or
+    /// `this.x = new T()`), for calls through `this.field`.
+    ts_fields: HashMap<String, HashMap<String, String>>,
+    /// Method id to the id of its class.
+    ts_class_of: HashMap<String, String>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -207,6 +216,8 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_news: JsNews::build(root, src),
             js_iface_ids: HashSet::new(),
             js_iface_pending: Vec::new(),
+            ts_fields: HashMap::new(),
+            ts_class_of: HashMap::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -808,6 +819,10 @@ impl Js {
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
+        let fields = ts_class_fields(body, src);
+        if !fields.is_empty() {
+            self.ts_fields.insert(class_id.clone(), fields);
+        }
         // Decorators written before the next member.
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
@@ -886,6 +901,7 @@ impl Js {
             let mid = self.b.id(&[&name, &mname]);
             // The class owns an id another symbol took first too, as upstream.
             push_contains(&mut self.b, &class_id, &mid, line(m));
+            self.ts_class_of.insert(mid.clone(), class_id.clone());
             // An overload's node sits at its first signature.
             if !self.b.seen.contains(&mid) {
                 self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
@@ -2030,6 +2046,20 @@ impl Js {
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
                     }
+                    // `this.field.m()`: the resolver binds to the declared type's `m`.
+                    if let Some(o) = f.child_by_field_name("object")
+                        && o.kind() == "member_expression"
+                        && o.child_by_field_name("object")
+                            .is_some_and(|t| t.kind() == "this")
+                        && let Some(fp) = o.child_by_field_name("property")
+                        && let Some(ty) = self
+                            .ts_class_of
+                            .get(caller_id)
+                            .and_then(|c| self.ts_fields.get(c))
+                            .and_then(|t| t.get(node_text(fp, src).as_ref()))
+                    {
+                        recv = format!("{TS_TYPED_RECV}{ty}\x00{recv}");
+                    }
                     self.b
                         .call_recv(caller_id, &node_text(p, src), &recv, line(c));
                 }
@@ -2072,6 +2102,110 @@ impl Js {
         }
         self.js_owned.as_ref().is_some_and(|o| o.contains(name))
     }
+}
+
+/// The class a type annotation or `new` names: `T`, `T<A>`, `ns.T`, `T | null`; none for a
+/// primitive, an array or a builtin.
+fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
+    match n.kind() {
+        "type_annotation" | "parenthesized_type" => ts_type_name(n.named_child(0)?, src),
+        "type_identifier" => {
+            let t = node_text(n, src).into_owned();
+            (!JS_PRIMITIVE.contains(t.as_str())).then_some(t)
+        }
+        "generic_type" => ts_type_name(n.child_by_field_name("name")?, src),
+        "nested_type_identifier" => Some(field_text(n, "name", src)).filter(|t| !t.is_empty()),
+        "union_type" => {
+            let mut found = None;
+            for i in 0..n.named_child_count() {
+                if let Some(t) = ts_type_name(n.named_child(i)?, src) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(t);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Field name to type name for one class body, in upstream's order: declared fields (type, else
+/// `= new T()`), constructor parameter properties, then `this.x = new T()` in any method.
+fn ts_class_fields(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let new_type = |v: Node<'_>| {
+        let c = v.child_by_field_name("constructor")?;
+        (v.kind() == "new_expression" && c.kind() == "identifier")
+            .then(|| node_text(c, src).into_owned())
+            .filter(|t| !JS_NEW_BUILTINS.contains(t.as_str()))
+    };
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut put = |k: String, v: Option<String>| {
+        if let Some(v) = v
+            && !k.is_empty()
+        {
+            out.entry(k).or_insert(v);
+        }
+    };
+    for i in 0..body.named_child_count() {
+        let Some(m) = body.named_child(i) else {
+            continue;
+        };
+        if m.kind() == "public_field_definition" {
+            let ty = m
+                .child_by_field_name("type")
+                .and_then(|t| ts_type_name(t, src))
+                .or_else(|| m.child_by_field_name("value").and_then(new_type));
+            put(field_text(m, "name", src), ty);
+        }
+    }
+    for i in 0..body.named_child_count() {
+        let Some(m) = body.named_child(i) else {
+            continue;
+        };
+        if m.kind() != "method_definition" || field_text(m, "name", src) != "constructor" {
+            continue;
+        }
+        let Some(ps) = m.child_by_field_name("parameters") else {
+            continue;
+        };
+        for j in 0..ps.named_child_count() {
+            let Some(p) = ps.named_child(j) else { continue };
+            if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
+                && (child_by_kind(p, "accessibility_modifier").is_some()
+                    || child_by_kind(p, "readonly").is_some())
+            {
+                let ty = p
+                    .child_by_field_name("type")
+                    .and_then(|t| ts_type_name(t, src));
+                put(field_text(p, "pattern", src), ty);
+            }
+        }
+    }
+    for i in 0..body.named_child_count() {
+        let Some(m) = body.named_child(i) else {
+            continue;
+        };
+        if m.kind() != "method_definition" {
+            continue;
+        }
+        walk(m.child_by_field_name("body"), |c| {
+            if c.kind() == "assignment_expression"
+                && let Some(l) = c.child_by_field_name("left")
+                && l.kind() == "member_expression"
+                && l.child_by_field_name("object")
+                    .is_some_and(|o| o.kind() == "this")
+            {
+                put(
+                    field_text(l, "property", src),
+                    c.child_by_field_name("right").and_then(new_type),
+                );
+            }
+            true
+        });
+    }
+    out
 }
 
 /// Go `jsInSignature`: reports whether `n` lies in the params or type of a nested callable,
