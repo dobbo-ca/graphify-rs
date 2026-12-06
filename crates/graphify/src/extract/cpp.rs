@@ -9,7 +9,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use gositter::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
+use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::sig_types;
 use super::extract::{Def, Result};
 use super::lua::first_named;
@@ -199,7 +199,10 @@ impl Cpp {
                 "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
                     self.cpp_type(c, src)
                 }
-                "declaration" => self.cpp_globals(c, src),
+                "declaration" => {
+                    self.cpp_globals(c, src);
+                    self.cpp_global_names(c, src);
+                }
                 "preproc_include" => self.cpp_include(c, src),
                 "using_declaration" => self.cpp_using(c, src),
                 "namespace_definition" => {
@@ -334,6 +337,7 @@ impl Cpp {
             return;
         }
         if !scope.is_empty() {
+            let scope_name = scope.clone();
             let mid = self.b.id(&[&scope, &name]);
             self.b.add_node(&mid, &format!("{scope}.{name}()"), line(n));
             let type_id = self.b.id(&[&scope]);
@@ -348,6 +352,7 @@ impl Cpp {
                     ..Def::default()
                 });
                 self.cpp_signature(&mid, n, src);
+                self.cpp_record_types(&mid, n, &scope_name, src);
                 self.cpp_calls(n.child_by_field_name("body"), &mid, src);
                 return;
             }
@@ -367,11 +372,13 @@ impl Cpp {
                 ..Def::default()
             });
             self.cpp_signature(&mid, n, src);
+            self.cpp_record_types(&mid, n, &scope_name, src);
             self.cpp_calls(n.child_by_field_name("body"), &mid, src);
             return;
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
+        self.cpp_record_types(&id, n, "", src);
         self.cpp_signature(&id, n, src);
         self.cpp_calls(n.child_by_field_name("body"), &id, src);
     }
@@ -467,6 +474,13 @@ impl Cpp {
                 }
                 // `: Base<Dep>` inherits Base and references Dep.
                 let bname = cpp_name_text(Some(base), src);
+                // A qualified base (`ext::Base`) is not the corpus class `Base`.
+                let written = if base.kind() == "qualified_identifier" {
+                    node_text(base, src).into_owned()
+                } else {
+                    bname.clone()
+                };
+                self.b.res.cpp_types.push(format!("B\t{name}\t{written}"));
                 if !self.t_params.contains(&bname) {
                     self.b.ref_(&type_id, &bname, "inherits", false, line(n));
                 }
@@ -483,6 +497,11 @@ impl Cpp {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
+            // Each definition of a class name, to tell a name defined twice from one defined once.
+            self.b
+                .res
+                .cpp_types
+                .push(format!("C\t{name}\t{}:{}", self.b.file, cpp_span(n).0));
             let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
             let saved = std::mem::replace(&mut self.scope, key);
             if n.kind() == "enum_specifier" {
@@ -553,7 +572,162 @@ impl Cpp {
                 ..Def::default()
             });
             self.cpp_signature(&mid, m, src);
+            self.cpp_record_types(&mid, m, name, src);
             self.cpp_calls(m.child_by_field_name("body"), &mid, src);
+        }
+    }
+
+    /// The class a declared type names, for the receiver of a member call: `T`, `T*`, `const T&`,
+    /// `ns::T`, `T<A>` and `std::unique_ptr<T>` give `T`; `auto`, primitives and a template
+    /// parameter give nothing. A smart pointer gives `~T`.
+    fn cpp_decl_type(&self, t: Option<Node<'_>>, src: &[u8]) -> String {
+        let Some(t) = t else { return String::new() };
+        let name = match t.kind() {
+            "type_identifier" => node_text(t, src).into_owned(),
+            "qualified_identifier" => {
+                return self.cpp_decl_type(t.child_by_field_name("name"), src);
+            }
+            "struct_specifier" | "class_specifier" | "union_specifier" => {
+                cpp_name_text(t.child_by_field_name("name"), src)
+            }
+            "template_type" => {
+                let n = cpp_name_text(t.child_by_field_name("name"), src);
+                if matches!(
+                    n.as_str(),
+                    "unique_ptr" | "shared_ptr" | "weak_ptr" | "scoped_ptr"
+                ) && let Some(args) = t.child_by_field_name("arguments")
+                    && let Some(a) = args.named_child(0)
+                    && a.kind() == "type_descriptor"
+                {
+                    // `~T`: reached through `->` only, `p.reset()` is the smart pointer's own.
+                    let inner = self.cpp_decl_type(a.child_by_field_name("type"), src);
+                    return if inner.is_empty() || inner.starts_with('~') {
+                        String::new()
+                    } else {
+                        format!("~{inner}")
+                    };
+                }
+                n
+            }
+            _ => String::new(),
+        };
+        if self.t_params.contains(&name) {
+            return String::new();
+        }
+        name
+    }
+
+    /// Records the declared types of the parameters and the locals of a function, and the class of
+    /// a method, as `cpp_types` facts keyed by the function's node id. A local carries the lines
+    /// it is visible in and the line it is declared on; a name the resolver cannot type (`auto`,
+    /// a structured binding) is recorded without a type, so that it still hides a field of the
+    /// same name. Lambda and `catch` parameters and range-for variables are locals too.
+    fn cpp_record_types(&mut self, id: &str, func: Node<'_>, class: &str, src: &[u8]) {
+        if !class.is_empty() {
+            self.b.res.cpp_types.push(format!("M\t{id}\t{class}"));
+        }
+        // (name, type, declared on, visible from, visible to); a parameter is declared on 0
+        let mut vars: Vec<(String, String, u32, u32, u32)> = Vec::new();
+        let (fs, fe) = cpp_span(func);
+        let mut decl = func.child_by_field_name("declarator");
+        while let Some(d) = decl
+            && d.kind() != "function_declarator"
+        {
+            decl = d.child_by_field_name("declarator");
+        }
+        if let Some(params) = decl.and_then(|d| d.child_by_field_name("parameters")) {
+            for i in 0..params.named_child_count() {
+                let Some(p) = params.named_child(i) else {
+                    continue;
+                };
+                if p.kind() != "parameter_declaration" {
+                    continue;
+                }
+                let t = self.cpp_decl_type(p.child_by_field_name("type"), src);
+                if let Some(d) = p.child_by_field_name("declarator") {
+                    vars.push((cpp_field_name(d, src), t, 0, fs, fe));
+                }
+            }
+        }
+        walk(func.child_by_field_name("body"), |n| {
+            match n.kind() {
+                "declaration" => {
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = cpp_scope(n, &CPP_BLOCKS, (fs, fe));
+                    for i in 0..n.child_count() {
+                        if let Some(d) = n.child(i)
+                            && n.field_name_for_child(i) == Some("declarator")
+                        {
+                            for (name, typed) in cpp_bound_names(d, src) {
+                                let t = if typed { t.clone() } else { String::new() };
+                                vars.push((name, t, cpp_span(n).0, from, to));
+                            }
+                        }
+                    }
+                }
+                // A lambda or `catch` parameter.
+                "parameter_declaration" => {
+                    // Only the parameter list of a lambda or `catch` declares names in the body:
+                    // a function type, a function pointer or a local class's method does not.
+                    let list = n.parent();
+                    let up = list.and_then(|l| l.parent());
+                    let kinds = (
+                        up.map(|o| o.kind()),
+                        up.and_then(|o| o.parent()).map(|o| o.kind()),
+                    );
+                    if !matches!(
+                        kinds,
+                        (Some("catch_clause" | "lambda_expression"), _)
+                            | (
+                                Some("abstract_function_declarator" | "lambda_declarator"),
+                                Some("lambda_expression")
+                            )
+                    ) {
+                        return true;
+                    }
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = cpp_scope(n, &["lambda_expression", "catch_clause"], (fs, fe));
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        vars.push((cpp_field_name(d, src), t, from, from, to));
+                    }
+                }
+                "for_range_loop" => {
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = cpp_span(n);
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        for (name, typed) in cpp_bound_names(d, src) {
+                            let t = if typed { t.clone() } else { String::new() };
+                            vars.push((name, t, from, from, to));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        for (v, t, decl, from, to) in vars {
+            if !v.is_empty() {
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("V\t{id}\t{v}\t{t}\t{decl}\t{from}\t{to}"));
+            }
+        }
+    }
+
+    /// The names a namespace-scope declaration declares (`extern Conn* g_conn;`): a global
+    /// is another reading of a receiver name, so no local type is trusted beside it.
+    fn cpp_global_names(&mut self, n: Node<'_>, src: &[u8]) {
+        for i in 0..n.child_count() {
+            let Some(d) = n.child(i) else { continue };
+            if n.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            for (name, _) in cpp_bound_names(d, src) {
+                if !name.is_empty() {
+                    self.b.res.cpp_types.push(format!("G\t{name}"));
+                }
+            }
         }
     }
 
@@ -716,6 +890,13 @@ impl Cpp {
             if fname.is_empty() {
                 continue;
             }
+            // Every field name is recorded, a type that is not known as `""`: a name beside a
+            // local is another reading of it.
+            let ftype = self.cpp_decl_type(m.child_by_field_name("type"), src);
+            self.b
+                .res
+                .cpp_types
+                .push(format!("F\t{owner}\t{fname}\t{ftype}"));
             self.late_fields.push(LateField {
                 type_id: type_id.to_string(),
                 owner: self.scope.clone(),
@@ -862,12 +1043,18 @@ impl Cpp {
                 "identifier" => self.b.call(caller_id, &node_text(func, src), line(c)),
                 "field_expression" => {
                     if let Some(f) = func.child_by_field_name("field") {
-                        self.b.call_recv(
-                            caller_id,
-                            &cpp_name_text(Some(f), src),
-                            &recv_text(Some(func), Some(f), src),
-                            line(c),
-                        );
+                        let recv = recv_text(Some(func), Some(f), src);
+                        // `p.reset()` on a smart pointer is not `p->reset()`: the dot is kept.
+                        if let Some(a) = func.child_by_field_name("argument")
+                            && !src[a.end_byte() as usize..f.start_byte() as usize].contains(&b'>')
+                        {
+                            self.b
+                                .res
+                                .cpp_types
+                                .push(format!("D\t{caller_id}\t{}\t{recv}", cpp_span(c).0));
+                        }
+                        self.b
+                            .call_recv(caller_id, &cpp_name_text(Some(f), src), &recv, line(c));
                     }
                 }
                 "qualified_identifier" => {
@@ -925,11 +1112,6 @@ const CPP_BLOCKS: [&str; 6] = [
     "switch_statement",
 ];
 
-/// The lines `n` spans, as `Loc` holds them.
-fn cpp_span(n: Node<'_>) -> (u32, u32) {
-    (n.start_position().row + 2, n.end_position().row + 2)
-}
-
 /// The lines of the nearest ancestor of `n` that is one of `kinds`, else `whole`.
 fn cpp_scope(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
     let mut p = n.parent();
@@ -940,6 +1122,11 @@ fn cpp_scope(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
         p = x.parent();
     }
     whole
+}
+
+/// The lines `n` spans, as `Loc` holds them.
+fn cpp_span(n: Node<'_>) -> (u32, u32) {
+    (n.start_position().row + 2, n.end_position().row + 2)
 }
 
 /// The names a declarator binds, each with whether its type is the declared one: a structured

@@ -188,6 +188,7 @@ fn full() -> Result {
         cs_types: vec![s(20), s(21)],
         go_typed: vec!["0 ".to_string(), "3 http".to_string()],
         go_pkg: s(22),
+        cpp_types: vec![s(23)],
         over_budget: true,
     }
 }

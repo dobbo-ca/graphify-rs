@@ -771,3 +771,252 @@ fn a_variable_never_takes_a_field_or_a_stub_id() {
     );
     assert_eq!(ids_of(&nodes, "handler").len(), 1, "{nodes:?}");
 }
+
+// graphify-rs-0gc.13: member calls bind through the declared type of the receiver.
+#[test]
+fn calls_through_typed_members_across_files() {
+    let (_, edges) = graph(&[
+        (
+            "s.h",
+            "class Row {};\nclass Other { public: Row fetchRows(); int size(); };\nclass Store { public: virtual Row fetchRows() = 0; };\nstruct Options { int size() const; };\nclass Service {\npublic:\n  void run();\nprivate:\n  Store* store_;\n  Options opts_;\n};\n",
+        ),
+        (
+            "s.cpp",
+            "#include \"s.h\"\nint Options::size() const { return 1; }\nvoid Service::run() {\n  store_->fetchRows();\n  int n = opts_.size();\n  this->store_->fetchRows();\n}\n",
+        ),
+    ]);
+    assert!(
+        has(&edges, "Service.run()", "calls", "Store.fetchRows()"),
+        "{edges:?}"
+    );
+    assert!(
+        has(&edges, "Service.run()", "calls", "Options.size()"),
+        "{edges:?}"
+    );
+    assert!(
+        !has(&edges, "Service.run()", "calls", "Other.fetchRows()"),
+        "{edges:?}"
+    );
+    assert!(
+        !has(&edges, "Service.run()", "calls", "Other.size()"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn calls_through_params_locals_chains_and_smart_pointers() {
+    let (_, edges) = graph(&[(
+        "r.cpp",
+        "class Base { public: void draw() {} };\nclass Other { public: void draw() {} };\nclass Direct { public: void Execute() {} };\nclass A { Direct direct_; std::unique_ptr<Direct> smart_; void go() { direct_.Execute(); smart_->Execute(); } };\nclass C { A a_; void go2() { a_.direct_.Execute(); } };\nvoid render(Base* b) { b->draw(); }\nvoid render2(const Other& o) { o.draw(); }\nvoid g() {\n  Base b;\n  b.draw();\n}\n",
+    )]);
+    assert!(has(&edges, "render()", "calls", "Base.draw()"), "{edges:?}");
+    assert!(
+        !has(&edges, "render()", "calls", "Other.draw()"),
+        "{edges:?}"
+    );
+    assert!(
+        has(&edges, "render2()", "calls", "Other.draw()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "g()", "calls", "Base.draw()"), "{edges:?}");
+    assert!(
+        has(&edges, "A.go()", "calls", "Direct.Execute()"),
+        "{edges:?}"
+    );
+    assert!(
+        has(&edges, "C.go2()", "calls", "Direct.Execute()"),
+        "{edges:?}"
+    );
+}
+
+// A variable declared with two different types binds to neither.
+#[test]
+fn conflicting_receiver_types_fail_closed() {
+    let (_, edges) = graph(&[(
+        "r.cpp",
+        "class Base { public: void draw() {} };\nclass Other { public: void draw() {} };\nvoid f(int k) {\n  if (k) { Base x; x.draw(); } else { Other x; x.draw(); }\n}\n",
+    )]);
+    assert!(!has(&edges, "f()", "calls", "Base.draw()"), "{edges:?}");
+    assert!(!has(&edges, "f()", "calls", "Other.draw()"), "{edges:?}");
+}
+
+// Review of #209: a local that hides a field of the same name does not let the field's type show.
+#[test]
+fn lambda_auto_and_range_for_locals_hide_a_field() {
+    let (_, edges) = graph(&[(
+        "svc.cpp",
+        "class Store { public: void fetchRows(); };\nclass Other { public: void fetchRows(); };\nclass Service { public: void use(); void lam(); void shadow(); void range(std::vector<int> v); Store* st_; };\nvoid Service::use() { st_->fetchRows(); }\nvoid Service::lam() {\n  auto f = [](Other* st_) { st_->fetchRows(); };\n}\nvoid Service::shadow() {\n  auto st_ = make();\n  st_->fetchRows();\n}\nvoid Service::range(std::vector<int> v) {\n  for (auto st_ : v) {\n    st_.fetchRows();\n  }\n}\n",
+    )]);
+    assert!(
+        has(&edges, "Service.use()", "calls", "Store.fetchRows()"),
+        "{edges:?}"
+    );
+    for m in ["Service.lam()", "Service.shadow()", "Service.range()"] {
+        assert!(
+            !has(&edges, m, "calls", "Store.fetchRows()"),
+            "{m}: {edges:?}"
+        );
+    }
+}
+
+#[test]
+fn a_local_declared_with_two_types_does_not_fall_back_to_the_field() {
+    let (_, edges) = graph(&[
+        (
+            "e.hpp",
+            "class Conn{public:void close();}; class Other{public:void close();}; class Third{public:void close();}; class Pool{public:void b(); Conn* conn_;};\n",
+        ),
+        (
+            "e.cpp",
+            "void Pool::b(){ if(true){ Other* conn_=nullptr; conn_->close(); } else { Third* conn_=nullptr; conn_->close(); } }\n",
+        ),
+    ]);
+    assert!(
+        !has(&edges, "Pool.b()", "calls", "Conn.close()"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn smart_pointer_is_unwrapped_by_arrow_only() {
+    let (_, edges) = graph(&[(
+        "sp.cpp",
+        "class Conn { public: void reset(); void go(); };\nclass Pool { public: void a(); std::unique_ptr<Conn> c_; };\nvoid Pool::a() {\n  c_.reset();\n  c_->go();\n}\nvoid smart(std::shared_ptr<Conn> p) {\n  p.reset();\n  p->go();\n}\n",
+    )]);
+    assert!(has(&edges, "Pool.a()", "calls", "Conn.go()"), "{edges:?}");
+    assert!(has(&edges, "smart()", "calls", "Conn.go()"), "{edges:?}");
+    assert!(
+        !has(&edges, "Pool.a()", "calls", "Conn.reset()"),
+        "{edges:?}"
+    );
+    assert!(
+        !has(&edges, "smart()", "calls", "Conn.reset()"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn a_class_defined_in_two_files_lends_no_fields() {
+    let (_, edges) = graph(&[
+        (
+            "types.hpp",
+            "class Db{public:void query();}; class Cache{public:void query();};\n",
+        ),
+        (
+            "a.cpp",
+            "struct Impl{ Db* store_; void run(); };\nvoid Impl::run(){ store_->query(); }\n",
+        ),
+        (
+            "b.cpp",
+            "Cache* store_;\nstruct Impl{ void run(); };\nvoid Impl::run(){ store_->query(); }\n",
+        ),
+    ]);
+    assert!(
+        !has(&edges, "Impl.run()", "calls", "Db.query()"),
+        "{edges:?}"
+    );
+}
+
+// Every name of a structured binding hides a field of that name, not only the first.
+#[test]
+fn structured_binding_names_all_hide_fields() {
+    let (_, edges) = graph(&[(
+        "sb.cpp",
+        "class Store { public: void fetchRows(); };\nclass Service { public: void run(); Store* st_; Store* rows_; };\nvoid Service::run() {\n  auto [a, rows_] = pair();\n  rows_->fetchRows();\n}\n",
+    )]);
+    assert!(
+        !has(&edges, "Service.run()", "calls", "Store.fetchRows()"),
+        "{edges:?}"
+    );
+}
+
+// Review of #209: a typed receiver binds only when exactly one declaration of its name is visible
+// to the call. Any other reading of the name (a second local, a parameter, a lambda or `catch`
+// parameter, a field of any class, a global) or a method of an unknown class gives no edge.
+#[test]
+fn a_receiver_name_with_one_declaration_binds() {
+    let (_, edges) = graph(&[(
+        "one.cpp",
+        "class Conn { public: void close(); };\nclass Other { public: void close(); };\nclass Svc { public: void run(); Conn* conn_; };\nvoid one() {\n  Other o;\n  o.close();\n}\nvoid two(Conn* c) {\n  if (c) {\n    c->close();\n  }\n}\nvoid Svc::run() { conn_->close(); }\n",
+    )]);
+    assert!(has(&edges, "one()", "calls", "Other.close()"), "{edges:?}");
+    assert!(has(&edges, "two()", "calls", "Conn.close()"), "{edges:?}");
+    assert!(
+        has(&edges, "Svc.run()", "calls", "Conn.close()"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn a_receiver_name_with_another_reading_gets_no_edge() {
+    let (_, edges) = graph(&[
+        (
+            "b.hpp",
+            "class Conn { public: void close(); void ok(); void reset(); void lock(); };\nclass Other { public: void close(); void ok(); void reset(); void lock(); };\nclass Base { public: Conn* conn_; };\nclass Pool : public Base { public: void w(); void e(bool); void l(); void d(); void t(); void m(); void s(); };\nextern Conn* g_conn;\nclass Tree { public: void walk(Node* node); };\nclass Node { public: void visit(); };\nclass Leaf { public: void visit(); void draw(); };\n",
+        ),
+        (
+            "b.cpp",
+            "void Pool::w() {\n  do {\n    Other conn_;\n    conn_.close();\n  } while (conn_->ok());\n}\nvoid Pool::e(bool x) {\n  if (x) {\n    Other conn_;\n    conn_.close();\n  } else if (conn_->reset()) {\n  }\n}\nvoid freew() {\n  do {\n    Other g_conn;\n    g_conn.close();\n  } while (g_conn->ok());\n}\nvoid Pool::l() {\n  auto f = [](Other* conn_) {\n    conn_->close();\n  }; conn_->reset();\n}\nvoid Hidden::w() {\n  do {\n    Other conn_;\n    conn_.close();\n  } while (conn_->ok());\n}\nvoid Pool::d() {\n  conn_->lock(); Other conn_; conn_.close();\n}\nvoid freed() {\n  g_conn->lock(); Other g_conn; g_conn.close();\n}\nvoid Pool::t() {\n  try { conn_->reset(); } catch (Other& conn_) { conn_.close(); }\n}\nvoid Tree::walk(Node* node) {\n  node->visit([](Leaf* node) {\n    node->draw();\n  });\n}\nvoid Pool::m() { do {\n    Other conn_;\n    conn_.close();\n  } while (conn_->ok()); }\nvoid Pool::s() {\n  Conn cc;\n  if (true) {\n    Other cc;\n    cc.close();\n  }\n  cc.ok();\n}\nvoid freer() { for (Other* g_conn : list) {\n    g_conn->close();\n  } g_conn->ok(); }\n",
+        ),
+    ]);
+    let calls: Vec<_> = edges.iter().filter(|(_, r, _)| r == "calls").collect();
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+// Review of #209: a local binds only inside the block that declares it and after the declaration,
+// and not in a method of a class with a base outside the corpus or a field of unknown type.
+#[test]
+fn a_local_binds_only_in_its_block_and_not_beside_unknown_fields() {
+    let (_, edges) = graph(&[
+        (
+            "h.hpp",
+            "#include <ext/base.h>\nclass Conn { public: void close(); void ok(); void reset(); void lock(); };\nclass Other { public: void close(); void ok(); void reset(); void lock(); };\nclass Store { public: void fetchRows(); };\nclass Service { public: Store* store_; void run(); };\ntemplate <class T> class Pool { public: T* conn_; void w(); };\nclass Sock : public ExtBase { public: void a(); void b(); };\nclass Mid : public Sock { public: void c(); };\nclass Pool2 { public: void p(bool); };\n",
+        ),
+        (
+            "h.cpp",
+            "#include \"h.hpp\"\nvoid Service::run() { store_->fetchRows(); }\nvoid one() { Other o; o.close(); }\ntemplate <class T> void Pool<T>::w() {\n  if (ready()) {\n    Other conn_;\n    conn_.close();\n  }\n  conn_->ok();\n}\nvoid Sock::a() {\n  if (ready()) {\n    Other handle_;\n    handle_.close();\n  }\n  handle_->reset();\n}\nvoid Sock::b() {\n  handle_->lock(); Other handle_; handle_.close();\n}\nvoid Mid::c() {\n  Other m_;\n  m_.close();\n}\nvoid Pool2::p(bool x) {\n  if (x) {\n    Other k_;\n    k_.close();\n  }\n  k_->ok();\n}\nvoid blk(bool x) {\n  if (x) {\n    Other q;\n    q.close();\n  }\n  q->ok();\n}\n",
+        ),
+    ]);
+    let has_edge = |c: &str, t: &str| has(&edges, c, "calls", t);
+    assert!(has_edge("Service.run()", "Store.fetchRows()"), "{edges:?}");
+    // A local used inside its block, below its declaration, binds.
+    assert!(has_edge("blk()", "Other.close()"), "{edges:?}");
+    assert!(has_edge("Pool2.p()", "Other.close()"), "{edges:?}");
+    for (m, bad) in [
+        ("Pool.w()", "Other.ok()"),
+        ("Sock.a()", "Other.reset()"),
+        ("Sock.b()", "Other.lock()"),
+        ("Pool.w()", "Other.close()"),
+        ("Sock.a()", "Other.close()"),
+        ("Mid.c()", "Other.close()"),
+        ("blk()", "Other.ok()"),
+        ("Pool2.p()", "Other.ok()"),
+    ] {
+        assert!(!has_edge(m, bad), "{m} -> {bad}: {edges:?}");
+    }
+}
+
+// Review of #209: a parameter of a function type, a function pointer or a local class's method
+// is no local of the function, and a qualified base (`ext::Base`) is no corpus class `Base`.
+#[test]
+fn function_type_parameters_are_no_locals_and_qualified_bases_are_unknown() {
+    let (_, edges) = graph(&[
+        (
+            "q.hpp",
+            "#include <functional>\n#include <ext/log.h>\nclass Port { public: void write(); };\nclass Other { public: void close(); void ok(); void reset(); };\nclass Base { public: int x; };\nclass SockQ : public ext::Base { public: void a(); };\n",
+        ),
+        (
+            "q.cpp",
+            "#include \"q.hpp\"\nvoid pump() {\n  std::function<void(Port& sink)> onData;\n  sink.write();\n}\nvoid drain() {\n  struct L { void g(Other& logger) { logger.close(); } };\n  logger.ok();\n}\nvoid SockQ::a() {\n  std::function<void(Other& handle_)> cb;\n  handle_->reset();\n}\nvoid lam() {\n  auto f = [](Port& p) {\n    p.write();\n  };\n}\n",
+        ),
+    ]);
+    for (m, bad) in [
+        ("pump()", "Port.write()"),
+        ("drain()", "Other.ok()"),
+        ("SockQ.a()", "Other.reset()"),
+    ] {
+        assert!(!has(&edges, m, "calls", bad), "{m} -> {bad}: {edges:?}");
+    }
+    // A lambda's own parameter still binds inside the lambda.
+    assert!(has(&edges, "lam()", "calls", "Port.write()"), "{edges:?}");
+}

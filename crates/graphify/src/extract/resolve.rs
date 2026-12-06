@@ -15,6 +15,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower};
 
+use super::cpp_resolve::CppTypes;
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::resolve_c_sharp_dispatch;
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
@@ -639,6 +640,7 @@ pub fn resolve_parts(
             (lo, n) = (hi + 1, 0);
         }
     }
+    let cpp = CppTypes::new(results);
     let jm_lock = Mutex::new(jm);
     let binder = Binder {
         abs_go: &abs_go,
@@ -661,6 +663,7 @@ pub fn resolve_parts(
         imp_targets: &imp_targets,
         external: &external,
         cs: &cs,
+        cpp: &cpp,
         js_alias: &js_alias,
         new_ids: &new_ids,
         new_here: &new_here,
@@ -1053,6 +1056,7 @@ struct Binder<'a, 'j> {
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
+    cpp: &'a CppTypes,
     js_alias: &'a HashMap<Key2, String>,
     new_ids: &'a HashMap<String, Vec<String>>,
     new_here: &'a HashMap<Key2, Vec<String>>,
@@ -1111,6 +1115,9 @@ impl Binder<'_, '_> {
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
+                if let Some(t) = self.cpp.recv(&c.caller_id, &c.recv, c.loc) {
+                    c.recv = t;
+                }
                 if !self.resolved.is_empty()
                     && self
                         .resolved

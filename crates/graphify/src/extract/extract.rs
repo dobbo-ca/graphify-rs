@@ -325,6 +325,10 @@ pub struct Result {
     pub go_typed: Vec<String>,
     /// The name in the `package` clause of a Go file.
     pub go_pkg: String,
+    /// C++ declared types of fields (`F\tClass\tfield\tType`), parameters and locals
+    /// (`V\tcaller\tvar\tType`) and a method's class (`M\tcaller\tClass`), for the receivers
+    /// of member calls.
+    pub cpp_types: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
 }
@@ -353,6 +357,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
     go_pkg => "GoPkg" omitempty,
+    cpp_types => "CppTypes" omitempty,
     over_budget => "OverBudget" omitempty,
 });
 
