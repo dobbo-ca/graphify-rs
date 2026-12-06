@@ -671,7 +671,11 @@ impl Js {
                 let nm = field_text(m, "name", src);
                 if !degenerate_name(&nm) {
                     let id = self.b.id(&[&nm]);
-                    self.b.res.default_members.push(id);
+                    // A top-level declaration of the same name came first and owns the id:
+                    // the method has no node of its own, so no call can bind to it.
+                    if !self.b.seen.contains(&id) {
+                        self.b.res.default_members.push(id);
+                    }
                 }
             }
         }
@@ -1915,6 +1919,16 @@ impl Js {
                         && !JS_NEW_BUILTINS.contains(t)
                     {
                         recv = t.to_string();
+                    } else if f
+                        .child_by_field_name("object")
+                        .is_some_and(|o| o.kind() == "identifier")
+                        && self.js_news.shadows(c, &recv)
+                        && self.is_default_import(&recv)
+                    {
+                        // A local of the same name hides the default import: `#` keeps
+                        // resolve from binding it through the import (the qualifier is the
+                        // same, `recv_tail` skips the mark).
+                        recv.insert(0, '#');
                     }
                     self.b
                         .call_recv(caller_id, &node_text(p, src), &recv, line(c));
@@ -1922,6 +1936,17 @@ impl Js {
             }
             _ => {}
         }
+    }
+
+    /// Whether `name` is the local name of a default import of this file.
+    fn is_default_import(&self, name: &str) -> bool {
+        self.b.res.imps.iter().any(|im| {
+            !im.export
+                && im
+                    .names
+                    .iter()
+                    .any(|n| n.strip_prefix("default as ") == Some(name))
+        })
     }
 
     /// Go `jsFileOwns`: reports whether the file contains a definition called `name`.
