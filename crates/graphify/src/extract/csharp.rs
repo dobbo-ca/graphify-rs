@@ -33,6 +33,9 @@ pub(super) fn register_kinds() {
 
 /// Go `extractCSharp`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
+    // D-095: parse a copy with the derailing preprocessor lines blanked.
+    let blanked = cs_blank_directives(src);
+    let src = blanked.as_deref().unwrap_or(src);
     parse_root(src, gositter_grammars::csharp::language(), |root| {
         let mut ex = Ex {
             b: Builder::new(rel),
@@ -433,14 +436,36 @@ impl Ex<'_> {
                     }
                     continue;
                 }
-                "property_declaration" => {
-                    cs_type_refs(
-                        &mut self.b,
-                        &type_id,
-                        m.child_by_field_name("type"),
-                        &skip,
-                        src,
-                    );
+                "property_declaration" | "indexer_declaration" => {
+                    if m.kind() == "property_declaration" {
+                        cs_type_refs(
+                            &mut self.b,
+                            &type_id,
+                            m.child_by_field_name("type"),
+                            &skip,
+                            src,
+                        );
+                    }
+                    // D-096: a node the accessor and expression bodies call from; never a call
+                    // target, so no `Def`.
+                    let pname = if m.kind() == "indexer_declaration" {
+                        "this[]".to_string()
+                    } else {
+                        field_text(m, "name", src)
+                    };
+                    if pname.is_empty() {
+                        continue;
+                    }
+                    let pid = self.cs_member(&type_id, &name, &pname, &pname, m);
+                    let mtps = cs_type_params(m, &tps, src);
+                    self.cs_calls(m, &pid, &fields, &mtps);
+                    continue;
+                }
+                "operator_declaration" | "conversion_operator_declaration" => {
+                    let oname = cs_operator_name(m, src);
+                    let pid = self.cs_member(&type_id, &name, &oname, &format!("{oname}()"), m);
+                    let mtps = cs_type_params(m, &tps, src);
+                    self.cs_calls(m, &pid, &fields, &mtps);
                     continue;
                 }
                 "method_declaration" => {}
@@ -450,18 +475,8 @@ impl Ex<'_> {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.id(&[&name, &mname]);
+            let mid = self.cs_member(&type_id, &name, &mname, &format!("{mname}()"), m);
             self.decls[di].methods.push(mname.clone());
-            self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-            self.b.res.edges.push(Edge {
-                source: type_id.clone(),
-                target: mid.clone(),
-                relation: Relation::CONTAINS,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
             // Register under the bare method name so `x.Method()` call sites resolve.
             self.b.res.defs.push(Def {
                 id: mid.clone(),
@@ -507,8 +522,12 @@ impl Ex<'_> {
         fields: &HashMap<String, String>,
         tps: &HashSet<String>,
     ) {
-        let Some(body) = fn_node.child_by_field_name("body") else {
-            return;
+        // A property or indexer has accessor lists and expression bodies, not a `body` field.
+        let bodies: Vec<Node<'_>> = match fn_node.child_by_field_name("body") {
+            Some(body) => vec![body],
+            None => kids(fn_node)
+                .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
+                .collect(),
         };
         let src = self.src;
         let mut skip = tps.clone();
@@ -519,7 +538,7 @@ impl Ex<'_> {
         let b = &mut self.b;
         let cs_nested = &self.nested;
         let mut scope: Option<CsScope> = None;
-        walk_kinds(Some(body), mask, |c| {
+        let mut visit = |c: Node<'_>| {
             if c.kind() == "object_creation_expression" {
                 let (tail, _, prefix) = cs_read_type_name(c.child_by_field_name("type"), src);
                 if !tail.is_empty() && !cs_nested.contains(&tail) && !cs_builtin(&tail) {
@@ -572,8 +591,62 @@ impl Ex<'_> {
                 b.call_recv(caller_id, &callee, &code, line(c));
             }
             true
-        });
+        };
+        for body in bodies {
+            walk_kinds(Some(body), mask, &mut visit);
+        }
     }
+
+    /// A type member's node and its `contains` edge from the type.
+    fn cs_member(
+        &mut self,
+        type_id: &str,
+        tname: &str,
+        mname: &str,
+        label: &str,
+        m: Node<'_>,
+    ) -> String {
+        let mid = self.b.id(&[tname, mname]);
+        self.b.add_node(&mid, &format!("{tname}.{label}"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        mid
+    }
+}
+
+/// D-096: the name of an operator or conversion operator: `operator +`, `operator implicit T`.
+fn cs_operator_name(m: Node<'_>, src: &[u8]) -> String {
+    if m.kind() == "conversion_operator_declaration" {
+        let kind = kids(m).find(|k| matches!(k.kind(), "implicit" | "explicit"));
+        let typ = node_text_opt(m.child_by_field_name("type"), src);
+        let kw = kind
+            .map(|k| node_text(k, src).into_owned())
+            .unwrap_or_default();
+        return format!("operator {kw} {typ}");
+    }
+    let mut op = field_text(m, "operator", src);
+    if op.is_empty() {
+        // The token after the `operator` keyword.
+        let mut it = kids(m).skip_while(|k| k.kind() != "operator");
+        it.next();
+        op = it
+            .next()
+            .map(|k| node_text(k, src).into_owned())
+            .unwrap_or_default();
+    }
+    format!("operator {op}")
+}
+
+fn node_text_opt(n: Option<Node<'_>>, src: &[u8]) -> String {
+    n.map(|n| node_text(n, src).into_owned())
+        .unwrap_or_default()
 }
 
 /// Go `targs` in `csCalls`: the type arguments of the generic_name `g`, as `Arg` refs.
@@ -914,9 +987,8 @@ fn cs_scope_of<'f>(
         }
     };
     let mut loops: Vec<Loop<'_>> = Vec::new();
-    let Some(body) = fn_node.child_by_field_name("body") else {
-        return s;
-    };
+    // A property or indexer has no `body` field: its whole node is the scope.
+    let body = fn_node.child_by_field_name("body").unwrap_or(fn_node);
     bind_params(&mut s, fn_node.child_by_field_name("parameters"), body);
     // (node, scope), popped in preorder.
     let mut stack: Vec<(Node<'_>, Node<'_>)> = kids(body).map(|c| (c, body)).collect();
@@ -1606,6 +1678,365 @@ fn cs_signature(b: &mut Builder, id: &str, m: Node<'_>, skip: &HashSet<String>, 
     }
 }
 
+/// A conditional-compilation branch (`#if`, `#elif` or `#else`) and what follows its directive.
+struct PpBranch {
+    items: Vec<PpItem>,
+}
+
+/// A line of the file, or a nested `#if` group.
+enum PpItem {
+    Line(usize),
+    Group(Vec<PpBranch>),
+}
+
+/// D-095: a copy of `src` with every preprocessor line blanked, and each later `#elif`/`#else`
+/// branch too when its braces or parentheses do not balance or it re-declares a member (name and
+/// arity) of a kept branch: tree-sitter reads both sides of `#if A {` / `#else {` as one stream
+/// and the class closes early. `None` when `src` has no directive. Bytes keep their offsets.
+///
+/// ponytail: members are found textually (`name(` after a type word), not parsed.
+fn cs_blank_directives(src: &[u8]) -> Option<Vec<u8>> {
+    let (masked, dirs) = cs_mask(src);
+    if !dirs.iter().any(|d| *d) {
+        return None;
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::with_capacity(dirs.len());
+    let mut start = 0;
+    for (i, c) in src.iter().enumerate() {
+        if *c == b'\n' {
+            lines.push((start, i));
+            start = i + 1;
+        }
+    }
+    lines.push((start, src.len()));
+    // Group the lines by their directives.
+    let mut root: Vec<PpItem> = Vec::new();
+    let mut stack: Vec<Vec<PpBranch>> = Vec::new();
+    fn push(stack: &mut [Vec<PpBranch>], root: &mut Vec<PpItem>, item: PpItem) {
+        match stack.last_mut().and_then(|g| g.last_mut()) {
+            Some(b) => b.items.push(item),
+            None => root.push(item),
+        }
+    }
+    for (i, (s, e)) in lines.iter().enumerate() {
+        if !dirs[i] {
+            push(&mut stack, &mut root, PpItem::Line(i));
+            continue;
+        }
+        let text = &src[*s..*e];
+        let word: Vec<u8> = text
+            .iter()
+            .skip_while(|c| **c != b'#')
+            .skip(1)
+            .skip_while(|c| c.is_ascii_whitespace())
+            .take_while(|c| c.is_ascii_alphabetic())
+            .copied()
+            .collect();
+        match word.as_slice() {
+            b"if" => stack.push(vec![PpBranch { items: Vec::new() }]),
+            b"elif" | b"else" => {
+                if let Some(g) = stack.last_mut() {
+                    g.push(PpBranch { items: Vec::new() });
+                }
+            }
+            b"endif" => {
+                if let Some(g) = stack.pop() {
+                    push(&mut stack, &mut root, PpItem::Group(g));
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(g) = stack.pop() {
+        push(&mut stack, &mut root, PpItem::Group(g));
+    }
+    let mut blank = dirs;
+    pp_settle(&root, &lines, &masked, &mut blank);
+    let mut out = src.to_vec();
+    for (i, (s, e)) in lines.iter().enumerate() {
+        if blank[i] {
+            for c in &mut out[*s..*e] {
+                if *c != b'\r' {
+                    *c = b' ';
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decides each group of `items`, nested groups first.
+fn pp_settle(items: &[PpItem], lines: &[(usize, usize)], masked: &[u8], blank: &mut [bool]) {
+    for it in items {
+        let PpItem::Group(g) = it else { continue };
+        for b in g {
+            pp_settle(&b.items, lines, masked, blank);
+        }
+        let mut kept: HashSet<(String, usize)> = HashSet::new();
+        for (n, b) in g.iter().enumerate() {
+            let mut text = Vec::new();
+            pp_text(&b.items, lines, masked, blank, &mut text);
+            let sigs = cs_member_sigs(&text);
+            let balanced = [(b'{', b'}'), (b'(', b')')].iter().all(|(o, c)| {
+                text.iter().filter(|x| *x == o).count() == text.iter().filter(|x| *x == c).count()
+            });
+            if n > 0 && (!balanced || sigs.iter().any(|s| kept.contains(s))) {
+                pp_blank(&b.items, blank);
+            } else {
+                kept.extend(sigs);
+            }
+        }
+    }
+}
+
+/// The masked text of the lines of `items` not blanked.
+fn pp_text(
+    items: &[PpItem],
+    lines: &[(usize, usize)],
+    masked: &[u8],
+    blank: &[bool],
+    out: &mut Vec<u8>,
+) {
+    for it in items {
+        match it {
+            PpItem::Line(i) if !blank[*i] => {
+                out.extend_from_slice(&masked[lines[*i].0..lines[*i].1]);
+                out.push(b'\n');
+            }
+            PpItem::Line(_) => {}
+            PpItem::Group(g) => {
+                for b in g {
+                    pp_text(&b.items, lines, masked, blank, out);
+                }
+            }
+        }
+    }
+}
+
+/// Blanks every line of `items`.
+fn pp_blank(items: &[PpItem], blank: &mut [bool]) {
+    for it in items {
+        match it {
+            PpItem::Line(i) => blank[*i] = true,
+            PpItem::Group(g) => {
+                for b in g {
+                    pp_blank(&b.items, blank);
+                }
+            }
+        }
+    }
+}
+
+/// `name(` with a type word or `> ] ?` before it: the (name, arity) of each declaration-like
+/// member in code text.
+fn cs_member_sigs(text: &[u8]) -> Vec<(String, usize)> {
+    const KW: &[&str] = &[
+        "if",
+        "while",
+        "for",
+        "foreach",
+        "switch",
+        "catch",
+        "using",
+        "lock",
+        "fixed",
+        "typeof",
+        "sizeof",
+        "nameof",
+        "default",
+        "checked",
+        "unchecked",
+        "return",
+        "new",
+        "await",
+        "throw",
+        "else",
+        "case",
+        "in",
+        "is",
+        "as",
+        "yield",
+        "when",
+        "out",
+        "ref",
+        "base",
+        "this",
+    ];
+    let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'@';
+    let mut sigs = Vec::new();
+    for (p, c) in text.iter().enumerate() {
+        if *c != b'(' {
+            continue;
+        }
+        let name_end = p;
+        let name_start = text[..name_end]
+            .iter()
+            .rposition(|c| !word(c))
+            .map_or(0, |i| i + 1);
+        let name = String::from_utf8_lossy(&text[name_start..name_end]).into_owned();
+        if name.is_empty() || KW.contains(&name.as_str()) {
+            continue;
+        }
+        let before = text[..name_start].trim_ascii_end();
+        let Some(last) = before.last() else { continue };
+        let decl = if word(last) {
+            let ws = before.iter().rposition(|c| !word(c)).map_or(0, |i| i + 1);
+            let w = String::from_utf8_lossy(&before[ws..]);
+            !KW.contains(&&*w)
+        } else {
+            matches!(*last, b'>' | b']' | b'?')
+        };
+        if !decl {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut commas = 0;
+        let mut empty = true;
+        for c in &text[p + 1..] {
+            match c {
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
+                b')' => break,
+                b',' if depth == 0 => commas += 1,
+                _ => {}
+            }
+            if !c.is_ascii_whitespace() {
+                empty = false;
+            }
+        }
+        sigs.push((name, if empty { 0 } else { commas + 1 }));
+    }
+    sigs
+}
+
+/// A copy of `src` with comments, strings and character literals blanked (newlines kept), and
+/// whether each line is a preprocessor directive (`#` first on a line, outside any of those).
+fn cs_mask(src: &[u8]) -> (Vec<u8>, Vec<bool>) {
+    enum St {
+        Code,
+        Block,
+        Verbatim,
+        Raw(usize),
+    }
+    let mut m = src.to_vec();
+    let mut dirs = vec![false];
+    let mut st = St::Code;
+    let mut bol = true;
+    let (mut i, n) = (0, src.len());
+    let blank = |m: &mut [u8], k: usize| {
+        if m[k] != b'\n' && m[k] != b'\r' {
+            m[k] = b' ';
+        }
+    };
+    let quotes = |i: usize| src[i..].iter().take_while(|c| **c == b'"').count();
+    while i < n {
+        let c = src[i];
+        if c == b'\n' {
+            bol = matches!(st, St::Code);
+            dirs.push(false);
+            i += 1;
+            continue;
+        }
+        match st {
+            St::Block => {
+                blank(&mut m, i);
+                if c == b'*' && src.get(i + 1) == Some(&b'/') {
+                    blank(&mut m, i + 1);
+                    i += 1;
+                    st = St::Code;
+                }
+                i += 1;
+            }
+            St::Verbatim => {
+                blank(&mut m, i);
+                if c == b'"' {
+                    if src.get(i + 1) == Some(&b'"') {
+                        blank(&mut m, i + 1);
+                        i += 1;
+                    } else {
+                        st = St::Code;
+                    }
+                }
+                i += 1;
+            }
+            St::Raw(q) => {
+                if c == b'"' && quotes(i) >= q {
+                    let run = quotes(i);
+                    (i..i + run).for_each(|k| blank(&mut m, k));
+                    i += run;
+                    st = St::Code;
+                } else {
+                    blank(&mut m, i);
+                    i += 1;
+                }
+            }
+            St::Code => {
+                if bol && c.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if bol && c == b'#' {
+                    if let Some(d) = dirs.last_mut() {
+                        *d = true;
+                    }
+                    while i < n && src[i] != b'\n' {
+                        blank(&mut m, i);
+                        i += 1;
+                    }
+                    continue;
+                }
+                bol = false;
+                match c {
+                    b'/' if src.get(i + 1) == Some(&b'/') => {
+                        while i < n && src[i] != b'\n' {
+                            blank(&mut m, i);
+                            i += 1;
+                        }
+                    }
+                    b'/' if src.get(i + 1) == Some(&b'*') => {
+                        blank(&mut m, i);
+                        blank(&mut m, i + 1);
+                        i += 2;
+                        st = St::Block;
+                    }
+                    b'"' | b'\'' => {
+                        let run = if c == b'"' { quotes(i) } else { 1 };
+                        let verbatim = c == b'"'
+                            && i > 0
+                            && (src[i - 1] == b'@'
+                                || i > 1 && src[i - 1] == b'$' && src[i - 2] == b'@');
+                        if run >= 3 {
+                            (i..i + run).for_each(|k| blank(&mut m, k));
+                            i += run;
+                            st = St::Raw(run);
+                        } else if verbatim {
+                            blank(&mut m, i);
+                            i += 1;
+                            st = St::Verbatim;
+                        } else {
+                            blank(&mut m, i);
+                            i += 1;
+                            while i < n && src[i] != b'\n' {
+                                let e = src[i];
+                                blank(&mut m, i);
+                                i += 1;
+                                if e == b'\\' && i < n && src[i] != b'\n' {
+                                    blank(&mut m, i);
+                                    i += 1;
+                                } else if e == c {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+    (m, dirs)
+}
+
 #[cfg(test)]
 #[path = "tests/csharp.rs"]
 mod csharp_tests;
@@ -1629,3 +2060,7 @@ mod upstream_csharp_members_tests;
 #[cfg(test)]
 #[path = "tests/upstream_csharp_extension.rs"]
 mod upstream_csharp_extension_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_preproc_bodies.rs"]
+mod csharp_preproc_bodies_tests;
