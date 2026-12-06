@@ -186,7 +186,6 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
                 js.js_statement(n, src, "");
             }
         }
-        js.flush_enum_members();
         // One walk serves the import calls and every body jsCalls registered. The
         // bodies are in source order and nest, so a stack holds the open ones and
         // its top is the innermost body of the call.
@@ -237,6 +236,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             }
         }
         js.js_proto_owners();
+        js.flush_enum_members();
         js_rationale(&mut js.b, src);
         js.b.res
     })
@@ -939,35 +939,54 @@ impl Js {
         }
     }
 
-    /// Makes the nodes of the members [`Js::js_enum_members`] kept, once the file's own
-    /// declarations have their ids: a member whose id another declaration took (`enum Color {
-    /// Green }` and `class Color_Green {}`) steps aside to `<id>_case`, and one that repeats an
-    /// earlier member of the same enum (`Value`, `value`) adds nothing, as upstream.
+    /// Makes the nodes of the members [`Js::js_enum_members`] kept, after every other node of
+    /// the file has its id. A member that repeats an earlier one (`Value`, `value`), has a
+    /// punctuation-only name or has the enum's own id adds nothing, as upstream. A member whose
+    /// id another declaration took (`enum Color { Green }` and `class Color_Green {}`) steps
+    /// aside to `<id>_case` once every member has its own id, and only if that is free too.
     fn flush_enum_members(&mut self) {
         let mut members: HashSet<String> = HashSet::new();
+        let mut aside: Vec<(String, String, String, Loc)> = Vec::new();
         for (enum_id, name, loc) in std::mem::take(&mut self.js_enum_pending) {
-            let mut mid = make_id(&[&enum_id, &name]);
-            if members.contains(&mid) {
+            let mid = make_id(&[&enum_id, &name]);
+            if degenerate_name(&name) || mid == enum_id || members.contains(&mid) {
                 continue;
             }
             if self.b.seen.contains(&mid) {
-                mid = make_id(&[&mid, "case"]);
-                if self.b.seen.contains(&mid) {
-                    continue;
-                }
+                aside.push((enum_id, name, mid, loc));
+            } else {
+                members.insert(mid.clone());
+                self.enum_member(&enum_id, &mid, &name, loc);
             }
-            members.insert(mid.clone());
-            self.b.add_node(&mid, &name, loc);
-            self.b.res.edges.push(Edge {
-                source: enum_id,
-                target: mid,
-                relation: Relation::CASE_OF,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: loc,
-                ..Edge::default()
-            });
         }
+        for (enum_id, name, mid, loc) in aside {
+            if members.contains(&mid) {
+                continue;
+            }
+            // `<id>_case`, then `<id>_case2`, ... the first free id.
+            let free = (0..8)
+                .map(|k| match k {
+                    0 => make_id(&[&mid, "case"]),
+                    k => make_id(&[&mid, &format!("case{}", k + 1)]),
+                })
+                .find(|a| !self.b.seen.contains(a));
+            let Some(alt) = free else { continue };
+            members.insert(mid);
+            self.enum_member(&enum_id, &alt, &name, loc);
+        }
+    }
+
+    fn enum_member(&mut self, enum_id: &str, mid: &str, name: &str, loc: Loc) {
+        self.b.add_node(mid, name, loc);
+        self.b.res.edges.push(Edge {
+            source: enum_id.to_string(),
+            target: mid.to_string(),
+            relation: Relation::CASE_OF,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: loc,
+            ..Edge::default()
+        });
     }
 
     /// Go `jsVarFuncs`: captures `const foo = () => {}` and `const foo = function() {}`, the
