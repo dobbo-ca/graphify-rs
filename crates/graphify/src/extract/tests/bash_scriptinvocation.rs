@@ -252,7 +252,7 @@ fn test_bash_source_outside_root_d107() {
             assert!(
                 !ext.edges.iter().any(|e| e.source == make_id(&["deploy.sh"])
                     // An absolute spec may stay an external include, but not bind helpers.sh.
-                    && (*spec != "/helpers.sh" || e.target == make_id(&["helpers.sh"]))),
+                    && (spec != "/helpers.sh" || e.target == make_id(&["helpers.sh"]))),
                 "{kw} {spec}: out-of-root source produced an edge; edges={:?}",
                 ext.edges
             );
