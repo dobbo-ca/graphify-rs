@@ -15,6 +15,7 @@ echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 # same <go-file> <rs-file>: cmp, minus the two recorded transcript divergences (D-081, D-082):
 #   .exit    ask or query exit 4 where Go exits 0; explain or path exit 3 or 4 where Go exits 1
 #   .stdout  ask output that starts with the two-line `[!] TRUNCATED` notice Go does not print
+#   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
   cmp -s "$1" "$2" && return 0
   case ${2##*/} in
@@ -28,6 +29,16 @@ same() {
     if [ "$c" = ask ] && head -n 1 "$2" | grep -q '^\[!\] TRUNCATED: showing '; then
       tail -n +3 "$2" | cmp -s "$1" - && return 0
     fi ;;
+  *.stderr)
+    c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
+    case $c in
+    build | update)
+      t=$(mktemp)
+      grep -v -e '^\[graphify\] warning: [0-9]* of [0-9]* files seen (' \
+        -e '^\[graphify\] [0-9]* path(s) ignored by ignore rules' \
+        -e '^\[graphify\] Review \.gitignore and \.graphifyignore if source is missing\.$' "$2" > "$t"
+      cmp -s "$1" "$t"; r=$?; rm -f "$t"; [ $r = 0 ] && return 0 ;;
+    esac ;;
   esac
   cmp "$1" "$2"
 }

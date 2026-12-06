@@ -44,15 +44,6 @@ if [ "$all" = 0 ]; then
     done' sh {} +
 fi
 
-# 3b. D-119: keep only files of a listed group, and so every file has an extractor and none is
-# gitignored (.gitignore and .graphifyignore go): the new `build`/`update` stderr lines never fire.
-set --
-while read -r ext grp; do
-  case $ext in ''|'#'*) continue;; esac
-  if listed "$grp"; then set -- "$@" -o -iname "*$ext"; fi
-done < "$cfg/groups.map"
-find "$root" -type f ! \( -false "$@" \) -exec rm -f {} +
-
 # 4. manifest
 find "$root" -type f ! -path "$root/MANIFEST" -exec sha256sum {} + | sort -k 2 > "$root/MANIFEST"
 cat "$root/MANIFEST"
