@@ -1060,3 +1060,580 @@ fn calls_in_a_local_class_method_get_no_typed_receiver() {
         "{edges:?}"
     );
 }
+
+// graphify-rs-a9n.18: a std:: call, or a bare call from a free function, never binds to a class
+// method of the same name; a method's own bare call to a member and a free function still binds.
+#[test]
+fn std_and_bare_calls_do_not_bind_to_unrelated_members() {
+    let (_, edges) = graph(&[
+        (
+            "s.h",
+            "class Service {\npublic:\n  int size();\n  int min(int a, int b);\n  void run();\n  void own();\n};\n",
+        ),
+        (
+            "s.cpp",
+            "#include \"s.h\"\nint Service::size() { return 0; }\nint Service::min(int a, int b) { return a; }\nint helper(int v) { return v; }\nvoid Service::own() {}\nvoid Service::run() {\n  std::vector<int> v;\n  int s = std::size(v);\n  int m = std::min(1, 2);\n  own();\n  helper(1);\n}\nvoid free_fn() {\n  std::vector<int> v;\n  int n = size(v);\n  int m = min(1, 2);\n  helper(2);\n}\n",
+        ),
+    ]);
+    for t in ["Service.size()", "Service.min()"] {
+        assert!(
+            !has(&edges, "Service.run()", "calls", t),
+            "std:: call bound to {t}: {edges:?}"
+        );
+        assert!(
+            !has(&edges, "free_fn()", "calls", t),
+            "bare call bound to {t}: {edges:?}"
+        );
+    }
+    assert!(
+        has(&edges, "Service.run()", "calls", "helper()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "free_fn()", "calls", "helper()"), "{edges:?}");
+    assert!(
+        has(&edges, "Service.run()", "calls", "Service.own()"),
+        "{edges:?}"
+    );
+}
+
+// Review of #211: a function defined out of line in a namespace is a free function, not a method.
+#[test]
+fn namespace_qualified_out_of_line_functions_stay_free_functions() {
+    let (_, edges) = graph(&[
+        (
+            "io.cpp",
+            "int net::io::parse(const char* s) { return 1; }\nint net::io::load() { return parse(\"x\"); }\n",
+        ),
+        (
+            "main.cpp",
+            "using namespace net::io;\nint main() { return parse(\"x\"); }\n",
+        ),
+    ]);
+    let to_parse = |from: &str| {
+        edges
+            .iter()
+            .any(|(s, r, t)| s == from && r == "calls" && t.ends_with("parse()"))
+    };
+    assert!(to_parse("main()"), "{edges:?}");
+    assert!(to_parse("net.load()"), "{edges:?}");
+}
+
+// Review of #211: the class of `db::Store::sync` is `Store`, the qualifier before the name.
+#[test]
+fn a_fully_qualified_method_of_a_namespaced_class_keeps_its_member_calls() {
+    let (_, edges) = graph(&[
+        (
+            "store.h",
+            "namespace db { class Store { public: int fetchRows(); void flush(); void sync(); }; }\nnamespace ns { class Svc { public: int size(); int cap() { return 1; } void run(); }; }\n",
+        ),
+        (
+            "store.cpp",
+            "namespace db { int Store::fetchRows() { return 0; } void Store::flush() { fetchRows(); } }\nvoid db::Store::sync() { fetchRows(); flush(); }\nvoid ns::Svc::run() { size(); cap(); }\n",
+        ),
+    ]);
+    for (c, t) in [
+        ("db.sync()", "Store.fetchRows()"),
+        ("db.sync()", "Store.flush()"),
+        ("ns.run()", "Svc.cap()"),
+    ] {
+        assert!(has(&edges, c, "calls", t), "{c} -> {t}: {edges:?}");
+    }
+}
+
+#[test]
+fn a_namespace_function_does_not_bind_to_a_class_method() {
+    let (_, edges) = graph(&[
+        (
+            "s.h",
+            "class Service { public: int size(); };\nnamespace app { int util(); }\n",
+        ),
+        (
+            "s.cpp",
+            "int Service::size() { return 0; }\nint app::util() { return size(); }\nint plain() { return size(); }\n",
+        ),
+    ]);
+    assert!(
+        !has(&edges, "app.util()", "calls", "Service.size()"),
+        "{edges:?}"
+    );
+    assert!(
+        !has(&edges, "plain()", "calls", "Service.size()"),
+        "{edges:?}"
+    );
+}
+
+// Review of #211: a bare call from outside a namespace does not reach a function of that
+// namespace, unless the caller is inside it or some `using` names it (see the next test).
+#[test]
+fn a_bare_call_reaches_a_namespace_function_only_when_it_is_visible() {
+    let (_, edges) = graph(&[
+        (
+            "a.hpp",
+            "class Q { public: void push(); void run(); };\nvoid push();\nnamespace ns { void run(); }\n",
+        ),
+        (
+            "a.cpp",
+            "#include \"a.hpp\"\nvoid Q::run() { push(); }\nvoid free1() { push(); }\nvoid free2() { run(); }\nvoid ns::run() {}\nvoid push() {}\nvoid ns::g() { run(); }\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"a.hpp\"\nnamespace ns {\nvoid h() { run(); }\n}\n",
+        ),
+    ]);
+    assert!(!has(&edges, "free2()", "calls", "ns.run()"), "{edges:?}");
+    assert!(has(&edges, "Q.run()", "calls", "push()"), "{edges:?}");
+    assert!(has(&edges, "free1()", "calls", "push()"), "{edges:?}");
+    for c in ["ns.g()", "h()"] {
+        assert!(has(&edges, c, "calls", "ns.run()"), "{c}: {edges:?}");
+    }
+}
+
+// Review of #211: the namespace filter makes no claim when any `using` in the corpus names the
+// namespace, in any scope or file, through an alias or with a leading `::`. The call then keeps
+// main's edge to `ns::run`, never the other free function `other::run`.
+#[test]
+fn a_using_anywhere_keeps_the_namespace_function_for_a_bare_call() {
+    let hpp = "namespace ns { void run(); void go(); }\nnamespace other { void run() {} }\n";
+    for (case, hdr, cpp, callers) in [
+        (
+            "A",
+            hpp.to_string(),
+            "void ns::run() {}\nvoid f() { using namespace ns; run(); }\n",
+            vec!["f()"],
+        ),
+        (
+            "C2",
+            format!("{hpp}using namespace ns;\n"),
+            "void ns::run() {}\nvoid f() { run(); }\n",
+            vec!["f()"],
+        ),
+        (
+            "A2",
+            hpp.to_string(),
+            "void ns::run() {}\nvoid f() { using namespace ns; run(); }\nvoid g() { using ns::run; run(); }\n",
+            vec!["f()", "g()"],
+        ),
+        (
+            "B",
+            hpp.to_string(),
+            "void ns::run() {}\nnamespace app { using namespace ns; void f() { run(); } }\nnamespace app2 { using ns::run; void g() { run(); } }\n",
+            vec!["f()", "g()"],
+        ),
+        (
+            "G",
+            hpp.to_string(),
+            "void ns::run() {}\nnamespace q = ns;\nusing namespace q;\nvoid f() { run(); }\n",
+            vec!["f()"],
+        ),
+        (
+            "M",
+            hpp.to_string(),
+            "void ns::run() {}\nusing namespace ::ns;\nvoid f() { run(); }\n",
+            vec!["f()"],
+        ),
+        (
+            "M2",
+            hpp.to_string(),
+            "void ns::go() {}\nusing ::ns::go;\nvoid f() { go(); }\n",
+            vec!["f()"],
+        ),
+    ] {
+        let (_, edges) = graph(&[
+            ("a.hpp", &hdr),
+            ("b.cpp", &format!("#include \"a.hpp\"\n{cpp}")),
+        ]);
+        let target = if case == "M2" { "ns.go()" } else { "ns.run()" };
+        for c in callers {
+            assert!(has(&edges, c, "calls", target), "{case} {c}: {edges:?}");
+            assert!(!has(&edges, c, "calls", "run()"), "{case} {c}: {edges:?}");
+        }
+    }
+}
+
+// Review of #211: a candidate set the filter cannot narrow safely stays main's: `f` binds to
+// the `ns::run` of its own file, never to the other free function `other::run`.
+#[test]
+fn an_unnarrowed_set_stays_main_set() {
+    let (_, edges) = graph(&[
+        (
+            "a.hpp",
+            "namespace ns { void run(); }\nnamespace other { void run() {} }\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"a.hpp\"\nvoid ns::run() {}\nvoid f() { run(); }\n",
+        ),
+    ]);
+    assert!(!has(&edges, "f()", "calls", "run()"), "{edges:?}");
+    assert!(has(&edges, "f()", "calls", "ns.run()"), "{edges:?}");
+}
+
+// Review of #211: dropping the methods of a bare call must not leave only the functions of a
+// namespace the caller does not see. `free2` cannot see `ns::run`, so it stays ambiguous (main).
+#[test]
+fn dropping_methods_does_not_leave_an_unseen_namespace_function() {
+    let (_, edges) = graph(&[
+        (
+            "a.hpp",
+            "class Q { public: void push(); void run(); };\nvoid push();\nnamespace ns { void run(); void g(); void h(); }\n",
+        ),
+        (
+            "a.cpp",
+            "#include \"a.hpp\"\nvoid Q::run() { push(); }\nvoid free1() { push(); }\nvoid free2() { run(); }\nvoid ns::run() {}\nvoid push() {}\nnamespace ns { void g() { run(); } }\nvoid ns::h() { run(); }\n",
+        ),
+        (
+            "u/u.cpp",
+            "#include \"../a.hpp\"\nusing namespace ns;\nvoid viaUsing() { run(); }\n",
+        ),
+    ]);
+    assert!(!has(&edges, "free2()", "calls", "ns.run()"), "{edges:?}");
+    assert!(!has(&edges, "free2()", "calls", "Q.run()"), "{edges:?}");
+    assert!(has(&edges, "g()", "calls", "ns.run()"), "{edges:?}");
+    assert!(has(&edges, "viaUsing()", "calls", "ns.run()"), "{edges:?}");
+    assert!(has(&edges, "ns.h()", "calls", "ns.run()"), "{edges:?}");
+    assert!(has(&edges, "Q.run()", "calls", "push()"), "{edges:?}");
+    assert!(has(&edges, "free1()", "calls", "push()"), "{edges:?}");
+}
+
+fn calls_from(edges: &BTreeSet<(String, String, String)>, from: &str) -> Vec<String> {
+    edges
+        .iter()
+        .filter(|(s, r, _)| s == from && r == "calls")
+        .map(|(_, _, t)| t.clone())
+        .collect()
+}
+
+// Review of #211 (S1-S4): a `using` counts for a bare call only when it is in scope for it: the
+// caller file's top level, an enclosing namespace block, or the caller's own body.
+#[test]
+fn a_using_in_another_scope_does_not_make_a_namespace_visible() {
+    let hpp = "namespace ns { void run(); }\nclass Q { public: void run(); };\n";
+    let defs = "#include \"a.hpp\"\nvoid Q::run() {}\nvoid ns::run() {}\n";
+    for (case, b) in [
+        (
+            "S1",
+            "void g() { using namespace ns; }\nvoid free2() { run(); }\n",
+        ),
+        (
+            "S2",
+            "namespace app { using namespace ns; }\nvoid free2() { run(); }\n",
+        ),
+        (
+            "S3",
+            "void g() { using ns::run; run(); }\nvoid free2() { run(); }\n",
+        ),
+        (
+            "S4",
+            "namespace app { using namespace ns; void f() { run(); } }\nvoid free2() { run(); }\n",
+        ),
+    ] {
+        let (_, edges) = graph(&[
+            ("a.hpp", hpp),
+            ("a.cpp", defs),
+            ("b.cpp", &format!("#include \"a.hpp\"\n{b}")),
+        ]);
+        assert!(
+            calls_from(&edges, "free2()").is_empty(),
+            "{case}: {edges:?}"
+        );
+        let user = if case == "S3" { "g()" } else { "f()" };
+        if case == "S3" || case == "S4" {
+            assert!(has(&edges, user, "calls", "ns.run()"), "{case}: {edges:?}");
+        }
+    }
+}
+
+// Review of #211 (IB2): the namespace of a function defined in a `namespace` block counts too.
+#[test]
+fn a_function_in_a_namespace_block_is_not_left_as_the_only_candidate() {
+    let (_, edges) = graph(&[
+        ("a.hpp", "struct C { void run(); };\n"),
+        ("c.cpp", "#include \"a.hpp\"\nvoid C::run() {}\n"),
+        ("o.cpp", "namespace other { void run() {} }\n"),
+        ("b.cpp", "#include \"a.hpp\"\nvoid f() { run(); }\n"),
+    ]);
+    assert!(calls_from(&edges, "f()").is_empty(), "{edges:?}");
+}
+
+// Review of #211 (X6, X5): the qualifier just before the name tells a method from a namespace
+// function; an unknown qualifier is a method. The local free function stays the target.
+#[test]
+fn a_method_of_a_namespaced_or_unknown_class_does_not_clear_a_free_function() {
+    let (_, edges) = graph(&[
+        (
+            "store.hpp",
+            "namespace db { class Store { public: void sync(); }; }\n",
+        ),
+        (
+            "store.cpp",
+            "#include \"store.hpp\"\nvoid db::Store::sync() {}\n",
+        ),
+        ("b.cpp", "void sync() {}\nvoid f() { sync(); }\n"),
+    ]);
+    assert!(has(&edges, "f()", "calls", "sync()"), "X6: {edges:?}");
+    let (_, edges) = graph(&[
+        ("d.cpp", "void Derived::helper() {}\n"),
+        ("b.cpp", "void helper() {}\nvoid f() { helper(); }\n"),
+    ]);
+    assert!(has(&edges, "f()", "calls", "helper()"), "X5: {edges:?}");
+}
+
+// Review of #211 (H1b): `using namespace proj;` exposes the functions directly in `proj`, not
+// those of `proj::detail`. `min(a, b)` here is `std::min`: no edge.
+#[test]
+fn a_using_exposes_only_its_own_namespace_not_one_below() {
+    let hdr = "namespace proj { namespace detail { int min(int, int); } }\nclass Service { public: int min(int, int); };\n";
+    let (_, edges) = graph(&[
+        ("p.hpp", hdr),
+        (
+            "p.cpp",
+            "#include \"p.hpp\"\nint Service::min(int a, int b) { return a; }\nnamespace proj { namespace detail { int min(int a, int b) { return b; } } }\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"p.hpp\"\nusing namespace proj;\nusing namespace std;\nint pick(int a, int b) { return min(a, b); }\n",
+        ),
+    ]);
+    assert!(calls_from(&edges, "pick()").is_empty(), "H1b: {edges:?}");
+    // The same function directly in `proj` is exposed.
+    let (_, edges) = graph(&[
+        (
+            "p.hpp",
+            "namespace proj { int min(int, int); }\nclass Service { public: int min(int, int); };\n",
+        ),
+        (
+            "p.cpp",
+            "#include \"p.hpp\"\nint Service::min(int a, int b) { return a; }\nnamespace proj { int min(int a, int b) { return b; } }\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"p.hpp\"\nusing namespace proj;\nint pick(int a, int b) { return min(a, b); }\n",
+        ),
+    ]);
+    assert!(!calls_from(&edges, "pick()").is_empty(), "H1d: {edges:?}");
+}
+
+// Review of #211 (H3, H4, H12): a namespace is told by its full path. A block's `using` is keyed
+// by the block's path, an enclosing namespace is a prefix path (`a::b` never sees `::b`), and an
+// anonymous namespace of another file is not visible. Each corpus has a `Q::run` method, so
+// main's set is ambiguous and no edge is right.
+#[test]
+fn namespaces_are_told_apart_by_their_full_path() {
+    let q = "class Q { public: void run(); };\n";
+    for (case, hdr, defs, caller) in [
+        (
+            "H3",
+            format!("{q}namespace ns {{ void run(); }}\n"),
+            "void Q::run() {}\nvoid ns::run() {}\n",
+            "namespace x { namespace app { using namespace ns; } }\nnamespace app { void f() { run(); } }\n",
+        ),
+        (
+            "H4",
+            format!("{q}namespace b {{ void run(); }}\n"),
+            "void Q::run() {}\nvoid b::run() {}\n",
+            "namespace a { namespace b { void f() { run(); } } }\n",
+        ),
+        (
+            "H12",
+            q.to_string(),
+            "void Q::run() {}\nnamespace { void run() {} }\n",
+            "void f() { run(); }\n",
+        ),
+    ] {
+        let o = if case == "H12" { "o.cpp" } else { "a.cpp" };
+        let (_, edges) = graph(&[
+            ("a.hpp", &hdr),
+            (o, &format!("#include \"a.hpp\"\n{defs}")),
+            ("b.cpp", &format!("#include \"a.hpp\"\n{caller}")),
+        ]);
+        assert!(calls_from(&edges, "f()").is_empty(), "{case}: {edges:?}");
+    }
+}
+
+// Review of #211 (H7): `util` is a class in one directory and a namespace in another. The
+// definition's own file settles it: `util::run` of `d2` is a function, and `f` binds to it.
+#[test]
+fn a_name_that_is_a_class_and_a_namespace_is_settled_by_the_definitions_file() {
+    let (_, edges) = graph(&[
+        ("d1/q.hpp", "class util { public: void run(); };\n"),
+        ("d1/q.cpp", "#include \"q.hpp\"\nvoid util::run() {}\n"),
+        ("d2/u.hpp", "namespace util { void run(); }\n"),
+        (
+            "d2/u.cpp",
+            "#include \"u.hpp\"\nvoid util::run() {}\nnamespace util { void f() { run(); } }\n",
+        ),
+    ]);
+    assert!(
+        calls_from(&edges, "f()").iter().any(|t| t == "util.run()"),
+        "H7: {edges:?}"
+    );
+}
+
+// Review of #211 (ST, ST2): a `static` function has internal linkage, like a function of an
+// anonymous namespace: it is visible only in its own file.
+#[test]
+fn a_static_function_is_visible_only_in_its_own_file() {
+    let (_, edges) = graph(&[
+        ("a.hpp", "class Q { public: void run(); };\n"),
+        (
+            "o.cpp",
+            "#include \"a.hpp\"\nvoid Q::run() {}\nstatic void run() {}\n",
+        ),
+        ("b.cpp", "#include \"a.hpp\"\nvoid free2() { run(); }\n"),
+    ]);
+    assert!(calls_from(&edges, "free2()").is_empty(), "ST: {edges:?}");
+    let (_, edges) = graph(&[
+        (
+            "l.hpp",
+            "class Logger { public: void log(const char*); };\n",
+        ),
+        (
+            "l.cpp",
+            "#include \"l.hpp\"\nvoid Logger::log(const char* m) {}\n",
+        ),
+        (
+            "u.cpp",
+            "static double log(double x) { return x; }\ndouble ul(double x) { return log(x); }\n",
+        ),
+        (
+            "b.cpp",
+            "#include <cmath>\ndouble f(double x) { return log(x); }\n",
+        ),
+    ]);
+    assert!(calls_from(&edges, "f()").is_empty(), "ST2: {edges:?}");
+    assert!(
+        has(&edges, "ul()", "calls", "log()"),
+        "ST2 own file: {edges:?}"
+    );
+}
+
+// Review of #211 (UNK, UNK2): a function whose qualifier is not a settled namespace is a method,
+// also as a caller, so its bare call keeps main's edge to its own class.
+#[test]
+fn a_caller_with_an_unknown_class_qualifier_is_a_method() {
+    let (_, edges) = graph(&[
+        (
+            "mainwindow.cpp",
+            "#include <QWidget>\nvoid MainWindow::setup() {}\nvoid MainWindow::init() { setup(); }\n",
+        ),
+        (
+            "main.cpp",
+            "static void setup() {}\nint main() { setup(); }\n",
+        ),
+    ]);
+    assert!(
+        has(&edges, "MainWindow.init()", "calls", "MainWindow.setup()"),
+        "UNK2: {edges:?}"
+    );
+    let (_, edges) = graph(&[
+        (
+            "d.cpp",
+            "void Derived::run() {}\nvoid Derived::g() { run(); }\n",
+        ),
+        ("o.cpp", "void run() {}\n"),
+    ]);
+    assert!(
+        has(&edges, "Derived.g()", "calls", "Derived.run()"),
+        "UNK: {edges:?}"
+    );
+}
+
+// Review of #211 (STDX, STD, STDC): a function declared `static` and defined later without it
+// keeps internal linkage ([dcl.stc]), whether the declaration is in the file or in a header it
+// includes. Another file's call (`std::log`) does not bind to it.
+#[test]
+fn a_function_declared_static_and_defined_later_stays_internal() {
+    let (_, edges) = graph(&[
+        (
+            "q.cpp",
+            "class Q { public: void run(); };\nvoid Q::run() {}\n",
+        ),
+        (
+            "o.cpp",
+            "static void run();\nvoid run() {}\nvoid k() { run(); }\n",
+        ),
+        ("b.cpp", "void free2() { run(); }\n"),
+    ]);
+    assert!(calls_from(&edges, "free2()").is_empty(), "STDX: {edges:?}");
+    assert!(has(&edges, "k()", "calls", "run()"), "STDX k: {edges:?}");
+    let logger = (
+        "l.hpp",
+        "class Logger { public: void log(const char*); };\n",
+    );
+    let lcpp = (
+        "l.cpp",
+        "#include \"l.hpp\"\nvoid Logger::log(const char* m) {}\n",
+    );
+    let b = (
+        "b.cpp",
+        "#include <cmath>\ndouble f(double x) { return log(x); }\n",
+    );
+    for (case, files) in [
+        (
+            "STD",
+            vec![(
+                "u.cpp",
+                "static double log(double);\ndouble log(double x) { return x; }\ndouble ul(double x) { return log(x); }\n",
+            )],
+        ),
+        (
+            "STDC",
+            vec![
+                ("u.h", "static double log(double);\n"),
+                (
+                    "u.cpp",
+                    "#include \"u.h\"\ndouble log(double x) { return x; }\ndouble ul(double x) { return log(x); }\n",
+                ),
+            ],
+        ),
+    ] {
+        let mut all = vec![logger, lcpp, b];
+        all.extend(files);
+        let (_, edges) = graph(&all);
+        assert!(calls_from(&edges, "f()").is_empty(), "{case}: {edges:?}");
+        assert!(
+            has(&edges, "ul()", "calls", "log()"),
+            "{case} ul: {edges:?}"
+        );
+    }
+}
+
+// Review of #211 (CDEF2-CDEF4): a `static` function defined in a C file has internal linkage
+// too. Another file's bare call (`log` of libm, a `run` of a C++ method corpus) does not bind to it.
+#[test]
+fn a_static_function_defined_in_a_c_file_is_visible_only_in_that_file() {
+    let (_, edges) = graph(&[
+        (
+            "l.hpp",
+            "class Logger { public: void log(const char*); };\n",
+        ),
+        (
+            "l.cpp",
+            "#include \"l.hpp\"\nvoid Logger::log(const char* m) {}\n",
+        ),
+        (
+            "u.c",
+            "static double log(double x) { return x; }\ndouble ul(double x) { return log(x); }\n",
+        ),
+        (
+            "b.c",
+            "#include <math.h>\ndouble f(double x) { return log(x); }\n",
+        ),
+    ]);
+    assert!(calls_from(&edges, "f()").is_empty(), "CDEF2: {edges:?}");
+    assert!(has(&edges, "ul()", "calls", "log()"), "CDEF2 ul: {edges:?}");
+    for (case, caller) in [("CDEF3", "b.cpp"), ("CDEF4", "b.c")] {
+        let (_, edges) = graph(&[
+            ("o.c", "static void run(void) {}\n"),
+            (
+                "q.cpp",
+                "class Q { public: void run(); };\nvoid Q::run() {}\n",
+            ),
+            (caller, "void free2() { run(); }\n"),
+        ]);
+        assert!(
+            calls_from(&edges, "free2()").is_empty(),
+            "{case}: {edges:?}"
+        );
+    }
+}

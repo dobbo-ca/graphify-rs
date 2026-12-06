@@ -15,7 +15,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower};
 
-use super::cpp_resolve::CppTypes;
+use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{resolve_c_sharp_dispatch, resolve_jvm_dispatch};
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
@@ -1320,6 +1320,7 @@ impl Binder<'_, '_> {
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
         let mut bare_go: HashMap<String, Vec<String>> = HashMap::new();
         let mut bare_rs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bare_cpp: HashMap<String, Option<Vec<String>>> = HashMap::new();
         let mut csm = CsMemo::default();
         for r in results {
             let rf = file_of(&r.file);
@@ -1661,6 +1662,54 @@ impl Binder<'_, '_> {
                                 })
                                 .as_slice(),
                         );
+                    } else if c.recv.is_empty()
+                        && langfamily::of(&r.file) == "native"
+                        && self
+                            .cpp
+                            .fn_kind(&c.caller_id, text(owner, &c.caller_id), &r.file)
+                            == FnKind::Free
+                    {
+                        // A bare C++ call from a free function names no class member (`min(a, b)`
+                        // is not `Service::min`): the methods are dropped. A function defined out
+                        // of line in a namespace (`net::io::parse`) is a free function. The
+                        // narrowed set stands only when every definition is settled and every
+                        // candidate in it is visible to the caller; otherwise the call keeps
+                        // main's set. A set of methods only narrows to none.
+                        let narrow = |ids: &[String]| -> Option<Vec<String>> {
+                            let mut kept = Vec::new();
+                            for id in ids {
+                                match self.cpp.fn_kind(id, text(owner, id), text(id_file, id)) {
+                                    FnKind::Free => kept.push(id.clone()),
+                                    FnKind::Method => {}
+                                    FnKind::Unsettled => return None,
+                                }
+                            }
+                            Some(kept)
+                        };
+                        let seen = |ids: &[String]| {
+                            ids.iter().all(|id| {
+                                self.cpp.visible(
+                                    id,
+                                    text(id_file, id),
+                                    &c.callee,
+                                    &c.caller_id,
+                                    &r.file,
+                                )
+                            })
+                        };
+                        if let Some(kept) = narrow(&here)
+                            && seen(&kept)
+                        {
+                            here = Cow::Owned(kept);
+                        }
+                        if let Some(kept) = bare_cpp
+                            .entry(c.callee.clone())
+                            .or_insert_with(|| narrow(&all))
+                            .as_deref()
+                            && seen(kept)
+                        {
+                            all = Cow::Borrowed(kept);
+                        }
                     }
                     if c.recv.is_empty() && r.file.ends_with(".zig") {
                         // A bare Zig call names a free function or a method of its own container.

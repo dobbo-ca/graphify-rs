@@ -34,6 +34,10 @@ struct Cpp {
     late_globals: Vec<LateGlobal>,
     /// The names of the namespaces being read.
     ns: Vec<String>,
+    /// The full namespace path of the code being read (an anonymous namespace is `@anon`), and
+    /// the qualifier chain of the out-of-line function being read.
+    nsp: Vec<String>,
+    qual: String,
     /// The nested types seen so far, read once the whole file is: see `cpp_nested_type`.
     late_nested: VecDeque<LateNested>,
     /// The id key of the type whose body is being read (`Outer_Inner` for a nested type).
@@ -98,11 +102,14 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             late_enums: Vec::new(),
             late_globals: Vec::new(),
             ns: Vec::new(),
+            nsp: Vec::new(),
+            qual: String::new(),
             late_nested: VecDeque::new(),
             scope: String::new(),
         };
 
         c.cpp_items(root, src);
+        c.cpp_usings(root, src);
         c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
         c.cpp_flush_decls();
@@ -202,6 +209,7 @@ impl Cpp {
                 "declaration" => {
                     self.cpp_globals(c, src);
                     self.cpp_global_names(c, src);
+                    self.cpp_static_decls(c, src);
                 }
                 "preproc_include" => self.cpp_include(c, src),
                 "using_declaration" => self.cpp_using(c, src),
@@ -210,6 +218,22 @@ impl Cpp {
                         // `namespace a::b {` is one entry; an anonymous namespace adds none.
                         let name = cpp_name_text(c.child_by_field_name("name"), src);
                         let depth = self.ns.len();
+                        let pdepth = self.nsp.len();
+                        if name.is_empty() {
+                            self.nsp.push("@anon".to_string());
+                        } else {
+                            self.nsp.extend(
+                                node_text(c.child_by_field_name("name").unwrap(), src)
+                                    .split("::")
+                                    .map(str::to_string),
+                            );
+                        }
+                        // `S\tpath`: a namespace declared in this file; `I\tpath` if inline.
+                        let path = self.nsp.join("::");
+                        self.b.res.cpp_types.push(format!("S\t{path}"));
+                        if node_text(c, src).starts_with("inline ") {
+                            self.b.res.cpp_types.push(format!("I\t{path}"));
+                        }
                         if !name.is_empty() {
                             self.ns.extend(
                                 node_text(c.child_by_field_name("name").unwrap(), src)
@@ -219,6 +243,7 @@ impl Cpp {
                         }
                         self.cpp_items(body, src);
                         self.ns.truncate(depth);
+                        self.nsp.truncate(pdepth);
                     }
                 }
                 "template_declaration" => {
@@ -337,9 +362,13 @@ impl Cpp {
             return;
         }
         if !scope.is_empty() {
-            let scope_name = scope.clone();
+            // The class is the qualifier just before the name (`Store` in `db::Store::sync`).
+            let scope_name = cpp_inner_scope(n.child_by_field_name("declarator"), src, &scope);
             let mid = self.b.id(&[&scope, &name]);
             self.b.add_node(&mid, &format!("{scope}.{name}()"), line(n));
+            // The full qualifier (`net::io` for `net::io::f`): the function lies there if it is a
+            // namespace.
+            self.qual = cpp_scope_chain(n.child_by_field_name("declarator"), src);
             let type_id = self.b.id(&[&scope]);
             if !self.b.seen.contains(&type_id) {
                 // class is in a header: Resolve finds it
@@ -354,6 +383,7 @@ impl Cpp {
                 self.cpp_signature(&mid, n, src);
                 self.cpp_record_types(&mid, n, &scope_name, src);
                 self.cpp_calls(n.child_by_field_name("body"), &mid, src);
+                self.qual.clear();
                 return;
             }
             self.b.res.edges.push(Edge {
@@ -374,13 +404,23 @@ impl Cpp {
             self.cpp_signature(&mid, n, src);
             self.cpp_record_types(&mid, n, &scope_name, src);
             self.cpp_calls(n.child_by_field_name("body"), &mid, src);
+            self.qual.clear();
             return;
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.cpp_record_types(&id, n, "", src);
         self.cpp_signature(&id, n, src);
+        // A `static` function has internal linkage, like a function of an anonymous namespace.
+        if (0..n.child_count()).any(|i| {
+            n.child(i).is_some_and(|c| {
+                c.kind() == "storage_class_specifier" && node_text(c, src) == "static"
+            })
+        }) {
+            self.qual = "@anon".to_string();
+        }
         self.cpp_calls(n.child_by_field_name("body"), &id, src);
+        self.qual.clear();
     }
 
     /// Go `cppSignature`: records a references edge from the function id to the types its
@@ -715,6 +755,42 @@ impl Cpp {
         }
     }
 
+    /// `T\tpath\tname` for a namespace-scope function declared `static` (`static void run();`):
+    /// a later definition of it without `static` keeps the internal linkage.
+    fn cpp_static_decls(&mut self, n: Node<'_>, src: &[u8]) {
+        let is_static = (0..n.child_count()).any(|i| {
+            n.child(i).is_some_and(|c| {
+                c.kind() == "storage_class_specifier" && node_text(c, src) == "static"
+            })
+        });
+        if !is_static {
+            return;
+        }
+        for i in 0..n.child_count() {
+            let Some(mut d) = n.child(i) else { continue };
+            if n.field_name_for_child(i) != Some("declarator") {
+                continue;
+            }
+            while matches!(
+                d.kind(),
+                "pointer_declarator" | "reference_declarator" | "parenthesized_declarator"
+            ) {
+                let Some(x) = d.child_by_field_name("declarator") else {
+                    break;
+                };
+                d = x;
+            }
+            if d.kind() != "function_declarator" {
+                continue;
+            }
+            let (scope, name) = cpp_declarator_name(Some(d), src);
+            if scope.is_empty() && !name.is_empty() {
+                let path = self.nsp.join("::");
+                self.b.res.cpp_types.push(format!("T\t{path}\t{name}"));
+            }
+        }
+    }
+
     /// The names a namespace-scope declaration declares (`extern Conn* g_conn;`): a global
     /// is another reading of a receiver name, so no local type is trusted beside it.
     fn cpp_global_names(&mut self, n: Node<'_>, src: &[u8]) {
@@ -1021,9 +1097,96 @@ impl Cpp {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             if c.kind() == "identifier" || c.kind() == "qualified_identifier" {
-                self.b.imp(&node_text(c, src), line(n));
+                let name = node_text(c, src);
+                self.b.imp(&name, line(n));
                 return;
             }
+        }
+    }
+
+    /// Every namespace alias and every `using` outside a function body, as facts for the
+    /// namespace filter of a bare call: `A\talias\ttarget` for `namespace alias = a::b;`, and
+    /// `U\tname\tscope\tkind` for a `using`: the name as written, the scope ("" at file level, the
+    /// full path of a namespace block, `f:id` in a function body) and the kind (`d` for `using
+    /// namespace N;`, `f` for `using N::f;`). A `using` in a class body names no scope. A `using`
+    /// in a function body is read by `cpp_calls`.
+    fn cpp_usings(&mut self, root: Node<'_>, src: &[u8]) {
+        let mask = *CPP_USING_KINDS.get().expect("register_kinds");
+        walk_kinds(Some(root), mask, |c| {
+            self.cpp_using_facts(c, src, |c| {
+                let mut path: Vec<String> = Vec::new();
+                let mut up = c.parent();
+                while let Some(p) = up {
+                    match p.kind() {
+                        "function_definition"
+                        | "class_specifier"
+                        | "struct_specifier"
+                        | "union_specifier" => return None,
+                        "namespace_definition" => {
+                            let n = cpp_name_text(p.child_by_field_name("name"), src);
+                            let full = p
+                                .child_by_field_name("name")
+                                .map(|x| node_text(x, src))
+                                .unwrap_or_default();
+                            let parts: Vec<String> = if n.is_empty() {
+                                vec!["@anon".to_string()]
+                            } else {
+                                full.split("::").map(str::to_string).collect()
+                            };
+                            path.splice(0..0, parts);
+                        }
+                        _ => {}
+                    }
+                    up = p.parent();
+                }
+                Some(path.join("::"))
+            });
+            true
+        });
+    }
+
+    /// The facts of one `using` or namespace alias node `c`; `scope` gives the scope of a `using`,
+    /// or `None` for none.
+    fn cpp_using_facts(
+        &mut self,
+        c: Node<'_>,
+        src: &[u8],
+        scope: impl Fn(Node<'_>) -> Option<String>,
+    ) {
+        let name = c.child_by_field_name("name");
+        let is_using = c.kind() == "using_declaration";
+        let scope = if is_using {
+            let Some(sc) = scope(c) else { return };
+            Some(sc)
+        } else {
+            None
+        };
+        for i in 0..c.child_count() {
+            let Some(k) = c.child(i) else { continue };
+            if !matches!(
+                k.kind(),
+                "identifier" | "qualified_identifier" | "namespace_identifier"
+            ) || Some(k) == name
+            {
+                continue;
+            }
+            let written = node_text(k, src);
+            let fact = match &scope {
+                Some(sc) => {
+                    let kind = if node_text(c, src).starts_with("using namespace") {
+                        "d"
+                    } else {
+                        "f"
+                    };
+                    format!("U\t{written}\t{sc}\t{kind}")
+                }
+                None => format!(
+                    "A\t{}\t{written}",
+                    name.map(|a| node_text(a, src)).unwrap_or_default()
+                ),
+            };
+            self.b.res.cpp_types.push(fact);
+            return;
         }
     }
 
@@ -1034,6 +1197,26 @@ impl Cpp {
         if body.is_none() {
             return;
         }
+        let mut path = self.nsp.clone();
+        path.extend(
+            self.qual
+                .split("::")
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        );
+        if !path.is_empty() {
+            self.b
+                .res
+                .cpp_types
+                .push(format!("P\t{caller_id}\t{}", path.join("::")));
+        }
+        let umask = *CPP_USING_KINDS.get().expect("register_kinds");
+        walk_kinds(body, umask, |c| {
+            if c.kind() == "using_declaration" {
+                self.cpp_using_facts(c, src, |_| Some(format!("f:{caller_id}")));
+            }
+            true
+        });
         let mask = *CPP_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
@@ -1309,6 +1492,58 @@ fn cpp_declarator_name(n: Option<Node<'_>>, src: &[u8]) -> (String, String) {
     (String::new(), String::new())
 }
 
+/// The whole qualifier of an out-of-line definition (`net::io` for `net::io::f`).
+fn cpp_scope_chain(n: Option<Node<'_>>, src: &[u8]) -> String {
+    let mut n = n;
+    while let Some(cur) = n {
+        match cur.kind() {
+            "function_declarator"
+            | "reference_declarator"
+            | "pointer_declarator"
+            | "parenthesized_declarator" => n = cur.child_by_field_name("declarator"),
+            "qualified_identifier" => {
+                let mut parts = Vec::new();
+                let mut q = cur;
+                loop {
+                    parts.push(cpp_name_text(q.child_by_field_name("scope"), src));
+                    match q.child_by_field_name("name") {
+                        Some(x) if x.kind() == "qualified_identifier" => q = x,
+                        _ => break,
+                    }
+                }
+                return parts.join("::");
+            }
+            _ => break,
+        }
+    }
+    String::new()
+}
+
+/// The qualifier just before the name of an out-of-line definition (`Store` in
+/// `db::Store::sync`); `outer` (the first qualifier) when the name is not nested.
+fn cpp_inner_scope(n: Option<Node<'_>>, src: &[u8], outer: &str) -> String {
+    let mut n = n;
+    while let Some(cur) = n {
+        match cur.kind() {
+            "function_declarator"
+            | "reference_declarator"
+            | "pointer_declarator"
+            | "parenthesized_declarator" => n = cur.child_by_field_name("declarator"),
+            "qualified_identifier" => {
+                let mut q = cur;
+                while let Some(x) = q.child_by_field_name("name")
+                    && x.kind() == "qualified_identifier"
+                {
+                    q = x;
+                }
+                return cpp_name_text(q.child_by_field_name("scope"), src);
+            }
+            _ => break,
+        }
+    }
+    outer.to_string()
+}
+
 /// Go `cppNameText`: returns the simple text of a name node, unwrapping a nested
 /// qualified_identifier down to its trailing component.
 fn cpp_name_text(n: Option<Node<'_>>, src: &[u8]) -> String {
@@ -1323,6 +1558,7 @@ fn cpp_name_text(n: Option<Node<'_>>, src: &[u8]) -> String {
 
 /// Go `cppCallKinds` (`cpp.go:399`).
 static CPP_CALL_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_USING_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `trimDelims`: strips a single leading open and trailing close delimiter if both are
 /// present (e.g. `"foo.h"` -> foo.h, `<vector>` -> vector).
@@ -1337,6 +1573,10 @@ fn trim_delims(s: &str, open: u8, close: u8) -> &str {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     let _ = CPP_CALL_KINDS.set(gositter_grammars::cpp::language().kind_mask(&["call_expression"]));
+    let _ = CPP_USING_KINDS.set(
+        gositter_grammars::cpp::language()
+            .kind_mask(&["using_declaration", "namespace_alias_definition"]),
+    );
 }
 
 #[cfg(test)]
