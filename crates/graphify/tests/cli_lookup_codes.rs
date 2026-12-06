@@ -129,10 +129,26 @@ fn ask_without_a_match_exits_4() {
 }
 
 #[test]
-fn ask_unknown_flag_is_an_error() {
-    let r = go(&fixture(), &["ask", "run", "--bogus"]);
-    assert_eq!(r.code, Some(1));
-    assert!(r.stderr.contains("unknown flag --bogus"), "{}", r.stderr);
+fn ask_ignores_flags_it_does_not_know_as_go_and_upstream_do() {
+    // base, Go and upstream `cli.py:2275-2330` ignore these: `--depth`, `--no-tests`, a flag
+    // with no value, a valueless flag written with `=`
+    let base = go(&fixture(), &["ask", "run"]);
+    for extra in [
+        vec!["--bogus"],
+        vec!["--depth", "3"],
+        vec!["--no-tests"],
+        vec!["--budget"],
+        vec!["--context"],
+        vec!["--dfs=1"],
+    ] {
+        let mut args = vec!["ask", "run"];
+        args.extend(&extra);
+        let r = go(&fixture(), &args);
+        assert_eq!(r.code, Some(0), "{extra:?}: {}", r.stderr);
+        if extra != ["--depth", "3"] && extra != ["--dfs=1"] {
+            assert_eq!(r.stdout, base.stdout, "{extra:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- ask --seed
@@ -174,17 +190,43 @@ fn ask_seed_is_repeatable_and_reports_the_unresolved_ones() {
         r.stdout
     );
     assert!(
-        r.stdout.contains("Unresolved seeds (skipped): [NoSuchXyz]"),
+        r.stdout
+            .contains(" nodes found | Unresolved seeds (skipped): ['NoSuchXyz']\n"),
         "{}",
         r.stdout
     );
 }
 
 #[test]
-fn ask_seed_ambiguous_exits_3() {
+fn ask_seed_ambiguous_is_skipped_when_another_seed_resolves() {
+    // upstream `serve.py:2044-2058` skips a seed that does not resolve and refuses only when
+    // none does: a tie or a substring that matches several nodes is such a seed
+    for tie in [".nonce()", "lient"] {
+        let r = go(
+            &fixture(),
+            &["ask", "zzqq", "--seed", "run()", "--seed", tie],
+        );
+        assert_eq!(r.code, Some(0), "{tie}: {}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("Start: [run()]"), "{}", r.stdout);
+        assert!(
+            r.stdout
+                .contains(&format!("| Unresolved seeds (skipped): ['{tie}']")),
+            "{}",
+            r.stdout
+        );
+    }
+}
+
+#[test]
+fn ask_seed_only_ambiguous_exits_4() {
     let r = go(&fixture(), &["ask", "anything", "--seed", ".nonce()"]);
-    assert_eq!(r.code, Some(3), "{}", r.stdout);
-    assert!(r.stderr.contains("is ambiguous"), "{}", r.stderr);
+    assert_eq!(r.code, Some(4), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("No unique node match for --seed: .nonce()"),
+        "{}",
+        r.stdout
+    );
 }
 
 #[test]
@@ -251,15 +293,58 @@ fn ask_budget_cut_says_so_and_names_the_budget_that_fits() {
         Some(""),
         "a blank line ends the notice"
     );
-    // the notice names the budget that shows everything: follow it
+    // the notice names the budget that shows every node: follow it
     let fit = first
         .split("raise --budget to ")
         .nth(1)
         .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
         .unwrap_or_else(|| panic!("no budget in {first}"));
     let r = go(&d, &["ask", "item0", "--budget", fit]);
+    assert!(
+        r.stdout.starts_with("[!] TRUNCATED: showing all 40 nodes"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn ask_budget_notice_names_the_node_only_budget() {
+    // the smallest budget that keeps every node line, not the nodes-plus-edges length
+    let d = chain(40);
+    let r = go(&d, &["ask", "item0", "--budget", "40"]);
+    let first = r.stdout.lines().next().unwrap();
+    let fit: usize = first
+        .split("raise --budget to ")
+        .nth(1)
+        .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|t| t.parse().ok())
+        .unwrap();
+    let all = go(&d, &["ask", "item0", "--budget", "100000"]);
+    let edges_fit = all.stdout.len().div_ceil(3);
+    assert!(fit < edges_fit, "{fit} should be under {edges_fit}");
+    let at = go(&d, &["ask", "item0", "--budget", &fit.to_string()]);
+    assert!(at.stdout.contains("showing all 40 nodes"), "{}", at.stdout);
+    let below = go(&d, &["ask", "item0", "--budget", &(fit - 1).to_string()]);
+    assert!(below.stdout.contains(" of 40 nodes"), "{}", below.stdout);
+}
+
+#[test]
+fn ask_budget_too_small_for_one_line_returns_the_full_answer() {
+    // no edge lines were cut: upstream `serve.py:1873-1885` prints `[i] Complete answer ...`
+    let r = go(
+        &fixture(),
+        &["ask", "island", "--budget", "5", "--context", "nothing"],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let first = r.stdout.lines().next().unwrap();
+    assert!(
+        first.starts_with("[i] Complete answer over budget"),
+        "{first}"
+    );
     assert!(!r.stdout.contains("TRUNCATED"), "{}", r.stdout);
     assert!(!r.stdout.contains("(truncated"), "{}", r.stdout);
+    assert!(r.stdout.contains("NODE island()"), "{}", r.stdout);
+    assert!(r.stdout.contains("src/d.ts"), "{}", r.stdout);
 }
 
 #[test]
