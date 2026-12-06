@@ -198,3 +198,56 @@ pub fn sanitize_label(s: &str) -> String {
     }
     s
 }
+
+/// Token start: the line start or any byte that is not a letter or digit (an `_` glues a token
+/// to a name and still counts). RE2 has no lookbehind, so the byte is captured and put back.
+const SECRET_START: &str = r"(^|[^A-Za-z0-9])";
+
+/// `RedactSecrets` patterns in order, each with its replacement.
+static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
+    let start = |body: &str| Regexp::must_compile(&format!("{SECRET_START}(?:{body})"));
+    let keep = "${1}[redacted]".to_string();
+    vec![
+        // A PEM block: the header, the body and the footer (or the rest of the text).
+        (
+            Regexp::must_compile(
+                r"-----BEGIN [A-Z0-9 ]+-----(?s:.*?)(?:-----END [A-Z0-9 ]+-----|\z)",
+            ),
+            "[redacted]".to_string(),
+        ),
+        // URL userinfo: everything up to the last `@` of the authority.
+        (
+            Regexp::must_compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#]+@"),
+            "${1}[redacted]@".to_string(),
+        ),
+        // A JWT, with a short or empty signature too.
+        (
+            start(r"eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?"),
+            keep.clone(),
+        ),
+        // AWS key ids, GitHub tokens, Slack tokens, Stripe keys, sk- keys (OpenAI, Anthropic)
+        // and Google API keys.
+        (
+            start(
+                r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox(?:e\.xox)?[a-z]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}",
+            ),
+            keep,
+        ),
+        // `Bearer <16 or more token characters>`.
+        (
+            Regexp::must_compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+            "${1}[redacted]".to_string(),
+        ),
+    ]
+});
+
+/// `security.RedactSecrets` (graphify 0.9.126, #4566 and #4647): credentials in `s` (URL
+/// userinfo, GitHub, AWS, Slack, Stripe, OpenAI, Anthropic and Google keys, JWTs, PEM blocks,
+/// Bearer tokens) replaced with `[redacted]`. 40-hex SHAs and UUIDs are left alone.
+pub fn redact_secrets(s: &str) -> String {
+    let mut out = s.to_string();
+    for (re, repl) in SECRET_PATTERNS.iter() {
+        out = re.replace_all_string(&out, repl);
+    }
+    out
+}

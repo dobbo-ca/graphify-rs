@@ -17,7 +17,7 @@
 //! - `test_js_rationale_label_never_ends_with_bare_period_when_truncated`,
 //!   `test_secret_not_left_as_prefix_when_label_truncates`: true for Go only because the 80-rune
 //!   cut happens to land elsewhere (`th` of "the"; `gh` of "ghp_"); Go has no such rule.
-//! - `test_comment_secret_redacted_from_rationale_label`,
+//! - (ported as D-108 tests) `test_comment_secret_redacted_from_rationale_label`,
 //!   `test_docstring_secret_redacted_from_rationale_label`,
 //!   `test_secret_absent_from_persisted_graph_json`: Go does not redact rationale labels (its
 //!   only `[redacted]` is terraform attribute values, `terraform.go:199`).
@@ -440,5 +440,52 @@ export function build(): void {}
     assert_eq!(
         rationale(&r),
         ["NOTE: must run before compile() or the linker will fail"]
+    );
+}
+
+// ── D-108: credentials redacted from rationale labels ─────────────────────────
+
+#[test]
+fn test_docstring_and_comment_secrets_redacted_from_rationale_label_d108() {
+    let r = py(r#"
+def f():
+    """Connect with postgres://admin:hunter2@db.example.com/x and token ghp_abcdefghijklmnopqrstuvwxyz0123456789"""
+    pass
+
+# NOTE: token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456 here
+def g():
+    pass
+"#);
+    let labels = rationale(&r);
+    assert!(any_contains(&labels, "[redacted]"), "{labels:?}");
+    for secret in ["hunter2", "ghp_"] {
+        assert!(!any_contains(&labels, secret), "{labels:?}");
+    }
+}
+
+#[test]
+fn test_secret_redacted_before_the_80_rune_cut_d108() {
+    // The token straddles rune 80: cutting first would leave a prefix of it.
+    let src = format!(
+        "def f():\n    \"\"\"{} ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456\"\"\"\n    pass\n",
+        "x".repeat(70)
+    );
+    let r = py(&src);
+    let labels = rationale(&r);
+    assert!(!any_contains(&labels, "ghp"), "{labels:?}");
+    assert!(!any_contains(&labels, "ABCD"), "{labels:?}");
+}
+
+#[test]
+fn test_sha_survives_rationale_label_d108() {
+    let r = py(r#"
+def f():
+    """fixed in 3f2a9c1d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c"""
+    pass
+"#);
+    let labels = rationale(&r);
+    assert!(
+        any_contains(&labels, "3f2a9c1d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c"),
+        "{labels:?}"
     );
 }

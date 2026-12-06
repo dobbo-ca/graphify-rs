@@ -175,3 +175,80 @@ fn ip_blocklist() {
         );
     }
 }
+
+// ── redact_secrets (D-108, graphify 0.9.126 #4566/#4647) ──────────────────────
+
+#[test]
+fn redact_secrets_each_shape() {
+    use crate::security::redact_secrets;
+    let cases: [(&str, &str); 24] = [
+        (
+            "https://admin:hunter2@example.com/x",
+            "https://[redacted]@example.com/x",
+        ),
+        ("postgres://u:p@ss@db/x", "postgres://[redacted]@db/x"),
+        (
+            "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456 end",
+            "token [redacted] end",
+        ),
+        ("gho_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456", "[redacted]"),
+        ("ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456", "[redacted]"),
+        (
+            "MY_ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456",
+            "MY_[redacted]",
+        ),
+        (
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+            "[redacted]",
+        ),
+        ("key AKIAIOSFODNN7EXAMPLE here", "key [redacted] here"),
+        ("ASIAIOSFODNN7EXAMPLE", "[redacted]"),
+        (concat!("xo", "xb-123456789012-abcdefghijkl"), "[redacted]"),
+        (concat!("xo", "xp-123456789012-abcdefghijkl"), "[redacted]"),
+        (concat!("xo", "xe-1-abcdefghijklmnop"), "[redacted]"),
+        (concat!("xo", "xe.xoxp-1-abcdefghijklmnop"), "[redacted]"),
+        ("sk_live_abcdefghij1234567890", "[redacted]"),
+        ("sk_test_abcdefghij1234567890", "[redacted]"),
+        ("sk-abcdefghijklmnopqrstuvwxyz", "[redacted]"),
+        (
+            "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "[redacted]",
+        ),
+        ("AIzaSyA-abcdefghijklmnopqrstuvwxyz01234", "[redacted]"),
+        (
+            "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc_def-123 x",
+            "jwt [redacted] x",
+        ),
+        ("short eyJhbGci.eyJzdWIi. x", "short [redacted] x"),
+        (
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789",
+            "Authorization: Bearer [redacted]",
+        ),
+        ("bearer abcdefghijklmnop", "bearer [redacted]"),
+        (
+            "a -----BEGIN RSA PRIVATE KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY----- b",
+            "a [redacted] b",
+        ),
+        ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg", "[redacted]"),
+    ];
+    for (input, want) in cases {
+        assert_eq!(redact_secrets(input), want, "redact_secrets({input:?})");
+    }
+}
+
+#[test]
+fn redact_secrets_keeps_benign_text() {
+    use crate::security::redact_secrets;
+    for s in [
+        "commit 3f2a9c1d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c fixed it",
+        "id 123e4567-e89b-12d3-a456-426614174000",
+        "https://example.com/a/b?x=1#frag",
+        "mail me at bob@example.com",
+        "Bearer short",
+        "the bearer of bad news",
+        "ghp_short and sk-short and AKIA123",
+        "chunked processing because the dataset exceeds RAM",
+    ] {
+        assert_eq!(redact_secrets(s), s);
+    }
+}

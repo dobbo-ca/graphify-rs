@@ -464,8 +464,10 @@ pub(crate) fn base_type_name(text: &str) -> String {
     trim_space(text).to_string()
 }
 
-/// Go `rationaleLabel`: the first 80 runes, line breaks made spaces, trimmed.
+/// Go `rationaleLabel`: secrets redacted (D-108), then the first 80 runes, line breaks made
+/// spaces, trimmed.
 pub(crate) fn rationale_label(text: &str) -> String {
+    let text = crate::security::redact_secrets(text);
     let text: String = text.chars().take(80).collect();
     // Go: "\r\n", then "\r", then "\n", each made one space.
     let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
