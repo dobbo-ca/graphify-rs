@@ -278,6 +278,9 @@ fn callers_ambiguous_exits_3_and_lists_candidates() {
 
 #[test]
 fn callers_rg_agrees_when_the_graph_covers_every_call_line() {
+    if !common::rg_usable("callers_rg_agrees_when_the_graph_covers_every_call_line") {
+        return;
+    }
     let r = go(&fixture(), &["callers", "gamma"]);
     assert!(r.stdout.contains("rg agrees"), "{}", r.stdout);
     assert!(!r.stdout.contains("no edge for"), "{}", r.stdout);
@@ -285,6 +288,9 @@ fn callers_rg_agrees_when_the_graph_covers_every_call_line() {
 
 #[test]
 fn callers_rg_flags_a_call_line_the_graph_has_no_edge_for() {
+    if !common::rg_usable("callers_rg_flags_a_call_line_the_graph_has_no_edge_for") {
+        return;
+    }
     let r = go(&fixture(), &["callers", "beta"]);
     assert_eq!(r.code, Some(0));
     assert!(r.stdout.contains("app.py:6  alpha()"), "{}", r.stdout);
@@ -303,6 +309,11 @@ fn callers_rg_flags_a_call_line_the_graph_has_no_edge_for() {
 
 #[test]
 fn callers_rg_check_ignores_comments_other_languages_and_other_targets_edges() {
+    if !common::rg_usable(
+        "callers_rg_check_ignores_comments_other_languages_and_other_targets_edges",
+    ) {
+        return;
+    }
     // helper.py:4 stays the one real miss; every line below is noise upstream reports.
     let d = fixture();
     d.write("notes.js", "beta();\n");

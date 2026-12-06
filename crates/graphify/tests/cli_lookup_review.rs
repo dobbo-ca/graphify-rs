@@ -52,6 +52,9 @@ fn misses(r: &Run) -> &str {
 
 #[test]
 fn a_line_with_an_edge_to_another_callee_is_still_a_miss() {
+    if !common::rg_usable("a_line_with_an_edge_to_another_callee_is_still_a_miss") {
+        return;
+    }
     // Finding 1: the only edge on the line goes to `local`, not to `helper`.
     let d = project(
         &[(
@@ -76,6 +79,9 @@ fn a_line_with_an_edge_to_another_callee_is_still_a_miss() {
 
 #[test]
 fn a_chained_call_whose_only_edge_is_the_constructor_is_a_miss() {
+    if !common::rg_usable("a_chained_call_whose_only_edge_is_the_constructor_is_a_miss") {
+        return;
+    }
     let d = project(
         &[(
             "app.py",
@@ -97,6 +103,9 @@ fn a_chained_call_whose_only_edge_is_the_constructor_is_a_miss() {
 
 #[test]
 fn a_func_literal_before_the_call_does_not_make_the_line_a_definition() {
+    if !common::rg_usable("a_func_literal_before_the_call_does_not_make_the_line_a_definition") {
+        return;
+    }
     // Finding 2.
     let d = project(
         &[
@@ -166,6 +175,9 @@ fn importers_finds_a_package_by_path_and_a_file_without_its_extension() {
 
 #[test]
 fn a_line_starting_with_a_deref_is_not_a_comment() {
+    if !common::rg_usable("a_line_starting_with_a_deref_is_not_a_comment") {
+        return;
+    }
     // Finding 4.
     let d = project(
         &[(
@@ -182,6 +194,9 @@ fn a_line_starting_with_a_deref_is_not_a_comment() {
 
 #[test]
 fn a_dollar_name_is_searched_literally() {
+    if !common::rg_usable("a_dollar_name_is_searched_literally") {
+        return;
+    }
     // Finding 5.
     let d = project(
         &[(
@@ -199,6 +214,9 @@ fn a_dollar_name_is_searched_literally() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_file_does_not_hide_the_hits_or_blame_a_missing_rg() {
+    if !common::rg_usable("an_unreadable_file_does_not_hide_the_hits_or_blame_a_missing_rg") {
+        return;
+    }
     // Finding 6.
     use std::os::unix::fs::PermissionsExt;
     let d = project(
@@ -269,4 +287,74 @@ fn an_owner_is_found_through_case_of_defines_and_contains() {
             .contains("shapes.ts:5")
     );
     assert_eq!(go(&d, &["def", "Counter.Red"]).code, Some(4));
+}
+
+#[test]
+fn c_header_and_java_declarations_are_not_missed_calls() {
+    // Round 2, finding 3.
+    if !common::rg_usable("c_header_and_java_declarations_are_not_missed_calls") {
+        return;
+    }
+    let d = project(
+        &[
+            (
+                "w.hpp",
+                "class Widget {\npublic:\n    void reset();\n    int count() const;\n};\n\nint helper(int x);\n",
+            ),
+            (
+                "w.cpp",
+                "#include \"w.hpp\"\nint helper(int x) { return x; }\nint Widget::count() const { return helper(1); }\nvoid Widget::reset() { count(); }\n",
+            ),
+            (
+                "Svc.java",
+                "class Svc {\n    public void work(int n) { }\n    public void work(String s) { }\n    void run() { work(1); }\n}\n",
+            ),
+        ],
+        &[
+            node("helper", "helper()", "w.cpp", "L2"),
+            node("count", "Widget.count()", "w.cpp", "L3"),
+            node("widget", "Widget", "w.hpp", "L1"),
+            node("reset", "Widget.reset()", "w.cpp", "L4"),
+            node("work", "Svc.work()", "Svc.java", "L2"),
+            node("run", "Svc.run()", "Svc.java", "L4"),
+        ],
+        &[
+            call("count", "helper", "w.cpp", "L3"),
+            call("reset", "count", "w.cpp", "L4"),
+            call("run", "work", "Svc.java", "L4"),
+        ],
+    );
+    for name in ["helper", "Widget.count", "Svc.work"] {
+        let r = go(&d, &["callers", name]);
+        assert!(r.stdout.contains("rg agrees"), "{name}: {}", r.stdout);
+    }
+    // a real miss in a header body still shows, and `return f(...)` is not a declaration
+    d.write(
+        "w.hpp",
+        "int helper(int x);\ninline int g() { return helper(2); }\n",
+    );
+    let r = go(&d, &["callers", "helper"]);
+    assert!(misses(&r).contains("w.hpp:2"), "{}", r.stdout);
+    assert!(!misses(&r).contains("w.hpp:1"), "{}", r.stdout);
+}
+
+#[test]
+fn a_markdown_heading_is_not_an_owner() {
+    // Round 2, finding 4.
+    let d = project(
+        &[("app.py", "class Widget:\n    def run(self):\n        pass\n"), ("README.md", "# Widget\n\n## run\n")],
+        &[
+            node("widget", "Widget", "app.py", "L1"),
+            node("run", ".run()", "app.py", "L2"),
+            r#"{"id":"h1","label":"Widget","file_type":"heading","source_file":"README.md","source_location":"L1"}"#.to_string(),
+            r#"{"id":"h2","label":"run","file_type":"heading","source_file":"README.md","source_location":"L3"}"#.to_string(),
+        ],
+        &[
+            rel("widget", "run", "method", "app.py", "L2"),
+            rel("h1", "h2", "contains", "README.md", "L3"),
+        ],
+    );
+    let r = go(&d, &["def", "Widget.run"]);
+    assert_eq!(r.stdout.lines().count(), 1, "{}", r.stdout);
+    assert!(r.stdout.starts_with("app.py:2"), "{}", r.stdout);
 }

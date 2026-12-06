@@ -147,3 +147,16 @@ pub const COMMIT: [&str; 8] = [
 pub fn s(p: &Path) -> &str {
     p.to_str().expect("UTF-8 path")
 }
+
+/// Whether `rg` can run from here. The `callers` cross-check tests need it; without it (no
+/// ripgrep installed, or an aarch64 test process under qemu-user in CI) they skip with a message.
+pub fn rg_usable(test: &str) -> bool {
+    let ok = Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("SKIP {test}: ripgrep is not usable here");
+    }
+    ok
+}

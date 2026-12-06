@@ -7,8 +7,8 @@
 //!
 //! Two upstream flaws are fixed. `FILE:NAME` matches the full relative path, not the basename
 //! (`a/x.py:f` no longer finds `b/x.py:f`). The `callers` rg cross-check reports only call
-//! syntax in the target's language family, and skips comments, definition lines and lines the
-//! graph already resolves to some call edge.
+//! syntax in the target's language family, and skips comments, declarations and definitions,
+//! and lines whose graph call edge targets a node of the same name.
 
 // These commands have no graphify-go twin, so Go's string semantics (the R7 bans on `trim`,
 // `to_lowercase` and friends) buy no parity here.
@@ -272,7 +272,11 @@ fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
                 "method" | "case_of" | "defines" | "contains"
             )
         }) {
-            if let Some(c) = v.by_id.get(l.source.as_str()).filter(|c| !is_file_node(c)) {
+            if let Some(c) = v.by_id.get(l.source.as_str()).filter(|c| {
+                !is_file_node(c)
+                    && c.file_type != "heading"
+                    && !NON_SYMBOL.contains(&c.file_type.as_str())
+            }) {
                 class_of
                     .entry(l.target.as_str())
                     .or_insert(symbol(&c.label));
@@ -752,6 +756,32 @@ const DEF_KEYWORDS: [&str; 9] = [
     "def", "func", "fn", "function", "fun", "sub", "proc", "defn", "class",
 ];
 
+/// Words that stand before a call, not before a declaration.
+const CALL_KEYWORDS: [&str; 22] = [
+    "return",
+    "throw",
+    "new",
+    "else",
+    "case",
+    "do",
+    "delete",
+    "sizeof",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "typeof",
+    "await",
+    "yield",
+    "assert",
+    "in",
+    "is",
+    "as",
+    "not",
+    "and",
+    "or",
+    "goto",
+];
+
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
@@ -806,6 +836,11 @@ fn rg_misses(
         return None;
     }
     let hash_comment = fam.is_some_and(|f| f.1);
+    // C, C++, Java and C# declare `int f(int x);` with a type before the name.
+    let typed = matches!(
+        ext,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "java" | "cs"
+    );
     // A line the graph resolved to a call edge into some node of this name belongs to that
     // callee already (a same-named method elsewhere); a line whose edges go to other names
     // may still hold a call to this one. A node of this name defines on its own line.
@@ -842,7 +877,7 @@ fn rg_misses(
         if graph_sites.contains(&(file.to_string(), line))
             || known.contains(&(file, line))
             || is_comment(text, hash_comment)
-            || is_definition(text, name)
+            || is_definition(text, name, typed)
         {
             continue;
         }
@@ -864,7 +899,7 @@ fn is_comment(text: &str, hash: bool) -> bool {
 /// `name(` is a declaration when a definition keyword stands right before it, past a Go
 /// receiver: `def f(`, `pub fn f(`, `func (r T) f(`. A keyword earlier on the line (`go func() {
 /// f() }()`, `xs.map(function (x) { return f(x) })`) leaves it a call.
-fn is_definition(text: &str, name: &str) -> bool {
+fn is_definition(text: &str, name: &str, typed: bool) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(name) {
         let at = from + i;
@@ -872,7 +907,8 @@ fn is_definition(text: &str, name: &str) -> bool {
         let bounded = !before.chars().next_back().is_some_and(is_ident);
         if bounded && after.trim_start().starts_with('(') {
             let mut p = before.trim_end();
-            if p.ends_with(')') {
+            let receiver = p.ends_with(')');
+            if receiver {
                 // a receiver group: back to its opening parenthesis
                 let mut depth = 0;
                 for (k, c) in p.char_indices().rev() {
@@ -890,7 +926,10 @@ fn is_definition(text: &str, name: &str) -> bool {
                 }
             }
             let last = p.rsplit(|c: char| !is_ident(c)).next().unwrap_or("");
-            return DEF_KEYWORDS.contains(&last);
+            // `int f(`: a type right before the name, unless it is a keyword that starts a call.
+            let typed_decl =
+                typed && !receiver && !last.is_empty() && !CALL_KEYWORDS.contains(&last);
+            return DEF_KEYWORDS.contains(&last) || typed_decl;
         }
         from = at + name.len();
     }
