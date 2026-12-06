@@ -477,6 +477,13 @@ impl Ex<'_> {
             }
             let mid = self.cs_member(&type_id, &name, &mname, &format!("{mname}()"), m);
             self.decls[di].methods.push(mname.clone());
+            let mtps = cs_type_params(m, &tps, src);
+            // D-102: `static R M(this X x, ...)` extends X; the `@id/X` code tells the resolver.
+            if let Some(x) = cs_this_type(m, &mtps, src) {
+                let entry = self.decls[di].entry;
+                let (low, max) = cs_ext_shape(m, src);
+                self.b.res.cs_types[entry].push_str(&format!(" @{mid}/{x}/{low}/{max}"));
+            }
             // Register under the bare method name so `x.Method()` call sites resolve.
             self.b.res.defs.push(Def {
                 id: mid.clone(),
@@ -485,7 +492,6 @@ impl Ex<'_> {
                 ..Def::default()
             });
             cs_signature(&mut self.b, &mid, m, &skip, src);
-            let mtps = cs_type_params(m, &tps, src);
             self.cs_calls(m, &mid, &fields, &mtps);
         }
     }
@@ -588,7 +594,11 @@ impl Ex<'_> {
             };
             let code = cs_recv(recv, c.start_byte(), &mut type_at, src);
             if !code.is_empty() {
-                b.call_recv(caller_id, &callee, &code, line(c));
+                // D-102: the argument count, for the extension arity check.
+                let argc = c
+                    .child_by_field_name("arguments")
+                    .map_or(0, |a| named(a).filter(|k| k.kind() == "argument").count());
+                b.call_recv(caller_id, &callee, &format!("{code}\u{1}{argc}"), line(c));
             }
             true
         };
@@ -1646,6 +1656,44 @@ fn cs_type_args(b: &mut Builder, id: &str, t: Node<'_>, skip: &HashSet<String>, 
     }
 }
 
+/// D-102: the name of the type an extension method `m` extends: the type of its first parameter
+/// when that has `this` (a type parameter extends nothing nameable).
+fn cs_this_type(m: Node<'_>, tps: &HashSet<String>, src: &[u8]) -> Option<String> {
+    let p = named(m.child_by_field_name("parameters")?).find(|p| p.kind() == "parameter")?;
+    if !kids(p).any(|k| node_text(k, src) == "this") {
+        return None;
+    }
+    let (tail, _, _) = cs_read_type_name(p.child_by_field_name("type"), src);
+    (!tail.is_empty() && !tps.contains(&tail)).then_some(tail)
+}
+
+/// D-102: the argument counts `x.M(rest)` of the extension method `m` accepts, as (fewest, most;
+/// `-` for `params`): upstream's `min_arity` and `arity - 1`.
+fn cs_ext_shape(m: Node<'_>, src: &[u8]) -> (usize, String) {
+    let Some(ps) = m.child_by_field_name("parameters") else {
+        return (0, "0".to_string());
+    };
+    let (mut arity, mut required, mut variadic) = (0usize, 0usize, false);
+    for p in kids(ps) {
+        if p.kind() == "params" {
+            variadic = true;
+        } else if p.kind() == "parameter" {
+            arity += 1;
+            if kids(p).any(|k| k.kind() == "params" || node_text(k, src) == "params") {
+                variadic = true;
+            } else if !kids(p).any(|k| k.kind() == "=") {
+                required += 1;
+            }
+        }
+    }
+    let max = if variadic {
+        "-".to_string()
+    } else {
+        (arity - 1).to_string()
+    };
+    (required.saturating_sub(1), max)
+}
+
 /// Go `csParams`: the type of each parameter of the parameter_list `ps`.
 fn cs_params(b: &mut Builder, id: &str, ps: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
     for p in named(ps) {
@@ -2102,3 +2150,7 @@ mod upstream_csharp_extension_tests;
 #[cfg(test)]
 #[path = "tests/csharp_preproc_bodies.rs"]
 mod csharp_preproc_bodies_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_ext_methods.rs"]
+mod csharp_ext_methods_tests;

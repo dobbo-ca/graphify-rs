@@ -636,6 +636,19 @@ fn test_static_form_is_never_rebound_to_the_extension() {
     assert!(!bound(&b, "// B1", "E.cs", "// D2"));
 }
 
+/// The arity filter: `Log(this W)`, `Log(this W, int)`, `Opt(this W, int, int = 0)` and
+/// `Many(this W, params object[])` bind the calls their argument count fits, and `Opt()` and
+/// `Log(1, 2)` bind nothing.
+#[test]
+fn test_extension_binds_by_argument_count() {
+    let b = graph_bindings(fixture("arity"));
+    for m in ["// E1", "// E2", "// E3", "// E4", "// E5", "// E6"] {
+        assert!(binds_call(&b, m), "{m}");
+    }
+    assert!(!binds_call(&b, "// F1"));
+    assert!(!binds_call(&b, "// F2"));
+}
+
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B20
 #[test]
 fn test_ambiguity_binds_nothing() {
