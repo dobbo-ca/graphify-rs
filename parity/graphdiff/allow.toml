@@ -203,3 +203,24 @@ op = "add"
 kind = "edge"
 relation = "defines"
 source_file = "*.astro"
+
+# D-020: Rust const, static and associated const items are nodes (graphify-rs-0td.48).
+[[rule]]
+id = "D-020"
+op = "add"
+kind = "node"
+source_file = "*.rs"
+
+[[rule]]
+id = "D-020"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.rs"
+
+[[rule]]
+id = "D-020"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.rs"

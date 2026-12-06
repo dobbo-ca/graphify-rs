@@ -1850,3 +1850,103 @@ fn smoke_extract_rust_sources() {
         );
     }
 }
+
+// ---- graphify-rs-0td.48: const and static items ----
+// Upstream 0.9.127 `extractors/rust.py:880-910` (`static_item` / `const_item`). Upstream labels an
+// impl member `.NAME`; here an impl member is `Type.NAME`, as the methods are.
+
+const CONSTS_SRC: &str = "const MAX_TILES_CONST: usize = 4;\n\
+    static GLOBAL_CACHE_VAR: Option<u8> = None;\n\
+    pub static GREETING_STATIC: &str = \"hi\";\n\
+    const _: () = ();\n\
+    pub struct Cache;\n\
+    static SHARED: Cache = Cache;\n\
+    pub trait Store {\n    const KIND: &'static str;\n    fn id(&self) -> u32;\n}\n\
+    pub struct Mem;\n\
+    impl Mem {\n    pub const LIMIT: usize = 10;\n}\n\
+    impl Store for Mem {\n    const KIND: &'static str = \"mem\";\n    fn id(&self) -> u32 { 1 }\n}\n\
+    mod inner {\n    pub const DEEP: u8 = 1;\n}\n";
+
+#[test]
+fn test_rust_const_and_static_items_are_nodes() {
+    let ext = run(&[("lib.rs", CONSTS_SRC)]);
+    for (owner, name) in [
+        ("lib.rs", "MAX_TILES_CONST"),
+        ("lib.rs", "GLOBAL_CACHE_VAR"),
+        ("lib.rs", "GREETING_STATIC"),
+        ("lib.rs", "SHARED"),
+        ("lib.rs", "DEEP"),
+        ("Mem", "Mem.LIMIT"),
+        ("Mem", "Mem.KIND"),
+        ("Store", "Store.KIND"),
+    ] {
+        assert!(
+            has_edge(&ext, owner, "contains", name),
+            "missing {owner} contains {name}"
+        );
+    }
+    assert!(!label_set(&ext).contains("_"), "const _ is anonymous");
+    // pins upstream: the type of a const or static is referenced.
+    assert!(has_edge(&ext, "SHARED", "references", "Cache"));
+}
+
+#[test]
+fn test_rust_const_is_not_a_call_target() {
+    let ext = run(&[(
+        "lib.rs",
+        "const LIMIT: usize = 1;\npub fn go() -> usize { limit() + LIMIT }\nfn limit() -> usize { 2 }\n",
+    )]);
+    assert!(has_edge(&ext, "go()", "calls", "limit()"));
+    assert!(!has_edge(&ext, "go()", "calls", "LIMIT"));
+}
+
+#[test]
+fn test_rust_const_and_fn_that_fold_to_one_id_stay_two_nodes() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub const SIZE: usize = 1;\npub fn size() -> usize { SIZE }\n\
+         pub struct Mem;\nimpl Mem {\n    pub const MAX: usize = 1;\n    pub fn max(&self) -> usize { Self::MAX }\n}\n",
+    )]);
+    let labels = label_set(&ext);
+    for want in ["SIZE", "size()", "Mem.MAX", "Mem.max()"] {
+        assert!(labels.contains(want), "missing {want}");
+    }
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    assert!(has_edge(&ext, "lib.rs", "contains", "SIZE"));
+    assert!(has_edge(&ext, "lib.rs", "contains", "size()"));
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.MAX"));
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.max()"));
+}
+
+// Round 2 of the review of #185: a Rust const must not join the type counts of the Java chained
+// call index and the C# unique-name fallback (a `DB` const hid `DB.close()` and `DB.Close()`).
+
+#[test]
+fn test_rust_const_does_not_hide_a_java_type_from_a_chained_call() {
+    let ext = run(&[
+        ("p/DB.java", "package p; public class DB { public void close() {} }\n"),
+        (
+            "p/U.java",
+            "package p; public class U { public DB open() { return new DB(); } public void m() { open().close(); } }\n",
+        ),
+        ("config.rs", "pub const DB: &str = \"postgres://\";\n"),
+    ]);
+    assert!(has_edge(&ext, "U.m()", "calls", "DB.close()"));
+}
+
+#[test]
+fn test_rust_const_does_not_hide_a_csharp_type_from_the_name_fallback() {
+    let ext = run(&[
+        (
+            "A.cs",
+            "namespace A { public class DB { public void Close() {} } }\n",
+        ),
+        (
+            "V.cs",
+            "namespace C { public class V { void M(A.DB s) { s.Close(); } } }\n",
+        ),
+        ("config.rs", "pub const DB: &str = \"postgres://\";\n"),
+    ]);
+    assert!(has_edge(&ext, "V.M()", "calls", "DB.Close()"));
+}
