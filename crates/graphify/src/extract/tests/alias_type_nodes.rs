@@ -34,7 +34,7 @@ fn go_alias_is_a_node_and_reexport_is_not() {
             ("go.mod", "module ex\ngo 1.22\n"),
             (
                 "pkg/a.go",
-                "package pkg\n\nimport \"strings\"\n\ntype Real struct{ N int }\n\ntype Alias = Real\n\ntype Builder = strings.Builder\n",
+                "package pkg\n\nimport \"strings\"\n\ntype Real struct{ N int }\n\ntype Alias = Real\n\ntype Builder = strings.Builder\n\ntype Field = strings.Field[int]\n",
             ),
             (
                 "pkg/b.go",
@@ -46,7 +46,7 @@ fn go_alias_is_a_node_and_reexport_is_not() {
             ["pkg/b.go:Holder", "references", "pkg/a.go:Alias"],
             ["pkg/b.go:Use()", "references", "pkg/a.go:Alias"],
         ],
-        &[["pkg/a.go", "Builder"]],
+        &[["pkg/a.go", "Builder"], ["pkg/a.go", "Field"]],
     );
 }
 
@@ -60,7 +60,7 @@ fn kotlin_typealias_is_a_node() {
         &[["A.kt", "Alias"]],
         &[
             ["A.kt:Holder", "references", "A.kt:Alias"],
-            ["A.kt:.use()", "references", "A.kt:Alias"],
+            ["A.kt:Holder.use()", "references", "A.kt:Alias"],
         ],
         &[],
     );

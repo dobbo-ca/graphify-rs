@@ -197,6 +197,11 @@ impl Builder {
                 // the right-hand side is not walked.
                 let name = field_text(c, "name", src);
                 let reexport = c.child_by_field_name("type").is_some_and(|t| {
+                    let t = if t.kind() == "generic_type" {
+                        t.child_by_field_name("type").unwrap_or(t)
+                    } else {
+                        t
+                    };
                     t.kind() == "qualified_type" && field_text(t, "name", src) == name
                 });
                 if !name.is_empty() && !reexport {
