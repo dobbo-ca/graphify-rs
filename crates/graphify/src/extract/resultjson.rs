@@ -154,6 +154,7 @@ impl Result {
             (r#","JavaRets":"#, &self.java_rets),
             (r#","CsTypes":"#, &self.cs_types),
             (r#","GoTyped":"#, &self.go_typed),
+            (r#","CppTypes":"#, &self.cpp_types),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());
