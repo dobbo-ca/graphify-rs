@@ -622,3 +622,152 @@ fn same_named_nested_enums_have_their_own_members() {
         assert_eq!(owner.len(), 1, "{edges:?}");
     }
 }
+
+// graphify-rs-a9n.19 (beyond upstream): namespace and file scope variables are nodes.
+#[test]
+fn file_and_namespace_scope_variables_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "g.cpp",
+        "constexpr int MAX_TILES_CONST = 8;\nint globalCacheVar;\nextern int shared_count;\nstatic const char* kName = \"x\";\nconst int table[3] = {1, 2, 3};\nint add(int a, int b);\nnamespace gfx {\ninline constexpr double kPi = 3.14;\nint ns_counter = 0;\n}\nvoid f() {\n  int local_var = 1;\n}\n",
+    )]);
+    for v in [
+        "MAX_TILES_CONST",
+        "globalCacheVar",
+        "shared_count",
+        "kName",
+        "table",
+        "kPi",
+        "ns_counter",
+    ] {
+        assert!(nodes.contains(v), "missing variable node {v}: {nodes:?}");
+        assert!(
+            has(&edges, "g.cpp", "contains", v),
+            "{v} not in file: {edges:?}"
+        );
+    }
+    // A prototype and a local are not variables.
+    assert!(
+        !nodes.contains("add") && !nodes.contains("local_var"),
+        "{nodes:?}"
+    );
+}
+
+#[test]
+fn global_variable_and_function_with_one_normalised_id_stay_separate() {
+    let (nodes, edges) = graph(&[("v.cpp", "int count_;\nint count() { return 0; }\n")]);
+    assert!(
+        nodes.contains("count_") && nodes.contains("count()"),
+        "{nodes:?}"
+    );
+    assert!(has(&edges, "v.cpp", "contains", "count_"), "{edges:?}");
+    assert!(has(&edges, "v.cpp", "contains", "count()"), "{edges:?}");
+}
+
+// Review of #215: a variable never takes the id of a function, method or type, whichever comes
+// first, and several variables with one normalised id stay separate.
+#[test]
+fn variable_never_takes_a_later_function_method_or_type_id() {
+    let (nodes, edges) = graph(&[
+        (
+            "env.h",
+            "class Env { public: std::string var(const char* k); };\n",
+        ),
+        (
+            "env.cpp",
+            "static Env* env = nullptr;\nstd::string Env::var(const char* k) { return k; }\nstd::string home() { return env->var(\"HOME\"); }\nint flags = 0;\nbool flags_var() { return true; }\nbool check() { return flags_var(); }\n",
+        ),
+        (
+            "shapes.hpp",
+            "extern int expr;\nextern int box;\nextern int point;\nclass Expr { public: virtual int var() const = 0; };\nstruct Box { int var() { return 1; } int other(); };\nstruct Point_var { int x; };\n",
+        ),
+    ]);
+    for n in [
+        "Env.var()",
+        "flags_var()",
+        "Expr.var()",
+        "Box.var()",
+        "Point_var",
+        "env",
+        "flags",
+        "expr",
+        "box",
+        "point",
+    ] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(has(&edges, "check()", "calls", "flags_var()"), "{edges:?}");
+    assert!(!has(&edges, "check()", "calls", "flags"), "{edges:?}");
+    assert!(has(&edges, "home()", "calls", "Env.var()"), "{edges:?}");
+    assert!(!has(&edges, "home()", "calls", "env"), "{edges:?}");
+    assert!(has(&edges, "Expr", "contains", "Expr.var()"), "{edges:?}");
+    assert!(has(&edges, "Point_var", "defines", "x"), "{edges:?}");
+    assert!(!has(&edges, "point", "defines", "x"), "{edges:?}");
+}
+
+#[test]
+fn variable_after_a_function_with_its_step_aside_id_keeps_its_node() {
+    let (nodes, _) = graph(&[(
+        "late.cpp",
+        "int count_var() { return 0; }\nint count = 0;\nstruct Opt { int var(); };\nOpt opt;\nint count_var_2() { return 1; }\nint count_var2 = 0;\n",
+    )]);
+    for n in ["count", "opt", "count_var()", "Opt.var()", "count_var2"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+}
+
+#[test]
+fn namespace_variables_are_scoped_and_structured_bindings_have_every_name() {
+    let (nodes, _) = raw(&[(
+        "ns.cpp",
+        "namespace a { int x; }\nnamespace b { int x; }\nnamespace c::d { int y; }\nauto [ba, bb] = f();\nvoid (*signal_like(int))(int);\nvoid (*cb)(int) = nullptr;\n",
+    )]);
+    assert_eq!(ids_of(&nodes, "x").len(), 2, "{nodes:?}");
+    for l in ["y", "ba", "bb", "cb"] {
+        assert_eq!(ids_of(&nodes, l).len(), 1, "{l}: {nodes:?}");
+    }
+    assert!(ids_of(&nodes, "signal_like").is_empty(), "{nodes:?}");
+}
+
+// Review of #215: a variable steps aside from a data member and from a base-class stub.
+#[test]
+fn a_variable_never_takes_a_field_or_a_stub_id() {
+    let (nodes, edges) = raw(&[
+        (
+            "fld.hpp",
+            "extern int box2;\nstruct Box2 { Box2(); int var; int other(); };\nstruct Cfg { int var_; };\nCfg cfg;\n",
+        ),
+        (
+            "stub.cpp",
+            "int handler = 0;\nclass Widget : public Handler_var { public: int run() { return 1; } };\n",
+        ),
+    ]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    // The fields keep their plain ids; the variables take the `_var_2` step.
+    assert_eq!(ids_of(&nodes, "var"), ["fld_hpp_box2_var"], "{nodes:?}");
+    assert_eq!(ids_of(&nodes, "var_"), ["fld_hpp_cfg_var"], "{nodes:?}");
+    for var in ["box2", "cfg"] {
+        assert!(
+            ids_of(&nodes, var)
+                .iter()
+                .all(|i| i.ends_with("_var_2") || i.ends_with("_var")),
+            "{nodes:?}"
+        );
+    }
+    for (field, owner, var) in [("var", "Box2", "box2"), ("var_", "Cfg", "cfg")] {
+        let f = ids_of(&nodes, field);
+        let o = ids_of(&nodes, owner);
+        assert!(
+            f.len() == 1 && has_edge(o[0], "defines", f[0]),
+            "{field}: {nodes:?} {edges:?}"
+        );
+        assert!(!ids_of(&nodes, var).contains(&f[0]), "{nodes:?}");
+    }
+    let stub = ids_of(&nodes, "Handler_var");
+    let widget = ids_of(&nodes, "Widget");
+    assert!(
+        stub.len() == 1 && has_edge(widget[0], "inherits", stub[0]),
+        "{nodes:?} {edges:?}"
+    );
+    assert_eq!(ids_of(&nodes, "handler").len(), 1, "{nodes:?}");
+}
