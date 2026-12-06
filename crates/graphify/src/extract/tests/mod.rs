@@ -10,6 +10,7 @@ mod extract;
 mod gaps;
 mod go_const_var;
 mod go_field_nodes;
+mod go_fields;
 mod go_iface;
 mod go_iota;
 mod gotargets;

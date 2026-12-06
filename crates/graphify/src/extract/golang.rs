@@ -17,6 +17,10 @@ static GO_TYPE_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `goCallKinds`, set by `register_kinds`.
 static GO_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
+/// Marks a receiver that is a field of the caller's receiver type: the marker, the field name,
+/// the marker and the receiver text as written.
+pub(crate) const GO_FIELD_RECV: char = '\x01';
+
 /// Go `goPredeclared` holds the predeclared types, which are no corpus symbols.
 static GO_PREDECLARED: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     super::python::set(&[
@@ -209,6 +213,18 @@ impl Builder {
                         // An unnamed field embeds its type (graphify-go-vi5.11) and
                         // references only that type's arguments.
                         if f.child_by_field_name("name").is_some() {
+                            let ft = go_field_type(f.child_by_field_name("type"), src, pkgs);
+                            if !ft.is_empty() && !skip.contains(ft.as_str()) {
+                                for k in 0..f.named_child_count() {
+                                    if let Some(fi) = f.named_child(k)
+                                        && fi.kind() == "field_identifier"
+                                    {
+                                        self.res
+                                            .go_fields
+                                            .push(format!("{name} {} {ft}", node_text(fi, src)));
+                                    }
+                                }
+                            }
                             self.go_refs(
                                 &id,
                                 f.child_by_field_name("type"),
@@ -593,6 +609,11 @@ impl Builder {
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut types: HashMap<String, String> = HashMap::new();
+        // The receiver's name is declared again outside the receiver list.
+        let mut rebound = false;
+        let recv_span = func
+            .child_by_field_name("receiver")
+            .map(|r| (r.start_byte(), r.end_byte()));
         let mask = *GO_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
             match c.kind() {
@@ -629,6 +650,12 @@ impl Builder {
                         if let Some(p) = c.named_child(i)
                             && p.kind() == "identifier"
                         {
+                            if node_text(p, src) == self_name
+                                && recv_span
+                                    .is_none_or(|(a, b)| p.start_byte() < a || p.start_byte() >= b)
+                            {
+                                rebound = true;
+                            }
                             bind_type(&mut types, &node_text(p, src), &typ);
                         }
                     }
@@ -645,6 +672,7 @@ impl Builder {
                             if let Some(v) = l.named_child(i)
                                 && v.kind() == "identifier"
                             {
+                                rebound |= node_text(v, src) == self_name;
                                 bind_type(&mut types, &node_text(v, src), "");
                             }
                         }
@@ -684,6 +712,7 @@ impl Builder {
                                 _ => {}
                             }
                         }
+                        rebound |= node_text(v, src) == self_name;
                         bind_type(&mut types, &node_text(v, src), &typ);
                     }
                 }
@@ -700,6 +729,16 @@ impl Builder {
             let mut typed = None;
             if recv == self_name {
                 recv = "self".to_string();
+            } else if let Some(field) = recv
+                .strip_prefix(self_name)
+                .and_then(|r| r.strip_prefix('.'))
+                .filter(|f| !self_name.is_empty() && !f.is_empty() && !f.contains(['.', '(', '[']))
+                // A range variable, a closure parameter or a local of the same name as the
+                // receiver is not the receiver.
+                .filter(|_| !rebound)
+            {
+                // `h.q.Get()`: the resolver types the field `q` of the receiver's type.
+                recv = format!("{GO_FIELD_RECV}{field}{GO_FIELD_RECV}{recv}");
             } else if let Some((q, t)) = types
                 .get(&recv)
                 .and_then(|t| t.split_once(GO_TYPED_RECV))
@@ -794,6 +833,44 @@ fn go_pkg_paths(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         });
     }
     out
+}
+
+/// The type of a struct field for the resolver: `T` for a plain, pointer or generic named type
+/// (`*T`, `T[K]`), `importpath.T` for a package-qualified one. A type parameter of the
+/// struct is no type of the corpus; the caller drops it.
+fn go_field_type(t: Option<Node<'_>>, src: &[u8], pkgs: &HashMap<String, String>) -> String {
+    let mut t = t;
+    if let Some(p) = t
+        && p.kind() == "pointer_type"
+    {
+        t = p.named_child(0);
+    }
+    if let Some(g) = t
+        && g.kind() == "generic_type"
+    {
+        t = g.child_by_field_name("type");
+    }
+    if let Some(q) = t
+        && q.kind() == "qualified_type"
+    {
+        let pkg = field_text(q, "package", src);
+        let name = field_text(q, "name", src);
+        // A qualifier no import gives (a package clause that is not the tail of the path) is
+        // unknown: it is never taken for an import path.
+        let Some(path) = pkgs.get(&pkg).filter(|p| !p.is_empty()) else {
+            return String::new();
+        };
+        return if name.is_empty() {
+            name
+        } else {
+            format!("{path}.{name}")
+        };
+    }
+    // With a dot import a bare type may be one of that package: unknown.
+    if pkgs.contains_key(".") {
+        return String::new();
+    }
+    go_type_name(t, src)
 }
 
 /// Go `goTypeName` returns the name of a plain or pointer named type, else "". A

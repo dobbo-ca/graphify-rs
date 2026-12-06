@@ -76,6 +76,20 @@ relation = "references"
 source_file = "*.md"
 
 [[rule]]
+id = "D-032"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.go"
+
+[[rule]]
+id = "D-032"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.go"
+
+[[rule]]
 id = "D-033"
 op = "add"
 kind = "node"
@@ -981,6 +995,7 @@ op = "add"
 kind = "edge"
 relation = "references"
 source_file = "*.astro"
+
 # D-073: TS class fields and constructor parameter properties are nodes with a `defines` edge
 # from the class (graphify-rs-a9n.13; beyond upstream, aligned with D-050 / 0gc.29). The node rule
 # cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.

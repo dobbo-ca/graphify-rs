@@ -215,6 +215,12 @@ pub fn resolve_parts(
             go_mods.insert(dir.clone(), m.clone());
         }
     }
+    // Go file -> the name in its `package` clause.
+    let go_pkg_of: HashMap<String, String> = results
+        .iter()
+        .filter(|r| !r.go_pkg.is_empty())
+        .map(|r| (r.file.clone(), r.go_pkg.clone()))
+        .collect();
     let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
     for f in files {
         // Importers never see a package's test files.
@@ -644,9 +650,26 @@ pub fn resolve_parts(
         }
     }
     let cpp = CppTypes::new(results);
+    // Go struct field types by package directory, struct and field.
+    let mut go_fields: HashMap<String, String> = HashMap::new();
+    for r in results {
+        for f in &r.go_fields {
+            let mut p = f.splitn(3, ' ');
+            if let (Some(o), Some(n), Some(t)) = (p.next(), p.next(), p.next()) {
+                // A second declaration of the owner (a build-tag file pair) leaves it unknown.
+                let e = go_fields
+                    .entry(format!("{}\0{o}\0{n}", path::dir(&r.file)))
+                    .or_insert_with(|| t.to_string());
+                if e != t {
+                    e.clear();
+                }
+            }
+        }
+    }
     let jm_lock = Mutex::new(jm);
     let binder = Binder {
         abs_go: &abs_go,
+        go_fields: &go_fields,
         go_pkg_of: &go_pkg_of,
         go_pkgs: &go_pkgs,
         resolved: &resolved,
@@ -1036,9 +1059,42 @@ fn import_edges<'r>(
     (imp_nodes, parts)
 }
 
+/// Where the type of a Go field call must be declared.
+enum GoScope {
+    None,
+    /// The package of the struct: its directory and its `package` clause (`p_test` is no `p`).
+    Dir(String, String),
+    /// An import path: the directories of the corpus packages of that path, without test files
+    /// (an importer never sees their types).
+    Path(Vec<String>),
+}
+
+impl GoScope {
+    fn has(&self, file: &str, pkg_of: &HashMap<String, String>) -> bool {
+        match self {
+            GoScope::None => true,
+            GoScope::Dir(d, pkg) => {
+                path::dir(file) == d.as_str()
+                    && !pkg.is_empty()
+                    && pkg_of.get(file).is_some_and(|p| p == pkg)
+            }
+            GoScope::Path(ds) => !file.ends_with("_test.go") && ds.contains(&path::dir(file)),
+        }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            GoScope::None => String::new(),
+            GoScope::Dir(d, p) => format!("d{d}\0{p}"),
+            GoScope::Path(ds) => format!("p{}", ds.join("\0")),
+        }
+    }
+}
+
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
     abs_go: &'a HashMap<String, String>,
+    go_fields: &'a HashMap<String, String>,
     go_pkg_of: &'a HashMap<String, String>,
     go_pkgs: &'a HashMap<String, Vec<String>>,
     resolved: &'a HashSet<CallSite>,
@@ -1127,6 +1183,48 @@ impl Binder<'_, '_> {
                         .contains(&(c.caller_id.clone(), c.callee.clone(), c.loc))
                 {
                     continue;
+                }
+                // `h.q.Get()` in a method of Handler: the receiver is the type of its field q,
+                // else (as before) just the field's name.
+                let mut scope = GoScope::None;
+                if let Some(rest) = c.recv.strip_prefix(crate::extract::golang::GO_FIELD_RECV) {
+                    let (field, orig) = rest
+                        .split_once(crate::extract::golang::GO_FIELD_RECV)
+                        .unwrap_or((rest, rest));
+                    let own = text(owner, &c.caller_id);
+                    let ty = self
+                        .go_fields
+                        .get(&format!("{own}\0{field}"))
+                        .filter(|t| !t.is_empty());
+                    let recv = match ty {
+                        // `importpath.T`: a type declared at that path
+                        Some(t) if t.contains('.') => {
+                            let (p, t) = t.rsplit_once('.').unwrap_or_default();
+                            // The package of the path is found through go.mod, as an import
+                            // is; a path of no corpus package (the standard library, a
+                            // dependency) holds no type.
+                            let mut dirs: Vec<String> = Vec::new();
+                            for f in ids(self.go_pkgs, p) {
+                                let d = path::dir(f);
+                                if !dirs.contains(&d) {
+                                    dirs.push(d);
+                                }
+                            }
+                            scope = GoScope::Path(dirs);
+                            t.to_string()
+                        }
+                        // `T`: a type of the package of the struct
+                        Some(t) => {
+                            scope = GoScope::Dir(
+                                own.split('\0').next().unwrap_or("").to_string(),
+                                // a method is in the package of its struct
+                                self.go_pkg_of.get(&r.file).cloned().unwrap_or_default(),
+                            );
+                            t.clone()
+                        }
+                        None => orig.to_string(),
+                    };
+                    c.recv = recv;
                 }
                 // resolve_java_chains binds these.
                 if java && c.recv.starts_with('#') {
@@ -1349,8 +1447,11 @@ impl Binder<'_, '_> {
                             Some(p) if !p.is_empty() && p != "?" => ids(self.go_pkgs, p),
                             _ => &[],
                         };
+                        // A field call (`h.q.Get()`) keeps to the scope of the field's type.
+                        let in_scope = |id: &str| scope.has(text(id_file, id), self.go_pkg_of);
                         let ok = |id: &str| {
                             qual_has(self.quals, id, q)
+                                && in_scope(id)
                                 && self.abs_go.get(id).is_none_or(|o| {
                                     o == q
                                         && go_typed.is_some_and(|p| {
@@ -1374,8 +1475,8 @@ impl Binder<'_, '_> {
                         };
                         here = Cow::Owned(keep(&here, |id| !q.is_empty() && ok(id)));
                         // all depends on the callee alone and can run to thousands of ids, so
-                        // the filtered list is kept per qualifier.
-                        let key = format!("{}\x00{q}\x00{go_typed:?}", c.callee);
+                        // the filtered list is kept per qualifier and scope.
+                        let key = format!("{}\x00{q}\x00{go_typed:?}\x00{}", c.callee, scope.key());
                         all = Cow::Borrowed(
                             kept.entry(key)
                                 .or_insert_with(|| {

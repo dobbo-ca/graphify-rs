@@ -155,6 +155,7 @@ impl Result {
             (r#","CsTypes":"#, &self.cs_types),
             (r#","GoTyped":"#, &self.go_typed),
             (r#","CppTypes":"#, &self.cpp_types),
+            (r#","GoFields":"#, &self.go_fields),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

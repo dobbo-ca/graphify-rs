@@ -323,6 +323,8 @@ pub struct Result {
     /// import path of the package of the receiver's type: empty for a type of the file's own
     /// package, `?` for a qualifier no import of the file gives, and for any type of a file with a dot import).
     pub go_typed: Vec<String>,
+    /// A Go struct's named field and its type, as `Owner field Type`.
+    pub go_fields: Vec<String>,
     /// The name in the `package` clause of a Go file.
     pub go_pkg: String,
     /// C++ declared types of fields (`F\tClass\tfield\tType`), parameters and locals
@@ -356,6 +358,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     java_rets => "JavaRets" omitempty,
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
+    go_fields => "GoFields" omitempty,
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
     over_budget => "OverBudget" omitempty,

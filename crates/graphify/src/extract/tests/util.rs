@@ -54,10 +54,11 @@ pub(crate) fn resolve_src(srcs: &[(&str, &str)]) -> (BTreeSet<[String; 2]>, BTre
     let mut results = Vec::new();
     let mut files = Vec::new();
     for (rel, src) in srcs {
-        // "go.mod" names the module of the corpus root.
-        if *rel == "go.mod" {
+        // "go.mod" names the module of the corpus root, "d/go.mod" that of the directory d.
+        if *rel == "go.mod" || rel.ends_with("/go.mod") {
+            let dir = rel.strip_suffix("/go.mod").unwrap_or(".");
             results.push(crate::extract::Result {
-                go_mods: BTreeMap::from([(".".to_string(), (*src).to_string())]),
+                go_mods: BTreeMap::from([(dir.to_string(), (*src).to_string())]),
                 ..crate::extract::Result::default()
             });
             continue;
