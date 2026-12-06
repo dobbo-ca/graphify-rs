@@ -2135,3 +2135,14 @@ fn test_rust_struct_fields_are_defines_nodes() {
     let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
 }
+
+#[test]
+fn test_rust_field_is_never_dropped_for_a_taken_id() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub struct S { pub x: u8 }\nimpl S {\n    pub fn x(&self) {}\n    pub fn x_field(&self) {}\n}\n",
+    )]);
+    assert!(has_edge(&ext, "S", "defines", "x"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
