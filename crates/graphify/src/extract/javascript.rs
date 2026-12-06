@@ -138,6 +138,16 @@ struct JsBody {
     ns: Vec<String>,
 }
 
+/// An interface method signature waiting for its node: its type refs carry `placeholder` as
+/// their `from_id` until the final id is known.
+struct IfacePending {
+    iface_id: String,
+    id: String,
+    label: String,
+    placeholder: String,
+    loc: Loc,
+}
+
 /// The Go `builder` fields javascript.go reads, beside the [`Builder`].
 struct Js {
     b: Builder,
@@ -167,6 +177,12 @@ struct Js {
     js_field_pending: Vec<(String, String, String, String, Loc)>,
     /// graphify-rs-a9n.15: receivers bound by `new T()`.
     js_news: JsNews,
+    /// The ids of method nodes an interface signature made. A class method with the same id
+    /// (declaration merging) takes the node's location and the def.
+    js_iface_ids: HashSet<String>,
+    /// Interface method signatures, made into nodes by [`Js::flush_iface_methods`] once every
+    /// other declaration of the file has its id.
+    js_iface_pending: Vec<IfacePending>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -189,6 +205,8 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
             js_news: JsNews::build(root, src),
+            js_iface_ids: HashSet::new(),
+            js_iface_pending: Vec::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -249,6 +267,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
         js.js_proto_owners();
         js.flush_enum_members();
         js.flush_props();
+        js.flush_iface_methods();
         js_rationale(&mut js.b, src);
         js.flush_field_nodes();
         js.b.res
@@ -793,8 +812,23 @@ impl Js {
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
         let mut scans: Vec<(Option<Node<'_>>, String)> = Vec::new();
+        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49).
+        let mut members: Vec<Node<'_>> = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            if m.kind() == "ERROR" {
+                for j in 0..m.child_count() {
+                    if let Some(c) = m.child(j)
+                        && c.kind() == "abstract_method_signature"
+                    {
+                        members.push(c);
+                    }
+                }
+            } else {
+                members.push(m);
+            }
+        }
+        for m in members {
             if m.kind() == "class_static_block" {
                 self.js_children(m, src, "");
                 continue;
@@ -1079,15 +1113,19 @@ impl Js {
         }
         // An interface references its property types; its method signatures
         // wait for their nodes (graphify-go-vi5.9).
+        // An interface references its property types and owns its method signatures.
         if let Some(body) = n.child_by_field_name("body")
             && n.kind() == "interface_declaration"
         {
             for i in 0..body.named_child_count() {
-                if let Some(m) = body.named_child(i)
-                    && m.kind() == "property_signature"
-                {
+                let Some(m) = body.named_child(i) else {
+                    continue;
+                };
+                if m.kind() == "property_signature" {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
                     self.js_prop_node(&id, &name, m, false, src);
+                } else if m.kind() == "method_signature" {
+                    self.js_iface_method(&id, &name, m, src);
                 }
             }
         }
@@ -1241,6 +1279,68 @@ impl Js {
             source_location: loc,
             ..Edge::default()
         });
+    }
+
+    /// A method node for the signature `m` of interface `iface` (upstream `extract.py:1616`
+    /// lists `method_signature` among the TS function types).
+    fn js_iface_method(&mut self, iface_id: &str, iface: &str, m: Node<'_>, src: &[u8]) {
+        let mname = field_text(m, "name", src);
+        if degenerate_name(&mname) {
+            return;
+        }
+        let id = self.b.id(&[iface, &mname]);
+        let placeholder = format!("\0iface{}", self.js_iface_pending.len());
+        self.js_iface_pending.push(IfacePending {
+            iface_id: iface_id.to_string(),
+            id,
+            label: format!("{iface}.{mname}()"),
+            placeholder: placeholder.clone(),
+            loc: line(m),
+        });
+        // No Def: until a call can be typed, an interface method is no call or markdown
+        // target (a name-based bind to it would be wrong).
+        self.js_signature(&placeholder, m, src);
+    }
+
+    /// Makes the nodes of the interface signatures [`Js::js_iface_method`] kept, after every
+    /// other declaration of the file: a signature never takes another node's id. An id held by
+    /// a node of the same label (a merged class method, an earlier overload) is shared; any
+    /// other holder makes the signature step aside to `<id>_sig`.
+    fn flush_iface_methods(&mut self) {
+        let mut fin: HashMap<String, Option<String>> = HashMap::new();
+        for p in std::mem::take(&mut self.js_iface_pending) {
+            let same = |b: &Builder, id: &str| {
+                b.res.nodes.iter().any(|n| n.id == id && n.label == p.label)
+            };
+            let mut id = p.id.clone();
+            let mut res = Some(id.clone());
+            if self.b.seen.contains(&id) && !same(&self.b, &id) {
+                id = make_id(&[&id, "sig"]);
+                res = if self.b.seen.contains(&id) && !same(&self.b, &id) {
+                    None
+                } else {
+                    Some(id.clone())
+                };
+            }
+            if let Some(id) = &res
+                && !self.b.seen.contains(id)
+            {
+                self.b.add_node(id, &p.label, p.loc);
+                push_contains(&mut self.b, &p.iface_id, id, p.loc);
+            }
+            fin.insert(p.placeholder, res);
+        }
+        self.b
+            .res
+            .type_refs
+            .retain_mut(|r| match fin.get(&r.from_id) {
+                Some(Some(id)) => {
+                    r.from_id.clone_from(id);
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            });
     }
 
     /// Go `jsVarFuncs`: captures `const foo = () => {}` and `const foo = function() {}`, the

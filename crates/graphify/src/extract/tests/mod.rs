@@ -30,6 +30,7 @@ mod resolve;
 mod resultjson;
 mod ts_class_fields;
 mod ts_enum;
+mod ts_iface;
 mod ts_iface_props;
 mod upstream_alias_folding;
 mod upstream_case_sensitive_resolution;
