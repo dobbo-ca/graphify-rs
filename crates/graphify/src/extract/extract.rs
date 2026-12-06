@@ -313,6 +313,8 @@ pub struct Result {
     pub go_mods: BTreeMap<String, String>,
     /// Go `Default`: the local name a JS/TS file exports as its default.
     pub default: String,
+    /// graphify-rs-0gc.41: the node ids of the methods of an anonymous `export default {..}`.
+    pub default_members: Vec<String>,
     pub exports: Vec<String>,
     pub type_aliases: Vec<String>,
     pub java_rets: Vec<String>,
@@ -338,6 +340,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     md_refs => "MDRefs",
     go_mods => "GoMods",
     default => "Default" omitempty,
+    default_members => "DefaultMembers" omitempty,
     exports => "Exports" omitempty,
     type_aliases => "TypeAliases" omitempty,
     java_rets => "JavaRets" omitempty,

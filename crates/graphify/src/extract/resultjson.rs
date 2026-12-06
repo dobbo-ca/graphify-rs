@@ -145,6 +145,7 @@ impl Result {
             fields(b, &[(r#","Default":"#, &self.default)]);
         }
         for (key, v) in [
+            (r#","DefaultMembers":"#, &self.default_members),
             (r#","Exports":"#, &self.exports),
             (r#","TypeAliases":"#, &self.type_aliases),
             (r#","JavaRets":"#, &self.java_rets),

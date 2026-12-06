@@ -619,6 +619,61 @@ impl Js {
             && v.kind() == "identifier"
         {
             self.b.res.default = node_text(v, src).into_owned();
+        } else if let Some(v) = n.child_by_field_name("value")
+            && v.kind() == "object"
+        {
+            self.js_default_members(v, src);
+        }
+    }
+
+    /// graphify-rs-0gc.41: records the methods of `export default { foo() {} }` so `m.foo()`
+    /// through `import m` binds. A spread, a computed key, a getter or setter, or a name
+    /// defined twice makes the object's members uncertain: none is recorded.
+    fn js_default_members(&mut self, obj: Node<'_>, src: &[u8]) {
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..obj.named_child_count() {
+            let Some(m) = obj.named_child(i) else {
+                continue;
+            };
+            match m.kind() {
+                "method_definition" => {
+                    let plain = (0..m.child_count())
+                        .filter_map(|j| m.child(j))
+                        .all(|c| !matches!(c.kind(), "get" | "set" | "computed_property_name"));
+                    let nm = field_text(m, "name", src);
+                    if !plain || nm.is_empty() || names.contains(&nm) {
+                        return;
+                    }
+                    names.push(nm);
+                }
+                "pair" | "shorthand_property_identifier" => {
+                    let k = m.child_by_field_name("key");
+                    if k.is_some_and(|k| k.kind() == "computed_property_name") {
+                        return;
+                    }
+                    let nm = k.map_or_else(
+                        || node_text(m, src).into_owned(),
+                        |k| node_text(k, src).into_owned(),
+                    );
+                    if names.contains(&nm) {
+                        return;
+                    }
+                    names.push(nm);
+                }
+                _ => return,
+            }
+        }
+        for i in 0..obj.named_child_count() {
+            let Some(m) = obj.named_child(i) else {
+                continue;
+            };
+            if m.kind() == "method_definition" {
+                let nm = field_text(m, "name", src);
+                if !degenerate_name(&nm) {
+                    let id = self.b.id(&[&nm]);
+                    self.b.res.default_members.push(id);
+                }
+            }
         }
     }
 
