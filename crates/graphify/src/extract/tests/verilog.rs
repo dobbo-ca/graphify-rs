@@ -107,3 +107,19 @@ fn test_extract_verilog_unresolved() {
         "expected an import of defs.svh"
     );
 }
+
+/// D-113 (graphify-rs-0gc.57): a class constructor `function new(...)` becomes `Pkt.new()`.
+#[test]
+fn test_verilog_class_constructor_new_d113() {
+    kinds::register_kinds();
+    let src = b"class Cfg;\nendclass\nclass Pkt;\n  int x;\n  function new(Cfg c);\n    x = 1;\n  endfunction\n  task send(Cfg c);\n    int tmp;\n    tmp = 1;\n  endtask\nendclass\n";
+    let res = super::extract_verilog("p.sv", src).expect("parse budget");
+    let labels: BTreeSet<&str> = res.nodes.iter().map(|n| n.label.as_str()).collect();
+    for want in ["Pkt", "Pkt.new()", "Pkt.send()"] {
+        assert!(labels.contains(want), "missing node label {want:?}");
+    }
+    assert!(
+        !labels.contains("Cfg.new()"),
+        "constructor named after a port type"
+    );
+}
