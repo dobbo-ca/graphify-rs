@@ -184,6 +184,7 @@ impl Cpp {
                 "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
                     self.cpp_type(c, src)
                 }
+                "declaration" => self.cpp_globals(c, src),
                 "preproc_include" => self.cpp_include(c, src),
                 "using_declaration" => self.cpp_using(c, src),
                 "namespace_definition" => {
@@ -235,6 +236,35 @@ impl Cpp {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Beyond upstream (graphify-rs-a9n.19): a node, contained by the file, for each variable a
+    /// namespace or file scope `declaration` declares (`constexpr int N = 8;`, `int g;`,
+    /// `extern int e;`). A prototype is no variable, and a variable is no call target, so it
+    /// registers no definition; a declaration with a syntax error gives none.
+    fn cpp_globals(&mut self, n: Node<'_>, src: &[u8]) {
+        // A damaged declaration (or one the parser recovered inside an ERROR) names junk.
+        if n.has_error() || n.parent().is_some_and(|p| p.is_error()) {
+            return;
+        }
+        for i in 0..n.child_count() {
+            let Some(d) = n.child(i) else { continue };
+            if n.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            let name = cpp_field_name(d, src);
+            if name.is_empty() {
+                continue;
+            }
+            // `size` and `size_` normalise alike, and a function may share the name: a variable
+            // never takes a function's id.
+            let id = self.b.id(&[&name, "var"]);
+            if self.b.seen.contains(&id) {
+                continue;
+            }
+            self.b.add_node(&id, &name, line(d));
+            self.b.contains(&id, line(d));
         }
     }
 

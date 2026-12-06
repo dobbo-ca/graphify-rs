@@ -622,3 +622,43 @@ fn same_named_nested_enums_have_their_own_members() {
         assert_eq!(owner.len(), 1, "{edges:?}");
     }
 }
+
+// graphify-rs-a9n.19 (beyond upstream): namespace and file scope variables are nodes.
+#[test]
+fn file_and_namespace_scope_variables_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "g.cpp",
+        "constexpr int MAX_TILES_CONST = 8;\nint globalCacheVar;\nextern int shared_count;\nstatic const char* kName = \"x\";\nconst int table[3] = {1, 2, 3};\nint add(int a, int b);\nnamespace gfx {\ninline constexpr double kPi = 3.14;\nint ns_counter = 0;\n}\nvoid f() {\n  int local_var = 1;\n}\n",
+    )]);
+    for v in [
+        "MAX_TILES_CONST",
+        "globalCacheVar",
+        "shared_count",
+        "kName",
+        "table",
+        "kPi",
+        "ns_counter",
+    ] {
+        assert!(nodes.contains(v), "missing variable node {v}: {nodes:?}");
+        assert!(
+            has(&edges, "g.cpp", "contains", v),
+            "{v} not in file: {edges:?}"
+        );
+    }
+    // A prototype and a local are not variables.
+    assert!(
+        !nodes.contains("add") && !nodes.contains("local_var"),
+        "{nodes:?}"
+    );
+}
+
+#[test]
+fn global_variable_and_function_with_one_normalised_id_stay_separate() {
+    let (nodes, edges) = graph(&[("v.cpp", "int count_;\nint count() { return 0; }\n")]);
+    assert!(
+        nodes.contains("count_") && nodes.contains("count()"),
+        "{nodes:?}"
+    );
+    assert!(has(&edges, "v.cpp", "contains", "count_"), "{edges:?}");
+    assert!(has(&edges, "v.cpp", "contains", "count()"), "{edges:?}");
+}

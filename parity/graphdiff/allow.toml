@@ -654,6 +654,170 @@ kind = "edge"
 relation = "case_of"
 source_file = "*.cpp"
 
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.h"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-053"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hxx"
+
+# D-054 (graphify-rs-a9n.18): Rust drops the wrong `calls` edge from a bare C++ call in a free function
+# to a class method of the same name (`min(a, b)` is not `Service::min`).
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.h"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-054"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.c"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.c"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.h"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-054"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hxx"
+
 # D-073: TS class fields and constructor parameter properties are nodes with a `defines` edge
 # from the class (graphify-rs-a9n.13; beyond upstream, aligned with D-050 / 0gc.29). The node rule
 # cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.
