@@ -16,6 +16,7 @@ echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 #   .exit    ask or query exit 4 where Go exits 0; explain or path exit 3 or 4 where Go exits 1
 #   .stdout  ask stdout skipped (D-120); serve without its query_graph reply (D-120)
 #            explain, serve, path stdout with the D-121 confidence output Go does not print
+#            (serve text is JSON-escaped: --\u003e and \u003c-- arrows)
 #   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
   cmp -s "$1" "$2" && return 0
@@ -39,7 +40,7 @@ same() {
       t=$(mktemp); g=$(mktemp)
       sed -E -e "$d" "$1" > "$g"
       sed -E -e "$d" -e 's/^(  (->|<-) .*) \[[A-Z]+( [0-9.]+)?\]$/\1/' \
-        -e 's/((-->|<--) [^\\]* \[[^]\\]*\]) \[[A-Z]+( [0-9.]+)?\]/\1/g' \
+        -e 's/((-->|<--|--\\u003e|\\u003c--) [^\\]* \[[^]\\]*\]) \[[A-Z]+( [0-9.]+)?\]/\1/g' \
         -e '/^Path confidence: /d' "$2" > "$t"
       cmp -s "$g" "$t"; r=$?; rm -f "$t" "$g"; [ $r = 0 ] && return 0 ;;
     esac ;;
@@ -67,11 +68,13 @@ done
 if has build; then
   ex="--exclude=.graphify_cache.json --exclude=.graphify_stat.json --exclude=.graphify_root --exclude=nonutf8"
   has export || ex="$ex --exclude=graph.graphml --exclude=graph.dot --exclude=graph.nodes.csv --exclude=graph.edges.csv --exclude=okf"
+  # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
+  mg='^  "multigraph": '
   # shellcheck disable=SC2086
-  diff -r $ex "$go/corpus" "$rs/corpus" || bad corpus
+  diff -r -I "$mg" $ex "$go/corpus" "$rs/corpus" || bad corpus
   # D-008: graph.json only
   g=corpus/nonutf8/graph.json
-  cmp "$go/$g" "$rs/$g" || { bad "$g"; show "$go/$g" "$rs/$g"; }
+  diff -a -I "$mg" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
 fi
 
 # hook files
@@ -92,7 +95,7 @@ fi
 # /work copies the Rust side made (the merge-driver result)
 for d in "$rs"/work/*; do
   [ -d "$d" ] || continue
-  diff -r "$go/work/${d##*/}" "$d" || bad "work/${d##*/}"
+  diff -r -I '^  "multigraph": ' "$go/work/${d##*/}" "$d" || bad "work/${d##*/}"
 done
 
 [ "$fail" = 0 ] && echo "graphify-parity: no differences"
