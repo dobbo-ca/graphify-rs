@@ -428,6 +428,13 @@ impl Ex<'_> {
                 ..Edge::default()
             }),
         }
+        // An empty name: no call binds to it. `value` marks the node for the Java and C# type counts.
+        self.b.res.defs.push(Def {
+            id: id.clone(),
+            file: self.b.file.clone(),
+            value: true,
+            ..Def::default()
+        });
         self.rust_type_refs(&id, n.child_by_field_name("type"), "references");
     }
 

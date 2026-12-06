@@ -1925,7 +1925,10 @@ fn test_rust_const_and_fn_that_fold_to_one_id_stay_two_nodes() {
 #[test]
 fn test_rust_const_does_not_hide_a_java_type_from_a_chained_call() {
     let ext = run(&[
-        ("p/DB.java", "package p; public class DB { public void close() {} }\n"),
+        (
+            "p/DB.java",
+            "package p; public class DB { public void close() {} }\n",
+        ),
         (
             "p/U.java",
             "package p; public class U { public DB open() { return new DB(); } public void m() { open().close(); } }\n",
