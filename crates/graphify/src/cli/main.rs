@@ -704,10 +704,10 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
             rep.skipped
         )?;
     }
-    let seen = rep.files.len() as i64 + rep.skipped;
-    if rep.skipped >= UNCLASSIFIED_WARN_MIN_FILES && rep.skipped * 5 >= seen {
+    let seen = rep.files.len() as i64 + rep.unclassified;
+    if rep.unclassified >= UNCLASSIFIED_WARN_MIN_FILES && rep.unclassified * 5 >= seen {
         // Python `round`: half to even.
-        let q = rep.skipped * 100;
+        let q = rep.unclassified * 100;
         let (mut pct, r) = (q / seen, q % seen);
         if r * 2 > seen || (r * 2 == seen && pct % 2 == 1) {
             pct += 1;
@@ -715,7 +715,7 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
         w!(
             stderr,
             "[graphify] warning: {} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.\n",
-            rep.skipped
+            rep.unclassified
         )?;
     }
     if !rep.ignored.is_empty() {

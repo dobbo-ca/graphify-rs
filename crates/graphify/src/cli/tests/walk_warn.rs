@@ -78,3 +78,21 @@ fn test_build_lists_ignored_paths() {
         "stderr = {stderr:?}"
     );
 }
+
+// Ignored files with no extractor are ignored, not unclassified (upstream order): no warning,
+// and they are listed.
+#[test]
+// cli test (ihc.20): needs resolve
+fn test_build_ignored_unclassified_files_do_not_warn() {
+    let root = TempDir::new();
+    let names: Vec<String> = (1..=25).map(|i| format!("f{i}.xyzq")).collect();
+    let mut files: Vec<(&str, &str)> = names.iter().map(|f| (f.as_str(), "x\n")).collect();
+    files.push((".gitignore", "*.xyzq\n"));
+    files.push(("m.py", "def f():\n    pass\n"));
+    write_tree(root.path(), &files);
+    let stderr = build_stderr(root.path());
+    assert!(
+        !stderr.contains("files seen") && stderr.contains("25 path(s) ignored by ignore rules"),
+        "stderr = {stderr:?}"
+    );
+}
