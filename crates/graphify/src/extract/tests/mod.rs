@@ -24,6 +24,7 @@ mod json;
 mod kinds;
 mod local_imports;
 mod nodeid;
+mod python_builtins_aliases;
 mod python_import_guided;
 mod python_imports;
 mod rationale_scan;
