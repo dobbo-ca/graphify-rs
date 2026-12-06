@@ -186,6 +186,8 @@ fn full() -> Result {
         type_aliases: vec![s(16), s(17)],
         java_rets: vec![s(18), s(19)],
         cs_types: vec![s(20), s(21)],
+        go_typed: vec!["0 ".to_string(), "3 http".to_string()],
+        go_pkg: s(22),
         over_budget: true,
     }
 }

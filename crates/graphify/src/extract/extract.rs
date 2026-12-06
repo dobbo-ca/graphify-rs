@@ -319,6 +319,12 @@ pub struct Result {
     pub type_aliases: Vec<String>,
     pub java_rets: Vec<String>,
     pub cs_types: Vec<String>,
+    /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
+    /// import path of the package of the receiver's type: empty for a type of the file's own
+    /// package, `?` for a qualifier no import of the file gives, and for any type of a file with a dot import).
+    pub go_typed: Vec<String>,
+    /// The name in the `package` clause of a Go file.
+    pub go_pkg: String,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
 }
@@ -345,6 +351,8 @@ gostd::json_fields!(decode Result, "extract.Result", {
     type_aliases => "TypeAliases" omitempty,
     java_rets => "JavaRets" omitempty,
     cs_types => "CsTypes" omitempty,
+    go_typed => "GoTyped" omitempty,
+    go_pkg => "GoPkg" omitempty,
     over_budget => "OverBudget" omitempty,
 });
 

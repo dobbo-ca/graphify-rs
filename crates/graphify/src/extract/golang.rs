@@ -8,7 +8,7 @@ use gositter::Node;
 use super::builder::{
     Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
 };
-use super::extract::Result;
+use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
@@ -59,7 +59,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             {
                 rets.insert(
                     field_text(n, "name", src),
-                    go_type_name(n.child_by_field_name("result"), src),
+                    go_type_qual(n.child_by_field_name("result"), src),
                 );
             }
         }
@@ -89,6 +89,13 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 "method_declaration" => b.go_method(n, src, &rets, &pkgs),
                 "type_declaration" => b.go_types(n, src, &pkgs),
                 "import_declaration" => b.go_imports(n, src),
+                "package_clause" => {
+                    b.res.go_pkg = (0..n.named_child_count())
+                        .filter_map(|k| n.named_child(k))
+                        .find(|c| c.kind() == "package_identifier")
+                        .map(|c| node_text(c, src).into_owned())
+                        .unwrap_or_default();
+                }
                 _ => {}
             }
         }
@@ -108,6 +115,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 && n.kind() == "type_declaration"
             {
                 b.go_struct_members(n, src);
+                b.go_iface_members(n, src, &pkgs);
             }
         }
         b.res
@@ -374,6 +382,74 @@ impl Builder {
         }
     }
 
+    /// The method nodes of each interface type declared under the `type_declaration` n.
+    fn go_iface_members(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            if c.kind() != "type_spec" {
+                continue;
+            }
+            let name = field_text(c, "name", src);
+            let Some(t) = c
+                .child_by_field_name("type")
+                .filter(|t| t.kind() == "interface_type")
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let id = self.id(&[&name]);
+            let skip = go_type_params(c.child_by_field_name("type_parameters"), "identifier", src);
+            for j in 0..t.named_child_count() {
+                let Some(m) = t.named_child(j) else { continue };
+                if m.kind() == "method_elem" || m.kind() == "method_spec" {
+                    self.go_iface_method(&id, &name, m, &skip, src, pkgs);
+                }
+            }
+        }
+    }
+
+    /// A bodiless method node `Iface.m()` for the declaration `m` of an interface, owned by
+    /// the interface with a `contains` edge from it (upstream 0.9.127 `extractors/go.py`).
+    fn go_iface_method(
+        &mut self,
+        iface_id: &str,
+        iface: &str,
+        m: Node<'_>,
+        skip: &HashSet<String>,
+        src: &[u8],
+        pkgs: &HashMap<String, String>,
+    ) {
+        let mname = field_text(m, "name", src);
+        if mname.is_empty() {
+            return;
+        }
+        // A function `Iface_m` owns the id first; then the method steps aside.
+        let Some(mid) = self.member_id(self.id(&[iface, &mname]), "method") else {
+            return;
+        };
+        self.add_node(&mid, &format!("{iface}.{mname}()"), line(m));
+        self.res.edges.push(Edge {
+            source: iface_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        self.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname,
+            file: self.file.clone(),
+            owner: iface.to_string(),
+            is_abstract: true,
+            ..Def::default()
+        });
+        self.go_signature(&mid, m, skip, src, pkgs);
+    }
+
     /// Go `goTypeArgs` records the types in the type arguments under n.
     fn go_type_args(
         &mut self,
@@ -460,7 +536,27 @@ impl Builder {
                 || (c.kind() == "import_declaration" && c.child_by_field_name("path").is_some()))
                 && let Some(path) = c.child_by_field_name("path")
             {
-                self.imp(&unquote(&node_text(path, src)), line(c));
+                let spec = unquote(&node_text(path, src));
+                // The name a file cites the package by: the alias, else the last element of
+                // the path (not the package clause, which the path does not show).
+                let alias = field_text(c, "name", src);
+                let name = if alias.is_empty() {
+                    let mut it = spec.rsplit('/');
+                    let last = it.next().unwrap_or("");
+                    let major = last.len() > 1
+                        && last.starts_with('v')
+                        && last[1..].bytes().all(|b| b.is_ascii_digit());
+                    if major { it.next().unwrap_or("") } else { last }.to_string()
+                } else {
+                    alias
+                };
+                if name == "." {
+                    // Any unqualified type may come from that package.
+                    self.go_imps.insert(".".into(), spec.clone());
+                } else if !name.is_empty() && name != "_" {
+                    self.go_imps.insert(name, spec.clone());
+                }
+                self.imp(&spec, line(c));
             }
             true
         });
@@ -528,7 +624,7 @@ impl Builder {
                     }
                 }
                 "parameter_declaration" | "var_spec" => {
-                    let typ = go_type_name(c.child_by_field_name("type"), src);
+                    let typ = go_type_qual(c.child_by_field_name("type"), src);
                     for i in 0..c.named_child_count() {
                         if let Some(p) = c.named_child(i)
                             && p.kind() == "identifier"
@@ -577,7 +673,7 @@ impl Builder {
                             }
                             match e {
                                 Some(e) if e.kind() == "composite_literal" => {
-                                    typ = go_type_name(e.child_by_field_name("type"), src);
+                                    typ = go_type_qual(e.child_by_field_name("type"), src);
                                 }
                                 Some(e) if e.kind() == "call_expression" => {
                                     typ = rets
@@ -601,10 +697,34 @@ impl Builder {
                 continue;
             }
             let mut recv = c.recv;
+            let mut typed = None;
             if recv == self_name {
                 recv = "self".to_string();
-            } else if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
-                recv = t.clone();
+            } else if let Some((q, t)) = types
+                .get(&recv)
+                .and_then(|t| t.split_once(GO_TYPED_RECV))
+                .filter(|(_, t)| !t.is_empty())
+            {
+                typed = Some(q.to_string());
+                recv = t.to_string();
+            }
+            // The resolver binds an interface method only to a receiver of known type, and
+            // needs the package qualifier of that type.
+            if let Some(q) = typed {
+                // The qualifier becomes the import path it names here: empty for a type of the
+                // package, `?` for a name no import gives (a dot import, a package clause that
+                // differs from the path).
+                let q = if q.is_empty() {
+                    if self.go_imps.contains_key(".") {
+                        "?".to_string()
+                    } else {
+                        q
+                    }
+                } else {
+                    self.go_imps.get(&q).cloned().unwrap_or_else(|| "?".into())
+                };
+                let at = self.res.calls.len();
+                self.res.go_typed.push(format!("{at} {q}"));
             }
             self.call_recv(caller_id, &c.callee, &recv, c.loc);
         }
@@ -683,20 +803,41 @@ fn go_pkg_paths(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
 // Request when it is the only one with that method; carry the package in Recv
 // if that shows up.
 fn go_type_name(t: Option<Node<'_>>, src: &[u8]) -> String {
+    go_type_parts(t, src).1
+}
+
+/// Joins the qualifier and the name of a local's type in the map of the call walk.
+const GO_TYPED_RECV: char = '\x02';
+
+/// The package qualifier and the name of a type: `("pkg", "Foo")` for `*pkg.Foo`.
+fn go_type_parts(t: Option<Node<'_>>, src: &[u8]) -> (String, String) {
     let mut t = t;
     if let Some(p) = t
         && p.kind() == "pointer_type"
     {
         t = p.named_child(0);
     }
+    let mut qual = String::new();
     if let Some(q) = t
         && q.kind() == "qualified_type"
     {
+        qual = field_text(q, "package", src);
         t = q.child_by_field_name("name");
     }
     match t {
-        Some(t) if t.kind() == "type_identifier" => node_text(t, src).into_owned(),
-        _ => String::new(),
+        Some(t) if t.kind() == "type_identifier" => (qual, node_text(t, src).into_owned()),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// `go_type_name` with the qualifier kept, as `qualifier GO_TYPED_RECV name`; empty when
+/// the type has no name.
+fn go_type_qual(t: Option<Node<'_>>, src: &[u8]) -> String {
+    let (q, n) = go_type_parts(t, src);
+    if n.is_empty() {
+        n
+    } else {
+        format!("{q}{GO_TYPED_RECV}{n}")
     }
 }
 
