@@ -78,7 +78,14 @@ impl Builder {
                 let Some(m) = body.child(j) else { continue };
                 match m.kind() {
                     "function_declaration" => self.kt_member(&type_id, &name, m, &skip, src),
-                    "property_declaration" => self.kt_property(&type_id, m, &skip, src),
+                    "property_declaration" => {
+                        self.kt_property(&type_id, m, &skip, src);
+                        self.kt_calls_in(m, Some(m), &type_id, src);
+                    }
+                    "anonymous_initializer" => self.kt_calls_in(m, Some(m), &type_id, src),
+                    "class_declaration" | "object_declaration" => {
+                        self.kt_nested_init(&type_id, m, src);
+                    }
                     "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
                     "companion_object" => {
                         // Its properties belong to the enclosing type.
@@ -92,6 +99,7 @@ impl Builder {
                                     && p.kind() == "property_declaration"
                                 {
                                     self.kt_property(&type_id, p, &skip, src);
+                                    self.kt_calls_in(p, Some(p), &type_id, src);
                                 }
                             }
                         }
@@ -184,10 +192,15 @@ impl Builder {
     /// Go `ktCalls` walks a function body and records each call site: `f()` by the identifier,
     /// `x.f()` by the trailing member name with its receiver.
     fn kt_calls(&mut self, fun: Node<'_>, caller_id: &str, src: &[u8]) {
+        self.kt_calls_in(fun, kt_body(fun), caller_id, src);
+    }
+
+    /// graphify-rs-0gc.43 (D-110): `kt_calls` over `body`, the part of `fun` that runs: a
+    /// function body, or an `init {}` block or property initializer, with the class as caller.
+    fn kt_calls_in(&mut self, fun: Node<'_>, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
         let mask = *KT_CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_kotlin");
-        let body = kt_body(fun);
         let declared = kt_declared_types(fun, body, src);
         walk_kinds(body, mask, |c| {
             let Some(callee) = c.child(0) else {
@@ -210,6 +223,43 @@ impl Builder {
             }
             true
         });
+    }
+
+    /// graphify-rs-0gc.43 (D-110): a type nested in `owner_id` has no node in Go. When its
+    /// `init {}` blocks or property initializers (or those of a type nested in it) hold a call,
+    /// it gets a node under its owner and is the caller of them.
+    fn kt_nested_init(&mut self, owner_id: &str, n: Node<'_>, src: &[u8]) {
+        let Some(body) = kt_first(n, "class_body") else {
+            return;
+        };
+        let has_calls = kt_has_init_calls(n);
+        let name = field_text(n, "name", src);
+        if !has_calls || name.is_empty() {
+            return;
+        }
+        let id = self.child_id(owner_id, &name);
+        self.add_node(&id, &name, line(n));
+        self.res.edges.push(Edge {
+            source: owner_id.to_string(),
+            target: id.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: line(n),
+            ..Edge::default()
+        });
+        for j in 0..body.named_child_count() {
+            let Some(m) = body.named_child(j) else {
+                continue;
+            };
+            match m.kind() {
+                "property_declaration" | "anonymous_initializer" => {
+                    self.kt_calls_in(m, Some(m), &id, src);
+                }
+                "class_declaration" | "object_declaration" => self.kt_nested_init(&id, m, src),
+                _ => {}
+            }
+        }
     }
 
     /// Go `ktTypeRefs` records a reference from `id` to each type `t` names, generic arguments
@@ -584,6 +634,31 @@ fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
     (0..n.child_count())
         .filter_map(|i| n.child(i))
         .rfind(|c| c.kind() == "identifier")
+}
+
+/// graphify-rs-0gc.43: whether a type's `init {}` blocks or property initializers, or those of a
+/// type nested in it, hold a call.
+fn kt_has_init_calls(n: Node<'_>) -> bool {
+    let mask = *KT_CALL_KINDS
+        .get()
+        .expect("kinds::register_kinds not called before extract_kotlin");
+    let Some(body) = kt_first(n, "class_body") else {
+        return false;
+    };
+    (0..body.named_child_count())
+        .filter_map(|i| body.named_child(i))
+        .any(|m| match m.kind() {
+            "property_declaration" | "anonymous_initializer" => {
+                let mut hit = false;
+                walk_kinds(Some(m), mask, |_| {
+                    hit = true;
+                    false
+                });
+                hit
+            }
+            "class_declaration" | "object_declaration" => kt_has_init_calls(m),
+            _ => false,
+        })
 }
 
 /// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. They have no node, so

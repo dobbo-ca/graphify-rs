@@ -581,6 +581,40 @@ fn test_kotlin_function_body_calls_unchanged() {
     assert!(has_edge(&ext, "createRepo()", "calls", "Repo"));
 }
 
+// graphify-rs-0gc.43 (D-110): calls in `init {}` blocks and property initializers, the v102r/kt2
+// fixture.
+const INIT_BLOCK_CORPUS: [(&str, &str); 2] = [
+    (
+        "util/Logger.java",
+        "package util;\npublic class Logger {\n    public static int single(String t) { return 0; }\n}\n",
+    ),
+    (
+        "app/P.kt",
+        "package app\nimport util.Logger\nclass P {\n  val x = Logger.single(\"b\")\n  class Inner { init { Logger.single(\"c\") } }\n}\n",
+    ),
+];
+
+#[test]
+fn test_kotlin_init_block_and_property_initializer_calls() {
+    let ext = run(&INIT_BLOCK_CORPUS);
+    assert!(has_edge(&ext, "P", "calls", "Logger.single()"));
+    assert!(has_edge(&ext, "Inner", "calls", "Logger.single()"));
+    assert!(has_edge(&ext, "P", "contains", "Inner"));
+}
+
+#[test]
+fn test_kotlin_init_block_in_top_level_class() {
+    let ext = run(&[(
+        "K.kt",
+        "fun helper() {}\nclass Boot {\n  init { helper() }\n  companion object { val c = helper() }\n}\nclass Quiet { class Nested { fun m() { helper() } } }\n",
+    )]);
+    assert!(has_edge(&ext, "Boot", "calls", "helper()"));
+    assert!(
+        !ext.nodes.iter().any(|n| n.label == "Nested"),
+        "a nested type without initializer calls keeps no node"
+    );
+}
+
 // ---- test_kotlin_generic_type_params.py ----
 
 #[test]
