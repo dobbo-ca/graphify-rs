@@ -159,6 +159,8 @@ struct Js {
     js_owned: Option<HashSet<String>>,
     /// Enum id, member name and line of each enum member, until [`Js::flush_enum_members`].
     js_enum_pending: Vec<(String, String, Loc)>,
+    /// Type id, type name, property name and line, until [`Js::flush_props`].
+    js_prop_pending: Vec<(String, String, String, Loc)>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -178,6 +180,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_linked: HashSet::new(),
             js_owned: None,
             js_enum_pending: Vec::new(),
+            js_prop_pending: Vec::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -237,6 +240,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
         }
         js.js_proto_owners();
         js.flush_enum_members();
+        js.flush_props();
         js_rationale(&mut js.b, src);
         js.b.res
     })
@@ -911,7 +915,7 @@ impl Js {
                     && m.kind() == "property_signature"
                 {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
-                    self.js_prop_node(&id, &name, m, src);
+                    self.js_prop_node(&id, &name, m, false, src);
                 }
             }
         }
@@ -924,34 +928,74 @@ impl Js {
                 if let Some(m) = v.named_child(i)
                     && m.kind() == "property_signature"
                 {
-                    self.js_prop_node(&id, &name, m, src);
+                    self.js_prop_node(&id, &name, m, true, src);
                 }
             }
         }
     }
 
-    /// A node `Type.prop` with a `defines` edge from the interface or type alias `type_id`
-    /// (beyond upstream; as the class fields of a9n.13). No Def: no call binds to a property.
-    fn js_prop_node(&mut self, type_id: &str, type_name: &str, m: Node<'_>, src: &[u8]) {
-        let pname = field_text(m, "name", src);
+    /// Keeps the property `m` of `type_id` for [`Js::flush_props`]. A string key loses its
+    /// quotes; a numeric or computed key is no node. `literal` is an alias's type literal, whose
+    /// function-typed properties are methods upstream (`engine.py:11014`): not made here.
+    fn js_prop_node(
+        &mut self,
+        type_id: &str,
+        type_name: &str,
+        m: Node<'_>,
+        literal: bool,
+        src: &[u8],
+    ) {
+        let Some(k) = m.child_by_field_name("name") else {
+            return;
+        };
+        let pname = match k.kind() {
+            "property_identifier" => node_text(k, src).into_owned(),
+            "string" => unquote(&node_text(k, src)),
+            _ => return,
+        };
         if degenerate_name(&pname) {
             return;
         }
-        let pid = self.b.id(&[type_name, &pname]);
-        if self.b.seen.contains(&pid) {
+        if literal
+            && m.child_by_field_name("type")
+                .and_then(|t| t.named_child(0))
+                .is_some_and(|t| t.kind() == "function_type")
+        {
             return;
         }
-        self.b
-            .add_node(&pid, &format!("{type_name}.{pname}"), line(m));
-        self.b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: pid,
-            relation: rel("defines"),
-            confidence: Confidence::EXTRACTED,
-            source_file: self.b.src,
-            source_location: line(m),
-            ..Edge::default()
-        });
+        self.js_prop_pending
+            .push((type_id.to_string(), type_name.to_string(), pname, line(m)));
+    }
+
+    /// A node `Type.prop` with a `defines` edge from the interface or type alias for each kept
+    /// property (beyond upstream; as the class fields of a9n.13), made after every other node
+    /// of the file so it never takes an id a declaration needs: a taken id steps aside to
+    /// `<id>_field`. A property a merged interface repeats is one node. No Def.
+    fn flush_props(&mut self) {
+        let mut made: HashSet<String> = HashSet::new();
+        for (type_id, type_name, pname, loc) in std::mem::take(&mut self.js_prop_pending) {
+            let mut pid = self.b.id(&[&type_name, &pname]);
+            if made.contains(&pid) {
+                continue;
+            }
+            if self.b.seen.contains(&pid) {
+                pid = make_id(&[&pid, "field"]);
+                if self.b.seen.contains(&pid) {
+                    continue;
+                }
+            }
+            made.insert(pid.clone());
+            self.b.add_node(&pid, &format!("{type_name}.{pname}"), loc);
+            self.b.res.edges.push(Edge {
+                source: type_id,
+                target: pid,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: loc,
+                ..Edge::default()
+            });
+        }
     }
 
     /// The members of an enum body, `case_of` the enum (upstream `engine.py:7820`), kept for
