@@ -2817,6 +2817,7 @@ fn test_rust_typed_field_call_through_a_reexport_does_not_bind_a_namesake() {
 
 // Fourth review of #216: the `use` path names the file that must declare the type.
 
+const BAR_GO: &str = "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n";
 const FOO_GO: &str = "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n";
 
 fn assert_no_foo_go(ext: &Extraction, caller: &str) {
@@ -3023,6 +3024,59 @@ fn test_rust_typed_field_call_binds_nothing_through_a_type_alias() {
             && e.source.ends_with("g_run")
             && e.target.contains("foo")),
         "bound through a type alias"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_only_for_an_impl_of_a_struct_of_its_own_scope() {
+    // x25, x22, x21, x24: the impl names a type that is not the struct of this file's table.
+    let bw = format!("{BAR_GO}pub struct W {{\n    pub f: Bar,\n}}\n");
+    let run_w = "impl W {\n        pub fn run(&self) { self.f.go(); }\n    }\n";
+    let head = format!("{FOO_GO}pub struct W {{\n    pub f: Foo,\n}}\n");
+    let cases = [
+        // x25: an imported name.
+        format!("{head}pub mod inner {{\n    use crate::b::W;\n    {run_w}}}\n"),
+        // x22: a scoped path.
+        format!(
+            "{head}pub mod inner {{\n    impl crate::b::W {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+        // x21: an alias.
+        format!(
+            "{FOO_GO}pub struct G {{\n    pub f: Foo,\n}}\npub mod inner {{\n    pub type G = crate::b::W;\n    \
+             impl G {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+        // x24: the struct of the inner scope comes from a macro.
+        format!(
+            "{FOO_GO}pub struct G {{\n    pub f: Foo,\n}}\nmacro_rules! mk {{ () => {{ pub struct G {{ f: crate::b::Bar }} }} }}\n\
+             pub mod inner {{\n    mk!();\n    impl G {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+    ];
+    for (i, a) in cases.iter().enumerate() {
+        let ext = run(&[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/b.rs", bw.as_str()),
+            ("src/a.rs", a.as_str()),
+        ]);
+        assert!(
+            !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+                && e.source.ends_with("_run")
+                && e.target.starts_with("src_a_rs_foo")),
+            "case {i}: bound to the Foo of a.rs"
+        );
+    }
+    // The impl of a struct of its own scope still binds.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\n"),
+        (
+            "src/a.rs",
+            format!("{head}impl W {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n").as_str(),
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target == "src_a_rs_foo_go"),
+        "own-scope impl lost"
     );
 }
 

@@ -56,6 +56,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             used: HashMap::new(),
             field_types: HashMap::new(),
             type_decls: HashMap::new(),
+            impl_scope: None,
             mod_depth: 0,
         };
         walk(Some(root), |cv| {
@@ -507,6 +508,17 @@ fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
     false
 }
 
+/// The scope of an item of a file or an inline `mod`: the start of the file or of the `mod` body.
+/// None for an item of any other block.
+fn field_scope(n: Node<'_>) -> Option<u32> {
+    let p = n.parent()?;
+    match p.kind() {
+        "source_file" => Some(p.start_byte()),
+        "declaration_list" if p.parent()?.kind() == "mod_item" => Some(p.start_byte()),
+        _ => None,
+    }
+}
+
 /// Counts the declarations of each type name under `n`: struct, enum, union, trait and `type`.
 fn count_type_decls(n: Node<'_>, src: &[u8], out: &mut HashMap<String, usize>) {
     if matches!(
@@ -625,6 +637,8 @@ struct Ex<'a> {
     field_types: HashMap<String, String>,
     /// How often the file declares each type name, in any scope and as any kind.
     type_decls: HashMap<String, usize>,
+    /// The scope of the impl being walked, when its self type may be typed by the field table.
+    impl_scope: Option<u32>,
     /// How many inline `mod` bodies enclose the item being walked.
     mod_depth: u32,
 }
@@ -975,7 +989,7 @@ impl Ex<'_> {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "struct_item" => self.rust_field_types(c, &imports, &decls),
+                "struct_item" => self.rust_field_types(c, &imports, &decls, n.start_byte()),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
                         self.mod_depth += 1;
@@ -994,6 +1008,7 @@ impl Ex<'_> {
         n: Node<'_>,
         imports: &HashMap<String, String>,
         decls: &HashSet<String>,
+        scope: u32,
     ) {
         let name = field_text(n, "name", self.src);
         let Some(body) = n.child_by_field_name("body") else {
@@ -1036,7 +1051,11 @@ impl Ex<'_> {
                     ty = format!("{h}\x01{ty}");
                 }
             }
-            bind_type(&mut self.field_types, &format!("{name}\0{fname}"), &ty);
+            bind_type(
+                &mut self.field_types,
+                &format!("{scope}\0{name}\0{fname}"),
+                &ty,
+            );
         }
     }
 
@@ -1134,7 +1153,19 @@ impl Ex<'_> {
             self.src,
         );
         let outer = std::mem::replace(&mut self.tparams, new);
+        // The field table types an impl only for a struct of the same scope that the impl names
+        // by a bare name the file declares once: not a path, an import, an alias or a macro.
+        let bare = n.child_by_field_name("type").is_some_and(|t| {
+            t.kind() == "type_identifier"
+                || (t.kind() == "generic_type"
+                    && t.child_by_field_name("type")
+                        .is_some_and(|b| b.kind() == "type_identifier"))
+        });
+        self.impl_scope = (bare && self.type_decls.get(&type_name) == Some(&1))
+            .then(|| field_scope(n))
+            .flatten();
         self.rust_impl_body(n, &type_name);
+        self.impl_scope = None;
         self.tparams = outer;
     }
 
@@ -1209,7 +1240,7 @@ impl Ex<'_> {
         }
         let fname = node_text(o.child_by_field_name("field")?, self.src);
         self.field_types
-            .get(&format!("{}\0{fname}", owner?))
+            .get(&format!("{}\0{}\0{fname}", self.impl_scope?, owner?))
             .filter(|t| !t.is_empty())
     }
 
