@@ -46,7 +46,7 @@ fn is_block(kind: &str) -> bool {
             | "for_in_statement"
             | "switch_body"
             | "class_static_block"
-            | "class_expression"
+            | "class"
     )
 }
 
@@ -106,10 +106,8 @@ impl JsNews {
             }
         }
         // A function or class expression's own name is bound inside it.
-        if matches!(
-            kind,
-            "function_expression" | "generator_function" | "class_expression"
-        ) && let Some(nm) = n.child_by_field_name("name")
+        if matches!(kind, "function_expression" | "generator_function" | "class")
+            && let Some(nm) = n.child_by_field_name("name")
         {
             let nm = node_text(nm, src).into_owned();
             self.clear(scope, &nm);

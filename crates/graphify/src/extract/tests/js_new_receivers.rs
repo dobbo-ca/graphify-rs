@@ -166,3 +166,17 @@ fn own_name_of_a_function_expression_and_static_block_var() {
         "class K { static { var sv = new Store(); } }\nexport function f() { return sv.get(); }";
     assert!(owner_of_get(sb, "app_js_f").is_empty(), "static block var");
 }
+
+// Round 3 of the #183 review: a named class expression binds its own name inside the class.
+// The grammar kind of a class expression is `class`.
+#[test]
+fn own_name_of_a_class_expression() {
+    let inside = "const s = new Cache();\nmodule.exports = class s { run() { return s.get(); } };";
+    assert!(owner_of_get(inside, "app_js_s_run").is_empty(), "method");
+    let field =
+        "const s = new Cache();\nexport function f() { return (class s { static x = s.get(); }); }";
+    assert!(owner_of_get(field, "app_js_f").is_empty(), "static field");
+    let outside =
+        "const s = new Cache();\nexport function f() { const k = class s {}; return s.get(); }";
+    assert_eq!(owner_of_get(outside, "app_js_f"), ["lib_js_cache_get"]);
+}
