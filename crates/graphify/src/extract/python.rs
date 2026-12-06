@@ -110,6 +110,38 @@ impl<'t> Py<'t> {
             },
             "function_definition" => self.py_func(n, None, src),
             "class_definition" => self.py_class(n, None, src),
+            "type_alias_statement" => {
+                let name = field_text(n, "left", src);
+                let name = trim_space(name.split('[').next().unwrap_or(""));
+                let target = field_text(n, "right", src);
+                self.py_type_node(name, &target, true, n);
+            }
+            "expression_statement" => {
+                let Some(a) = n
+                    .named_child(0)
+                    .filter(|a| n.named_child_count() == 1 && a.kind() == "assignment")
+                else {
+                    return;
+                };
+                let (Some(l), Some(r)) = (
+                    a.child_by_field_name("left"),
+                    a.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                if l.kind() != "identifier" {
+                    return;
+                }
+                let name = node_text(l, src);
+                let ann = a.child_by_field_name("type").map(|t| node_text(t, src));
+                if ann.is_some_and(|t| base_type_name(&t) == "TypeAlias") {
+                    self.py_type_node(&name, &node_text(r, src), true, n);
+                } else if r.kind() == "call"
+                    && base_type_name(&field_text(r, "function", src)) == "NewType"
+                {
+                    self.py_type_node(&name, "", false, n);
+                }
+            }
             "import_statement"
             | "import_from_statement"
             | "if_statement"
@@ -165,6 +197,18 @@ impl<'t> Py<'t> {
             id,
             method: false,
         });
+    }
+
+    /// D-094: a node for a type alias (`type X = ...`, `X: TypeAlias = ...`) or `X = NewType(...)`.
+    /// A TypeAlias or type form whose target's last segment is its name re-exports that type and
+    /// makes no node; NewType never skips.
+    fn py_type_node(&mut self, name: &str, target: &str, skip_same: bool, n: Node<'t>) {
+        let last = target.split('[').next().unwrap_or("").rsplit('.').next();
+        if name.is_empty() || (skip_same && last.is_some_and(|l| trim_space(l) == name)) {
+            return;
+        }
+        let id = self.b.id(&[name]);
+        self.b.def(&id, name, name, line(n));
     }
 
     /// Go `pyClass`: takes the decorated_definition around n, or `None`.
@@ -851,6 +895,81 @@ static PY_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "__import__",
         "exit",
         "quit",
+        // D-093: license, credits, copyright and the builtin exception and warning classes.
+        "license",
+        "credits",
+        "copyright",
+        "BaseException",
+        "BaseExceptionGroup",
+        "Exception",
+        "ExceptionGroup",
+        "GeneratorExit",
+        "KeyboardInterrupt",
+        "SystemExit",
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BufferError",
+        "EOFError",
+        "ImportError",
+        "LookupError",
+        "MemoryError",
+        "NameError",
+        "OSError",
+        "ReferenceError",
+        "RuntimeError",
+        "StopAsyncIteration",
+        "StopIteration",
+        "SyntaxError",
+        "SystemError",
+        "TypeError",
+        "ValueError",
+        "FloatingPointError",
+        "OverflowError",
+        "ZeroDivisionError",
+        "ModuleNotFoundError",
+        "IndexError",
+        "KeyError",
+        "UnboundLocalError",
+        "BlockingIOError",
+        "ChildProcessError",
+        "ConnectionError",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "FileExistsError",
+        "FileNotFoundError",
+        "InterruptedError",
+        "IsADirectoryError",
+        "NotADirectoryError",
+        "PermissionError",
+        "ProcessLookupError",
+        "TimeoutError",
+        "NotImplementedError",
+        "RecursionError",
+        "IndentationError",
+        "TabError",
+        "UnicodeError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "UnicodeTranslateError",
+        "EnvironmentError",
+        "IOError",
+        "WindowsError",
+        "EncodingWarning",
+        "Warning",
+        "UserWarning",
+        "DeprecationWarning",
+        "PendingDeprecationWarning",
+        "SyntaxWarning",
+        "RuntimeWarning",
+        "FutureWarning",
+        "ImportWarning",
+        "UnicodeWarning",
+        "BytesWarning",
+        "ResourceWarning",
+        "PythonFinalizationError",
     ])
 });
 
