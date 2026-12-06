@@ -12,9 +12,10 @@ bad() { echo "DIFF: $1"; fail=1; }
 show() { diff -a -u "$1" "$2" | head -40; }
 echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 
-# same <go-file> <rs-file>: cmp, minus the two recorded transcript divergences (D-081, D-082):
+# same <go-file> <rs-file>: cmp, minus the recorded transcript divergences (D-081, D-082, D-121):
 #   .exit    ask or query exit 4 where Go exits 0; explain or path exit 3 or 4 where Go exits 1
 #   .stdout  ask output that starts with the two-line `[!] TRUNCATED` notice Go does not print
+#            explain, serve, path stdout with the D-121 confidence output Go does not print
 #   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
   cmp -s "$1" "$2" && return 0
@@ -28,7 +29,17 @@ same() {
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stdout$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
     if [ "$c" = ask ] && head -n 1 "$2" | grep -q '^\[!\] TRUNCATED: showing '; then
       tail -n +3 "$2" | cmp -s "$1" - && return 0
-    fi ;;
+    fi
+    # D-121: strip the trailing ` [TAG]` of explain connection lines, the ` [TAG]` after `[rel]` in
+    # serve get_neighbors lines (JSON-escaped text), and the `Path confidence: ` lines of path
+    case $c in
+    explain | serve | path)
+      t=$(mktemp)
+      sed -E -e 's/^(  (->|<-) .*) \[[A-Z]+( [0-9.]+)?\]$/\1/' \
+        -e 's/((-->|<--) [^\\]* \[[^]\\]*\]) \[[A-Z]+( [0-9.]+)?\]/\1/g' \
+        -e '/^Path confidence: /d' "$2" > "$t"
+      cmp -s "$1" "$t"; r=$?; rm -f "$t"; [ $r = 0 ] && return 0 ;;
+    esac ;;
   *.stderr)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
     case $c in
