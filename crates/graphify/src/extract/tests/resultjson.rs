@@ -189,6 +189,10 @@ fn full() -> Result {
         go_typed: vec!["0 ".to_string(), "3 http".to_string()],
         go_pkg: s(22),
         cpp_types: vec![s(23)],
+        go_fields: vec![
+            "Handler q Query".to_string(),
+            "Handler hc net/http.Client".to_string(),
+        ],
         over_budget: true,
     }
 }
