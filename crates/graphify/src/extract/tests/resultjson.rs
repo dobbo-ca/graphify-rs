@@ -51,6 +51,7 @@ fn full() -> Result {
                 value: true,
                 export: true,
                 trait_method: true,
+                nested: true,
             },
             Def {
                 id: s(5),
@@ -58,6 +59,7 @@ fn full() -> Result {
                 value: true,
                 export: true,
                 trait_method: true,
+                nested: true,
                 ..Def::default()
             },
         ],

@@ -29,6 +29,7 @@ impl Result {
             boolean(b, r#","Value":"#, d.value);
             boolean(b, r#","Export":"#, d.export);
             boolean(b, r#","TraitMethod":"#, d.trait_method);
+            boolean(b, r#","Nested":"#, d.nested);
             b.push(b'}');
             Ok(())
         })?;
