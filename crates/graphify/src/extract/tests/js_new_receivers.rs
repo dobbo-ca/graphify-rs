@@ -244,3 +244,365 @@ fn ts_inner_declarations_shadow_the_outer_binding() {
     let ty = format!("{top}type s = Store;\nexport function f() {{ return s.get(); }}");
     assert_eq!(ts_get_targets(&ty, "app_ts_f"), ["lib_ts_cache_get"]);
 }
+
+fn calls_from(body: &str, caller: &str) -> Vec<String> {
+    let src = format!("import {{ helper }} from './lib.js';\n{body}");
+    let results: Vec<_> = [
+        (
+            "lib.js",
+            "export function helper() {}\nexport function render2() {}\n",
+        ),
+        ("app.js", src.as_str()),
+    ]
+    .iter()
+    .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+    .collect();
+    let files = vec!["lib.js".to_string(), "app.js".to_string()];
+    crate::extract::resolve(&results, &files, 1)
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(caller))
+        .map(|e| e.target.clone())
+        .collect()
+}
+
+// graphify-rs-0gc.86 (JS part): `const h = helper; h()` calls helper. Upstream 0.9.127 does.
+#[test]
+fn local_const_alias_calls_the_function() {
+    let t = calls_from(
+        "export function f() { const h = helper; return h(); }",
+        "app_js_f",
+    );
+    assert_eq!(t, ["lib_js_helper"]);
+    let module = calls_from(
+        "const h = helper;\nexport function f() { return h(); }",
+        "app_js_f",
+    );
+    assert_eq!(module, ["lib_js_helper"]);
+}
+
+#[test]
+fn reassigned_or_shadowed_alias_calls_nothing() {
+    let again = "export function f() { let h = helper; h = other; return h(); }";
+    assert!(calls_from(again, "app_js_f").is_empty());
+    let param = "const h = helper;\nexport function f(h) { return h(); }";
+    assert!(calls_from(param, "app_js_f").is_empty());
+}
+
+// Review of #196: the alias target must be the module-level function, declared before the call.
+#[test]
+fn alias_of_a_local_binding_binds_nothing() {
+    let none = |body: &str| calls_from(body, "app_js_f").is_empty();
+    // the target is a parameter, a destructured parameter, a local value, a nested function
+    assert!(none(
+        "function cb() {}\nexport function f(cb) { const h = cb; return h(); }"
+    ));
+    assert!(none(
+        "export function f({ render }) { const r = render; return r(); }"
+    ));
+    assert!(none(
+        "function data() {}\nexport function f() { let data = make(); const g = data; return g(); }"
+    ));
+    assert!(none(
+        "const k = helper;\nexport function f() { function helper() {} return k(); }"
+    ));
+    assert!(none(
+        "const z = helper;\nexport function f() { { function helper() {} return z(); } }"
+    ));
+    // used before its `var` declaration
+    assert!(none("export function f() { h3(); var h3 = helper; }"));
+    // an alias declared in a block is not visible outside it
+    assert!(none(
+        "export function f(c) { if (c) { const g = helper; } return g(); }"
+    ));
+}
+
+#[test]
+fn alias_chains_follow_to_the_function() {
+    let t = calls_from(
+        "export function f() { const a = helper; const b = a; return b(); }",
+        "app_js_f",
+    );
+    assert_eq!(t, ["lib_js_helper"]);
+    let cyc = calls_from(
+        "export function f() { const a = b; const b = a; return a(); }",
+        "app_js_f",
+    );
+    assert!(cyc.is_empty(), "{cyc:?}");
+}
+
+// Round 2 of the #196 review: a hop of the chain is fixed where the alias is declared, and the
+// target must be a module-level function or a name the file does not declare.
+#[test]
+fn alias_hops_are_fixed_at_the_declaration() {
+    let chain =
+        "const a = helper; const b = a;\nexport function f() { const a = other; return b(); }";
+    assert_eq!(calls_from(chain, "app_js_f"), ["lib_js_helper"]);
+    let target = "const h = helper;\nexport function f() { const helper = other; return h(); }";
+    assert!(calls_from(target, "app_js_f").is_empty());
+}
+
+#[test]
+fn alias_of_a_module_level_value_binds_nothing() {
+    let val = "const render2 = make(); const r = render2;\nexport function f() { return r(); }";
+    assert!(calls_from(val, "app_js_f").is_empty(), "value");
+    let new =
+        "const render2 = new Store(); const r = render2;\nexport function f() { return r(); }";
+    assert!(calls_from(new, "app_js_f").is_empty(), "new");
+    let class = "class render2 {}\nconst r = render2;\nexport function f() { return r(); }";
+    assert!(calls_from(class, "app_js_f").is_empty(), "class");
+}
+
+#[test]
+fn alias_of_a_module_level_function_binds_it() {
+    for decl in [
+        "function target() {}",
+        "const target = () => 1;",
+        "const target = function () {};",
+    ] {
+        let b = format!("{decl}\nconst h = target;\nexport function f() {{ return h(); }}");
+        assert_eq!(calls_from(&b, "app_js_f"), ["app_js_target"], "{decl}");
+    }
+}
+
+// Round 3 of the #196 review: a `var` alias of a block-local value is no alias of the function
+// of the same name.
+#[test]
+fn var_alias_of_a_block_local_binds_nothing() {
+    let none = |body: &str| calls_from(body, "app_js_f").is_empty();
+    assert!(none(
+        "function e() {}\nexport function f() { { const e = make(); var t = e; } return t(); }"
+    ));
+    assert!(none(
+        "export function f() { { const helper = make(); var a = helper; } return a(); }"
+    ));
+    assert!(none(
+        "export function f(xs) { for (const helper of xs) { var fa = helper; } return fa(); }"
+    ));
+    assert!(none(
+        "export function f() { try { x(); } catch (helper) { var ca = helper; } return ca(); }"
+    ));
+    assert!(none(
+        "export function f(x) { switch (x) { case 1: { const helper = make(); var s = helper; } } return s(); }"
+    ));
+    assert!(none(
+        "export function f() { blk: { let helper = make(); var l = helper; break blk; } return l(); }"
+    ));
+    assert!(none(
+        "export function f() { { const helper = () => 3; var q = helper; } return q(); }"
+    ));
+    // a chain rooted at the module-level function stays valid inside a shadowing block
+    let chain = "const a = helper;\nexport function f() { { const helper = make(); var b = a; } return b(); }";
+    assert_eq!(calls_from(chain, "app_js_f"), ["lib_js_helper"]);
+    // control
+    assert_eq!(
+        calls_from(
+            "export function f() { const h = helper; return h(); }",
+            "app_js_f"
+        ),
+        ["lib_js_helper"]
+    );
+}
+
+// Round 4 of the #196 review.
+// A function declared after a `var` alias in the same block is hoisted to the top of the block,
+// so it, not the module-level function, is what the alias names.
+#[test]
+fn block_function_declared_after_the_alias_binds_nothing() {
+    let b = "if (globalThis.f) { var ma = helper; function helper() { return 9; } }\n\
+             export function f() { return ma(); }";
+    assert!(calls_from(b, "app_js_f").is_empty());
+}
+
+// A function declared in a `switch` case (or under a label) is
+// hoisted to its block too: the alias before it binds nothing.
+#[test]
+fn function_declared_in_a_switch_case_after_the_alias_binds_nothing() {
+    for b in [
+        "switch (globalThis.k) { case 1: var ma = helper; function helper() { return 9; } }\n\
+         export function f() { return ma(); }",
+        "switch (globalThis.k) { default: var ma = helper; function helper() { return 9; } }\n\
+         export function f() { return ma(); }",
+        "lab: { var ma = helper; function helper() { return 9; } }\n\
+         export function f() { return ma(); }",
+    ] {
+        assert!(calls_from(b, "app_js_f").is_empty(), "{b}");
+    }
+}
+
+// A function declared in a block nested in the function holds the target name: the alias
+// binds nothing, whatever block form holds the declaration (JS and TS).
+#[test]
+fn alias_of_a_name_a_nested_block_declares_binds_nothing() {
+    let cases = [
+        (
+            "blk",
+            "function blk() { var mx = helper; { function helper() {} } return mx(); }",
+        ),
+        (
+            "blkLet",
+            "function blkLet() { const mx = helper; { function helper() {} } return mx(); }",
+        ),
+        (
+            "nestSw",
+            "function nestSw() { var mx = helper; switch (k) { case 1: function helper() {} } return mx(); }",
+        ),
+        (
+            "caseBlock",
+            "function caseBlock() { var mx = helper; switch (k) { case 1: { function helper() {} } } return mx(); }",
+        ),
+        (
+            "ifElse",
+            "function ifElse() { var mx = helper; if (k) {} else { function helper() {} } return mx(); }",
+        ),
+    ];
+    for ext in ["js", "ts"] {
+        for (name, body) in cases {
+            let app = format!("app.{ext}");
+            let lib = format!("lib.{ext}");
+            let src = format!("import {{ helper }} from './{lib}';\n{body}");
+            let results: Vec<_> = [
+                (lib.as_str(), "export function helper() {}\n"),
+                (app.as_str(), src.as_str()),
+            ]
+            .iter()
+            .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+            .collect();
+            let files = vec![lib.clone(), app.clone()];
+            let edges: Vec<_> = crate::extract::resolve(&results, &files, 1)
+                .edges
+                .iter()
+                .filter(|e| {
+                    e.relation.as_str() == "calls"
+                        && e.source
+                            .to_ascii_lowercase()
+                            .ends_with(&name.to_ascii_lowercase())
+                })
+                .map(|e| e.target.clone())
+                .collect();
+            assert!(edges.is_empty(), "{ext} {name}: {edges:?}");
+        }
+    }
+}
+
+// A declaration of the target's name anywhere inside the function that holds the call (an
+// arrow, a function expression, a callback, a method) gives no alias. A sibling function's
+// declaration or a plain alias still binds the imported function.
+#[test]
+fn alias_of_a_name_declared_anywhere_in_the_caller_binds_nothing() {
+    let none = [
+        (
+            "nArr",
+            "function nArr() { var mx = helper; const f = () => { function helper() {} }; return mx(); }",
+        ),
+        (
+            "cbD",
+            "function cbD() { var mx = helper; [1].forEach(function () { function helper() {} }); return mx(); }",
+        ),
+        (
+            "fxD",
+            "function fxD() { var mx = helper; const g = function () { function helper() {} }; return mx(); }",
+        ),
+        (
+            "objD",
+            "function objD() { var mx = helper; const o = { m() { function helper() {} } }; return mx(); }",
+        ),
+    ];
+    let bound = [
+        (
+            "okAlias",
+            "function okAlias() { var mx = helper; return mx(); }",
+        ),
+        (
+            "sib",
+            "function sibA() { function helper() {} }\nfunction sib() { var mx = helper; return mx(); }",
+        ),
+    ];
+    for ext in ["js", "ts"] {
+        let run = |body: &str, name: &str| {
+            let app = format!("app.{ext}");
+            let lib = format!("lib.{ext}");
+            let src = format!("import {{ helper }} from './{lib}';\n{body}");
+            let results: Vec<_> = [
+                (lib.as_str(), "export function helper() {}\n"),
+                (app.as_str(), src.as_str()),
+            ]
+            .iter()
+            .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+            .collect();
+            let files = vec![lib.clone(), app.clone()];
+            crate::extract::resolve(&results, &files, 1)
+                .edges
+                .iter()
+                .filter(|e| {
+                    e.relation.as_str() == "calls"
+                        && e.source
+                            .to_ascii_lowercase()
+                            .ends_with(&name.to_ascii_lowercase())
+                })
+                .map(|e| e.target.clone())
+                .collect::<Vec<_>>()
+        };
+        for (name, body) in none {
+            let t = run(body, name);
+            assert!(t.is_empty(), "{ext} {name}: {t:?}");
+        }
+        for (name, body) in bound {
+            let t = run(body, name);
+            assert_eq!(t, vec![format!("lib_{ext}_helper")], "{ext} {name}");
+        }
+    }
+}
+
+// Only a function declaration is a function: a namespace, import-equals name, enum or abstract
+// class aliased at module level binds nothing.
+#[test]
+fn ts_alias_of_a_non_function_declaration_binds_nothing() {
+    let run = |body: &str, caller: &str| {
+        let results: Vec<_> = [
+            ("lib.ts", "export function third() {}\nexport function fifth() {}\nexport function sixth() {}\nexport function seventh() {}\n"),
+            ("app.ts", body),
+        ]
+        .iter()
+        .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+        .collect();
+        let files = vec!["lib.ts".to_string(), "app.ts".to_string()];
+        crate::extract::resolve(&results, &files, 1)
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls" && e.source.contains(caller))
+            .map(|e| e.target.clone())
+            .collect::<Vec<_>>()
+    };
+    for (what, body, caller) in [
+        (
+            "namespace",
+            "namespace third { export const x = 1; }\nconst h = third;\nexport function f() { return h(); }",
+            "app_ts_f",
+        ),
+        (
+            "import equals",
+            "namespace N { export const v = 1; }\nimport fifth = N.v;\nconst h = fifth;\nexport function f() { return h(); }",
+            "app_ts_f",
+        ),
+        (
+            "enum",
+            "enum sixth { a }\nconst h = sixth;\nexport function f() { return h(); }",
+            "app_ts_f",
+        ),
+        (
+            "abstract class",
+            "abstract class seventh {}\nconst h = seventh;\nexport function f() { return h(); }",
+            "app_ts_f",
+        ),
+    ] {
+        let t = run(body, caller);
+        assert!(t.is_empty(), "{what}: {t:?}");
+    }
+    // control: an undeclared name still binds, a declared function binds the file's own
+    let ok = run(
+        "function target() {}\nconst h = target;\nexport function f() { return h(); }",
+        "app_ts_f",
+    );
+    assert_eq!(ok, ["app_ts_target"]);
+}
