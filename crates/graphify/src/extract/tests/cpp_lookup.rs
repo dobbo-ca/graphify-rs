@@ -1030,11 +1030,11 @@ fn calls_in_a_local_class_method_get_no_typed_receiver() {
     let (_, edges) = graph(&[
         (
             "r.hpp",
-            "class Port { public: void write(); void close(); };\nclass Other { public: void close(); void write(); };\nclass Store { public: void close(); void fetchRows(); };\nclass Svc { public: Store* conn_; void run(); void run2(); void run3(); void ok(Port* p); };\n",
+            "class Port { public: void write(); void close(); void flush(); };\nclass Other { public: void close(); void write(); };\nclass Store { public: void close(); void fetchRows(); };\nclass Svc { public: Store* conn_; Store db_; void run(); void run2(); void run3(); void ok(Port* p); void k1(); void k3(); void n5(); void after(Port* p); };\n",
         ),
         (
             "r.cpp",
-            "#include \"r.hpp\"\nvoid shadow(Port& logger) {\n  struct L { void g(Other& logger) {\n    logger.close();\n  } };\n}\nvoid Svc::run() {\n  struct L { void g(Other& conn_) {\n    conn_.close();\n  } };\n}\nvoid Svc::run2() {\n  struct L { Other conn_; void g() {\n    conn_.close();\n  } };\n}\nvoid Svc::run3() {\n  struct L : ext::Base { void g() {\n    conn_->fetchRows();\n  } };\n}\nvoid Svc::ok(Port* p) {\n  p->write();\n}\n",
+            "#include \"r.hpp\"\nvoid shadow(Port& logger) {\n  struct L { void g(Other& logger) {\n    logger.close();\n  } };\n}\nvoid Svc::run() {\n  struct L { void g(Other& conn_) {\n    conn_.close();\n  } };\n}\nvoid Svc::run2() {\n  struct L { Other conn_; void g() {\n    conn_.close();\n  } };\n}\nvoid Svc::run3() {\n  struct L : ext::Base { void g() {\n    conn_->fetchRows();\n  } };\n}\nvoid Svc::ok(Port* p) {\n  p->write();\n}\nvoid shadowInit(Port& logger) {\n  struct L {\n    Other logger;\n    int n = logger.close();\n  };\n}\nvoid Svc::k1() {\n  struct L {\n    Other conn_;\n    int n = conn_.close();\n  };\n}\nvoid Svc::k3() {\n  struct L { Other db_; int n = db_.close(); };\n}\nvoid Svc::n5() {\n  struct L { Other conn_; int x = (conn_.close(), 0); };\n}\nvoid Svc::after(Port* p) {\n  struct L { int v; };\n  p->flush();\n}\n",
         ),
     ]);
     for (m, bad) in [
@@ -1042,10 +1042,19 @@ fn calls_in_a_local_class_method_get_no_typed_receiver() {
         ("Svc.run()", "Store.close()"),
         ("Svc.run2()", "Store.close()"),
         ("Svc.run3()", "Store.fetchRows()"),
+        // A default member initializer is in the local class's body, not a member function.
+        ("shadowInit()", "Port.close()"),
+        ("Svc.k1()", "Store.close()"),
+        ("Svc.k3()", "Store.close()"),
+        ("Svc.n5()", "Store.close()"),
     ] {
         assert!(!has(&edges, m, "calls", bad), "{m} -> {bad}: {edges:?}");
     }
     // A call outside any local class still binds.
+    assert!(
+        has(&edges, "Svc.after()", "calls", "Port.flush()"),
+        "{edges:?}"
+    );
     assert!(
         has(&edges, "Svc.ok()", "calls", "Port.write()"),
         "{edges:?}"
