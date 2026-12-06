@@ -89,10 +89,41 @@ pub fn go_lossy(b: &[u8]) -> String {
 /// (`".sh"`, `".py"`, ...), or `""`.
 pub fn shebang_ext(src: &[u8]) -> &'static str {
     let interp = shebang_interpreter(src);
-    SHEBANG_EXTRACTOR_EXT
+    let look = |n: &str| {
+        SHEBANG_EXTRACTOR_EXT
+            .iter()
+            .find(|&&(name, _)| name == n)
+            .map(|&(_, ext)| ext)
+    };
+    if let Some(ext) = look(&interp) {
+        return ext;
+    }
+    // D-109: a versioned name (`python3.11`, `node22`, `ruby3.2`, `bash5`) falls back to its
+    // letters plus the first digit run, then to the letters alone.
+    let b = interp.as_bytes();
+    let letters = b.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = b[letters..]
         .iter()
-        .find(|&&(name, _)| name == interp)
-        .map_or("", |&(_, ext)| ext)
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if letters == 0 || digits == 0 {
+        return "";
+    }
+    // The rest must be `(.digits)*`.
+    let mut rest = &b[letters + digits..];
+    while let Some(r) = rest.strip_prefix(b".") {
+        let n = r.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return "";
+        }
+        rest = &r[n..];
+    }
+    if !rest.is_empty() {
+        return "";
+    }
+    look(&interp[..letters + digits])
+        .or_else(|| look(&interp[..letters]))
+        .unwrap_or("")
 }
 
 /// Go `SupportedExtensions` (a `map[string]bool`): the lowercased file suffixes an extractor
@@ -317,7 +348,39 @@ pub(super) fn skip_dir(parent: &Path, n: &OsStr, env: &Env) -> bool {
     if nb == b"snapshots" {
         return has_snapshot_evidence(parent, nb, env);
     }
+    // D-109: MSBuild output, pruned only with build evidence.
+    if nb == b"obj" {
+        return has_marker_within(&full(), 1, |f| {
+            f == b"project.assets.json"
+                || f.ends_with(b"FileListAbsolute.txt")
+                || f.ends_with(b".nuget.dgspec.json")
+                || f.ends_with(b".nuget.g.props")
+        });
+    }
+    if nb == b"bin" {
+        return has_marker_within(&full(), 3, |f| {
+            f.ends_with(b".deps.json")
+                || f.ends_with(b".runtimeconfig.json")
+                || f.ends_with(b".pdb")
+        });
+    }
     SKIP_DIR_SUFFIXES.iter().any(|s| nb.ends_with(s.as_bytes()))
+}
+
+/// D-109: whether `dir` or a directory up to `depth` levels below it holds a file `is_marker`
+/// accepts. Names ending `.nuget.dgspec.json` stand for `<Project>.csproj.nuget.dgspec.json`.
+fn has_marker_within(dir: &Path, depth: usize, is_marker: fn(&[u8]) -> bool) -> bool {
+    let Ok((entries, _)) = read_dir_unsorted(dir, usize::MAX) else {
+        return false;
+    };
+    entries.iter().any(|e| {
+        let (is_file, is_dir, ok) = entry_kind(dir, e);
+        ok && if is_file {
+            is_marker(e.name.as_bytes())
+        } else {
+            is_dir && depth > 0 && has_marker_within(&dir.join(&e.name), depth - 1, is_marker)
+        }
+    })
 }
 
 /// Go `statIsFile`: `os.Stat` (follows symlinks) names a regular file.

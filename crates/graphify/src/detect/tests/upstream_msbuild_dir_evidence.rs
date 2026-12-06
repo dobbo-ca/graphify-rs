@@ -1,5 +1,5 @@
-//! Upstream graphify v0.9.107 `tests/test_msbuild_dir_evidence.py`: Go never prunes `obj/` or
-//! `bin/` (B55), so the build-layout cases pin Go's collected files. Not ported:
+//! Upstream graphify v0.9.107 `tests/test_msbuild_dir_evidence.py`: D-109 (B55) prunes `obj/` and
+//! `bin/` on MSBuild build evidence. Not ported:
 //! `test_vendored_binaries_do_not_prune_bin` (its subject is a `.ps1` file; Go has no PowerShell
 //! extractor).
 
@@ -47,8 +47,8 @@ fn built_sdk_project_prunes_obj_and_bin() {
         got.contains("Program.cs") && got.contains("appsettings.json"),
         "{got:?}"
     );
-    // pins Go v0.12.0 (obj/ and bin/ files collected); upstream 0.9.107 prunes them -> P3 (B55)
-    assert!(under_obj_or_bin(&got), "{got:?}");
+    // D-109: obj/ and bin/ are pruned on build evidence
+    assert!(!under_obj_or_bin(&got), "{got:?}");
 }
 
 /// `test_rid_specific_bin_is_pruned`.
@@ -66,8 +66,8 @@ fn rid_specific_bin_is_pruned() {
     );
     let got = collected(t.path());
     assert!(got.contains("Program.cs"), "{got:?}");
-    // pins Go v0.12.0 (bin/ files collected); upstream 0.9.107 prunes them -> P3 (B55)
-    assert!(under_obj_or_bin(&got), "{got:?}");
+    // D-109
+    assert!(!under_obj_or_bin(&got), "{got:?}");
 }
 
 /// `test_legacy_framework_project_prunes_obj_and_bin`.
@@ -99,8 +99,8 @@ fn legacy_framework_project_prunes_obj_and_bin() {
     );
     let got = collected(t.path());
     assert!(got.contains("Program.cs"), "{got:?}");
-    // pins Go v0.12.0 (obj/Debug/TemporaryGeneratedFile_036C0B5B.cs collected); upstream 0.9.107 prunes it -> P3 (B55)
-    assert!(under_obj_or_bin(&got), "{got:?}");
+    // D-109
+    assert!(!under_obj_or_bin(&got), "{got:?}");
 }
 
 /// `test_source_dirs_named_bin_and_obj_are_scanned`.
@@ -111,8 +111,32 @@ fn source_dirs_named_bin_and_obj_are_scanned() {
     must_write(&t.join("bin/deploy.sh"), "#!/bin/sh\necho deploy\n");
     must_write(&t.join("engine/obj/mesh.cpp"), "struct Mesh {};\n");
     let got = collected(t.path());
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (B55) (holds because Go never prunes bin/ or obj/)
+    // no build evidence, so nothing is pruned
     for f in ["src/bin/cli.rs", "bin/deploy.sh", "engine/obj/mesh.cpp"] {
+        assert!(got.contains(f), "{f}: {got:?}");
+    }
+}
+
+/// D-109 fixture `d96/msb`: `src/obj` has `project.assets.json` and is pruned; `src/bin` and
+/// `real/bin` have no build evidence and stay.
+#[test]
+fn msb_fixture_prunes_only_evidenced_obj() {
+    let t = TempDir::new();
+    must_write(
+        &t.join("src/App.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    );
+    must_write(&t.join("src/A.cs"), "class A { void M(){} }\n");
+    must_write(
+        &t.join("real/bin/RealBin.cs"),
+        "class RealBin { void R(){} }\n",
+    );
+    must_write(&t.join("src/obj/Gen.g.cs"), "class Gen { void G(){} }\n");
+    must_write(&t.join("src/obj/project.assets.json"), "{}\n");
+    must_write(&t.join("src/bin/Bin.cs"), "class Bin { void B(){} }\n");
+    let got = collected(t.path());
+    assert!(!got.contains("src/obj/Gen.g.cs"), "{got:?}");
+    for f in ["src/A.cs", "src/bin/Bin.cs", "real/bin/RealBin.cs"] {
         assert!(got.contains(f), "{f}: {got:?}");
     }
 }
