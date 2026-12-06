@@ -1998,3 +1998,110 @@ fn test_rust_extern_static_is_a_node() {
     )]);
     assert!(has_edge(&ext, "lib.rs", "contains", "ERRNO"));
 }
+
+// ---- graphify-rs-a9n.7: enum variants ----
+// Upstream 0.9.127 `extractors/rust.py:833-856`: a node per `enum_variant` (label = variant name)
+// and a `case_of` edge from the enum.
+
+#[test]
+fn test_rust_enum_variants_are_case_of_nodes() {
+    let ext = run(&[(
+        "shape.rs",
+        "pub enum Shape {\n    Circle(f64),\n    Square { side: f64 },\n    Empty,\n}\n\
+         pub struct Mem;\nimpl Mem {\n    pub fn empty() -> Self { Mem }\n}\n\
+         pub enum Kind {\n    Empty,\n}\n\
+         pub fn make() -> Shape { Shape::Circle(1.0) }\n",
+    )]);
+    for v in ["Circle", "Square", "Empty"] {
+        assert!(
+            has_edge(&ext, "Shape", "case_of", v),
+            "missing Shape case_of {v}"
+        );
+    }
+    // The same variant name under two enums is two nodes.
+    let empties = ext.nodes.iter().filter(|n| n.label == "Empty").count();
+    assert_eq!(empties, 2);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    // A variant is no call target: `Shape::Circle(1.0)` stays a constructor, not a call.
+    assert!(!has_edge(&ext, "Mem.empty()", "calls", "Empty"));
+    assert!(!has_edge(&ext, "make()", "calls", "Circle"));
+}
+
+#[test]
+fn test_rust_enum_variant_and_method_that_fold_to_one_id_stay_two_nodes() {
+    let ext = run(&[(
+        "state.rs",
+        "pub enum State {\n    Idle,\n}\nimpl State {\n    pub fn idle() -> State { State::Idle }\n}\n",
+    )]);
+    assert!(has_edge(&ext, "State", "case_of", "Idle"));
+    assert!(has_edge(&ext, "State", "contains", "State.idle()"));
+}
+
+fn node_id<'a>(ext: &'a Extraction, label: &str) -> &'a str {
+    ext.nodes
+        .iter()
+        .find(|n| n.label == label)
+        .map(|n| n.id.as_str())
+        .unwrap_or_else(|| panic!("no node {label}"))
+}
+
+fn assert_unique_ids(ext: &Extraction) {
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_variant_never_renames_a_const_declared_after_its_enum() {
+    // Review of #190: the const keeps its plain id in either declaration order.
+    let a = run(&[(
+        "mix.rs",
+        "pub enum Color { Red, Green }\npub const COLOR_GREEN: u8 = 3;\n",
+    )]);
+    let b = run(&[(
+        "mix.rs",
+        "pub const COLOR_GREEN: u8 = 3;\npub enum Color { Red, Green }\n",
+    )]);
+    for ext in [&a, &b] {
+        assert!(node_id(ext, "COLOR_GREEN").ends_with("color_green"));
+        assert!(node_id(ext, "Green").ends_with("color_green_case"));
+        assert_unique_ids(ext);
+    }
+    assert_eq!(node_id(&a, "COLOR_GREEN"), node_id(&b, "COLOR_GREEN"));
+}
+
+#[test]
+fn test_rust_variants_with_two_taken_ids_are_never_dropped() {
+    // `Mode.Fast` and `Mode.FAST` fold to one id; the method `fast()` takes it first.
+    let ext = run(&[(
+        "mode.rs",
+        "pub enum Mode { Fast, FAST }\nimpl Mode {\n    pub fn fast() {}\n}\n",
+    )]);
+    assert!(has_edge(&ext, "Mode", "case_of", "Fast"));
+    assert!(has_edge(&ext, "Mode", "case_of", "FAST"));
+    assert!(has_edge(&ext, "Mode", "contains", "Mode.fast()"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_variant_does_not_take_a_type_stub_id() {
+    // `Error::Io` folds to the id of the stub of the type `Error_Io`.
+    let ext = run(&[(
+        "err.rs",
+        "pub enum Error { Io }\npub struct W { pub e: Error_Io }\n",
+    )]);
+    assert!(has_edge(&ext, "W", "references", "Error_Io"));
+    assert!(has_edge(&ext, "Error", "case_of", "Io"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_variants_of_same_named_enums_in_sibling_mods_are_never_dropped() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub mod a { pub enum Kind { X } }\npub mod b { pub enum Kind { X } }\n\
+         pub mod c { pub enum Kind { X } }\n",
+    )]);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "X").count(), 3);
+    assert_unique_ids(&ext);
+}

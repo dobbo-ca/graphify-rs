@@ -238,3 +238,19 @@ kind = "edge"
 relation = "references"
 source_file = "*.rs"
 corpus = "rust"
+
+# D-021: Rust enum variants are nodes with a case_of edge from the enum (graphify-rs-a9n.7).
+[[rule]]
+id = "D-021"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-021"
+op = "add"
+kind = "node"
+source_file = "*.rs"
+corpus = "rust"
