@@ -86,7 +86,8 @@ pub(crate) struct CsIndex<'a> {
     /// method id -> its name
     mname: HashMap<String, String>,
     /// D-102: type id\0cs_key of method name -> the extension methods of that type
-    ext: HashMap<String, Vec<String>>,
+    /// (method id, fewest and most arguments `x.M(rest)` takes; `usize::MAX` for `params`)
+    ext: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
     foreign: OnceLock<HashMap<String, usize>>,
     results: &'a [Result],
@@ -169,7 +170,7 @@ pub(crate) fn new_cs_index<'a>(
         test: HashMap::new(),
     };
     // D-102: (class id, method id, extended type name), resolved once by_ns is built.
-    let mut exts: Vec<[String; 3]> = Vec::new();
+    let mut exts: Vec<(String, String, String, usize, usize)> = Vec::new();
     // One upstream node per namespace, arity.
     let mut decls: HashMap<String, usize> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -235,8 +236,13 @@ pub(crate) fn new_cs_index<'a>(
                         continue;
                     }
                     b'@' => {
-                        if !upper && let Some((m, t)) = rest.split_once('/') {
-                            exts.push([id.to_string(), m.to_string(), t.to_string()]);
+                        if !upper
+                            && let Some((m, t)) = rest.split_once('/')
+                            && let [max, low, t] = t.rsplitn(3, '/').collect::<Vec<_>>()[..]
+                        {
+                            let max = max.parse().unwrap_or(usize::MAX);
+                            let low = low.parse().unwrap_or(0);
+                            exts.push((id.to_string(), m.to_string(), t.to_string(), low, max));
                         }
                         continue;
                     }
@@ -330,14 +336,14 @@ pub(crate) fn new_cs_index<'a>(
             x.refs.insert(format!("{}\0{}", e.source, e.target));
         }
     }
-    for [class, m, name] in exts {
+    for (class, m, name, low, max) in exts {
         let t = x.resolve(&name, &class, true);
         if t.is_empty() || t == "^" {
             continue;
         }
         if let Some(key) = x.mname.get(&m) {
             let key = format!("{t}\0{key}");
-            x.ext.entry(key).or_default().push(m);
+            x.ext.entry(key).or_default().push((m, low, max));
         }
     }
     x
@@ -489,11 +495,14 @@ impl CsIndex<'_> {
         caller: &str,
         callee: &str,
         recv: &str,
+        argc: Option<usize>,
     ) -> (String, Confidence) {
         let enc = text(self.owner, caller);
         let mut t = String::new();
         let mut conf = Confidence::INFERRED;
         let mut tw: Twin = None;
+        // D-102: a `!Name` receiver with no declared type names a type in source, never a value.
+        let mut untyped = false;
         if recv == "new" || recv.starts_with("new ") {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
@@ -518,6 +527,7 @@ impl CsIndex<'_> {
             }
         } else if let Some(r) = recv.strip_prefix('!') {
             let (u, typ) = r.split_once(' ').unwrap_or(("", r));
+            untyped = u.is_empty();
             t = self.resolve(u, enc, true);
             if t.is_empty() {
                 t = self.resolve(typ, enc, true);
@@ -540,8 +550,8 @@ impl CsIndex<'_> {
         }
         let key = cs_key(callee);
         let hit = self.lookup(&t, tw, &key, &self.mkey);
-        if hit.is_empty() {
-            let ext = self.extension(&t, &key, enc);
+        if hit.is_empty() && !untyped {
+            let ext = self.extension(&t, &key, enc, argc);
             if !ext.is_empty() {
                 return (ext, Confidence::INFERRED);
             }
@@ -552,7 +562,7 @@ impl CsIndex<'_> {
     /// D-102: the one extension method `key` of type `t` or a base of it that a caller in type
     /// `enc` sees. An instance method of the type or a base, an open base or two candidates give
     /// none.
-    fn extension(&self, t: &str, key: &str, enc: &str) -> String {
+    fn extension(&self, t: &str, key: &str, enc: &str, argc: Option<usize>) -> String {
         let cur = text(&self.ns, enc);
         let seen_from = |m: &str| {
             let ns = text(&self.ns, text(self.owner, m));
@@ -576,8 +586,10 @@ impl CsIndex<'_> {
                 return String::new();
             };
             q.extend(bs);
-            for m in list(&self.ext, &at) {
-                if seen_from(m) && !found.contains(&m) {
+            for (m, low, max) in self.ext.get(&at).into_iter().flatten() {
+                // Upstream's `low <= argc <= arity - 1` (or `params`) filter.
+                let fits = argc.is_none_or(|n| *low <= n && n <= *max);
+                if fits && seen_from(m) && !found.contains(&m) {
                     found.push(m);
                 }
             }

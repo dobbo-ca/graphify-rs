@@ -1246,6 +1246,14 @@ impl Binder<'_, '_> {
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
+                // D-102: a C# member call's receiver code carries its argument count after \u{1}.
+                let argc = c
+                    .recv
+                    .rsplit_once('\u{1}')
+                    .and_then(|(_, n)| n.parse().ok());
+                if argc.is_some() {
+                    c.recv.truncate(c.recv.rfind('\u{1}').unwrap_or(0));
+                }
                 if let Some(t) = self.cpp.recv(&c.caller_id, &c.recv, c.loc) {
                     c.recv = t;
                 }
@@ -1453,9 +1461,9 @@ impl Binder<'_, '_> {
                     tgt = m;
                     conf = Confidence::EXTRACTED;
                 } else if !c.recv.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
-                    (tgt, conf) = self
-                        .cs
-                        .bind(&mut csm, &r.file, &c.caller_id, &c.callee, &c.recv);
+                    (tgt, conf) =
+                        self.cs
+                            .bind(&mut csm, &r.file, &c.caller_id, &c.callee, &c.recv, argc);
                 } else if let Some(id) = (langfamily::of(&r.file) == "jsts" && !c.recv.is_empty())
                     .then(|| {
                         default_objs

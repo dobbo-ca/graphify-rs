@@ -23,7 +23,7 @@ fn test_cs_extension_method_binds_not_decoy() {
     let e = cs_call_edges(&[("Ext.cs", EXT), ("Other.cs", OTHER), ("Use.cs", USE)]);
     assert_eq!(
         targets(&e),
-        ["Runner.Run()[Use.cs] -> WidgetExtensions.Grow()[Ext.cs] INFERRED 0.5"],
+        ["Runner.Run()[Use.cs] -> WidgetExtensions.Grow()[Ext.cs] INFERRED 0.85"],
         "{e:?}"
     );
 }
@@ -65,7 +65,16 @@ fn test_cs_extension_method_on_base_type() {
     let e = cs_call_edges(&[("Ext.cs", ext.as_str()), ("Use.cs", USE)]);
     assert_eq!(
         targets(&e),
-        ["Runner.Run()[Use.cs] -> WidgetExtensions.Grow()[Ext.cs] INFERRED 0.5"],
+        ["Runner.Run()[Use.cs] -> WidgetExtensions.Grow()[Ext.cs] INFERRED 0.85"],
         "{e:?}"
     );
+}
+
+/// A capitalized receiver with no declared type names a type in source, never a value.
+#[test]
+fn test_cs_untyped_capitalized_receiver_is_not_extended() {
+    let base = "namespace Lib { public class Gadget { } public class ControllerBase { public Gadget Widget { get; } } }\n";
+    let use_cs = "using Lib;\nnamespace App {\n  public class Runner : ControllerBase {\n    public int Run() { return Widget.Grow(2); }\n  }\n}\n";
+    let e = cs_call_edges(&[("Ext.cs", EXT), ("Base.cs", base), ("Use.cs", use_cs)]);
+    assert!(targets(&e).iter().all(|t| !t.contains("Grow")), "{e:?}");
 }
