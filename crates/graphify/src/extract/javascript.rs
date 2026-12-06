@@ -1234,6 +1234,16 @@ impl Js {
     /// `@D`, `@D(x)`, and the last name of `@ns.D`.
     fn js_decorator(&mut self, id: &str, d: Node<'_>, src: &[u8]) {
         let mut e = first_named(d);
+        // `@(Link().toMany())`: the parenthesised chain names its last call
+        // (the last named child that is no ERROR).
+        if let Some(x) = e
+            && x.kind() == "parenthesized_expression"
+        {
+            e = (0..x.named_child_count())
+                .rev()
+                .filter_map(|i| x.named_child(i))
+                .find(|c| c.kind() != "ERROR");
+        }
         if let Some(x) = e
             && x.kind() == "call_expression"
         {
