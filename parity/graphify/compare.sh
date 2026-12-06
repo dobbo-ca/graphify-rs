@@ -50,7 +50,19 @@ if has build; then
 fi
 
 # hook files
-if has hook; then diff -r "$go/hook" "$rs/hook" || bad hook; fi
+# D-117: the Rust hooks resolve the root with a ROOT_SNIPPET and run `update "$_gfy_root"`; strip the
+# snippet and restore Go's `$(git rev-parse --show-toplevel)` before the byte comparison
+if has hook; then
+  hk=$(mktemp -d)
+  cp -R "$rs/hook" "$hk/hook"
+  for f in post-commit post-merge post-checkout; do
+    [ -f "$hk/hook/$f" ] || continue
+    sed -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
+      -e 's/"\$_gfy_root"/"$(git rev-parse --show-toplevel)"/' "$hk/hook/$f" > "$hk/hook/$f.n" && mv "$hk/hook/$f.n" "$hk/hook/$f"
+  done
+  diff -r "$go/hook" "$hk/hook" || bad hook
+  rm -rf "$hk"
+fi
 
 # /work copies the Rust side made (the merge-driver result)
 for d in "$rs"/work/*; do

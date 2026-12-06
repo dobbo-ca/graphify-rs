@@ -28,6 +28,22 @@ const MERGE_ATTR_LINE: &str = "graphify-out/graph.json merge=graphify";
 /// Go `postCheckoutGuards`.
 const POST_CHECKOUT_GUARDS: &str = "[ \"$1\" = \"$2\" ] && exit 0\n[ \"$3\" = \"0\" ] && exit 0\n";
 
+/// D-117: sets `_gfy_root` at hook time (see `hook_script`).
+const ROOT_SNIPPET: &str = "\
+_gfy_root=
+_gfy_gd=$(CDPATH= cd \"$(git rev-parse --git-dir 2>/dev/null)\" 2>/dev/null && pwd)
+_gfy_cd=$(CDPATH= cd \"$(git rev-parse --git-common-dir 2>/dev/null)\" 2>/dev/null && pwd)
+if [ -z \"${GIT_WORK_TREE:-}\" ] && [ -n \"$_gfy_gd\" ]; then
+  if [ \"$_gfy_gd\" = \"$_gfy_cd\" ] && [ \"${_gfy_gd##*/}\" = \".git\" ]; then
+    _gfy_root=${_gfy_gd%/*}
+  elif [ -f \"$_gfy_gd/gitdir\" ]; then
+    _gfy_wt=$(sed 1q \"$_gfy_gd/gitdir\")
+    case $_gfy_wt in /*) _gfy_root=${_gfy_wt%/*} ;; esac
+  fi
+fi
+[ -n \"$_gfy_root\" ] || _gfy_root=$(git rev-parse --show-toplevel)
+";
+
 /// Go `managedGitHooks`.
 const MANAGED_GIT_HOOKS: [&str; 3] = ["post-commit", "post-merge", "post-checkout"];
 
@@ -265,8 +281,11 @@ fn resolve_hooks_dir(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
 /// Go `hookScript`: the exact text `hook_install` writes for hook `h`; `self_` is Go's `self`.
 fn hook_script(h: &str, self_: &str) -> String {
     // Root resolved at hook time: shared hooks serve every worktree.
+    // D-117: with GIT_DIR exported from a subdirectory `--show-toplevel` echoes that subdirectory,
+    // so derive the root from the git dir first: the parent of a primary `.git`, the dirname of a
+    // linked worktree's `gitdir` file, else git's own answer.
     let body = format!(
-        "exec {} update \"$(git rev-parse --show-toplevel)\" >/dev/null 2>&1 || true\n",
+        "{ROOT_SNIPPET}exec {} update \"$_gfy_root\" >/dev/null 2>&1 || true\n",
         quote(self_.as_bytes())
     );
     if h == "post-checkout" {
