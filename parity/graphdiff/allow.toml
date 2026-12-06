@@ -605,6 +605,55 @@ kind = "edge"
 relation = "calls"
 source_file = "*.hxx"
 
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.h"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-052"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.cpp"
+
 # D-073: TS class fields and constructor parameter properties are nodes with a `defines` edge
 # from the class (graphify-rs-a9n.13; beyond upstream, aligned with D-050 / 0gc.29). The node rule
 # cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.
