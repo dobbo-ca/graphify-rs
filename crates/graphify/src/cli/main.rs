@@ -1541,11 +1541,21 @@ pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
         .collect()
 }
 
-/// Go `cmdAffected`: `affected [file...|-] [--depth N] [--relation R]`.
-pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+/// Whether an `affected` argument names a file: a corpus `source_file`, a file on disk, or a path
+/// (has `/` or `\`, no `:`), so a deleted file is skipped as in Go, not looked up as a symbol.
+fn is_file_seed(g: &query::Graph, a: &str) -> bool {
+    let a = a.strip_prefix("./").unwrap_or(a);
+    Path::new(a).exists()
+        || g.nodes.iter().any(|n| n.source_file == a)
+        || (a.contains(['/', '\\']) && !a.contains(':'))
+}
+
+/// Go `cmdAffected`:`affected [file...|-] [--depth N] [--relation R]`.
+pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let g = query_load(&default_graph_path())?;
     let args = strs(args);
     let (mut files, mut relations, mut depth) = (Vec::new(), Vec::new(), 0);
+    let mut seeds = Vec::new();
     let depth_of =
         |s: &str| atoi(s).map_err(|_| Error::Msg("--depth must be an integer".to_string()));
     let mut i = 0;
@@ -1564,12 +1574,15 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Res
             relations.push(v.to_string());
         } else if a == "-" {
             files.extend(read_path_list(io::stdin().lock()));
-        } else {
+        } else if is_file_seed(&g, a) {
             files.push(a.to_string());
+        } else {
+            // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
+            seeds.push(super::lookup::resolve_seed(&g, a, stderr)?);
         }
         i += 1;
     }
-    if files.is_empty() {
+    if files.is_empty() && seeds.is_empty() {
         files = git_changed_files(".");
         if files.is_empty() {
             return Err(Error::Msg(
@@ -1579,7 +1592,12 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Res
         }
         w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
     }
-    let res = query::affected(&g, &files, &query::AffectedOptions { depth, relations });
+    let res = query::affected_seeds(
+        &g,
+        &files,
+        &seeds,
+        &query::AffectedOptions { depth, relations },
+    );
     if res.changed.is_empty() {
         return w!(stdout, "no graph nodes are defined in those files\n");
     }
