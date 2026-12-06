@@ -150,3 +150,33 @@ fn test_unquote() {
     assert_eq!(crate::extract::golang::unquote("`a'"), "a");
     assert_eq!(crate::extract::golang::unquote("\"a\"b\""), "a\"b");
 }
+
+/// A bare Zig call names a free function, never a method (graphify-rs-0gc.56, D-098).
+#[test]
+fn test_zig_bare_call_skips_methods_d098() {
+    kinds::register_kinds();
+    let run = |src: &str| {
+        let results = vec![crate::extract::file_from_bytes("a.zig", src.as_bytes())];
+        let ext = resolve(&results, &["a.zig".to_string()], 1);
+        let id2label: BTreeMap<String, String> = ext
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.label.clone()))
+            .collect();
+        let mut got: Vec<String> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .map(|e| format!("{}->{}", id2label[&e.source], id2label[&e.target]))
+            .collect();
+        got.sort();
+        got
+    };
+    let method = "const S = struct {\n    pub fn run(self: S) void { _ = self; }\n};\n";
+    // free run and method S.run: the bare call binds the free function
+    let both = format!("{method}pub fn run() void {{}}\npub fn main() void {{\n    run();\n}}\n");
+    assert_eq!(run(&both), ["main()->run()"]);
+    // only the method: no edge
+    let only = format!("{method}pub fn main() void {{\n    run();\n}}\n");
+    assert!(run(&only).is_empty());
+}

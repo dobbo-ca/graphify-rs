@@ -1416,6 +1416,12 @@ impl Binder<'_, '_> {
                                 .as_slice(),
                         );
                     }
+                    if c.recv.is_empty() && r.file.ends_with(".zig") {
+                        // A bare Zig call names a free function, never a method.
+                        let free = |id: &str| text(owner, id).is_empty();
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Owned(keep(&all, free));
+                    }
                     if is_new {
                         all = Cow::Borrowed(ids(self.new_ids, &c.callee));
                         here = Cow::Borrowed(self.new_here.get(&lkey).map_or(&[], Vec::as_slice));
