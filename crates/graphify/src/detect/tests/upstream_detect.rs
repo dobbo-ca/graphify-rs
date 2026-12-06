@@ -2012,36 +2012,36 @@ const SHEBANG_HOLDS: &[ShebangCase] = &[
 /// Go's `env` parsing skips every `-word` and `NAME=value` word and takes the next one as the
 /// interpreter, with no operands, quoting or `-S` splitting.
 const SHEBANG_PINNED: &[ShebangCase] = &[
-    // pins Go v0.12.0 (the versioned name, no extractor); upstream 0.9.107 emits python3/python2/lua/php and CODE -> P3 (B54)
+    // D-109: the versioned name keeps its interpreter, but ShebangExt falls back to the unversioned extractor
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/bin/env python3.12\nx = 1\n",
         Some("python3.12"),
-        Some(""),
+        Some(".py"),
     ),
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/local/bin/python3.11\nx = 1\n",
         Some("python3.11"),
-        Some(""),
+        Some(".py"),
     ),
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/bin/python2.7\nx = 1\n",
         Some("python2.7"),
-        Some(""),
+        Some(".py"),
     ),
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/bin/lua5.4\nx = 1\n",
         Some("lua5.4"),
-        Some(""),
+        Some(".lua"),
     ),
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/bin/env php8.2\nx = 1\n",
         Some("php8.2"),
-        Some(""),
+        Some(".php"),
     ),
     // pins Go v0.12.0 (`python3"`: no shlex quoting); upstream 0.9.107 emits python3 -> P3
     (
@@ -2439,4 +2439,21 @@ fn git_dir_symlink_is_followed() {
         find_vcs_root(&t.join("repo"), &env_home(t.join("nohome"))),
         Some(t.join("repo"))
     );
+}
+
+/// D-109 fixture `a93/sheb`: versioned interpreters fall back to the unversioned extractor.
+#[test]
+fn shebang_ext_versioned_interpreters() {
+    for (src, want) in [
+        (&b"#!/bin/bash5\n"[..], ".sh"),
+        (b"#!/usr/bin/env node22\n", ".js"),
+        (b"#!/usr/bin/env ruby3.2\n", ".rb"),
+        (b"#!/usr/bin/env python3.11\n", ".py"),
+        (b"#!/usr/bin/env python3.11.4\n", ".py"),
+        (b"#!/usr/bin/env perl5\n", ""),
+        (b"#!/usr/bin/env python3.\n", ""),
+        (b"#!/usr/bin/env 3\n", ""),
+    ] {
+        assert_eq!(shebang_ext(src), want, "{}", crate::detect::go_lossy(src));
+    }
 }
