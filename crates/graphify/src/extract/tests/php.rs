@@ -392,6 +392,27 @@ fn test_php_method_scope_closure_call_attributes_to_closure_not_method() {
     assert!(!has_edge(&ext, "Service.run()", "calls", "target()"));
 }
 
+#[test]
+fn test_php_method_closure_self_calls_resolve_against_the_enclosing_type() {
+    for recv in ["$this->", "self::", "static::"] {
+        let src = format!(
+            "<?php\n\
+             class Service {{\n\
+             \x20   function run($xs) {{\n\
+             \x20       return array_map(fn($x) => {recv}fmt($x), $xs);\n\
+             \x20   }}\n\
+             \x20   function fmt($x) {{ return $x; }}\n\
+             }}\n"
+        );
+        let ext = run(&[("svc.php", src.as_str())]);
+        assert!(
+            has_edge(&ext, "{closure#1}()", "calls", "Service.fmt()"),
+            "{recv}: {:?}",
+            pairs(&ext, "calls")
+        );
+    }
+}
+
 // test_php_class_const_initializer_refs.py (B46, D-114): a `Scope::MEMBER` whose scope is a type
 // of the same file is a `references_constant` edge from the function, or from the class for an
 // initialiser or a parameter default. Go has no such relation and reads no class-level

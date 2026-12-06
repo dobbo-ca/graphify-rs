@@ -61,7 +61,7 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
                     stack.push((body, 0));
                 }
             }
-            _ => php_closures(b, cx, Some(c), src),
+            _ => php_closures(b, cx, Some(c), "", src),
         }
     }
 }
@@ -76,8 +76,8 @@ fn php_func(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     b.def(&id, &name, &format!("{name}()"), line(n));
     php_signature(b, cx, &id, "", n, src);
     let body = n.child_by_field_name("body");
-    php_calls(b, cx, body, &id, src);
-    php_closures(b, cx, body, src);
+    php_calls(b, cx, body, &id, "", src);
+    php_closures(b, cx, body, "", src);
 }
 
 /// Go `phpType`: records a class/interface/trait/enum and the methods in its body, scoping each
@@ -129,8 +129,8 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         });
         php_signature(b, cx, &mid, &type_id, m, src);
         let mbody = m.child_by_field_name("body");
-        php_calls(b, cx, mbody, &mid, src);
-        php_closures(b, cx, mbody, src);
+        php_calls(b, cx, mbody, &mid, "", src);
+        php_closures(b, cx, mbody, &name, src);
     }
 }
 
@@ -169,7 +169,7 @@ static PHP_CLOSURE_KINDS: OnceLock<u32> = OnceLock::new();
 /// B45: a node for every `function () {}` and `fn () =>` under `n`, in document order, with the
 /// calls of its body (a nested closure's excepted) credited to it. A closure passed to a routing
 /// call is named `VERB /path`, any other `{closure#N}`; both are labelled `name()`.
-fn php_closures(b: &mut Builder, cx: &mut Cx, n: Option<Node<'_>>, src: &[u8]) {
+fn php_closures(b: &mut Builder, cx: &mut Cx, n: Option<Node<'_>>, owner: &str, src: &[u8]) {
     let mask = *PHP_CLOSURE_KINDS.get().expect("register_kinds");
     walk_kinds(n, mask, |c| {
         let name = php_route_name(c, src).unwrap_or_else(|| {
@@ -181,7 +181,7 @@ fn php_closures(b: &mut Builder, cx: &mut Cx, n: Option<Node<'_>>, src: &[u8]) {
             b.def(&id, &name, &format!("{name}()"), line(c));
         }
         php_signature(b, cx, &id, "", c, src);
-        php_calls(b, cx, c.child_by_field_name("body"), &id, src);
+        php_calls(b, cx, c.child_by_field_name("body"), &id, owner, src);
         true
     });
 }
@@ -368,8 +368,17 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
 /// Go `phpCalls`: walks a function/method body and records each call site. Direct calls (`f()`),
 /// method calls (`$x->f()`, `$x?->f()`), and static calls (`C::f()`) all record the trailing
 /// simple name. A closure is its own caller (B45), so its body is left to `php_closures`; a
-/// `Scope::MEMBER` is a reference from the caller (B46).
-fn php_calls(b: &mut Builder, cx: &mut Cx, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+/// `Scope::MEMBER` is a reference from the caller (B46). `owner` is the type enclosing a closure
+/// caller: a `$this`/`self`/`static` receiver is recorded as that type, since the closure has no
+/// type of its own for the resolver to look up.
+fn php_calls(
+    b: &mut Builder,
+    cx: &mut Cx,
+    body: Option<Node<'_>>,
+    caller_id: &str,
+    owner: &str,
+    src: &[u8],
+) {
     if body.is_none() {
         return;
     }
@@ -396,12 +405,11 @@ fn php_calls(b: &mut Builder, cx: &mut Cx, body: Option<Node<'_>>, caller_id: &s
                 if let Some(nm) = c.child_by_field_name("name")
                     && nm.kind() == "name"
                 {
-                    b.call_recv(
-                        caller_id,
-                        &node_text(nm, src),
-                        &recv_text(Some(c), Some(nm), src),
-                        line(c),
-                    );
+                    let mut recv = recv_text(Some(c), Some(nm), src);
+                    if !owner.is_empty() && matches!(recv.as_str(), "$this" | "self" | "static") {
+                        recv = owner.to_string();
+                    }
+                    b.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                 }
             }
             _ => {}
