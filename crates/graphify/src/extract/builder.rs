@@ -118,6 +118,20 @@ impl Builder {
     /// parts...)`. A name that is all punctuation must not take the file's id: it becomes
     /// `id("blank")`.
     pub(crate) fn id(&self, parts: &[&str]) -> String {
+        let (id, raw) = self.id_raw(parts);
+        self.claim(id, &raw)
+    }
+
+    /// [`Builder::id`] without the claim (D-040): the plain id of `parts`. The late kinds (fields,
+    /// enum members, variants, interface signatures, globals) use it and step aside by their own
+    /// suffix when a node holds the id; they never take a salted id, and never make an earlier
+    /// declaration's spelling the one that gets salted.
+    pub(crate) fn plain_id(&self, parts: &[&str]) -> String {
+        self.id_raw(parts).0
+    }
+
+    /// The plain id, and the spelling to claim it with.
+    fn id_raw(&self, parts: &[&str]) -> (String, String) {
         let mut all: Vec<&str> = vec![&self.stem];
         if !self.js_ns.is_empty() {
             // ponytail: the "ns" part keeps members off plain ids, a name "ns_x" still collides
@@ -128,9 +142,9 @@ impl Builder {
         let id = make_id(&all);
         if id == self.file_id {
             // ponytail: every such name in a file shares one node, as before
-            return self.id(&["blank"]);
+            return self.id_raw(&["blank"]);
         }
-        self.claim(id, &all[1..].join("\0"))
+        (id, all[1..].join("\0"))
     }
 
     /// D-040: `plain` for the spelling `raw` that first takes it; a later, differently spelled

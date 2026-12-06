@@ -109,12 +109,14 @@ fn single_line_iota_and_later_typed_runs() {
 
 #[test]
 fn a_function_that_owns_the_type_id_is_no_enum() {
-    // `func level()` casefolds to the id of `type Level`; it owns the id, so there is no
-    // type node and the function must not become the enum.
+    // `func level()` casefolds to the id of `type Level`. Since graphify-rs-0gc.1 (D-040) the
+    // type takes a salted id, so it is a node of its own and is the enum in either order; the
+    // function never becomes the enum.
     let got = case_of(
         "package p\nfunc level() int { return 0 }\ntype Level int\nconst (\n\tDebug Level = iota\n\tInfo\n)\n",
     );
-    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|(s, _)| s == "Level"), "{got:?}");
     // With the type first, the type is the enum.
     let got = case_of(
         "package p\ntype Level int\nfunc level() int { return 0 }\nconst (\n\tDebug Level = iota\n\tInfo\n)\n",

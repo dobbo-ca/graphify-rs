@@ -741,10 +741,11 @@ fn py_walk_docstrings(b: &mut Builder, n: Node<'_>, parent_id: &str, src: &[u8])
                 let name = field_text(n, "name", src);
                 let body = n.child_by_field_name("body");
                 if let Some(body) = body.filter(|_| !name.is_empty()) {
-                    let mut nid = b.id(&[&name]);
-                    if parent_id != b.file_id {
-                        nid = b.child_id(parent_id, &name);
-                    }
+                    let nid = if parent_id == b.file_id {
+                        b.id(&[&name])
+                    } else {
+                        b.child_id(parent_id, &name)
+                    };
                     if let Some((text, ln)) = py_docstring(Some(body), src) {
                         b.add_rationale(&text, ln, &nid);
                     }

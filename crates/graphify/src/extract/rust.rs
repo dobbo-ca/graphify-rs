@@ -370,7 +370,7 @@ impl Ex<'_> {
             if vname.is_empty() {
                 continue;
             }
-            let id = self.b.id(&[&name, &vname]);
+            let id = self.b.plain_id(&[&name, &vname]);
             // A method of the enum that folds to the same id (`Idle`, `idle()`) keeps it.
             let id = self.free_id(id, "case");
             self.b.add_node(&id, &vname, line(v));
@@ -421,7 +421,7 @@ impl Ex<'_> {
             if fname.is_empty() {
                 continue;
             }
-            let id = self.b.id(&[&name, fname]);
+            let id = self.b.plain_id(&[&name, fname]);
             // A method of the type that folds to the same id (`name`, `name()`) keeps it.
             let id = self.free_id(id, "field");
             self.b.add_node(&id, fname, line(f));

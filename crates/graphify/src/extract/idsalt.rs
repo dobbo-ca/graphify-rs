@@ -12,7 +12,8 @@ use crate::idutil::salt_id;
 pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
     let mut owner: HashMap<&str, usize> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
-        if let Some(n) = r.nodes.first() {
+        // The first node is the file's own; a hand-made result with no file has none.
+        if let Some(n) = r.nodes.first().filter(|_| !r.file.is_empty()) {
             owner.entry(&n.id).or_insert(i);
         }
         for n in r.nodes.iter().filter(|n| n.file_type == "heading") {

@@ -1089,7 +1089,8 @@ fn test_js_overload_not_abstract() {
     );
 }
 
-// A class owns its member even when another symbol took the id first.
+// A class owns its member even when another symbol took the id first: since graphify-rs-0gc.1
+// (D-040) the method `Foo.bar()` is its own node (salted id), not the function `foo_bar()`.
 #[test]
 fn test_js_class_member_collisions() {
     let (nodes, edges) =
@@ -1098,8 +1099,8 @@ fn test_js_class_member_collisions() {
         &nodes,
         &edges,
         &[],
+        &[("c.ts:Foo", "contains", "c.ts:Foo.bar()")],
         &[("c.ts:Foo", "contains", "c.ts:foo_bar()")],
-        &[],
     );
 }
 

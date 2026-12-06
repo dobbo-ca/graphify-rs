@@ -136,8 +136,8 @@ fn test_python_nested_method_and_flat_function_are_two_nodes() {
 fn test_python_docstring_of_the_salted_method_stays_on_it() {
     let ext = run(&[(
         "m.py",
-        "class A:\n    def _x(self):\n        \"\"\"private doc\"\"\"\n\
-         \x20   def x(self):\n        \"\"\"public doc\"\"\"\n",
+        "class A:\n    def _x(self):\n        \"\"\"private doc of the hidden twin\"\"\"\n\
+         \x20   def x(self):\n        \"\"\"public doc of the visible twin\"\"\"\n",
     )]);
     assert_unique_ids(&ext);
     let id_of = |l: &str| {
@@ -180,7 +180,7 @@ fn test_js_underscore_twins_keep_the_import_call_on_the_public_one() {
     assert!(labels(&ext).contains("save()"));
     assert!(has_edge(&ext, "go()", "calls", "save()"));
     assert!(!has_edge(&ext, "go()", "calls", "_save()"));
-    // The import binds through `type_defs`, which sees the salted id (upstream: EXTRACTED).
+    // The import binds through `type_defs`, which sees the salted id.
     assert!(has_edge(&ext, "b.js", "imports", "save()"));
     let go = ext.nodes.iter().find(|n| n.label == "go()").unwrap();
     let call = ext
@@ -188,7 +188,9 @@ fn test_js_underscore_twins_keep_the_import_call_on_the_public_one() {
         .iter()
         .find(|e| e.source == go.id && e.relation.as_str() == "calls")
         .unwrap();
-    assert_eq!(call.confidence, crate::model::Confidence::EXTRACTED);
+    // A bare cross-file call binds by name (`disambiguate`), so it is INFERRED as for any name
+    // that is not a twin; salting (graphify-rs-0gc.1, D-040) does not change the confidence.
+    assert_eq!(call.confidence, crate::model::Confidence::INFERRED);
 }
 
 #[test]
