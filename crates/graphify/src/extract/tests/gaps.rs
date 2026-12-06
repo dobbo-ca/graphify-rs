@@ -148,25 +148,16 @@ fn test_gap_ruby_locals_not_self_sends() {
 
 #[test]
 fn test_gap_abstract_does_not_block_single_impl() {
-    // An untyped receiver binds nothing, so the calls go through a
-    // qualifier (the file stem) and a bare name.
-    for (name, file, src, want) in [
-        (
-            "ts",
-            "a.ts",
-            "abstract class Sh { abstract size(): number }\nclass Ci extends Sh { size() { return 1 } }\nfunction useIt() { return a.size() }\n",
-            "useIt() calls Ci.size()",
-        ),
-        (
-            "scala",
-            "a.scala",
-            "trait Sh { def size: Int }\nclass Ci extends Sh { def size: Int = 1 }\nobject O { def useIt() = size() }\n",
-            "O.useIt() calls Ci.size()",
-        ),
-    ] {
-        let (edges, _) = gap_edges(file, src);
-        assert!(edges.contains(want), "{name} same-file: {edges:?}");
-    }
+    // D-090: an untyped JS/TS receiver binds nothing (no file-stem qualifier), so only scala
+    // is checked here.
+    let (edges, _) = gap_edges(
+        "a.scala",
+        "trait Sh { def size: Int }\nclass Ci extends Sh { def size: Int = 1 }\nobject O { def useIt() = size() }\n",
+    );
+    assert!(
+        edges.contains("O.useIt() calls Ci.size()"),
+        "scala same-file: {edges:?}"
+    );
 }
 
 #[test]

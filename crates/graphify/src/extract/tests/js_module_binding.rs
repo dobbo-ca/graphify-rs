@@ -1,0 +1,256 @@
+//! graphify-rs-0gc.2 and graphify-rs-0gc.3: `ns.f()` and `m.f()` bind through the module the
+//! receiver names, to a callable definition only; `const X = require('./m')` is an import, not
+//! a const node. Fixtures: the c105, a93, v105adv, d102 and v102r corpora of upstream parity.
+
+use std::collections::BTreeSet;
+
+use crate::extract::tests::util::resolve_src;
+
+type Out = (BTreeSet<[String; 2]>, BTreeSet<[String; 3]>);
+
+fn has(o: &Out, s: &str, rel: &str, t: &str) -> bool {
+    o.1.contains(&[s.to_string(), rel.to_string(), t.to_string()])
+}
+
+fn calls_from(o: &Out, s: &str) -> Vec<String> {
+    o.1.iter()
+        .filter(|e| e[1] == "calls" && e[0].starts_with(s))
+        .map(|e| e[2].clone())
+        .collect()
+}
+
+// c105/jsns: the receiver binds through its module, never through a file stem.
+#[test]
+fn namespace_and_require_bind_through_the_module() {
+    let o = resolve_src(&[
+        (
+            "c.js",
+            "function handler() { return 3; }\nmodule.exports = { handler };\n",
+        ),
+        (
+            "m.js",
+            "export function handler() { return 1; }\nexport const config = { handler: 1 };\n",
+        ),
+        ("other.js", "export function handler() { return 2; }\n"),
+        (
+            "use.js",
+            "import * as ns from './m';\nexport function run() { return ns.handler(); }\n",
+        ),
+        (
+            "usec.js",
+            "const m = require('./c');\nfunction go() { return m.handler(); }\nmodule.exports = { go };\n",
+        ),
+    ]);
+    assert!(has(&o, "use.js:run()", "calls", "m.js:handler()"), "{o:?}");
+    assert!(has(&o, "usec.js:go()", "calls", "c.js:handler()"), "{o:?}");
+    assert!(!has(&o, "usec.js:go()", "calls", "m.js:handler()"), "{o:?}");
+    assert!(
+        !has(&o, "use.js:run()", "calls", "other.js:handler()"),
+        "{o:?}"
+    );
+}
+
+// c105/jsnoncall2: an exported object and a const are no call target.
+#[test]
+fn module_member_that_is_a_value_binds_nothing() {
+    let o = resolve_src(&[
+        (
+            "m.js",
+            "export const handler = { a: 1 };\nexport const LIMIT = 5;\n",
+        ),
+        (
+            "m2.js",
+            "const cfg = { a: 1 };\nmodule.exports = { cfg };\n",
+        ),
+        (
+            "use.js",
+            "import * as m from './m';\nexport function run() { m.handler(); return m.LIMIT(); }\n",
+        ),
+        (
+            "usec.js",
+            "const m = require('./m2');\nfunction go() { return m.cfg(); }\nmodule.exports = { go };\n",
+        ),
+    ]);
+    assert!(calls_from(&o, "use.js:").is_empty(), "{o:?}");
+    assert!(calls_from(&o, "usec.js:").is_empty(), "{o:?}");
+}
+
+// v105adv/jscls: a class stays callable through the namespace.
+#[test]
+fn class_stays_callable_through_the_namespace() {
+    let o = resolve_src(&[
+        (
+            "m.js",
+            "export class Widget { }\nexport function make() { return 1; }\n",
+        ),
+        (
+            "use.js",
+            "import * as m from './m';\nexport function run() { return m.Widget(); }\n",
+        ),
+    ]);
+    assert!(has(&o, "use.js:run()", "calls", "m.js:Widget"), "{o:?}");
+}
+
+// A local of the namespace's name hides it.
+#[test]
+fn shadowed_namespace_binds_nothing() {
+    let o = resolve_src(&[
+        ("m.js", "export function handler() { return 1; }\n"),
+        (
+            "use.js",
+            "import * as ns from './m';\nexport function run(ns) { return ns.handler(); }\n",
+        ),
+    ]);
+    assert!(calls_from(&o, "use.js:").is_empty(), "{o:?}");
+}
+
+// A receiver named like a file or a directory says nothing about it.
+#[test]
+fn file_stem_receiver_binds_nothing() {
+    let o = resolve_src(&[
+        ("app/routes.js", "export function get() { return 1; }\n"),
+        (
+            "main.js",
+            "const app = express();\nexport function run() { return app.get(); }\n",
+        ),
+    ]);
+    assert!(calls_from(&o, "main.js:").is_empty(), "{o:?}");
+}
+
+// a93/cjs: `new Widget()` binds to the class of the required module, and no const node of the
+// require is left.
+#[test]
+fn require_binds_new_to_the_class() {
+    let o = resolve_src(&[
+        (
+            "app.js",
+            "const Widget = require('./widget');\nconst make = factory();\nfunction factory() { return 1; }\nfunction main() {\n  const w = new Widget();\n  w.draw();\n}\n",
+        ),
+        (
+            "widget.js",
+            "class Widget {\n  draw() { return 1; }\n}\nmodule.exports = Widget;\n",
+        ),
+    ]);
+    assert!(
+        has(&o, "app.js:main()", "calls", "widget.js:Widget"),
+        "{o:?}"
+    );
+    assert!(
+        !o.0.contains(&["app.js".to_string(), "Widget".to_string()]),
+        "{o:?}"
+    );
+}
+
+// v105adv/jsbarrel2 and jsbarrel3: a destructured require through a barrel reaches the real
+// definition, not a decoy of the same name.
+#[test]
+fn barrel_require_binds_the_definition() {
+    let o = resolve_src(&[
+        (
+            "other.js",
+            "class SourceCode {}\nmodule.exports = SourceCode;\n",
+        ),
+        (
+            "consumer.js",
+            "const { SourceCode } = require('./lib/index');\nfunction create() { return new SourceCode(); }\nmodule.exports = { create };\n",
+        ),
+        (
+            "lib/index.js",
+            "const SourceCode = require('./source');\nmodule.exports = { SourceCode };\n",
+        ),
+        (
+            "lib/source.js",
+            "class SourceCode {}\nmodule.exports = SourceCode;\n",
+        ),
+    ]);
+    assert!(
+        has(
+            &o,
+            "consumer.js:create()",
+            "calls",
+            "lib/source.js:SourceCode"
+        ),
+        "{o:?}"
+    );
+    assert!(!o.0.iter().any(|n| n[1].starts_with('{')), "{o:?}");
+
+    let o = resolve_src(&[
+        (
+            "other.js",
+            "function Thing() { return 2; }\nmodule.exports = Thing;\n",
+        ),
+        (
+            "use.js",
+            "const { Thing } = require('./lib/index');\nfunction main() { return Thing(); }\nmodule.exports = { main };\n",
+        ),
+        (
+            "lib/index.js",
+            "const Thing = require('./thing');\nmodule.exports = { Thing };\n",
+        ),
+        (
+            "lib/thing.js",
+            "function Thing() { return 1; }\nmodule.exports = Thing;\n",
+        ),
+    ]);
+    assert!(
+        has(&o, "use.js:main()", "calls", "lib/thing.js:Thing()"),
+        "{o:?}"
+    );
+    assert!(
+        !has(&o, "use.js:main()", "calls", "other.js:Thing()"),
+        "{o:?}"
+    );
+}
+
+// d102/js1 and v102r/js2: a class extending a required one inherits the real class.
+#[test]
+fn require_base_class_is_inherited() {
+    let o = resolve_src(&[
+        (
+            "base.js",
+            "class Base { hello() {} }\nmodule.exports = Base;\n",
+        ),
+        (
+            "derived.js",
+            "const Base = require('./base');\nclass Derived extends Base { go() {} }\nmodule.exports = Derived;\n",
+        ),
+        (
+            "base3.js",
+            "class Base { hi() {} }\nmodule.exports = { Base };\n",
+        ),
+        (
+            "derived3.js",
+            "const { Base } = require('./base3');\nclass E extends Base {}\n",
+        ),
+    ]);
+    assert!(
+        has(&o, "derived.js:Derived", "inherits", "base.js:Base"),
+        "{o:?}"
+    );
+    assert!(
+        has(&o, "derived3.js:E", "inherits", "base3.js:Base"),
+        "{o:?}"
+    );
+    assert!(
+        !o.0.contains(&["derived.js".to_string(), "Base".to_string()]),
+        "{o:?}"
+    );
+}
+
+// A class named like its file keeps its own qualifier: `Widget.make()` and `w.draw()` bind.
+#[test]
+fn class_named_like_its_file_still_binds() {
+    let o = resolve_src(&[
+        (
+            "Widget.ts",
+            "export class Widget { static make() { return 1; } draw() { return 2; } }\n",
+        ),
+        (
+            "use.ts",
+            "import { Widget } from './Widget';\nexport function run() { Widget.make(); const w = new Widget(); return w.draw(); }\n",
+        ),
+    ]);
+    let c = calls_from(&o, "use.ts:run()");
+    assert!(c.iter().any(|t| t.ends_with("Widget.make()")), "{o:?}");
+    assert!(c.iter().any(|t| t.ends_with("Widget.draw()")), "{o:?}");
+}

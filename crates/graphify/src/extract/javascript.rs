@@ -494,6 +494,7 @@ impl Js {
             }
             "lexical_declaration" | "variable_declaration" => self.js_var_funcs(n, src, owner),
             "expression_statement" => {
+                self.js_module_exports(n, src);
                 if !self.js_member_assign(n, src) {
                     // Only a closure in a call statement is the file's call.
                     let mut owner = owner.to_string();
@@ -647,6 +648,7 @@ impl Js {
         if f.kind() == "identifier" && node_text(f, src) == "require" {
             if let Some(a) = one {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
+                self.js_require_names(n, src);
             }
         } else if f.kind() == "import" {
             if js_in_type_position(n) {
@@ -665,6 +667,108 @@ impl Js {
             }
             self.b
                 .imp_deferred(&js_import_spec(args, src), line(n), &caller);
+        }
+    }
+
+    /// graphify-rs-0gc.3: names what the `require` call `n`, the last import recorded, binds at
+    /// module level. `const X = require('m')` takes the module as `X` (its default export and
+    /// its namespace), `const { A, B: C } = require('m')` takes `A` and `B as C`. A `require`
+    /// in a function binds no module-level name.
+    fn js_require_names(&mut self, n: Node<'_>, src: &[u8]) {
+        let Some(d) = n.parent().filter(|d| d.kind() == "variable_declarator") else {
+            return;
+        };
+        let top = d
+            .parent()
+            .and_then(|x| x.parent())
+            .is_some_and(|x| x.kind() == "program");
+        let Some(nm) = d.child_by_field_name("name").filter(|_| top) else {
+            return;
+        };
+        let mut names: Vec<String> = Vec::new();
+        match nm.kind() {
+            "identifier" => {
+                let l = node_text(nm, src);
+                names.push(format!("default as {l}"));
+                names.push(format!("* as {l}"));
+            }
+            "object_pattern" => {
+                for i in 0..nm.named_child_count() {
+                    let Some(p) = nm.named_child(i) else { continue };
+                    match p.kind() {
+                        "shorthand_property_identifier_pattern" => {
+                            names.push(node_text(p, src).into_owned());
+                        }
+                        "pair_pattern" => {
+                            let k = p.child_by_field_name("key");
+                            let v = p.child_by_field_name("value");
+                            if let (Some(k), Some(v)) = (k, v)
+                                && k.kind() == "property_identifier"
+                                && v.kind() == "identifier"
+                            {
+                                let (k, v) = (node_text(k, src), node_text(v, src));
+                                names.push(if k == v {
+                                    k.into_owned()
+                                } else {
+                                    format!("{k} as {v}")
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(im) = self.b.res.imps.last_mut() {
+            im.names.extend(names);
+        }
+    }
+
+    /// graphify-rs-0gc.3: a module-level `module.exports = Foo` is the default export, and
+    /// `module.exports = { A, B: b }` exports `A` and `b as B`, as `export { A, b as B }` does.
+    fn js_module_exports(&mut self, n: Node<'_>, src: &[u8]) {
+        if n.parent().is_none_or(|p| p.kind() != "program") {
+            return;
+        }
+        let Some(a) = first_named(n).filter(|a| a.kind() == "assignment_expression") else {
+            return;
+        };
+        let (Some(l), Some(r)) = (
+            a.child_by_field_name("left"),
+            a.child_by_field_name("right"),
+        ) else {
+            return;
+        };
+        if l.kind() != "member_expression" || node_text(l, src) != "module.exports" {
+            return;
+        }
+        if r.kind() == "identifier" {
+            self.b.res.default = node_text(r, src).into_owned();
+        } else if r.kind() == "object" {
+            for i in 0..r.named_child_count() {
+                let Some(p) = r.named_child(i) else { continue };
+                match p.kind() {
+                    "shorthand_property_identifier" => {
+                        self.b.res.exports.push(node_text(p, src).into_owned());
+                    }
+                    "pair" => {
+                        let (k, v) = (p.child_by_field_name("key"), p.child_by_field_name("value"));
+                        if let (Some(k), Some(v)) = (k, v)
+                            && k.kind() == "property_identifier"
+                            && v.kind() == "identifier"
+                        {
+                            let (k, v) = (node_text(k, src), node_text(v, src));
+                            self.b.res.exports.push(if k == v {
+                                k.into_owned()
+                            } else {
+                                format!("{v} as {k}")
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -764,6 +868,12 @@ impl Js {
                 let Some(k) = c.named_child(i) else { continue };
                 match k.kind() {
                     "identifier" => names.push(format!("default as {}", node_text(k, src))),
+                    // graphify-rs-0gc.2: `import * as ns` binds the module to `ns`.
+                    "namespace_import" => {
+                        if let Some(id) = child_by_kind(k, "identifier") {
+                            names.push(format!("* as {}", node_text(id, src)));
+                        }
+                    }
                     "named_imports" => {
                         for j in 0..k.named_child_count() {
                             if let Some(sp) = k.named_child(j) {
@@ -1432,7 +1542,7 @@ impl Js {
                     js_func_value(v)
                         || (top
                             && n.kind() == "lexical_declaration"
-                            && js_const_value(d, v, exported))
+                            && js_const_value(d, v, exported, src))
                 });
                 if !skip {
                     self.js_statement(t, src, owner);
@@ -1474,7 +1584,7 @@ impl Js {
         let Some(nm) = d.child_by_field_name("name") else {
             return false;
         };
-        if !js_const_value(d, val, exported) {
+        if !js_const_value(d, val, exported, src) {
             return false;
         }
         if nm.kind() == "object_pattern" && exported {
@@ -2108,14 +2218,14 @@ impl Js {
         }
     }
 
-    /// Whether `name` is the local name of a default import of this file.
+    /// Whether `name` is the local name of a default or namespace import of this file.
     fn is_default_import(&self, name: &str) -> bool {
         self.b.res.imps.iter().any(|im| {
             !im.export
-                && im
-                    .names
-                    .iter()
-                    .any(|n| n.strip_prefix("default as ") == Some(name))
+                && im.names.iter().any(|n| {
+                    n.strip_prefix("default as ") == Some(name)
+                        || n.strip_prefix("* as ") == Some(name)
+                })
         })
     }
 
@@ -2420,7 +2530,11 @@ fn js_func_value(n: Node<'_>) -> bool {
 }
 
 /// Go `jsConstValue`: whether jsConst takes the declarator `d`.
-fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool) -> bool {
+/// graphify-rs-0gc.3: `const X = require('m')` binds an import, it is no const node.
+fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool, src: &[u8]) -> bool {
+    if js_require_call(val, src) {
+        return false;
+    }
     if matches!(
         val.kind(),
         "object"
@@ -2435,6 +2549,16 @@ fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool) -> bool {
     exported
         && d.child_by_field_name("name")
             .is_some_and(|nm| nm.kind() == "identifier")
+}
+
+/// Whether `v` is `require('lit')`, the call `js_call_import` records as an import.
+fn js_require_call(v: Node<'_>, src: &[u8]) -> bool {
+    v.kind() == "call_expression"
+        && v.child_by_field_name("function")
+            .is_some_and(|f| f.kind() == "identifier" && node_text(f, src) == "require")
+        && v.child_by_field_name("arguments").is_some_and(|a| {
+            a.named_child_count() == 1 && a.named_child(0).is_some_and(|x| x.kind() == "string")
+        })
 }
 
 /// Go `jsReceiver`: classifies the object of a member assignment: "this", "exports" (also
