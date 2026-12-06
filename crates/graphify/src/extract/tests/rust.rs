@@ -2194,3 +2194,22 @@ fn test_rust_raw_identifier_field_label_drops_the_prefix() {
     assert!(has_edge(&ext, "Wrapper", "defines", "type"));
     assert_unique_ids(&ext);
 }
+
+#[test]
+fn test_rust_fields_of_a_struct_whose_id_a_function_holds_hang_on_no_function() {
+    // `config()` and `Config` fold to one id; the function node holds it.
+    let ext = run(&[(
+        "a.rs",
+        "pub fn config() -> u8 { 1 }\npub struct Config {\n    pub port: u16,\n}\n\
+         impl Config {\n    pub fn new() -> Self { Config { port: 1 } }\n}\n",
+    )]);
+    let labels = id2label(&ext);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+            && labels
+                .get(e.source.as_str())
+                .is_some_and(|l| l.ends_with(')'))),
+        "a function defines a field"
+    );
+    assert_unique_ids(&ext);
+}

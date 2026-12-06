@@ -397,6 +397,17 @@ impl Ex<'_> {
             return;
         }
         let type_id = self.b.id(&[&name]);
+        // A function of the same folded name can hold the id of the struct: the struct has no
+        // node, and a `defines` edge from the function would be wrong.
+        if !self
+            .b
+            .res
+            .nodes
+            .iter()
+            .any(|n| n.id == type_id && n.label == name)
+        {
+            return;
+        }
         for i in 0..body.named_child_count() {
             let Some(f) = body.named_child(i) else {
                 continue;
