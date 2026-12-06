@@ -1,0 +1,292 @@
+//! graphify-rs-a9n C++ lookup gaps: data member nodes (a9n.16). Oracle: graphifyy 0.9.127,
+//! `extractors/engine.py:11651-11731` (field_declaration -> node, class `defines` field).
+
+use std::collections::BTreeSet;
+
+use crate::extract::{file_from_bytes, resolve};
+
+/// `(source label, relation, target label)` of every edge, and the node labels.
+fn graph(files: &[(&str, &str)]) -> (BTreeSet<String>, BTreeSet<(String, String, String)>) {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| n.label.clone())
+    };
+    let nodes = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    let edges = ext
+        .edges
+        .iter()
+        .map(|e| (label(&e.source), e.relation.to_string(), label(&e.target)))
+        .collect();
+    (nodes, edges)
+}
+
+fn has(e: &BTreeSet<(String, String, String)>, s: &str, r: &str, t: &str) -> bool {
+    e.contains(&(s.to_string(), r.to_string(), t.to_string()))
+}
+
+/// `(id, label)` of every node and `(source id, relation, target id)` of every edge.
+type RawGraph = (Vec<(String, String)>, Vec<(String, String, String)>);
+
+fn raw(files: &[(&str, &str)]) -> RawGraph {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    (
+        ext.nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.label.clone()))
+            .collect(),
+        ext.edges
+            .iter()
+            .map(|e| (e.source.clone(), e.relation.to_string(), e.target.clone()))
+            .collect(),
+    )
+}
+
+fn ids_of<'a>(nodes: &'a [(String, String)], label: &str) -> Vec<&'a str> {
+    nodes
+        .iter()
+        .filter(|(_, l)| l == label)
+        .map(|(i, _)| i.as_str())
+        .collect()
+}
+
+#[test]
+fn struct_and_class_fields_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "opts.h",
+        "struct Options {\n  int WorkersField;\n  static int Counter;\n  int a, *b;\n  int arr[3];\n  unsigned bits : 3;\n  void (*cb)(int);\n  int size() const;\n};\nclass Service {\n  Store* store_;\n  Options opts_;\n};\n",
+    )]);
+    for (owner, f) in [
+        ("Options", "WorkersField"),
+        ("Options", "Counter"),
+        ("Options", "a"),
+        ("Options", "b"),
+        ("Options", "arr"),
+        ("Options", "bits"),
+        ("Options", "cb"),
+        ("Service", "store_"),
+        ("Service", "opts_"),
+    ] {
+        assert!(nodes.contains(f), "missing field node {f}: {nodes:?}");
+        assert!(
+            has(&edges, owner, "defines", f),
+            "missing {owner} defines {f}: {edges:?}"
+        );
+    }
+    // A method declaration is not a field.
+    assert!(
+        !nodes.contains("size"),
+        "method declared as a field: {nodes:?}"
+    );
+}
+
+#[test]
+fn fields_behind_conditionals_and_in_namespaces() {
+    let (_, edges) = graph(&[(
+        "n.hpp",
+        "namespace ns {\nclass C {\n#ifdef X\n  int guarded;\n#endif\n  int plain;\n};\n}\n",
+    )]);
+    assert!(has(&edges, "C", "defines", "guarded"), "{edges:?}");
+    assert!(has(&edges, "C", "defines", "plain"), "{edges:?}");
+}
+
+// Review of #187: a `value_` field next to a `value()` getter must not take the method's id.
+#[test]
+fn field_and_getter_with_one_normalised_id_stay_two_nodes() {
+    // Field first, then the method (`make_id` drops the trailing underscore).
+    let (nodes, edges) = graph(&[(
+        "impl.cc",
+        "class Widget {\n  int count_;\npublic:\n  int count() const { return count_; }\n};\n",
+    )]);
+    assert!(
+        nodes.contains("Widget.count()") && nodes.contains("count_"),
+        "{nodes:?}"
+    );
+    assert!(
+        has(&edges, "Widget", "contains", "Widget.count()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Widget", "defines", "count_"), "{edges:?}");
+    assert!(
+        !has(&edges, "Widget", "defines", "Widget.count()"),
+        "{edges:?}"
+    );
+
+    // Method first (Google style).
+    let (nodes, edges) = graph(&[(
+        "counter.cc",
+        "class Counter {\npublic:\n  int value() const { return value_; }\n  void bump() { value_++; }\nprivate:\n  int value_;\n};\n",
+    )]);
+    assert!(
+        nodes.contains("Counter.value()") && nodes.contains("value_"),
+        "{nodes:?}"
+    );
+    assert!(has(&edges, "Counter", "defines", "value_"), "{edges:?}");
+    assert!(
+        !has(&edges, "Counter", "defines", "Counter.value()"),
+        "{edges:?}"
+    );
+
+    // Two fields whose names normalise alike are two nodes.
+    let (_, edges) = graph(&[("two.h", "class T { int a_; int a; };\n")]);
+    assert!(
+        has(&edges, "T", "defines", "a_") && has(&edges, "T", "defines", "a"),
+        "{edges:?}"
+    );
+}
+
+// Review of #187: template static members and reference members are fields.
+#[test]
+fn template_static_and_reference_members_are_fields() {
+    let (nodes, edges) = graph(&[(
+        "t.h",
+        "class Outer {\n  template <typename T> static T tvar;\n  int& ref_;\n  const int* const cp_;\n};\n",
+    )]);
+    for f in ["tvar", "ref_", "cp_"] {
+        assert!(nodes.contains(f), "missing {f}: {nodes:?}");
+        assert!(has(&edges, "Outer", "defines", f), "{edges:?}");
+    }
+}
+
+#[test]
+fn field_never_takes_a_later_function_or_type_id() {
+    // `Buf_len()` and `Dev_ops` come after the fields that normalise to their ids.
+    let (nodes, edges) = graph(&[(
+        "buf.hpp",
+        "#include <string>\nstruct Buf { std::string data; int len; };\ninline int Buf_len(const Buf& b) { return b.len; }\nstruct Dev { struct Dev_ops* ops; };\nstruct Dev_ops { int open() { return 0; } };\n",
+    )]);
+    for n in ["Buf_len()", "Dev_ops", "Dev_ops.open()", "len", "ops"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(has(&edges, "Buf", "defines", "len"), "{edges:?}");
+    assert!(has(&edges, "Dev", "defines", "ops"), "{edges:?}");
+    assert!(
+        has(&edges, "Dev_ops", "contains", "Dev_ops.open()"),
+        "{edges:?}"
+    );
+    assert!(!has(&edges, "Dev", "defines", "Dev_ops"), "{edges:?}");
+}
+
+#[test]
+fn step_aside_id_is_checked_again() {
+    // `value_field()` takes the first step-aside id, in either order, and a same-named class in
+    // two namespaces does not relabel its method.
+    for src in [
+        "class D { int value_; int value() const { return 0; } int value_field() const { return 1; } };\n",
+        "class D { public: int value() const { return 0; } int value_field() const { return 1; } private: int value_; };\n",
+    ] {
+        let (nodes, edges) = graph(&[("sa.cc", src)]);
+        for n in ["D.value()", "D.value_field()", "value_"] {
+            assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+        }
+        assert!(has(&edges, "D", "defines", "value_"), "{edges:?}");
+        assert!(!has(&edges, "D", "defines", "D.value_field()"), "{edges:?}");
+    }
+    let (nodes, edges) = graph(&[(
+        "twons.cc",
+        "namespace a { class S { int x_; public: int x() const { return 0; } }; }\nnamespace b { class S { int x_; public: int x() const { return 1; } }; }\n",
+    )]);
+    assert!(nodes.contains("S.x()") && nodes.contains("x_"), "{nodes:?}");
+    assert!(has(&edges, "S", "defines", "x_"), "{edges:?}");
+    assert!(!has(&edges, "S", "defines", "S.x()"), "{edges:?}");
+}
+
+#[test]
+fn three_members_with_one_normalised_id_are_three_nodes() {
+    let (nodes, edges) = graph(&[(
+        "three.cc",
+        "class C { static const int SIZE = 4; int size_; public: int size() const { return 0; } };\nclass T { int a; int a_; int A; };\n",
+    )]);
+    for n in ["SIZE", "size_", "C.size()"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    for f in ["SIZE", "size_"] {
+        assert!(has(&edges, "C", "defines", f), "{f}: {edges:?}");
+    }
+    for f in ["a", "a_", "A"] {
+        assert!(has(&edges, "T", "defines", f), "{f}: {edges:?}");
+    }
+}
+
+#[test]
+fn a_class_repeated_in_both_branches_of_an_if_has_one_node_per_field() {
+    let (_, edges) = graph(&[(
+        "ifdef.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    let n = edges
+        .iter()
+        .filter(|(s, r, t)| s == "K" && r == "defines" && t == "n")
+        .count();
+    assert_eq!(n, 1, "{edges:?}");
+    let (nodes, _) = graph(&[(
+        "ifdef2.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    assert_eq!(nodes.iter().filter(|l| *l == "n").count(), 1, "{nodes:?}");
+}
+
+#[test]
+fn pointer_to_member_fields_make_no_node() {
+    let (nodes, edges) = graph(&[(
+        "macro.h",
+        "class Q { int (Q::*pmf)(int); int Q::*pm; int ok; };\n",
+    )]);
+    assert!(nodes.contains("ok"), "{nodes:?}");
+    assert_eq!(nodes.iter().filter(|l| *l == "Q").count(), 1, "{nodes:?}");
+    assert!(!has(&edges, "Q", "defines", "Q"), "{edges:?}");
+}
+
+// Review of #187: a field never takes the id of the stub node of a type the file only names.
+#[test]
+fn field_never_takes_the_id_of_a_type_stub() {
+    let (nodes, edges) = raw(&[(
+        "router.cc",
+        "#include <vector>\nclass Router : public Router_base { std::vector<int> routes; Router_base* base; };\nusing Conn_ptr = std::shared_ptr<Conn>;\nclass Conn { Conn_ptr ptr; };\n",
+    )]);
+    let label = |id: &str| {
+        nodes
+            .iter()
+            .find(|(i, _)| i == id)
+            .map_or(id.to_string(), |(_, l)| l.clone())
+    };
+    let has_edge = |s: &str, r: &str, t: &str| {
+        edges
+            .iter()
+            .any(|(a, b, c)| label(a) == s && b == r && label(c) == t)
+    };
+    assert!(has_edge("Router", "inherits", "Router_base"), "{edges:?}");
+    assert!(has_edge("Router", "references", "Router_base"), "{edges:?}");
+    assert!(has_edge("Router", "defines", "base"), "{edges:?}");
+    assert!(has_edge("Conn", "references", "Conn_ptr"), "{edges:?}");
+    assert!(has_edge("Conn", "defines", "ptr"), "{edges:?}");
+}
+
+// A class read twice defines each field once: counted by id, not by label.
+#[test]
+fn a_class_repeated_in_both_branches_of_an_if_defines_each_field_once() {
+    let (nodes, edges) = raw(&[(
+        "ifdef3.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    assert_eq!(ids_of(&nodes, "n").len(), 1, "{nodes:?}");
+    assert_eq!(
+        edges.iter().filter(|(_, r, _)| r == "defines").count(),
+        1,
+        "{edges:?}"
+    );
+}

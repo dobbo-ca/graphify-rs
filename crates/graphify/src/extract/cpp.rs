@@ -13,13 +13,27 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds
 use super::c::sig_types;
 use super::extract::{Def, Result};
 use super::lua::first_named;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// The Go `builder` plus its `cppTParams` (the template parameters in scope).
 struct Cpp {
     b: Builder,
     /// Go `cppTParams`.
     t_params: HashSet<String>,
+    /// The data members seen so far, emitted once the whole file is read.
+    late_fields: Vec<LateField>,
+    /// The ids of the stub nodes resolve makes for the types this file names and does not define
+    /// (`make_id(stem, Name)`): a member never takes one.
+    stub_ids: HashSet<String>,
+}
+
+/// A data member waiting for the end of the file: by then every function, method and type has
+/// its node, so the member can step aside from any of them.
+struct LateField {
+    type_id: String,
+    owner: String,
+    name: String,
+    loc: Loc,
 }
 
 /// Go `extractCpp`: `None` when the parse budget stops the parse (see `builder`).
@@ -30,9 +44,13 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         let mut c = Cpp {
             b: Builder::new(rel),
             t_params: HashSet::new(),
+            late_fields: Vec::new(),
+            stub_ids: HashSet::new(),
         };
 
         c.cpp_items(root, src);
+        c.cpp_reserve_stubs();
+        c.cpp_flush_fields();
         c.b.res
     })
 }
@@ -330,6 +348,19 @@ impl Cpp {
             {
                 self.cpp_type_refs(type_id, m.child_by_field_name("type"), src, line(m));
             }
+            if m.kind() == "field_declaration" {
+                self.cpp_fields(m, type_id, name, src);
+            }
+            // `template <class T> static T v;` is a variable template member.
+            if m.kind() == "template_declaration" {
+                for j in 0..m.named_child_count() {
+                    if let Some(c) = m.named_child(j)
+                        && matches!(c.kind(), "declaration" | "field_declaration")
+                    {
+                        self.cpp_fields(c, type_id, name, src);
+                    }
+                }
+            }
             if m.kind() != "function_definition" {
                 continue;
             }
@@ -358,6 +389,88 @@ impl Cpp {
             self.cpp_signature(&mid, m, src);
             self.cpp_calls(m.child_by_field_name("body"), &mid, src);
         }
+    }
+
+    /// Upstream 0.9.127 `engine.py:11651`: a node and a `defines` edge from the class for each
+    /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
+    /// A method declaration is not a field.
+    fn cpp_fields(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
+        for i in 0..m.child_count() {
+            let Some(d) = m.child(i) else { continue };
+            if m.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            // `int Q::*pm;` parses as the field `Q` followed by an ERROR: a pointer to member.
+            if m.child(i + 1).is_some_and(|x| x.is_error()) {
+                continue;
+            }
+            let fname = cpp_field_name(d, src);
+            if fname.is_empty() {
+                continue;
+            }
+            self.late_fields.push(LateField {
+                type_id: type_id.to_string(),
+                owner: owner.to_string(),
+                name: fname,
+                loc: line(d),
+            });
+        }
+    }
+
+    /// Reserves the id of the stub node of every type the file names (`Router_base` in
+    /// `class Router : public Router_base`): resolve makes it after this pass, from the same
+    /// `make_id(stem, Name)` a definition of the type has, and a node with that id owns it.
+    fn cpp_reserve_stubs(&mut self) {
+        let ids: Vec<String> = self
+            .b
+            .res
+            .type_refs
+            .iter()
+            .filter(|t| t.stub)
+            .map(|t| self.b.id(&[&t.name]))
+            .collect();
+        self.stub_ids.extend(ids);
+    }
+
+    /// Emits the data members once the file is read. A field never takes the id of another
+    /// node, whichever came first (`value_` beside `value()`, `Dev::ops` beside a later
+    /// `struct Dev_ops`): it tries `make_id(stem, class, name)`, then `...field`, `...field_2`.
+    /// A (class, name) pair seen twice (a class in both branches of an `#if`) is one node.
+    fn cpp_flush_fields(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for f in std::mem::take(&mut self.late_fields) {
+            if !done.insert((f.type_id.clone(), f.name.clone())) {
+                continue;
+            }
+            let fid = self.cpp_free_id(&[&f.owner, &f.name], "field");
+            self.b.add_node(&fid, &f.name, f.loc);
+            self.b.res.edges.push(Edge {
+                source: f.type_id,
+                target: fid,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: f.loc,
+                ..Edge::default()
+            });
+        }
+    }
+
+    /// The first of `parts`, `parts + suffix`, `parts + suffix + 2`, ... that no node has.
+    fn cpp_free_id(&self, parts: &[&str], suffix: &str) -> String {
+        let mut p = parts.to_vec();
+        let plain = self.b.id(&p);
+        p.push(suffix);
+        std::iter::once(plain)
+            .chain(std::iter::once(self.b.id(&p)))
+            .chain((2..).map(|n| {
+                let num = n.to_string();
+                let mut q = p.clone();
+                q.push(&num);
+                self.b.id(&q)
+            }))
+            .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
+            .expect("unbounded range")
     }
 
     /// Go `cppInclude`: records the included header. `#include "x.h"` records the path without
@@ -500,6 +613,31 @@ fn cpp_is_method_decl(d: Option<Node<'_>>) -> bool {
     inner.is_none_or(|i| i.kind() != "parenthesized_declarator")
 }
 
+/// The member name inside a field declarator: pointers, references, arrays, initialisers and
+/// function-pointer wrappers (`(*cb)(int)`) are stripped down to the `field_identifier`. A
+/// pointer to member (`int (Q::*pmf)(int)`) is no field: the walk stops at the ERROR the
+/// grammar makes of `Q::`, so no name comes back.
+fn cpp_field_name(d: Node<'_>, src: &[u8]) -> String {
+    let mut cur = d;
+    loop {
+        match cur.kind() {
+            "field_identifier" | "identifier" => return node_text(cur, src).into_owned(),
+            "ERROR" => return String::new(),
+            "parenthesized_declarator" => match first_named(cur) {
+                Some(x) => cur = x,
+                None => return String::new(),
+            },
+            _ => match cur
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(cur))
+            {
+                Some(x) => cur = x,
+                None => return String::new(),
+            },
+        }
+    }
+}
+
 /// Go `cppDeclaratorName`: descends a function_definition's declarator chain to its innermost
 /// name, returning (scope, name). scope is non-empty only for out-of-line `Scope::name`
 /// definitions.
@@ -558,6 +696,10 @@ pub(super) fn register_kinds() {
 #[cfg(test)]
 #[path = "tests/cpp.rs"]
 mod cpp_tests;
+
+#[cfg(test)]
+#[path = "tests/cpp_lookup.rs"]
+mod cpp_lookup_tests;
 
 #[cfg(test)]
 #[path = "tests/preproc.rs"]
