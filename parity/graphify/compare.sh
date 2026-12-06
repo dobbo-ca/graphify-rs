@@ -12,10 +12,29 @@ bad() { echo "DIFF: $1"; fail=1; }
 show() { diff -a -u "$1" "$2" | head -40; }
 echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 
+# same <go-file> <rs-file>: cmp, minus the two recorded transcript divergences (D-CLI-02, D-CLI-03):
+#   .exit    ask or query exit 4 where Go exits 0; explain or path exit 3 or 4 where Go exits 1
+#   .stdout  ask output that starts with the two-line `[!] TRUNCATED` notice Go does not print
+same() {
+  cmp -s "$1" "$2" && return 0
+  case ${2##*/} in
+  *.exit)
+    c=$(awk -v n="${2##*/}" 'sub(/\.exit$/, "", n) && $1 == n { print $3 }' /parity/graphify/commands.txt)
+    case "$c $(cat "$1") $(cat "$2")" in
+    "ask 0 4" | "query 0 4" | "explain 1 3" | "explain 1 4" | "path 1 3" | "path 1 4") return 0 ;;
+    esac ;;
+  *.stdout)
+    if head -n 1 "$2" | grep -q '^\[!\] TRUNCATED: showing '; then
+      tail -n +3 "$2" | cmp -s "$1" - && return 0
+    fi ;;
+  esac
+  cmp "$1" "$2"
+}
+
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
   [ -e "$f" ] || continue
-  cmp "$go/t/${f##*/}" "$f" || { bad "t/${f##*/}"; show "$go/t/${f##*/}" "$f"; }
+  same "$go/t/${f##*/}" "$f" || { bad "t/${f##*/}"; show "$go/t/${f##*/}" "$f"; }
 done
 
 # graphify-out per corpus, only once `build` is listed; export files only once `export` is
