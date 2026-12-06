@@ -7,7 +7,7 @@
 //! Go binds a call by name (`resolve.go:774-853`): Java and Kotlin overloads share one node id,
 //! and the name index holds an id once, so an overloaded member binds like any other. Go has no
 //! guard for a class with an out-of-corpus base, so a bare call there binds to the only
-//! definition of the name in the corpus.
+//! definition of the name in the corpus (P3 B25 / D-105 adds the guard, so these now match upstream).
 //!
 //! Not ported, all "Go lacks it" (B43: Go reads no property initializer and no `init` block, so no
 //! call of either has an edge): `test_a_property_initializer_call_still_resolves`,
@@ -195,7 +195,6 @@ fn test_kotlin_call_to_an_overloaded_kotlin_object_method_resolves() {
 
 // ---- inherited external methods ----
 
-// pins Go v0.12.0 (the bare call binds to the only `getString`); upstream 0.9.107 emits no edge -> P3 (B25)
 #[test]
 fn test_an_external_base_does_not_bind_a_bare_call_to_an_unrelated_class() {
     let edges = calls(&[
@@ -206,12 +205,11 @@ fn test_an_external_base_does_not_bind_a_bare_call_to_an_unrelated_class() {
         ),
     ]);
     assert!(
-        edges.contains(&pair("Screen:Screen.title()", "Prefs:Prefs.getString()")),
+        !edges.contains(&pair("Screen:Screen.title()", "Prefs:Prefs.getString()")),
         "{edges:?}"
     );
 }
 
-// pins Go v0.12.0 (the bare call binds to the only `getString`); upstream 0.9.107 emits no edge -> P3 (B25)
 #[test]
 fn test_a_java_class_with_an_external_base_gets_the_same_guard() {
     let edges = calls(&[
@@ -222,7 +220,7 @@ fn test_a_java_class_with_an_external_base_gets_the_same_guard() {
         ),
     ]);
     assert!(
-        edges.contains(&pair("Screen:Screen.t()", "Prefs:Prefs.getString()")),
+        !edges.contains(&pair("Screen:Screen.t()", "Prefs:Prefs.getString()")),
         "{edges:?}"
     );
 }
@@ -247,9 +245,8 @@ fn test_an_in_repo_base_that_extends_an_external_class_still_taints_its_children
         )),
         "in-repo member kept: {edges:?}"
     );
-    // pins Go v0.12.0 (the bare call binds to the only `getString`); upstream 0.9.107 emits no edge -> P3 (B25)
     assert!(
-        edges.contains(&pair("Screen:Screen.b()", "Prefs:Prefs.getString()")),
+        !edges.contains(&pair("Screen:Screen.b()", "Prefs:Prefs.getString()")),
         "{edges:?}"
     );
 }
