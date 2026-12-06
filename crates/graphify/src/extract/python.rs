@@ -112,7 +112,7 @@ impl<'t> Py<'t> {
             "class_definition" => self.py_class(n, None, src),
             "type_alias_statement" => {
                 let name = field_text(n, "left", src);
-                let name = name.split('[').next().unwrap_or("").trim();
+                let name = trim_space(name.split('[').next().unwrap_or(""));
                 let target = field_text(n, "right", src);
                 self.py_type_node(name, &target, true, n);
             }
@@ -204,7 +204,7 @@ impl<'t> Py<'t> {
     /// makes no node; NewType never skips.
     fn py_type_node(&mut self, name: &str, target: &str, skip_same: bool, n: Node<'t>) {
         let last = target.split('[').next().unwrap_or("").rsplit('.').next();
-        if name.is_empty() || (skip_same && last.is_some_and(|l| l.trim() == name)) {
+        if name.is_empty() || (skip_same && last.is_some_and(|l| trim_space(l) == name)) {
             return;
         }
         let id = self.b.id(&[name]);
