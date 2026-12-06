@@ -408,3 +408,51 @@ fn test_ensure_merge_attr_read_error_is_read() {
         format!("read {r}/.gitattributes: is a directory")
     );
 }
+
+// ---- D-117 (graphify-rs-0gc.68): the hook roots the rebuild under an exported GIT_DIR ----
+
+/// Runs the installed post-commit hook of `repo` from `cwd` with `git_dir` exported, using a stub
+/// executable that records its second argument; returns that root.
+fn hook_root(repo: &TempDir, hook: &Path, cwd: &Path, git_dir: &Path) -> String {
+    let stub = repo.join("stub.sh");
+    write_exec(&stub, b"#!/bin/sh\nprintf %s \"$2\" > \"$0.out\"\n");
+    let exe = stub.to_str().unwrap_or_else(|| panic!("utf8 path"));
+    write_exec(hook, hook_script("post-commit", exe).as_bytes());
+    let _ = std::fs::remove_file(repo.join("stub.sh.out"));
+    let st = std::process::Command::new("/bin/sh")
+        .arg(hook)
+        .current_dir(cwd)
+        .env("GIT_DIR", git_dir)
+        .status()
+        .unwrap_or_else(|e| panic!("run hook: {e}"));
+    assert!(st.success(), "hook exit {st}");
+    read(&repo.join("stub.sh.out"))
+}
+
+fn canon(p: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|e| panic!("canonicalize {}: {e}", p.display()))
+}
+
+#[test]
+fn hook_roots_at_top_under_exported_git_dir() {
+    let repo = TempDir::new();
+    init(&repo);
+    git_run(repo.path(), &["config", "user.email", "a@b.c"]);
+    git_run(repo.path(), &["config", "user.name", "t"]);
+    git_run(repo.path(), &["commit", "--allow-empty", "-m", "x"]);
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let hook = repo.join("hook.sh");
+
+    // Primary checkout: GIT_DIR exported, cwd in sub/ (show-toplevel would say sub).
+    let got = hook_root(&repo, &hook, &sub, &repo.join(".git"));
+    assert_eq!(canon(Path::new(&got)), canon(repo.path()));
+
+    // Linked worktree: the worktree, not the main checkout.
+    let wt = repo.join("wt");
+    git_run(repo.path(), &["worktree", "add", "-q", "wt"]);
+    let wsub = wt.join("sub");
+    std::fs::create_dir_all(&wsub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let got = hook_root(&repo, &hook, &wsub, &repo.join(".git/worktrees/wt"));
+    assert_eq!(canon(Path::new(&got)), canon(&wt));
+}
