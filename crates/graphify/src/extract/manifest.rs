@@ -270,14 +270,15 @@ fn parse_pyproject(data: &Table) -> (String, Vec<String>) {
 fn child_text<'a>(e: &'a Element, local: &str) -> &'a str {
     e.children
         .iter()
-        .find(|c| c.name.local == local)
+        .find(|c| c.name.local == local && c.name.space == e.name.space)
         .map_or("", |c| trim_space(&c.chardata))
 }
 
 static POM_PLACEHOLDER: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"\$\{([^}]+)\}"));
 
 /// Go `parsePom`: `groupId:artifactId` (or the bare artifactId) and the coordinates of every
-/// `<dependencies>/<dependency>` at any depth, `${...}` properties resolved.
+/// `project/dependencies/dependency` and `project/profiles/profile/dependencies/dependency` in
+/// the root's namespace, `${...}` properties resolved.
 fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
     let Ok(root) = gostd::xml::unmarshal_element(text) else {
         return (String::new(), Vec::new());
@@ -288,11 +289,19 @@ fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
     }
     let mut parent: Option<&Element> = None;
     let mut props: BTreeMap<String, String> = BTreeMap::new();
-    for c in &root.children {
+    for c in root
+        .children
+        .iter()
+        .filter(|c| c.name.space == root.name.space)
+    {
         match c.name.local.as_str() {
             "parent" => parent = Some(c),
             "properties" => {
-                for p in &c.children {
+                for p in c
+                    .children
+                    .iter()
+                    .filter(|p| p.name.space == root.name.space)
+                {
                     let v = trim_space(&p.chardata);
                     if !v.is_empty() {
                         props.insert(p.name.local.clone(), v.to_string());
@@ -332,12 +341,22 @@ fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
     } else {
         format!("{gid}:{aid}")
     };
-    // Go's `collect` recurses in pre-order; this walks the same order with a stack.
+    // Only `project/dependencies` and `project/profiles/profile/dependencies` (upstream
+    // `_parse_pom`); not dependencyManagement, plugin dependencies or foreign-namespace elements.
+    fn sub<'a>(e: &'a Element, local: &str) -> Vec<&'a Element> {
+        e.children
+            .iter()
+            .filter(|c| c.name.local == local && c.name.space == e.name.space)
+            .collect()
+    }
+    let mut scopes = vec![&root];
+    for profiles in sub(&root, "profiles") {
+        scopes.extend(sub(profiles, "profile"));
+    }
     let mut deps = Vec::new();
-    let mut todo: Vec<&Element> = vec![&root];
-    while let Some(e) = todo.pop() {
-        if e.name.local == "dependencies" {
-            for c in e.children.iter().filter(|c| c.name.local == "dependency") {
+    for scope in scopes {
+        for ds in sub(scope, "dependencies") {
+            for c in sub(ds, "dependency") {
                 let da = resolve(child_text(c, "artifactId"));
                 if da.is_empty() {
                     continue;
@@ -350,7 +369,6 @@ fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
                 }
             }
         }
-        todo.extend(e.children.iter().rev());
     }
     (name, deps)
 }

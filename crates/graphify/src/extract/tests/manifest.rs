@@ -268,3 +268,66 @@ fn poetry_deps_sorted_d002() {
     assert_eq!(res.nodes.len(), 2, "app and one stub: {:?}", res.nodes);
     assert_eq!(res.edges.len(), 1, "one depends_on edge: {:?}", res.edges);
 }
+
+// graphify-rs-0gc.6 (D-042): only project and profile dependencies in the POM namespace count.
+// Fixtures a93/pom and v105adv/pom of the parity-0107 work.
+#[test]
+fn pom_counts_only_project_and_profile_dependencies_d042() {
+    let root = TempDir::new();
+    write_manifest_file(
+        &root,
+        "pom.xml",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <groupId>com.ex</groupId><artifactId>app</artifactId>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>org.managed</groupId><artifactId>pinned</artifactId></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>org.real</groupId><artifactId>used</artifactId></dependency>
+  </dependencies>
+  <profiles><profile><id>p</id><dependencies>
+    <dependency><groupId>org.prof</groupId><artifactId>prof</artifactId></dependency>
+  </dependencies></profile></profiles>
+  <build><plugins><plugin><groupId>org.plug</groupId><artifactId>plug</artifactId>
+    <dependencies><dependency><groupId>org.plugdep</groupId><artifactId>plugdep</artifactId></dependency></dependencies>
+  </plugin></plugins></build>
+</project>"#,
+    );
+    assert_package_graph(
+        root.path(),
+        &["pom.xml"],
+        "com.ex:app",
+        &["org.real:used", "org.prof:prof"],
+    );
+}
+
+#[test]
+fn pom_skips_foreign_namespace_elements_d042() {
+    let root = TempDir::new();
+    write_manifest_file(
+        &root,
+        "pom.xml",
+        r#"<m:project xmlns:m="http://maven.apache.org/POM/4.0.0" xmlns:x="urn:other">
+  <m:parent><m:groupId>com.acme</m:groupId><m:artifactId>parent</m:artifactId><m:version>1.2</m:version></m:parent>
+  <m:artifactId>app</m:artifactId>
+  <m:properties><m:core.name>core</m:core.name></m:properties>
+  <m:dependencies><m:dependency>
+    <m:groupId>${project.groupId}</m:groupId><m:artifactId>${core.name}</m:artifactId>
+  </m:dependency><x:dependency>
+    <x:groupId>other</x:groupId><x:artifactId>foreign</x:artifactId>
+  </x:dependency></m:dependencies>
+  <m:profiles><m:profile><m:dependencies><m:dependency>
+    <m:groupId>com.acme</m:groupId><m:artifactId>profile</m:artifactId>
+  </m:dependency></m:dependencies></m:profile></m:profiles>
+  <m:dependencyManagement><m:dependencies><m:dependency>
+    <m:groupId>com.acme</m:groupId><m:artifactId>managed</m:artifactId>
+  </m:dependency></m:dependencies></m:dependencyManagement>
+</m:project>"#,
+    );
+    assert_package_graph(
+        root.path(),
+        &["pom.xml"],
+        "com.acme:app",
+        &["com.acme:core", "com.acme:profile"],
+    );
+}

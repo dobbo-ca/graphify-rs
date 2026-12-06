@@ -94,27 +94,21 @@ fn test_pom_namespace_spellings_preserve_identity_properties_and_scopes() {
 
         let result = introspect(root.path(), &["pom.xml"]);
 
-        // pins Go v0.12.0 (the module node and a stub per dependency, 6 nodes; no version
-        // attribute; source_file relative); upstream 0.9.107 emits 1 node, version "1.2" and the
-        // path as given -> P3
-        assert_eq!(result.nodes.len(), 6, "{case}: {:?}", result.nodes);
+        // Go v0.12.0 emits the module node and a stub per dependency (no version attribute;
+        // source_file relative); upstream 0.9.107 emits 1 node, version "1.2" and the path as given
+        // -> P3. B06 / D-042 drops the stubs of the foreign, managed and plugin dependencies, so
+        // 3 nodes: app and the stubs of core and profile.
+        assert_eq!(result.nodes.len(), 3, "{case}: {:?}", result.nodes);
         let package = &result.nodes[0];
         assert_eq!(package.id, pkg("com.acme:app"), "{case}");
         assert_eq!(package.label, "com.acme:app", "{case}");
         assert_eq!(package.source_file, "pom.xml", "{case}");
-        // pins Go v0.12.0 (every <dependencies>/<dependency> at any depth and in any namespace:
-        // also other:foreign, com.acme:managed, com.acme:plugin); upstream 0.9.107 emits
-        // com.acme:core and com.acme:profile only -> P3 (B06)
-        let want: BTreeSet<String> = [
-            "com.acme:core",
-            "other:foreign",
-            "com.acme:profile",
-            "com.acme:managed",
-            "com.acme:plugin",
-        ]
-        .into_iter()
-        .map(pkg)
-        .collect();
+        // B06 / D-042: upstream 0.9.107 emits com.acme:core and com.acme:profile only (Go v0.12.0
+        // also gave other:foreign, com.acme:managed, com.acme:plugin)
+        let want: BTreeSet<String> = ["com.acme:core", "com.acme:profile"]
+            .into_iter()
+            .map(pkg)
+            .collect();
         let got: BTreeSet<String> = dep_targets(&result)
             .into_iter()
             .map(str::to_string)
@@ -225,9 +219,8 @@ fn test_pom_parses_artifact_and_deps() {
     assert!(dep_targets(&r).contains(pkg("org.lib:core").as_str()));
 }
 
-// pins Go v0.12.0 (dependencyManagement and plugin dependencies count: `parsePom` collects every
-// <dependencies>/<dependency>, manifest.go:363); upstream 0.9.107 emits the project and profile
-// dependencies only -> P3 (B06)
+// B06 / D-042: only the project and profile dependencies count, as in upstream 0.9.107 (Go
+// v0.12.0 also counted dependencyManagement and plugin dependencies, manifest.go:363)
 #[test]
 fn test_pom_deps_exclude_managed_and_plugin_dependencies() {
     let dep = |g: &str, a: &str| {
@@ -258,15 +251,10 @@ fn test_pom_deps_exclude_managed_and_plugin_dependencies() {
         ),
     );
     let r = introspect(root.path(), &["pom.xml"]);
-    let want: BTreeSet<String> = [
-        "com.google.guava:guava",
-        "org.slf4j:slf4j-api",
-        "org.junit.platform:junit-platform-surefire-provider",
-        "org.postgresql:postgresql",
-    ]
-    .into_iter()
-    .map(pkg)
-    .collect();
+    let want: BTreeSet<String> = ["org.slf4j:slf4j-api", "org.postgresql:postgresql"]
+        .into_iter()
+        .map(pkg)
+        .collect();
     let got: BTreeSet<String> = dep_targets(&r).into_iter().map(str::to_string).collect();
     assert_eq!(got, want);
 }
