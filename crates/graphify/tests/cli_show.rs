@@ -123,7 +123,9 @@ fn show_ambiguous_exits_3_and_not_found_exits_4() {
 #[test]
 fn show_cuts_a_long_body_and_says_where_to_read_on() {
     let d = TempDir::new();
-    let body: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+    let body: String = std::iter::once("head\n".to_string())
+        .chain((2..=300).map(|i| format!("    line {i}\n")))
+        .collect();
     d.write("big.txt", &body);
     d.write(
         "graphify-out/graph.json",
@@ -132,11 +134,11 @@ fn show_cuts_a_long_body_and_says_where_to_read_on() {
     let r = show(&d, "big");
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(
-        r.stdout.starts_with("big.txt:1-300\nline 1\n"),
+        r.stdout.starts_with("big.txt:1-300\nhead\n    line 2\n"),
         "{}",
         r.stdout
     );
-    assert!(r.stdout.contains("\nline 200\n"));
+    assert!(r.stdout.contains("\n    line 200\n"));
     assert!(!r.stdout.contains("line 201\n"));
     assert!(
         r.stdout
@@ -144,4 +146,169 @@ fn show_cuts_a_long_body_and_says_where_to_read_on() {
         "{}",
         r.stdout
     );
+}
+
+// ---------------------------------------------------------------- where a body ends (review of #203)
+
+/// A repo of one source file `file` and a graph of `(id, label, line)` nodes (`code`) and
+/// `(source, target, relation)` links.
+fn repo(
+    file: &str,
+    text: &str,
+    nodes: &[(&str, &str, u32)],
+    links: &[(&str, &str, &str)],
+) -> TempDir {
+    let d = TempDir::new();
+    d.write(file, text);
+    let ns: Vec<String> = nodes
+        .iter()
+        .map(|(id, label, line)| {
+            format!(
+                r#"{{"id":"{id}","label":"{label}","file_type":"code","source_file":"{file}","source_location":"L{line}"}}"#
+            )
+        })
+        .collect();
+    let ls: Vec<String> = links
+        .iter()
+        .map(|(s, t, r)| {
+            format!(
+                r#"{{"source":"{s}","target":"{t}","relation":"{r}","confidence":"EXTRACTED"}}"#
+            )
+        })
+        .collect();
+    d.write(
+        "graphify-out/graph.json",
+        &format!(
+            r#"{{"directed":true,"multigraph":false,"graph":{{}},"nodes":[{}],"links":[{}]}}"#,
+            ns.join(","),
+            ls.join(",")
+        ),
+    );
+    d
+}
+
+#[test]
+fn show_an_enum_includes_its_members_and_a_struct_its_fields() {
+    let java = "package p;\n\npublic enum Color {\n    RED,\n    GREEN;\n    int rank() { return 1; }\n}\n";
+    let d = repo(
+        "Color.java",
+        java,
+        &[("c", "Color", 3), ("r", "RED", 4), ("g", "GREEN", 5)],
+        &[("c", "r", "case_of"), ("c", "g", "case_of")],
+    );
+    let r = show(&d, "Color");
+    assert!(r.stdout.starts_with("Color.java:3-7\n"), "{}", r.stdout);
+    assert!(r.stdout.ends_with("}\n"), "{}", r.stdout);
+    let go = "package p\n\ntype Point struct {\n\tX int\n\tY int\n}\n\nfunc F() {}\n";
+    let d = repo(
+        "p.go",
+        go,
+        &[("p", "Point", 3), ("x", "X", 4), ("f", "F()", 8)],
+        &[("p", "x", "defines")],
+    );
+    let r = show(&d, "Point");
+    assert_eq!(
+        r.stdout,
+        "p.go:3-6\ntype Point struct {\n\tX int\n\tY int\n}\n"
+    );
+}
+
+#[test]
+fn show_drops_the_next_symbols_doc_comment_and_later_declarations() {
+    let go = "package p\n\nfunc clamp() {\n\treturn\n}\n\nconst max = 3\n\n// SetX sets x.\n// It is long.\nfunc SetX() {\n}\n";
+    let d = repo("p.go", go, &[("a", "clamp()", 3), ("b", "SetX()", 12)], &[]);
+    assert_eq!(
+        show(&d, "clamp").stdout,
+        "p.go:3-5\nfunc clamp() {\n\treturn\n}\n"
+    );
+    let rs = "fn a() {\n    1\n}\n\n/// Doc for b.\n#[inline]\nfn b() {}\n";
+    let d = repo("l.rs", rs, &[("a", "a()", 1), ("b", "b()", 7)], &[]);
+    assert_eq!(show(&d, "a").stdout, "l.rs:1-3\nfn a() {\n    1\n}\n");
+    // a one-line symbol is one line, with its own attribute
+    assert_eq!(show(&d, "b").stdout, "l.rs:6-7\n#[inline]\nfn b() {}\n");
+}
+
+#[test]
+fn show_a_last_member_stops_before_the_enclosing_close() {
+    let java = "class Holder {\n    void first() {\n    }\n    void last() {\n    }\n}\n";
+    let d = repo(
+        "H.java",
+        java,
+        &[
+            ("h", "Holder", 1),
+            ("f", ".first()", 2),
+            ("l", ".last()", 4),
+        ],
+        &[("h", "f", "method"), ("h", "l", "method")],
+    );
+    assert_eq!(
+        show(&d, "Holder.last").stdout,
+        "H.java:4-5\n    void last() {\n    }\n"
+    );
+    let py = "class Widget:\n    def last(self):\n        return 1\n\n\nif __name__ == \"__main__\":\n    Widget()\n";
+    let d = repo(
+        "w.py",
+        py,
+        &[("w", "Widget", 1), ("l", ".last()", 2)],
+        &[("w", "l", "method")],
+    );
+    assert_eq!(
+        show(&d, "Widget.last").stdout,
+        "w.py:2-3\n    def last(self):\n        return 1\n"
+    );
+}
+
+#[test]
+fn show_includes_leading_decorators_and_not_the_next_ones() {
+    let py = "@deco\ndef one():\n    return 1\n\n\n@functools.lru_cache(maxsize=1)\n@other\ndef cached():\n    return 2\n";
+    let d = repo("d.py", py, &[("o", "one()", 2), ("c", "cached()", 8)], &[]);
+    assert_eq!(
+        show(&d, "one").stdout,
+        "d.py:1-3\n@deco\ndef one():\n    return 1\n"
+    );
+    assert_eq!(
+        show(&d, "cached").stdout,
+        "d.py:6-9\n@functools.lru_cache(maxsize=1)\n@other\ndef cached():\n    return 2\n"
+    );
+}
+
+#[test]
+fn show_warns_when_the_source_changed_after_the_build() {
+    let go = "package p\n\nfunc NewPoint() {\n}\n";
+    let d = repo("s.go", go, &[("n", "NewPoint()", 3)], &[]);
+    let fresh = show(&d, "NewPoint");
+    assert_eq!(fresh.stderr, "");
+    d.write("s.go", &format!("// a\n// b\n// c\n{go}"));
+    let r = show(&d, "NewPoint");
+    assert_eq!(r.code, Some(0));
+    assert!(
+        r.stderr
+            .contains("warning: s.go:3 does not mention NewPoint")
+            && r.stderr.contains("graphify update"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn show_does_not_follow_a_symlink_out_of_the_root() {
+    let d = repo("lnk/passwd", "x", &[("d", "d()", 1)], &[]);
+    let outside = TempDir::new();
+    outside.write("passwd", "root:x:0:0\n");
+    std::fs::remove_dir_all(d.join("lnk")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.join("lnk")).unwrap();
+    let r = show(&d, "d");
+    assert_eq!(r.code, Some(4), "{}", r.stdout);
+    assert!(!r.stdout.contains("root:x"), "{}", r.stdout);
+    assert!(r.stderr.contains("no source for d()"), "{}", r.stderr);
+}
+
+#[test]
+fn show_does_not_print_a_binary_file() {
+    let d = repo("b.bin", "x", &[("b", "b()", 1)], &[]);
+    std::fs::write(d.join("b.bin"), b"ab\0\x1b[31mcd\nmore\n").unwrap();
+    let r = show(&d, "b");
+    assert_eq!(r.code, Some(4), "{}", r.stdout);
+    assert_eq!(r.stdout, "");
 }
