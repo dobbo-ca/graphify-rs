@@ -743,6 +743,17 @@ fn a_variable_never_takes_a_field_or_a_stub_id() {
     ]);
     let has_edge =
         |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    // The fields keep their plain ids; the variables take the `_var_2` step.
+    assert_eq!(ids_of(&nodes, "var"), ["fld_hpp_box2_var"], "{nodes:?}");
+    assert_eq!(ids_of(&nodes, "var_"), ["fld_hpp_cfg_var"], "{nodes:?}");
+    for var in ["box2", "cfg"] {
+        assert!(
+            ids_of(&nodes, var)
+                .iter()
+                .all(|i| i.ends_with("_var_2") || i.ends_with("_var")),
+            "{nodes:?}"
+        );
+    }
     for (field, owner, var) in [("var", "Box2", "box2"), ("var_", "Cfg", "cfg")] {
         let f = ids_of(&nodes, field);
         let o = ids_of(&nodes, owner);
