@@ -2105,3 +2105,111 @@ fn test_rust_variants_of_same_named_enums_in_sibling_mods_are_never_dropped() {
     assert_eq!(ext.nodes.iter().filter(|n| n.label == "X").count(), 3);
     assert_unique_ids(&ext);
 }
+
+// ---- graphify-rs-a9n.9: struct field nodes ----
+// Beyond upstream 0.9.127, which only references the field types from the struct. Shape follows
+// the C++ field nodes (`defines`, label = the field name, id `make_id(stem, type, field)`).
+
+#[test]
+fn test_rust_struct_fields_are_defines_nodes() {
+    let ext = run(&[(
+        "mem.rs",
+        "pub struct Mem {\n    rows: Vec<u8>,\n    pub name: String,\n    pub(crate) inner: Inner,\n}\n\
+         pub struct Inner;\n\
+         pub struct Pair(u8, u8);\n\
+         pub union Bits {\n    pub raw: u32,\n}\n\
+         impl Mem {\n    pub fn name(&self) -> &str { &self.name }\n}\n",
+    )]);
+    for f in ["rows", "name", "inner"] {
+        assert!(
+            has_edge(&ext, "Mem", "defines", f),
+            "missing Mem defines {f}"
+        );
+    }
+    assert!(has_edge(&ext, "Bits", "defines", "raw"));
+    // A tuple field has no name: no node.
+    assert!(!ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+        && id2label(&ext).get(e.source.as_str()) == Some(&"Pair")));
+    // The getter and the field fold to one id and stay two nodes.
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.name()"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_field_is_never_dropped_for_a_taken_id() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub struct S { pub x: u8 }\nimpl S {\n    pub fn x(&self) {}\n    pub fn x_field(&self) {}\n}\n",
+    )]);
+    assert!(has_edge(&ext, "S", "defines", "x"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_field_never_renames_a_const_or_variant_declared_after_its_type() {
+    // Review of #202: a field steps aside whatever the declaration order.
+    let cases = [
+        // (source, node label that keeps the plain id, id suffix)
+        (
+            "pub struct Config { pub port: u16 }\npub const CONFIG_PORT: u16 = 8080;\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub const CONFIG_PORT: u16 = 8080;\npub struct Config { pub port: u16 }\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub struct Pool { max: u8 }\nimpl Pool { pub const MAX: u8 = 8; }\n",
+            "Pool.MAX",
+            "pool_max",
+        ),
+        (
+            "pub struct Mode { pub fast: bool }\npub enum Mode2 { Fast }\n",
+            "Fast",
+            "mode2_fast",
+        ),
+    ];
+    for (src, label, suffix) in cases {
+        let ext = run(&[("e.rs", src)]);
+        let id = node_id(&ext, label);
+        assert!(id.ends_with(suffix), "{label} got {id} in {src}");
+        assert_unique_ids(&ext);
+    }
+    // A field of a type that folds with a variant of the same type.
+    let ext = run(&[(
+        "g.rs",
+        "pub struct Mode { pub fast: bool }\npub mod m { pub enum Mode { Fast } }\n",
+    )]);
+    assert!(node_id(&ext, "Fast").ends_with("mode_fast"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_raw_identifier_field_label_drops_the_prefix() {
+    let ext = run(&[("w.rs", "pub struct Wrapper { pub r#type: u8 }\n")]);
+    assert!(has_edge(&ext, "Wrapper", "defines", "type"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_fields_of_a_struct_whose_id_a_function_holds_hang_on_no_function() {
+    // `config()` and `Config` fold to one id; the function node holds it.
+    let ext = run(&[(
+        "a.rs",
+        "pub fn config() -> u8 { 1 }\npub struct Config {\n    pub port: u16,\n}\n\
+         impl Config {\n    pub fn new() -> Self { Config { port: 1 } }\n}\n",
+    )]);
+    let labels = id2label(&ext);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+            && labels
+                .get(e.source.as_str())
+                .is_some_and(|l| l.ends_with(')'))),
+        "a function defines a field"
+    );
+    assert_unique_ids(&ext);
+}
