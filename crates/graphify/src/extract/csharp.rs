@@ -313,6 +313,7 @@ impl Ex<'_> {
             }
             match c.kind() {
                 k if is_type_decl(k) => self.cs_type(c, ifaces, &ns, &uses),
+                "delegate_declaration" => self.cs_delegate(c, &ns),
                 "local_function_statement" => self.cs_func(c),
                 "using_directive" => {
                     self.cs_using(c);
@@ -348,6 +349,17 @@ impl Ex<'_> {
         self.own_nested = HashSet::new();
         let tps = cs_type_params(n, &HashSet::new(), src);
         self.cs_calls(n, &id, &HashMap::new(), &tps);
+    }
+
+    /// D-124: a delegate is a body-less type node with no constructor.
+    fn cs_delegate(&mut self, n: Node<'_>, ns: &str) {
+        let name = field_text(n, "name", self.src);
+        if name.is_empty() {
+            return;
+        }
+        let id = self.b.id(&[&name]);
+        self.b.def(&id, &name, &name, line(n));
+        self.b.res.cs_types.push(format!("{id} {ns}"));
     }
 
     /// Go `csType`: records a type definition and the methods declared in its body, each scoped

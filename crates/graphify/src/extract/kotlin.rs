@@ -31,6 +31,7 @@ pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
             match n.kind() {
                 "function_declaration" => b.kt_func(n, src),
                 "class_declaration" | "object_declaration" => b.kt_type(n, src),
+                "type_alias" => b.kt_alias(n, src),
                 // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
                 "property_declaration" => {
                     let file_id = b.file_id.clone();
@@ -95,6 +96,7 @@ impl Builder {
                     "class_declaration" | "object_declaration" => {
                         self.kt_nested_init(&type_id, m, src);
                     }
+                    "type_alias" => self.kt_alias(m, src),
                     "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
                     "companion_object" => {
                         // Its properties belong to the enclosing type.
@@ -125,6 +127,21 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// D-124: a `typealias` is a type node; its right-hand side is not walked.
+    fn kt_alias(&mut self, n: Node<'_>, src: &[u8]) {
+        // The grammar may name the alias by field or leave it as the first identifier.
+        let mut name = field_text(n, "name", src);
+        if name.is_empty() {
+            name = kt_first(n, "identifier")
+                .map_or_else(String::new, |c| node_text(c, src).into_owned());
+        }
+        if name.is_empty() {
+            return;
+        }
+        let id = self.id(&[&name]);
+        self.def(&id, &name, &name, line(n));
     }
 
     /// Go `ktMember` records a method scoped under `owner_id` (a type or an enum entry with an
