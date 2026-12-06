@@ -23,6 +23,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("dispatch", include_str!("../dispatch.rs")),
     ("extract", include_str!("../extract.rs")),
     ("golang", include_str!("../golang.rs")),
+    ("idsalt", include_str!("../idsalt.rs")),
     ("java", include_str!("../java.rs")),
     ("javascript", include_str!("../javascript.rs")),
     ("jsnew", include_str!("../jsnew.rs")),

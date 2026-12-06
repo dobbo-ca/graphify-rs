@@ -994,7 +994,7 @@ impl Js {
             if degenerate_name(&fname) {
                 continue;
             }
-            let fid = self.b.id(&[class, &fname]);
+            let fid = self.b.plain_id(&[class, &fname]);
             self.js_field_pending.push((
                 class_id.to_string(),
                 class.to_string(),
@@ -1211,7 +1211,7 @@ impl Js {
     fn flush_props(&mut self) {
         let mut made: HashSet<String> = HashSet::new();
         for (type_id, type_name, pname, loc) in std::mem::take(&mut self.js_prop_pending) {
-            let mut pid = self.b.id(&[&type_name, &pname]);
+            let mut pid = self.b.plain_id(&[&type_name, &pname]);
             if made.contains(&pid) {
                 continue;
             }
@@ -1315,7 +1315,7 @@ impl Js {
         if degenerate_name(&mname) {
             return;
         }
-        let id = self.b.id(&[iface, &mname]);
+        let id = self.b.plain_id(&[iface, &mname]);
         let placeholder = format!("\0iface{}", self.js_iface_pending.len());
         self.js_iface_pending.push(IfacePending {
             iface_id: iface_id.to_string(),

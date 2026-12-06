@@ -13,13 +13,15 @@
 //! set, as Go's `FileFromBytes` recover does.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use gositter::{Language, Node};
 use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line as model_line};
 
 /// Go `builder` (`extract.go:352`): the fields its own methods read.
@@ -41,6 +43,10 @@ pub(crate) struct Builder {
     strs: HashMap<String, u32>,
     /// Go: the import path of each package name a file imports (`http` -> `net/http`).
     pub(crate) go_imps: HashMap<String, String>,
+    /// The spelling that first took each plain id (D-040); a different spelling is salted.
+    claims: RefCell<HashMap<String, String>>,
+    /// Every id [`Builder::claim`] gave out -> its spelling (the key of its children).
+    raws: RefCell<HashMap<String, String>>,
 }
 
 impl Builder {
@@ -61,6 +67,8 @@ impl Builder {
             js_ns_defs: Vec::new(),
             strs: HashMap::new(),
             go_imps: HashMap::new(),
+            claims: RefCell::default(),
+            raws: RefCell::default(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
         b
@@ -110,6 +118,20 @@ impl Builder {
     /// parts...)`. A name that is all punctuation must not take the file's id: it becomes
     /// `id("blank")`.
     pub(crate) fn id(&self, parts: &[&str]) -> String {
+        let (id, raw) = self.id_raw(parts);
+        self.claim(id, &raw)
+    }
+
+    /// [`Builder::id`] without the claim (D-040): the plain id of `parts`. The late kinds (fields,
+    /// enum members, variants, interface signatures, globals) use it and step aside by their own
+    /// suffix when a node holds the id; they never take a salted id, and never make an earlier
+    /// declaration's spelling the one that gets salted.
+    pub(crate) fn plain_id(&self, parts: &[&str]) -> String {
+        self.id_raw(parts).0
+    }
+
+    /// The plain id, and the spelling to claim it with.
+    fn id_raw(&self, parts: &[&str]) -> (String, String) {
         let mut all: Vec<&str> = vec![&self.stem];
         if !self.js_ns.is_empty() {
             // ponytail: the "ns" part keeps members off plain ids, a name "ns_x" still collides
@@ -120,9 +142,37 @@ impl Builder {
         let id = make_id(&all);
         if id == self.file_id {
             // ponytail: every such name in a file shares one node, as before
-            return self.id(&["blank"]);
+            return self.id_raw(&["blank"]);
         }
+        (id, all[1..].join("\0"))
+    }
+
+    /// D-040: `plain` for the spelling `raw` that first takes it; a later, differently spelled
+    /// declaration (`_x`/`x`, `Run`/`run`, `Foo.bar`/`foo_bar`) gets `plain` + a hash of its
+    /// spelling (upstream `DeclIdRegistry`). The same spelling again is the same id.
+    pub(crate) fn claim(&self, plain: String, raw: &str) -> String {
+        let id = match self.claims.borrow_mut().entry(plain.clone()) {
+            Entry::Vacant(v) => {
+                v.insert(raw.to_string());
+                plain
+            }
+            Entry::Occupied(o) if o.get() == raw => plain,
+            Entry::Occupied(_) => salt_id(&plain, raw),
+        };
+        self.raws.borrow_mut().insert(id.clone(), raw.to_string());
         id
+    }
+
+    /// The id of the member `name` of the declaration `owner_id` (a member of a salted owner is
+    /// keyed under the salted id, as upstream does).
+    pub(crate) fn child_id(&self, owner_id: &str, name: &str) -> String {
+        let owner_raw = self
+            .raws
+            .borrow()
+            .get(owner_id)
+            .cloned()
+            .unwrap_or_default();
+        self.claim(make_id(&[owner_id, name]), &format!("{owner_raw}\0{name}"))
     }
 
     /// Go `contains`: a `contains` edge from the file node.

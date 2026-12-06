@@ -93,12 +93,15 @@ fn a_field_never_adds_a_defines_edge_to_the_node_of_another_declaration() {
 #[test]
 fn a_function_that_owns_the_struct_id_gets_no_field_edges() {
     crate::extract::kinds::register_kinds();
-    // `user()` takes the id of `User` (ids casefold): the function defines no fields.
+    // `user()` and `type User` casefold to one id. Since graphify-rs-0gc.1 (D-040) the type is
+    // salted, so it is its own node and owns its fields; the function still defines none.
     let r = file_from_bytes(
         "u/u.go",
         b"package u\nfunc user() string { return \"x\" }\ntype User struct{ Name string }\nfunc call() { _ = user() }\n",
     );
     let user = r.nodes.iter().find(|n| n.label == "user()").unwrap();
+    let ty = r.nodes.iter().find(|n| n.label == "User").unwrap();
+    assert_ne!(user.id, ty.id);
     assert!(
         !r.edges
             .iter()
@@ -106,9 +109,12 @@ fn a_function_that_owns_the_struct_id_gets_no_field_edges() {
         "{:?}",
         r.edges
     );
+    let field = r.nodes.iter().find(|n| n.label == "User.Name").unwrap();
     assert!(
-        !r.nodes.iter().any(|n| n.label == "User.Name"),
+        r.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "defines" && e.source == ty.id && e.target == field.id),
         "{:?}",
-        r.nodes
+        r.edges
     );
 }

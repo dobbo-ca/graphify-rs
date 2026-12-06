@@ -319,7 +319,7 @@ impl Cpp {
                     if n > 1 {
                         p.push(&num);
                     }
-                    self.b.id(&p)
+                    self.b.plain_id(&p)
                 })
                 .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
                 .expect("unbounded range");
@@ -838,7 +838,7 @@ impl Cpp {
                 continue;
             }
             let label = format!("{}.{}()", d.owner, d.name);
-            let plain = self.b.id(&[&d.key, &d.name]);
+            let plain = self.b.plain_id(&[&d.key, &d.name]);
             if self
                 .b
                 .res
@@ -916,7 +916,7 @@ impl Cpp {
             .type_refs
             .iter()
             .filter(|t| t.stub)
-            .map(|t| self.b.id(&[&t.name]))
+            .map(|t| self.b.plain_id(&[&t.name]))
             .collect();
         self.stub_ids.extend(ids);
     }
@@ -970,7 +970,7 @@ impl Cpp {
 
     /// The first of `parts`, `parts + suffix`, `parts + suffix + 2`, ... that no node has.
     fn cpp_free_id(&self, parts: &[&str], suffix: &str) -> String {
-        self.cpp_free_id_with(&|p| self.b.id(p), parts, suffix)
+        self.cpp_free_id_with(&|p| self.b.plain_id(p), parts, suffix)
     }
 
     /// `cpp_free_id` for ids made by `mk` (`make_id` without the file stem, for a key that

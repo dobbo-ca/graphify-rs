@@ -14,6 +14,7 @@ mod go_iface;
 mod go_iota;
 mod gotargets;
 mod handoff_js_resolve;
+mod idsalt;
 mod inherits;
 mod js_default_object;
 mod js_dynamic_import;

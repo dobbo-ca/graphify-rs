@@ -299,7 +299,7 @@ impl Builder {
                 // A function `maxGridBits` for a const `MaxGridBits` (casefolded ids), a type or
                 // an earlier value owns the id first; then the value steps aside.
                 let kind = if is_const { "const" } else { "var" };
-                let Some(id) = self.member_id(self.id(&[&name]), kind) else {
+                let Some(id) = self.member_id(self.plain_id(&[&name]), kind) else {
                     continue;
                 };
                 self.add_node(&id, &name, line(v));
@@ -366,7 +366,7 @@ impl Builder {
             let fname = node_text(fi, src);
             // A method `Name()` or a type `Type_Field` owns the id first; then the field
             // steps aside.
-            let Some(fid) = self.member_id(self.id(&[owner, &fname]), "field") else {
+            let Some(fid) = self.member_id(self.plain_id(&[owner, &fname]), "field") else {
                 continue;
             };
             self.add_node(&fid, &format!("{owner}.{fname}"), line(fi));
