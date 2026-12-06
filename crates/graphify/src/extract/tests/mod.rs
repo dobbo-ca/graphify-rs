@@ -8,6 +8,7 @@ mod degenerate;
 mod dispatch;
 mod extract;
 mod gaps;
+mod go_const_var;
 mod gotargets;
 mod handoff_js_resolve;
 mod inherits;

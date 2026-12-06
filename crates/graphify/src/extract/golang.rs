@@ -73,6 +73,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 "method_declaration" => b.go_method(n, src, &rets, &pkgs),
                 "type_declaration" => b.go_types(n, src, &pkgs),
                 "import_declaration" => b.go_imports(n, src),
+                "const_declaration" | "var_declaration" => b.go_values(n, src, &pkgs),
                 _ => {}
             }
         }
@@ -200,6 +201,39 @@ impl Builder {
                 _ => {}
             }
         }
+    }
+
+    /// A node for each name a package-level `const` or `var` declares, contained by the file,
+    /// with a `references` edge to its declared type. No `Def`: no call binds to one.
+    fn go_values(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
+        let no_skip = HashSet::new();
+        walk(Some(n), |s| {
+            if s.kind() != "const_spec" && s.kind() != "var_spec" {
+                return true;
+            }
+            for k in 0..s.named_child_count() {
+                let Some(v) = s.named_child(k) else { continue };
+                if v.kind() != "identifier" {
+                    continue;
+                }
+                let name = node_text(v, src).into_owned();
+                if name == "_" {
+                    continue;
+                }
+                let id = self.id(&[&name]);
+                self.add_node(&id, &name, line(v));
+                self.contains(&id, line(v));
+                self.go_refs(
+                    &id,
+                    s.child_by_field_name("type"),
+                    &no_skip,
+                    src,
+                    line(s),
+                    pkgs,
+                );
+            }
+            false
+        });
     }
 
     /// Go `goTypeArgs` records the types in the type arguments under n.
