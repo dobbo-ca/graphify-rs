@@ -2574,3 +2574,67 @@ fn test_rust_module_path_in_a_type_or_pattern_is_not_a_binding() {
         assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
     }
 }
+
+#[test]
+fn test_rust_bare_call_of_an_item_imported_from_another_crate_binds_nothing() {
+    // The caller imports `rel` from the crate `b`; `crates/a` has a free `rel` and a method `rel`.
+    let ext = run(&[
+        (
+            "crates/a/src/lib.rs",
+            "pub mod m;\npub mod n;\npub mod s;\n",
+        ),
+        ("crates/a/src/m.rs", "pub fn rel(x: u8) -> u8 { x }\n"),
+        (
+            "crates/a/src/s.rs",
+            "pub struct S;\nimpl S {\n    pub fn rel(&self) -> u8 { 0 }\n}\n",
+        ),
+        (
+            "crates/a/src/n.rs",
+            "use b::path::rel;\npub fn caller() -> u8 { rel(1) }\n",
+        ),
+        ("crates/b/src/lib.rs", "pub mod path;\n"),
+        (
+            "crates/b/src/path.rs",
+            "pub fn rel(x: u8) -> u8 { x + 1 }\n",
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .all(|e| e.relation.as_str() != "calls" || !e.target.starts_with("crates_a_")),
+        "caller() bound to an item of crates/a"
+    );
+}
+
+#[test]
+fn test_rust_guard_attribute_and_lifetime_are_not_bindings() {
+    let ext = run(&[
+        ("src/parse.rs", "pub fn parse(v: u8) -> bool { v > 0 }\n"),
+        (
+            "src/tr.rs",
+            "pub trait Parser { fn parse(&self) -> bool { true } }\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod parse; pub mod tr; use crate::parse::parse;\n\
+             fn check(_f: fn(u8) -> bool) -> bool { true }\n\
+             fn guard(x: Option<u8>) { match x { Some(_) if check(parse) => { parse(1); } _ => {} } }\n\
+             fn attr(#[cfg_attr(parse, allow(unused))] x: u8) { let _ = x; parse(1); }\n\
+             struct W;\n\
+             impl<'parse> W { fn selflife(&'parse self) { parse(1); } }\n\
+             fn tsp(x: Option<u8>) { match x { parse(_) => { parse(1); } _ => {} } }\n\
+             fn forit(v: Vec<u8>) { for parse in parse(1).then(|| v) { let _ = parse; } }\n\
+             fn plain() { parse(1); }\n",
+        ),
+    ]);
+    for caller in [
+        "guard()",
+        "attr()",
+        "W.selflife()",
+        "tsp()",
+        "forit()",
+        "plain()",
+    ] {
+        assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
+    }
+}

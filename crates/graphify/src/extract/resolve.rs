@@ -1759,7 +1759,18 @@ impl Binder<'_, '_> {
                                     .entry(format!("{}\x00{}", c.callee, r.file))
                                     .or_insert_with(|| {
                                         let f = keep(&all, free);
-                                        if f.is_empty() { all.to_vec() } else { f }
+                                        // The call names the free function of its own file,
+                                        // or one only: two of the crate leave no target.
+                                        let own = keep(&f, |id| text(id_file, id) == r.file);
+                                        if f.is_empty() {
+                                            all.to_vec()
+                                        } else if own.len() == 1 {
+                                            own
+                                        } else if f.len() > 1 {
+                                            Vec::new()
+                                        } else {
+                                            f
+                                        }
                                     })
                                     .as_slice(),
                             );

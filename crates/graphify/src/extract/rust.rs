@@ -5,7 +5,7 @@
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use gositter::Node;
@@ -43,8 +43,36 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             local: HashSet::new(),
             stub_ids: HashSet::new(),
             tparams: HashSet::new(),
+            used: HashMap::new(),
         };
         walk(Some(root), |cv| {
+            if cv.kind() == "use_declaration" {
+                let arg = cv.child_by_field_name("argument");
+                let mut names = HashSet::new();
+                use_names(arg, src, &mut names);
+                let mut rooted = HashMap::new();
+                if let Some(a) = arg {
+                    crate_imports(a, None, src, &mut rooted);
+                }
+                let mut inline = false;
+                let mut up = cv.parent();
+                while let Some(p) = up {
+                    inline |= p.kind() == "mod_item";
+                    up = p.parent();
+                }
+                for name in names {
+                    let mut path = rooted.get(&name).cloned().unwrap_or_default();
+                    if inline && !path.starts_with("crate")
+                        || matches!(path.as_str(), "crate" | "self" | "super")
+                    {
+                        path.clear();
+                    }
+                    match ex.used.get(&name) {
+                        Some(old) if *old != path => ex.used.insert(name, String::new()),
+                        _ => ex.used.insert(name, path),
+                    };
+                }
+            }
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
             }
@@ -214,6 +242,83 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
+/// The names a `use` argument imports from this crate (its path starts at `crate`, `self` or
+/// `super`), each with the module path it is imported from (`crate::a` for `use crate::a::Foo`):
+/// the file of that module must declare the type, or a re-export hides a namesake. An alias
+/// (`as`) and a glob import no name. `prefix` is the path so far when the argument sits in a `{..}` list of a rooted path.
+fn crate_imports(
+    n: Node<'_>,
+    prefix: Option<&str>,
+    src: &[u8],
+    out: &mut std::collections::HashMap<String, String>,
+) {
+    let joined = |p: Node<'_>| match prefix {
+        Some(pre) => format!("{pre}::{}", node_text(p, src)),
+        None => node_text(p, src).into_owned(),
+    };
+    let rooted = |path: &str| {
+        prefix.is_some() || matches!(path.split("::").next(), Some("crate" | "self" | "super"))
+    };
+    let hint = |path: &str| path.to_string();
+    match n.kind() {
+        "identifier" => {
+            if let Some(pre) = prefix {
+                out.insert(node_text(n, src).into_owned(), hint(pre));
+            }
+        }
+        "scoped_identifier" => {
+            let Some(path) = n.child_by_field_name("path") else {
+                return;
+            };
+            let path = joined(path);
+            if rooted(&path)
+                && let Some(name) = n.child_by_field_name("name")
+            {
+                out.insert(node_text(name, src).into_owned(), hint(&path));
+            }
+        }
+        "scoped_use_list" => {
+            let Some(path) = n.child_by_field_name("path") else {
+                return;
+            };
+            let path = joined(path);
+            if rooted(&path)
+                && let Some(list) = n.child_by_field_name("list")
+            {
+                crate_imports(list, Some(&path), src, out);
+            }
+        }
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                if let Some(c) = n.named_child(i) {
+                    crate_imports(c, prefix, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names that the `use` argument `n` binds: the last segment of a path, the alias of
+/// `as`, and each item of a `{..}` list. A glob binds none that the file can name.
+fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
+    let Some(n) = n else { return };
+    match n.kind() {
+        "identifier" => {
+            out.insert(node_text(n, src).into_owned());
+        }
+        "scoped_identifier" => use_names(n.child_by_field_name("name"), src, out),
+        "use_as_clause" => use_names(n.child_by_field_name("alias"), src, out),
+        "scoped_use_list" => use_names(n.child_by_field_name("list"), src, out),
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                use_names(n.named_child(i), src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
 /// `Some(x)` or `S { .. }` pattern name no binding.
 fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
@@ -224,12 +329,19 @@ fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
         | "scoped_type_identifier"
         | "generic_type"
         | "type_identifier"
-        | "primitive_type" => false,
+        | "primitive_type"
+        | "attribute_item"
+        | "lifetime"
+        | "self_parameter" => false,
         _ => {
-            let ty = n.child_by_field_name("type");
+            // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
+            let skip = [
+                n.child_by_field_name("type"),
+                n.child_by_field_name("condition"),
+            ];
             (0..n.child_count())
                 .filter_map(|i| n.child(i))
-                .filter(|c| !ty.is_some_and(|t| same(t, *c)))
+                .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c)))
                 .any(|c| rust_pat_binds(Some(c), name, src))
         }
     }
@@ -315,6 +427,10 @@ struct Ex<'a> {
     stub_ids: HashSet<String>,
     /// Go `rsTParams`: the type parameters in scope.
     tparams: HashSet<String>,
+    /// The names that a `use` of the file binds, whatever the module that holds it, each with
+    /// the module path of a `crate::`, `self::` or `super::` import; empty for any other import,
+    /// for two imports of the name, and for a `self::` or `super::` path inside an inline `mod`.
+    used: HashMap<String, String>,
 }
 
 impl Ex<'_> {
@@ -836,8 +952,14 @@ impl Ex<'_> {
                     match f.kind() {
                         "identifier" => {
                             let name = node_text(f, src);
-                            if rust_bound(c, &name, src) {
+                            // A local names no free function. A name that a `use` binds
+                            // is the item of the module that the path names, or no item.
+                            let imp = self.used.get(&*name);
+                            if rust_bound(c, &name, src) || imp.is_some_and(String::is_empty) {
                                 self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                            } else if let Some(path) = imp {
+                                let recv = format!("{RS_MODULE_RECV}{path}");
+                                self.b.call_recv(caller_id, &name, &recv, line(c));
                             } else {
                                 self.b.call(caller_id, &name, line(c));
                             }
