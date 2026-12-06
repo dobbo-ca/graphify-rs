@@ -126,7 +126,7 @@ pub(super) fn open(
         format!("{rev}^{{commit}}")
     };
     let sha = git(&repo, &["rev-parse", "--verify", "--quiet", &spec])
-    .map_err(|_| Error::Msg(format!("--ref: unknown revision {rev}")))?;
+        .map_err(|_| Error::Msg(format!("--ref: unknown revision {rev}")))?;
     // The scan root inside the repository, so a graph of a subdirectory stays one of it.
     let prefix = match (fs::canonicalize(here), fs::canonicalize(&repo)) {
         (Ok(h), Ok(r)) => h

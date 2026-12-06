@@ -156,5 +156,133 @@ fn ref_outside_a_git_repository_is_an_error() {
     let d = TempDir::new();
     let r = go(&d, &["def", "Old", "--ref", "HEAD"]);
     assert_eq!(r.code, Some(1));
-    assert!(r.stderr.contains("--ref"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("--ref needs a git repository"),
+        "{}",
+        r.stderr
+    );
+}
+
+// ---------------------------------------------------------------- review of #212
+
+fn exe(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ref_runs_no_hook_and_leaves_the_current_graph_alone() {
+    let d = repo();
+    let marker = TempDir::new();
+    let mark = marker.join("hook-ran");
+    exe(
+        &d.join(".git/hooks/post-checkout"),
+        &format!("#!/bin/sh\necho ran >> {}\n", mark.display()),
+    );
+    // a current graph, in a GRAPHIFY_OUT a hook would write to
+    let out = marker.join("out");
+    let env = [("GRAPHIFY_OUT", out.to_str().unwrap())];
+    assert_eq!(run_in(d.path(), &["build", "."], &env).code, Some(0));
+    let before = std::fs::read(out.join("graph.json")).unwrap();
+    let r = run_in(d.path(), &["def", "Old", "--ref", "HEAD~1"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!mark.exists(), "post-checkout ran");
+    assert_eq!(std::fs::read(out.join("graph.json")).unwrap(), before);
+    assert_eq!(run_in(d.path(), &["def", "Dirty"], &env).code, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn ref_runs_no_smudge_filter() {
+    // git-lfs is a smudge filter named lfs: it must not run (it would download)
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write(".gitattributes", "*.bin filter=lfs\n");
+    d.write("big.bin", "data\n");
+    d.write("a.go", V1);
+    let marker = TempDir::new();
+    let mark = marker.join("smudged");
+    git(d.path(), &["config", "filter.lfs.clean", "cat"]);
+    git(
+        d.path(),
+        &[
+            "config",
+            "filter.lfs.smudge",
+            &format!("touch {}; cat", mark.display()),
+        ],
+    );
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "Old", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!mark.exists(), "the smudge filter ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn ref_removes_a_worktree_an_interrupted_run_left() {
+    let d = repo();
+    let stale = std::env::temp_dir().join("graphify-ref-deadbeef0000-99999999");
+    git(
+        d.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            stale.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d.path())
+        .args(["worktree", "list"])
+        .output()
+        .unwrap();
+    let list = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(!list.contains("graphify-ref-"), "{list}");
+    assert!(!stale.exists());
+}
+
+#[test]
+fn a_directory_that_is_not_in_the_revision_is_named() {
+    let d = repo();
+    d.write("newdir/n.go", "package n\n\nfunc N() {}\n");
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v3"]);
+    git(d.path(), &c);
+    let r = run_in(&d.join("newdir"), &["def", "N", "--ref", "HEAD~1"], &[]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.stderr.contains("--ref: newdir does not exist at HEAD~1"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn ref_works_with_graphify_out_outside_the_repository() {
+    let d = repo();
+    let out = TempDir::new();
+    let env = [("GRAPHIFY_OUT", out.join("o").to_str().unwrap().to_string())];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = run_in(d.path(), &["def", "Old", "--ref", "HEAD~1"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+#[test]
+fn ref_takes_a_commit_message_search() {
+    let d = repo();
+    let r = go(&d, &["def", "Old", "--ref", ":/v1"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
 }
