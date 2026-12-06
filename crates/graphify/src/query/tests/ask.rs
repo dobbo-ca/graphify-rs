@@ -622,8 +622,10 @@ fn test_score_query_demotes_docs_with_an_opt_out() {
         ],
         &[],
     ));
-    let terms = query_terms("deploy");
-    let top = |q| score_query(&g, &terms, Some(q)).ranked[0].id.clone();
+    let top = |q: (&str, bool)| {
+        let terms = query_terms(q.0);
+        score_query(&g, &terms, Some(q)).ranked[0].id.clone()
+    };
     assert_eq!(top(("deploy", true)), "b_src");
     assert_eq!(top(("deploy", false)), "a_doc");
     assert_eq!(top(("deploy docs", true)), "a_doc");
