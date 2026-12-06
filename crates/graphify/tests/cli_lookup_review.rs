@@ -210,7 +210,7 @@ fn an_unreadable_file_does_not_hide_the_hits_or_blame_a_missing_rg() {
         &[],
     );
     let p = d.join("locked.py");
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
     let r = go(&d, &["callers", "helper"]);
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     if std::fs::read(&p).is_err() {

@@ -756,12 +756,15 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
+/// `(file, line, text)` of a call line.
+type Hit = (String, u32, String);
+
 /// The call lines `rg` finds that the graph has no edge for; `None` when rg cannot run.
 fn rg_misses(
     v: &View<'_>,
     target: &Node,
     graph_sites: &HashSet<(String, u32)>,
-) -> Option<(Vec<(String, u32, String)>, bool)> {
+) -> Option<(Vec<Hit>, bool)> {
     let name = simple(symbol(&target.label));
     if name.is_empty() {
         return Some((Vec::new(), false));
