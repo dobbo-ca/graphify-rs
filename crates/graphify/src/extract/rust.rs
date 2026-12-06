@@ -5,7 +5,7 @@
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use gositter::Node;
@@ -14,6 +14,19 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
+
+/// Prefix of the receiver of a call `module::f()`, whose path ends in a module, not a type: the
+/// callee is a free function, never a method. The resolver strips it.
+pub(crate) const RS_MODULE_RECV: &str = "\x00mod:";
+/// The receiver of a bare call of a name that a file-level `use` binds: `\x00use:` and the
+/// module path of the `use`. The resolver narrows by it, and keeps the old candidates when the
+/// path names no file that declares the callee (a re-export, a `#[path]` module).
+pub(crate) const RS_USED_RECV: &str = "\x00use:";
+
+/// The receiver of a bare call whose callee name is also bound by a parameter or a pattern of
+/// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
+/// not a free function. The resolver strips it and skips the free-function preference.
+pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -34,8 +47,31 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             local: HashSet::new(),
             stub_ids: HashSet::new(),
             tparams: HashSet::new(),
+            used: HashMap::new(),
         };
         walk(Some(root), |cv| {
+            // A `use` of a module or a function body binds in that scope only: ignored here.
+            if cv.kind() == "use_declaration"
+                && cv.parent().is_some_and(|p| p.kind() == "source_file")
+            {
+                let arg = cv.child_by_field_name("argument");
+                let mut names = HashSet::new();
+                use_names(arg, src, &mut names);
+                let mut rooted = HashMap::new();
+                if let Some(a) = arg {
+                    crate_imports(a, None, src, &mut rooted);
+                }
+                for name in names {
+                    let mut path = rooted.get(&name).cloned().unwrap_or_default();
+                    if matches!(path.as_str(), "crate" | "self" | "super") {
+                        path.clear();
+                    }
+                    match ex.used.get(&name) {
+                        Some(old) if *old != path => ex.used.insert(name, String::new()),
+                        _ => ex.used.insert(name, path),
+                    };
+                }
+            }
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
             }
@@ -51,6 +87,8 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         for pass in 0..3 {
             ex.rust_late(root, pass);
         }
+        // Last: a trait method steps aside for the id of any other node.
+        ex.rust_trait_methods(root);
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
@@ -203,6 +241,261 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
+/// The names a `use` argument imports from this crate (its path starts at `crate`, `self` or
+/// `super`), each with the module path it is imported from (`crate::a` for `use crate::a::Foo`):
+/// the file of that module must declare the type, or a re-export hides a namesake. An alias
+/// (`as`) and a glob import no name. `prefix` is the path so far when the argument sits in a `{..}` list of a rooted path.
+fn crate_imports(
+    n: Node<'_>,
+    prefix: Option<&str>,
+    src: &[u8],
+    out: &mut std::collections::HashMap<String, String>,
+) {
+    let joined = |p: Node<'_>| match prefix {
+        Some(pre) => format!("{pre}::{}", node_text(p, src)),
+        None => node_text(p, src).into_owned(),
+    };
+    let rooted = |path: &str| {
+        prefix.is_some() || matches!(path.split("::").next(), Some("crate" | "self" | "super"))
+    };
+    let hint = |path: &str| path.to_string();
+    match n.kind() {
+        "identifier" => {
+            if let Some(pre) = prefix {
+                out.insert(node_text(n, src).into_owned(), hint(pre));
+            }
+        }
+        "scoped_identifier" => {
+            let Some(path) = n.child_by_field_name("path") else {
+                return;
+            };
+            let path = joined(path);
+            if rooted(&path)
+                && let Some(name) = n.child_by_field_name("name")
+            {
+                out.insert(node_text(name, src).into_owned(), hint(&path));
+            }
+        }
+        "scoped_use_list" => {
+            let Some(path) = n.child_by_field_name("path") else {
+                return;
+            };
+            let path = joined(path);
+            if rooted(&path)
+                && let Some(list) = n.child_by_field_name("list")
+            {
+                crate_imports(list, Some(&path), src, out);
+            }
+        }
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                if let Some(c) = n.named_child(i) {
+                    crate_imports(c, prefix, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a `use` tree may bind `name`: it holds a glob (but `self::*` and `super::*`, which
+/// reach the module that holds the call), an identifier or an alias equal to `name`. `prefix`
+/// is the path of the enclosing `{..}` list. When unsure it counts as a hit.
+fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8]) -> bool {
+    let join = |p: &str, t: &str| {
+        if p.is_empty() {
+            t.to_string()
+        } else {
+            format!("{p}::{t}")
+        }
+    };
+    match n.kind() {
+        "identifier" => node_text(n, src) == name,
+        "use_wildcard" => {
+            let full = join(prefix, &node_text(n, src));
+            let path = full.strip_suffix("*").unwrap_or(&full);
+            let segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+            // `self::*` and `super::*` land on the file module when the `super`s climb out of
+            // exactly the inline modules around the `use`.
+            let ups = segs.iter().filter(|s| **s == "super").count();
+            !(segs.iter().all(|s| matches!(*s, "self" | "super")) && ups == depth)
+        }
+        "scoped_use_list" => {
+            let pre = n
+                .child_by_field_name("path")
+                .map(|p| join(prefix, &node_text(p, src)))
+                .unwrap_or_else(|| prefix.to_string());
+            (0..n.child_count())
+                .filter_map(|i| n.child(i))
+                .any(|c| use_tree_hit(c, &pre, depth, name, src))
+        }
+        _ => (0..n.child_count())
+            .filter_map(|i| n.child(i))
+            .any(|c| use_tree_hit(c, prefix, depth, name, src)),
+    }
+}
+
+/// How many inline `mod` bodies enclose `n`.
+fn mod_depth(n: Node<'_>) -> usize {
+    let mut depth = 0;
+    let mut up = n.parent();
+    while let Some(p) = up {
+        depth += usize::from(p.kind() == "mod_item");
+        up = p.parent();
+    }
+    depth
+}
+
+/// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` may bind
+/// `name`, by name, alias or glob. Where the name comes from is then not known here, so the call
+/// keeps the candidates of main.
+fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut up = n.parent();
+    while let Some(a) = up {
+        if matches!(a.kind(), "block" | "declaration_list")
+            && (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
+                s.kind() == "use_declaration" && use_tree_hit(s, "", mod_depth(s), name, src)
+            })
+        {
+            return true;
+        }
+        up = a.parent();
+    }
+    false
+}
+
+/// Whether `n` sits inside a `mod` with a body.
+fn in_inline_mod(n: Node<'_>) -> bool {
+    let mut up = n.parent();
+    while let Some(p) = up {
+        if p.kind() == "mod_item" {
+            return true;
+        }
+        up = p.parent();
+    }
+    false
+}
+
+/// The names that the `use` argument `n` binds: the last segment of a path, the alias of
+/// `as`, and each item of a `{..}` list. A glob binds none that the file can name.
+fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
+    let Some(n) = n else { return };
+    match n.kind() {
+        "identifier" => {
+            out.insert(node_text(n, src).into_owned());
+        }
+        "scoped_identifier" => use_names(n.child_by_field_name("name"), src, out),
+        "use_as_clause" => use_names(n.child_by_field_name("alias"), src, out),
+        "scoped_use_list" => use_names(n.child_by_field_name("list"), src, out),
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                use_names(n.named_child(i), src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
+/// `Some(x)` or `S { .. }` pattern name no binding.
+fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
+    let Some(n) = n else { return false };
+    match n.kind() {
+        "identifier" => node_text(n, src) == name,
+        "scoped_identifier"
+        | "scoped_type_identifier"
+        | "generic_type"
+        | "type_identifier"
+        | "primitive_type"
+        | "attribute_item"
+        | "lifetime"
+        | "self_parameter" => false,
+        _ => {
+            // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
+            let skip = [
+                n.child_by_field_name("type"),
+                n.child_by_field_name("condition"),
+            ];
+            (0..n.child_count())
+                .filter_map(|i| n.child(i))
+                .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c)))
+                .any(|c| rust_pat_binds(Some(c), name, src))
+        }
+    }
+}
+
+/// Whether a parameter list binds `name`: the pattern of each parameter, never its type.
+fn rust_params_bind(ps: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
+    let Some(ps) = ps else { return false };
+    (0..ps.child_count())
+        .filter_map(|i| ps.child(i))
+        .any(|p| match p.kind() {
+            "parameter" => rust_pat_binds(p.child_by_field_name("pattern"), name, src),
+            _ => rust_pat_binds(Some(p), name, src),
+        })
+}
+
+/// Whether the call `c` sits in the scope of a binding of `name`: a parameter of the function or
+/// of an enclosing closure, an earlier `let` of an enclosing block, or the pattern of an
+/// enclosing `match` arm, `for` loop, `if let` or `while let`; and a nested `fn` of an enclosing block.
+fn same(a: Node<'_>, b: Node<'_>) -> bool {
+    a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte() && a.kind() == b.kind()
+}
+
+fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut prev = c;
+    while let Some(a) = prev.parent() {
+        let hit = match a.kind() {
+            "function_item" => {
+                return rust_params_bind(a.child_by_field_name("parameters"), name, src);
+            }
+            "closure_expression" => {
+                rust_params_bind(a.child_by_field_name("parameters"), name, src)
+            }
+            // An item of the block (a nested `fn`) is visible in the whole block.
+            "block" => (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
+                (s.kind() == "function_item" && field_text(s, "name", src) == name)
+                    || (s.end_byte() <= prev.start_byte()
+                        && s.kind() == "let_declaration"
+                        && rust_pat_binds(s.child_by_field_name("pattern"), name, src))
+            }),
+            "match_arm" | "for_expression" => {
+                let field = if a.kind() == "match_arm" {
+                    "value"
+                } else {
+                    "body"
+                };
+                let body = a.child_by_field_name(field);
+                body.is_some_and(|b| same(b, prev))
+                    && rust_pat_binds(a.child_by_field_name("pattern"), name, src)
+            }
+            "if_expression" | "while_expression" => {
+                let body = a
+                    .child_by_field_name("consequence")
+                    .or(a.child_by_field_name("body"));
+                body.is_some_and(|b| same(b, prev)) && {
+                    let mut found = false;
+                    walk(a.child_by_field_name("condition"), |n| {
+                        if n.kind() == "let_condition"
+                            && rust_pat_binds(n.child_by_field_name("pattern"), name, src)
+                        {
+                            found = true;
+                        }
+                        !found
+                    });
+                    found
+                }
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        prev = a;
+    }
+    false
+}
+
 /// Go `builder` plus the fields `rust.go` adds to it.
 struct Ex<'a> {
     b: Builder,
@@ -213,6 +506,10 @@ struct Ex<'a> {
     stub_ids: HashSet<String>,
     /// Go `rsTParams`: the type parameters in scope.
     tparams: HashSet<String>,
+    /// The names that a `use` of the file binds, whatever the module that holds it, each with
+    /// the module path of a `crate::`, `self::` or `super::` import; empty for any other import,
+    /// and for two imports of the name. Only a `use` at the top of the file counts.
+    used: HashMap<String, String>,
 }
 
 impl Ex<'_> {
@@ -557,12 +854,54 @@ impl Ex<'_> {
         let outer = std::mem::replace(&mut self.tparams, new);
         if n.kind() != "trait_item" {
             self.rust_type_refs(&id, n.child_by_field_name("body"), "references");
-        } else if let Some(bounds) = n.child_by_field_name("bounds") {
-            for i in 0..bounds.named_child_count() {
-                self.rust_type_refs(&id, bounds.named_child(i), "inherits");
+        } else {
+            if let Some(bounds) = n.child_by_field_name("bounds") {
+                for i in 0..bounds.named_child_count() {
+                    self.rust_type_refs(&id, bounds.named_child(i), "inherits");
+                }
             }
         }
         self.tparams = outer;
+    }
+
+    /// The methods of each trait under `n` (a source_file or a mod's declaration_list), in a
+    /// second walk: a trait method never takes the id of a function or an impl method.
+    fn rust_trait_methods(&mut self, n: Node<'_>) {
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            match c.kind() {
+                "trait_item" => {
+                    let name = field_text(c, "name", self.src);
+                    let Some(body) = c.child_by_field_name("body") else {
+                        continue;
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let id = self.b.id(&[&name]);
+                    let new = rust_t_params(
+                        c.child_by_field_name("type_parameters"),
+                        &self.tparams,
+                        self.src,
+                    );
+                    let outer = std::mem::replace(&mut self.tparams, new);
+                    for j in 0..body.child_count() {
+                        if let Some(m) = body.child(j)
+                            && matches!(m.kind(), "function_item" | "function_signature_item")
+                        {
+                            self.rust_method(&name, &id, m, true);
+                        }
+                    }
+                    self.tparams = outer;
+                }
+                "mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_trait_methods(body);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Go `rustImpl`: the methods of an `impl Type { ... }` (or `impl Trait for Type`) block,
@@ -590,35 +929,56 @@ impl Ex<'_> {
         };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
-            if m.kind() != "function_item" {
-                continue;
+            if m.kind() == "function_item" {
+                self.rust_method(type_name, &type_id, m, false);
             }
-            let mname = field_text(m, "name", self.src);
-            if mname.is_empty() {
-                continue;
-            }
-            let mid = self.b.id(&[type_name, &mname]);
-            self.b
-                .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
-            self.b.res.edges.push(Edge {
-                source: type_id.clone(),
-                target: mid.clone(),
-                relation: Relation::CONTAINS,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
-            // Register under the bare method name so `x.method()` call sites resolve.
-            self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname.into_owned(),
-                file: self.b.file.clone(),
-                ..Def::default()
-            });
-            self.rust_signature(&mid, m);
-            self.rust_calls(m.child_by_field_name("body"), &mid);
         }
+    }
+
+    /// A method of `type_name`: a node the type contains, a `Def` for `x.method()` call sites,
+    /// the types of its signature and the calls of its body. A trait signature (upstream
+    /// `function_signature_item`) has no body. It is a plain `Def`, not an abstract one: abstract
+    /// would hide it from `Store::method(x)`, the one call that names the trait.
+    fn rust_method(&mut self, type_name: &str, type_id: &str, m: Node<'_>, step_aside: bool) {
+        let mname = field_text(m, "name", self.src);
+        if mname.is_empty() {
+            return;
+        }
+        let mut mid = self.b.id(&[type_name, &mname]);
+        if step_aside {
+            // `trait Shape { fn area }` and `mod a { impl Shape { fn area } }` fold to one id.
+            let base = mid.clone();
+            let mut n = 1;
+            while self.b.seen.contains(&mid) {
+                mid = if n == 1 {
+                    make_id(&[&base, "decl"])
+                } else {
+                    make_id(&[&base, "decl", &n.to_string()])
+                };
+                n += 1;
+            }
+        }
+        self.b
+            .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        // Register under the bare method name so `x.method()` call sites resolve.
+        self.b.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname.into_owned(),
+            file: self.b.file.clone(),
+            trait_method: step_aside,
+            ..Def::default()
+        });
+        self.rust_signature(&mid, m);
+        self.rust_calls(m.child_by_field_name("body"), &mid);
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -670,10 +1030,34 @@ impl Ex<'_> {
                         return true;
                     };
                     match f.kind() {
-                        "identifier" => self.b.call(caller_id, &node_text(f, src), line(c)),
+                        "identifier" => {
+                            let name = node_text(f, src);
+                            // A local names no free function. A name that a `use` binds
+                            // is the item of the module that the path names, or no item.
+                            // A `use` of the file does not reach into an inline module.
+                            let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
+                            if rust_bound(c, &name, src)
+                                || use_in_scope(c, &name, src)
+                                || imp.is_some_and(String::is_empty)
+                            {
+                                self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                            } else if let Some(path) = imp {
+                                let recv = format!("{RS_USED_RECV}{path}");
+                                self.b.call_recv(caller_id, &name, &recv, line(c));
+                            } else {
+                                self.b.call(caller_id, &name, line(c));
+                            }
+                        }
                         "scoped_identifier" => {
                             if let Some(name) = f.child_by_field_name("name") {
-                                let recv = recv_text(Some(f), Some(name), src);
+                                let mut recv = recv_text(Some(f), Some(name), src);
+                                // `task::f()`, `crate::task::f()`: the path ends in a module.
+                                if recv.rsplit("::").next().is_some_and(|l| {
+                                    l.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                                }) && !matches!(recv.as_str(), "self" | "super" | "crate")
+                                {
+                                    recv = format!("{RS_MODULE_RECV}{recv}");
+                                }
                                 self.b
                                     .call_recv(caller_id, &node_text(name, src), &recv, line(c));
                             }
@@ -698,7 +1082,9 @@ impl Ex<'_> {
                             None => return true,
                         }
                     }
-                    self.b.call(caller_id, &node_text(m, src), line(c));
+                    // A macro is no free function: the resolver skips the preference.
+                    self.b
+                        .call_recv(caller_id, &node_text(m, src), RS_LOCAL_RECV, line(c));
                 }
                 _ => {}
             }

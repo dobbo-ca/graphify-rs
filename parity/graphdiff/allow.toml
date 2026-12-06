@@ -54,6 +54,54 @@ kind = "node"
 source_file = "*.rs"
 corpus = "rust"
 
+# D-022: Rust trait methods (signature or default body) are nodes the trait contains, and the free-function
+# preference changes which `calls` edges bind (graphify-rs-a9n.8).
+[[rule]]
+id = "D-022"
+op = "add"
+kind = "node"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-022"
+op = "add"
+kind = "node"
+source_file = ""
+corpus = "rust"
+
+[[rule]]
+id = "D-022"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-022"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-022"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-022"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.rs"
+corpus = "rust"
+
 # D-023: Rust named struct and union fields are nodes with a defines edge from the type (graphify-rs-a9n.9).
 
 [[rule]]

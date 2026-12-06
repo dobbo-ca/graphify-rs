@@ -28,6 +28,7 @@ impl Result {
             boolean(b, r#","Abstract":"#, d.is_abstract);
             boolean(b, r#","Value":"#, d.value);
             boolean(b, r#","Export":"#, d.export);
+            boolean(b, r#","TraitMethod":"#, d.trait_method);
             b.push(b'}');
             Ok(())
         })?;
