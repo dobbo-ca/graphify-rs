@@ -427,7 +427,7 @@ fn test_qualified_external_mixin_does_not_bind_to_local() {
     assert!(mix.is_empty(), "{mix:?}");
 }
 
-// pins Go v0.12.0 (one node `Thing.foo()`: `foo`, `foo!`, `foo?` and `foo=` make one id, the first declared names it); upstream 0.9.107 emits four nodes -> P3 B01
+// D-040: `foo`, `foo!`, `foo?` and `foo=` are four nodes (Go: one id, the first declared names it).
 #[test]
 fn test_ruby_suffixed_methods_extraction_and_labels() {
     let r = extract_one(
@@ -437,7 +437,15 @@ fn test_ruby_suffixed_methods_extraction_and_labels() {
     let labels: BTreeSet<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
     assert_eq!(
         members(&labels, "Thing"),
-        BTreeSet::from(["Thing.foo()".to_string()])
+        BTreeSet::from(
+            [
+                "Thing.foo()",
+                "Thing.foo!()",
+                "Thing.foo?()",
+                "Thing.foo=()"
+            ]
+            .map(String::from)
+        )
     );
 }
 

@@ -323,15 +323,16 @@ fn test_rust_same_file_construction_is_reference_not_call() {
     assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
 }
 
-// test_rust_case_collisions.py: Go keeps one node for names that fold to one id, the first
-// declared, so each case that asserts two nodes is ported asserting the one.
+// test_rust_case_collisions.py: names that fold to one id are two nodes (D-040; Go kept the first
+// declared).
 
 const IGNORE_RS: &str = "pub struct Ignore {\n    parent: u32,\n}\n\n\
      impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
      pub fn ignore() -> Ignore {\n    build()\n}\n\n\
      fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n";
 
-// pins Go v0.12.0 (one node `Ignore` at L1, no `ignore()`); upstream 0.9.107 emits both -> P3 (B01)
+// D-040: both are nodes, the first declared keeps the plain id and the other is salted (Go: one
+// node `Ignore` at L1, no `ignore()`; upstream emits both).
 #[test]
 fn test_function_and_struct_differing_by_case_are_both_extracted() {
     let ext = run(&[("dir.rs", IGNORE_RS)]);
@@ -343,7 +344,7 @@ fn test_function_and_struct_differing_by_case_are_both_extracted() {
             .collect()
     };
     assert_eq!(at("Ignore"), ["L1"]);
-    assert!(at("ignore()").is_empty());
+    assert_eq!(at("ignore()"), ["L11"]);
 }
 
 // pins Go v0.12.0 (the type keeps its id and Go labels the method `Ignore.matched()`, with a
@@ -370,17 +371,15 @@ fn test_struct_keeps_its_id_and_methods_when_a_function_shares_it() {
     assert!(has_edge(&ext, "Ignore", "contains", "Ignore.matched()"));
 }
 
-// pins Go v0.12.0 (the call inside `ignore()` is credited to the node `Ignore`, and `ignore()`
-// has no references edge); upstream 0.9.107 emits `ignore()` -> `build()` -> P3 (B01)
+// D-040: the call inside `ignore()` is `ignore()`'s own (Go credited it to the node `Ignore`).
 #[test]
 fn test_salted_function_owns_its_own_body() {
     let ext = run(&[("dir.rs", IGNORE_RS)]);
-    assert!(has_edge(&ext, "Ignore", "calls", "build()"));
-    assert!(!label_set(&ext).contains("ignore()"));
+    assert!(has_edge(&ext, "ignore()", "calls", "build()"));
+    assert!(!has_edge(&ext, "Ignore", "calls", "build()"));
 }
 
-// pins Go v0.12.0 (the first declared keeps the node: `ignore()` when the function comes first,
-// `Ignore` otherwise); upstream 0.9.107 emits the same two nodes in both orders -> P3 (B01)
+// D-040: the same two nodes in both orders (Go: the first declared kept the node).
 #[test]
 fn test_type_keeps_the_plain_id_whatever_the_declaration_order() {
     let forward = run(&[("dir.rs", IGNORE_RS)]);
@@ -391,20 +390,14 @@ fn test_type_keeps_the_plain_id_whatever_the_declaration_order() {
          impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
          pub struct Ignore {\n    parent: u32,\n}\n",
     )]);
-    assert!(label_set(&forward).contains("Ignore"));
-    assert!(!label_set(&forward).contains("ignore()"));
-    assert!(label_set(&reordered).contains("ignore()"));
-    assert!(!label_set(&reordered).contains("Ignore"));
-    assert!(has_edge(
-        &reordered,
-        "ignore()",
-        "contains",
-        "Ignore.matched()"
-    ));
+    for ext in [&forward, &reordered] {
+        assert!(label_set(ext).contains("Ignore"));
+        assert!(label_set(ext).contains("ignore()"));
+        assert!(has_edge(ext, "Ignore", "contains", "Ignore.matched()"));
+    }
 }
 
-// pins Go v0.12.0 (one node `e()`, no `E()`); upstream 0.9.107 emits both under salted ids
-// -> P3 (B01)
+// D-040: `e()` keeps the plain id, `E()` is salted (Go: one node `e()`, no `E()`).
 #[test]
 fn test_case_only_functions_are_both_salted() {
     let ext = run(&[(
@@ -413,11 +406,11 @@ fn test_case_only_functions_are_both_salted() {
     )]);
     let labels = label_set(&ext);
     assert!(labels.contains("e()"));
-    assert!(!labels.contains("E()"));
+    assert!(labels.contains("E()"));
 }
 
-// pins Go v0.12.0 (the twins are one node at L2 and the case-only `Device_Num` struct folds into
-// it: no `Device_Num` node); upstream 0.9.107 emits `Device_Num` as a node of its own -> P3 (B01)
+// D-040: the cfg twins (one spelling) are one node at L2, and the case-only `Device_Num` struct
+// is a node of its own (Go folded it into the twins).
 #[test]
 fn test_cfg_twins_still_share_one_node() {
     let twins = "#[cfg(unix)]\nfn device_num(p: &str) -> u64 {\n    1\n}\n\n\
@@ -434,11 +427,10 @@ fn test_cfg_twins_still_share_one_node() {
 
     let ext = run(&[("walk.rs", format!("{twins}\nstruct Device_Num;\n").as_str())]);
     assert_eq!(at(&ext, "device_num()"), ["L2"]);
-    assert!(at(&ext, "Device_Num").is_empty());
+    assert_eq!(at(&ext, "Device_Num"), ["L11"]);
 }
 
-// pins Go v0.12.0 (`caller()` -> `Ignore` and `caller()` -> `e()`: `ignore()` and `E()` are the
-// nodes `Ignore` and `e()`); upstream 0.9.107 emits `ignore()`, `e()` and `E()` -> P3 (B01)
+// D-040: `caller()` calls `ignore()`, `e()` and `E()`, each its own node (Go: `Ignore` and `e()`).
 #[test]
 fn test_calls_to_salted_functions_keep_their_in_file_edges() {
     let ext = run(&[(
@@ -451,10 +443,12 @@ fn test_calls_to_salted_functions_keep_their_in_file_edges() {
         .as_str(),
     )]);
     let targets: BTreeSet<String> = calls_from(&ext, "dir.rs", "caller()").into_iter().collect();
-    assert_eq!(
-        targets,
-        BTreeSet::from(["Ignore".to_string(), "e()".to_string()])
-    );
+    for want in ["ignore()", "e()", "E()"] {
+        assert!(
+            targets.contains(want),
+            "caller() does not call {want}: {targets:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,266 @@
+//! D-040 (B01) and D-041 (B50): differently spelled declarations (`_x`/`x`, `Run`/`run`, class
+//! `Foo`/def `foo`) stay separate nodes, and a symbol never takes a file's or a heading's id.
+//! The fixtures are upstream's: c105/phpus, c105/javaus, d96/pyfold, d102/py1, v105adv/ids3,
+//! d96/jsid2 and d96/ddup (upstream `test_php_member_collisions.py` and `ids.py`
+//! `DeclIdRegistry`, #2810, #4854, #4904). Run/run in JS merges upstream into one node with a
+//! `run -> run` self-loop; here it is two nodes (the self-loop is wrong).
+
+use std::collections::{BTreeSet, HashSet};
+
+use crate::extract::{file_from_bytes, kinds, resolve};
+use crate::model::Extraction;
+
+fn run(srcs: &[(&str, &str)]) -> Extraction {
+    kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    resolve(&results, &files, 1)
+}
+
+/// Every node id is its own: a repeated id is a node that was lost.
+fn assert_unique_ids(ext: &Extraction) {
+    let ids: HashSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "a node id repeats");
+}
+
+fn labels(ext: &Extraction) -> BTreeSet<&str> {
+    ext.nodes.iter().map(|n| n.label.as_str()).collect()
+}
+
+/// (source label, relation, target label) of every edge.
+fn edges(ext: &Extraction) -> BTreeSet<(String, String, String)> {
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.label.clone())
+            .unwrap_or_default()
+    };
+    ext.edges
+        .iter()
+        .map(|e| {
+            (
+                label(&e.source),
+                e.relation.as_str().to_string(),
+                label(&e.target),
+            )
+        })
+        .collect()
+}
+
+fn has_edge(ext: &Extraction, s: &str, rel: &str, t: &str) -> bool {
+    edges(ext).contains(&(s.to_string(), rel.to_string(), t.to_string()))
+}
+
+#[test]
+fn test_php_underscore_twin_methods_are_two_nodes() {
+    let ext = run(&[(
+        "a.php",
+        "<?php\nclass A {\n    private function _x() { return 1; }\n\
+         \x20   public function x() { return $this->_x(); }\n\
+         \x20   public function y() { return $this->x(); }\n}\n\
+         class B {\n    public function z(A $b) { return $b->x(); }\n}\n",
+    )]);
+    assert_unique_ids(&ext);
+    for l in ["A._x()", "A.x()", "A.y()"] {
+        assert!(labels(&ext).contains(l), "missing {l}");
+    }
+    assert!(has_edge(&ext, "A.y()", "calls", "A.x()"));
+    assert!(has_edge(&ext, "A.x()", "calls", "A._x()"));
+}
+
+#[test]
+fn test_java_run_twins_and_underscore_twins_are_separate_nodes() {
+    let ext = run(&[(
+        "A.java",
+        "class A {\n    private int _name() { return 1; }\n    int name() { return _name(); }\n\
+         \x20   void run() { name(); }\n    void Run() { run(); }\n}\n",
+    )]);
+    assert_unique_ids(&ext);
+    for l in ["A._name()", "A.name()", "A.run()", "A.Run()"] {
+        assert!(labels(&ext).contains(l), "missing {l}");
+    }
+}
+
+#[test]
+fn test_python_underscore_method_twins_keep_their_callers() {
+    let ext = run(&[(
+        "a.py",
+        "class A:\n    def _run(self):\n        pass\n    def run(self):\n        pass\n\
+         \x20   def _only(self):\n        pass\n\ndef main():\n    a = A()\n    a.run()\n",
+    )]);
+    assert_unique_ids(&ext);
+    for l in ["A._run()", "A.run()", "A._only()"] {
+        assert!(labels(&ext).contains(l), "missing {l}");
+    }
+    assert!(has_edge(&ext, "main()", "calls", "A.run()"));
+    assert!(!has_edge(&ext, "main()", "calls", "A._run()"));
+}
+
+#[test]
+fn test_python_main_and_underscore_main_are_two_nodes() {
+    let ext = run(&[(
+        "pkg/cli.py",
+        "def main():\n    pass\n\ndef _main():\n    helper()\n\ndef helper():\n    pass\n",
+    )]);
+    assert_unique_ids(&ext);
+    for l in ["main()", "_main()", "helper()"] {
+        assert!(labels(&ext).contains(l), "missing {l}");
+    }
+    assert!(has_edge(&ext, "_main()", "calls", "helper()"));
+}
+
+#[test]
+fn test_python_class_and_function_differing_by_case_are_two_nodes() {
+    let ext = run(&[("m.py", "class Foo:\n    pass\n\ndef foo():\n    pass\n")]);
+    assert_unique_ids(&ext);
+    assert!(labels(&ext).contains("Foo"));
+    assert!(labels(&ext).contains("foo()"));
+}
+
+#[test]
+fn test_python_nested_method_and_flat_function_are_two_nodes() {
+    let ext = run(&[(
+        "m.py",
+        "class Foo:\n    def bar(self):\n        pass\n\ndef foo_bar():\n    pass\n",
+    )]);
+    assert_unique_ids(&ext);
+    assert!(labels(&ext).contains("Foo.bar()"));
+    assert!(labels(&ext).contains("foo_bar()"));
+}
+
+#[test]
+fn test_python_docstring_of_the_salted_method_stays_on_it() {
+    let ext = run(&[(
+        "m.py",
+        "class A:\n    def _x(self):\n        \"\"\"private doc\"\"\"\n\
+         \x20   def x(self):\n        \"\"\"public doc\"\"\"\n",
+    )]);
+    assert_unique_ids(&ext);
+    let id_of = |l: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.label == l)
+            .map(|n| n.id.clone())
+            .unwrap_or_default()
+    };
+    let (private, public) = (id_of("A._x()"), id_of("A.x()"));
+    assert_ne!(private, public);
+    let rationale_of = |id: &str, text: &str| {
+        ext.edges.iter().any(|e| {
+            e.relation.as_str() == "rationale_for"
+                && e.target == id
+                && ext
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == e.source && n.label.contains(text))
+        })
+    };
+    assert!(rationale_of(&private, "private doc"));
+    assert!(rationale_of(&public, "public doc"));
+}
+
+#[test]
+fn test_js_underscore_twins_keep_the_import_call_on_the_public_one() {
+    let ext = run(&[
+        (
+            "a.js",
+            "export function _save() { return 1; }\nexport function save() { return 2; }\n",
+        ),
+        (
+            "b.js",
+            "import { save } from './a';\nexport function go() { return save(); }\n",
+        ),
+    ]);
+    assert_unique_ids(&ext);
+    assert!(labels(&ext).contains("_save()"));
+    assert!(labels(&ext).contains("save()"));
+    assert!(has_edge(&ext, "go()", "calls", "save()"));
+    assert!(!has_edge(&ext, "go()", "calls", "_save()"));
+}
+
+#[test]
+fn test_js_run_and_run_by_case_are_two_nodes_without_a_self_loop() {
+    let ext = run(&[(
+        "c.js",
+        "function run() { return 1; }\nfunction Run() { return run(); }\nfunction FOO() { return Run(); }\n",
+    )]);
+    assert_unique_ids(&ext);
+    for l in ["run()", "Run()", "FOO()"] {
+        assert!(labels(&ext).contains(l), "missing {l}");
+    }
+    assert!(has_edge(&ext, "Run()", "calls", "run()"));
+    assert!(has_edge(&ext, "FOO()", "calls", "Run()"));
+    assert!(!has_edge(&ext, "run()", "calls", "run()"));
+}
+
+#[test]
+fn test_identical_spellings_still_share_one_node() {
+    let ext = run(&[("m.py", "def f():\n    pass\n\ndef f():\n    pass\n")]);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "f()").count(), 1);
+}
+
+#[test]
+fn test_symbol_that_takes_another_files_id_is_salted() {
+    // The file `a_js.js` and the class `Js` of `a.js` are both `a_js_js` (d96/jsid2).
+    let ext = run(&[
+        ("a.js", "export class Js {}\n"),
+        ("a_js.js", "export function q() {}\n"),
+        (
+            "b.js",
+            "import { Js } from './a.js';\nexport function main() { return new Js(); }\n",
+        ),
+    ]);
+    assert_unique_ids(&ext);
+    assert!(labels(&ext).contains("Js"));
+    assert!(labels(&ext).contains("a_js.js"));
+    let file_id = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "a_js.js")
+        .map(|n| n.id.as_str());
+    assert_eq!(file_id, Some("a_js_js"));
+    let main_to: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            ext.nodes
+                .iter()
+                .any(|n| n.id == e.source && n.label == "main()")
+        })
+        .map(|e| e.target.as_str())
+        .collect();
+    assert!(
+        main_to
+            .iter()
+            .any(|t| ext.nodes.iter().any(|n| n.id == *t && n.label == "Js"))
+    );
+    assert!(
+        !main_to.contains(&"a_js_js"),
+        "main() points at the file a_js.js"
+    );
+}
+
+#[test]
+fn test_symbol_that_takes_a_heading_id_is_salted() {
+    // The heading `# test x py f` of pkg.md and `f()` of pkg/test_x.py are both
+    // `pkg_test_x_py_f` (d96/ddup).
+    let ext = run(&[
+        ("pkg/test_x.py", "def f():\n    pass\n\ndef g():\n    f()\n"),
+        ("pkg.md", "# test x py f\n\nSee `f`.\n"),
+    ]);
+    assert_unique_ids(&ext);
+    assert!(labels(&ext).contains("f()"));
+    assert!(labels(&ext).contains("test x py f"));
+    assert!(has_edge(&ext, "g()", "calls", "f()"));
+    assert!(!has_edge(&ext, "g()", "calls", "test x py f"));
+    let heading = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "test x py f")
+        .map(|n| n.id.as_str());
+    assert_eq!(heading, Some("pkg_test_x_py_f"));
+}

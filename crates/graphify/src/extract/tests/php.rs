@@ -609,8 +609,8 @@ fn test_builtin_named_this_call_without_a_class_owner_stays_unresolved() {
 }
 
 // test_php_member_collisions.py (#2810, B01). Go ids ignore `_`, case and a trailing `!`, so
-// `_x` and `x` of one type are one node: the first declaration gives the label, a call from the
-// merged node to itself is dropped, and a call to either name binds to it.
+// `_x` and `x` of one type were one node; D-040 keeps them apart (the first declared keeps the
+// plain id, the other is salted), and a call binds to the method it names.
 
 const CLASS_B: &str = "<?php\n\
     class B {\n\
@@ -619,24 +619,27 @@ const CLASS_B: &str = "<?php\n\
     \x20   public function y() { return $this->x(); }\n\
     }\n";
 
-// pins Go v0.12.0 (`_x` and `x` are one node `B._x()`, the first declared); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_both_methods_are_nodes_with_distinct_ids() {
     let ext = run(&[("b.php", CLASS_B)]);
     assert_eq!(
         members(&ext, "B"),
-        BTreeSet::from(["B._x()".to_string(), "B.y()".to_string()])
+        BTreeSet::from([
+            "B._x()".to_string(),
+            "B.x()".to_string(),
+            "B.y()".to_string()
+        ])
     );
 }
 
-// pins Go v0.12.0 (`_x` and `x` are one node `B._x()`; its call to itself is dropped); upstream 0.9.107 emits `.x()` -> `._x()` -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_calls_bind_to_the_right_method_and_no_self_loop() {
     let ext = run(&[("b.php", CLASS_B)]);
     let calls = pairs(&ext, "calls");
-    assert!(calls.contains(&("B.y()".to_string(), "B._x()".to_string())));
+    assert!(calls.contains(&("B.y()".to_string(), "B.x()".to_string())));
+    assert!(calls.contains(&("B.x()".to_string(), "B._x()".to_string())));
     assert!(!calls.iter().any(|(s, t)| s == t), "{calls:?}");
 }
 
@@ -646,7 +649,6 @@ const USE_SRCS: [&str; 2] = [
     "<?php\nfunction outside(B $b) { return $b->x(); }\n",
 ];
 
-// pins Go v0.12.0 (the call binds to the merged node `B._x()`, by the receiver name `b` matching the file `b.php`); upstream 0.9.107 emits `outside()` -> `.x()` only -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_external_call_binds_to_the_public_method() {
@@ -654,13 +656,12 @@ fn test_external_call_binds_to_the_public_method() {
         let ext = run(&[("b.php", CLASS_B), ("use.php", use_src)]);
         let calls = pairs(&ext, "calls");
         assert!(
-            calls.contains(&("outside()".to_string(), "B._x()".to_string())),
+            calls.contains(&("outside()".to_string(), "B.x()".to_string())),
             "{use_src}: {calls:?}"
         );
     }
 }
 
-// pins Go v0.12.0 (the first declaration names the merged node, so the two orders differ); upstream 0.9.107 emits the same two nodes in either order -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_order_does_not_matter() {
@@ -678,11 +679,11 @@ fn test_order_does_not_matter() {
         )]),
         "A",
     );
-    assert_eq!(a, BTreeSet::from(["A._x()".to_string()]));
-    assert_eq!(b, BTreeSet::from(["A.x()".to_string()]));
+    let both = BTreeSet::from(["A._x()".to_string(), "A.x()".to_string()]);
+    assert_eq!(a, both);
+    assert_eq!(b, both);
 }
 
-// pins Go v0.12.0 (`_x` and `x` are one node `T._x()`); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_trait_with_the_same_pattern() {
@@ -696,10 +697,15 @@ fn test_trait_with_the_same_pattern() {
     )]);
     assert_eq!(
         members(&ext, "T"),
-        BTreeSet::from(["T._x()".to_string(), "T.y()".to_string()])
+        BTreeSet::from([
+            "T._x()".to_string(),
+            "T.x()".to_string(),
+            "T.y()".to_string()
+        ])
     );
     let calls = pairs(&ext, "calls");
-    assert!(calls.contains(&("T.y()".to_string(), "T._x()".to_string())));
+    assert!(calls.contains(&("T.y()".to_string(), "T.x()".to_string())));
+    assert!(calls.contains(&("T.x()".to_string(), "T._x()".to_string())));
 }
 
 /// An interface, an enum and an abstract class that declare `_x` before `x`.
@@ -709,7 +715,6 @@ const BODY_SRCS: [&str; 3] = [
     "<?php\nabstract class I { abstract protected function _x(); public function x() {} }\n",
 ];
 
-// pins Go v0.12.0 (`_x` and `x` are one node `I._x()`); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_interface_enum_and_abstract_bodies() {
@@ -717,13 +722,12 @@ fn test_interface_enum_and_abstract_bodies() {
         let ext = run(&[("i.php", src)]);
         assert_eq!(
             members(&ext, "I"),
-            BTreeSet::from(["I._x()".to_string()]),
+            BTreeSet::from(["I._x()".to_string(), "I.x()".to_string()]),
             "{src}"
         );
     }
 }
 
-// pins Go v0.12.0 (`_run` and `Run` are one node `K._run()`: ids fold case; a call by either name binds to it); upstream 0.9.107 emits two nodes -> P3 B01
 // php test (ihc.34): needs resolve
 #[test]
 fn test_method_names_are_case_insensitive() {
@@ -737,10 +741,15 @@ fn test_method_names_are_case_insensitive() {
     )]);
     assert_eq!(
         members(&ext, "K"),
-        BTreeSet::from(["K._run()".to_string(), "K.go()".to_string()])
+        BTreeSet::from([
+            "K._run()".to_string(),
+            "K.Run()".to_string(),
+            "K.go()".to_string()
+        ])
     );
     let calls = pairs(&ext, "calls");
-    assert!(calls.contains(&("K.go()".to_string(), "K._run()".to_string())));
+    assert!(calls.contains(&("K.go()".to_string(), "K.Run()".to_string())));
+    assert!(calls.contains(&("K.Run()".to_string(), "K._run()".to_string())));
     assert!(!calls.iter().any(|(s, t)| s == t), "{calls:?}");
 }
 

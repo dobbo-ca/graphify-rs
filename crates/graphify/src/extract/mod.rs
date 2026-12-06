@@ -17,6 +17,7 @@ mod dispatch;
 #[allow(clippy::module_inception)]
 mod extract;
 mod golang;
+mod idsalt;
 mod java;
 mod javascript;
 mod jsmodules;

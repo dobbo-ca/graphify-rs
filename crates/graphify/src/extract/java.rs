@@ -16,7 +16,6 @@ use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
 use super::resolve::{contains, keep};
-use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation, file_of};
 
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
@@ -150,7 +149,7 @@ fn java_member(
     if mname.is_empty() {
         return;
     }
-    let mid = make_id(&[owner_id, &mname]);
+    let mid = b.child_id(owner_id, &mname);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
     b.res.edges.push(Edge {
         source: owner_id.to_string(),
@@ -206,7 +205,7 @@ fn java_enum_constant(
     if cname.is_empty() {
         return;
     }
-    let cid = make_id(&[type_id, &cname]);
+    let cid = b.child_id(type_id, &cname);
     b.add_node(&cid, &cname, line(n));
     b.res.edges.push(Edge {
         source: type_id.to_string(),

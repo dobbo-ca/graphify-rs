@@ -201,7 +201,7 @@ impl<'t> Py<'t> {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.id(&[&name, &mname]);
+            let mid = self.b.child_id(&class_id, &mname);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
             self.b.res.edges.push(Edge {
                 source: class_id.clone(),
@@ -743,7 +743,7 @@ fn py_walk_docstrings(b: &mut Builder, n: Node<'_>, parent_id: &str, src: &[u8])
                 if let Some(body) = body.filter(|_| !name.is_empty()) {
                     let mut nid = b.id(&[&name]);
                     if parent_id != b.file_id {
-                        nid = make_id(&[parent_id, &name]);
+                        nid = b.child_id(parent_id, &name);
                     }
                     if let Some((text, ln)) = py_docstring(Some(body), src) {
                         b.add_rationale(&text, ln, &nid);

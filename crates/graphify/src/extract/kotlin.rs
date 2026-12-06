@@ -11,7 +11,6 @@ use gositter::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
-use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `ktCallKinds`, named by [`register_kinds`].
@@ -116,7 +115,7 @@ impl Builder {
         if mname.is_empty() {
             return;
         }
-        let mid = make_id(&[owner_id, &mname]);
+        let mid = self.child_id(owner_id, &mname);
         self.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
             source: owner_id.to_string(),
@@ -144,7 +143,7 @@ impl Builder {
         if cname.is_empty() {
             return;
         }
-        let cid = make_id(&[type_id, &cname]);
+        let cid = self.child_id(type_id, &cname);
         self.add_node(&cid, &cname, line(n));
         self.res.edges.push(Edge {
             source: type_id.to_string(),

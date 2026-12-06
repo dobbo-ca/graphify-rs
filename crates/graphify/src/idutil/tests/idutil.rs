@@ -4,7 +4,7 @@
 use gostd::xtext::cases::fold;
 
 use crate::idutil::idutil::{clean_ascii, clean_unicode};
-use crate::idutil::{make_id, normalize_id};
+use crate::idutil::{make_id, normalize_id, salt_id};
 
 const MAKE_ID_CASES: &[(&[&str], &str)] = &[
     (&["main.go"], "main_go"),
@@ -114,4 +114,22 @@ fn make_id_cgj_run() {
     // 29 overlays leave 30 non-starters: no CGJ, so U+0301 composes with "a".
     let part = format!("a{}\u{301}", "\u{334}".repeat(29));
     assert_eq!(make_id(&["x", &part]), "x_\u{e1}");
+}
+
+/// D-040: `<plain>_<12 hex>`, the same for one spelling and apart for two (upstream `decl_salt`).
+#[test]
+fn salt_id_is_plain_plus_12_hex_per_spelling() {
+    let a = salt_id("m_py_run", "run");
+    assert!(
+        a.starts_with("m_py_run_") && a.len() == "m_py_run_".len() + 12,
+        "{a}"
+    );
+    assert!(
+        a["m_py_run_".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    );
+    assert_eq!(a, salt_id("m_py_run", "run"));
+    assert_ne!(a, salt_id("m_py_run", "_run"));
+    assert_eq!(make_id(&[&a]), a, "a salted id is its own normal form");
 }

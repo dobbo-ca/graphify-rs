@@ -74,3 +74,17 @@ pub(super) fn clean_unicode(s: &str) -> String {
     let s = UNDERSCORES.replace_all_string(&s, "_");
     s.trim_matches('_').to_string()
 }
+
+/// Upstream `decl_salt` (`ids.py`): the id of a declaration whose plain id another spelling
+/// holds is `<plain>_<12 hex>`. Upstream hashes the name with SHA-1; this is the first 6 bytes
+/// of SHA-256 of `raw`, the same shape (D-040).
+pub fn salt_id(plain: &str, raw: &str) -> String {
+    let h = gostd::sha256::sum256(raw.as_bytes());
+    let mut s = String::with_capacity(plain.len() + 13);
+    s.push_str(plain);
+    s.push('_');
+    for b in &h[..6] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}

@@ -101,6 +101,9 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
+        return resolve_parts(&fixed, files, workers);
+    }
     let corpus: Corpus = files.iter().cloned().collect();
 
     let quals = def_qualifiers(results);
