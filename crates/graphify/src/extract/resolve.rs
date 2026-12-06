@@ -240,6 +240,61 @@ pub fn resolve_parts(
         }
     }
 
+    // graphify-rs-0gc.24 (D-097): a Java or Kotlin import of `pkg.Type` that names exactly one
+    // top-level type of the corpus. `jvm_imp` is (file, simple name) -> type id; the edges are
+    // the file's `imports` of the type and of the type's .java file.
+    let mut jvm_imp: HashMap<Key2, String> = HashMap::new();
+    let mut jvm_hit: HashSet<Key2> = HashSet::new();
+    let mut jvm_edges: Vec<Edge> = Vec::new();
+    {
+        let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
+        for r in results.iter().filter(|r| is_jvm(&r.file)) {
+            let label: HashMap<&str, &str> = r
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
+            for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
+                if label.get(d.id.as_str()) == Some(&d.name.as_str()) {
+                    let q = if r.go_pkg.is_empty() {
+                        d.name.clone()
+                    } else {
+                        format!("{}.{}", r.go_pkg, d.name)
+                    };
+                    fqn.entry(q).or_default().push(d.id.clone());
+                }
+            }
+        }
+        for r in results.iter().filter(|r| is_jvm(&r.file)) {
+            let mut files: HashSet<&str> = HashSet::new();
+            for im in r.imps.iter().filter(|im| im.dynamic == 0) {
+                let [id] = ids(&fqn, &im.spec) else { continue };
+                let tf = text(&id_file, id);
+                if tf == r.file {
+                    continue;
+                }
+                let name = im.spec.rsplit('.').next().unwrap_or_default();
+                jvm_imp.insert(k2(&r.file, name), id.clone());
+                jvm_hit.insert(k2(&r.file, &im.spec));
+                let mut edge = |target: String| {
+                    jvm_edges.push(Edge {
+                        source: im.file_id.clone(),
+                        target,
+                        relation: Relation::IMPORTS,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&im.file),
+                        source_location: im.loc,
+                        ..Edge::default()
+                    });
+                };
+                edge(id.clone());
+                if tf.ends_with(".java") && files.insert(tf) {
+                    edge(make_id(&[tf]));
+                }
+            }
+        }
+    }
+
     // The corpus files of each import, the per-file lists the calls read, and which imports
     // are external.
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
@@ -265,7 +320,7 @@ pub fn resolve_parts(
         }
         targets.push(per);
     }
-    let (imp_nodes, imp_edges) = import_edges(results, &targets);
+    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit);
     drop(targets);
 
     let md_edges = resolve_markdown(results, files, &corpus, &quals, &global, &value, &owner);
@@ -442,7 +497,15 @@ pub fn resolve_parts(
             let mut stub_only = no_tag;
             let own = ids2(&local, &t.file, &name);
             let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
-            if js && is_ref && !t.deco {
+            // graphify-rs-0gc.24: a type the file imports by its full name.
+            let jvm_id = if t.qual.is_empty() && !t.deco && is_jvm(&t.file) {
+                jvm_imp.get(&k2(&t.file, &t.name))
+            } else {
+                None
+            };
+            if let Some(id) = jvm_id {
+                tgt.clone_from(id);
+            } else if js && is_ref && !t.deco {
                 // A type position binds a type the file imports by name.
                 tgt = bound.get(&t.name).cloned().unwrap_or_default();
                 if !tgt.is_empty() && !is_type(&tgt) {
@@ -577,7 +640,7 @@ pub fn resolve_parts(
                     .or_default()
                     .push(tgt.clone());
             }
-            let confidence = if js || is_ref {
+            let confidence = if js || is_ref || jvm_id.is_some() {
                 Confidence::EXTRACTED
             } else {
                 Confidence::INFERRED
@@ -698,6 +761,7 @@ pub fn resolve_parts(
         new_file: &new_file,
         new_pos: &new_pos,
         refd: &refd,
+        jvm_imp: &jvm_imp,
         jm: &jm_lock,
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
@@ -731,6 +795,7 @@ pub fn resolve_parts(
         edges.extend(parts);
     }
     edges.push(inherit);
+    edges.push(jvm_edges);
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
     // A method whose type is in the sibling file of the same stem.
@@ -897,6 +962,7 @@ pub fn resolve_parts(
 fn import_edges<'r>(
     results: &'r [Result],
     targets: &[Vec<Vec<String>>],
+    jvm_hit: &HashSet<Key2>,
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
     fn push<'r>(parts: &mut Vec<Vec<ImpRec<'r>>>, n: &mut usize, e: ImpRec<'r>) {
         if (*n).is_multiple_of(IMP_PART) {
@@ -1038,7 +1104,7 @@ fn import_edges<'r>(
             }
             let dep = make_id(&[&im.spec]);
             // A bare `from . import x` has no module name to mint a node from.
-            if !targets.is_empty() || dep.is_empty() {
+            if !targets.is_empty() || dep.is_empty() || jvm_hit.contains(&k2(&im.file, &im.spec)) {
                 continue;
             }
             if ext_seen.insert(dep.clone()) {
@@ -1124,6 +1190,8 @@ struct Binder<'a, 'j> {
     new_file: &'a HashMap<String, String>,
     new_pos: &'a HashMap<String, usize>,
     refd: &'a HashSet<Key2>,
+    /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
+    jvm_imp: &'a HashMap<Key2, String>,
     jm: &'a Mutex<JsMods<'j>>,
 }
 
@@ -1366,6 +1434,24 @@ impl Binder<'_, '_> {
                     }
                 }
                 if !tgt.is_empty() {
+                } else if let Some(m) = (!c.recv.is_empty() && is_jvm(&r.file))
+                    .then(|| self.jvm_imp.get(&k2(&r.file, &c.recv)))
+                    .flatten()
+                    .map(|cls| {
+                        self_target(
+                            cls,
+                            &c.callee,
+                            false,
+                            self.typed_methods,
+                            self.supers,
+                            self.open_super,
+                        )
+                    })
+                    .filter(|m| !m.is_empty())
+                {
+                    // graphify-rs-0gc.24: `Logger.info()` with `import a.b.Logger`.
+                    tgt = m;
+                    conf = Confidence::EXTRACTED;
                 } else if !c.recv.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
                     (tgt, conf) = self
                         .cs
@@ -2753,6 +2839,11 @@ pub(crate) fn import_targets(
         }
     }
     out
+}
+
+/// A Java or Kotlin file (graphify-rs-0gc.24).
+fn is_jvm(file: &str) -> bool {
+    matches!(path::ext(file), ".java" | ".kt" | ".kts")
 }
 
 /// Go `jsSelfFallback`: a './x.js' that fell back to the importing file itself, which upstream

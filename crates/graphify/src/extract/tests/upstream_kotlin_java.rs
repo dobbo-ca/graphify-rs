@@ -95,19 +95,34 @@ fn test_kotlin_call_to_a_non_overloaded_java_method_resolves() {
 }
 
 #[test]
-fn test_two_classes_with_the_same_name_stay_ambiguous() {
+fn test_two_classes_with_the_same_name_bind_the_one_the_import_names() {
+    let a = (
+        "a/Dup.java",
+        "package a;\npublic class Dup { public static void ping() {} }\n",
+    );
+    let b = (
+        "b/Dup.java",
+        "package b;\npublic class Dup { public static void ping() {} }\n",
+    );
     let edges = calls(&[
-        (
-            "a/Dup.java",
-            "package a;\npublic class Dup { public static void ping() {} }\n",
-        ),
-        (
-            "b/Dup.java",
-            "package b;\npublic class Dup { public static void ping() {} }\n",
-        ),
+        a,
+        b,
         (
             "app/Caller.kt",
             "package app\nimport a.Dup\nclass Caller { fun go() { Dup.ping() } }\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Caller:Caller.go()", "Dup:Dup.ping()")),
+        "{edges:?}"
+    );
+    // An import naming neither package leaves the name ambiguous.
+    let edges = calls(&[
+        a,
+        b,
+        (
+            "app/Caller.kt",
+            "package app\nimport c.Dup\nclass Caller { fun go() { Dup.ping() } }\n",
         ),
     ]);
     assert!(

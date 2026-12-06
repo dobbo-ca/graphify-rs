@@ -34,6 +34,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
                 | "record_declaration"
                 | "annotation_type_declaration" => java_type(&mut b, &mut rets, n, src),
                 "import_declaration" => java_import(&mut b, n, src),
+                "package_declaration" => b.res.go_pkg = jvm_package(n, src),
                 _ => {}
             }
         }
@@ -235,6 +236,21 @@ fn java_enum_constant(
             }
         }
     }
+}
+
+/// graphify-rs-0gc.24 (D-097): the dotted name of a `package` clause, kept in `Result::go_pkg`
+/// (a Java or Kotlin file has no Go package).
+pub(super) fn jvm_package(n: Node<'_>, src: &[u8]) -> String {
+    (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .find(|c| {
+            matches!(
+                c.kind(),
+                "scoped_identifier" | "qualified_identifier" | "identifier"
+            )
+        })
+        .map(|c| node_text(c, src).into_owned())
+        .unwrap_or_default()
 }
 
 /// Go `javaImport`: records the imported type or package path. A trailing `.*` (on-demand
