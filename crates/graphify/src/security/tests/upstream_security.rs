@@ -181,7 +181,7 @@ fn ip_blocklist() {
 #[test]
 fn redact_secrets_each_shape() {
     use crate::security::redact_secrets;
-    let cases: [(&str, &str); 28] = [
+    let cases: &[(&str, &str)] = &[
         (
             "https://admin:hunter2@example.com/x",
             "https://[redacted]@example.com/x",
@@ -237,7 +237,7 @@ fn redact_secrets_each_shape() {
         ),
         ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg", "[redacted]"),
     ];
-    for (input, want) in cases {
+    for &(input, want) in cases {
         assert_eq!(redact_secrets(input), want, "redact_secrets({input:?})");
     }
 }
