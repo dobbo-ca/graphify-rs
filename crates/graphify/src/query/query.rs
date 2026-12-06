@@ -186,8 +186,11 @@ impl Graph {
     }
 
     /// Go `Graph.resolve`: by exact id, then `path::Symbol`, then source file path, then exact
-    /// (case-insensitive) label, then label or id substring. More than one match at a tier is
-    /// [`Error::Ambiguous`]; no match is `Ok(None)`.
+    /// (case-insensitive) label, then the label without `()`, its member tail or `Type.Member`
+    /// (graphify-rs-0gc.9, D-046; the exact-case spelling wins a tie), then a case-insensitive
+    /// prefix. More than one match at a tier is [`Error::Ambiguous`]. A substring never
+    /// resolves: it is a "no node matching ...; candidates: ..." error, and no hit at all is
+    /// `Ok(None)`.
     pub(super) fn resolve(&self, s: &str) -> Result<Option<&Node>, Error> {
         if let Some(n) = self.node(s) {
             return Ok(Some(n));
@@ -240,17 +243,95 @@ impl Graph {
                 return Ok(Some(files[0]));
             }
         }
+        // Tier 0: the whole label; hits differing only by case yield to the exact-case one.
         let exact: Vec<&Node> = self
             .nodes
             .iter()
             .filter(|n| to_lower(&n.label) == low)
             .collect();
-        if !exact.is_empty() {
-            if exact.len() > 1 {
-                return Err(Error::Ambiguous(ambiguous(s, &exact, exact.len())));
-            }
-            return Ok(Some(exact[0]));
+        if let Some(r) = one_of(s, prefer_case(exact, |n| n.label == s))? {
+            return Ok(Some(r));
         }
+        // Tier 1: the label without `()`/leading `.`, its member tail, or `Type.Member`.
+        let q = member_name(s);
+        let lq = to_lower(q);
+        let suffix = format!("/{lq}");
+        // A file name beats a same-shaped `Type.Member`: `config.json` is never `Config.Json`.
+        if q.contains('.') {
+            let in_file: Vec<&Node> = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    let sf = to_lower(&n.source_file);
+                    sf == lq || sf.ends_with(&suffix)
+                })
+                .collect();
+            if !in_file.is_empty() {
+                let files = file_nodes(&in_file);
+                if files.len() > 1 {
+                    return Err(Error::Ambiguous(ambiguous(s, &files, files.len())));
+                }
+                return Ok(files.first().copied());
+            }
+        }
+        let chain = q.contains('.').then(|| self.parents());
+        let (quals, mem) = match q.rsplit_once('.') {
+            Some((a, b)) => (a.split('.').rev().map(to_lower).collect::<Vec<_>>(), b),
+            None => (Vec::new(), q),
+        };
+        let lmem = to_lower(mem);
+        let sym = |n: &&Node| {
+            !n.label.is_empty() && !equal_fold(&n.label, &gostd::path::base(&n.source_file))
+        };
+        let tier1: Vec<&Node> = self
+            .nodes
+            .iter()
+            .filter(sym)
+            .filter(|n| {
+                let ns = member_name(&n.label);
+                if to_lower(ns) == lq {
+                    return true;
+                }
+                let Some(parents) = &chain else {
+                    return to_lower(member_tail(ns)) == lq;
+                };
+                if to_lower(member_tail(ns)) != lmem {
+                    return false;
+                }
+                let mut cur = n.id.as_str();
+                quals.iter().all(|want| {
+                    let Some(p) = parents.get(cur) else {
+                        return false;
+                    };
+                    cur = p.id.as_str();
+                    to_lower(member_name(&p.label)) == *want
+                })
+            })
+            .collect();
+        let tier1 = prefer_case(tier1, |n| {
+            member_name(&n.label) == q
+                || (chain.is_none() && member_tail(member_name(&n.label)) == q)
+        });
+        if let Some(r) = one_of(s, tier1)? {
+            return Ok(Some(r));
+        }
+        // Tier 2: a case-insensitive prefix of the label or its tail. A `Type.Member` query that
+        // missed fails closed.
+        if chain.is_none() {
+            let pre: Vec<&Node> = self
+                .nodes
+                .iter()
+                .filter(sym)
+                .filter(|n| {
+                    let ns = to_lower(member_name(&n.label));
+                    ns.starts_with(&lq) || to_lower(member_tail(&ns)).starts_with(&lq)
+                })
+                .collect();
+            if let Some(r) = one_of(s, pre)? {
+                return Ok(Some(r));
+            }
+        }
+        // A substring never resolves: list what it hits.
         let mut subs = Vec::new();
         let mut total = 0;
         for n in &self.nodes {
@@ -261,11 +342,41 @@ impl Graph {
                 }
             }
         }
-        match total {
-            0 => Ok(None),
-            1 => Ok(Some(subs[0])),
-            _ => Err(Error::Ambiguous(ambiguous(s, &subs, total))),
+        if total == 0 {
+            return Ok(None);
         }
+        let a = ambiguous(s, &subs, total);
+        let more = if a.more > 0 {
+            format!(" (and {} more)", a.more)
+        } else {
+            String::new()
+        };
+        Err(Error::Other(format!(
+            "{}; candidates: {}{more}",
+            quote_no_node(s),
+            a.candidates.join(", ")
+        )))
+    }
+
+    /// The owner of each member node, by its `method`, `case_of`, `defines` or `contains` edge
+    /// from a non-file node (the first edge wins).
+    fn parents(&self) -> HashMap<&str, &Node> {
+        let mut m = HashMap::new();
+        for l in &self.links {
+            if !matches!(
+                l.relation.as_str(),
+                "method" | "case_of" | "defines" | "contains"
+            ) {
+                continue;
+            }
+            if let Some(p) = self.node(&l.source)
+                && !p.label.is_empty()
+                && !equal_fold(&p.label, &gostd::path::base(&p.source_file))
+            {
+                m.entry(l.target.as_str()).or_insert(p);
+            }
+        }
+        m
     }
 
     /// Go `Graph.bfsPath`: the node ids of a shortest path from `a_id` to `b_id` (both
@@ -453,7 +564,39 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
 
 /// Go `fmt.Errorf("no node matching %q", s)`.
 fn no_node(s: &str) -> Error {
-    Error::Other(format!("no node matching {}", quote(s.as_bytes())))
+    Error::Other(quote_no_node(s))
+}
+
+fn quote_no_node(s: &str) -> String {
+    format!("no node matching {}", quote(s.as_bytes()))
+}
+
+/// A label as a symbol: no trailing `()`, no leading `.`.
+fn member_name(s: &str) -> &str {
+    let s = gostd::strings::trim_space(s);
+    s.strip_suffix("()").unwrap_or(s).trim_start_matches('.')
+}
+
+/// The part after the last `.`.
+fn member_tail(s: &str) -> &str {
+    s.rsplit('.').next().unwrap_or(s)
+}
+
+/// Of several hits, the ones passing `exact` when any do (hits differing only by case).
+fn prefer_case(hits: Vec<&Node>, exact: impl Fn(&Node) -> bool) -> Vec<&Node> {
+    if hits.len() > 1 && hits.iter().any(|n| exact(n)) {
+        return hits.into_iter().filter(|n| exact(n)).collect();
+    }
+    hits
+}
+
+/// The lone hit, `None` for no hit, [`Error::Ambiguous`] for a tie.
+fn one_of<'a>(s: &str, hits: Vec<&'a Node>) -> Result<Option<&'a Node>, Error> {
+    match hits.len() {
+        0 => Ok(None),
+        1 => Ok(Some(hits[0])),
+        n => Err(Error::Ambiguous(ambiguous(s, &hits, n))),
+    }
 }
 
 /// Go `PathEdge`: the edge traversed to reach a path step.
