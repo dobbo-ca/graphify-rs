@@ -203,3 +203,19 @@ fn this_parameter_function_is_a_this_boundary() {
         "{c:?}"
     );
 }
+
+// Review of #193: a function expression bound to a const or used as an object-literal property
+// value has its own node upstream, so its `this` is not the class; a callback, an IIFE and a
+// `.bind(this)` function keep the class's `this`, as upstream. A parameter named `thisArg`
+// is no `this` parameter.
+#[test]
+fn bound_function_expression_is_a_this_boundary() {
+    let c = calls(&[(
+        "src/thisfn2.ts",
+        "class Foo { ping() {} }\nclass Host { x: Foo;\n viaPlain() { const f = function () { this.x.ping(); }; return f; }\n prop() { return { run: function () { this.x.ping(); } }; }\n cb() { [1].forEach(function () { this.x.ping(); }); }\n withArg() { const g = function (thisArg: any) { this.x.ping(); }; return g; } }\n",
+    )]);
+    let has = |m: &str| c.contains(&(m.to_string(), "Foo.ping()".to_string()));
+    assert!(!has("Host.viaPlain()"), "{c:?}");
+    assert!(!has("Host.prop()"), "{c:?}");
+    assert!(has("Host.cb()"), "{c:?}");
+}

@@ -2252,8 +2252,10 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
     out
 }
 
-/// Reports whether `n`, inside a body starting at `body_start`, sits in a function (expression
-/// or declaration) whose first parameter is `this: T`: its `this` is no longer the class's.
+/// Reports whether `n`, inside a body starting at `body_start`, sits in a function whose `this`
+/// is no longer the class's, as upstream's own-node rule: a function expression bound to a
+/// variable or used as an object-literal property value, or any function whose first
+/// parameter is `this: T`.
 fn js_this_rebound(n: Node<'_>, body_start: u32, src: &[u8]) -> bool {
     let mut p = n.parent();
     while let Some(a) = p {
@@ -2263,11 +2265,21 @@ fn js_this_rebound(n: Node<'_>, body_start: u32, src: &[u8]) -> bool {
         if matches!(
             a.kind(),
             "function_expression" | "function" | "function_declaration" | "generator_function"
-        ) && let Some(ps) = a.child_by_field_name("parameters")
-            && let Some(first) = ps.named_child(0)
-            && node_text(first, src).starts_with("this")
-        {
-            return true;
+        ) {
+            let this_param = a
+                .child_by_field_name("parameters")
+                .and_then(|ps| ps.named_child(0))
+                .is_some_and(|first| {
+                    let t = node_text(first, src);
+                    t.strip_prefix("this")
+                        .is_some_and(|r| !r.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+                });
+            let own_node = a
+                .parent()
+                .is_some_and(|q| q.kind() == "variable_declarator" || q.kind() == "pair");
+            if this_param || own_node {
+                return true;
+            }
         }
         p = a.parent();
     }
