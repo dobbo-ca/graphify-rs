@@ -392,3 +392,37 @@ fn explain_caps_at_20_connections_and_all_lifts_the_cap() {
     assert_eq!(all.stdout.matches("spoke").count(), 25, "{}", all.stdout);
     assert!(!all.stdout.contains("more connections"), "{}", all.stdout);
 }
+
+// ---------------------------------------------------------------- affected (D-047)
+
+#[test]
+fn affected_symbol_seed_lists_callers() {
+    for seed in ["BetaClient", "src/b.ts::BetaClient", "src/b.ts:BetaClient"] {
+        let r = go(&fixture(), &["affected", seed]);
+        assert_eq!(r.code, Some(0), "{seed}: {}", r.stderr);
+        assert!(r.stdout.contains("changed (1):"), "{seed}: {}", r.stdout);
+        assert!(r.stdout.contains("impacted (1):"), "{seed}: {}", r.stdout);
+        assert!(r.stdout.contains("run()"), "{seed}: {}", r.stdout);
+    }
+}
+
+#[test]
+fn affected_file_seed_unchanged() {
+    let r = go(&fixture(), &["affected", "src/b.ts"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("run()"), "{}", r.stdout);
+}
+
+#[test]
+fn affected_ambiguous_exits_3() {
+    let r = go(&fixture(), &["affected", ".nonce()"]);
+    assert_eq!(r.code, Some(3));
+    assert!(r.stderr.contains("ambiguous"), "{}", r.stderr);
+}
+
+#[test]
+fn affected_not_found_exits_4() {
+    let r = go(&fixture(), &["affected", "nosuch"]);
+    assert_eq!(r.code, Some(4));
+    assert!(r.stderr.contains("not found"), "{}", r.stderr);
+}

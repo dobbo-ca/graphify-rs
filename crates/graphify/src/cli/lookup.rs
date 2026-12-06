@@ -563,6 +563,13 @@ fn resolve_one<'a>(v: &View<'a>, stderr: Out<'_>, name: &str) -> Result<&'a Node
     }
 }
 
+/// `affected NAME`: the id of the one node `NAME` (`Name`, `Class.method`, `FILE:NAME` or
+/// `FILE::NAME`) resolves to; exit 4 for a miss and 3 for a tie, as `def` does (D-047).
+pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<String, Error> {
+    let v = View::new(g, &default_graph_path(), Filter::ALL, None);
+    resolve_one(&v, stderr, &name.replacen("::", ":", 1)).map(|n| n.id.clone())
+}
+
 fn is_call(l: &Link) -> bool {
     CALLS.contains(&l.relation.as_str())
 }

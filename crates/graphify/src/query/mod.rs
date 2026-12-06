@@ -8,7 +8,7 @@ mod merge;
 mod query;
 mod validate;
 
-pub use affected::{AffectedOptions, AffectedResult, affected};
+pub use affected::{AffectedOptions, AffectedResult, affected, affected_seeds};
 pub use ask::{NO_SEED_MATCH, ask, ask_cli};
 pub use diff::{DiffEdge, DiffNode, DiffResult, diff};
 pub use merge::merge;

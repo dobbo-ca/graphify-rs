@@ -49,6 +49,16 @@ pub struct AffectedOptions {
 /// (`gostd::sort::slice`). A seed is normalised as Go's `normalizeSeed` does (`./` stripped, an
 /// absolute path under the working directory made relative).
 pub fn affected(g: &Graph, changed_files: &[String], opts: &AffectedOptions) -> AffectedResult {
+    affected_seeds(g, changed_files, &[], opts)
+}
+
+/// [`affected`] with node ids as extra seeds (`affected m.py::f`, `parity/DIVERGENCES.md` D-047).
+pub fn affected_seeds(
+    g: &Graph,
+    changed_files: &[String],
+    seed_ids: &[String],
+    opts: &AffectedOptions,
+) -> AffectedResult {
     let want: HashSet<String> = changed_files.iter().map(|f| normalize_seed(f)).collect();
     let rel_set: HashSet<&str> = if opts.relations.is_empty() {
         DEP_RELATIONS.iter().copied().collect()
@@ -70,7 +80,9 @@ pub fn affected(g: &Graph, changed_files: &[String], opts: &AffectedOptions) -> 
     let mut changed_set: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<(&str, i64)> = VecDeque::new();
     for n in &g.nodes {
-        if !n.source_file.is_empty() && want.contains(&normalize_seed(&n.source_file)) {
+        if seed_ids.contains(&n.id)
+            || (!n.source_file.is_empty() && want.contains(&normalize_seed(&n.source_file)))
+        {
             changed_set.insert(n.id.as_str());
             queue.push_back((n.id.as_str(), 0));
         }
