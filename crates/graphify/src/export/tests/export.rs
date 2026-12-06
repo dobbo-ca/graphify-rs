@@ -322,8 +322,8 @@ fn test_to_json() {
     let out = read_graph(&path);
 
     assert!(
-        !out.directed && !out.multigraph,
-        "node-link graph should be undirected/simple, got directed={} multigraph={}",
+        !out.directed && out.multigraph,
+        "node-link graph should be undirected/multigraph (D-116: fa<->a1 are parallel; Go export_test.go:275 expects false), got directed={} multigraph={}",
         out.directed,
         out.multigraph
     );
