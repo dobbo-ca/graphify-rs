@@ -161,6 +161,9 @@ struct Js {
     js_enum_pending: Vec<(String, String, Loc)>,
     /// Type id, type name, property name and line, until [`Js::flush_props`].
     js_prop_pending: Vec<(String, String, String, Loc)>,
+    /// Class id, class name, field name, natural id and line of each field, until
+    /// [`Js::flush_field_nodes`].
+    js_field_pending: Vec<(String, String, String, String, Loc)>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -181,6 +184,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_owned: None,
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
+            js_field_pending: Vec::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -242,6 +246,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
         js.flush_enum_members();
         js.flush_props();
         js_rationale(&mut js.b, src);
+        js.flush_field_nodes();
         js.b.res
     })
 }
@@ -818,6 +823,110 @@ impl Js {
         // `this.x = fn` is the class's; a local object stays the method's.
         for (bd, id) in scans {
             self.js_member_scan(bd, &class_id, &name, &id, src);
+        }
+        self.js_field_nodes(&class_id, &name, body, src);
+    }
+
+    /// Keeps each data field and constructor parameter property of a class for
+    /// [`Js::flush_field_nodes`]. A field with a function value is a method already.
+    fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
+        let mut found: Vec<Node<'_>> = Vec::new();
+        for i in 0..body.named_child_count() {
+            let Some(m) = body.named_child(i) else {
+                continue;
+            };
+            match m.kind() {
+                "public_field_definition"
+                    if !m.child_by_field_name("value").is_some_and(js_func_value) =>
+                {
+                    found.extend(m.child_by_field_name("name"));
+                }
+                "method_definition" if field_text(m, "name", src) == "constructor" => {
+                    let Some(ps) = m.child_by_field_name("parameters") else {
+                        continue;
+                    };
+                    for j in 0..ps.named_child_count() {
+                        let Some(p) = ps.named_child(j) else { continue };
+                        if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
+                            && (child_by_kind(p, "accessibility_modifier").is_some()
+                                || child_by_kind(p, "readonly").is_some())
+                        {
+                            found.extend(p.child_by_field_name("pattern"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for nn in found {
+            // A string key loses its quotes; a computed or numeric key is no field name.
+            let fname = match nn.kind() {
+                "property_identifier" | "private_property_identifier" | "identifier" => {
+                    node_text(nn, src).into_owned()
+                }
+                "string" => unquote(&node_text(nn, src)),
+                _ => continue,
+            };
+            if degenerate_name(&fname) {
+                continue;
+            }
+            let fid = self.b.id(&[class, &fname]);
+            self.js_field_pending.push((
+                class_id.to_string(),
+                class.to_string(),
+                fname,
+                fid,
+                line(nn),
+            ));
+        }
+    }
+
+    /// A node `Class.field` with a `defines` edge from the class for each field
+    /// [`Js::js_field_nodes`] kept (beyond upstream; as the C++ members of a9n.16). It runs after
+    /// every other node of the file: a field never takes an id another declaration has, nor one
+    /// a later declaration needs, but steps aside to `<id>_field`. The same name twice in one
+    /// class (a field and a parameter property) is one node. No Def: no call binds to a field.
+    fn flush_field_nodes(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for (class_id, class, fname, fid, loc) in std::mem::take(&mut self.js_field_pending) {
+            if !done.insert((class_id.clone(), fname.clone())) {
+                continue;
+            }
+            // Taken: a node, or the stub of an unresolved decorator (id `make_id(file, name)`).
+            let taken = |b: &Builder, id: &str| {
+                b.seen.contains(id)
+                    || b.res
+                        .type_refs
+                        .iter()
+                        .any(|t| t.stub && make_id(&[&b.file, &t.name]) == id)
+            };
+            let fid_base = fid.clone();
+            let mut id = fid;
+            let mut n = 1;
+            while taken(&self.b, &id) {
+                n += 1;
+                id = make_id(&[
+                    &fid_base,
+                    "field",
+                    &(if n > 2 { n.to_string() } else { String::new() }),
+                ]);
+                if n > 50 {
+                    break;
+                }
+            }
+            if taken(&self.b, &id) {
+                continue;
+            }
+            self.b.add_node(&id, &format!("{class}.{fname}"), loc);
+            self.b.res.edges.push(Edge {
+                source: class_id,
+                target: id,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: loc,
+                ..Edge::default()
+            });
         }
     }
 

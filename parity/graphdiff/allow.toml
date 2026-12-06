@@ -591,3 +591,97 @@ op = "add"
 kind = "edge"
 relation = "calls"
 source_file = "*.hxx"
+
+# D-073: TS class fields and constructor parameter properties are nodes with a `defines` edge
+# from the class (graphify-rs-a9n.13; beyond upstream, aligned with D-050 / 0gc.29). The node rule
+# cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "node"
+source_file = "*.astro"
+
+[[rule]]
+id = "D-073"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.astro"

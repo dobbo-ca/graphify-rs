@@ -25,6 +25,7 @@ mod recvtail;
 mod references;
 mod resolve;
 mod resultjson;
+mod ts_class_fields;
 mod ts_enum;
 mod ts_iface_props;
 mod upstream_alias_folding;
