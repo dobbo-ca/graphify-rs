@@ -12,6 +12,7 @@ macro_rules! w {
 }
 
 mod githead;
+mod gitref;
 pub mod install;
 mod lookup;
 pub mod main;
@@ -194,6 +195,7 @@ usage:
   graphify tests NAME          test call sites of NAME [--graph path]
   graphify outline FILE        symbols of FILE by line [--graph path]
   graphify show NAME           the full source body of a symbol [--graph path]
+  (def, callers, callees, chain, importers, tests, outline, show and query also take --ref REV: answer for another git revision, without a checkout)
   graphify god-nodes           most-connected nodes [--top N --graph path --json]
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots
