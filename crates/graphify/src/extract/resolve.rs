@@ -1035,6 +1035,7 @@ impl Binder<'_, '_> {
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bare_go: HashMap<String, Vec<String>> = HashMap::new();
         let mut csm = CsMemo::default();
         for r in results {
             let rf = file_of(&r.file);
@@ -1171,6 +1172,23 @@ impl Binder<'_, '_> {
                             bare_js
                                 .entry(c.callee.clone())
                                 .or_insert_with(|| keep(&all, free))
+                                .as_slice(),
+                        );
+                    }
+                    if c.recv.is_empty() && r.file.ends_with(".go") {
+                        // A bare Go call names a function of its own package, never a method
+                        // (B16) and never a function of another directory. One directory stands
+                        // for one package: an external `p_test` package and a dot import are
+                        // not told apart. So len, min, max, append and cap bind to nothing else.
+                        let dir = path::dir(&r.file);
+                        let free = |id: &str| text(owner, id).is_empty();
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Borrowed(
+                            bare_go
+                                .entry(format!("{}\x00{dir}", c.callee))
+                                .or_insert_with(|| {
+                                    keep(&all, |id| free(id) && path::dir(text(id_file, id)) == dir)
+                                })
                                 .as_slice(),
                         );
                     }

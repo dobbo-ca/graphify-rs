@@ -857,3 +857,75 @@ fn test_resolve_edge_files() {
         );
     }
 }
+
+// graphify-rs-0gc.16 (B16): a bare Go call names a function, never a method. The builtins
+// len, min, max, append and cap are bare calls too, so a method of that name is no target.
+#[test]
+fn test_resolve_go_bare_call_never_binds_to_method() {
+    crate::extract::kinds::register_kinds();
+    receiver_case(
+        "only a method of that name",
+        &[(
+            "a.go",
+            "package a\ntype Q struct{}\nfunc (q *Q) zap() {}\nfunc UseZ() { zap() }\n",
+        )],
+        &[],
+        &[c("UseZ()", "Q.zap()")],
+    );
+    receiver_case(
+        "a function and a method of that name",
+        &[(
+            "a.go",
+            "package a\ntype Q struct{}\nfunc (q *Q) cpply() {}\nfunc cpply() {}\nfunc UseC() { cpply() }\n",
+        )],
+        &[c("UseC()", "cpply()")],
+        &[c("UseC()", "Q.cpply()")],
+    );
+    receiver_case(
+        "builtins in another file",
+        &[
+            (
+                "p/cache.go",
+                "package p\ntype blockCache struct{}\nfunc (c *blockCache) len() int { return 0 }\nfunc (c *blockCache) min(a, b int) int { return a }\nfunc (c *blockCache) append(x int) {}\n",
+            ),
+            (
+                "p/use.go",
+                "package p\nfunc use(xs []int) int { xs = append(xs, 1); return len(xs) + min(1, 2) + cap(xs) }\n",
+            ),
+        ],
+        &[],
+        &[
+            c("use()", "blockCache.len()"),
+            c("use()", "blockCache.min()"),
+            c("use()", "blockCache.append()"),
+        ],
+    );
+    receiver_case(
+        "a function of another package is no target, one of the same package is",
+        &[
+            (
+                "bif/bif.go",
+                "package bif\nfunc min(a, b int) int { return a }\n",
+            ),
+            (
+                "bif/use.go",
+                "package bif\nfunc same() int { return min(1, 2) }\n",
+            ),
+            (
+                "png/png.go",
+                "package png\nfunc other() int { return min(1, 2) }\n",
+            ),
+        ],
+        &[c("same()", "min()")],
+        &[c("other()", "min()")],
+    );
+    receiver_case(
+        "a member call still binds on its receiver",
+        &[(
+            "a.go",
+            "package a\ntype C struct{}\nfunc (c *C) len() int { return 0 }\nfunc f() int { var c C; return c.len() }\n",
+        )],
+        &[c("f()", "C.len()")],
+        &[],
+    );
+}
