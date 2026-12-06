@@ -32,6 +32,7 @@ pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
                 "function_declaration" => b.kt_func(n, src),
                 "class_declaration" | "object_declaration" => b.kt_type(n, src),
                 "import" => b.kt_import(n, src),
+                "package_header" => b.res.go_pkg = super::java::jvm_package(n, src),
                 _ => {}
             }
         }

@@ -22,6 +22,7 @@ mod js_dynamic_import;
 mod js_module_binding;
 mod js_new_receivers;
 mod json;
+mod jvm_fqn;
 mod kinds;
 mod local_imports;
 mod nodeid;
