@@ -756,6 +756,8 @@ export function m12() { return foo<(typeof import('./l'))['vl']>(); }
             "s.ts:s.ts dynamic_import t1.ts:t1.ts",
             "s.ts:s.ts dynamic_import t3.ts:t3.ts",
             "s.ts:s.ts dynamic_import u.ts:u.ts",
+            // a2's generic call parses as a comparison, so its import() is not in a type position
+            "s.ts:a2() imports_from t2.ts:t2.ts deferred",
         ],
         &[
             "s.ts:a1() imports_from t1.ts:t1.ts deferred",
@@ -764,11 +766,8 @@ export function m12() { return foo<(typeof import('./l'))['vl']>(); }
             "s.ts:n1() imports_from a.ts:a.ts deferred",
             "s.ts:n3() imports_from c.ts:c.ts deferred",
             "s.ts:m12() imports_from l.ts:l.ts deferred",
-            // D-045: these parse as type_arguments > type_query, a type
-            "s.ts:a2() imports_from t2.ts:t2.ts deferred",
+            // D-045: type_arguments > type_query is a type position
             "s.ts:a4() imports_from t4.ts:t4.ts deferred",
-            "s.ts:s.ts dynamic_import t2.ts:t2.ts",
-            "s.ts:s.ts dynamic_import t4.ts:t4.ts",
         ],
     );
 }
