@@ -215,10 +215,11 @@ static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
             ),
             "[redacted]".to_string(),
         ),
-        // URL userinfo: everything up to the last `@` of the authority.
+        // URL userinfo `user:password` (user may be empty, the password may hold `/` and `@`):
+        // up to the last `@` that is followed by a host.
         (
-            Regexp::must_compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#]+@"),
-            "${1}[redacted]@".to_string(),
+            Regexp::must_compile(r"(://)[^\s/@]*:[^\s?#]*(@[^\s@/?#]+)"),
+            "${1}[redacted]${2}".to_string(),
         ),
         // A JWT, with a short or empty signature too.
         (
@@ -229,7 +230,7 @@ static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
         // and Google API keys.
         (
             start(
-                r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox(?:e\.xox)?[a-z]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}",
+                r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox(?:e\.xox)?[a-z]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{35}",
             ),
             keep,
         ),
@@ -241,6 +242,10 @@ static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
     ]
 });
 
+/// An `sk-` key candidate; `redact_secrets` keeps it unless it contains a digit.
+static SK_KEY: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(&format!("{SECRET_START}sk-[A-Za-z0-9_-]{{20,}}")));
+
 /// `security.RedactSecrets` (graphify 0.9.126, #4566 and #4647): credentials in `s` (URL
 /// userinfo, GitHub, AWS, Slack, Stripe, OpenAI, Anthropic and Google keys, JWTs, PEM blocks,
 /// Bearer tokens) replaced with `[redacted]`. 40-hex SHAs and UUIDs are left alone.
@@ -249,5 +254,14 @@ pub fn redact_secrets(s: &str) -> String {
     for (re, repl) in SECRET_PATTERNS.iter() {
         out = re.replace_all_string(&out, repl);
     }
-    out
+    // `sk-` keys (OpenAI, Anthropic) must contain a digit, so prose such as
+    // `sk-learn-compatible-estimator-wrapper` survives. RE2 has no lookahead, so check here.
+    SK_KEY.replace_all_string_func(&out, |m| {
+        if m.bytes().any(|b| b.is_ascii_digit()) {
+            let at = m.find("sk-").unwrap_or(0);
+            format!("{}[redacted]", &m[..at])
+        } else {
+            m.to_string()
+        }
+    })
 }

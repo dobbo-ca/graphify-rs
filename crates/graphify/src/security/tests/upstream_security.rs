@@ -181,7 +181,7 @@ fn ip_blocklist() {
 #[test]
 fn redact_secrets_each_shape() {
     use crate::security::redact_secrets;
-    let cases: [(&str, &str); 24] = [
+    let cases: [(&str, &str); 28] = [
         (
             "https://admin:hunter2@example.com/x",
             "https://[redacted]@example.com/x",
@@ -209,7 +209,13 @@ fn redact_secrets_each_shape() {
         (concat!("xo", "xe.xoxp-1-abcdefghijklmnop"), "[redacted]"),
         ("sk_live_abcdefghij1234567890", "[redacted]"),
         ("sk_test_abcdefghij1234567890", "[redacted]"),
-        ("sk-abcdefghijklmnopqrstuvwxyz", "[redacted]"),
+        ("sk-abcdefghijklmnopqrstuvwxyz0123", "[redacted]"),
+        ("key sk-proj-a1a1a1a1a1a1a1a1a1a1a1a1", "key [redacted]"),
+        ("https://svc:ab/cd@host", "https://[redacted]@host"),
+        (
+            "redis://:s3cretpass@cache.internal",
+            "redis://[redacted]@cache.internal",
+        ),
         (
             "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "[redacted]",
@@ -247,6 +253,7 @@ fn redact_secrets_keeps_benign_text() {
         "Bearer short",
         "the bearer of bad news",
         "ghp_short and sk-short and AKIA123",
+        "# NOTE: use the sk-learn-compatible-estimator-wrapper here",
         "chunked processing because the dataset exceeds RAM",
     ] {
         assert_eq!(redact_secrets(s), s);
