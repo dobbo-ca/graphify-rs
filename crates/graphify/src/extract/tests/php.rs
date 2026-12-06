@@ -198,11 +198,178 @@ fn members(ext: &Extraction, class: &str) -> BTreeSet<String> {
         .collect()
 }
 
-// test_extract_php_closures.py: Go makes no closure or route node (B45), and records no call at
-// file scope; its walk of a method body goes into a closure and keeps the method as the caller.
+// test_extract_php_closures.py (B45, D-114): every closure is a node, named `VERB /path` when it
+// is the argument of a routing call and `{closure#N}` (per file, in document order) otherwise,
+// and the calls of its body are its own. Go records no closure, and no call at file scope.
 
-// pins Go v0.12.0 (the call is attributed to the enclosing method `Service.run()`; no closure node); upstream 0.9.107 attributes it to the `{closure#1}()` node -> P3 B45
-// php test (ihc.34): needs resolve
+fn labels_of(file: &str, src: &str) -> BTreeSet<String> {
+    let ext = run(&[(file, src)]);
+    ext.nodes.iter().map(|n| n.label.clone()).collect()
+}
+
+#[test]
+fn test_php_route_closure_gets_semantic_name() {
+    let got = labels_of(
+        "routes.php",
+        "<?php\n\
+         $app->get('/api/users', function() {\n\
+         \x20   return [];\n\
+         });\n\
+         $app->post('/api/users', function() {\n\
+         \x20   return 'created';\n\
+         });\n",
+    );
+    assert!(got.contains("GET /api/users()"), "{got:?}");
+    assert!(got.contains("POST /api/users()"), "{got:?}");
+}
+
+#[test]
+fn test_php_generic_closure_gets_ordinal_name() {
+    let got = labels_of(
+        "closures.php",
+        "<?php\n\
+         $fn1 = fn($x) => $x + 1;\n\
+         $fn2 = function() { return 'hello'; };\n",
+    );
+    assert!(got.contains("{closure#1}()"), "{got:?}");
+    assert!(got.contains("{closure#2}()"), "{got:?}");
+    assert!(!got.iter().any(|l| l.contains("closure@")), "{got:?}");
+}
+
+#[test]
+fn test_php_nested_route_closure_composes_prefix() {
+    let got = labels_of(
+        "nested_routes.php",
+        "<?php\n\
+         $app->group('/api/v1', function ($group) {\n\
+         \x20   $group->get('/users/{id}', function ($req, $res) { return 1; });\n\
+         });\n",
+    );
+    assert!(got.contains("GET /api/v1/users/{id}()"), "{got:?}");
+    assert!(got.contains("{closure#1}()"), "{got:?}");
+}
+
+#[test]
+fn test_php_cache_get_avoids_route_false_positive() {
+    let got = labels_of(
+        "cache.php",
+        "<?php\n$value = $cache->get('user:42', function () { return 2; });\n",
+    );
+    assert!(got.contains("{closure#1}()"), "{got:?}");
+    assert!(!got.iter().any(|l| l.starts_with("GET ")), "{got:?}");
+}
+
+#[test]
+fn test_php_route_path_comes_only_from_arguments_before_the_closure() {
+    let got = labels_of(
+        "late_path.php",
+        "<?php\n$app->get(function () { return 1; }, '/late');\n",
+    );
+    assert!(got.contains("{closure#1}()"), "{got:?}");
+    assert!(!got.iter().any(|l| l.starts_with("GET ")), "{got:?}");
+}
+
+#[test]
+fn test_php_group_prefix_ignores_a_string_after_the_closure() {
+    let got = labels_of(
+        "late_prefix.php",
+        "<?php\n\
+         $app->group(function ($group) {\n\
+         \x20   $group->get('/users', function () { return 1; });\n\
+         }, '/late');\n",
+    );
+    assert!(got.contains("GET /users()"), "{got:?}");
+    assert!(!got.contains("GET /late/users()"), "{got:?}");
+}
+
+#[test]
+fn test_php_closures_produce_no_duplicate_nodes() {
+    let ext = run(&[(
+        "dup.php",
+        "<?php\n\
+         $a = function() { return 1; };\n\
+         $b = fn() => 2;\n\
+         array_map(function() { return 3; }, []);\n",
+    )]);
+    let closures: Vec<&str> = ext
+        .nodes
+        .iter()
+        .map(|n| n.label.as_str())
+        .filter(|l| l.starts_with("{closure#"))
+        .collect();
+    assert_eq!(
+        closures,
+        ["{closure#1}()", "{closure#2}()", "{closure#3}()"]
+    );
+}
+
+#[test]
+fn test_php_file_scope_arg_closure_call_resolves_to_the_closure() {
+    let ext = run(&[(
+        "app.php",
+        "<?php\n\
+         function handler($x) { return $x; }\n\
+         $assigned = function($x) { return handler($x); };\n\
+         array_map(function($y){ return handler($y); }, $items);\n",
+    )]);
+    let got = pairs(&ext, "calls");
+    let callers: BTreeSet<&str> = got
+        .iter()
+        .filter(|(_, t)| t == "handler()")
+        .map(|(s, _)| s.as_str())
+        .collect();
+    assert_eq!(callers, BTreeSet::from(["{closure#1}()", "{closure#2}()"]));
+}
+
+// c105/phproute and v105adv/phproute: a route closure, and a closure whose string comes after it.
+#[test]
+fn test_php_route_fixture() {
+    let ext = run(&[(
+        "routes.php",
+        "<?php\n\
+         function helper() { return 1; }\n\
+         $app->get('/users', function () { return helper(); });\n\
+         $app->get(function () { return helper(); }, '/late');\n",
+    )]);
+    assert!(has_edge(&ext, "GET /users()", "calls", "helper()"));
+    assert!(has_edge(&ext, "{closure#1}()", "calls", "helper()"));
+    assert!(label_set(&ext).contains("routes.php"));
+}
+
+// v105adv/phproute2: a group prefix joins the route, a closure of a method counts with the
+// closures of the file, and an arrow function is a closure.
+#[test]
+fn test_php_route_fixture_2() {
+    let ext = run(&[(
+        "r.php",
+        "<?php\n\
+         function helper() { return 1; }\n\
+         $f = function () { return helper(); };\n\
+         $app->group('/api', function ($g) {\n\
+         \x20   $g->options('/ping', fn() => helper());\n\
+         });\n\
+         $app->group('/v2', function ($g) { return helper(); });\n\
+         class K {\n\
+         \x20   public function m() { return array_map(fn($x) => helper(), [1]); }\n\
+         }\n",
+    )]);
+    let got = label_set(&ext);
+    for want in [
+        "{closure#1}()",
+        "{closure#2}()",
+        "{closure#3}()",
+        "{closure#4}()",
+        "OPTIONS /api/ping()",
+    ] {
+        assert!(got.contains(want), "missing {want:?} in {got:?}");
+    }
+    assert!(!got.contains("{closure#5}()"), "{got:?}");
+    assert!(has_edge(&ext, "OPTIONS /api/ping()", "calls", "helper()"));
+    assert!(has_edge(&ext, "{closure#4}()", "calls", "helper()"));
+    // The method keeps its own call; the closure's call is not the method's.
+    assert!(!has_edge(&ext, "K.m()", "calls", "helper()"));
+}
+
 #[test]
 fn test_php_method_scope_closure_call_attributes_to_closure_not_method() {
     let ext = run(&[(
@@ -221,23 +388,44 @@ fn test_php_method_scope_closure_call_attributes_to_closure_not_method() {
         .filter(|(_, t)| t == "target()")
         .map(|(s, _)| s)
         .collect();
-    assert_eq!(callers, BTreeSet::from(["Service.run()".to_string()]));
-    assert!(!label_set(&ext).iter().any(|l| l.starts_with("{closure#")));
+    assert_eq!(callers, BTreeSet::from(["{closure#1}()".to_string()]));
+    assert!(!has_edge(&ext, "Service.run()", "calls", "target()"));
 }
 
-// test_php_class_const_initializer_refs.py: Go has no `references_constant` relation and reads no
-// class-level initializer (B46). A type position in the same class gives it a `references` edge to
-// the same pair.
+#[test]
+fn test_php_method_closure_self_calls_resolve_against_the_enclosing_type() {
+    for recv in ["$this->", "self::", "static::"] {
+        let src = format!(
+            "<?php\n\
+             class Service {{\n\
+             \x20   function run($xs) {{\n\
+             \x20       return array_map(fn($x) => {recv}fmt($x), $xs);\n\
+             \x20   }}\n\
+             \x20   function fmt($x) {{ return $x; }}\n\
+             }}\n"
+        );
+        let ext = run(&[("svc.php", src.as_str())]);
+        assert!(
+            has_edge(&ext, "{closure#1}()", "calls", "Service.fmt()"),
+            "{recv}: {:?}",
+            pairs(&ext, "calls")
+        );
+    }
+}
+
+// test_php_class_const_initializer_refs.py (B46, D-114): a `Scope::MEMBER` whose scope is a type
+// of the same file is a `references_constant` edge from the function, or from the class for an
+// initialiser or a parameter default. Go has no such relation and reads no class-level
+// initializer; a type position in the same class gives it a `references` edge to the same pair.
 
 const ENUM_ROLE: &str = "enum Role {\n    case Viewer;\n    case Admin;\n}\n";
 
-/// The (source label, target label) pairs of the `references` edges of `Perms.php`.
+/// The (source label, target label) pairs of the `references_constant` edges of `Perms.php`.
 fn refs(body: &str) -> BTreeSet<(String, String)> {
     let src = format!("<?php\nnamespace App;\n{ENUM_ROLE}{body}");
-    pairs(&run(&[("Perms.php", src.as_str())]), "references")
+    pairs(&run(&[("Perms.php", src.as_str())]), "references_constant")
 }
 
-// pins Go v0.12.0 (relation references, from the property type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
 fn test_property_default_scope_member_is_referenced() {
@@ -248,7 +436,6 @@ fn test_property_default_scope_member_is_referenced() {
     );
 }
 
-// pins Go v0.12.0 (relation references, from the promoted parameter type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
 fn test_promoted_constructor_parameter_default_is_referenced() {
@@ -261,7 +448,6 @@ fn test_promoted_constructor_parameter_default_is_referenced() {
     );
 }
 
-// pins Go v0.12.0 (relation references, from the return type `Role`); upstream 0.9.107 emits references_constant from the `Role::Viewer` in the body -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
 fn test_method_body_reference_still_works() {
@@ -273,7 +459,6 @@ fn test_method_body_reference_still_works() {
     );
 }
 
-// pins Go v0.12.0 (holds only because Go has no references_constant relation); upstream 0.9.107 emits none for `self::`, `static::` and `parent::` either -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
 fn test_self_static_parent_scope_emits_no_spurious_edge() {
@@ -289,7 +474,6 @@ fn test_self_static_parent_scope_emits_no_spurious_edge() {
     assert!(got.is_empty(), "{got:?}");
 }
 
-// pins Go v0.12.0 (relation references, from the property type `Role`); upstream 0.9.107 emits references_constant from the `\App\Role::Viewer` default -> P3 B46
 // php test (ihc.34): needs resolve
 #[test]
 fn test_qualified_scope_resolves_to_local_class() {
@@ -302,6 +486,73 @@ fn test_qualified_scope_resolves_to_local_class() {
         !got.iter()
             .any(|(_, tgt)| tgt.contains("App") || tgt.contains('\\')),
         "{got:?}"
+    );
+}
+
+// d99/phpc2: Catalog -> Role from the const, the property, the parameter defaults and the
+// constructor; Catalog.body() -> Role from the body; `self::MAP` and the unknown `Unknown::Z`
+// give nothing.
+#[test]
+fn test_references_constant_fixture_phpc2() {
+    let src = "<?php\nnamespace App;\n\
+               enum Role {\n\
+               \x20   case Viewer;\n\
+               \x20   case Admin;\n\
+               }\n\
+               class Catalog {\n\
+               \x20   private const array MAP = ['posts.read' => Role::Viewer];\n\
+               \x20   private Role $fallback = Role::Viewer;\n\
+               \x20   public function run(Role $r = Role::Viewer) {}\n\
+               \x20   public function __construct(private Role $default = Role::Viewer) {}\n\
+               \x20   public function body() { return Role::Admin; }\n\
+               \x20   public $x = self::MAP;\n\
+               \x20   public $y = Unknown::Z;\n\
+               }\n";
+    let ext = run(&[("Perms.php", src)]);
+    let got = pairs(&ext, "references_constant");
+    let want: BTreeSet<(String, String)> = [("Catalog", "Role"), ("Catalog.body()", "Role")]
+        .iter()
+        .map(|(s, t)| (s.to_string(), t.to_string()))
+        .collect();
+    assert_eq!(got, want);
+    let edge = find_edge(&ext, "Catalog.body()", "references_constant", "Role").expect("edge");
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
+    // No stub for the scope that no node of the file defines.
+    assert!(!label_set(&ext).contains("Unknown"));
+}
+
+// v99adv/phpc4: the scope type is in another file, so there is no edge and no stub.
+#[test]
+fn test_references_constant_scope_in_another_file_gives_none() {
+    let ext = run(&[
+        (
+            "Catalog.php",
+            "<?php\nnamespace App;\n\
+             class Catalog {\n\
+             \x20   const MAP = [Role::Viewer];\n\
+             \x20   public function body() { return Role::Viewer; }\n\
+             }\n",
+        ),
+        (
+            "Role.php",
+            "<?php\nnamespace App;\nenum Role { case Viewer; }\n",
+        ),
+    ]);
+    assert!(pairs(&ext, "references_constant").is_empty());
+}
+
+// A closure is its own source, and `Role::class` is a constant access too.
+#[test]
+fn test_references_constant_from_a_closure() {
+    let ext = run(&[(
+        "c.php",
+        "<?php\nclass Role {}\n\
+         function f() { return fn() => Role::class; }\n",
+    )]);
+    let got = pairs(&ext, "references_constant");
+    assert_eq!(
+        got,
+        BTreeSet::from([("{closure#1}()".to_string(), "Role".to_string())])
     );
 }
 
