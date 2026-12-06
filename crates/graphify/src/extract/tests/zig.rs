@@ -179,4 +179,7 @@ fn test_zig_bare_call_skips_methods_d098() {
     // only the method: no edge
     let only = format!("{method}pub fn main() void {{\n    run();\n}}\n");
     assert!(run(&only).is_empty());
+    // a method calling a sibling method of its own struct binds
+    let sib = "const S = struct {\n    fn helper() void {}\n    pub fn run(self: S) void { _ = self; helper(); }\n};\n";
+    assert_eq!(run(sib), ["S.run()->S.helper()"]);
 }

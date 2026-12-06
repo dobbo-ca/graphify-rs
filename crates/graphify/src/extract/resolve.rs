@@ -1417,8 +1417,12 @@ impl Binder<'_, '_> {
                         );
                     }
                     if c.recv.is_empty() && r.file.ends_with(".zig") {
-                        // A bare Zig call names a free function, never a method.
-                        let free = |id: &str| text(owner, id).is_empty();
+                        // A bare Zig call names a free function or a method of its own container.
+                        let from = text(owner, &c.caller_id);
+                        let free = |id: &str| {
+                            let o = text(owner, id);
+                            o.is_empty() || o == from
+                        };
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Owned(keep(&all, free));
                     }
