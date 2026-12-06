@@ -191,6 +191,9 @@ fn info_exclude_of(dir: &Path) -> Option<PathBuf> {
         let data = read_regular(&git_path)?;
         let line = bytes_trim_space(&data);
         let gd = bytes_trim_space(line.strip_prefix(b"gitdir:")?);
+        if is_network_path(gd) {
+            return None;
+        }
         git_dir = if gd.first() == Some(&b'/') {
             path_of(gd)
         } else {
@@ -207,6 +210,9 @@ fn info_exclude_of(dir: &Path) -> Option<PathBuf> {
     };
     if let Some(data) = data {
         let cd = bytes_trim_space(&data);
+        if is_network_path(cd) {
+            return None;
+        }
         if !cd.is_empty() {
             let cd = if cd.first() == Some(&b'/') {
                 path_of(cd)
@@ -221,6 +227,15 @@ fn info_exclude_of(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(excl)
+}
+
+/// D-107 (GHSA-g6c9-j4vm-mwq4): a `gitdir:` or `commondir` value that names a UNC or
+/// backslash-rooted share (`\\host\x`, `//host/x`) or a drive path is never stat-ed: a hostile
+/// `.git` file must not make the scan reach a remote host.
+fn is_network_path(p: &[u8]) -> bool {
+    p.starts_with(b"\\")
+        || p.starts_with(b"//")
+        || (p.len() >= 3 && p[1] == b':' && matches!(p[2], b'/' | b'\\'))
 }
 
 /// Go `isValidGitMarker`: a `.git` dir needs `HEAD`, `objects/` and `refs/`; a `.git` file must

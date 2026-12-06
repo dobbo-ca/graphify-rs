@@ -206,3 +206,83 @@ fn test_bash_php_dash_e_keeps_edge() {
         "e1.sh: lost edge to s.php"
     );
 }
+
+// D-107 (GHSA-g6c9-j4vm-mwq4): a script path that can name a file outside the scan root binds to
+// nothing; before, `../x.sh` and `/abs/x.sh` collapsed onto the in-root `x.sh` (or `dir/abs/x.sh`).
+const ESCAPING_SPECS: [&str; 6] = [
+    "../helpers.sh",
+    "sub/../../helpers.sh",
+    "/helpers.sh",
+    "//host/share/helpers.sh",
+    "\\\\host\\share\\helpers.sh",
+    "C:\\helpers.sh",
+];
+
+#[test]
+fn test_bash_script_invocation_outside_root_d107() {
+    for spec in ESCAPING_SPECS {
+        for cmd in [format!("bash {spec}"), spec.to_string()] {
+            if !cmd.starts_with("bash ") && !spec.ends_with(".sh") {
+                continue;
+            }
+            let root = TempDir::new();
+            write_script(&root, "helpers.sh", "#!/bin/bash\necho helper\n");
+            write_script(&root, "deploy.sh", &format!("#!/bin/bash\n{cmd}\n"));
+            let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
+            assert!(
+                !ext.edges
+                    .iter()
+                    .any(|e| e.source == make_id(&["deploy.sh"]) && e.relation == Relation::CALLS),
+                "{cmd}: out-of-root script produced an edge; edges={:?}",
+                ext.edges
+            );
+        }
+    }
+}
+
+#[test]
+fn test_bash_source_outside_root_d107() {
+    // An absolute `source /x.sh` stays external and never binds an in-root helpers.sh.
+    for spec in ESCAPING_SPECS {
+        for kw in ["source", "."] {
+            let root = TempDir::new();
+            write_script(&root, "helpers.sh", "#!/bin/bash\necho helper\n");
+            write_script(&root, "deploy.sh", &format!("#!/bin/bash\n{kw} {spec}\n"));
+            let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
+            assert!(
+                !ext.edges.iter().any(|e| e.source == make_id(&["deploy.sh"])
+                    // An absolute spec may stay an external include, but not bind helpers.sh.
+                    && (spec != "/helpers.sh" || e.target == make_id(&["helpers.sh"]))),
+                "{kw} {spec}: out-of-root source produced an edge; edges={:?}",
+                ext.edges
+            );
+        }
+    }
+}
+
+// An in-root `..` (the script sits in a subdirectory) still binds.
+#[test]
+fn test_bash_inroot_dotdot_still_binds_d107() {
+    let root = TempDir::new();
+    write_script(&root, "helpers.sh", "#!/bin/bash\necho helper\n");
+    write_script(
+        &root,
+        "sub/deploy.sh",
+        "#!/bin/bash\nbash ../helpers.sh\nsource ../helpers.sh\n",
+    );
+    let ext = resolve_files(&root, &["sub/deploy.sh", "helpers.sh"]);
+    let from = make_id(&["sub/deploy.sh"]);
+    let to = make_id(&["helpers.sh"]);
+    assert!(
+        has_script_call(&ext.edges, &from, &to),
+        "edges={:?}",
+        ext.edges
+    );
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation == Relation::IMPORTS_FROM && e.source == from && e.target == to),
+        "edges={:?}",
+        ext.edges
+    );
+}

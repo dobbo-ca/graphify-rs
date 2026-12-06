@@ -984,6 +984,8 @@ fn import_edges<'r>(
     let mut tgt_ids: HashMap<&str, (String, u32)> = HashMap::new();
     let mut dyn_seen: HashSet<(String, String, Relation)> = HashSet::new();
     let mut n = 0usize;
+    // D-107: the ids of the corpus files, which an absolute bash `source` never takes.
+    let file_ids: HashSet<String> = results.iter().map(|r| make_id(&[&r.file])).collect();
     let dep_node = |spec: &str, id: &str| Node {
         id: id.to_string(),
         label: spec.to_string(),
@@ -1107,6 +1109,14 @@ fn import_edges<'r>(
             let dep = make_id(&[&im.spec]);
             // A bare `from . import x` has no module name to mint a node from.
             if !targets.is_empty() || dep.is_empty() || jvm_hit.contains(&k2(&im.file, &im.spec)) {
+                continue;
+            }
+            // D-107: an absolute bash `source /x.sh` stays external, but its node id must not be
+            // the id of the in-root file of the same relative path.
+            if im.spec.starts_with('/')
+                && matches!(path::ext(&im.file), ".sh" | ".bash")
+                && file_ids.contains(&dep)
+            {
                 continue;
             }
             if ext_seen.insert(dep.clone()) {
@@ -2889,6 +2899,9 @@ pub(crate) fn import_targets(
                 add(&mut out, f.clone());
             }
         }
+        // D-107: an absolute bash `source /x.sh` stays external; joining it onto the script's
+        // directory would bind an in-root file of the same relative path.
+        ".sh" | ".bash" if im.spec.starts_with('/') => {}
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
