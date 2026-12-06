@@ -352,6 +352,14 @@ impl CsIndex<'_> {
             }
             // ponytail: one thread; fan out over `workers` if this scan shows in profiles.
             let mut counted: HashSet<&str> = HashSet::new();
+            // A Rust const is not a type.
+            let consts: HashSet<&str> = self
+                .results
+                .iter()
+                .flat_map(|r| &r.defs)
+                .filter(|d| d.value && d.name.is_empty())
+                .map(|d| d.id.as_str())
+                .collect();
             for r in self.results {
                 if equal_fold(path::ext(&r.file), ".cs") {
                     continue;
@@ -364,6 +372,7 @@ impl CsIndex<'_> {
                         || l.is_empty()
                         || l.ends_with(')')
                         || l.contains('.')
+                        || consts.contains(nd.id.as_str())
                     {
                         continue;
                     }

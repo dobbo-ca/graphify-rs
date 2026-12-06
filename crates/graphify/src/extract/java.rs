@@ -907,9 +907,17 @@ pub(crate) fn resolve_java_chains(
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
+    // A Rust const is not a type.
+    let consts: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| &r.defs)
+        .filter(|d| d.value && d.name.is_empty())
+        .map(|d| d.id.as_str())
+        .collect();
     for r in results {
         for n in &r.nodes {
             if types.contains_key(&n.label)
+                && !consts.contains(n.id.as_str())
                 && !n.label.is_empty()
                 && !n.source_file.is_empty()
                 && n.file_type == "code"

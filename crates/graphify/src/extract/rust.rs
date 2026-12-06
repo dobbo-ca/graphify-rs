@@ -12,6 +12,7 @@ use gositter::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
+use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation};
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
@@ -31,15 +32,22 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             b: Builder::new(rel),
             src,
             local: HashSet::new(),
+            stub_ids: HashSet::new(),
             tparams: HashSet::new(),
         };
         walk(Some(root), |cv| {
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
             }
+            // The id a reference to this type name stubs to.
+            if cv.kind() == "type_identifier" {
+                ex.stub_ids.insert(make_id(&[rel, &node_text(cv, src)]));
+            }
             true
         });
         ex.rust_items(root);
+        // After the functions and types, so a new node's id steps aside for theirs.
+        ex.rust_late(root);
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
@@ -198,6 +206,8 @@ struct Ex<'a> {
     src: &'a [u8],
     /// Go `rsLocal`: the struct, enum and trait names of the file.
     local: HashSet<String>,
+    /// The ids the type names of the file stub to (`make_id(file, name)`).
+    stub_ids: HashSet<String>,
     /// Go `rsTParams`: the type parameters in scope.
     tparams: HashSet<String>,
 }
@@ -308,6 +318,124 @@ impl Ex<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// A second walk of the items for the nodes that must not take the id of a function or a
+    /// type: `const` and `static` items, and the associated consts of an impl or a trait.
+    fn rust_late(&mut self, n: Node<'_>) {
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            match c.kind() {
+                "const_item" | "static_item" => self.rust_const(c, None),
+                // `extern "C" { static ERRNO: i32; }`
+                "foreign_mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_late(body);
+                    }
+                }
+                "impl_item" | "trait_item" => self.rust_late_members(c),
+                "mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_late(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The associated consts of an `impl` block or a trait body.
+    fn rust_late_members(&mut self, n: Node<'_>) {
+        let name = if n.kind() == "trait_item" {
+            field_text(n, "name", self.src).into_owned()
+        } else {
+            rust_type_name(n.child_by_field_name("type"), self.src)
+        };
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let new = rust_t_params(
+            n.child_by_field_name("type_parameters"),
+            &self.tparams,
+            self.src,
+        );
+        let outer = std::mem::replace(&mut self.tparams, new);
+        for i in 0..body.child_count() {
+            if let Some(m) = body.child(i)
+                && m.kind() == "const_item"
+            {
+                self.rust_const(m, Some(&name));
+            }
+        }
+        self.tparams = outer;
+    }
+
+    /// `id`, or `id` with `salt` (then a number) when a node holds it or a type reference of the
+    /// file will stub to it (`static REGEX: Lazy<Regex>` must not take the stub id of `Regex`).
+    /// A non-callable member never takes the id of a function, type or stub, and is never dropped.
+    fn free_id(&self, id: String, salt: &str) -> String {
+        let taken = |i: &str| self.b.seen.contains(i) || self.stub_ids.contains(i);
+        if !taken(&id) {
+            return id;
+        }
+        let mut n = 1;
+        loop {
+            let cand = if n == 1 {
+                make_id(&[&id, salt])
+            } else {
+                make_id(&[&id, salt, &n.to_string()])
+            };
+            if !taken(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    /// Upstream `static_item` / `const_item`: a node the file (or the owner type) contains, and
+    /// a reference to the types of its declared type. No `Def`: a const is no call target.
+    fn rust_const(&mut self, n: Node<'_>, owner: Option<&str>) {
+        let name = field_text(n, "name", self.src);
+        if name.is_empty() || name == "_" {
+            return;
+        }
+        let (id, label, from) = match owner {
+            None => (
+                self.b.id(&[&name]),
+                name.to_string(),
+                self.b.file_id.clone(),
+            ),
+            Some(o) => (
+                self.b.id(&[o, &name]),
+                format!("{o}.{name}"),
+                self.b.id(&[o]),
+            ),
+        };
+        let id = self.free_id(id, "const");
+        self.b.add_node(&id, &label, line(n));
+        match owner {
+            None => self.b.contains(&id, line(n)),
+            Some(_) => self.b.res.edges.push(Edge {
+                source: from,
+                target: id.clone(),
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(n),
+                ..Edge::default()
+            }),
+        }
+        // An empty name: no call binds to it. `value` marks the node for the Java and C# type counts.
+        self.b.res.defs.push(Def {
+            id: id.clone(),
+            file: self.b.file.clone(),
+            value: true,
+            ..Def::default()
+        });
+        self.rust_type_refs(&id, n.child_by_field_name("type"), "references");
     }
 
     fn rust_func(&mut self, n: Node<'_>) {
