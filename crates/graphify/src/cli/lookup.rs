@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use gostd::filepath::{is_abs, join};
 
+use super::gitref::{self, Rev};
 use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
 use super::{Error, Out};
 use crate::detect::go_lossy;
@@ -66,6 +67,9 @@ struct Opts {
     depth: usize,
     docs: Option<bool>,
     tests: Option<bool>,
+    /// `--ref REV`.
+    rev: Option<String>,
+    graph_given: bool,
 }
 
 /// Which nodes a lookup keeps (graphify-rs-a9n.4): `--no-docs` drops Markdown headings and other
@@ -182,6 +186,8 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
         depth: 1,
         docs: None,
         tests: None,
+        rev: None,
+        graph_given: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -196,7 +202,11 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
                 .ok_or_else(|| Error::Msg(format!("{flag} needs a value")))
         };
         match flag {
-            "--graph" => o.graph = value(&mut it)?,
+            "--graph" => {
+                o.graph = value(&mut it)?;
+                o.graph_given = true;
+            }
+            "--ref" => o.rev = Some(value(&mut it)?),
             "--depth" if cmd == "callers" => {
                 o.depth = value(&mut it)?
                     .parse::<usize>()
@@ -230,13 +240,24 @@ pub(super) fn cmd_lookup(
         w!(stderr, "{}\n", usage(cmd))?;
         return Err(Error::Exit(2));
     }
-    let g = load_graph_at(o.graph.clone())?;
+    let (graph_path, rev) = match &o.rev {
+        Some(rev) => {
+            if o.graph_given {
+                return Err(Error::Msg("--ref and --graph cannot be combined".into()));
+            }
+            let r = open_rev(rev, stderr)?;
+            (r.graph_path.clone(), Some(r))
+        }
+        None => (o.graph.clone(), None),
+    };
+    let g = load_graph_at(graph_path.clone())?;
     let filter = if filters(cmd) {
+        // the rc file of the current graph's root, also for another revision
         Filter::load(&o.graph, o.docs, o.tests, stderr)?
     } else {
         Filter::ALL
     };
-    let v = View::new(&g, &o.graph, filter);
+    let v = View::new(&g, &graph_path, filter, rev);
     let p = &o.pos;
     match cmd {
         "def" => def(&v, &p[0], stdout, stderr),
@@ -250,6 +271,36 @@ pub(super) fn cmd_lookup(
     }
 }
 
+/// The source tree the graph at `graph_path` was built from: the root its `.graphify_root`
+/// marker records when that is usable, else the directory above graphify-out.
+fn source_root(graph_path: &str) -> String {
+    let out = gostd::filepath::dir(graph_path);
+    let base = gostd::filepath::dir(&out);
+    let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
+    if rec.is_empty() {
+        rec = base.clone();
+    } else if !is_abs(&rec) {
+        rec = join(&[&base, &rec]);
+    }
+    if root_usable(&rec, &base) { rec } else { base }
+}
+
+/// The graph of `--ref rev`, built if it is not cached (see `gitref`).
+fn open_rev(rev: &str, stderr: Out<'_>) -> Result<Rev, Error> {
+    let graph = default_graph_path();
+    gitref::open(
+        rev,
+        &gostd::filepath::dir(&graph),
+        &source_root(&graph),
+        stderr,
+    )
+}
+
+/// `query --ref rev`: the path of the revision's graph.json.
+pub(super) fn ref_graph_path(rev: &str, stderr: Out<'_>) -> Result<String, Error> {
+    Ok(open_rev(rev, stderr)?.graph_path)
+}
+
 // ------------------------------------------------------------------ graph view
 
 struct View<'a> {
@@ -258,27 +309,19 @@ struct View<'a> {
     root: String,
     by_id: HashMap<&'a str, &'a Node>,
     filter: Filter,
+    /// With `--ref`, the revision whose sources `lines` reads through git.
+    rev: Option<Rev>,
     files: RefCell<HashMap<String, Rc<Vec<String>>>>,
 }
 
 impl<'a> View<'a> {
-    fn new(g: &'a Graph, graph_path: &str, filter: Filter) -> Self {
-        let out = gostd::filepath::dir(graph_path);
-        let base = gostd::filepath::dir(&out);
-        let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
-        if rec.is_empty() {
-            rec = base.clone();
-        } else if !is_abs(&rec) {
-            rec = join(&[&base, &rec]);
-        }
-        if !root_usable(&rec, &base) {
-            rec = base;
-        }
+    fn new(g: &'a Graph, graph_path: &str, filter: Filter, rev: Option<Rev>) -> Self {
         View {
             g,
-            root: rec,
+            root: source_root(graph_path),
             by_id: g.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
             filter,
+            rev,
             files: RefCell::new(HashMap::new()),
         }
     }
@@ -302,16 +345,21 @@ impl<'a> View<'a> {
             .clone()
     }
 
-    /// The lines of a source file under the root. A path that resolves outside the root (a
-    /// symlink in the tree) and a binary file (a NUL in the first 8000 bytes, as git decides)
-    /// read as empty.
+    /// The lines of a source file: through git with `--ref`, else under the root. A path that
+    /// resolves outside the root (a symlink in the tree) and a binary file (a NUL in the first
+    /// 8000 bytes, as git decides) read as empty.
     fn read_lines(&self, file: &str) -> Vec<String> {
-        let path = join(&[&self.root, file]);
-        let inside = match (fs::canonicalize(&path), fs::canonicalize(&self.root)) {
-            (Ok(p), Ok(r)) => p.starts_with(r),
-            _ => false,
+        let bytes = match &self.rev {
+            Some(r) => super::gitref::show(r, file),
+            None => {
+                let path = join(&[&self.root, file]);
+                match (fs::canonicalize(&path), fs::canonicalize(&self.root)) {
+                    (Ok(p), Ok(r)) if p.starts_with(&r) => fs::read(&path).ok(),
+                    _ => None,
+                }
+            }
         };
-        let Ok(b) = fs::read(&path).map(|b| if inside { b } else { Vec::new() }) else {
+        let Some(b) = bytes else {
             return Vec::new();
         };
         if b[..b.len().min(8000)].contains(&0) {
@@ -580,18 +628,19 @@ fn callers(
         .into_iter()
         .filter_map(|(f, l, ..)| l.map(|l| (f, l)))
         .collect();
+    let tool = if v.rev.is_some() { "git grep" } else { "rg" };
     match rg_misses(v, node, &sites) {
         None => w!(
             stdout,
-            "note: rg cross-check skipped (rg is not installed or failed); graph callers may under-report\n"
+            "note: {tool} cross-check skipped ({tool} is not installed or failed); graph callers may under-report\n"
         ),
         Some((m, partial)) => {
             if m.is_empty() {
-                w!(stdout, "rg agrees\n")?;
+                w!(stdout, "{tool} agrees\n")?;
             } else {
                 w!(
                     stdout,
-                    "rg found {} call line(s) the graph has no edge for:\n",
+                    "{tool} found {} call line(s) the graph has no edge for:\n",
                     m.len()
                 )?;
                 for (f, l, t) in m.iter().take(MISS_CAP) {
@@ -1150,6 +1199,58 @@ fn is_ident(c: char) -> bool {
 /// `(file, line, text)` of a call line.
 type Hit = (String, u32, String);
 
+/// The call lines of `name(` (an escaped identifier) in the files `globs` name: ripgrep over the
+/// source tree, or `git grep` over the revision with `--ref`; `None` when the tool cannot run.
+/// The flag is true when the list may be short (rg could not read some file).
+fn grep_hits(v: &View<'_>, escaped: &str, globs: &[&str]) -> Option<(Vec<Hit>, bool)> {
+    if let Some(r) = &v.rev {
+        let pat = format!(r"(^|[^A-Za-z0-9_$]){escaped}[[:space:]]*\(");
+        return super::gitref::grep(r, &pat, globs).map(|h| (h, false));
+    }
+    let mut cmd = Command::new("rg");
+    cmd.args([
+        "--no-heading",
+        "--no-messages",
+        "--null",
+        "-n",
+        "--color",
+        "never",
+    ])
+    .args(["-g", "!graphify-out"]);
+    for g in globs {
+        cmd.args(["-g", g]);
+    }
+    cmd.arg("-e")
+        .arg(format!(r"(^|[^A-Za-z0-9_$]){escaped}\s*\("))
+        .arg(".")
+        .current_dir(&v.root);
+    let out = cmd.output().ok()?;
+    // rg exits 1 for no match, and 2 when it could not read some file but may still have
+    // printed hits: keep them and say the list may be short.
+    let partial = out.status.code() == Some(2);
+    if !matches!(out.status.code(), Some(0..=2)) || (partial && out.stdout.is_empty()) {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for raw in go_lossy(&out.stdout).lines() {
+        let Some((file, rest)) = raw.split_once('\0') else {
+            continue;
+        };
+        let Some((line, text)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line) = line.parse::<u32>() else {
+            continue;
+        };
+        hits.push((
+            file.strip_prefix("./").unwrap_or(file).to_string(),
+            line,
+            text.to_string(),
+        ));
+    }
+    Some((hits, partial))
+}
+
 /// The call lines `rg` finds that the graph has no edge for; `None` when rg cannot run.
 fn rg_misses(
     v: &View<'_>,
@@ -1172,30 +1273,7 @@ fn rg_misses(
             }
         })
         .collect();
-    let mut cmd = Command::new("rg");
-    cmd.args([
-        "--no-heading",
-        "--no-messages",
-        "--null",
-        "-n",
-        "--color",
-        "never",
-    ])
-    .args(["-g", "!graphify-out"]);
-    for g in fam.map_or(&[][..], |f| f.0) {
-        cmd.args(["-g", g]);
-    }
-    cmd.arg("-e")
-        .arg(format!(r"(^|[^A-Za-z0-9_$]){escaped}\s*\("))
-        .arg(".")
-        .current_dir(&v.root);
-    let out = cmd.output().ok()?;
-    // rg exits 1 for no match, and 2 when it could not read some file but may still have
-    // printed hits: keep them and say the list may be short.
-    let partial = out.status.code() == Some(2);
-    if !matches!(out.status.code(), Some(0..=2)) || (partial && out.stdout.is_empty()) {
-        return None;
-    }
+    let (hits, partial) = grep_hits(v, &escaped, fam.map_or(&[][..], |f| f.0))?;
     let hash_comment = fam.is_some_and(|f| f.1);
     // C, C++, Java and C# declare `int f(int x);` with a type before the name.
     let typed = matches!(
@@ -1223,17 +1301,8 @@ fn rg_misses(
             )
             .collect();
     let mut misses = Vec::new();
-    for raw in go_lossy(&out.stdout).lines() {
-        let Some((file, rest)) = raw.split_once('\0') else {
-            continue;
-        };
-        let Some((line, text)) = rest.split_once(':') else {
-            continue;
-        };
-        let Ok(line) = line.parse::<u32>() else {
-            continue;
-        };
-        let file = file.strip_prefix("./").unwrap_or(file);
+    for (file, line, text) in &hits {
+        let (file, line) = (file.as_str(), *line);
         let text = text.trim();
         if graph_sites.contains(&(file.to_string(), line))
             || known.contains(&(file, line))

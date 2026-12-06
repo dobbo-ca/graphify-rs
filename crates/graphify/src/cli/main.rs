@@ -1084,13 +1084,18 @@ fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
 /// there). The flags may come before the pattern; any other `--flag` is an error. No match exits 4.
 pub fn cmd_query(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (mut docs, mut tests) = (None, None);
-    let mut pattern = None;
+    let (mut pattern, mut rev) = (None, None);
     let mut flags = true;
-    for a in args {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         let a = go_lossy(a.as_encoded_bytes());
         match a.as_str() {
             // `--` ends the flags: a pattern may start with `--`
             "--" if flags => flags = false,
+            "--ref" if flags => {
+                let v = it.next().map(|v| go_lossy(v.as_encoded_bytes()));
+                rev = Some(v.ok_or_else(|| Error::Msg("--ref needs a value".to_string()))?);
+            }
             "--no-docs" if flags => docs = Some(false),
             "--docs" if flags => docs = Some(true),
             "--no-tests" if flags => tests = Some(false),
@@ -1109,9 +1114,13 @@ pub fn cmd_query(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         )?;
         return Err(Error::Exit(2));
     };
-    let graph_path = default_graph_path();
-    let filter = Filter::load(&graph_path, docs, tests, stderr)?;
-    let g = query_load(&graph_path)?;
+    let current = default_graph_path();
+    let filter = Filter::load(&current, docs, tests, stderr)?;
+    let path = match &rev {
+        Some(r) => super::lookup::ref_graph_path(r, stderr)?,
+        None => current,
+    };
+    let g = load_graph_at(path)?;
     let matches = query::query_where(&g, &pattern, &|n| filter.keep(n)).map_err(msg)?;
     if matches.is_empty() {
         w!(stdout, "no matches\n")?;
