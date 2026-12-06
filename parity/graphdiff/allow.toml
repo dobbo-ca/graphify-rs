@@ -15,3 +15,97 @@ op = "add"
 kind = "edge"
 relation = "calls"
 source_file = "*.go"
+
+# D-071: TS enum members are nodes with a case_of edge from the enum (graphify-rs-a9n.12,
+# upstream engine.py:7820-7852). The node rule cannot select by label (graphify-rs-a9n.29), so it
+# allows any added node in these files.
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.astro"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.astro"
