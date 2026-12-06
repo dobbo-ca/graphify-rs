@@ -4,7 +4,7 @@
 //! their enclosing type, whether defined inline in the class body or out-of-line as
 //! `Type::method`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{LazyLock, OnceLock};
 
 use gositter::Node;
@@ -22,9 +22,35 @@ struct Cpp {
     t_params: HashSet<String>,
     /// The data members seen so far, emitted once the whole file is read.
     late_fields: Vec<LateField>,
+    /// The method declarations seen so far, emitted with the data members.
+    late_decls: Vec<LateDecl>,
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
+    /// The nested types seen so far, read once the whole file is: see `cpp_nested_type`.
+    late_nested: VecDeque<LateNested>,
+    /// The id key of the type whose body is being read (`Outer_Inner` for a nested type).
+    scope: String,
+}
+
+/// A class, struct, union or enum written in a class body, found again by its byte range.
+struct LateNested {
+    outer_id: String,
+    outer_key: String,
+    start: u32,
+    end: u32,
+    t_params: HashSet<String>,
+}
+
+/// A method declaration without a body, waiting for the end of the file like a data member.
+struct LateDecl {
+    type_id: String,
+    /// The type's name, for the label.
+    owner: String,
+    /// The type's id key (`Outer_Inner` for a nested type), for the id.
+    key: String,
+    name: String,
+    loc: Loc,
 }
 
 /// A data member waiting for the end of the file: by then every function, method and type has
@@ -45,11 +71,16 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             b: Builder::new(rel),
             t_params: HashSet::new(),
             late_fields: Vec::new(),
+            late_decls: Vec::new(),
             stub_ids: HashSet::new(),
+            late_nested: VecDeque::new(),
+            scope: String::new(),
         };
 
         c.cpp_items(root, src);
+        c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
+        c.cpp_flush_decls();
         c.cpp_flush_fields();
         c.b.res
     })
@@ -293,12 +324,35 @@ impl Cpp {
     /// methods appear as function_definition children of the field_declaration_list and are
     /// scoped under the type's name.
     fn cpp_type(&mut self, n: Node<'_>, src: &[u8]) {
+        self.cpp_type_in(n, src, None);
+    }
+
+    /// `cpp_type`, for a type written in the body of the type with id key `outer` too: its id is
+    /// scoped to that type, takes the first free one, and only the type contains it. Returns the
+    /// id of the type node.
+    fn cpp_type_in(&mut self, n: Node<'_>, src: &[u8], outer: Option<&str>) -> Option<String> {
         let name = cpp_name_text(n.child_by_field_name("name"), src);
         if name.is_empty() {
-            return;
+            return None;
         }
-        let type_id = self.b.id(&[&name]);
-        self.b.def(&type_id, &name, &name, line(n));
+        let type_id = match outer {
+            None => {
+                let id = self.b.id(&[&name]);
+                self.b.def(&id, &name, &name, line(n));
+                id
+            }
+            Some(key) => {
+                let id = self.cpp_free_id(&[key, &name], "type");
+                self.b.add_node(&id, &name, line(n));
+                self.b.res.defs.push(Def {
+                    id: id.clone(),
+                    name: name.clone(),
+                    file: self.b.file.clone(),
+                    ..Def::default()
+                });
+                id
+            }
+        };
 
         for i in 0..n.named_child_count() {
             let Some(c) = n.named_child(i) else { continue };
@@ -330,8 +384,12 @@ impl Cpp {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
+            let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
+            let saved = std::mem::replace(&mut self.scope, key);
             self.cpp_members(body, &type_id, &name, src);
+            self.scope = saved;
         }
+        Some(type_id)
     }
 
     /// Go `cppMembers`: records the inline methods directly under body, and those behind a
@@ -349,6 +407,7 @@ impl Cpp {
                 self.cpp_type_refs(type_id, m.child_by_field_name("type"), src, line(m));
             }
             if m.kind() == "field_declaration" {
+                self.cpp_nested_type(m, type_id, src);
                 self.cpp_fields(m, type_id, name, src);
             }
             // `template <class T> static T v;` is a variable template member.
@@ -358,8 +417,13 @@ impl Cpp {
                         && matches!(c.kind(), "declaration" | "field_declaration")
                     {
                         self.cpp_fields(c, type_id, name, src);
+                        self.cpp_method_decls(c, type_id, name, src);
                     }
                 }
+            }
+            // A destructor or constructor declaration (`virtual ~T();`) is a `declaration`.
+            if matches!(m.kind(), "field_declaration" | "declaration") {
+                self.cpp_method_decls(m, type_id, name, src);
             }
             if m.kind() != "function_definition" {
                 continue;
@@ -368,7 +432,7 @@ impl Cpp {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.id(&[name, &mname]);
+            let mid = self.b.id(&[&self.scope, &mname]);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
             self.b.res.edges.push(Edge {
                 source: type_id.to_string(),
@@ -391,6 +455,104 @@ impl Cpp {
         }
     }
 
+    /// A class, struct, union or enum written in a class body (`struct Inner {...};`): its own
+    /// type node, contained by the enclosing type. Upstream `engine.py:11663-11689`.
+    fn cpp_nested_type(&mut self, m: Node<'_>, outer_id: &str, src: &[u8]) {
+        let Some(spec) = m.child_by_field_name("type") else {
+            return;
+        };
+        if !matches!(
+            spec.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        ) || spec.child_by_field_name("body").is_none()
+        {
+            return;
+        }
+        let iname = cpp_name_text(spec.child_by_field_name("name"), src);
+        if iname.is_empty() {
+            return;
+        }
+        // Read at the end of the file: every method and type has its node by then, so the
+        // nested type steps aside from any of them whichever came first.
+        self.late_nested.push_back(LateNested {
+            outer_id: outer_id.to_string(),
+            outer_key: self.scope.clone(),
+            start: spec.start_byte(),
+            end: spec.end_byte(),
+            t_params: self.t_params.clone(),
+        });
+    }
+
+    /// A method declared without a body (`void put(int);`, `virtual Row f() = 0;`): a node, a
+    /// `contains` edge from the class, and a bodiless definition for resolution. Upstream
+    /// `engine.py:11699-11721`.
+    fn cpp_method_decls(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
+        for i in 0..m.child_count() {
+            let Some(d) = m.child(i) else { continue };
+            if m.field_name_for_child(i) != Some("declarator") || !cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            let (_, mname) = cpp_declarator_name(Some(d), src);
+            if mname.is_empty() {
+                continue;
+            }
+            self.late_decls.push(LateDecl {
+                type_id: type_id.to_string(),
+                owner: owner.to_string(),
+                key: self.scope.clone(),
+                name: mname,
+                loc: line(d),
+            });
+        }
+    }
+
+    /// Emits the method declarations once the file is read. A declaration never takes the id of
+    /// another node, whichever came first (`Node::visit();` beside a later `node_visit()`): it
+    /// tries `make_id(stem, class, name)`, then `...decl`, `...decl_2`. A node of the same label
+    /// there (an overload, or the inline definition) is the node already. `Counter();` and
+    /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
+    fn cpp_flush_decls(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for d in std::mem::take(&mut self.late_decls) {
+            if !done.insert((d.type_id.clone(), d.name.clone())) {
+                continue;
+            }
+            let label = format!("{}.{}()", d.owner, d.name);
+            let plain = self.b.id(&[&d.key, &d.name]);
+            if self
+                .b
+                .res
+                .nodes
+                .iter()
+                .any(|n| n.id == plain && n.label == label)
+            {
+                continue;
+            }
+            let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
+            let mid = self.cpp_free_id(
+                &[&d.key, &d.name],
+                if ctor_or_dtor { "dtor" } else { "decl" },
+            );
+            self.b.add_node(&mid, &label, d.loc);
+            self.b.res.edges.push(Edge {
+                source: d.type_id,
+                target: mid.clone(),
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: d.loc,
+                ..Edge::default()
+            });
+            self.b.res.defs.push(Def {
+                id: mid,
+                name: d.name,
+                file: self.b.file.clone(),
+                is_abstract: true,
+                ..Def::default()
+            });
+        }
+    }
+
     /// Upstream 0.9.127 `engine.py:11651`: a node and a `defines` edge from the class for each
     /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
     /// A method declaration is not a field.
@@ -410,7 +572,7 @@ impl Cpp {
             }
             self.late_fields.push(LateField {
                 type_id: type_id.to_string(),
-                owner: owner.to_string(),
+                owner: self.scope.clone(),
                 name: fname,
                 loc: line(d),
             });
@@ -430,6 +592,29 @@ impl Cpp {
             .map(|t| self.b.id(&[&t.name]))
             .collect();
         self.stub_ids.extend(ids);
+    }
+
+    /// Reads the nested types once the file is read (one may hold another).
+    fn cpp_flush_nested(&mut self, root: Node<'_>, src: &[u8]) {
+        while let Some(ln) = self.late_nested.pop_front() {
+            let Some(spec) = cpp_node_at(root, ln.start, ln.end) else {
+                continue;
+            };
+            let t = std::mem::replace(&mut self.t_params, ln.t_params);
+            let inner = self.cpp_type_in(spec, src, Some(&ln.outer_key));
+            self.t_params = t;
+            if let Some(inner_id) = inner {
+                self.b.res.edges.push(Edge {
+                    source: ln.outer_id,
+                    target: inner_id,
+                    relation: Relation::CONTAINS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: self.b.src,
+                    source_location: line(spec),
+                    ..Edge::default()
+                });
+            }
+        }
     }
 
     /// Emits the data members once the file is read. A field never takes the id of another
@@ -553,6 +738,23 @@ impl Cpp {
             true
         });
     }
+}
+
+/// The class, struct, union or enum specifier that spans bytes `start..end` under `n`.
+fn cpp_node_at<'t>(n: Node<'t>, start: u32, end: u32) -> Option<Node<'t>> {
+    if n.start_byte() == start
+        && n.end_byte() == end
+        && matches!(
+            n.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        )
+    {
+        return Some(n);
+    }
+    (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .find(|c| c.start_byte() <= start && end <= c.end_byte())
+        .and_then(|c| cpp_node_at(c, start, end))
 }
 
 /// Go `cppTemplateParams`: returns outer plus the type parameter names of the

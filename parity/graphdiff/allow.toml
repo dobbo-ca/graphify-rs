@@ -404,3 +404,190 @@ id = "D-050"
 op = "add"
 kind = "node"
 source_file = "*.hxx"
+
+# D-051 (graphify-rs-0td.39): Rust adds a method node per bodiless in-class declaration and a node
+# for each nested type's members, each with a `contains` edge from its class; a nested type that Go held
+# only as a sourceless stub gets its source file. A call that now binds to a declaration is an added
+# `calls` edge.
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.h"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.h"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "node"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.h"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-051"
+op = "change"
+kind = "node"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.h"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-051"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.hxx"

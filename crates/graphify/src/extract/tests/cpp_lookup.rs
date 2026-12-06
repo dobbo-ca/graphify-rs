@@ -290,3 +290,231 @@ fn a_class_repeated_in_both_branches_of_an_if_defines_each_field_once() {
         "{edges:?}"
     );
 }
+
+// graphify-rs-0td.39: in-class declarations without a body are method nodes.
+#[test]
+fn in_class_method_declarations_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "store.h",
+        "class Store {\npublic:\n  virtual Row fetchRows() = 0;\n  virtual ~Store();\n  void put(int k);\n  static int make();\n  int value;\n};\nvoid use(Store* s) { s->fetchRows(); }\n",
+    )]);
+    for m in [
+        "Store.fetchRows()",
+        "Store.put()",
+        "Store.make()",
+        "Store.~Store()",
+    ] {
+        assert!(nodes.contains(m), "missing {m}: {nodes:?}");
+        assert!(
+            has(&edges, "Store", "contains", m),
+            "no contains for {m}: {edges:?}"
+        );
+    }
+    assert!(!nodes.contains("value()"), "{nodes:?}");
+}
+
+// Members of nested types are nodes under the nested type, contained by the outer type.
+#[test]
+fn nested_type_members_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "o.h",
+        "class Outer {\n  struct Inner {\n    void go() {}\n    void stop();\n    int f;\n  };\n  Inner in_;\n};\n",
+    )]);
+    assert!(nodes.contains("Inner"), "{nodes:?}");
+    assert!(has(&edges, "Outer", "contains", "Inner"), "{edges:?}");
+    assert!(has(&edges, "Inner", "contains", "Inner.go()"), "{edges:?}");
+    assert!(
+        has(&edges, "Inner", "contains", "Inner.stop()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Inner", "defines", "f"), "{edges:?}");
+}
+
+// An out-of-line definition has its class as container, the class living in a header.
+#[test]
+fn out_of_line_method_has_class_container() {
+    let (_, edges) = graph(&[
+        ("s.h", "class Service {\npublic:\n  void run();\n};\n"),
+        ("s.cpp", "#include \"s.h\"\nvoid Service::run() {}\n"),
+    ]);
+    assert!(
+        has(&edges, "Service", "contains", "Service.run()"),
+        "{edges:?}"
+    );
+}
+
+// Review of #187, with declarations: a bodiless `value()` and a `value_` field are two nodes.
+#[test]
+fn field_beside_declared_getter_stays_two_nodes() {
+    let (nodes, edges) = graph(&[(
+        "c.h",
+        "class Counter {\npublic:\n  int value() const;\nprivate:\n  int value_;\n};\n",
+    )]);
+    assert!(
+        nodes.contains("Counter.value()") && nodes.contains("value_"),
+        "{nodes:?}"
+    );
+    assert!(
+        has(&edges, "Counter", "contains", "Counter.value()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Counter", "defines", "value_"), "{edges:?}");
+    assert!(
+        !has(&edges, "Counter", "defines", "Counter.value()"),
+        "{edges:?}"
+    );
+}
+
+// Review of #192: a nested type is scoped to its outer type.
+#[test]
+fn same_named_nested_types_are_separate_nodes() {
+    let (nodes, edges) = raw(&[(
+        "shapes.hpp",
+        "struct Alpha { struct Node { int a; }; };\nstruct Beta { struct Node { int b; }; };\nstruct Node { int top; };\n",
+    )]);
+    let n = ids_of(&nodes, "Node");
+    assert_eq!(n.len(), 3, "{nodes:?}");
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    let id = |l: &str| ids_of(&nodes, l)[0].to_string();
+    let (a, b) = (id("Alpha"), id("Beta"));
+    assert_eq!(
+        edges
+            .iter()
+            .filter(|(s, r, _)| *s == a && r == "contains")
+            .count(),
+        1,
+        "{edges:?}"
+    );
+    for (outer, field) in [(&a, "a"), (&b, "b")] {
+        let inner = edges
+            .iter()
+            .find(|(s, r, _)| s == outer && r == "contains")
+            .map(|(_, _, t)| t.clone())
+            .unwrap();
+        assert!(has_edge(&inner, "defines", &id(field)), "{edges:?}");
+    }
+    // The nested type is contained by its outer type, not by the file.
+    assert!(
+        !edges.iter().any(|(s, r, t)| s == "shapes_hpp"
+            && r == "contains"
+            && (t.ends_with("alpha_node") || t.ends_with("beta_node"))),
+        "{edges:?}"
+    );
+}
+
+// Review of #192: a nested type's members are keyed by the type's scope, not its bare name.
+#[test]
+fn nested_type_members_never_land_in_a_free_function() {
+    let (nodes, edges) = raw(&[(
+        "net.hpp",
+        "void node_visit() {}\nvoid helper() {}\nclass A { struct Node { void visit() { helper(); } int x; }; };\nclass B { struct Node { int x; void stop(); }; };\n",
+    )]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    let free = ids_of(&nodes, "node_visit()")[0].to_string();
+    let helper = ids_of(&nodes, "helper()")[0].to_string();
+    let visit = ids_of(&nodes, "Node.visit()");
+    let stop = ids_of(&nodes, "Node.stop()");
+    assert_eq!((visit.len(), stop.len()), (1, 1), "{nodes:?}");
+    assert_ne!(visit[0], free);
+    assert!(has_edge(visit[0], "calls", &helper), "{edges:?}");
+    assert!(
+        !edges
+            .iter()
+            .any(|(s, r, t)| r == "calls" && *s == free && *t == helper),
+        "{edges:?}"
+    );
+    // Each nested type contains its own members only.
+    let nodes_of_type = ids_of(&nodes, "Node");
+    let owners: Vec<_> = nodes_of_type
+        .iter()
+        .map(|n| {
+            edges
+                .iter()
+                .filter(|(s, r, _)| s == n && r == "contains")
+                .count()
+        })
+        .collect();
+    assert_eq!(owners.iter().sum::<usize>(), 2, "{edges:?}");
+    assert!(
+        !edges
+            .iter()
+            .any(|(s, r, t)| r == "contains" && *t == free && s != "net_hpp"),
+        "{edges:?}"
+    );
+}
+
+// Review of #192: a declaration steps aside from a free function that comes later.
+#[test]
+fn a_declaration_never_takes_the_id_of_a_later_free_function() {
+    let (nodes, edges) = raw(&[(
+        "walk.hpp",
+        "struct Node { void visit(); };\nvoid helper() {}\nvoid node_visit() { helper(); }\n",
+    )]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    let free = ids_of(&nodes, "node_visit()");
+    let decl = ids_of(&nodes, "Node.visit()");
+    assert_eq!((free.len(), decl.len()), (1, 1), "{nodes:?}");
+    assert_ne!(free[0], decl[0]);
+    let helper = ids_of(&nodes, "helper()")[0].to_string();
+    assert!(has_edge(free[0], "calls", &helper), "{edges:?}");
+    assert!(!has_edge(decl[0], "calls", &helper), "{edges:?}");
+    assert!(has_edge("walk_hpp", "contains", free[0]), "{edges:?}");
+}
+
+#[test]
+fn a_nested_type_never_takes_a_function_or_method_id() {
+    // Function first, function last, and a method named like the nested type.
+    let (nodes, edges) = graph(&[(
+        "api.hpp",
+        "void config() {}\nclass Engine { public: struct Config { int threads; }; };\nclass Pump { struct Valve { int open; }; };\nvoid valve() {}\nclass Car { public: struct Gear { int n; }; int gear() const { return 0; } };\n",
+    )]);
+    for n in [
+        "config()",
+        "Config",
+        "valve()",
+        "Valve",
+        "Gear",
+        "Car.gear()",
+    ] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(has(&edges, "Engine", "contains", "Config"), "{edges:?}");
+    assert!(has(&edges, "Pump", "contains", "Valve"), "{edges:?}");
+    assert!(has(&edges, "Car", "contains", "Gear"), "{edges:?}");
+    assert!(has(&edges, "Car", "contains", "Car.gear()"), "{edges:?}");
+    assert!(!has(&edges, "Engine", "contains", "config()"), "{edges:?}");
+    assert!(!has(&edges, "api.hpp", "contains", "Config"), "{edges:?}");
+}
+
+#[test]
+fn constructor_and_destructor_declarations_are_two_nodes() {
+    for src in [
+        "class Counter { public: Counter(); ~Counter(); void bump(); };\n",
+        "class Counter { public: ~Counter(); Counter(); void bump(); };\n",
+    ] {
+        let (nodes, edges) = graph(&[("counter.h", src)]);
+        for n in ["Counter.Counter()", "Counter.~Counter()", "Counter.bump()"] {
+            assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+        }
+        assert!(
+            has(&edges, "Counter", "contains", "Counter.~Counter()"),
+            "{edges:?}"
+        );
+    }
+}
+
+#[test]
+fn template_member_declarations_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "counter.h",
+        "class Counter { public: template <class T> void push(T v); void pop(); };\n",
+    )]);
+    assert!(nodes.contains("Counter.push()"), "{nodes:?}");
+    assert!(
+        has(&edges, "Counter", "contains", "Counter.push()"),
+        "{edges:?}"
+    );
+}
