@@ -1673,7 +1673,7 @@ fn cs_ext_shape(m: Node<'_>, src: &[u8]) -> (usize, String) {
     let Some(ps) = m.child_by_field_name("parameters") else {
         return (0, "0".to_string());
     };
-    let (mut arity, mut required, mut variadic) = (0, 0, false);
+    let (mut arity, mut required, mut variadic) = (0usize, 0usize, false);
     for p in kids(ps) {
         if p.kind() == "params" {
             variadic = true;
