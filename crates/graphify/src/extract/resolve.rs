@@ -1176,6 +1176,7 @@ impl Binder<'_, '_> {
                             sym_imp(id) || imported.has(&r.file, text(id_file, id))
                         });
                     }
+                    // Exactly one visible type, as upstream: two of one name bind to nothing.
                     // The class or interface that has the method, itself or by inheritance.
                     let hits: Vec<String> = cls
                         .iter()
@@ -1191,7 +1192,7 @@ impl Binder<'_, '_> {
                         })
                         .filter(|t| !t.is_empty())
                         .collect();
-                    if hits.len() == 1 {
+                    if cls.len() == 1 && hits.len() == 1 {
                         tgt.clone_from(&hits[0]);
                     }
                 }

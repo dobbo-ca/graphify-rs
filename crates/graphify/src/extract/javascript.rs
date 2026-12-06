@@ -2064,6 +2064,7 @@ impl Js {
                         o = x.named_child(0);
                     }
                     if let Some(o) = o
+                        && !js_this_rebound(c, body.start, src)
                         && o.kind() == "member_expression"
                         && o.child_by_field_name("object")
                             .is_some_and(|t| t.kind() == "this")
@@ -2249,6 +2250,28 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
         }
     }
     out
+}
+
+/// Reports whether `n`, inside a body starting at `body_start`, sits in a function (expression
+/// or declaration) whose first parameter is `this: T`: its `this` is no longer the class's.
+fn js_this_rebound(n: Node<'_>, body_start: u32, src: &[u8]) -> bool {
+    let mut p = n.parent();
+    while let Some(a) = p {
+        if a.start_byte() <= body_start {
+            return false;
+        }
+        if matches!(
+            a.kind(),
+            "function_expression" | "function" | "function_declaration" | "generator_function"
+        ) && let Some(ps) = a.child_by_field_name("parameters")
+            && let Some(first) = ps.named_child(0)
+            && node_text(first, src).starts_with("this")
+        {
+            return true;
+        }
+        p = a.parent();
+    }
+    false
 }
 
 /// Go `jsInSignature`: reports whether `n` lies in the params or type of a nested callable,

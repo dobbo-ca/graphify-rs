@@ -163,3 +163,43 @@ fn js_field_initializer_and_non_null_receiver() {
     let c = calls(&[("src/o.ts", SRC)]);
     assert!(has(&c, "Other.viaField()", "Stack.compute()"), "{c:?}");
 }
+
+// Review of #193: with two visible types of one name (here a re-extending `Repo` and another
+// module's `Repo`), the bind needs exactly one visible type, as upstream; it must not pick the
+// one that happens to have the method.
+#[test]
+fn two_visible_types_of_one_name_bind_to_nothing() {
+    let c = calls(&[
+        (
+            "src/lib/base.ts",
+            "import { BaseRepo } from 'typeorm';\nexport class Repo extends BaseRepo {}\n",
+        ),
+        (
+            "src/lib/other.ts",
+            "export class Repo { save() {} }\nexport const helper = 1;\n",
+        ),
+        (
+            "src/svc.ts",
+            "import { Repo } from './lib/base';\nimport { helper } from './lib/other';\nclass Svc { constructor(private repo: Repo) {}\n go() { this.repo.save(); return helper; } }\n",
+        ),
+    ]);
+    assert!(!c.iter().any(|e| e.1 == "Repo.save()"), "{c:?}");
+}
+
+// Review of #193: `this` in a function expression with an explicit `this` parameter is not
+// the class, as upstream. An arrow function and a plain callback keep the class's `this`.
+#[test]
+fn this_parameter_function_is_a_this_boundary() {
+    let c = calls(&[(
+        "src/thisfn.ts",
+        "class Foo { ping() {} }\nclass Host { x: Foo;\n viaFnExpr() { const f = function (this: any) { this.x.ping(); }; return f; }\n viaArrow() { const g = () => { this.x.ping(); }; return g; } }\n",
+    )]);
+    assert!(
+        !c.contains(&("Host.viaFnExpr()".into(), "Foo.ping()".into())),
+        "{c:?}"
+    );
+    assert!(
+        c.contains(&("Host.viaArrow()".into(), "Foo.ping()".into())),
+        "{c:?}"
+    );
+}
