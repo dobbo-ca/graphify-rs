@@ -191,6 +191,25 @@ impl Builder {
     fn go_types(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
+            if c.kind() == "type_alias" {
+                // D-124: `type A = B` defines A. A same-name qualified re-export
+                // (`type Builder = strings.Builder`) keeps resolving to the other package, and
+                // the right-hand side is not walked.
+                let name = field_text(c, "name", src);
+                let reexport = c.child_by_field_name("type").is_some_and(|t| {
+                    let t = if t.kind() == "generic_type" {
+                        t.child_by_field_name("type").unwrap_or(t)
+                    } else {
+                        t
+                    };
+                    t.kind() == "qualified_type" && field_text(t, "name", src) == name
+                });
+                if !name.is_empty() && !reexport {
+                    let id = self.id(&[&name]);
+                    self.def(&id, &name, &name, line(c));
+                }
+                continue;
+            }
             if c.kind() != "type_spec" {
                 continue;
             }
