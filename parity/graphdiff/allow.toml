@@ -36,6 +36,12 @@ source_file = "*.go"
 
 [[rule]]
 id = "D-071"
+
+# D-070: TS interface method signatures and abstract methods with a body are method nodes owned
+# by their type (graphify-rs-a9n.11, upstream extract.py:1616). The node rule cannot select by
+# label (graphify-rs-a9n.29), so it allows any added node in these files.
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.ts"
@@ -672,6 +678,22 @@ source_file = "*.ts"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.tsx"
@@ -685,6 +707,22 @@ source_file = "*.tsx"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.mts"
@@ -698,6 +736,22 @@ source_file = "*.mts"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.cts"
@@ -711,6 +765,22 @@ source_file = "*.cts"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.vue"
@@ -724,6 +794,22 @@ source_file = "*.vue"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.svelte"
@@ -737,6 +823,22 @@ source_file = "*.svelte"
 
 [[rule]]
 id = "D-073"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-070"
 op = "add"
 kind = "node"
 source_file = "*.astro"
@@ -746,4 +848,16 @@ id = "D-073"
 op = "add"
 kind = "edge"
 relation = "defines"
+
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.astro"
+
+[[rule]]
+id = "D-070"
+op = "add"
+kind = "edge"
+relation = "references"
 source_file = "*.astro"

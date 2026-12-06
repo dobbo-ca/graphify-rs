@@ -167,6 +167,9 @@ struct Js {
     js_field_pending: Vec<(String, String, String, String, Loc)>,
     /// graphify-rs-a9n.15: receivers bound by `new T()`.
     js_news: JsNews,
+    /// The ids of method nodes an interface signature made. A class method with the same id
+    /// (declaration merging) takes the node's location and the def.
+    js_iface_ids: HashSet<String>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -189,6 +192,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
             js_news: JsNews::build(root, src),
+            js_iface_ids: HashSet::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -793,8 +797,23 @@ impl Js {
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
         let mut scans: Vec<(Option<Node<'_>>, String)> = Vec::new();
+        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49).
+        let mut members: Vec<Node<'_>> = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            if m.kind() == "ERROR" {
+                for j in 0..m.child_count() {
+                    if let Some(c) = m.child(j)
+                        && c.kind() == "abstract_method_signature"
+                    {
+                        members.push(c);
+                    }
+                }
+            } else {
+                members.push(m);
+            }
+        }
+        for m in members {
             if m.kind() == "class_static_block" {
                 self.js_children(m, src, "");
                 continue;
@@ -852,6 +871,12 @@ impl Js {
             let mid = self.b.id(&[&name, &mname]);
             // The class owns an id another symbol took first too, as upstream.
             push_contains(&mut self.b, &class_id, &mid, line(m));
+            // An interface signature of the same id (declaration merging) gives way to the
+            // class's method: its location and its def.
+            if self.js_iface_ids.remove(&mid) {
+                self.b.seen.remove(&mid);
+                self.b.res.nodes.retain(|n| n.id != mid);
+            }
             // An overload's node sits at its first signature.
             if !self.b.seen.contains(&mid) {
                 self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
@@ -1079,15 +1104,19 @@ impl Js {
         }
         // An interface references its property types; its method signatures
         // wait for their nodes (graphify-go-vi5.9).
+        // An interface references its property types and owns its method signatures.
         if let Some(body) = n.child_by_field_name("body")
             && n.kind() == "interface_declaration"
         {
             for i in 0..body.named_child_count() {
-                if let Some(m) = body.named_child(i)
-                    && m.kind() == "property_signature"
-                {
+                let Some(m) = body.named_child(i) else {
+                    continue;
+                };
+                if m.kind() == "property_signature" {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
                     self.js_prop_node(&id, &name, m, false, src);
+                } else if m.kind() == "method_signature" {
+                    self.js_iface_method(&id, &name, m, src);
                 }
             }
         }
@@ -1241,6 +1270,27 @@ impl Js {
             source_location: loc,
             ..Edge::default()
         });
+    }
+
+    /// A method node for the signature `m` of interface `iface` (upstream `extract.py:1616`
+    /// lists `method_signature` among the TS function types).
+    fn js_iface_method(&mut self, iface_id: &str, iface: &str, m: Node<'_>, src: &[u8]) {
+        let mname = field_text(m, "name", src);
+        if degenerate_name(&mname) {
+            return;
+        }
+        let mid = self.b.id(&[iface, &mname]);
+        // An overload's node sits at its first signature, with one `contains` edge. A node
+        // another declaration took first (a merged class method) stays as it is.
+        if !self.b.seen.contains(&mid) {
+            self.b
+                .add_node(&mid, &format!("{iface}.{mname}()"), line(m));
+            push_contains(&mut self.b, iface_id, &mid, line(m));
+            self.js_iface_ids.insert(mid.clone());
+        }
+        // No Def: until a call can be typed, an interface method is no call or markdown
+        // target (a name-based bind to it would be wrong).
+        self.js_signature(&mid, m, src);
     }
 
     /// Go `jsVarFuncs`: captures `const foo = () => {}` and `const foo = function() {}`, the
