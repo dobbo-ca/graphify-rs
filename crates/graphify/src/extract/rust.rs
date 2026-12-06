@@ -301,7 +301,7 @@ fn crate_imports(
 /// Whether a `use` tree may bind `name`: it holds a glob (but `self::*` and `super::*`, which
 /// reach the module that holds the call), an identifier or an alias equal to `name`. `prefix`
 /// is the path of the enclosing `{..}` list. When unsure it counts as a hit.
-fn use_tree_hit(n: Node<'_>, prefix: &str, name: &str, src: &[u8]) -> bool {
+fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8]) -> bool {
     let join = |p: &str, t: &str| {
         if p.is_empty() {
             t.to_string()
@@ -314,7 +314,11 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, name: &str, src: &[u8]) -> bool {
         "use_wildcard" => {
             let full = join(prefix, &node_text(n, src));
             let path = full.strip_suffix("*").unwrap_or(&full);
-            !path.split("::").all(|s| matches!(s, "self" | "super" | ""))
+            let segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+            // `self::*` and `super::*` land on the file module when the `super`s climb out of
+            // exactly the inline modules around the `use`.
+            let ups = segs.iter().filter(|s| **s == "super").count();
+            !(segs.iter().all(|s| matches!(*s, "self" | "super")) && ups == depth)
         }
         "scoped_use_list" => {
             let pre = n
@@ -323,12 +327,23 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, name: &str, src: &[u8]) -> bool {
                 .unwrap_or_else(|| prefix.to_string());
             (0..n.child_count())
                 .filter_map(|i| n.child(i))
-                .any(|c| use_tree_hit(c, &pre, name, src))
+                .any(|c| use_tree_hit(c, &pre, depth, name, src))
         }
         _ => (0..n.child_count())
             .filter_map(|i| n.child(i))
-            .any(|c| use_tree_hit(c, prefix, name, src)),
+            .any(|c| use_tree_hit(c, prefix, depth, name, src)),
     }
+}
+
+/// How many inline `mod` bodies enclose `n`.
+fn mod_depth(n: Node<'_>) -> usize {
+    let mut depth = 0;
+    let mut up = n.parent();
+    while let Some(p) = up {
+        depth += usize::from(p.kind() == "mod_item");
+        up = p.parent();
+    }
+    depth
 }
 
 /// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` may bind
@@ -338,9 +353,9 @@ fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
     let mut up = n.parent();
     while let Some(a) = up {
         if matches!(a.kind(), "block" | "declaration_list")
-            && (0..a.child_count())
-                .filter_map(|i| a.child(i))
-                .any(|s| s.kind() == "use_declaration" && use_tree_hit(s, "", name, src))
+            && (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
+                s.kind() == "use_declaration" && use_tree_hit(s, "", mod_depth(s), name, src)
+            })
         {
             return true;
         }

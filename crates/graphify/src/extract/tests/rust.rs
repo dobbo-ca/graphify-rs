@@ -2944,4 +2944,20 @@ fn test_rust_glob_use_in_a_block_or_inline_module_keeps_the_candidates_of_main()
     for caller in ["b5()", "b6()", "b7()"] {
         assert!(calls_to(&ext, caller, "src_h_rs_"), "{caller}");
     }
+    // `self::*` lands on the file module; `super::*` in a function body, or too many `super`s in
+    // nested inline modules, land above it.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod c;\npub mod h;\npub use h::w;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/c.rs",
+            "pub struct K3;\nimpl K3 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn c10() { use self::*; w() }\n\
+             pub fn c11() { use super::*; w() }\n\
+             pub mod m12 {\n    pub mod n {\n        use super::super::super::*;\n        pub fn c12() { w() }\n    }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c10()", "src_c_rs_"), "c10");
+    assert!(!calls_to(&ext, "c11()", "src_c_rs_"), "c11");
+    assert!(!calls_to(&ext, "c12()", "src_c_rs_"), "c12");
 }
