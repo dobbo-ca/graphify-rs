@@ -1039,6 +1039,27 @@ impl Cpp {
             let Some(func) = c.child_by_field_name("function") else {
                 return true;
             };
+            // A call in a local class's member function: its names are that class's own, so the
+            // receiver gets no type (`X`).
+            let (bs, be) = body.map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
+            let mut up = c.parent();
+            while let Some(p) = up
+                && (p.start_byte(), p.end_byte()) != (bs, be)
+            {
+                if p.kind() == "function_definition" {
+                    if func.kind() == "field_expression"
+                        && let Some(f) = func.child_by_field_name("field")
+                    {
+                        let recv = recv_text(Some(func), Some(f), src);
+                        self.b
+                            .res
+                            .cpp_types
+                            .push(format!("X\t{caller_id}\t{}\t{recv}", cpp_span(c).0));
+                    }
+                    break;
+                }
+                up = p.parent();
+            }
             match func.kind() {
                 "identifier" => self.b.call(caller_id, &node_text(func, src), line(c)),
                 "field_expression" => {

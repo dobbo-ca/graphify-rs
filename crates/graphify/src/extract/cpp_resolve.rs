@@ -43,6 +43,8 @@ pub(crate) struct CppTypes {
     classes: HashMap<String, HashSet<String>>,
     /// (function id, line, receiver) of the calls made with `.`.
     dots: HashSet<(String, u32, String)>,
+    /// Calls in a local class's member function: `(caller, line, receiver)`, never typed.
+    untyped: HashSet<(String, u32, String)>,
 }
 
 /// The line number part of a `Loc`, as `cpp.rs` writes it.
@@ -105,6 +107,11 @@ impl CppTypes {
                 ["D", id, line, recv] => {
                     if let Ok(line) = line.parse() {
                         x.dots.insert((id.to_string(), line, recv.to_string()));
+                    }
+                }
+                ["X", id, line, recv] => {
+                    if let Ok(line) = line.parse() {
+                        x.untyped.insert((id.to_string(), line, recv.to_string()));
                     }
                 }
                 _ => {}
@@ -181,6 +188,12 @@ impl CppTypes {
             return None;
         }
         let line = line_of(loc);
+        if self
+            .untyped
+            .contains(&(caller.to_string(), line, recv.to_string()))
+        {
+            return None;
+        }
         // The names of the chain, each with the operator that follows it.
         let mut parts: Vec<(&str, &str)> = Vec::new();
         let mut rest = recv;

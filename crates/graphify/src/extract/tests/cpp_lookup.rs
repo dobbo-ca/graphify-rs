@@ -1003,20 +1003,51 @@ fn function_type_parameters_are_no_locals_and_qualified_bases_are_unknown() {
     let (_, edges) = graph(&[
         (
             "q.hpp",
-            "#include <functional>\n#include <ext/log.h>\nclass Port { public: void write(); };\nclass Other { public: void close(); void ok(); void reset(); };\nclass Base { public: int x; };\nclass SockQ : public ext::Base { public: void a(); };\n",
+            "#include <functional>\n#include <ext/log.h>\nclass Port { public: void write(); };\nclass Other { public: void close(); void ok(); void reset(); };\nclass Base { public: int x; };\nclass SockQ : public ext::Base { public: void a(); void b(); };\n",
         ),
         (
             "q.cpp",
-            "#include \"q.hpp\"\nvoid pump() {\n  std::function<void(Port& sink)> onData;\n  sink.write();\n}\nvoid drain() {\n  struct L { void g(Other& logger) { logger.close(); } };\n  logger.ok();\n}\nvoid SockQ::a() {\n  std::function<void(Other& handle_)> cb;\n  handle_->reset();\n}\nvoid lam() {\n  auto f = [](Port& p) {\n    p.write();\n  };\n}\n",
+            "#include \"q.hpp\"\nvoid pump() {\n  std::function<void(Port& sink)> onData;\n  sink.write();\n}\nvoid drain() {\n  struct L { void g(Other& logger) { logger.close(); } };\n  logger.ok();\n}\nvoid SockQ::a() {\n  std::function<void(Other& handle_)> cb;\n  handle_->reset();\n}\nvoid SockQ::b() {\n  Other handle_;\n  handle_.close();\n}\nvoid lam() {\n  auto f = [](Port& p) {\n    p.write();\n  };\n}\n",
         ),
     ]);
     for (m, bad) in [
         ("pump()", "Port.write()"),
         ("drain()", "Other.ok()"),
         ("SockQ.a()", "Other.reset()"),
+        // `ext::Base` is not the corpus `Base`: its fields are unknown, so a local gets no type.
+        ("SockQ.b()", "Other.close()"),
     ] {
         assert!(!has(&edges, m, "calls", bad), "{m} -> {bad}: {edges:?}");
     }
     // A lambda's own parameter still binds inside the lambda.
     assert!(has(&edges, "lam()", "calls", "Port.write()"), "{edges:?}");
+}
+
+// Review of #209: inside a local class's member function a name means that class's parameter or
+// member, never the enclosing function's parameter, local or class field: no typed receiver.
+#[test]
+fn calls_in_a_local_class_method_get_no_typed_receiver() {
+    let (_, edges) = graph(&[
+        (
+            "r.hpp",
+            "class Port { public: void write(); void close(); };\nclass Other { public: void close(); void write(); };\nclass Store { public: void close(); void fetchRows(); };\nclass Svc { public: Store* conn_; void run(); void run2(); void run3(); void ok(Port* p); };\n",
+        ),
+        (
+            "r.cpp",
+            "#include \"r.hpp\"\nvoid shadow(Port& logger) {\n  struct L { void g(Other& logger) {\n    logger.close();\n  } };\n}\nvoid Svc::run() {\n  struct L { void g(Other& conn_) {\n    conn_.close();\n  } };\n}\nvoid Svc::run2() {\n  struct L { Other conn_; void g() {\n    conn_.close();\n  } };\n}\nvoid Svc::run3() {\n  struct L : ext::Base { void g() {\n    conn_->fetchRows();\n  } };\n}\nvoid Svc::ok(Port* p) {\n  p->write();\n}\n",
+        ),
+    ]);
+    for (m, bad) in [
+        ("shadow()", "Port.close()"),
+        ("Svc.run()", "Store.close()"),
+        ("Svc.run2()", "Store.close()"),
+        ("Svc.run3()", "Store.fetchRows()"),
+    ] {
+        assert!(!has(&edges, m, "calls", bad), "{m} -> {bad}: {edges:?}");
+    }
+    // A call outside any local class still binds.
+    assert!(
+        has(&edges, "Svc.ok()", "calls", "Port.write()"),
+        "{edges:?}"
+    );
 }
