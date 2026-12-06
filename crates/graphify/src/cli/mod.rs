@@ -129,9 +129,8 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"ask" => main::cmd_ask(rest, stdout, stderr),
         b"explain" => main::cmd_explain(rest, stdout, stderr),
         b"path" => main::cmd_path(rest, stdout, stderr),
-        b"def" | b"callers" | b"callees" | b"chain" | b"importers" | b"tests" | b"outline" => {
-            lookup::cmd_lookup(cmd.as_encoded_bytes(), rest, stdout, stderr)
-        }
+        b"def" | b"callers" | b"callees" | b"chain" | b"importers" | b"tests" | b"outline"
+        | b"show" => lookup::cmd_lookup(cmd.as_encoded_bytes(), rest, stdout, stderr),
         b"god-nodes" => main::cmd_god_nodes(rest, stdout, stderr),
         b"extract" if rest.is_empty() => return must_arg(stderr, "extract <file>"),
         b"extract" => main::cmd_extract(rest, stdout, stderr),
@@ -194,6 +193,7 @@ usage:
   graphify importers FILE      files that import FILE or a module [--graph path]
   graphify tests NAME          test call sites of NAME [--graph path]
   graphify outline FILE        symbols of FILE by line [--graph path]
+  graphify show NAME           the full source body of a symbol [--graph path]
   graphify god-nodes           most-connected nodes [--top N --graph path --json]
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots
