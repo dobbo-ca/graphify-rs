@@ -21,6 +21,12 @@ source_file = "*.go"
 # allows any added node in these files.
 [[rule]]
 id = "D-071"
+
+# D-074: TS interface properties and the non-function properties of a type literal bound to a type
+# alias are nodes with a defines edge from the type (graphify-rs-a9n.14; beyond upstream). The node
+# rule cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.ts"
@@ -34,6 +40,15 @@ source_file = "*.ts"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.tsx"
@@ -47,6 +62,15 @@ source_file = "*.tsx"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.mts"
@@ -60,6 +84,15 @@ source_file = "*.mts"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.cts"
@@ -73,6 +106,15 @@ source_file = "*.cts"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.vue"
@@ -86,6 +128,15 @@ source_file = "*.vue"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.svelte"
@@ -99,6 +150,15 @@ source_file = "*.svelte"
 
 [[rule]]
 id = "D-071"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-074"
 op = "add"
 kind = "node"
 source_file = "*.astro"
@@ -108,4 +168,9 @@ id = "D-071"
 op = "add"
 kind = "edge"
 relation = "case_of"
+
+id = "D-074"
+op = "add"
+kind = "edge"
+relation = "defines"
 source_file = "*.astro"
