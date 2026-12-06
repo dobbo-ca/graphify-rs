@@ -1,2 +1,17 @@
 # graphdiff allowlist (format: README.md). One [[rule]] per recorded divergence (parity/DIVERGENCES.md).
 # Empty: graphify-rs must equal graphify-go v0.12.0 on node and edge sets.
+
+# D-030: a bare Go call binds only to a function of its own package, never to a method.
+[[rule]]
+id = "D-030"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.go"
+
+[[rule]]
+id = "D-030"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.go"
