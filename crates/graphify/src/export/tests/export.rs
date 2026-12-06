@@ -10,7 +10,7 @@ use gostd::json::{Value, unmarshal};
 use super::to_json_at;
 use crate::export::export::{JsonGraph, norm_label, to_json_link};
 use crate::export::{Error, check_shrink};
-use crate::model::{Confidence, Edge, Graph, Node, Relation, line};
+use crate::model::{Confidence, Edge, Graph, Node, Relation, line, rel};
 use crate::testutil::TempDir;
 
 /// A `code` node in `source_file`, label = id.
@@ -322,8 +322,8 @@ fn test_to_json() {
     let out = read_graph(&path);
 
     assert!(
-        !out.directed && !out.multigraph,
-        "node-link graph should be undirected/simple, got directed={} multigraph={}",
+        !out.directed && out.multigraph,
+        "node-link graph should be undirected/multigraph (D-116: fa<->a1 are parallel; Go export_test.go:275 expects false), got directed={} multigraph={}",
         out.directed,
         out.multigraph
     );
@@ -830,4 +830,40 @@ fn link_source_location_strips_flag_bits() {
     let links = out.links.unwrap_or_default();
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].source_location, line(12));
+}
+
+/// Upstream `test_to_json_declares_multigraph_when_original_links_have_parallel_edges` (D-116):
+/// a calls pair in opposite directions, and a second relation on one pair, are parallel in the
+/// undirected graph.json; distinct pairs are not.
+#[test]
+fn test_to_json_declares_multigraph_when_links_are_parallel() {
+    let edge = |s: &str, t: &str, r: &str| Edge {
+        source: s.to_string(),
+        target: t.to_string(),
+        relation: rel(r),
+        confidence: Confidence::EXTRACTED,
+        ..Edge::default()
+    };
+    let cases = [
+        (vec![edge("a", "b", "calls"), edge("b", "a", "calls")], true),
+        (
+            vec![edge("a", "b", "calls"), edge("a", "b", "references")],
+            true,
+        ),
+        (
+            vec![edge("a", "b", "calls"), edge("b", "c", "calls")],
+            false,
+        ),
+        (vec![], false),
+    ];
+    for (edges, want) in cases {
+        let mut g = graph_with(&[&node("a", "a.py"), &node("b", "a.py"), &node("c", "a.py")]);
+        for e in edges {
+            g.add_edge(e);
+        }
+        let dir = TempDir::new();
+        let path = dir.join("graph.json");
+        to_json_at(&g, &BTreeMap::new(), &path, "c1", false).expect("ToJSON");
+        assert_eq!(read_graph(&path).multigraph, want);
+    }
 }
