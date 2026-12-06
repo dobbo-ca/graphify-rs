@@ -1903,6 +1903,27 @@ fn resolve_markdown(
             if bare && MD_BUILTIN_GLOBALS.contains(&m.target.as_str()) {
                 id.clear();
             }
+            // D-092: `Type::member` where `Type` is a corpus type binds only a member owned by it,
+            // never a free function or another type's def that merely shares the file.
+            if let Some(d) = defs.get(id.as_str()) {
+                let segs = MD_CODE_SEP.split(&m.target, -1);
+                // The owner comes from the `owner` map (method id -> container id): `Def.owner`
+                // is empty for most extractors. The container is a def (its name) or `dir\0Type`.
+                let o = text(owner, &id);
+                let owner_name = defs.get(o).map_or_else(
+                    || o.split_once('\0').map_or("", |(_, ty)| ty),
+                    |t| t.name.as_str(),
+                );
+                if let [.., q, _] = segs.as_slice()
+                    && *q != owner_name
+                    && *q != d.owner
+                    && defs.values().any(|t| {
+                        t.name == *q && !value.contains(&t.id) && !funcs.contains(t.id.as_str())
+                    })
+                {
+                    id.clear();
+                }
+            }
             let gated = bare && funcs.contains(id.as_str());
             if !id.is_empty() && !gated {
                 cited_ids.insert(id.clone());
