@@ -477,6 +477,12 @@ impl Ex<'_> {
             }
             let mid = self.cs_member(&type_id, &name, &mname, &format!("{mname}()"), m);
             self.decls[di].methods.push(mname.clone());
+            let mtps = cs_type_params(m, &tps, src);
+            // D-102: `static R M(this X x, ...)` extends X; the `@id/X` code tells the resolver.
+            if let Some(x) = cs_this_type(m, &mtps, src) {
+                let entry = self.decls[di].entry;
+                self.b.res.cs_types[entry].push_str(&format!(" @{mid}/{x}"));
+            }
             // Register under the bare method name so `x.Method()` call sites resolve.
             self.b.res.defs.push(Def {
                 id: mid.clone(),
@@ -485,7 +491,6 @@ impl Ex<'_> {
                 ..Def::default()
             });
             cs_signature(&mut self.b, &mid, m, &skip, src);
-            let mtps = cs_type_params(m, &tps, src);
             self.cs_calls(m, &mid, &fields, &mtps);
         }
     }
@@ -1646,6 +1651,17 @@ fn cs_type_args(b: &mut Builder, id: &str, t: Node<'_>, skip: &HashSet<String>, 
     }
 }
 
+/// D-102: the name of the type an extension method `m` extends: the type of its first parameter
+/// when that has `this` (a type parameter extends nothing nameable).
+fn cs_this_type(m: Node<'_>, tps: &HashSet<String>, src: &[u8]) -> Option<String> {
+    let p = named(m.child_by_field_name("parameters")?).find(|p| p.kind() == "parameter")?;
+    if !kids(p).any(|k| node_text(k, src) == "this") {
+        return None;
+    }
+    let (tail, _, _) = cs_read_type_name(p.child_by_field_name("type"), src);
+    (!tail.is_empty() && !tps.contains(&tail)).then_some(tail)
+}
+
 /// Go `csParams`: the type of each parameter of the parameter_list `ps`.
 fn cs_params(b: &mut Builder, id: &str, ps: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
     for p in named(ps) {
@@ -2102,3 +2118,7 @@ mod upstream_csharp_extension_tests;
 #[cfg(test)]
 #[path = "tests/csharp_preproc_bodies.rs"]
 mod csharp_preproc_bodies_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_ext_methods.rs"]
+mod csharp_ext_methods_tests;
