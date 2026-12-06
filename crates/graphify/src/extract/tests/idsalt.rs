@@ -286,3 +286,28 @@ fn test_symbol_that_takes_a_heading_id_is_salted() {
         .map(|n| n.id.as_str());
     assert_eq!(heading, Some("pkg_test_x_py_f"));
 }
+
+fn id_of<'a>(ext: &'a Extraction, label: &str) -> &'a str {
+    &ext.nodes.iter().find(|n| n.label == label).unwrap().id
+}
+
+#[test]
+fn test_unique_public_spelling_keeps_the_plain_id_whatever_the_order() {
+    // graphify-rs-0gc.110: redis `_sdsnewlen` (sds.c:98) comes before `sdsnewlen`.
+    let c = run(&[(
+        "sds.c",
+        "static int _sdsnewlen(void) { return 1; }\nint sdsnewlen(void) { return _sdsnewlen(); }\n",
+    )]);
+    assert_unique_ids(&c);
+    assert_eq!(id_of(&c, "sdsnewlen()"), "sds_c_sdsnewlen");
+    assert_ne!(id_of(&c, "_sdsnewlen()"), "sds_c_sdsnewlen");
+    assert!(has_edge(&c, "sdsnewlen()", "calls", "_sdsnewlen()"));
+    let py = run(&[("a.py", "def _x():\n    pass\n\ndef x():\n    pass\n")]);
+    assert_eq!(id_of(&py, "x()"), "a_py_x");
+    // Go: the single exported spelling.
+    let go = run(&[("a.go", "package a\n\nfunc run() {}\n\nfunc Run() {}\n")]);
+    assert_eq!(id_of(&go, "Run()"), "a_go_run");
+    // No unique public spelling: the first declared keeps it.
+    let both = run(&[("b.py", "def _x():\n    pass\n\ndef __x():\n    pass\n")]);
+    assert_eq!(id_of(&both, "_x()"), "b_py_x");
+}

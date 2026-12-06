@@ -73,3 +73,75 @@ fn rename(r: &mut Result, old: &str, new: &str) {
         fix(&mut m.file_id);
     }
 }
+
+/// D-040 pre-scan: the spelling that takes each plain id of the file being extracted. The
+/// extractor runs once to record every claim, then again with the winners known.
+#[derive(Default)]
+struct Scan {
+    record: Option<Vec<(String, String)>>,
+    prefer: HashMap<String, String>,
+}
+
+thread_local! {
+    static SCAN: std::cell::RefCell<Scan> = std::cell::RefCell::new(Scan::default());
+}
+
+/// [`Builder::claim`](super::builder::Builder::claim) tells the first pass what it claimed.
+pub(crate) fn note(plain: &str, raw: &str) {
+    SCAN.with(|s| {
+        if let Some(r) = s.borrow_mut().record.as_mut() {
+            r.push((plain.to_string(), raw.to_string()));
+        }
+    });
+}
+
+/// The spelling the scan chose for `plain`, if it chose one.
+pub(crate) fn preferred(plain: &str) -> Option<String> {
+    SCAN.with(|s| s.borrow().prefer.get(plain).cloned())
+}
+
+/// Upstream `_python_underscore_salted_nid` / go.py:283: of the spellings that share a plain
+/// id, the single one without a leading underscore (Go: the single exported one) keeps it,
+/// whatever the declaration order; with none or several, the first declared keeps it.
+pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Result> {
+    SCAN.with(|s| *s.borrow_mut() = Scan::default());
+    SCAN.with(|s| s.borrow_mut().record = Some(Vec::new()));
+    let first = run();
+    let recorded = SCAN
+        .with(|s| s.borrow_mut().record.take())
+        .unwrap_or_default();
+    let go = rel.ends_with(".go");
+    let mut spellings: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (plain, raw) in &recorded {
+        let v = spellings.entry(plain).or_default();
+        if !v.contains(&raw.as_str()) {
+            v.push(raw);
+        }
+    }
+    let prefer: HashMap<String, String> = spellings
+        .into_iter()
+        .filter(|(_, v)| v.len() > 1)
+        .filter_map(|(plain, v)| {
+            let public = |raw: &&str| {
+                let name = raw.rsplit('\0').next().unwrap_or(*raw);
+                if go {
+                    name.chars().next().is_some_and(gostd::unicode::is_upper)
+                } else {
+                    !name.starts_with('_')
+                }
+            };
+            let mut it = v.iter().copied().filter(|raw| public(raw));
+            match (it.next(), it.next()) {
+                (Some(one), None) => Some((plain.to_string(), one.to_string())),
+                _ => None,
+            }
+        })
+        .collect();
+    if prefer.is_empty() {
+        return first;
+    }
+    SCAN.with(|s| s.borrow_mut().prefer = prefer);
+    let second = run();
+    SCAN.with(|s| *s.borrow_mut() = Scan::default());
+    second
+}

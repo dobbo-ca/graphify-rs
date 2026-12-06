@@ -425,7 +425,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use gositter_grammars::{javascript, tsx, typescript};
-    match ext.as_str() {
+    super::idsalt::two_pass(rel, || match ext.as_str() {
         ".go" => super::golang::extract_go(rel, src),
         ".js" | ".jsx" | ".mjs" | ".cjs" => {
             super::javascript::extract_js_file(rel, src, javascript::language())
@@ -458,7 +458,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),
-    }
+    })
 }
 
 /// Go `cppHeaderMarkers`: tokens no plain C header contains.
