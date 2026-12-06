@@ -476,7 +476,7 @@ pub fn check_shrink(
     if force {
         return Ok(());
     }
-    read_guard(path).check(g, skipped, root)
+    read_guard(path).check(g, skipped, root, &[])
 }
 
 /// Go `ShrinkGuard` (`export.go:347`): the old graph.json read while the new graph is built.
@@ -488,7 +488,17 @@ pub struct ShrinkGuard {
 
 impl ShrinkGuard {
     /// Go `ShrinkGuard.Check` (`export.go:365`).
-    pub fn check(&self, g: &Graph, skipped: &BTreeSet<String>, root: &str) -> Result<(), Error> {
+    ///
+    /// `excluded` is what the walk pruned or ignored (D-122): a path, or a directory ending in
+    /// `/`, relative to the root. A lost node from a file under one of them was excluded on
+    /// purpose, so it may go without `--force`.
+    pub fn check(
+        &self,
+        g: &Graph,
+        skipped: &BTreeSet<String>,
+        root: &str,
+        excluded: &[&[String]],
+    ) -> Result<(), Error> {
         // An absent, unreadable or empty file has no nodes to lose.
         let (path, existing) = (&self.path, &self.nodes);
         if let Some(err) = &self.err {
@@ -535,7 +545,10 @@ impl ShrinkGuard {
             // source, so a still-present directory must not block the shrink: mirrors upstream
             // skipping nodes with no file extractor.
             let on_disk = gostd::filepath::join(&[root, n.source_file.as_str()]);
-            if fs::metadata(on_disk).is_ok_and(|m| m.is_file()) {
+            let walk_excluded = excluded.iter().flat_map(|l| l.iter()).any(|e| {
+                *e == n.source_file || (e.ends_with('/') && n.source_file.starts_with(e.as_str()))
+            });
+            if !walk_excluded && fs::metadata(on_disk).is_ok_and(|m| m.is_file()) {
                 // Source still on disk but absent from the corpus: excluded by a new ignore
                 // rule, not deleted. Fail closed so its nodes are not evicted.
                 return Err(Error::GraphShrink(format!(
