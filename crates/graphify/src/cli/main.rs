@@ -1541,10 +1541,13 @@ pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
         .collect()
 }
 
-/// Whether an `affected` argument names a file: a corpus `source_file` or a file on disk.
+/// Whether an `affected` argument names a file: a corpus `source_file`, a file on disk, or a path
+/// (has `/` or `\`, no `:`), so a deleted file is skipped as in Go, not looked up as a symbol.
 fn is_file_seed(g: &query::Graph, a: &str) -> bool {
     let a = a.strip_prefix("./").unwrap_or(a);
-    Path::new(a).exists() || g.nodes.iter().any(|n| n.source_file == a)
+    Path::new(a).exists()
+        || g.nodes.iter().any(|n| n.source_file == a)
+        || (a.contains(['/', '\\']) && !a.contains(':'))
 }
 
 /// Go `cmdAffected`:`affected [file...|-] [--depth N] [--relation R]`.

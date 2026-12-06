@@ -414,6 +414,13 @@ fn affected_file_seed_unchanged() {
 }
 
 #[test]
+fn affected_deleted_file_is_skipped_not_a_symbol() {
+    let r = go(&fixture(), &["affected", "src/b.ts", "src/gone.ts"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("run()"), "{}", r.stdout);
+}
+
+#[test]
 fn affected_ambiguous_exits_3() {
     let r = go(&fixture(), &["affected", ".nonce()"]);
     assert_eq!(r.code, Some(3));
