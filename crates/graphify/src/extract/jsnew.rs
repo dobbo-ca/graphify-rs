@@ -18,9 +18,16 @@ type Span = (u32, u32);
 
 #[derive(Default)]
 pub(super) struct JsNews {
+    /// The span of the file's own scope.
+    root: Span,
     scopes: HashMap<Span, HashMap<String, String>>,
     /// Names assigned after their declaration (`x = ...`, `x++`, `for (x of ...)`).
     assigned: HashSet<String>,
+    /// Per function (or the file): the names of function declarations in blocks nested in it,
+    /// at any depth but not inside another function.
+    nested_fns: HashMap<Span, HashSet<String>>,
+    /// Every function declaration by name, at any depth: the start byte of each.
+    fn_decls: HashMap<String, Vec<u32>>,
 }
 
 fn is_function(kind: &str) -> bool {
@@ -73,9 +80,49 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 
 impl JsNews {
     pub(super) fn build(root: Node<'_>, src: &[u8]) -> JsNews {
-        let mut t = JsNews::default();
+        let mut t = JsNews {
+            root: span(root),
+            ..JsNews::default()
+        };
         t.visit(root, span(root), span(root), src);
         t
+    }
+
+    /// Binds the functions a block or the file declares directly in it, before its statements
+    /// are visited, so an alias before a declaration sees it.
+    fn hoist_functions(&mut self, n: Node<'_>, scope: Span, src: &[u8]) {
+        for i in 0..n.named_child_count() {
+            if let Some(c) = n.named_child(i) {
+                self.hoist_statement(c, scope, src);
+            }
+        }
+    }
+
+    /// Binds a function declaration `c` is, or holds under a statement that opens no scope of
+    /// its own (`export`, a `switch` case, a label, an unbraced `if` body).
+    fn hoist_statement(&mut self, c: Node<'_>, scope: Span, src: &[u8]) {
+        match c.kind() {
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(nm) = c.child_by_field_name("name") {
+                    let nm = node_text(nm, src).into_owned();
+                    bind_type(self.scopes.entry(scope).or_default(), &nm, "!fn");
+                }
+            }
+            "export_statement" => {
+                if let Some(d) = c.child_by_field_name("declaration") {
+                    self.hoist_statement(d, scope, src);
+                }
+            }
+            "switch_case" | "switch_default" | "labeled_statement" | "if_statement"
+            | "else_clause" => {
+                for i in 0..c.named_child_count() {
+                    if let Some(x) = c.named_child(i) {
+                        self.hoist_statement(x, scope, src);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn clear(&mut self, scope: Span, name: &str) {
@@ -86,6 +133,7 @@ impl JsNews {
     fn visit(&mut self, n: Node<'_>, mut scope: Span, mut func: Span, src: &[u8]) {
         let kind = n.kind();
         let outer = scope;
+        let outer_func = func;
         if is_function(kind) && kind != "program" {
             scope = span(n);
             func = scope;
@@ -104,6 +152,10 @@ impl JsNews {
             if kind == "class_static_block" {
                 func = scope;
             }
+        }
+        // Function declarations are hoisted to the top of their block.
+        if is_block(kind) || kind == "program" {
+            self.hoist_functions(n, scope, src);
         }
         // A function or class expression's own name is bound inside it.
         if matches!(kind, "function_expression" | "generator_function" | "class")
@@ -185,7 +237,26 @@ impl JsNews {
                     .filter(|c| matches!(c.kind(), "identifier" | "type_identifier"));
                 if let Some(nm) = nm {
                     let nm = node_text(nm, src).into_owned();
-                    self.clear(outer, &nm);
+                    // Only a function declaration is a function: a class, enum, namespace or
+                    // import alias is not.
+                    let typ = if matches!(
+                        kind,
+                        "function_declaration" | "generator_function_declaration"
+                    ) {
+                        "!fn"
+                    } else {
+                        ""
+                    };
+                    bind_type(self.scopes.entry(outer).or_default(), &nm, typ);
+                    if typ == "!fn" {
+                        self.fn_decls
+                            .entry(nm.clone())
+                            .or_default()
+                            .push(n.start_byte());
+                    }
+                    if typ == "!fn" && outer != outer_func {
+                        self.nested_fns.entry(outer_func).or_default().insert(nm);
+                    }
                 }
             }
             _ => {}
@@ -217,13 +288,40 @@ impl JsNews {
             .filter(|c| c.kind() == "identifier")
             .map(|c| node_text(c, src).into_owned())
             .unwrap_or_default();
+        // "!fn" marks a function value; "=name@end" an alias of `name`, valid after `end`, with
+        // a chain followed to its root where it is declared.
+        let typ = if !typ.is_empty() {
+            typ
+        } else if value.is_some_and(|v| {
+            matches!(
+                v.kind(),
+                "arrow_function" | "function_expression" | "function" | "generator_function"
+            )
+        }) {
+            "!fn".to_string()
+        } else if let Some(v) = value.filter(|v| v.kind() == "identifier") {
+            let v = node_text(v, src).into_owned();
+            match self.lookup(n, &v).and_then(|t| t.strip_prefix('=')) {
+                // A chain keeps the root where its alias was declared.
+                Some(r) => {
+                    let root = r.rsplit_once('@').map_or(v.as_str(), |(t, _)| t);
+                    format!("={}@{}", root, n.end_byte())
+                }
+                // A value bound by a function or block around this declaration is not the
+                // module-level function of that name (a `var` hoists out of its block).
+                None if self.shadows(n, &v) => String::new(),
+                None => format!("={}@{}", v, n.end_byte()),
+            }
+        } else {
+            String::new()
+        };
         let nm = node_text(nm, src).into_owned();
         bind_type(self.scopes.entry(at).or_default(), &nm, &typ);
     }
 
-    /// The class `name` holds at `call`, or `None` when the innermost scope that binds it does
-    /// not bind it to exactly one class.
-    pub(super) fn type_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
+    /// What `name` holds at `call`: the innermost scope that binds it decides; `None` when that
+    /// binding is not one value.
+    fn lookup(&self, call: Node<'_>, name: &str) -> Option<&str> {
         if self.assigned.contains(name) {
             return None;
         }
@@ -237,6 +335,55 @@ impl JsNews {
             p = x.parent();
         }
         None
+    }
+
+    /// The class `name` holds at `call`, or `None` when the innermost scope that binds it does
+    /// not bind it to exactly one class.
+    pub(super) fn type_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
+        self.lookup(call, name)
+            .filter(|t| !t.starts_with('=') && *t != "!fn")
+    }
+
+    /// The function `name` aliases at `call` (`const h = helper`; a chain was followed to its
+    /// root where it is declared): the alias must be declared before the call, and the target
+    /// must be no local of a function or block around the call (a parameter, a local value or a
+    /// nested function) and, when the file declares it at module level, a function. Upstream's
+    /// `ts_local_alias_at` (`engine.py:9592-9618`) takes a module-level function declared
+    /// before the call.
+    pub(super) fn alias_of(&self, call: Node<'_>, name: &str) -> Option<String> {
+        let rest = self.lookup(call, name)?.strip_prefix('=')?;
+        let (target, end) = rest.rsplit_once('@')?;
+        let module_kind = self.scopes.get(&self.root).and_then(|m| m.get(target));
+        let ok = end.parse::<u32>().ok()? <= call.start_byte()
+            && !self.assigned.contains(target)
+            && !self.shadows(call, target)
+            && !self.nested_declares(call, target)
+            && module_kind.is_none_or(|t| t == "!fn");
+        ok.then(|| target.to_string())
+    }
+
+    /// Whether a function around `call` (or the file) declares a function `name` in a nested
+    /// block: which function a bare `name` is then depends on the block, so it is not one.
+    fn nested_declares(&self, call: Node<'_>, name: &str) -> bool {
+        // The outermost function around the call: any declaration of `name` inside it, at any
+        // depth (block, arrow, function expression, method), makes `name` ambiguous.
+        let mut outer = None;
+        let mut p = call.parent();
+        while let Some(x) = p {
+            if is_function(x.kind()) && x.kind() != "program" {
+                outer = Some(x);
+            }
+            p = x.parent();
+        }
+        if let Some(f) = outer {
+            return self
+                .fn_decls
+                .get(name)
+                .is_some_and(|v| v.iter().any(|&s| s > f.start_byte() && s < f.end_byte()));
+        }
+        self.nested_fns
+            .get(&self.root)
+            .is_some_and(|s| s.contains(name))
     }
 
     /// Whether a function or block around `call` binds `name` itself (a parameter, a local, a

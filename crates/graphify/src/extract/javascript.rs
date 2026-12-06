@@ -1982,7 +1982,11 @@ impl Js {
         }
         match f.kind() {
             "identifier" => {
-                let name = node_text(f, src).into_owned();
+                let mut name = node_text(f, src).into_owned();
+                // `const h = helper; h()` calls helper.
+                if !is_new && let Some(a) = self.js_news.alias_of(c, &name) {
+                    name = a;
+                }
                 // new binds in the resolver
                 let mut s = caller_id.clone();
                 while !s.is_empty() && !is_new {
