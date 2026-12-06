@@ -17,7 +17,7 @@ use gostd::strings::{equal_fold, to_lower};
 
 use super::cpp_resolve::CppTypes;
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
-use super::dispatch::resolve_c_sharp_dispatch;
+use super::dispatch::{resolve_c_sharp_dispatch, resolve_jvm_dispatch};
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
 use super::java::resolve_java_chains;
 use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
@@ -952,7 +952,9 @@ pub fn resolve_parts(
 
     // C# interface dispatch: join a single-implementer interface's method to the implementing
     // method so directed walks do not stop at the interface.
-    let dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
+    let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
+    // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
+    dispatch.extend(resolve_jvm_dispatch(&nodes, &edges));
     edges.push(dispatch);
     (nodes, edges)
 }
@@ -1551,6 +1553,37 @@ impl Binder<'_, '_> {
                         };
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Owned(keep(&all, free));
+                    }
+                    if c.recv.is_empty()
+                        && matches!(path::ext(&r.file), ".java" | ".kt" | ".kts")
+                        && let Some(chain) =
+                            open_jvm_chain(text(owner, &c.caller_id), self.supers, self.open_super)
+                    {
+                        // graphify-rs-0gc.25 (D-106): a bare call in a class with a base outside
+                        // the corpus may name a method of that base: it binds only to a free
+                        // function, a member of the class or its in-corpus bases, or a member the
+                        // file imports by name.
+                        let named = |id: &str| {
+                            let f = text(id_file, id);
+                            r.imps.iter().any(|im| {
+                                im.spec
+                                    .strip_suffix(c.callee.as_str())
+                                    .and_then(|p| p.strip_suffix('.'))
+                                    .is_some_and(|p| {
+                                        let last = p.rsplit('.').next().unwrap_or("");
+                                        last == stem_name(f) || last == path::base(&path::dir(f))
+                                    })
+                            })
+                        };
+                        let ok = |id: &str| {
+                            let o = text(owner, id);
+                            o.is_empty()
+                                || chain.contains(o)
+                                || imported.has(&r.file, text(id_file, id))
+                                || named(id)
+                        };
+                        here = Cow::Owned(keep(&here, ok));
+                        all = Cow::Owned(keep(&all, ok));
                     }
                     if is_new {
                         all = Cow::Borrowed(ids(self.new_ids, &c.callee));
@@ -2371,6 +2404,38 @@ pub(crate) fn self_target(
         depth += 1;
     }
     String::new()
+}
+
+/// graphify-rs-0gc.25: the class `cls` and every base reached over resolved inherits and
+/// implements edges, when one of them has a base outside the corpus; `None` when none has.
+fn open_jvm_chain<'a>(
+    cls: &'a str,
+    supers: &'a HashMap<String, Vec<String>>,
+    open_super: &HashSet<String>,
+) -> Option<HashSet<&'a str>> {
+    if cls.is_empty() {
+        return None;
+    }
+    let mut seen: HashSet<&str> = HashSet::from([cls]);
+    let mut level = vec![cls];
+    let mut open = false;
+    // Bounded so a cyclic inherits chain can't hang.
+    for _ in 0..16 {
+        let mut next = Vec::new();
+        for c in &level {
+            open |= open_super.contains(*c);
+            for p in ids(supers, c) {
+                if seen.insert(p) {
+                    next.push(p.as_str());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    open.then_some(seen)
 }
 
 /// Go `keep` (`resolve.go:1309`): the ids `pred` holds for, in order.

@@ -28,14 +28,28 @@ use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    // Both ends of every edge made here are C# nodes.
-    if !nodes.iter().flatten().any(|n| is_c_sharp_node(Some(n))) {
+    resolve_dispatch(nodes, edges, &[".cs"])
+}
+
+/// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
+/// each language on its own: an `implements` edge is resolved by name, so a Java type and a
+/// Kotlin namesake are a collision.
+pub(crate) fn resolve_jvm_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
+    let mut made = resolve_dispatch(nodes, edges, &[".java"]);
+    made.extend(resolve_dispatch(nodes, edges, &[".kt", ".kts"]));
+    made
+}
+
+fn resolve_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>], sfx: &[&str]) -> Vec<Edge> {
+    let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
+    // Both ends of every edge made here are nodes of one language.
+    if !nodes.iter().flatten().any(|n| in_lang(Some(n))) {
         return Vec::new();
     }
     // The last node of an id, kept only when it is a C# one: every use below asks for that.
     let mut node: HashMap<&str, &Node> = HashMap::new();
     for n in nodes.iter().flatten() {
-        if is_c_sharp_node(Some(n)) {
+        if in_lang(Some(n)) {
             node.insert(&n.id, n);
         } else if !node.is_empty() {
             node.remove(n.id.as_str());
@@ -78,9 +92,7 @@ pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>])
         };
         // Both ends must be C# declarations: `implements` is resolved by name, so a
         // cross-language pair is a name collision, not an implementation.
-        if !is_c_sharp_node(node.get(iface_id).copied())
-            || !is_c_sharp_node(node.get(impl_id).copied())
-        {
+        if !in_lang(node.get(iface_id).copied()) || !in_lang(node.get(impl_id).copied()) {
             continue;
         }
         let Some(declared_by_name) = methods.get(iface_id) else {
@@ -109,9 +121,9 @@ pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>])
     made
 }
 
-/// Go `isCSharpNode`.
-fn is_c_sharp_node(n: Option<&Node>) -> bool {
-    n.is_some_and(|n| n.source_file.ends_with(".cs"))
+/// Go `isCSharpNode`, for any suffixes.
+fn is_lang_node(n: Option<&Node>, sfx: &[&str]) -> bool {
+    n.is_some_and(|n| sfx.iter().any(|s| n.source_file.ends_with(s)))
 }
 
 /// Go `bareMethodName`: a method node's own name: `Report.Build()` -> `Build`. Case is kept: C#

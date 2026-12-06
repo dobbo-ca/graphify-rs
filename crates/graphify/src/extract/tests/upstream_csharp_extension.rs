@@ -853,7 +853,7 @@ fn test_interface_hierarchy_is_not_walked_transitively() {
 
 // Also parses the Java grammar.
 #[test]
-fn test_java_interface_and_implementation_are_untouched() {
+fn test_java_interface_and_implementation_get_the_jvm_dispatch_edge() {
     let ext = run(&[
         (
             "IReport.java",
@@ -864,7 +864,9 @@ fn test_java_interface_and_implementation_are_untouched() {
             "public class Report implements IReport { public void build() { } }\n",
         ),
     ]);
-    assert!(dispatch_pairs(&ext).is_empty());
+    // the C# pass leaves Java alone; the JVM pass (P3 B25 / D-105) links it by itself
+    let want = BTreeSet::from([("IReport.build()".to_string(), "Report.build()".to_string())]);
+    assert_eq!(dispatch_pairs(&ext), want);
 }
 
 /// C# is case sensitive: an implementation must spell the member exactly, so `build` does not
@@ -896,7 +898,7 @@ fn test_a_non_csharp_implementer_is_not_dispatched_to() {
 
 // Also parses the Java grammar.
 #[test]
-fn test_mixed_corpus_links_only_the_csharp_pair() {
+fn test_mixed_corpus_links_the_csharp_pair_and_the_jvm_pair() {
     let ext = run(&[
         ("IReport.cs", "public interface IReport { void Build(); }\n"),
         (
@@ -922,6 +924,9 @@ fn test_mixed_corpus_links_only_the_csharp_pair() {
         .filter(|e| e.relation.as_str() == "dispatches_to")
         .map(|e| (file_of(&e.source), file_of(&e.target)))
         .collect();
-    let want = BTreeSet::from([("IReport.cs".to_string(), "Report.cs".to_string())]);
+    let want = BTreeSet::from([
+        ("IJob.java".to_string(), "Job.java".to_string()),
+        ("IReport.cs".to_string(), "Report.cs".to_string()),
+    ]);
     assert_eq!(linked, want);
 }

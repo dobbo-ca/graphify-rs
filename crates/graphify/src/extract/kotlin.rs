@@ -3,7 +3,7 @@
 //! are both `class_declaration` nodes; objects are `object_declaration`. Methods nested in a type
 //! body are scoped under the type.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use gositter::Node;
@@ -50,7 +50,7 @@ impl Builder {
         let id = self.id(&[&name]);
         self.def(&id, &name, &format!("{name}()"), line(n));
         self.kt_signature(&id, n, &HashSet::new(), src);
-        self.kt_calls(kt_body(n), &id, src);
+        self.kt_calls(n, &id, src);
     }
 
     /// Go `ktType` records a class/interface/enum/object and the methods declared in its body.
@@ -134,7 +134,7 @@ impl Builder {
             ..Def::default()
         });
         self.kt_signature(&mid, m, skip, src);
-        self.kt_calls(kt_body(m), &mid, src);
+        self.kt_calls(m, &mid, src);
     }
 
     /// Go `ktEnumEntry` records an enum entry as a `case_of` the enum type; an entry's anonymous
@@ -183,10 +183,12 @@ impl Builder {
 
     /// Go `ktCalls` walks a function body and records each call site: `f()` by the identifier,
     /// `x.f()` by the trailing member name with its receiver.
-    fn kt_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+    fn kt_calls(&mut self, fun: Node<'_>, caller_id: &str, src: &[u8]) {
         let mask = *KT_CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_kotlin");
+        let body = kt_body(fun);
+        let declared = kt_declared_types(fun, body, src);
         walk_kinds(body, mask, |c| {
             let Some(callee) = c.child(0) else {
                 return true;
@@ -195,7 +197,12 @@ impl Builder {
                 "identifier" => self.call(caller_id, &node_text(callee, src), line(c)),
                 "navigation_expression" => {
                     if let Some(nm) = kt_nav_name(callee) {
-                        let recv = recv_text(Some(callee), Some(nm), src);
+                        let mut recv = recv_text(Some(callee), Some(nm), src);
+                        // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
+                        // that type.
+                        if let Some(t) = declared.get(&recv).filter(|t| !t.is_empty()) {
+                            recv.clone_from(t);
+                        }
                         self.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                     }
                 }
@@ -445,6 +452,110 @@ impl Builder {
         }
         self.kt_annotations(id, fun, false, src);
     }
+}
+
+/// graphify-rs-0gc.91 (D-105): the declared type of each name a function sees: its locals, then
+/// its parameters, then the properties of the types around it. A name declared twice with
+/// different types at one level has none.
+fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashMap<String, String> {
+    fn put(m: &mut HashMap<String, String>, d: Node<'_>, t: Option<Node<'_>>, src: &[u8]) {
+        let (name, ty) = (
+            kt_entry_name(d, src),
+            t.map(|t| kt_type_name(t, src)).unwrap_or_default(),
+        );
+        if name.is_empty() || ty.is_empty() || KT_BUILTIN.contains(ty.as_str()) {
+            return;
+        }
+        let clash = m.get(&name).is_some_and(|o| *o != ty);
+        m.insert(name, if clash { String::new() } else { ty });
+    }
+    fn locals(n: Node<'_>, m: &mut HashMap<String, String>, src: &[u8]) {
+        for i in 0..n.named_child_count() {
+            let Some(c) = n.named_child(i) else { continue };
+            if c.kind() == "property_declaration"
+                && let Some(v) = kt_first(c, "variable_declaration")
+            {
+                put(m, v, kt_type_of(v), src);
+            }
+            locals(c, m, src);
+        }
+    }
+    let mut out: HashMap<String, String> = HashMap::new();
+    // Outermost first: an inner declaration overrides.
+    let mut p = fun.parent();
+    let mut owners = Vec::new();
+    while let Some(x) = p {
+        if x.kind() == "class_declaration" || x.kind() == "object_declaration" {
+            owners.push(x);
+        }
+        p = x.parent();
+    }
+    for t in owners.into_iter().rev() {
+        let mut level = HashMap::new();
+        if let Some(list) =
+            kt_first(t, "primary_constructor").and_then(|pc| kt_first(pc, "class_parameters"))
+        {
+            for i in 0..list.named_child_count() {
+                if let Some(p) = list.named_child(i)
+                    && p.kind() == "class_parameter"
+                    && (0..p.child_count()).any(|j| {
+                        p.child(j)
+                            .is_some_and(|c| c.kind() == "val" || c.kind() == "var")
+                    })
+                {
+                    put(&mut level, p, kt_type_of(p), src);
+                }
+            }
+        }
+        for i in 0..t.named_child_count() {
+            let Some(cb) = t.named_child(i) else { continue };
+            if cb.kind() != "class_body" {
+                continue;
+            }
+            for j in 0..cb.named_child_count() {
+                if let Some(p) = cb.named_child(j)
+                    && p.kind() == "property_declaration"
+                    && let Some(v) = kt_first(p, "variable_declaration")
+                {
+                    put(&mut level, v, kt_type_of(v), src);
+                }
+            }
+        }
+        out.extend(level);
+    }
+    let mut level = HashMap::new();
+    for i in 0..fun.child_count() {
+        let Some(c) = fun.child(i) else { continue };
+        if c.kind() != "function_value_parameters" {
+            continue;
+        }
+        for j in 0..c.named_child_count() {
+            if let Some(p) = c.named_child(j)
+                && p.kind() == "parameter"
+            {
+                put(&mut level, p, kt_type_of(p), src);
+            }
+        }
+    }
+    out.extend(level);
+    let mut level = HashMap::new();
+    if let Some(b) = body {
+        locals(b, &mut level, src);
+    }
+    out.extend(level);
+    out
+}
+
+/// graphify-rs-0gc.91: the name of the type `t` stands for (`Foo?` and `a.Foo<B>` are `Foo`).
+fn kt_type_name(t: Node<'_>, src: &[u8]) -> String {
+    if t.kind() == "user_type" {
+        return kt_user_type(t, src);
+    }
+    (0..t.named_child_count())
+        .filter_map(|i| t.named_child(i))
+        .find(|c| matches!(c.kind(), "user_type" | "nullable_type" | "type_reference"))
+        .map(|c| kt_type_name(c, src))
+        .unwrap_or_default()
 }
 
 /// Go `ktEntryName`: an enum entry's first identifier child.
