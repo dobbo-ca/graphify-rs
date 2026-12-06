@@ -214,16 +214,36 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
-/// Whether `pat` (a pattern, or a parameter list) binds `name`.
-fn rust_pat_binds(pat: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
-    let mut found = false;
-    walk(pat, |p| {
-        if p.kind() == "identifier" && node_text(p, src) == name {
-            found = true;
+/// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
+/// `Some(x)` or `S { .. }` pattern name no binding.
+fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
+    let Some(n) = n else { return false };
+    match n.kind() {
+        "identifier" => node_text(n, src) == name,
+        "scoped_identifier"
+        | "scoped_type_identifier"
+        | "generic_type"
+        | "type_identifier"
+        | "primitive_type" => false,
+        _ => {
+            let ty = n.child_by_field_name("type");
+            (0..n.child_count())
+                .filter_map(|i| n.child(i))
+                .filter(|c| !ty.is_some_and(|t| same(t, *c)))
+                .any(|c| rust_pat_binds(Some(c), name, src))
         }
-        !found
-    });
-    found
+    }
+}
+
+/// Whether a parameter list binds `name`: the pattern of each parameter, never its type.
+fn rust_params_bind(ps: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
+    let Some(ps) = ps else { return false };
+    (0..ps.child_count())
+        .filter_map(|i| ps.child(i))
+        .any(|p| match p.kind() {
+            "parameter" => rust_pat_binds(p.child_by_field_name("pattern"), name, src),
+            _ => rust_pat_binds(Some(p), name, src),
+        })
 }
 
 /// Whether the call `c` sits in the scope of a binding of `name`: a parameter of the function or
@@ -238,9 +258,11 @@ fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
     while let Some(a) = prev.parent() {
         let hit = match a.kind() {
             "function_item" => {
-                return rust_pat_binds(a.child_by_field_name("parameters"), name, src);
+                return rust_params_bind(a.child_by_field_name("parameters"), name, src);
             }
-            "closure_expression" => rust_pat_binds(a.child_by_field_name("parameters"), name, src),
+            "closure_expression" => {
+                rust_params_bind(a.child_by_field_name("parameters"), name, src)
+            }
             "block" => (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
                 s.end_byte() <= prev.start_byte()
                     && s.kind() == "let_declaration"

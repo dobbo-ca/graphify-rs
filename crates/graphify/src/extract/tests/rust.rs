@@ -2535,10 +2535,42 @@ fn test_rust_binding_shadows_a_free_function_only_inside_its_scope() {
              fn closure(v: Vec<u8>) { let _ = v.iter().map(|helper| helper + 1); helper(); }\n\
              fn arm(x: Option<u8>) { match x { Some(helper) => { let _ = helper; } None => {} } helper(); }\n\
              fn forl(v: Vec<u8>) { for helper in v { let _ = helper; } helper(); }\n\
+             fn blocklet() { { let helper = 1; let _ = helper; } helper(); }\n\
+             fn iflet(x: Option<u8>) { if let Some(helper) = x { let _ = helper; } else { helper(); } }\n\
+             fn later() { helper(); let helper = 1; let _ = helper; }\n\
              fn plain() { helper(); }\n",
         ),
     ]);
-    for caller in ["nested()", "closure()", "arm()", "forl()", "plain()"] {
+    for caller in [
+        "nested()",
+        "closure()",
+        "arm()",
+        "forl()",
+        "plain()",
+        "blocklet()",
+        "iflet()",
+        "later()",
+    ] {
         assert!(has_edge(&ext, caller, "calls", "helper()"), "{caller}");
+    }
+}
+
+#[test]
+fn test_rust_module_path_in_a_type_or_pattern_is_not_a_binding() {
+    let ext = run(&[
+        ("src/parse.rs", "pub struct Token;\npub fn parse() {}\n"),
+        ("src/tr.rs", "pub trait Parser { fn parse(&self) {} }\n"),
+        (
+            "src/lib.rs",
+            "pub mod parse; pub mod tr; use crate::parse::parse;\n\
+             fn ptype(t: parse::Token) { let _ = t; parse(); }\n\
+             fn pgeneric(t: Vec<parse::Token>) { let _ = t; parse(); }\n\
+             fn cltype() { let f = |t: parse::Token| { let _ = t; parse(); }; let _ = f; }\n\
+             fn mpath(x: u8) { match x { parse::K => { parse(); } _ => {} } }\n\
+             fn plain() { parse(); }\n",
+        ),
+    ]);
+    for caller in ["ptype()", "pgeneric()", "cltype()", "mpath()", "plain()"] {
+        assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
     }
 }
