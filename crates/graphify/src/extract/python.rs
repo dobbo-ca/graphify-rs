@@ -690,7 +690,10 @@ impl<'t> Py<'t> {
             "identifier" | "attribute" => {
                 // A module variable made by TypeVar is a type parameter, not a type.
                 let name = base_type_name(&node_text(n, src));
-                if !PY_TYPE_SKIP.contains(name.as_str()) && !self.py_type_vars.contains(&name) {
+                if !PY_TYPE_SKIP.contains(name.as_str())
+                    && !self.py_type_vars.contains(&name)
+                    && !py_is_tparam(n, &name, src)
+                {
                     let before = self.b.res.type_refs.len();
                     self.b.ref_(id, &name, "references", false, loc);
                     py_qual(&mut self.b, before, n, src);
@@ -779,6 +782,30 @@ pub(crate) fn py_rationale(b: &mut Builder, root: Node<'_>, src: &[u8]) {
             }
         }
     }
+}
+
+/// D-111: whether name is a PEP 695 type parameter (`class C[T]`, `def f[T]()`) of a def or class
+/// around n.
+fn py_is_tparam(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut cur = n.parent();
+    while let Some(a) = cur {
+        if matches!(a.kind(), "function_definition" | "class_definition")
+            && let Some(tp) = a.child_by_field_name("type_parameters")
+        {
+            for i in 0..tp.named_child_count() {
+                // `T`, `T: int`, `*Ts`, `**P`: the name is the first identifier down the first child.
+                let mut p = tp.named_child(i);
+                while let Some(c) = p.filter(|c| c.kind() != "identifier") {
+                    p = c.named_child(0);
+                }
+                if p.is_some_and(|p| node_text(p, src) == name) {
+                    return true;
+                }
+            }
+        }
+        cur = a.parent();
+    }
+    false
 }
 
 /// Go `pyWalkDocstrings`: recurses the AST attaching each class/function docstring to its
@@ -1564,3 +1591,7 @@ mod python_scope_imports_tests;
 #[cfg(test)]
 #[path = "tests/python_type_only.rs"]
 mod python_type_only_tests;
+
+#[cfg(test)]
+#[path = "tests/python_pep695.rs"]
+mod python_pep695_tests;
