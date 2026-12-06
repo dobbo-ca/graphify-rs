@@ -24,6 +24,7 @@ mod references;
 mod resolve;
 mod resultjson;
 mod ts_enum;
+mod ts_iface_props;
 mod upstream_alias_folding;
 mod upstream_case_sensitive_resolution;
 mod upstream_cross_language_call_resolution;

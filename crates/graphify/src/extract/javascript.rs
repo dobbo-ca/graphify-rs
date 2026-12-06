@@ -19,7 +19,7 @@ use super::golang::{field_text, unquote};
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
 use crate::idutil::{make_id, normalize_id};
-use crate::model::{Confidence, Edge, Loc, Node as ModelNode, Relation, line as model_line};
+use crate::model::{Confidence, Edge, Loc, Node as ModelNode, Relation, line as model_line, rel};
 
 /// Go `init()` (`javascript.go:22`): the masks of `call_expression`, `new_expression`,
 /// `method_definition` and `export_statement` for js, ts and tsx, in that order.
@@ -911,9 +911,47 @@ impl Js {
                     && m.kind() == "property_signature"
                 {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
+                    self.js_prop_node(&id, &name, m, src);
                 }
             }
         }
+        // `type T = { a: number }`: the literal's properties are the alias's.
+        if n.kind() == "type_alias_declaration"
+            && let Some(v) = n.child_by_field_name("value")
+            && v.kind() == "object_type"
+        {
+            for i in 0..v.named_child_count() {
+                if let Some(m) = v.named_child(i)
+                    && m.kind() == "property_signature"
+                {
+                    self.js_prop_node(&id, &name, m, src);
+                }
+            }
+        }
+    }
+
+    /// A node `Type.prop` with a `defines` edge from the interface or type alias `type_id`
+    /// (beyond upstream; as the class fields of a9n.13). No Def: no call binds to a property.
+    fn js_prop_node(&mut self, type_id: &str, type_name: &str, m: Node<'_>, src: &[u8]) {
+        let pname = field_text(m, "name", src);
+        if degenerate_name(&pname) {
+            return;
+        }
+        let pid = self.b.id(&[type_name, &pname]);
+        if self.b.seen.contains(&pid) {
+            return;
+        }
+        self.b
+            .add_node(&pid, &format!("{type_name}.{pname}"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: pid,
+            relation: rel("defines"),
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
     }
 
     /// The members of an enum body, `case_of` the enum (upstream `engine.py:7820`), kept for
