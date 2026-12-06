@@ -1,8 +1,8 @@
 //! graphify-rs-a9n.15: types a JS/TS member-call receiver bound by `new T()`.
 //!
-//! Upstream (`extractors/engine.py:6467-6478`) keeps one file-wide `name -> T` table where the
-//! first binding wins, so a shadowed name, or two functions that bind one name to different
-//! classes, get the first class. This table has one entry per scope: a function, the file, and
+//! Upstream (`extractors/engine.py:6467-6478`) keeps one file-wide `name -> T` table (one class per
+//! name, the last binding in source order), so a shadowed name, or two functions that bind one
+//! name to different classes, all get that class. This table has one entry per scope: a function, the file, and
 //! each block that holds `let`/`const` (`var` goes to its function). A name bound twice to
 //! different things in a scope types nothing; so does a parameter, a catch or loop variable, and
 //! a name assigned anywhere after its declaration.
@@ -46,6 +46,7 @@ fn is_block(kind: &str) -> bool {
             | "for_in_statement"
             | "switch_body"
             | "class_static_block"
+            | "class_expression"
     )
 }
 
@@ -99,6 +100,19 @@ impl JsNews {
             }
         } else if is_block(kind) {
             scope = span(n);
+            // A `var` in a static block stays in the block.
+            if kind == "class_static_block" {
+                func = scope;
+            }
+        }
+        // A function or class expression's own name is bound inside it.
+        if matches!(
+            kind,
+            "function_expression" | "generator_function" | "class_expression"
+        ) && let Some(nm) = n.child_by_field_name("name")
+        {
+            let nm = node_text(nm, src).into_owned();
+            self.clear(scope, &nm);
         }
         match kind {
             "variable_declarator" => {
@@ -123,10 +137,16 @@ impl JsNews {
                 if let Some(l) = n.child_by_field_name("left") {
                     pattern_names(l, src, &mut names);
                 }
-                if n.child_by_field_name("kind").is_some() {
-                    // `for (const x of xs)`: a new binding in the loop's scope.
+                if let Some(k) = n.child_by_field_name("kind") {
+                    // `for (const x of xs)`: a new binding in the loop's scope; `var` binds
+                    // in the function.
+                    let at = if node_text(k, src) == "var" {
+                        func
+                    } else {
+                        scope
+                    };
                     for x in names {
-                        self.clear(scope, &x);
+                        self.clear(at, &x);
                     }
                 } else {
                     // `for (x of xs)`: assigns an outer variable.

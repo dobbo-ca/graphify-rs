@@ -135,3 +135,34 @@ fn every_js_ts_extension_binds() {
         assert!(got[0].contains("cache"), "{ext}: {got:?}");
     }
 }
+
+// Round 2 of the #183 review: `var` in a loop head is function-scoped, a function expression's
+// own name is its own binding, and a `var` in a static block stays in the block.
+#[test]
+fn var_in_loop_head_binds_in_the_function() {
+    let top = "const s = new Cache();\n";
+    for head in ["for (var s of xs) { }", "for (var s in xs) { }"] {
+        let b = format!("{top}export function f(xs) {{ {head} return s.get(); }}");
+        assert!(owner_of_get(&b, "app_js_f").is_empty(), "{head}");
+    }
+    let redecl =
+        "export function f(xs) { var s = new Store(); for (var s of xs) { } return s.get(); }";
+    assert!(owner_of_get(redecl, "app_js_f").is_empty(), "redeclared");
+    let hoisted = "const s = new Store();\nexport function f() { s.get(); for (var s in {}) {} }";
+    assert!(owner_of_get(hoisted, "app_js_f").is_empty(), "hoisted");
+    let lexical =
+        format!("{top}export function f(xs) {{ for (const s of xs) {{ }} return s.get(); }}");
+    assert_eq!(owner_of_get(&lexical, "app_js_f"), ["lib_js_cache_get"]);
+}
+
+#[test]
+fn own_name_of_a_function_expression_and_static_block_var() {
+    let fe = "const s = new Cache();\nexport const fe = function s() { return s.get(); };";
+    assert!(
+        owner_of_get(fe, "app_js_fe").is_empty(),
+        "named function expression"
+    );
+    let sb =
+        "class K { static { var sv = new Store(); } }\nexport function f() { return sv.get(); }";
+    assert!(owner_of_get(sb, "app_js_f").is_empty(), "static block var");
+}
