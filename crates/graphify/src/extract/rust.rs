@@ -214,27 +214,73 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
-/// The names that a function parameter, a `let`, an `if let`, a `while let`, a `match` arm, a
-/// `for` loop or a closure parameter binds in the function that holds `body`.
-fn rust_locals(body: Option<Node<'_>>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
-    walk(body.and_then(|b| b.parent()).or(body), |n| {
-        let pat = match n.kind() {
-            "let_declaration" | "let_condition" | "for_expression" | "parameter" | "match_arm" => {
-                n.child_by_field_name("pattern")
-            }
-            "closure_parameters" => Some(n),
-            _ => None,
-        };
-        walk(pat, |p| {
-            if p.kind() == "identifier" {
-                out.insert(node_text(p, src).into_owned());
-            }
-            true
-        });
-        true
+/// Whether `pat` (a pattern, or a parameter list) binds `name`.
+fn rust_pat_binds(pat: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
+    let mut found = false;
+    walk(pat, |p| {
+        if p.kind() == "identifier" && node_text(p, src) == name {
+            found = true;
+        }
+        !found
     });
-    out
+    found
+}
+
+/// Whether the call `c` sits in the scope of a binding of `name`: a parameter of the function or
+/// of an enclosing closure, an earlier `let` of an enclosing block, or the pattern of an
+/// enclosing `match` arm, `for` loop, `if let` or `while let`.
+fn same(a: Node<'_>, b: Node<'_>) -> bool {
+    a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte() && a.kind() == b.kind()
+}
+
+fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut prev = c;
+    while let Some(a) = prev.parent() {
+        let hit = match a.kind() {
+            "function_item" => {
+                return rust_pat_binds(a.child_by_field_name("parameters"), name, src);
+            }
+            "closure_expression" => rust_pat_binds(a.child_by_field_name("parameters"), name, src),
+            "block" => (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
+                s.end_byte() <= prev.start_byte()
+                    && s.kind() == "let_declaration"
+                    && rust_pat_binds(s.child_by_field_name("pattern"), name, src)
+            }),
+            "match_arm" | "for_expression" => {
+                let field = if a.kind() == "match_arm" {
+                    "value"
+                } else {
+                    "body"
+                };
+                let body = a.child_by_field_name(field);
+                body.is_some_and(|b| same(b, prev))
+                    && rust_pat_binds(a.child_by_field_name("pattern"), name, src)
+            }
+            "if_expression" | "while_expression" => {
+                let body = a
+                    .child_by_field_name("consequence")
+                    .or(a.child_by_field_name("body"));
+                body.is_some_and(|b| same(b, prev)) && {
+                    let mut found = false;
+                    walk(a.child_by_field_name("condition"), |n| {
+                        if n.kind() == "let_condition"
+                            && rust_pat_binds(n.child_by_field_name("pattern"), name, src)
+                        {
+                            found = true;
+                        }
+                        !found
+                    });
+                    found
+                }
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        prev = a;
+    }
+    false
 }
 
 /// Go `builder` plus the fields `rust.go` adds to it.
@@ -759,7 +805,6 @@ impl Ex<'_> {
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_rust");
-        let locals = rust_locals(body, src);
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -769,7 +814,7 @@ impl Ex<'_> {
                     match f.kind() {
                         "identifier" => {
                             let name = node_text(f, src);
-                            if locals.contains(&*name) {
+                            if rust_bound(c, &name, src) {
                                 self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
                             } else {
                                 self.b.call(caller_id, &name, line(c));

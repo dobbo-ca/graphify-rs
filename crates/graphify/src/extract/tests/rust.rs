@@ -2522,3 +2522,23 @@ fn test_rust_call_of_a_parameter_or_pattern_binding_does_not_bind_to_a_free_func
         assert_eq!(out_calls(&ext, caller), 0, "{caller}");
     }
 }
+
+#[test]
+fn test_rust_binding_shadows_a_free_function_only_inside_its_scope() {
+    let ext = run(&[
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/tr.rs", "pub trait Tr { fn helper(&self) {} }\n"),
+        (
+            "src/lib.rs",
+            "pub mod util; pub mod tr; use crate::util::helper;\n\
+             fn nested() { fn inner(helper: u8) -> u8 { helper } helper(); }\n\
+             fn closure(v: Vec<u8>) { let _ = v.iter().map(|helper| helper + 1); helper(); }\n\
+             fn arm(x: Option<u8>) { match x { Some(helper) => { let _ = helper; } None => {} } helper(); }\n\
+             fn forl(v: Vec<u8>) { for helper in v { let _ = helper; } helper(); }\n\
+             fn plain() { helper(); }\n",
+        ),
+    ]);
+    for caller in ["nested()", "closure()", "arm()", "forl()", "plain()"] {
+        assert!(has_edge(&ext, caller, "calls", "helper()"), "{caller}");
+    }
+}
