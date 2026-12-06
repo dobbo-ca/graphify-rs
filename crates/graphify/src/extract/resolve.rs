@@ -17,7 +17,7 @@ use gostd::strings::{equal_fold, to_lower};
 
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::resolve_c_sharp_dispatch;
-use super::extract::{DYN_DEFERRED, DYN_IMPORT, Imp, ImportAlias, Result};
+use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
 use super::java::resolve_java_chains;
 use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
@@ -247,7 +247,7 @@ pub fn resolve_parts(
     let (imp_nodes, imp_edges) = import_edges(results, &targets);
     drop(targets);
 
-    let md_edges = resolve_markdown(results, files, &corpus, &quals, &global, &value);
+    let md_edges = resolve_markdown(results, files, &corpus, &quals, &global, &value, &owner);
 
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, &ImportAlias> = HashMap::new();
@@ -1439,6 +1439,220 @@ static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
 /// Go `mdCodeSep`: splits a qualified code span into its segments.
 static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\."));
 
+/// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds.
+const MD_BUILTIN_GLOBALS: &[&str] = &[
+    "String",
+    "Number",
+    "Boolean",
+    "Object",
+    "Array",
+    "Symbol",
+    "BigInt",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+    "Promise",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "JSON",
+    "Math",
+    "Reflect",
+    "Proxy",
+    "Intl",
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "encodeURIComponent",
+    "decodeURIComponent",
+    "encodeURI",
+    "decodeURI",
+    "URL",
+    "URLSearchParams",
+    "FormData",
+    "Blob",
+    "File",
+    "Headers",
+    "Request",
+    "Response",
+    "AbortController",
+    "AbortSignal",
+    "TextEncoder",
+    "TextDecoder",
+    "console",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "bytes",
+    "len",
+    "range",
+    "enumerate",
+    "zip",
+    "map",
+    "filter",
+    "sum",
+    "min",
+    "max",
+    "print",
+    "open",
+    "isinstance",
+    "type",
+    "super",
+    "sorted",
+    "reversed",
+    "any",
+    "all",
+    "abs",
+    "round",
+    "next",
+    "iter",
+    "hash",
+    "id",
+    "repr",
+    "callable",
+    "getattr",
+    "setattr",
+    "hasattr",
+    "delattr",
+    "vars",
+    "dir",
+    "Int",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "UInt",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "Double",
+    "Float",
+    "Bool",
+    "Character",
+    "Sendable",
+    "Codable",
+    "Decodable",
+    "Encodable",
+    "Equatable",
+    "Hashable",
+    "Identifiable",
+    "Comparable",
+    "CaseIterable",
+    "RawRepresentable",
+    "CustomStringConvertible",
+    "CustomDebugStringConvertible",
+    "AnyObject",
+    "LocalizedError",
+    "Data",
+    "UUID",
+    "Decimal",
+    "Calendar",
+    "Locale",
+    "TimeZone",
+    "Bundle",
+    "IndexPath",
+    "IndexSet",
+    "NotificationCenter",
+    "UserDefaults",
+    "FileManager",
+    "URLSession",
+    "URLRequest",
+    "URLComponents",
+    "JSONDecoder",
+    "JSONEncoder",
+    "DateFormatter",
+    "NumberFormatter",
+    "ISO8601DateFormatter",
+    "NSObject",
+    "NSString",
+    "NSError",
+    "NSLock",
+    "NSAttributedString",
+    "DispatchQueue",
+    "DispatchGroup",
+    "OperationQueue",
+    "RunLoop",
+    "View",
+    "Color",
+    "Font",
+];
+
+/// A name a prose word cannot be: snake_case, camelCase, or (in Go, which exports by case)
+/// PascalCase.
+fn distinct_identifier(name: &str, file: &str) -> bool {
+    let mut cs = name.chars();
+    let first = cs.next().unwrap_or('_');
+    name.trim_start_matches('_').contains('_')
+        || (first.is_lowercase() && cs.any(char::is_uppercase))
+        || (file.ends_with(".go") && first.is_uppercase())
+}
+
+/// Upstream `_match_cited_file`: the corpus file a span such as `web/charts.js` names: the path
+/// from the document's directory, else as written, else the one corpus file it is a
+/// segment-aligned suffix of. An explicit `./` or `../` path stops after the first step.
+fn match_cited_file(
+    doc: &str,
+    cited: &str,
+    corpus: &Corpus,
+    by_base: &HashMap<String, Vec<&str>>,
+) -> Option<String> {
+    let rel = path::clean(&path::join(&[&path::dir(doc), cited]));
+    if corpus.contains(&rel) {
+        return Some(rel);
+    }
+    if cited.starts_with("./") || cited.starts_with("../") {
+        return None;
+    }
+    if corpus.contains(cited) {
+        return Some(cited.to_string());
+    }
+    let suffix = format!("/{cited}");
+    let mut hits = by_base
+        .get(path::base(cited).as_str())?
+        .iter()
+        .filter(|f| f.ends_with(&suffix));
+    let one = hits.next()?;
+    hits.next().is_none().then(|| (*one).to_string())
+}
+
+/// Whether the document names evidence for a bare function or method span: a method needs its
+/// owner cited; a function needs a distinct identifier, or its file or a sibling definition of
+/// its file cited.
+fn md_evidence(
+    id: &str,
+    defs: &HashMap<&str, &Def>,
+    owner: &HashMap<String, String>,
+    cited_ids: &HashSet<String>,
+    cited_files: &HashSet<String>,
+) -> bool {
+    let Some(d) = defs.get(id) else {
+        return false;
+    };
+    let o = text(owner, id);
+    if defs.contains_key(o) {
+        return cited_ids.contains(o);
+    }
+    distinct_identifier(&d.name, &d.file)
+        || cited_files.contains(&d.file)
+        || cited_ids
+            .iter()
+            .any(|c| defs.get(c.as_str()).is_some_and(|s| s.file == d.file))
+}
+
 /// Go `resolveMarkdown`: the `references` edges of markdown links and backtick symbols, and the
 /// `contains` edges of a directory's index.md to the other markdown files there.
 fn resolve_markdown(
@@ -1448,12 +1662,63 @@ fn resolve_markdown(
     quals: &HashMap<String, QualSet>,
     sym_defs: &HashMap<String, Vec<String>>,
     value: &HashSet<String>,
+    owner: &HashMap<String, String>,
 ) -> Vec<Edge> {
     let mut out = Vec::new();
     let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
+    let any = results.iter().any(|r| !r.md_refs.is_empty());
+    let defs: HashMap<&str, &Def> = results
+        .iter()
+        .filter(|_| any)
+        .flat_map(|r| &r.defs)
+        .map(|d| (d.id.as_str(), d))
+        .collect();
+    let funcs: HashSet<&str> = results
+        .iter()
+        .filter(|_| any)
+        .flat_map(|r| &r.nodes)
+        .filter(|n| n.label.ends_with("()"))
+        .map(|n| n.id.as_str())
+        .collect();
+    let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
+    if any {
+        for f in corpus {
+            by_base.entry(path::base(f)).or_default().push(f);
+        }
+    }
     for r in results {
+        // First pass (upstream `cited_targets`): what the document names without needing
+        // evidence: the files it links or quotes, and the definitions a qualified span, a
+        // class or a type names. A bare function or method binds only given such evidence.
+        let mut cited_ids: HashSet<String> = HashSet::new();
+        let mut cited_files: HashSet<String> = HashSet::new();
+        let mut hits: Vec<(String, String, bool)> = Vec::with_capacity(r.md_refs.len());
         for m in &r.md_refs {
             let tgt = resolve_md_target(&m.file, &m.target, corpus);
+            if !tgt.is_empty() {
+                cited_files.insert(tgt.clone());
+                hits.push((tgt, String::new(), false));
+                continue;
+            }
+            // Not a markdown link: a span quoting a corpus file is evidence, not an edge.
+            if m.target.contains('.')
+                && let Some(f) = match_cited_file(&m.file, &m.target, corpus, &by_base)
+            {
+                cited_files.insert(f);
+            }
+            // A backtick symbol naming one code definition.
+            let bare = !m.target.contains(['.', ':']);
+            let mut id = unique_code_def(&m.target, sym_defs, quals, value);
+            if bare && MD_BUILTIN_GLOBALS.contains(&m.target.as_str()) {
+                id.clear();
+            }
+            let gated = bare && funcs.contains(id.as_str());
+            if !id.is_empty() && !gated {
+                cited_ids.insert(id.clone());
+            }
+            hits.push((tgt, id, gated));
+        }
+        for (m, (tgt, id, gated)) in r.md_refs.iter().zip(hits) {
             if !tgt.is_empty() {
                 out.push(Edge {
                     source: m.from_id.clone(),
@@ -1466,9 +1731,10 @@ fn resolve_markdown(
                 });
                 continue;
             }
-            // Not a markdown link: a backtick symbol naming one code definition.
-            let id = unique_code_def(&m.target, sym_defs, quals, value);
-            if id.is_empty() || !seen_sym.insert(format!("{}\x00{id}", m.from_id)) {
+            if id.is_empty()
+                || (gated && !md_evidence(&id, &defs, owner, &cited_ids, &cited_files))
+                || !seen_sym.insert(format!("{}\x00{id}", m.from_id))
+            {
                 continue;
             }
             out.push(Edge {
