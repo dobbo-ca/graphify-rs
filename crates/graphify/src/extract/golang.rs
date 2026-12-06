@@ -10,7 +10,7 @@ use super::builder::{
 };
 use super::extract::Result;
 use super::lua::first_named;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// Go `goTypeKinds`, set by `register_kinds`.
 static GO_TYPE_KINDS: OnceLock<u32> = OnceLock::new();
@@ -99,6 +99,15 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
             {
                 b.go_values(n, src, &pkgs, &local_types);
+            }
+        }
+        // Member nodes come after every function, method and type of the file, so that
+        // they step aside for a node that owns their id.
+        for i in 0..root.child_count() {
+            if let Some(n) = root.child(i)
+                && n.kind() == "type_declaration"
+            {
+                b.go_struct_members(n, src);
             }
         }
         b.res
@@ -302,6 +311,67 @@ impl Builder {
             }
             false
         });
+    }
+
+    /// The field nodes of each struct type declared under the `type_declaration` n.
+    fn go_struct_members(&mut self, n: Node<'_>, src: &[u8]) {
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            if c.kind() != "type_spec" {
+                continue;
+            }
+            let name = field_text(c, "name", src);
+            let Some(t) = c
+                .child_by_field_name("type")
+                .filter(|t| t.kind() == "struct_type")
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let id = self.id(&[&name]);
+            // A function that differs only by case may own the id: it defines no fields.
+            if !self.res.nodes.iter().any(|x| x.id == id && x.label == name) {
+                continue;
+            }
+            walk(first_named(t), |f| {
+                if f.kind() != "field_declaration" {
+                    return f.kind() == "field_declaration_list";
+                }
+                if f.child_by_field_name("name").is_some() {
+                    self.go_field_nodes(&id, &name, f, src);
+                }
+                false
+            });
+        }
+    }
+
+    /// A node `Type.field` and a `defines` edge from the struct for each name of the field
+    /// declaration `f` (upstream `engine.py:11716, 11730-11731`, as C++ members).
+    fn go_field_nodes(&mut self, owner_id: &str, owner: &str, f: Node<'_>, src: &[u8]) {
+        for k in 0..f.named_child_count() {
+            let Some(fi) = f.named_child(k) else { continue };
+            if fi.kind() != "field_identifier" {
+                continue;
+            }
+            let fname = node_text(fi, src);
+            // A method `Name()` or a type `Type_Field` owns the id first; then the field
+            // steps aside.
+            let Some(fid) = self.member_id(self.id(&[owner, &fname]), "field") else {
+                continue;
+            };
+            self.add_node(&fid, &format!("{owner}.{fname}"), line(fi));
+            self.res.edges.push(Edge {
+                source: owner_id.to_string(),
+                target: fid,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.src,
+                source_location: line(fi),
+                ..Edge::default()
+            });
+        }
     }
 
     /// Go `goTypeArgs` records the types in the type arguments under n.

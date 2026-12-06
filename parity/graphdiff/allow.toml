@@ -22,6 +22,19 @@ source_file = "*.go"
 # allows any added node in these files.
 
 [[rule]]
+id = "D-033"
+op = "add"
+kind = "node"
+source_file = "*.go"
+
+[[rule]]
+id = "D-033"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.go"
+
+[[rule]]
 id = "D-071"
 op = "add"
 kind = "node"
