@@ -1772,7 +1772,7 @@ fn pp_settle(items: &[PpItem], lines: &[(usize, usize)], masked: &[u8], blank: &
         for b in g {
             pp_settle(&b.items, lines, masked, blank);
         }
-        let mut kept: HashSet<(String, usize)> = HashSet::new();
+        let mut kept: HashSet<(Vec<u8>, i32)> = HashSet::new();
         for (n, b) in g.iter().enumerate() {
             let mut text = Vec::new();
             pp_text(&b.items, lines, masked, blank, &mut text);
@@ -1827,84 +1827,122 @@ fn pp_blank(items: &[PpItem], blank: &mut [bool]) {
     }
 }
 
-/// `name(` with a type word or `> ] ?` before it: the (name, arity) of each declaration-like
-/// member in code text.
-fn cs_member_sigs(text: &[u8]) -> Vec<(String, usize)> {
-    const KW: &[&str] = &[
-        "if",
-        "while",
-        "for",
-        "foreach",
-        "switch",
-        "catch",
-        "using",
-        "lock",
-        "fixed",
-        "typeof",
-        "sizeof",
-        "nameof",
-        "default",
-        "checked",
-        "unchecked",
-        "return",
-        "new",
-        "await",
-        "throw",
-        "else",
-        "case",
-        "in",
-        "is",
-        "as",
-        "yield",
-        "when",
-        "out",
-        "ref",
-        "base",
-        "this",
+/// The (name, arity) of each member declared at brace depth 0 of `text`: `name(` or
+/// `name<..>(` after a type word or `> ] ?` (arity -1 for `name {` and `name =>`).
+fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
+    const KW: &[&[u8]] = &[
+        b"if",
+        b"while",
+        b"for",
+        b"foreach",
+        b"switch",
+        b"catch",
+        b"using",
+        b"lock",
+        b"fixed",
+        b"typeof",
+        b"sizeof",
+        b"nameof",
+        b"default",
+        b"checked",
+        b"unchecked",
+        b"return",
+        b"new",
+        b"await",
+        b"throw",
+        b"else",
+        b"case",
+        b"in",
+        b"is",
+        b"as",
+        b"yield",
+        b"when",
+        b"out",
+        b"ref",
+        b"base",
+        b"this",
     ];
     let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'@';
     let mut sigs = Vec::new();
-    for (p, c) in text.iter().enumerate() {
-        if *c != b'(' {
+    let (mut depth, mut p) = (0i32, 0);
+    while p < text.len() {
+        let c = text[p];
+        if !word(&c) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            p += 1;
             continue;
         }
-        let name_end = p;
-        let name_start = text[..name_end]
-            .iter()
-            .rposition(|c| !word(c))
-            .map_or(0, |i| i + 1);
-        let name = String::from_utf8_lossy(&text[name_start..name_end]).into_owned();
-        if name.is_empty() || KW.contains(&name.as_str()) {
+        let start = p;
+        while p < text.len() && word(&text[p]) {
+            p += 1;
+        }
+        let name = &text[start..p];
+        if depth != 0 || KW.contains(&name) {
             continue;
         }
-        let before = text[..name_start].trim_ascii_end();
+        let before = text[..start].trim_ascii_end();
         let Some(last) = before.last() else { continue };
         let decl = if word(last) {
             let ws = before.iter().rposition(|c| !word(c)).map_or(0, |i| i + 1);
-            let w = String::from_utf8_lossy(&before[ws..]);
-            !KW.contains(&&*w)
+            !KW.contains(&&before[ws..])
         } else {
             matches!(*last, b'>' | b']' | b'?')
         };
         if !decl {
             continue;
         }
-        let mut depth = 0i32;
-        let mut commas = 0;
-        let mut empty = true;
-        for c in &text[p + 1..] {
-            match c {
-                b'(' | b'[' | b'{' | b'<' => depth += 1,
-                b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
-                b')' => break,
-                b',' if depth == 0 => commas += 1,
-                _ => {}
+        let mut q = p;
+        while text.get(q).is_some_and(u8::is_ascii_whitespace) {
+            q += 1;
+        }
+        if text.get(q) == Some(&b'<') {
+            let mut d = 0;
+            while let Some(c) = text.get(q) {
+                match c {
+                    b'<' => d += 1,
+                    b'>' => d -= 1,
+                    b'(' | b')' | b'{' | b'}' | b';' => break,
+                    _ => {}
+                }
+                q += 1;
+                if d == 0 {
+                    break;
+                }
             }
-            if !c.is_ascii_whitespace() {
-                empty = false;
+            if d != 0 {
+                continue;
+            }
+            while text.get(q).is_some_and(u8::is_ascii_whitespace) {
+                q += 1;
             }
         }
-        sigs.push((name, if empty { 0 } else { commas + 1 }));
+        match text.get(q) {
+            Some(b'{') => sigs.push((name.to_vec(), -1)),
+            Some(b'=') if text.get(q + 1) == Some(&b'>') => sigs.push((name.to_vec(), -1)),
+            Some(b'(') => {
+                let mut depth = 0i32;
+                let mut commas = 0;
+                let mut empty = true;
+                for c in &text[q + 1..] {
+                    match c {
+                        b'(' | b'[' | b'{' | b'<' => depth += 1,
+                        b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
+                        b')' => break,
+                        b',' if depth == 0 => commas += 1,
+                        _ => {}
+                    }
+                    if !c.is_ascii_whitespace() {
+                        empty = false;
+                    }
+                }
+                sigs.push((name.to_vec(), if empty { 0 } else { commas + 1 }));
+            }
+            _ => {}
+        }
     }
     sigs
 }

@@ -78,3 +78,13 @@ fn test_cs_directive_in_string_and_comment_ignored() {
     let e = cs_call_edges(&[("D.cs", src.as_str())]);
     assert!(has(&e, "S.A()[D.cs]", "Helper.Work()[D.cs]"), "{e:?}");
 }
+
+#[test]
+fn test_cs_balanced_branches_sharing_body_calls_survive() {
+    let src = format!(
+        "namespace N {{\n{HELPER}  public class Sh {{\n#if A\n    public void OnlyA(string s) {{ Log(s ?? Helper.Work().ToString()); Map(x => Helper.Work()); }}\n#else\n    public void OnlyB(string s) {{ Log(s ?? Helper.Work().ToString()); Map(x => Helper.Work()); }}\n#endif\n    public T Read<T>() {{ return default; }}\n  }}\n}}\n"
+    );
+    let e = cs_call_edges(&[("D.cs", src.as_str())]);
+    assert!(has(&e, "Sh.OnlyA()[D.cs]", "Helper.Work()[D.cs]"), "{e:?}");
+    assert!(has(&e, "Sh.OnlyB()[D.cs]", "Helper.Work()[D.cs]"), "{e:?}");
+}
