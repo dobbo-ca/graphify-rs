@@ -13,7 +13,7 @@ use gositter::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -47,9 +47,10 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         });
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
-        // Consts first, then variants: a new kind never renames a node of an older kind.
-        ex.rust_late(root, false);
-        ex.rust_late(root, true);
+        // Consts, then variants, then fields: a new kind never renames a node of an older kind.
+        for pass in 0..3 {
+            ex.rust_late(root, pass);
+        }
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
@@ -324,22 +325,23 @@ impl Ex<'_> {
 
     /// A second walk of the items for the nodes that must not take the id of a function or a
     /// type: `const` and `static` items, and the associated consts of an impl or a trait.
-    fn rust_late(&mut self, n: Node<'_>, variants: bool) {
+    fn rust_late(&mut self, n: Node<'_>, pass: u8) {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "const_item" | "static_item" if !variants => self.rust_const(c, None),
+                "const_item" | "static_item" if pass == 0 => self.rust_const(c, None),
                 // `extern "C" { static ERRNO: i32; }`
                 "foreign_mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.rust_late(body, variants);
+                        self.rust_late(body, pass);
                     }
                 }
-                "impl_item" | "trait_item" if !variants => self.rust_late_members(c),
-                "enum_item" if variants => self.rust_variants(c),
+                "impl_item" | "trait_item" if pass == 0 => self.rust_late_members(c),
+                "enum_item" if pass == 1 => self.rust_variants(c),
+                "struct_item" | "union_item" if pass == 2 => self.rust_fields(c),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.rust_late(body, variants);
+                        self.rust_late(body, pass);
                     }
                 }
                 _ => {}
@@ -379,6 +381,44 @@ impl Ex<'_> {
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
                 source_location: line(v),
+                ..Edge::default()
+            });
+        }
+    }
+
+    /// A node and a `defines` edge from the type for each named field of a struct or union, as
+    /// the C++ data members. A tuple field has no name and makes no node.
+    fn rust_fields(&mut self, n: Node<'_>) {
+        let name = field_text(n, "name", self.src);
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        if name.is_empty() || body.kind() != "field_declaration_list" {
+            return;
+        }
+        let type_id = self.b.id(&[&name]);
+        for i in 0..body.named_child_count() {
+            let Some(f) = body.named_child(i) else {
+                continue;
+            };
+            if f.kind() != "field_declaration" {
+                continue;
+            }
+            let fname = field_text(f, "name", self.src);
+            if fname.is_empty() {
+                continue;
+            }
+            let id = self.b.id(&[&name, &fname]);
+            // A method of the type that folds to the same id (`name`, `name()`) keeps it.
+            let id = self.free_id(id, "field");
+            self.b.add_node(&id, &fname, line(f));
+            self.b.res.edges.push(Edge {
+                source: type_id.clone(),
+                target: id,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(f),
                 ..Edge::default()
             });
         }

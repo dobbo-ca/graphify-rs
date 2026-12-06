@@ -254,3 +254,12 @@ op = "add"
 kind = "node"
 source_file = "*.rs"
 corpus = "rust"
+
+# D-023: Rust named struct and union fields are nodes with a defines edge from the type (graphify-rs-a9n.9).
+[[rule]]
+id = "D-023"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.rs"
+corpus = "rust"

@@ -2105,3 +2105,33 @@ fn test_rust_variants_of_same_named_enums_in_sibling_mods_are_never_dropped() {
     assert_eq!(ext.nodes.iter().filter(|n| n.label == "X").count(), 3);
     assert_unique_ids(&ext);
 }
+
+// ---- graphify-rs-a9n.9: struct field nodes ----
+// Beyond upstream 0.9.127, which only references the field types from the struct. Shape follows
+// the C++ field nodes (`defines`, label = the field name, id `make_id(stem, type, field)`).
+
+#[test]
+fn test_rust_struct_fields_are_defines_nodes() {
+    let ext = run(&[(
+        "mem.rs",
+        "pub struct Mem {\n    rows: Vec<u8>,\n    pub name: String,\n    pub(crate) inner: Inner,\n}\n\
+         pub struct Inner;\n\
+         pub struct Pair(u8, u8);\n\
+         pub union Bits {\n    pub raw: u32,\n}\n\
+         impl Mem {\n    pub fn name(&self) -> &str { &self.name }\n}\n",
+    )]);
+    for f in ["rows", "name", "inner"] {
+        assert!(
+            has_edge(&ext, "Mem", "defines", f),
+            "missing Mem defines {f}"
+        );
+    }
+    assert!(has_edge(&ext, "Bits", "defines", "raw"));
+    // A tuple field has no name: no node.
+    assert!(!ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+        && id2label(&ext).get(e.source.as_str()) == Some(&"Pair")));
+    // The getter and the field fold to one id and stay two nodes.
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.name()"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
