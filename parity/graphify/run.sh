@@ -22,7 +22,12 @@ sel() {
 prep() {
   d=$1
   [ -d "$d" ] && return 0
-  g=/corpus/ggo/graphify-out/graph.json
+  # D-116: Rust writes "multigraph": true for parallel links where Go writes false; make the inputs
+  # from a copy with Go's value, so both sides get the same bytes (the truncated cut included)
+  mg='s/^  "multigraph": true,$/  "multigraph": false,/'
+  g=/tmp/prep-ggo.json; t=/tmp/prep-ggo-testdata.json
+  sed "$mg" /corpus/ggo/graphify-out/graph.json > "$g"
+  [ -f /corpus/ggo-testdata/graphify-out/graph.json ] && sed "$mg" /corpus/ggo-testdata/graphify-out/graph.json > "$t"
   mkdir -p "$d/graphify-out"
   case $d in
     /work/bom) { printf '\357\273\277'; cat "$g"; } > "$d/graphify-out/graph.json" ;;
@@ -31,10 +36,10 @@ prep() {
     /work/dupid) awk '/^      "id": /{n++; if(n==1)first=$0; else if(n==2)$0=first} {print}' "$g" > "$d/graphify-out/graph.json" ;;
     /work/diff)
       cp "$g" "$d/graphify-out/a.json"
-      cp /corpus/ggo-testdata/graphify-out/graph.json "$d/graphify-out/b.json" ;;
+      cp "$t" "$d/graphify-out/b.json" ;;
     /work/merge)
       cp "$g" "$d/graphify-out/base.json"
-      cp /corpus/ggo-testdata/graphify-out/graph.json "$d/graphify-out/cur.json"
+      cp "$t" "$d/graphify-out/cur.json"
       cp "$g" "$d/graphify-out/other.json" ;;
   esac
 }
