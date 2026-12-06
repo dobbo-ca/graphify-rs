@@ -256,7 +256,15 @@ impl Builder {
                     } else {
                         String::new()
                     };
-                    seq_iota = val.is_some_and(|v| mentions_iota(v, src));
+                    // The enum is the node at the type's id, when that node is the type: a
+                    // function that differs only by case may own the id.
+                    seq_iota = val.is_some_and(|v| mentions_iota(v, src))
+                        && types.contains(&seq_type)
+                        && self
+                            .res
+                            .nodes
+                            .iter()
+                            .any(|x| x.label == seq_type && x.id == self.id(&[&seq_type]));
                 } else if val.is_some() {
                     seq_type.clear();
                     seq_iota = false;
@@ -280,7 +288,7 @@ impl Builder {
                 self.add_node(&id, &name, line(v));
                 self.contains(&id, line(v));
                 self.go_refs(&id, typ, &no_skip, src, line(s), pkgs);
-                if is_const && seq_iota && types.contains(&seq_type) {
+                if is_const && seq_iota {
                     self.res.edges.push(Edge {
                         source: self.id(&[&seq_type]),
                         target: id,
