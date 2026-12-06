@@ -1502,6 +1502,11 @@ impl Binder<'_, '_> {
                             } else {
                                 qual_has(self.quals, id, q)
                             }) && in_scope(id)
+                                // B17: a method of a receiver typed `pkg.T` is one of a type
+                                // at the import path (`?`, an unknown qualifier, is left alone)
+                                && go_typed.is_none_or(|p| {
+                                    p.is_empty() || p == "?" || contains(pkg, text(id_file, id))
+                                })
                                 && self.abs_go.get(id).is_none_or(|o| {
                                     o == q
                                         && go_typed.is_some_and(|p| {

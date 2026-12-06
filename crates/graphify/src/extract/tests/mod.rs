@@ -13,6 +13,7 @@ mod go_field_nodes;
 mod go_fields;
 mod go_iface;
 mod go_iota;
+mod go_pkg_receivers;
 mod gotargets;
 mod handoff_js_resolve;
 mod idsalt;
