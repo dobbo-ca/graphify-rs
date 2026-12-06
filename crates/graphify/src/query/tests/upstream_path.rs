@@ -1,21 +1,21 @@
-//! Upstream graphify v0.9.107 tests of `path` and its endpoint resolution, as graphify-go
-//! v0.12.0 answers them: `tests/test_path_confidence.py` (4 of 12) and
-//! `tests/test_path_type_member.py` (8 of 15).
+//! Upstream graphify v0.9.107 tests of `path` and its endpoint resolution:
+//! `tests/test_path_confidence.py` and `tests/test_path_type_member.py` (8 of 15).
 //!
-//! Go's `path` prints the hops `path_edges` returns (`renderPathChain`, graphify-rs-ihc.22) and
-//! no confidence summary line (B62); its endpoints resolve with `Graph::resolve` (id, `::`,
-//! file path, exact label, substring), with no `Type.Member` tier (B09). The rows pin the hops
-//! and the resolved nodes Go gives.
+//! `path` prints the hops `path_edges` returns (`renderPathChain`, graphify-rs-ihc.22) and, from
+//! B62 (D-121), the `Path confidence:` summary line; its endpoints resolve with
+//! `Graph::resolve` (id, `::`, file path, exact label, substring), with no token scoring
+//! (B09). The rows pin the hops and the resolved nodes.
 
 use super::load_str;
 use crate::query::{Error, Graph, PathEdge, path_edges};
 
-/// Go `PathEdge{relation, confidence, forward: true}`.
+/// A hop `PathEdge{relation, confidence, forward: true}`; `links` are not compared.
 fn fwd(relation: &str, confidence: &str) -> PathEdge {
     PathEdge {
         relation: relation.to_string(),
         confidence: confidence.to_string(),
         forward: true,
+        links: Vec::new(),
     }
 }
 
@@ -24,7 +24,39 @@ fn assert_path(name: &str, g: &Graph, from: &str, to: &str, ids: &[&str], hops: 
     let res = path_edges(g, from, to, 0, false).unwrap_or_else(|e| panic!("{name}: {e}"));
     let got: Vec<&str> = res.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(got, ids, "{name}: path nodes");
-    assert_eq!(res.edges, hops, "{name}: path hops");
+    let edges: Vec<PathEdge> = res
+        .edges
+        .into_iter()
+        .map(|e| PathEdge {
+            links: Vec::new(),
+            ..e
+        })
+        .collect();
+    assert_eq!(edges, hops, "{name}: path hops");
+}
+
+/// The `Path confidence:` line of `path_edges(g, from, to, 0, false)`.
+fn conf_line(g: &Graph, from: &str, to: &str) -> String {
+    path_edges(g, from, to, 0, false)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .confidence_line()
+}
+
+/// A chain n0 -> n1 -> ... with one link per `attrs` entry (raw JSON members).
+fn chain_graph(attrs: &[&str]) -> Graph {
+    let nodes: Vec<String> = (0..=attrs.len())
+        .map(|i| format!(r#"{{"id": "n{i}", "label": "n{i}"}}"#))
+        .collect();
+    let links: Vec<String> = attrs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!(r#"{{"source": "n{i}", "target": "n{}", {a}}}"#, i + 1))
+        .collect();
+    load_str(&format!(
+        r#"{{"directed": true, "multigraph": false, "graph": {{}}, "nodes": [{}], "links": [{}]}}"#,
+        nodes.join(", "),
+        links.join(", ")
+    ))
 }
 
 // ---- tests/test_path_confidence.py ----
@@ -42,8 +74,7 @@ fn report_graph() -> Graph {
     )
 }
 
-// pins Go v0.12.0 (the two hops, no summary line); upstream 0.9.107 ends with "Path confidence:
-// INFERRED (weakest hop 2: dispatches_to, score 0.75)" -> P3 (B62)
+// D-121 (B62): the hop tags carry the score and the summary names the weakest hop
 #[test]
 fn upstream_test_path_confidence() {
     let g = report_graph();
@@ -52,7 +83,10 @@ fn upstream_test_path_confidence() {
         "report_ireport_build",
         "report_pdfreport_build",
     ];
-    let hops = [fwd("calls", "INFERRED"), fwd("dispatches_to", "INFERRED")];
+    let hops = [
+        fwd("calls", "INFERRED 0.85"),
+        fwd("dispatches_to", "INFERRED 0.75"),
+    ];
     for name in [
         "test_cli_path_prints_weakest_hop",
         "test_mcp_shortest_path_prints_weakest_hop",
@@ -66,6 +100,22 @@ fn upstream_test_path_confidence() {
             &hops,
         );
     }
+    let res = path_edges(
+        &g,
+        "report_exporter_run",
+        "report_pdfreport_build",
+        0,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        res.chain(),
+        ".Run() --calls [INFERRED 0.85]--> .Build() --dispatches_to [INFERRED 0.75]--> .Build()"
+    );
+    assert_eq!(
+        res.confidence_line(),
+        "Path confidence: INFERRED (weakest hop 2: dispatches_to, score 0.75)"
+    );
 
     let g = load_str(
         r#"{"directed": true, "multigraph": false, "graph": {}, "nodes": [
@@ -82,10 +132,59 @@ fn upstream_test_path_confidence() {
         &["report_exporter", "report_exporter_run"],
         &[fwd("method", "EXTRACTED")],
     );
+    assert_eq!(
+        conf_line(&g, "report_exporter", "report_exporter_run"),
+        "Path confidence: EXTRACTED (weakest hop 1: method)"
+    );
+}
 
-    // Two 2-hop routes A -> C. Go's BFS visits neighbours in id order, so B1 (strong) wins.
-    // pins Go v0.12.0 (A -> B1 -> C, both EXTRACTED); upstream 0.9.107 reports the weakest of
-    // the equal-length routes (AMBIGUOUS, via B2) -> P3 (B62)
+#[test]
+fn upstream_test_path_confidence_line() {
+    // test_tier_outranks_score
+    let g = chain_graph(&[
+        r#""relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0"#,
+        r#""relation": "uses", "confidence": "AMBIGUOUS", "confidence_score": 0.9"#,
+        r#""relation": "calls", "confidence": "INFERRED", "confidence_score": 0.5"#,
+    ]);
+    assert_eq!(
+        conf_line(&g, "n0", "n3"),
+        "Path confidence: AMBIGUOUS (weakest hop 2: uses, score 0.9)"
+    );
+    // test_lowest_score_breaks_a_tier_tie_and_missing_score_is_not_weaker
+    let g = chain_graph(&[
+        r#""relation": "calls", "confidence": "INFERRED""#,
+        r#""relation": "calls", "confidence": "INFERRED", "confidence_score": 0.6"#,
+        r#""relation": "calls", "confidence": "INFERRED", "confidence_score": 0.8"#,
+    ]);
+    assert_eq!(
+        conf_line(&g, "n0", "n3"),
+        "Path confidence: INFERRED (weakest hop 2: calls, score 0.6)"
+    );
+    // test_all_extracted_without_scores_names_first_hop and
+    // test_extracted_score_is_neither_printed_nor_ranked
+    let g = chain_graph(&[
+        r#""relation": "imports", "confidence": "EXTRACTED""#,
+        r#""relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0"#,
+    ]);
+    assert_eq!(
+        conf_line(&g, "n0", "n2"),
+        "Path confidence: EXTRACTED (weakest hop 1: imports)"
+    );
+    // test_hop_without_confidence_makes_path_unknown
+    let g = chain_graph(&[
+        r#""relation": "calls", "confidence": "EXTRACTED""#,
+        r#""relation": "calls""#,
+    ]);
+    assert_eq!(
+        conf_line(&g, "n0", "n2"),
+        "Path confidence: unknown (hop 2: calls has no confidence tag)"
+    );
+}
+
+/// Upstream `_two_route_graph` and `test_multiple_routes_report_the_weakest_route`: two
+/// 2-hop routes A -> C, the one via B2 has an AMBIGUOUS hop.
+#[test]
+fn upstream_test_multiple_routes_report_the_weakest_route() {
     let g = load_str(
         r#"{"directed": true, "multigraph": false, "graph": {}, "nodes": [
  {"id": "A", "label": "A", "file_type": "code", "source_file": "m.py"},
@@ -103,8 +202,71 @@ fn upstream_test_path_confidence() {
         &g,
         "A",
         "C",
-        &["A", "B1", "C"],
-        &[fwd("calls", "EXTRACTED"), fwd("calls", "EXTRACTED")],
+        &["A", "B2", "C"],
+        &[
+            fwd("calls", "EXTRACTED"),
+            fwd("dispatches_to", "AMBIGUOUS 0.30"),
+        ],
+    );
+    assert_eq!(
+        conf_line(&g, "A", "C"),
+        "Path confidence: AMBIGUOUS (weakest hop 2: dispatches_to, score 0.3) (weakest of 2 equal-length routes)"
+    );
+    // test_single_route_has_no_equal_length_note
+    assert!(
+        !conf_line(
+            &report_graph(),
+            "report_exporter_run",
+            "report_pdfreport_build"
+        )
+        .contains("equal-length routes")
+    );
+}
+
+/// B62 acceptance: a tie where the weak route runs through the later id (`zz`) prints
+/// a -> zz -> d, and equal routes keep Go's first.
+#[test]
+fn path_tie_prints_weakest_route() {
+    let g = load_str(
+        r#"{"directed": true, "multigraph": false, "graph": {}, "nodes": [
+ {"id": "a", "label": "a"}, {"id": "b", "label": "b"}, {"id": "d", "label": "d"}, {"id": "zz", "label": "zz"}],
+"links": [
+ {"source": "a", "target": "b", "relation": "calls", "confidence": "EXTRACTED"},
+ {"source": "b", "target": "d", "relation": "calls", "confidence": "EXTRACTED"},
+ {"source": "a", "target": "zz", "relation": "calls", "confidence": "EXTRACTED"},
+ {"source": "zz", "target": "d", "relation": "calls", "confidence": "INFERRED"}]}"#,
+    );
+    let res = path_edges(&g, "a", "d", 0, false).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        res.chain(),
+        "a --calls [EXTRACTED]--> zz --calls [INFERRED]--> d"
+    );
+    assert_eq!(
+        res.confidence_line(),
+        "Path confidence: INFERRED (weakest hop 2: calls) (weakest of 2 equal-length routes)"
+    );
+}
+
+/// B62 acceptance: parallel relations and distinct tags join with `/`, forward links win over
+/// the reverse ones.
+#[test]
+fn path_joins_parallel_relations() {
+    let g = load_str(
+        r#"{"directed": true, "multigraph": true, "graph": {}, "nodes": [
+ {"id": "p", "label": "p"}, {"id": "q", "label": "q"}],
+"links": [
+ {"source": "p", "target": "q", "relation": "calls", "confidence": "EXTRACTED"},
+ {"source": "q", "target": "p", "relation": "imports", "confidence": "EXTRACTED"},
+ {"source": "p", "target": "q", "relation": "references", "confidence": "INFERRED"}]}"#,
+    );
+    let res = path_edges(&g, "p", "q", 0, false).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        res.chain(),
+        "p --calls/references [EXTRACTED/INFERRED]--> q"
+    );
+    assert_eq!(
+        res.confidence_line(),
+        "Path confidence: INFERRED (weakest hop 1: references)"
     );
 }
 

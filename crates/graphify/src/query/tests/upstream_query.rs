@@ -487,7 +487,8 @@ fn upstream_test_explain_cut_names_the_total_and_the_option() {
     let g = load_str(&nx_graph(&nodes, &links));
     let ex = explain(&g, "hub").unwrap_or_else(|e| panic!("{e}"));
     let lines = explain_lines(&ex.neighbors);
-    let full = |label: &str, loc: &str| format!("  <- {:<12} {:<32} {}", "calls", label, loc);
+    let full =
+        |label: &str, loc: &str| format!("  <- {:<12} {:<32} {} [EXTRACTED]", "calls", label, loc);
     let group = |file: &str, n: i64| format!("    <- {file:<48} {n}");
     assert_eq!(lines.len(), 24, "{lines:#?}");
     assert_eq!(lines[0], full("caller_0()", "app/mod0.py:10"), "{lines:#?}");
