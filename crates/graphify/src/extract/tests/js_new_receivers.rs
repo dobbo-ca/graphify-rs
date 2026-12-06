@@ -61,3 +61,77 @@ fn reassigned_or_parameter_names_type_nothing() {
         "param shadows"
     );
 }
+
+// Review of #183: a binding in an inner block shadows only inside that block.
+#[test]
+fn block_scoped_binding_does_not_leak() {
+    let top = "const s = new Cache();\n";
+    let if_block = format!(
+        "{top}export function f(flag) {{ if (flag) {{ const s = new Store(); s.put(); }} return s.get(); }}"
+    );
+    assert_eq!(owner_of_get(&if_block, "app_js_f"), ["lib_js_cache_get"]);
+    let try_block = "export function f() { try { const c = new Store(); } finally { c.get(); } }";
+    assert!(owner_of_get(try_block, "app_js_f").is_empty(), "try");
+    let switch = format!(
+        "{top}export function f(k) {{ switch (k) {{ case 1: {{ const s = new Store(); }} }} return s.get(); }}"
+    );
+    assert_eq!(owner_of_get(&switch, "app_js_f"), ["lib_js_cache_get"]);
+    let for_head = format!(
+        "{top}export function f(xs) {{ for (const s of xs) {{ s.get(); }} return s.get(); }}"
+    );
+    assert_eq!(owner_of_get(&for_head, "app_js_f"), ["lib_js_cache_get"]);
+    let catch = format!(
+        "{top}export function f() {{ try {{ }} catch (s) {{ s.get(); }} return s.get(); }}"
+    );
+    assert_eq!(owner_of_get(&catch, "app_js_f"), ["lib_js_cache_get"]);
+}
+
+#[test]
+fn var_hoists_out_of_its_block_and_let_does_not() {
+    let var = "export function f(flag) { if (flag) { var s = new Cache(); } return s.get(); }";
+    assert_eq!(owner_of_get(var, "app_js_f"), ["lib_js_cache_get"]);
+    let inside = "export function f() { { const s = new Cache(); return s.get(); } }";
+    assert_eq!(owner_of_get(inside, "app_js_f"), ["lib_js_cache_get"]);
+}
+
+#[test]
+fn loop_assignment_is_a_reassignment_and_a_property_write_is_not() {
+    let lp = "let it = new Store();\nexport function a(xs) { for (it of xs) {} }\n\
+              export function b() { return it.get(); }";
+    assert!(owner_of_get(lp, "app_js_b").is_empty(), "for-of assigns it");
+    let prop = "const app = new Store();\napp.locals = {};\n\
+                export function use() { return app.get(); }";
+    assert_eq!(owner_of_get(prop, "app_js_use"), ["lib_js_store_get"]);
+}
+
+// The extensions the one extractor serves all get the edge.
+#[test]
+fn every_js_ts_extension_binds() {
+    for ext in ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"] {
+        let app = format!("app.{ext}");
+        let lib = format!("lib.{ext}");
+        let src = format!(
+            "import {{ Cache }} from './lib.{ext}';\nexport function f() {{ const c = new Cache(); return c.get(); }}"
+        );
+        let results: Vec<_> = [
+            (
+                lib.as_str(),
+                "export class Cache { get() {} }\nexport class Store { get() {} }\n",
+            ),
+            (app.as_str(), src.as_str()),
+        ]
+        .iter()
+        .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+        .collect();
+        let files = vec![lib.clone(), app.clone()];
+        let ext_r = crate::extract::resolve(&results, &files, 1);
+        let got: Vec<_> = ext_r
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls" && e.target.ends_with("_get"))
+            .map(|e| e.target.clone())
+            .collect();
+        assert_eq!(got.len(), 1, "{ext}: {got:?}");
+        assert!(got[0].contains("cache"), "{ext}: {got:?}");
+    }
+}
