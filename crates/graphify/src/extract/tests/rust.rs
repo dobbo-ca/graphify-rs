@@ -2774,3 +2774,53 @@ fn test_rust_use_does_not_apply_inside_an_inline_module() {
     assert!(!calls_to(&ext, "t_glob()", "src_f_rs_"), "t_glob leaked");
     assert!(calls_to(&ext, "top_q()", "src_f_rs_"), "top_q");
 }
+
+#[test]
+fn test_rust_bare_call_never_binds_to_a_trait_method() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod util;\nmod prelude;\nmod user;\nmod tr;\nmod al;\nmod nomod;\n",
+        ),
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/prelude.rs", "pub use crate::util::helper;\n"),
+        (
+            "src/tr.rs",
+            "pub trait T {\n    fn helper(&self);\n    fn hh(&self);\n}\npub trait D {\n    fn deep(&self);\n}\n\
+             pub trait Exec {\n    fn spawn(&self);\n    fn max(&self) -> u8;\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::prelude::helper;\nuse crate::nomod::deep;\nuse std::thread::spawn;\nuse std::cmp::max;\n\
+             pub fn x1_re() { helper() }\n\
+             pub fn x6_glob_re() { deep() }\n\
+             pub fn x7_std() { spawn(|| {}); let _ = max(1, 2); }\n",
+        ),
+        ("src/nomod.rs", "mod inner;\npub use inner::*;\n"),
+        ("src/nomod/inner.rs", "pub fn deep() {}\n"),
+        (
+            "src/al.rs",
+            "use crate::util::helper as hh;\npub fn x4_alias() { hh() }\n",
+        ),
+        ("crates/other/src/lib.rs", "pub fn run() {}\n"),
+        (
+            "crates/app/src/lib.rs",
+            "mod u;\npub trait R {\n    fn run(&self);\n}\n",
+        ),
+        (
+            "crates/app/src/u.rs",
+            "use other::run;\npub fn x2_ext() { run() }\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "x1_re()", "src_util_rs_"), "x1_re");
+    assert!(
+        calls_to(&ext, "x2_ext()", "crates_other_src_lib_rs_"),
+        "x2_ext"
+    );
+    assert!(
+        calls_to(&ext, "x6_glob_re()", "src_nomod_inner_rs_"),
+        "x6_glob_re"
+    );
+    assert_eq!(out_calls(&ext, "x7_std()"), 0, "x7_std");
+    assert_eq!(out_calls(&ext, "x4_alias()"), 0, "x4_alias");
+}

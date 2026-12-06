@@ -733,6 +733,12 @@ pub fn resolve_parts(
         }
     }
     let jm_lock = Mutex::new(jm);
+    let rs_trait_method: HashSet<String> = results
+        .iter()
+        .flat_map(|r| &r.defs)
+        .filter(|d| d.trait_method)
+        .map(|d| d.id.clone())
+        .collect();
     let rs_not_fn: HashSet<String> = results
         .iter()
         .filter(|r| r.file.ends_with(".rs"))
@@ -771,6 +777,7 @@ pub fn resolve_parts(
         refd: &refd,
         jvm_imp: &jvm_imp,
         rs_not_fn: &rs_not_fn,
+        rs_trait_method: &rs_trait_method,
         jm: &jm_lock,
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
@@ -1287,6 +1294,7 @@ struct Binder<'a, 'j> {
     jvm_imp: &'a HashMap<Key2, String>,
     /// Rust `Def`s whose node is not a function: a type that took the id of a function.
     rs_not_fn: &'a HashSet<String>,
+    rs_trait_method: &'a HashSet<String>,
     jm: &'a Mutex<JsMods<'j>>,
 }
 
@@ -1791,6 +1799,20 @@ impl Binder<'_, '_> {
                     // A Rust method is called through a receiver or a type path, never as `name()`
                     // or `module::name()`: a free function of that name wins over the methods that
                     // share it. With no free function the methods stay candidates.
+                    // `f()` and `module::f()` can never call a trait method (that needs `T::f` or
+                    // `x.f()`).
+                    if (c.recv.is_empty() || module_path)
+                        && !self.rs_trait_method.is_empty()
+                        && langfamily::of(&r.file) == "rust"
+                    {
+                        let not_trait = |id: &str| !self.rs_trait_method.contains(id);
+                        if here.iter().any(|id| !not_trait(id)) {
+                            here = Cow::Owned(keep(&here, not_trait));
+                        }
+                        if all.iter().any(|id| !not_trait(id)) {
+                            all = Cow::Owned(keep(&all, not_trait));
+                        }
+                    }
                     // A name that a `use` binds narrows to the free functions of the one file its
                     // path names; with none there (a re-export), the old candidates stay.
                     if used_path && !used_files.is_empty() {

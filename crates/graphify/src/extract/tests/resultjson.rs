@@ -50,12 +50,14 @@ fn full() -> Result {
                 is_abstract: true,
                 value: true,
                 export: true,
+                trait_method: true,
             },
             Def {
                 id: s(5),
                 is_abstract: true,
                 value: true,
                 export: true,
+                trait_method: true,
                 ..Def::default()
             },
         ],

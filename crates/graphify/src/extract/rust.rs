@@ -906,6 +906,7 @@ impl Ex<'_> {
             id: mid.clone(),
             name: mname.into_owned(),
             file: self.b.file.clone(),
+            trait_method: step_aside,
             ..Def::default()
         });
         self.rust_signature(&mid, m);

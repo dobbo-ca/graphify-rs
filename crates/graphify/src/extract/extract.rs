@@ -27,6 +27,8 @@ pub struct Def {
     pub value: bool,
     /// Go `Export`: a member of an exported JS object.
     pub export: bool,
+    /// A Rust trait method: `f()` and `module::f()` never call it.
+    pub trait_method: bool,
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -37,6 +39,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     is_abstract => "Abstract",
     value => "Value",
     export => "Export",
+    trait_method => "TraitMethod",
 });
 
 /// Go `extract.Call`: indexes into `Result::call_text`.
