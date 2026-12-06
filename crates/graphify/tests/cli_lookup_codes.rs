@@ -433,3 +433,33 @@ fn affected_not_found_exits_4() {
     assert_eq!(r.code, Some(4));
     assert!(r.stderr.contains("not found"), "{}", r.stderr);
 }
+
+// ---------------------------------------------------------------- ask: qualified names
+// graphify-rs-0gc.65
+
+fn nonce_fixture() -> TempDir {
+    let d = TempDir::new();
+    graph(
+        &d,
+        &[
+            ("src_a_nonce", "A.nonce()", "src/a.ts", "L2"),
+            ("src_b_nonce", "B.nonce()", "src/b.ts", "L2"),
+        ],
+        &[],
+    );
+    d
+}
+
+#[test]
+fn ask_member_name_of_two_nodes_exits_3() {
+    let r = go(&nonce_fixture(), &["ask", "nonce"]);
+    assert_eq!(r.code, Some(3), "{}", r.stderr);
+    assert!(r.stderr.contains("is ambiguous"), "{}", r.stderr);
+}
+
+#[test]
+fn ask_qualified_name_seeds_one_node() {
+    let r = go(&nonce_fixture(), &["ask", "A.nonce()"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("Start: [A.nonce()] |"), "{}", r.stdout);
+}

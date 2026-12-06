@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::{graph_json, link_json, load_json, load_str, node_json};
-use crate::query::ask::{ScoredNode, pick_seeds, query_terms};
+use crate::query::ask::{ScoredNode, pick_seeds, query_terms, score_query};
 use crate::query::{Graph, Node, ask};
 
 /// Go `askGraph`: a rare identifier (authValidate) one hop from a common helper, plus an
@@ -571,4 +571,81 @@ fn test_hub_threshold_context_keeps_dangling_nodes() {
         "got header: {}",
         got.chars().take(120).collect::<String>()
     );
+}
+
+/// graphify-rs-0gc.51 (upstream #5080): the tail of `Class.method()` is what a query names, so
+/// it outranks an unqualified-by-bonus twin with a shorter label.
+#[test]
+fn test_ask_qualified_tail_ranks_the_member() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("w", "WidgetFactoryImpl.sweep_state()", "src/w.py", "L1"),
+            node_json("x", "x.y.z.w.v.sweep_state()", "src/x.py", "L1"),
+        ],
+        &[],
+    ));
+    let terms = query_terms("sweep state");
+    let ranked = score_query(&g, &terms, None).ranked;
+    assert_eq!(ranked[0].id, "w", "{ranked:?}");
+}
+
+/// graphify-rs-0gc.51: `get` and its forms are stopwords.
+#[test]
+fn test_query_terms_drop_get_forms() {
+    assert_eq!(query_terms("getting got gets get authorize"), ["authorize"]);
+}
+
+/// graphify-rs-0gc.51: a node in a test file counts 0.3 unless the question names tests.
+#[test]
+fn test_ask_prefers_source_over_tests() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("a_test", "run_job()", "tests/test_job.py", "L1"),
+            node_json("b_src", "run_job()", "src/job.py", "L1"),
+        ],
+        &[],
+    ));
+    let out = ask(&g, "run_job", false, 2, 2000, &[]);
+    assert!(first_node_line(&out).contains("src/job.py"), "{out}");
+    let out = ask(&g, "run_job tests", false, 2, 2000, &[]);
+    assert!(first_node_line(&out).contains("tests/test_job.py"), "{out}");
+}
+
+/// graphify-rs-0gc.51: a doc-like node counts 0.3 unless the question names docs or
+/// `--no-doc-demotion` is given.
+#[test]
+fn test_score_query_demotes_docs_with_an_opt_out() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("a_doc", "deploy()", "docs/deploy.md", "L1"),
+            node_json("b_src", "deploy()", "src/main.py", "L1"),
+        ],
+        &[],
+    ));
+    let top = |q: (&str, bool)| {
+        let terms = query_terms(q.0);
+        score_query(&g, &terms, Some(q)).ranked[0].id.clone()
+    };
+    assert_eq!(top(("deploy", true)), "b_src");
+    assert_eq!(top(("deploy", false)), "a_doc");
+    assert_eq!(top(("deploy docs", true)), "a_doc");
+}
+
+/// graphify-rs-0gc.51: the answer lists the best-scoring file first, not the hop-and-degree order.
+#[test]
+fn test_ask_groups_the_answer_by_file() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("alpha", "alpha()", "b.py", "L1"),
+            node_json("a_helper", "alpha_helper()", "a.py", "L1"),
+            node_json("b_util", "alpha_util()", "b.py", "L9"),
+        ],
+        &[
+            link_json("alpha", "a_helper", "calls", "EXTRACTED", "", "", ""),
+            link_json("alpha", "b_util", "calls", "EXTRACTED", "", "", ""),
+        ],
+    ));
+    let out = ask(&g, "alpha", false, 2, 2000, &[]);
+    let (util, helper) = (out.find("alpha_util()"), out.find("alpha_helper()"));
+    assert!(util < helper, "{out}");
 }

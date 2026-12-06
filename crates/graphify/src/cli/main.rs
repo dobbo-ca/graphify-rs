@@ -1196,6 +1196,7 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         ));
     };
     let (mut dfs, mut budget, mut relations, mut seeds) = (false, 2000, Vec::new(), Vec::new());
+    let mut demote_docs = true;
     let mut graph_path = default_graph_path();
     let rest = &args[1..];
     let mut i = 0;
@@ -1207,6 +1208,8 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         };
         if a == "--dfs" {
             dfs = true;
+        } else if a == "--no-doc-demotion" {
+            demote_docs = false;
         } else if matches!(flag, "--budget" | "--context" | "--seed" | "--graph") {
             let v = match inline {
                 Some(v) => Some(v.to_string()),
@@ -1236,8 +1239,17 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         graph_path = safe_graph_path(&graph_path)?;
     }
     let g = query_load(&graph_path)?;
-    let out = query::ask_cli(&g, question, dfs, 2, budget, &relations, &seeds)
-        .map_err(|e| lookup_err(e, stderr))?;
+    let out = query::ask_cli(
+        &g,
+        question,
+        dfs,
+        2,
+        budget,
+        &relations,
+        &seeds,
+        demote_docs,
+    )
+    .map_err(|e| lookup_err(e, stderr))?;
     w!(stdout, "{out}\n")?;
     if out == "No matching nodes found." || out.starts_with(query::NO_SEED_MATCH) {
         return Err(Error::Exit(4));

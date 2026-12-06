@@ -99,11 +99,8 @@ fn upstream_test_dfs_query_output_does_not_depend_on_hash_seed() {
 
 // ---- tests/test_query_seed_order.py ----
 
-/// `test_query_prints_the_stronger_guaranteed_seed_first_and_is_deterministic`. Go has no
-/// per-term seed guarantee: the four exact matches tie on score, the gap window keeps three, and
-/// the shorter labels (then ids) win.
-// pins Go v0.12.0 (Start: [alpha, bravo, zebra]); upstream 0.9.107 also seeds charlie and apple
-// through the per-term guarantee, charlie first -> P3 (B65)
+/// `test_query_prints_the_stronger_guaranteed_seed_first_and_is_deterministic`. The four exact
+/// matches tie on score and the gap window keeps three; the per-term guarantee adds charlie and apple.
 #[test]
 fn upstream_test_query_prints_the_stronger_guaranteed_seed_first_and_is_deterministic() {
     let mut nodes = Vec::new();
@@ -124,7 +121,9 @@ fn upstream_test_query_prints_the_stronger_guaranteed_seed_first_and_is_determin
     assert_eq!(text, ask(&g, q, false, 1, 2000, &[]), "deterministic");
     assert_eq!(
         text.split('\n').next(),
-        Some("Traversal: BFS depth=1 | Start: [alpha, bravo, zebra] | 3 nodes found"),
+        Some(
+            "Traversal: BFS depth=1 | Start: [alpha, bravo, zebra, charlie, apple] | 5 nodes found"
+        ),
         "{text}"
     );
 }
@@ -410,10 +409,7 @@ fn nodes_in_order(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `test_query_answer_leads_with_source_not_test`. Go weights no node down: the three exact
-/// matches tie, the shorter label (the doc's) leads, and the test's homonym is deduped.
-// pins Go v0.12.0 (docs/auth.md first); upstream 0.9.107 leads with pkg/auth/validators.py,
-// weighting tests and docs down -> P3 (B51)
+/// `test_query_answer_leads_with_source_not_test`. Tests and docs weigh 0.3, so the source leads.
 #[test]
 fn upstream_test_query_answer_leads_with_source_not_test() {
     let g = source_first_graph(&[]);
@@ -427,7 +423,7 @@ fn upstream_test_query_answer_leads_with_source_not_test() {
     );
     assert_eq!(
         nodes_in_order(&text).first(),
-        Some(&"docs/auth.md"),
+        Some(&"pkg/auth/validators.py"),
         "{text}"
     );
 }

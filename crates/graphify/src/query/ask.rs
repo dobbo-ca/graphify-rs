@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use gostd::regexp::Regexp;
 use gostd::strings::{fields, to_lower};
 
-use super::query::{Error, Graph, Link, Node};
+use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
 use crate::security::sanitize_label;
 
 /// Go `map[string]map[string]bool` adjacency: node id to its neighbour ids.
@@ -28,7 +28,7 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
-    ask_inner(g, question, dfs, depth, token_budget, relations, None)
+    ask_inner(g, question, dfs, depth, token_budget, relations, None, true)
 }
 
 /// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
@@ -38,7 +38,10 @@ pub const NO_SEED_MATCH: &str = "No unique node match for --seed: ";
 /// leading `[!] TRUNCATED` notice when the budget cuts nodes. Each seed resolves like an
 /// `explain` argument; a seed that matches no node or more than one is skipped and named as
 /// unresolved, and no seed resolving is the [`NO_SEED_MATCH`] answer. Unresolved seeds are named in the header.
-/// With no `seeds` the traversal starts where `ask` does.
+/// With no `seeds` the traversal starts where `ask` does, and a question that is exactly the name
+/// of two or more nodes is refused as [`Error::Ambiguous`] (graphify-rs-0gc.65). `demote_docs`
+/// is `false` for `--no-doc-demotion`.
+#[allow(clippy::too_many_arguments)]
 pub fn ask_cli(
     g: &Graph,
     question: &str,
@@ -47,8 +50,12 @@ pub fn ask_cli(
     token_budget: i64,
     relations: &[String],
     seeds: &[String],
+    demote_docs: bool,
 ) -> Result<String, Error> {
     if seeds.is_empty() {
+        if let Some(e) = name_refusal(g, question) {
+            return Err(Error::Ambiguous(e));
+        }
         return Ok(ask_inner(
             g,
             question,
@@ -57,6 +64,7 @@ pub fn ask_cli(
             token_budget,
             relations,
             Some(None),
+            demote_docs,
         ));
     }
     let (mut ids, mut unresolved) = (Vec::<String>::new(), Vec::<String>::new());
@@ -79,13 +87,37 @@ pub fn ask_cli(
         token_budget,
         relations,
         Some(Some((ids, unresolved))),
+        demote_docs,
     ))
+}
+
+/// Upstream `_query_name_refusal`: the question names two or more nodes exactly, by bare label
+/// or by member tail (`nonce` and `A.nonce()` both end in the tail `nonce`). graphify-go labels
+/// are `Class.member()`, so whole-label equality alone would never fire.
+fn name_refusal(g: &Graph, question: &str) -> Option<AmbiguousError> {
+    let q = to_lower(&fields(question).join(" "));
+    let q = q.trim_end_matches(['(', ')']);
+    if q.is_empty() {
+        return None;
+    }
+    let key = search_tokens(q).join(" ");
+    let hits: Vec<&Node> = g
+        .nodes
+        .iter()
+        .filter(|n| {
+            let norm = norm_label(n);
+            norm.trim_end_matches(['(', ')']) == q
+                || qualified_tail(&norm).is_some_and(|(_, tail)| tail == key)
+        })
+        .collect();
+    (hits.len() > 1).then(|| ambiguous(question, &hits, hits.len()))
 }
 
 /// `explicit`: `None` is plain [`ask`]; `Some(None)` is `ask_cli` without seeds; `Some(Some(..))`
 /// starts at the given node ids and lists the unresolved seeds. `Some(_)` adds the notice.
 type Explicit = Option<Option<(Vec<String>, Vec<String>)>>;
 
+#[allow(clippy::too_many_arguments)]
 fn ask_inner(
     g: &Graph,
     question: &str,
@@ -94,14 +126,23 @@ fn ask_inner(
     token_budget: i64,
     relations: &[String],
     explicit: Explicit,
+    demote_docs: bool,
 ) -> String {
     let notice = explicit.is_some();
+    let mut scores = None;
     let (seeds, unresolved) = match explicit.flatten() {
         Some(x) => x,
         None => {
             let terms = query_terms(question);
-            let scored = score_nodes(g, &terms);
-            (pick_seeds(g, &scored, 3, 0.2), Vec::new())
+            let qs = score_query(g, &terms, Some((question, demote_docs)));
+            let seeds = pick_seeds_per_term(g, &qs.ranked, &qs.per_term);
+            scores = Some(
+                qs.ranked
+                    .into_iter()
+                    .map(|s| (s.id, s.score))
+                    .collect::<HashMap<_, _>>(),
+            );
+            (seeds, Vec::new())
         }
     };
     if seeds.is_empty() {
@@ -149,6 +190,7 @@ fn ask_inner(
         &edges,
         (token_budget, notice),
         &seeds,
+        scores.as_ref(),
     );
     flag + &header + &body
 }
@@ -217,6 +259,10 @@ const QUERY_STOPWORDS: &[&str] = &[
     "work",
     "works",
     "working",
+    "get",
+    "gets",
+    "got",
+    "getting",
     // German
     "der",
     "die",
@@ -385,7 +431,95 @@ pub(super) struct ScoredNode {
 
 /// Go `scoreNodes`: the nodes with a positive score for `terms`, best first (ties: shorter
 /// label, then id).
+#[cfg(test)]
 pub(super) fn score_nodes(g: &Graph, terms: &[String]) -> Vec<ScoredNode> {
+    score_query(g, terms, None).ranked
+}
+
+/// What [`score_query`] returns: the ranking, and for each term the node that matches it best,
+/// strongest term first (upstream `_QueryScores`).
+pub(super) struct QueryScores {
+    pub ranked: Vec<ScoredNode>,
+    pub per_term: Vec<(String, String)>,
+}
+
+const QUALIFIED_MATCH_BONUS: f64 = 500.0;
+const QUALIFIED_MAX_TOKENS: usize = 4;
+const DEMOTE_WEIGHT: f64 = 0.3;
+const TEST_WORDS: &[&str] = &["test", "tests", "testing", "testcase", "unittest"];
+const DOC_WORDS: &[&str] = &["doc", "docs", "documentation", "readme"];
+const DOC_SUFFIXES: &[&str] = &[
+    ".md", ".rst", ".txt", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".json",
+];
+const DOC_DIRS: &[&str] = &["doc", "docs", "example", "examples"];
+const FILE_SUFFIXES: &[&str] = &[
+    "py", "pyi", "js", "jsx", "ts", "tsx", "mjs", "cjs", "go", "rs", "java", "kt", "kts", "c", "h",
+    "cc", "cpp", "hpp", "cs", "rb", "php", "swift", "scala", "lua", "sh", "bash", "sql", "md",
+    "rst", "txt", "yaml", "yml", "toml", "json", "ini", "cfg", "html", "htm", "css", "scss", "vue",
+    "svelte", "ex", "exs", "erl", "hs", "ml", "clj", "dart", "proto", "graphql",
+];
+
+/// Upstream `_search_tokens` of an already lowercased text: letter and digit runs, `_` a separator.
+fn search_tokens(low: &str) -> Vec<String> {
+    WORD_RE
+        .find_all_string(low, -1)
+        .iter()
+        .flat_map(|w| w.split('_'))
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Upstream `_qualified_tail` of a lowercased label: `(qualifier token count, tail words)` for
+/// `public.sweep_widget_state()` -> `(1, "sweep widget state")`, `None` when unqualified. The
+/// CamelCase fallback is dead upstream for a lowercased label and is not ported.
+fn qualified_tail(norm: &str) -> Option<(usize, String)> {
+    let mut parts: Vec<&str> = norm
+        .split(['.', ':', '/', '\\', '@'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    // trailing non-name segments: an extension or a number
+    while parts
+        .last()
+        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()) || FILE_SUFFIXES.contains(p))
+    {
+        parts.pop();
+    }
+    let (tail, head) = parts.split_last()?;
+    let n = search_tokens(&head.join(" ")).len();
+    (n > 0).then(|| (n, search_tokens(tail).join(" ")))
+}
+
+/// Upstream `_query_path_weight`: tests and docs count `DEMOTE_WEIGHT` unless the question asks
+/// for them (`config` is no keep word).
+fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
+    let path = n.source_file.replace('\\', "/");
+    let low = to_lower(&path);
+    let parts: Vec<&str> = low.split('/').collect();
+    let (dirs, file) = parts.split_at(parts.len() - 1);
+    if !keep_tests
+        && (crate::cli::lookup::is_test_path(&path)
+            || dirs.contains(&"testing")
+            || file[0] == "conftest.py")
+    {
+        return DEMOTE_WEIGHT;
+    }
+    if !keep_docs
+        && (path.is_empty()
+            || n.file_type == "document"
+            || n.file_type == "paper"
+            || DOC_SUFFIXES.iter().any(|s| file[0].ends_with(s))
+            || dirs.iter().any(|d| DOC_DIRS.contains(d)))
+    {
+        return DEMOTE_WEIGHT;
+    }
+    1.0
+}
+
+/// Upstream `_score_query`. `query` is `Some((question, demote_docs))` for `ask`: tests and docs
+/// are demoted, a question that is a qualified name (`A.nonce()`) outranks its tail twins, and
+/// the best node of each term is recorded; `None` scores as Go does.
+pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
     let idf = compute_idf(g, terms);
     let joined = terms.join(" ");
     let mut joined_w = 1.0;
@@ -395,43 +529,90 @@ pub(super) fn score_nodes(g: &Graph, terms: &[String]) -> Vec<ScoredNode> {
             joined_w = w;
         }
     }
+    let (mut keep_tests, mut keep_docs, mut qname) = (true, true, String::new());
+    if let Some((question, demote)) = query {
+        let words: HashSet<String> = terms.iter().flat_map(|t| search_tokens(t)).collect();
+        keep_tests = TEST_WORDS.iter().any(|w| words.contains(*w));
+        keep_docs = !demote || DOC_WORDS.iter().any(|w| words.contains(*w));
+        let q = to_lower(&fields(question).join(" "));
+        if q.contains(['.', ':']) {
+            qname = q.trim_end_matches(['(', ')']).to_string();
+        }
+    }
+    // per term: (singleton score, degree, label length, id), the best by score, degree desc,
+    // shorter label, id
+    let mut best: HashMap<&str, (f64, usize, usize, &str)> = HashMap::new();
     let mut out = Vec::new();
     for nd in &g.nodes {
         let norm = norm_label(nd);
         let bare = norm.trim_end_matches(['(', ')']);
         let source = to_lower(&nd.source_file);
         let attrs = attributes_text(nd);
+        let nid_lower = to_lower(&nd.id);
+        let weight = if query.is_some() {
+            path_weight(nd, keep_tests, keep_docs)
+        } else {
+            1.0
+        };
+        let degree = g.adj.get(&nd.id).map_or(0, BTreeSet::len);
+        let label_len = label_of(nd).len();
         let mut score = 0.0;
         if !joined.is_empty() {
-            let nid_lower = to_lower(&nd.id);
             if joined == norm || joined == bare || joined == nid_lower {
                 score += EXACT_MATCH_BONUS * 10.0 * joined_w;
             } else if norm.starts_with(&joined) || bare.starts_with(&joined) {
                 score += PREFIX_MATCH_BONUS * 10.0 * joined_w;
+            } else if let Some((q, tail)) = qualified_tail(&norm)
+                && q <= QUALIFIED_MAX_TOKENS
+                && tail == joined
+            {
+                score += QUALIFIED_MATCH_BONUS * joined_w / q as f64;
             }
+        }
+        if !qname.is_empty() && (qname == norm || qname == bare) {
+            score += EXACT_MATCH_BONUS * 10.0 * joined_w;
         }
         for t in terms {
             let t = t.as_str();
             let w = idf[t];
+            let mut term_score = 0.0;
+            let mut single = 0.0;
             if t == norm || t == bare {
-                score += EXACT_MATCH_BONUS * w;
+                term_score += EXACT_MATCH_BONUS * w;
             } else if norm.starts_with(t) || bare.starts_with(t) {
-                score += PREFIX_MATCH_BONUS * w;
+                term_score += PREFIX_MATCH_BONUS * w;
             } else if norm.contains(t) {
-                score += SUBSTRING_MATCH_BONUS * w;
+                term_score += SUBSTRING_MATCH_BONUS * w;
+            }
+            if t == norm || t == bare || t == nid_lower {
+                single = EXACT_MATCH_BONUS * 10.0 * w;
+            } else if norm.starts_with(t) || bare.starts_with(t) {
+                single = PREFIX_MATCH_BONUS * 10.0 * w;
             }
             if source.contains(t) {
-                score += SOURCE_MATCH_BONUS * w;
+                term_score += SOURCE_MATCH_BONUS * w;
             }
             if !attrs.is_empty() && attrs.contains(t) {
-                score += SOURCE_MATCH_BONUS * w;
+                term_score += SOURCE_MATCH_BONUS * w;
+            }
+            score += term_score;
+            single = (single + term_score) * weight;
+            if query.is_some() && single > 0.0 {
+                let cand = (single, degree, label_len, nd.id.as_str());
+                let better = best
+                    .get(t)
+                    .is_none_or(|c| (cand.0, cand.1, c.2, c.3) > (c.0, c.1, cand.2, cand.3));
+                if better {
+                    best.insert(t, cand);
+                }
             }
         }
+        score *= weight;
         if score > 0.0 {
             out.push(ScoredNode {
                 score,
                 id: nd.id.clone(),
-                label_len: label_of(nd).len() as i64,
+                label_len: label_len as i64,
             });
         }
     }
@@ -444,7 +625,43 @@ pub(super) fn score_nodes(g: &Graph, terms: &[String]) -> Vec<ScoredNode> {
         }
         a.id < b.id
     });
-    out
+    let mut per_term: Vec<_> = best.into_iter().collect();
+    per_term.sort_by(|(ta, a), (tb, b)| {
+        b.0.total_cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(b.3))
+            .then(ta.cmp(tb))
+    });
+    QueryScores {
+        ranked: out,
+        per_term: per_term
+            .into_iter()
+            .map(|(t, c)| (t.to_string(), c.3.to_string()))
+            .collect(),
+    }
+}
+
+/// Upstream `_pick_seeds` with `best_seed_by_term`: [`pick_seeds`], then the best node of each
+/// term no seed already carries in its label, so one term's collision cannot starve the others
+/// (#1445). Upstream skips a winner only when a seed shares its label; here a seed that holds
+/// the term in its label covers it, so `A.nonce()` does not pull in `B.nonce()` (D-120).
+fn pick_seeds_per_term(
+    g: &Graph,
+    scored: &[ScoredNode],
+    per_term: &[(String, String)],
+) -> Vec<String> {
+    let mut seeds = pick_seeds(g, scored, 3, 0.2);
+    for (term, id) in per_term {
+        let covered = seeds.iter().any(|s| {
+            g.node(s)
+                .is_some_and(|n| norm_label(n).contains(term.as_str()))
+        });
+        if !covered && !seeds.contains(id) {
+            seeds.push(id.clone());
+        }
+    }
+    seeds
 }
 
 /// Go `pickSeeds`: up to `max_k` seeds, stopping below `gap_ratio` of the top score, one per
@@ -655,6 +872,7 @@ fn subgraph_to_text(
     edges: &[(String, String)],
     (token_budget, notice): (i64, bool),
     seeds: &[String],
+    scores: Option<&HashMap<String, f64>>,
 ) -> (String, String) {
     let char_budget = token_budget * 3;
     let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
@@ -687,16 +905,67 @@ fn subgraph_to_text(
             dist.entry(id.as_str()).or_insert(1 << 30);
         }
     }
-    gostd::sort::slice(&mut rest, |a, b| {
-        if dist[a] != dist[b] {
-            return dist[a] < dist[b];
+    let file_of = |id: &str| g.node(id).map_or("", |n| n.source_file.as_str());
+    let by_file = scores.filter(|s| !s.is_empty()).map(|scores| {
+        let mut best: HashMap<&str, f64> = HashMap::new();
+        for id in nodes {
+            let sc = scores.get(id).copied().unwrap_or(0.0);
+            if sc > 0.0 {
+                let e = best.entry(file_of(id)).or_insert(0.0);
+                *e = e.max(sc);
+            }
         }
-        let (da, db) = (deg_of(deg, a), deg_of(deg, b));
-        if da != db {
-            return da > db;
-        }
-        a < b
+        let mut files: Vec<(&str, f64)> = best.into_iter().collect();
+        files.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        let rank: HashMap<&str, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (f, _))| (*f, i))
+            .collect();
+        (scores, rank)
     });
+    if let Some((scores, rank)) = &by_file {
+        // file-first (upstream `_subgraph_to_text` with scores): the best-scoring file first,
+        // then score, hop, degree and id; nodes the question did not match come last
+        let key = |id: &str| {
+            let sc = scores.get(id).copied().unwrap_or(0.0);
+            let fr = if sc > 0.0 {
+                rank.get(file_of(id)).copied().unwrap_or(rank.len())
+            } else {
+                rank.len()
+            };
+            (fr, sc, dist[id], deg_of(deg, id))
+        };
+        let less = |a: &&str, b: &&str| {
+            let (ka, kb) = (key(a), key(b));
+            if ka.0 != kb.0 {
+                return ka.0 < kb.0;
+            }
+            if ka.1 != kb.1 {
+                return ka.1 > kb.1;
+            }
+            if ka.2 != kb.2 {
+                return ka.2 < kb.2;
+            }
+            if ka.3 != kb.3 {
+                return ka.3 > kb.3;
+            }
+            a < b
+        };
+        gostd::sort::slice(&mut ordered, less);
+        gostd::sort::slice(&mut rest, less);
+    } else {
+        gostd::sort::slice(&mut rest, |a, b| {
+            if dist[a] != dist[b] {
+                return dist[a] < dist[b];
+            }
+            let (da, db) = (deg_of(deg, a), deg_of(deg, b));
+            if da != db {
+                return da > db;
+            }
+            a < b
+        });
+    }
     ordered.extend(rest);
 
     let mut lines = Vec::new();
