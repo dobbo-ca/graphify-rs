@@ -1596,9 +1596,10 @@ const MD_BUILTIN_GLOBALS: &[&str] = &[
 fn distinct_identifier(name: &str, file: &str) -> bool {
     let mut cs = name.chars();
     let first = cs.next().unwrap_or('_');
+    let lower = |c| gostd::unicode::category("Ll").is_some_and(|t| gostd::unicode::is(t, c));
     name.trim_start_matches('_').contains('_')
-        || (first.is_lowercase() && cs.any(char::is_uppercase))
-        || (file.ends_with(".go") && first.is_uppercase())
+        || (lower(first) && cs.any(gostd::unicode::is_upper))
+        || (file.ends_with(".go") && gostd::unicode::is_upper(first))
 }
 
 /// Upstream `_match_cited_file`: the corpus file a span such as `web/charts.js` names: the path
