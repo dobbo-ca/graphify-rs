@@ -13,7 +13,7 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds
 use super::c::sig_types;
 use super::extract::{Def, Result};
 use super::lua::first_named;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// The Go `builder` plus its `cppTParams` (the template parameters in scope).
 struct Cpp {
@@ -330,6 +330,9 @@ impl Cpp {
             {
                 self.cpp_type_refs(type_id, m.child_by_field_name("type"), src, line(m));
             }
+            if m.kind() == "field_declaration" {
+                self.cpp_fields(m, type_id, name, src);
+            }
             if m.kind() != "function_definition" {
                 continue;
             }
@@ -357,6 +360,33 @@ impl Cpp {
             });
             self.cpp_signature(&mid, m, src);
             self.cpp_calls(m.child_by_field_name("body"), &mid, src);
+        }
+    }
+
+    /// Upstream 0.9.127 `engine.py:11651`: a node and a `defines` edge from the class for each
+    /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
+    /// A method declaration is not a field.
+    fn cpp_fields(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
+        for i in 0..m.child_count() {
+            let Some(d) = m.child(i) else { continue };
+            if m.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            let fname = cpp_field_name(d, src);
+            if fname.is_empty() {
+                continue;
+            }
+            let fid = self.b.id(&[owner, &fname]);
+            self.b.add_node(&fid, &fname, line(d));
+            self.b.res.edges.push(Edge {
+                source: type_id.to_string(),
+                target: fid,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(d),
+                ..Edge::default()
+            });
         }
     }
 
@@ -500,6 +530,25 @@ fn cpp_is_method_decl(d: Option<Node<'_>>) -> bool {
     inner.is_none_or(|i| i.kind() != "parenthesized_declarator")
 }
 
+/// The member name inside a field declarator: pointers, references, arrays, initialisers and
+/// function-pointer wrappers (`(*cb)(int)`) are stripped down to the `field_identifier`.
+fn cpp_field_name(d: Node<'_>, src: &[u8]) -> String {
+    let mut cur = d;
+    loop {
+        match cur.kind() {
+            "field_identifier" => return node_text(cur, src).into_owned(),
+            "parenthesized_declarator" => match first_named(cur) {
+                Some(x) => cur = x,
+                None => return String::new(),
+            },
+            _ => match cur.child_by_field_name("declarator") {
+                Some(x) => cur = x,
+                None => return String::new(),
+            },
+        }
+    }
+}
+
 /// Go `cppDeclaratorName`: descends a function_definition's declarator chain to its innermost
 /// name, returning (scope, name). scope is non-empty only for out-of-line `Scope::name`
 /// definitions.
@@ -558,6 +607,10 @@ pub(super) fn register_kinds() {
 #[cfg(test)]
 #[path = "tests/cpp.rs"]
 mod cpp_tests;
+
+#[cfg(test)]
+#[path = "tests/cpp_lookup.rs"]
+mod cpp_lookup_tests;
 
 #[cfg(test)]
 #[path = "tests/preproc.rs"]

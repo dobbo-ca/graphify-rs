@@ -310,3 +310,22 @@ op = "add"
 kind = "edge"
 relation = "case_of"
 source_file = "*.go"
+
+# D-CPP-1 (graphify-rs-a9n.16): Rust adds a node per C++ data member and a `defines` edge from its class.
+[[rule]]
+id = "D-CPP-1"
+op = "add"
+kind = "edge"
+relation = "defines"
+
+[[rule]]
+id = "D-CPP-1"
+op = "add"
+kind = "node"
+source_file = "*.cpp"
+
+[[rule]]
+id = "D-CPP-1"
+op = "add"
+kind = "node"
+source_file = "*.h"
