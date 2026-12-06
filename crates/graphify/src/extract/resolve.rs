@@ -19,7 +19,7 @@ use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::resolve_c_sharp_dispatch;
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Imp, ImportAlias, Result};
 use super::java::resolve_java_chains;
-use super::javascript::JS_NEW_RECV;
+use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::py_spec_stem;
@@ -114,6 +114,33 @@ pub fn resolve_parts(
             let ms = methods.entry(format!("{o}\x00{}", d.name)).or_default();
             if !contains(ms, &d.id) {
                 ms.push(d.id.clone());
+            }
+        }
+    }
+
+    // The methods of an interface have a node and a `contains` edge but no def, so no call binds
+    // to them by name; a receiver of a known type finds them here.
+    let mut typed_methods = methods.clone();
+    for r in results {
+        let label: HashMap<&str, &str> = r
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
+            if let (Some(ls), Some(lt)) =
+                (label.get(e.source.as_str()), label.get(e.target.as_str()))
+                && let Some(name) = lt
+                    .strip_prefix(ls)
+                    .and_then(|x| x.strip_prefix('.'))
+                    .and_then(|x| x.strip_suffix("()"))
+            {
+                let ms = typed_methods
+                    .entry(format!("{}\x00{name}", e.source))
+                    .or_default();
+                if !contains(ms, &e.target) {
+                    ms.push(e.target.clone());
+                }
             }
         }
     }
@@ -614,6 +641,7 @@ pub fn resolve_parts(
         export: &export,
         quals: &quals,
         methods: &methods,
+        typed_methods: &typed_methods,
         supers: &supers,
         open_super: &open_super,
         imp_targets: &imp_targets,
@@ -1001,6 +1029,8 @@ struct Binder<'a, 'j> {
     export: &'a HashSet<String>,
     quals: &'a HashMap<String, QualSet>,
     methods: &'a HashMap<String, Vec<String>>,
+    /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
+    typed_methods: &'a HashMap<String, Vec<String>>,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
@@ -1069,6 +1099,14 @@ impl Binder<'_, '_> {
                 }
                 let mut tgt = String::new();
                 let mut conf = Confidence::INFERRED;
+                // `this.field.m()` with a declared field type: bind to that type's `m` below.
+                let mut typed = String::new();
+                if let Some(rest) = c.recv.strip_prefix(TS_TYPED_RECV)
+                    && let Some((t, orig)) = rest.split_once('\0')
+                {
+                    typed = t.to_string();
+                    c.recv = orig.to_string();
+                }
                 let is_new = c.recv == JS_NEW_RECV;
                 if is_new {
                     c.recv.clear();
@@ -1127,6 +1165,35 @@ impl Binder<'_, '_> {
                         if tgt.is_empty() {
                             continue;
                         }
+                    }
+                }
+                if tgt.is_empty() && !typed.is_empty() {
+                    // Only a type the file declares or imports binds; a name that nothing here
+                    // brings in (an external package's type) makes no edge.
+                    let mut cls: Vec<String> = ids2(self.local, &r.file, &typed).to_vec();
+                    if cls.is_empty() {
+                        cls = keep(ids(self.global, &typed), |id| {
+                            sym_imp(id) || imported.has(&r.file, text(id_file, id))
+                        });
+                    }
+                    // Exactly one visible type, as upstream: two of one name bind to nothing.
+                    // The class or interface that has the method, itself or by inheritance.
+                    let hits: Vec<String> = cls
+                        .iter()
+                        .map(|k| {
+                            self_target(
+                                k,
+                                &c.callee,
+                                false,
+                                self.typed_methods,
+                                self.supers,
+                                self.open_super,
+                            )
+                        })
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if cls.len() == 1 && hits.len() == 1 {
+                        tgt.clone_from(&hits[0]);
                     }
                 }
                 if !tgt.is_empty() {
