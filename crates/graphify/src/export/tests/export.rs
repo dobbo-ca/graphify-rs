@@ -867,3 +867,31 @@ fn test_to_json_declares_multigraph_when_links_are_parallel() {
         assert_eq!(read_graph(&path).multigraph, want);
     }
 }
+
+/// D-122: a lost node whose file is on disk but sits under a path the walk pruned or ignored is
+/// not an eviction to refuse; one outside them still is.
+#[test]
+fn test_shrink_guard_walk_excluded() {
+    let n_a = node("a", "pkg/a.go");
+    let n_w = node("w", ".claude/worktrees/x/w.go");
+    let n_i = node("i", "pkg/i.go");
+    let mut dirs = Vec::new();
+    let root = TempDir::new();
+    root.write(".claude/worktrees/x/w.go", b"x");
+    root.write("pkg/i.go", b"x");
+    let path = seed(&mut dirs, &[&n_a, &n_w, &n_i]);
+    let guard = crate::export::read_shrink_guard(&path).expect("guard");
+    let g = graph_with(&[&n_a]);
+    let root = root.path().to_str().expect("temp dir is UTF-8");
+    let none = BTreeSet::new();
+    let pruned = vec![".claude/worktrees/".to_string()];
+    let ignored = vec!["pkg/i.go".to_string()];
+
+    let r = guard.check(&g, &none, root, &[pruned.as_slice()]);
+    assert!(
+        matches!(r, Err(Error::GraphShrink(_))),
+        "ignore-free file still refused: {r:?}"
+    );
+    let r = guard.check(&g, &none, root, &[pruned.as_slice(), ignored.as_slice()]);
+    assert!(r.is_ok(), "walk-excluded lost nodes: {r:?}, want nil");
+}

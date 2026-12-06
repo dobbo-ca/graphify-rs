@@ -588,7 +588,7 @@ pub(crate) fn write_outputs(
     // Anti-shrink guard first, before any output is written: on a refused shrink every output
     // is left as it is, so graphify-out stays consistent.
     if let Some(guard) = &guard
-        && let Err(e) = guard.check(&g, &skipped, root)
+        && let Err(e) = guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned])
     {
         drop_cache(&mut saved);
         // A shrink/unverifiable refusal is a fail-safe, not a build failure.

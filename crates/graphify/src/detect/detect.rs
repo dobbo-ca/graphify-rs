@@ -735,6 +735,9 @@ pub struct WalkReport {
     /// Paths the ignore rules dropped, relative to the root; a pruned directory counts once and
     /// ends in `/` (D-119). In walk order, not sorted.
     pub ignored: Vec<String>,
+    /// Directories pruned as a skip dir or a nested worktree, relative to the root, ending in `/`
+    /// (D-122). Not in `ignored`, which drives the build summary. Walk order.
+    pub pruned: Vec<String>,
     /// The part of `skipped` that is neither ignored nor sensitive: upstream's `unclassified`
     /// (D-119). Drives the build summary's warning; the `skipped` note stays Go's.
     pub unclassified: i64,
@@ -803,6 +806,7 @@ pub(super) fn collect_files_report_in(
                 return Walk::Continue;
             }
             if skip_dir(&dir_of(path), &d.name, env) || is_nested_worktree(path, slash_rel, env) {
+                rep.pruned.push(format!("{slash_rel}/"));
                 return Walk::SkipDir;
             }
             if ign.ignored(slash_rel, true) {
@@ -888,6 +892,7 @@ fn join_nodes(mut nodes: Vec<WalkNode>) -> WalkReport {
         out.skipped += n.rep.skipped;
         out.unclassified += n.rep.unclassified;
         out.ignored.extend(n.rep.ignored);
+        out.pruned.extend(n.rep.pruned);
         for (k, v) in n.rep.skipped_exts {
             *out.skipped_exts.entry(k).or_insert(0) += v;
         }
