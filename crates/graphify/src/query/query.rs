@@ -257,13 +257,22 @@ impl Graph {
         let lq = to_lower(q);
         let suffix = format!("/{lq}");
         // A file name beats a same-shaped `Type.Member`: `config.json` is never `Config.Json`.
-        if q.contains('.')
-            && self.nodes.iter().any(|n| {
-                let sf = to_lower(&n.source_file);
-                sf == lq || sf.ends_with(&suffix)
-            })
-        {
-            return Ok(None);
+        if q.contains('.') {
+            let in_file: Vec<&Node> = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    let sf = to_lower(&n.source_file);
+                    sf == lq || sf.ends_with(&suffix)
+                })
+                .collect();
+            if !in_file.is_empty() {
+                let files = file_nodes(&in_file);
+                if files.len() > 1 {
+                    return Err(Error::Ambiguous(ambiguous(s, &files, files.len())));
+                }
+                return Ok(files.first().copied());
+            }
         }
         let chain = q.contains('.').then(|| self.parents());
         let (quals, mem) = match q.rsplit_once('.') {
@@ -564,7 +573,7 @@ fn quote_no_node(s: &str) -> String {
 
 /// A label as a symbol: no trailing `()`, no leading `.`.
 fn member_name(s: &str) -> &str {
-    let s = s.trim();
+    let s = gostd::strings::trim_space(s);
     s.strip_suffix("()").unwrap_or(s).trim_start_matches('.')
 }
 
@@ -574,7 +583,7 @@ fn member_tail(s: &str) -> &str {
 }
 
 /// Of several hits, the ones passing `exact` when any do (hits differing only by case).
-fn prefer_case<'a>(hits: Vec<&'a Node>, exact: impl Fn(&Node) -> bool) -> Vec<&'a Node> {
+fn prefer_case(hits: Vec<&Node>, exact: impl Fn(&Node) -> bool) -> Vec<&Node> {
     if hits.len() > 1 && hits.iter().any(|n| exact(n)) {
         return hits.into_iter().filter(|n| exact(n)).collect();
     }
