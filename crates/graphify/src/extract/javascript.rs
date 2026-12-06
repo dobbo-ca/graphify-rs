@@ -2271,8 +2271,11 @@ fn js_this_rebound(n: Node<'_>, body_start: u32, src: &[u8]) -> bool {
                 .and_then(|ps| ps.named_child(0))
                 .is_some_and(|first| {
                     let t = node_text(first, src);
-                    t.strip_prefix("this")
-                        .is_some_and(|r| !r.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+                    t.strip_prefix("this").is_some_and(|r| {
+                        !r.starts_with(|c: char| {
+                            c == '_' || gostd::unicode::is_letter(c) || gostd::unicode::is_number(c)
+                        })
+                    })
                 });
             let own_node = a
                 .parent()
