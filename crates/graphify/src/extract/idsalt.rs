@@ -123,16 +123,16 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .filter(|(_, v)| v.len() > 1)
         .filter_map(|(plain, v)| {
             let public = |raw: &&str| {
-                let name = raw.rsplit('\0').next().unwrap_or(raw);
+                let name = raw.rsplit('\0').next().unwrap_or(*raw);
                 if go {
                     name.chars().next().is_some_and(gostd::unicode::is_upper)
                 } else {
                     !name.starts_with('_')
                 }
             };
-            let mut it = v.iter().filter(public);
+            let mut it = v.iter().copied().filter(|raw| public(raw));
             match (it.next(), it.next()) {
-                (Some(one), None) => Some((plain.to_string(), (*one).to_string())),
+                (Some(one), None) => Some((plain.to_string(), one.to_string())),
                 _ => None,
             }
         })
