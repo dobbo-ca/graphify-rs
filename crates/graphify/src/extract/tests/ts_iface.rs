@@ -202,3 +202,46 @@ fn interface_signature_steps_aside_from_other_nodes() {
         assert!(r.type_refs.iter().any(|t| t.name == "Y"), "{name}");
     }
 }
+
+// Review of #184: the type refs of a signature are rewritten from the placeholder to the final
+// node id, also when the node steps aside.
+#[test]
+fn signature_type_refs_belong_to_the_final_node_id() {
+    crate::extract::kinds::register_kinds();
+    let src = "export function foo_bar() {}\nexport interface Foo { bar(): Y; bar_baz(x: Z): void }\nexport interface StoreIface { fetchRows(): Row[] }\n";
+    let r = file_from_bytes("src/o.ts", src.as_bytes());
+    let from = |name: &str| {
+        r.type_refs
+            .iter()
+            .filter(|t| t.name == name)
+            .map(|t| t.from_id.clone())
+            .collect::<Vec<_>>()
+    };
+    // `foo_bar` is taken by the function, so `Foo.bar()` steps aside.
+    assert_eq!(from("Y"), vec!["src_o_ts_foo_bar_sig".to_string()]);
+    assert_eq!(
+        from("Row"),
+        vec!["src_o_ts_storeiface_fetchrows".to_string()]
+    );
+    assert!(
+        r.type_refs.iter().all(|t| !t.from_id.starts_with('\0')),
+        "no placeholder left: {:?}",
+        r.type_refs
+    );
+    // Resolved: the edge from the method node to an imported type.
+    let edges = resolved(&[
+        ("src/row.ts", "export interface Row { id: number }\n"),
+        (
+            "src/s.ts",
+            "import { Row } from './row';\nexport interface StoreIface { fetchRows(): Row[] }\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&(
+            "StoreIface.fetchRows()".into(),
+            "references".into(),
+            "Row".into()
+        )),
+        "{edges:?}"
+    );
+}
