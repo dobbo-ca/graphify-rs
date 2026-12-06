@@ -494,6 +494,13 @@ fn test_markdown_atx_headings_and_fences() {
         .collect();
     assert_eq!(
         labels,
-        ["Title", "Setup", "Indented", "C#", "After Tilde", "After Long"]
+        [
+            "Title",
+            "Setup",
+            "Indented",
+            "C#",
+            "After Tilde",
+            "After Long"
+        ]
     );
 }

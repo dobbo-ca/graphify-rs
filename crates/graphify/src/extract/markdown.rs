@@ -32,7 +32,7 @@ static MD_HEADING: LazyLock<Regexp> =
 /// An opening or closing code fence: the fence char and its run length, plus the rest of the
 /// line.
 fn fence(line: &str) -> Option<(u8, usize, &str)> {
-    let t = line.trim_start();
+    let t = line.trim_start_matches(gostd::unicode::is_space);
     let c = *t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~'))?;
     let n = t.bytes().take_while(|&b| b == c).count();
     (n >= 3).then(|| (c, n, &t[n..]))
@@ -83,7 +83,8 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         let loc = line(n);
         // D-115: a fence closes only on the same char, at least as long, with nothing after it.
         if let Some((oc, on)) = open_fence {
-            if fence(line_text).is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
+            if fence(line_text)
+                .is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
             {
                 open_fence = None;
             }

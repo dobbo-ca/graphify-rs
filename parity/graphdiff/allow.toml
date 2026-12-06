@@ -135,3 +135,20 @@ kind = "edge"
 relation = "calls"
 source_file = "*.rs"
 corpus = "rust"
+
+# D-115: a `#` line inside a `~~~` block is no markdown heading, so the curl docs lose those nodes and their contains edges.
+
+[[rule]]
+id = "D-115"
+op = "remove"
+kind = "node"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-115"
+op = "remove"
+kind = "edge"
+relation = "contains"
+source_file = "*.md"
+corpus = "curl"
