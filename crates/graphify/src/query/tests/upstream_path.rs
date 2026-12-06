@@ -187,8 +187,8 @@ fn file_name_graph() -> Graph {
 
 /// `test_type_member_in_two_files_is_refused` and `test_overloaded_member_is_refused_with_ids`:
 /// `PdfReport.Build` matches no tier, so `path` fails before it searches.
-// pins Go v0.12.0 (`no node matching "PdfReport.Build"`); upstream 0.9.107 exits 3 with
-// "Ambiguous: 'PdfReport.Build' matches 2 nodes ..." -> P3 (B09)
+// D-046 (B09): upstream 0.9.107 exits 3 with "Ambiguous: 'PdfReport.Build' matches 2 nodes ..."
+// (Go v0.12.0 had no match)
 #[test]
 fn upstream_test_type_member_is_refused() {
     let two_files = write_nodes(
@@ -231,33 +231,29 @@ fn upstream_test_type_member_is_refused() {
             "pdf",
         ),
     ] {
+        // D-046: `Type.Member` resolves through the type's membership edge, so two rivals tie.
         match path_edges(g, from, to, 0, false) {
-            Err(Error::Other(e)) => {
-                assert_eq!(e, r#"no node matching "PdfReport.Build""#, "{name}")
-            }
-            r => panic!("{name}: path = {r:?}, want no node matching"),
+            Err(Error::Ambiguous(e)) => assert_eq!(e.candidates.len(), 2, "{name}"),
+            r => panic!("{name}: path = {r:?}, want ambiguous"),
         }
     }
 }
 
 /// `test_enclosing_types_qualify_a_nested_member` and
-/// `test_namespace_qualifier_is_refused_with_the_bare_type_members`: no dotted query matches a
-/// label or id, so none resolves. `Inner.Outer` and `Acme.Io.Outer.Go` resolve to nothing
-/// upstream too.
-// pins Go v0.12.0 (no match for Outer.Inner.Go, Inner.Go, Outer.Go, Outer.Inner); upstream
-// 0.9.107 resolves them through the types' membership edges -> P3 (B09)
+/// `test_namespace_qualifier_is_refused_with_the_bare_type_members`: the enclosing types qualify
+/// a member (D-046, B09). `Inner.Outer` and `Acme.Io.Outer.Go` resolve to nothing, as upstream.
 #[test]
 fn upstream_test_nested_type_members() {
     let g = nested_graph();
-    for q in [
-        "Outer.Inner.Go",
-        "Inner.Go",
-        "Outer.Go",
-        "Outer.Inner",
-        "Inner.Outer",
-        "Acme.Io.Outer.Go",
+    for (q, want) in [
+        ("Outer.Inner.Go", Some("inner_go")),
+        ("Inner.Go", Some("inner_go")),
+        ("Outer.Go", Some("outer_go")),
+        ("Outer.Inner", Some("inner")),
+        ("Inner.Outer", None),
+        ("Acme.Io.Outer.Go", None),
     ] {
-        assert_eq!(resolved(&g, q), None, "resolve({q:?})");
+        assert_eq!(resolved(&g, q).as_deref(), want, "resolve({q:?})");
     }
 }
 
@@ -297,13 +293,13 @@ fn upstream_test_file_name_endpoint_is_not_refused_as_a_missing_member() {
 
 /// `test_file_name_beats_a_same_shaped_member`: config.json has no file node (`port` is on L2)
 /// and `Utils.Run` matches no tier.
-// pins Go v0.12.0 (no match for config.json, Utils.Run); upstream 0.9.107 resolves config_port
-// and utils_run -> P3 (B09)
+// pins Go v0.12.0 (no match for config.json); upstream 0.9.107 resolves config_port -> P3 (B09).
+// `Utils.Run` resolves to utils_run (D-046), and config.json is never `Config.Json`.
 #[test]
 fn upstream_test_file_name_beats_a_same_shaped_member() {
     let g = file_name_graph();
     assert_eq!(resolved(&g, "config.json"), None);
-    assert_eq!(resolved(&g, "Utils.Run"), None);
+    assert_eq!(resolved(&g, "Utils.Run").as_deref(), Some("utils_run"));
 }
 
 #[test]

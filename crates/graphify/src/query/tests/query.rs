@@ -266,3 +266,65 @@ fn test_resolve_file_path_tier() {
         );
     }
 }
+
+const LOOKUP_GRAPH: &str = r#"{
+  "directed": false, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"cache_redis","label":"Cache.redis()","file_type":"code","source_file":"cache.go","source_location":"L4"},
+    {"id":"cache_lush","label":"Cache.flush()","file_type":"code","source_file":"cache.go","source_location":"L9"},
+    {"id":"exp","label":"Exporter","file_type":"code","source_file":"exp.cs","source_location":"L1"},
+    {"id":"exp_run","label":".Run()","file_type":"code","source_file":"exp.cs","source_location":"L2"},
+    {"id":"exp_runall","label":".RunAll()","file_type":"code","source_file":"exp.cs","source_location":"L3"},
+    {"id":"b_run","label":"Run()","file_type":"code","source_file":"b.go","source_location":"L1"},
+    {"id":"c_run","label":"run()","file_type":"code","source_file":"c.go","source_location":"L1"}
+  ],
+  "links": [
+    {"source":"exp","target":"exp_run","relation":"method","confidence":"EXTRACTED"},
+    {"source":"exp","target":"exp_runall","relation":"method","confidence":"EXTRACTED"}
+  ]
+}"#;
+
+/// graphify-rs-0gc.9 (B09, D-046): what `resolve` answers, `Err` text when it refuses.
+fn lookup(q: &str) -> Result<Option<String>, String> {
+    let g = load_str(LOOKUP_GRAPH);
+    match g.resolve(q) {
+        Ok(n) => Ok(n.map(|n| n.id.clone())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[test]
+fn test_resolve_member_tail_and_prefix() {
+    for q in ["redis", "Cache.redis", "red", "Redis()"] {
+        assert_eq!(lookup(q), Ok(Some("cache_redis".into())), "{q}");
+    }
+}
+
+#[test]
+fn test_resolve_substring_lists_candidates() {
+    for q in ["edi", "lush"] {
+        let e = lookup(q).expect_err(q);
+        assert!(
+            e.starts_with(&format!("no node matching {q:?}; candidates: ")),
+            "{e}"
+        );
+        assert!(e.contains("Cache."), "{e}");
+    }
+}
+
+#[test]
+fn test_resolve_type_member() {
+    assert_eq!(lookup("Exporter.Run"), Ok(Some("exp_run".into())));
+    assert_eq!(lookup("exporter.runall"), Ok(Some("exp_runall".into())));
+    // fails closed: no prefix, no bare tail
+    assert_eq!(lookup("Exporter.RunA"), Ok(None));
+    assert_eq!(lookup("Cache.Run"), Ok(None));
+}
+
+#[test]
+fn test_resolve_prefers_exact_case() {
+    assert_eq!(lookup("run()"), Ok(Some("c_run".into())));
+    assert_eq!(lookup("Run()"), Ok(Some("b_run".into())));
+    // no exact case among Run()/run()/.Run(): a tie
+    assert!(lookup("RUN()").is_err());
+}
