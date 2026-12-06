@@ -9,6 +9,7 @@ mod dispatch;
 mod extract;
 mod gaps;
 mod go_const_var;
+mod go_field_nodes;
 mod go_iota;
 mod gotargets;
 mod handoff_js_resolve;
