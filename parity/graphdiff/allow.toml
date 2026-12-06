@@ -21,6 +21,94 @@ source_file = "*.go"
 # allows any added node in these files.
 [[rule]]
 id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "node"
+source_file = "*.astro"
+
+[[rule]]
+id = "D-071"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.astro"
 
 # D-074: TS interface properties and the non-function properties of a type literal bound to a type
 # alias are nodes with a defines edge from the type (graphify-rs-a9n.14; beyond upstream). The node
@@ -32,15 +120,6 @@ kind = "node"
 source_file = "*.ts"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.ts"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -54,15 +133,6 @@ kind = "node"
 source_file = "*.tsx"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.tsx"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -76,15 +146,6 @@ kind = "node"
 source_file = "*.mts"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.mts"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -98,15 +159,6 @@ kind = "node"
 source_file = "*.cts"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.cts"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -120,15 +172,6 @@ kind = "node"
 source_file = "*.vue"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.vue"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -142,15 +185,6 @@ kind = "node"
 source_file = "*.svelte"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-source_file = "*.svelte"
-
-[[rule]]
-id = "D-071"
-
 id = "D-074"
 op = "add"
 kind = "edge"
@@ -164,11 +198,6 @@ kind = "node"
 source_file = "*.astro"
 
 [[rule]]
-id = "D-071"
-op = "add"
-kind = "edge"
-relation = "case_of"
-
 id = "D-074"
 op = "add"
 kind = "edge"

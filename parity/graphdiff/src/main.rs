@@ -597,6 +597,14 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// The committed allowlist must parse: CI skips the parity jobs on PRs, so nothing else loads
+    /// it before a merge.
+    #[test]
+    fn committed_allowlist_parses() {
+        let rules = parse_rules(include_bytes!("../allow.toml")).unwrap();
+        assert!(!rules.is_empty());
+    }
+
     fn node(id: &str, label: &str, file: &str) -> Node {
         Node {
             id: id.into(),
