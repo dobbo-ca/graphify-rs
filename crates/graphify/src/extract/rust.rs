@@ -298,6 +298,18 @@ fn crate_imports(
     }
 }
 
+/// Whether `n` sits inside a `mod` with a body.
+fn in_inline_mod(n: Node<'_>) -> bool {
+    let mut up = n.parent();
+    while let Some(p) = up {
+        if p.kind() == "mod_item" {
+            return true;
+        }
+        up = p.parent();
+    }
+    false
+}
+
 /// The names that the `use` argument `n` binds: the last segment of a path, the alias of
 /// `as`, and each item of a `{..}` list. A glob binds none that the file can name.
 fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
@@ -953,7 +965,8 @@ impl Ex<'_> {
                             let name = node_text(f, src);
                             // A local names no free function. A name that a `use` binds
                             // is the item of the module that the path names, or no item.
-                            let imp = self.used.get(&*name);
+                            // A `use` of the file does not reach into an inline module.
+                            let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
                             if rust_bound(c, &name, src) || imp.is_some_and(String::is_empty) {
                                 self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
                             } else if let Some(path) = imp {

@@ -1200,6 +1200,58 @@ fn rs_visible(caller: &str, callee: &str) -> bool {
     caller == callee || rs_scope(caller).is_some_and(|c| rs_scope(callee) == Some(c))
 }
 
+/// The files that can declare the items of the module that a `use` path of `from` names
+/// (`crate::a`, `self::b`, `super`): `<mod>.rs` or `<mod>/mod.rs` under the `src/` of `from`, or
+/// `lib.rs` and `main.rs` for the crate root. Empty when the path leaves the file tree (an inline
+/// module, a path above the root) or `from` is not under a `src/`.
+fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
+    let (root, rel) = match from.find("/src/") {
+        Some(i) => (&from[..i + 5], &from[i + 5..]),
+        None => match from.strip_prefix("src/") {
+            Some(r) => ("src/", r),
+            None => return Vec::new(),
+        },
+    };
+    // A file under `src/bin/` is a crate root of its own: `crate::` is not the library.
+    if rel.starts_with("bin/") {
+        return Vec::new();
+    }
+    // The module path of the file: `h1.rs` is `h1`, `m/mod.rs` is `m`, `lib.rs` is the root.
+    let mut cur: Vec<&str> = rel.trim_end_matches(".rs").split('/').collect();
+    if cur.last() == Some(&"mod") || (cur.len() == 1 && matches!(cur[0], "lib" | "main")) {
+        cur.pop();
+    }
+    let mut segs = path.split("::");
+    let mut m: Vec<&str> = match segs.next() {
+        Some("crate") => Vec::new(),
+        Some("self") => cur,
+        Some("super") => {
+            let mut c = cur;
+            if c.pop().is_none() {
+                return Vec::new();
+            }
+            c
+        }
+        _ => return Vec::new(),
+    };
+    for s in segs {
+        if s == "super" {
+            if m.pop().is_none() {
+                return Vec::new();
+            }
+        } else if s != "self" {
+            m.push(s);
+        }
+    }
+    let base = format!("{root}{}", m.join("/"));
+    let cands = if m.is_empty() {
+        vec![format!("{root}lib.rs"), format!("{root}main.rs")]
+    } else {
+        vec![format!("{base}.rs"), format!("{base}/mod.rs")]
+    };
+    cands.into_iter().filter(|f| corpus.contains(f)).collect()
+}
+
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
     abs_go: &'a HashMap<String, String>,
@@ -1369,11 +1421,14 @@ impl Binder<'_, '_> {
                 if local_var {
                     c.recv.clear();
                 }
+                // A bare call of a name that a `use` binds: the files of the module it names.
                 let used_path = c.recv.starts_with(RS_USED_RECV);
+                let mut used_files: Vec<String> = Vec::new();
                 if used_path {
-                    c.recv.drain(..RS_USED_RECV.len());
+                    used_files = rs_module_files(&r.file, &c.recv[RS_USED_RECV.len()..], corpus);
+                    c.recv.clear();
                 }
-                let module_path = used_path || c.recv.starts_with(RS_MODULE_RECV);
+                let module_path = c.recv.starts_with(RS_MODULE_RECV);
                 if c.recv.starts_with(RS_MODULE_RECV) {
                     c.recv.drain(..RS_MODULE_RECV.len());
                 }
@@ -1662,8 +1717,6 @@ impl Binder<'_, '_> {
                             here = Cow::Owned(vec![best]);
                         }
                     }
-                    // A `use` only narrows the candidates: with none left, the old ones stay.
-                    let before = used_path.then(|| (here.clone(), all.clone()));
                     if !c.recv.is_empty() {
                         let q = recv_tail(&c.recv);
                         // An interface method answers to a receiver typed as its interface, not to
@@ -1738,7 +1791,23 @@ impl Binder<'_, '_> {
                     // A Rust method is called through a receiver or a type path, never as `name()`
                     // or `module::name()`: a free function of that name wins over the methods that
                     // share it. With no free function the methods stay candidates.
+                    // A name that a `use` binds narrows to the free functions of the one file its
+                    // path names; with none there (a re-export), the old candidates stay.
+                    if used_path && !used_files.is_empty() {
+                        let named = |id: &str| {
+                            let o = text(owner, id);
+                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                                && !self.rs_not_fn.contains(id)
+                                && used_files.iter().any(|f| f == text(id_file, id))
+                        };
+                        let n = keep(&all, named);
+                        if !n.is_empty() {
+                            here = Cow::Owned(keep(&here, named));
+                            all = Cow::Owned(n);
+                        }
+                    }
                     if (c.recv.is_empty() || module_path)
+                        && !used_path
                         && !local_var
                         && langfamily::of(&r.file) == "rust"
                     {
@@ -1781,12 +1850,6 @@ impl Binder<'_, '_> {
                                     .as_slice(),
                             );
                         }
-                    }
-                    if let Some((h, a)) = before
-                        && here.is_empty()
-                        && all.is_empty()
-                    {
-                        (here, all) = (h, a);
                     }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.

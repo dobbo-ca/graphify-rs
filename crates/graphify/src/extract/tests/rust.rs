@@ -2706,3 +2706,71 @@ fn test_rust_use_in_an_inline_module_or_a_function_applies_to_its_own_scope_only
     assert!(to("c_w2()", "src_g_rs_"), "c_w2");
     assert!(!to("c_w2()", "src_h_rs_"), "c_w2 leaked");
 }
+
+fn calls_to(ext: &Extraction, from: &str, file: &str) -> bool {
+    let id = node_id(ext, from).to_string();
+    ext.edges
+        .iter()
+        .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+}
+
+#[test]
+fn test_rust_use_narrows_only_to_the_file_its_path_names() {
+    // (a) a re-export in the named file, and a namesake in another crate
+    let ext = run(&[
+        ("crates/a/src/lib.rs", "mod util;\nmod user;\nmod imp;\n"),
+        ("crates/a/src/util.rs", "pub use crate::imp::helper;\n"),
+        ("crates/a/src/imp.rs", "pub fn helper() {}\n"),
+        (
+            "crates/a/src/user.rs",
+            "use crate::util::helper;\npub fn c_cross() { helper() }\n",
+        ),
+        ("crates/b/src/lib.rs", "pub mod util;\n"),
+        ("crates/b/src/util.rs", "pub fn helper() {}\n"),
+    ]);
+    assert!(calls_to(&ext, "c_cross()", "crates_a_src_imp_rs_"), "(a)");
+    assert!(!calls_to(&ext, "c_cross()", "crates_b_"), "(a) other crate");
+    // (b) a re-export, and a namesake under the directory of the named module
+    let ext = run(&[
+        ("src/lib.rs", "mod util;\nmod user;\nmod a;\n"),
+        ("src/util.rs", "mod inner2;\npub use crate::a::helper;\n"),
+        ("src/util/inner2.rs", "pub fn helper() {}\n"),
+        ("src/a.rs", "pub fn helper() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::util::helper;\npub fn c_reexp() { helper() }\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c_reexp()", "src_a_rs_"), "(b)");
+    // (c) an inline module, and a file module of the same name
+    let ext = run(&[
+        ("src/lib.rs", "mod selfm;\nmod m;\n"),
+        (
+            "src/selfm.rs",
+            "mod m {\n    pub fn leak2() {}\n}\nuse self::m::leak2;\npub fn c_selfm() { leak2() }\n",
+        ),
+        ("src/m.rs", "pub fn leak2() {}\n"),
+    ]);
+    assert!(calls_to(&ext, "c_selfm()", "src_selfm_rs_"), "(c)");
+}
+
+#[test]
+fn test_rust_use_does_not_apply_inside_an_inline_module() {
+    let ext = run(&[
+        ("src/lib.rs", "mod f;\nmod p;\nmod q;\n"),
+        ("src/f.rs", "pub fn leak() {}\n"),
+        (
+            "src/p.rs",
+            "use crate::f::leak;\nmod inner {\n    pub fn leak() {}\n    pub fn t_inner() { leak() }\n}\n",
+        ),
+        (
+            "src/q.rs",
+            "use crate::f::leak;\npub fn top_q() { leak() }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn leak() {}\n    fn t_glob() { leak() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "t_inner()", "src_p_rs_"), "t_inner");
+    assert!(!calls_to(&ext, "t_inner()", "src_f_rs_"), "t_inner leaked");
+    assert!(calls_to(&ext, "t_glob()", "src_q_rs_"), "t_glob");
+    assert!(!calls_to(&ext, "t_glob()", "src_f_rs_"), "t_glob leaked");
+    assert!(calls_to(&ext, "top_q()", "src_f_rs_"), "top_q");
+}
