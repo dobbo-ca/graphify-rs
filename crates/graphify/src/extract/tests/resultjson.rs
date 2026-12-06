@@ -181,6 +181,7 @@ fn full() -> Result {
         ],
         go_mods: BTreeMap::from([(s(1), s(2)), (s(3), s(4))]),
         default: s(13),
+        default_members: Vec::new(),
         exports: vec![s(14), s(15)],
         type_aliases: vec![s(16), s(17)],
         java_rets: vec![s(18), s(19)],

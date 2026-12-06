@@ -1041,6 +1041,8 @@ impl Binder<'_, '_> {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
+            // graphify-rs-0gc.41: `import m from './obj'; m.foo()` with `export default { foo() {} }`.
+            let default_objs: OnceCell<HashMap<String, HashMap<String, String>>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| {
@@ -1132,6 +1134,23 @@ impl Binder<'_, '_> {
                     (tgt, conf) = self
                         .cs
                         .bind(&mut csm, &r.file, &c.caller_id, &c.callee, &c.recv);
+                } else if let Some(id) = (langfamily::of(&r.file) == "jsts" && !c.recv.is_empty())
+                    .then(|| {
+                        default_objs
+                            .get_or_init(|| {
+                                let mut jm = self
+                                    .jm
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                jm.default_objs(r)
+                            })
+                            .get(&c.recv)
+                            .and_then(|m| m.get(&c.callee))
+                    })
+                    .flatten()
+                {
+                    tgt = id.clone();
+                    conf = Confidence::EXTRACTED;
                 } else if is_self {
                     let mut slf = c.caller_id.clone();
                     // A Python def inside a method closes over the method's self. Such a def is

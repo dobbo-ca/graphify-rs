@@ -238,4 +238,23 @@ impl JsNews {
         }
         None
     }
+
+    /// Whether a function or block around `call` binds `name` itself (a parameter, a local, a
+    /// catch or loop variable): then `name` is not the module-level one.
+    pub(super) fn shadows(&self, call: Node<'_>, name: &str) -> bool {
+        let mut p = call.parent();
+        while let Some(x) = p {
+            if x.kind() != "program"
+                && (is_function(x.kind()) || is_block(x.kind()))
+                && self
+                    .scopes
+                    .get(&span(x))
+                    .is_some_and(|m| m.contains_key(name))
+            {
+                return true;
+            }
+            p = x.parent();
+        }
+        false
+    }
 }

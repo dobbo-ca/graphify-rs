@@ -37,6 +37,8 @@ pub(crate) struct JsMods<'a> {
     id_file: &'a HashMap<String, String>,
     /// File -> local name of its default export.
     defaults: HashMap<String, String>,
+    /// File -> (method name -> id) of its anonymous default object literal.
+    default_objs: HashMap<String, HashMap<String, String>>,
     /// File -> its re-exports.
     reex: HashMap<String, Vec<JsRe>>,
     /// File -> index in `results`, made by `is_fn`.
@@ -60,6 +62,7 @@ impl<'a> JsMods<'a> {
             local,
             id_file,
             defaults: HashMap::new(),
+            default_objs: HashMap::new(),
             reex: HashMap::new(),
             by_file: None,
             exp: HashMap::new(),
@@ -71,6 +74,15 @@ impl<'a> JsMods<'a> {
             }
             if !r.default.is_empty() {
                 m.defaults.insert(r.file.clone(), r.default.clone());
+            }
+            if !r.default_members.is_empty() {
+                let members = r
+                    .nodes
+                    .iter()
+                    .filter(|n| r.default_members.contains(&n.id))
+                    .map(|n| (n.label.trim_end_matches("()").to_string(), n.id.clone()))
+                    .collect();
+                m.default_objs.insert(r.file.clone(), members);
             }
             for im in &r.imps {
                 if !im.export {
@@ -258,6 +270,22 @@ impl<'a> JsMods<'a> {
                     source_location: im.loc,
                     ..Edge::default()
                 });
+            }
+        }
+        out
+    }
+
+    /// graphify-rs-0gc.41: maps each local name a default import of `r` binds to the methods of
+    /// the anonymous default object literal it imports.
+    pub(crate) fn default_objs(&mut self, r: &Result) -> HashMap<String, HashMap<String, String>> {
+        let mut out = HashMap::new();
+        for im in r.imps.iter().filter(|im| !im.export) {
+            let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("default as ")) else {
+                continue;
+            };
+            let t = self.targets(im);
+            if let Some(m) = t.first().and_then(|f| self.default_objs.get(f)) {
+                out.insert(local.to_string(), m.clone());
             }
         }
         out
