@@ -945,3 +945,28 @@ fn test_go_method_needs_its_receiver_cited() {
             .contains(&r.def("srv/s.go", "Close"))
     );
 }
+
+// D-092 (graphify-rs-0gc.74), fixture v102r/md2: `Mailer::MAXV` names a class constant, so it
+// never binds the free function `MAXV()` that shares the file; `Mailer::send` still binds (was
+// Go: an EXTRACTED edge to `MAXV()`).
+#[test]
+fn test_type_const_span_never_binds_a_free_function_d092() {
+    let r = run(&[
+        (
+            "src/Services/Mailer.php",
+            concat!(
+                "<?php\nnamespace App\\Services;\nclass Mailer {\n  const MAXV = 3;\n",
+                "  public function send() {}\n  public function deliver() {}\n}\n",
+                "class Repository {\n  public function open() {}\n}\nfunction MAXV() {}\n"
+            ),
+        ),
+        (
+            "README.md",
+            "# Docs\n\nCall `Mailer::send` here.\n\nUse `Mailer::MAXV` now.\n",
+        ),
+    ]);
+    assert_eq!(
+        r.refs(&doc("README.md")),
+        set(&[&r.def("src/Services/Mailer.php", "send")])
+    );
+}
