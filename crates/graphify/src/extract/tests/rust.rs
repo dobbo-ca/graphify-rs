@@ -2968,6 +2968,65 @@ fn test_rust_typed_field_call_binds_only_to_a_type_of_its_own_scope() {
 }
 
 #[test]
+fn test_rust_typed_field_call_binds_nothing_when_the_type_name_is_declared_twice() {
+    let bar = "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n";
+    let no_a_foo = |ext: &Extraction, who: &str| {
+        assert!(
+            !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+                && e.source.ends_with(who)
+                && e.target.starts_with("src_a_rs_foo")),
+            "{who} bound to a Foo of a.rs"
+        );
+    };
+    // a9: a file-level alias and a `Foo` of an inline module.
+    let a9 = format!(
+        "pub type Foo = crate::b::Bar;\npub struct G {{\n    f: Foo,\n}}\n\
+         impl G {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n\
+         pub mod tests {{\n{FOO_GO}}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", bar),
+        ("src/a.rs", a9.as_str()),
+    ]);
+    no_a_foo(&ext, "g_run");
+    // a7: a file-level `Foo` and an alias of an inline module.
+    let a7 = format!(
+        "{FOO_GO}pub mod inner {{\n    pub type Foo = crate::b::Bar;\n    pub struct H {{\n        f: Foo,\n    }}\n\
+         impl H {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", bar),
+        ("src/a.rs", a7.as_str()),
+    ]);
+    no_a_foo(&ext, "h_run");
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_nothing_through_a_type_alias() {
+    // The alias target is not resolved: `Foo` is `Bar`, not a type named `Foo`.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        (
+            "src/b.rs",
+            "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/a.rs",
+            "pub type Foo = crate::b::Bar;\npub struct G {\n    f: Foo,\n}\n\
+             impl G {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("g_run")
+            && e.target.contains("foo")),
+        "bound through a type alias"
+    );
+}
+
+#[test]
 fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
     // hA: `src/bin/tool.rs` is its own crate root; `crate::helpers` is not `src/helpers.rs`.
     let ext = run(&[

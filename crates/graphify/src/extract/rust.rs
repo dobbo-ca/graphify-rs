@@ -55,6 +55,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             tparams: HashSet::new(),
             used: HashMap::new(),
             field_types: HashMap::new(),
+            type_decls: HashMap::new(),
             mod_depth: 0,
         };
         walk(Some(root), |cv| {
@@ -89,6 +90,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             }
             true
         });
+        count_type_decls(root, src, &mut ex.type_decls);
         ex.rust_field_pass(root);
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
@@ -505,6 +507,22 @@ fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
     false
 }
 
+/// Counts the declarations of each type name under `n`: struct, enum, union, trait and `type`.
+fn count_type_decls(n: Node<'_>, src: &[u8], out: &mut HashMap<String, usize>) {
+    if matches!(
+        n.kind(),
+        "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+    ) {
+        *out.entry(field_text(n, "name", src).into_owned())
+            .or_default() += 1;
+    }
+    for i in 0..n.child_count() {
+        if let Some(c) = n.child(i) {
+            count_type_decls(c, src, out);
+        }
+    }
+}
+
 /// The type a struct field is declared with, as far as a call through the field reaches it: a
 /// type of the corpus, through `&`, `Box`, `Rc` and `Arc` (they deref to it) and `dyn Trait`.
 /// `local` holds the names that are known to name a type of the corpus: the types the file
@@ -605,6 +623,8 @@ struct Ex<'a> {
     /// `Struct\0field` to the name of the type the field is declared with, for `self.field.m()`
     /// calls. A struct declared twice with different types for a field clears it.
     field_types: HashMap<String, String>,
+    /// How often the file declares each type name, in any scope and as any kind.
+    type_decls: HashMap<String, usize>,
     /// How many inline `mod` bodies enclose the item being walked.
     mod_depth: u32,
 }
@@ -946,7 +966,7 @@ impl Ex<'_> {
             if let Some(c) = n.child(i)
                 && matches!(
                     c.kind(),
-                    "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+                    "struct_item" | "enum_item" | "union_item" | "trait_item"
                 )
             {
                 decls.insert(field_text(c, "name", self.src).into_owned());
@@ -1000,6 +1020,10 @@ impl Ex<'_> {
                 .child_by_field_name("type")
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
+            // Two declarations of one name share one node id, so the scope is lost: no binding.
+            if self.type_decls.get(&ty).is_some_and(|&c| c > 1) {
+                ty.clear();
+            }
             // A type the file imports names the module path: `crate::a\x01Type`.
             if !decls.contains(&ty)
                 && let Some(h) = imports.get(&ty)
