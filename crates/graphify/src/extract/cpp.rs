@@ -20,6 +20,8 @@ struct Cpp {
     b: Builder,
     /// Go `cppTParams`.
     t_params: HashSet<String>,
+    /// The ids the methods of the class being read would take: a field never takes one.
+    method_ids: HashSet<String>,
 }
 
 /// Go `extractCpp`: `None` when the parse budget stops the parse (see `builder`).
@@ -30,6 +32,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         let mut c = Cpp {
             b: Builder::new(rel),
             t_params: HashSet::new(),
+            method_ids: HashSet::new(),
         };
 
         c.cpp_items(root, src);
@@ -312,7 +315,11 @@ impl Cpp {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
+            let mut ids = HashSet::new();
+            self.cpp_method_ids(body, &name, src, &mut ids);
+            let outer = std::mem::replace(&mut self.method_ids, ids);
             self.cpp_members(body, &type_id, &name, src);
+            self.method_ids = outer;
         }
     }
 
@@ -332,6 +339,16 @@ impl Cpp {
             }
             if m.kind() == "field_declaration" {
                 self.cpp_fields(m, type_id, name, src);
+            }
+            // `template <class T> static T v;` is a variable template member.
+            if m.kind() == "template_declaration" {
+                for j in 0..m.named_child_count() {
+                    if let Some(c) = m.named_child(j)
+                        && matches!(c.kind(), "declaration" | "field_declaration")
+                    {
+                        self.cpp_fields(c, type_id, name, src);
+                    }
+                }
             }
             if m.kind() != "function_definition" {
                 continue;
@@ -363,6 +380,32 @@ impl Cpp {
         }
     }
 
+    /// The ids the methods declared or defined in a class body (also behind `#if`) would take.
+    fn cpp_method_ids(&self, body: Node<'_>, owner: &str, src: &[u8], out: &mut HashSet<String>) {
+        for i in 0..body.child_count() {
+            let Some(m) = body.child(i) else { continue };
+            if m.kind().starts_with("preproc_") {
+                self.cpp_method_ids(m, owner, src, out);
+                continue;
+            }
+            if !matches!(
+                m.kind(),
+                "function_definition" | "field_declaration" | "declaration"
+            ) {
+                continue;
+            }
+            for j in 0..m.child_count() {
+                let Some(d) = m.child(j) else { continue };
+                if m.field_name_for_child(j) == Some("declarator") && cpp_is_method_decl(Some(d)) {
+                    let (_, mname) = cpp_declarator_name(Some(d), src);
+                    if !mname.is_empty() {
+                        out.insert(self.b.id(&[owner, &mname]));
+                    }
+                }
+            }
+        }
+    }
+
     /// Upstream 0.9.127 `engine.py:11651`: a node and a `defines` edge from the class for each
     /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
     /// A method declaration is not a field.
@@ -376,7 +419,12 @@ impl Cpp {
             if fname.is_empty() {
                 continue;
             }
-            let fid = self.b.id(&[owner, &fname]);
+            // A field never takes the id of a method or of another node: `value_` beside
+            // `value()` normalises to one id, so the field steps aside.
+            let mut fid = self.b.id(&[owner, &fname]);
+            if self.method_ids.contains(&fid) || self.b.seen.contains(&fid) {
+                fid = self.b.id(&[owner, &fname, "field"]);
+            }
             self.b.add_node(&fid, &fname, line(d));
             self.b.res.edges.push(Edge {
                 source: type_id.to_string(),
@@ -536,12 +584,15 @@ fn cpp_field_name(d: Node<'_>, src: &[u8]) -> String {
     let mut cur = d;
     loop {
         match cur.kind() {
-            "field_identifier" => return node_text(cur, src).into_owned(),
+            "field_identifier" | "identifier" => return node_text(cur, src).into_owned(),
             "parenthesized_declarator" => match first_named(cur) {
                 Some(x) => cur = x,
                 None => return String::new(),
             },
-            _ => match cur.child_by_field_name("declarator") {
+            _ => match cur
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(cur))
+            {
                 Some(x) => cur = x,
                 None => return String::new(),
             },

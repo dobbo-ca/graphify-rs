@@ -311,21 +311,96 @@ kind = "edge"
 relation = "case_of"
 source_file = "*.go"
 
-# D-CPP-1 (graphify-rs-a9n.16): Rust adds a node per C++ data member and a `defines` edge from its class.
+# D-050 (graphify-rs-a9n.16): Rust adds a node per C++ data member and a `defines` edge from its class.
+# Scoped to the C++ source extensions: other languages add their own `defines` under their own ids.
+
 [[rule]]
-id = "D-CPP-1"
+id = "D-050"
 op = "add"
 kind = "edge"
 relation = "defines"
+source_file = "*.cpp"
 
 [[rule]]
-id = "D-CPP-1"
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.h"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "edge"
+relation = "defines"
+source_file = "*.hxx"
+
+[[rule]]
+id = "D-050"
 op = "add"
 kind = "node"
 source_file = "*.cpp"
 
 [[rule]]
-id = "D-CPP-1"
+id = "D-050"
+op = "add"
+kind = "node"
+source_file = "*.cc"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "node"
+source_file = "*.cxx"
+
+[[rule]]
+id = "D-050"
 op = "add"
 kind = "node"
 source_file = "*.h"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "node"
+source_file = "*.hpp"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "node"
+source_file = "*.hh"
+
+[[rule]]
+id = "D-050"
+op = "add"
+kind = "node"
+source_file = "*.hxx"
