@@ -386,6 +386,9 @@ impl Cpp {
         if let Some(body) = n.child_by_field_name("body") {
             let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
             let saved = std::mem::replace(&mut self.scope, key);
+            if n.kind() == "enum_specifier" {
+                self.cpp_enumerators(body, &type_id, &name, src);
+            }
             self.cpp_members(body, &type_id, &name, src);
             self.scope = saved;
         }
@@ -452,6 +455,40 @@ impl Cpp {
             });
             self.cpp_signature(&mid, m, src);
             self.cpp_calls(m.child_by_field_name("body"), &mid, src);
+        }
+    }
+
+    /// A node per enumerator of an `enum` / `enum class`, with a `case_of` edge from the enum.
+    /// Upstream 0.9.127 `engine.py:8235-8245`.
+    fn cpp_enumerators(&mut self, body: Node<'_>, enum_id: &str, owner: &str, src: &[u8]) {
+        for i in 0..body.named_child_count() {
+            let Some(e) = body.named_child(i) else {
+                continue;
+            };
+            if e.kind() != "enumerator" {
+                continue;
+            }
+            let mname = cpp_name_text(e.child_by_field_name("name"), src);
+            if mname.is_empty() {
+                continue;
+            }
+            // A member never takes the id of another node (`A_` and `A` in one enum).
+            let mut mid = self.b.id(&[owner, &mname]);
+            if self.b.seen.contains(&mid) {
+                mid = self.b.id(&[owner, &mname, "case"]);
+            }
+            if !self.b.seen.contains(&mid) {
+                self.b.add_node(&mid, &mname, line(e));
+                self.b.res.edges.push(Edge {
+                    source: enum_id.to_string(),
+                    target: mid,
+                    relation: Relation::CASE_OF,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: self.b.src,
+                    source_location: line(e),
+                    ..Edge::default()
+                });
+            }
         }
     }
 

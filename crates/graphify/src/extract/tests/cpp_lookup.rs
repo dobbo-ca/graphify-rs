@@ -518,3 +518,36 @@ fn template_member_declarations_are_nodes() {
         "{edges:?}"
     );
 }
+
+// graphify-rs-a9n.17: enum and enum class members are nodes with case_of edges.
+#[test]
+fn enum_members_are_nodes_with_case_of() {
+    let (nodes, edges) = graph(&[(
+        "e.h",
+        "namespace n {\nenum class Mode : int { Fast, Slow = 2 };\nenum Color { Red, Green };\nclass C { public: enum Kind { A, B }; };\n}\n",
+    )]);
+    for (e, m) in [
+        ("Mode", "Fast"),
+        ("Mode", "Slow"),
+        ("Color", "Red"),
+        ("Color", "Green"),
+        ("Kind", "A"),
+        ("Kind", "B"),
+    ] {
+        assert!(nodes.contains(m), "missing {m}: {nodes:?}");
+        assert!(
+            has(&edges, e, "case_of", m),
+            "missing {e} case_of {m}: {edges:?}"
+        );
+    }
+    assert!(has(&edges, "C", "contains", "Kind"), "{edges:?}");
+}
+
+#[test]
+fn enum_members_with_one_normalised_id_stay_separate() {
+    let (_, edges) = graph(&[("e.h", "enum E { A_, A };\n")]);
+    assert!(
+        has(&edges, "E", "case_of", "A_") && has(&edges, "E", "case_of", "A"),
+        "{edges:?}"
+    );
+}
