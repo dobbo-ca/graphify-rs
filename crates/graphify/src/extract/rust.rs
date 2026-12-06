@@ -32,11 +32,16 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             b: Builder::new(rel),
             src,
             local: HashSet::new(),
+            stub_ids: HashSet::new(),
             tparams: HashSet::new(),
         };
         walk(Some(root), |cv| {
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
+            }
+            // The id a reference to this type name stubs to.
+            if cv.kind() == "type_identifier" {
+                ex.stub_ids.insert(make_id(&[rel, &node_text(cv, src)]));
             }
             true
         });
@@ -201,6 +206,8 @@ struct Ex<'a> {
     src: &'a [u8],
     /// Go `rsLocal`: the struct, enum and trait names of the file.
     local: HashSet<String>,
+    /// The ids the type names of the file stub to (`make_id(file, name)`).
+    stub_ids: HashSet<String>,
     /// Go `rsTParams`: the type parameters in scope.
     tparams: HashSet<String>,
 }
@@ -320,6 +327,12 @@ impl Ex<'_> {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
                 "const_item" | "static_item" => self.rust_const(c, None),
+                // `extern "C" { static ERRNO: i32; }`
+                "foreign_mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_late(body);
+                    }
+                }
                 "impl_item" | "trait_item" => self.rust_late_members(c),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
@@ -360,6 +373,28 @@ impl Ex<'_> {
         self.tparams = outer;
     }
 
+    /// `id`, or `id` with `salt` (then a number) when a node holds it or a type reference of the
+    /// file will stub to it (`static REGEX: Lazy<Regex>` must not take the stub id of `Regex`).
+    /// A non-callable member never takes the id of a function, type or stub, and is never dropped.
+    fn free_id(&self, id: String, salt: &str) -> String {
+        let taken = |i: &str| self.b.seen.contains(i) || self.stub_ids.contains(i);
+        if !taken(&id) {
+            return id;
+        }
+        let mut n = 1;
+        loop {
+            let cand = if n == 1 {
+                make_id(&[&id, salt])
+            } else {
+                make_id(&[&id, salt, &n.to_string()])
+            };
+            if !taken(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
     /// Upstream `static_item` / `const_item`: a node the file (or the owner type) contains, and
     /// a reference to the types of its declared type. No `Def`: a const is no call target.
     fn rust_const(&mut self, n: Node<'_>, owner: Option<&str>) {
@@ -379,15 +414,7 @@ impl Ex<'_> {
                 self.b.id(&[o]),
             ),
         };
-        // A function or type of the same folded name already holds the id.
-        let id = if self.b.seen.contains(&id) {
-            make_id(&[&id, "const"])
-        } else {
-            id
-        };
-        if self.b.seen.contains(&id) {
-            return;
-        }
+        let id = self.free_id(id, "const");
         self.b.add_node(&id, &label, line(n));
         match owner {
             None => self.b.contains(&id, line(n)),

@@ -205,11 +205,23 @@ relation = "defines"
 source_file = "*.astro"
 
 # D-020: Rust const, static and associated const items are nodes (graphify-rs-0td.48).
+# corpus = "rust": the gate corpora hold no Rust yet (parity/graphify/groups.txt lists only json and
+# nogrammar, so filter.sh drops every .rs file); a rule for a corpus that is not in the run is ignored.
+# Enable a "rust" corpus in the gate to turn these on. The stub rule covers the sourceless nodes of the
+# types a const names (`static X: Mutex<u8>` stubs `Mutex`).
 [[rule]]
 id = "D-020"
 op = "add"
 kind = "node"
 source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-020"
+op = "add"
+kind = "node"
+source_file = ""
+corpus = "rust"
 
 [[rule]]
 id = "D-020"
@@ -217,6 +229,7 @@ op = "add"
 kind = "edge"
 relation = "contains"
 source_file = "*.rs"
+corpus = "rust"
 
 [[rule]]
 id = "D-020"
@@ -224,3 +237,4 @@ op = "add"
 kind = "edge"
 relation = "references"
 source_file = "*.rs"
+corpus = "rust"

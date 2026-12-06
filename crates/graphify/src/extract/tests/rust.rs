@@ -1950,3 +1950,48 @@ fn test_rust_const_does_not_hide_a_csharp_type_from_the_name_fallback() {
     ]);
     assert!(has_edge(&ext, "V.M()", "calls", "DB.Close()"));
 }
+
+// Review of #185: a const named after the external type it holds must not take the type stub's id,
+// a const is never dropped for a taken id, and an extern static is a const.
+
+#[test]
+fn test_rust_const_named_after_an_external_type_keeps_the_type_stub() {
+    let src = "use regex::Regex;\nuse std::sync::Mutex;\n\
+        pub static REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(\"x\").unwrap());\n\
+        pub static MUTEX: Mutex<u8> = Mutex::new(0);\n\
+        pub struct Holder { pub r: Regex }\n\
+        pub fn get() -> &'static Regex { &REGEX }\n";
+    let ext = run(&[("re.rs", src)]);
+    // The stub keeps its label and both references.
+    assert!(has_edge(&ext, "Holder", "references", "Regex"));
+    assert!(has_edge(&ext, "get()", "references", "Regex"));
+    assert!(label_set(&ext).contains("Regex"));
+    // The const is its own node, and it references the types it holds.
+    assert!(has_edge(&ext, "re.rs", "contains", "REGEX"));
+    assert!(has_edge(&ext, "re.rs", "contains", "MUTEX"));
+    assert!(has_edge(&ext, "MUTEX", "references", "Mutex"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_const_is_never_dropped_for_a_taken_id() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub fn size() {}\npub const SIZE: u8 = 1;\npub fn size_const() {}\n\
+         pub const FOO: u8 = 1;\npub mod a {\n    pub const FOO: u8 = 2;\n    pub mod b {\n        pub const FOO: u8 = 3;\n    }\n}\n",
+    )]);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "SIZE").count(), 1);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "FOO").count(), 3);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_extern_static_is_a_node() {
+    let ext = run(&[(
+        "lib.rs",
+        "extern \"C\" {\n    static ERRNO: i32;\n    fn abs(x: i32) -> i32;\n}\n",
+    )]);
+    assert!(has_edge(&ext, "lib.rs", "contains", "ERRNO"));
+}
