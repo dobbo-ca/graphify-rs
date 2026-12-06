@@ -200,10 +200,21 @@ struct Js {
     ts_fields: HashMap<String, TsFields>,
     /// Method id to the id of its class and whether the method is static.
     ts_class_of: HashMap<String, (String, bool)>,
+    /// Start bytes of the `import(...)` calls in a type position (graphify-rs-0gc.4, D-045).
+    js_type_imports: HashSet<u32>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Option<Result> {
+    extract_js_typed(rel, src, lang).map(|r| r.0)
+}
+
+/// [`extract_js`] plus the start bytes of the `import(...)` calls in a type position.
+fn extract_js_typed(
+    rel: &str,
+    src: &[u8],
+    lang: &'static Language,
+) -> Option<(Result, HashSet<u32>)> {
     parse_root(src, lang, |root| {
         let mut js = Js {
             b: Builder::new(rel),
@@ -226,6 +237,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_iface_pending: Vec::new(),
             ts_fields: HashMap::new(),
             ts_class_of: HashMap::new(),
+            js_type_imports: HashSet::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -289,14 +301,14 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
         js.flush_iface_methods();
         js_rationale(&mut js.b, src);
         js.flush_field_nodes();
-        js.b.res
+        (js.b.res, js.js_type_imports)
     })
 }
 
 /// Go `extractJSFile`: [`extract_js`] plus the dynamic_import edges, found by regex as upstream
 /// does. `None` when the parse budget stops the parse.
 pub(crate) fn extract_js_file(rel: &str, src: &[u8], lang: &'static Language) -> Option<Result> {
-    let mut res = extract_js(rel, src, lang)?;
+    let (mut res, type_imports) = extract_js_typed(rel, src, lang)?;
     let file_id = make_id(&[rel]);
     let is_word = |c: u8| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80;
     let skip_space = |mut i: usize| {
@@ -355,6 +367,10 @@ pub(crate) fn extract_js_file(rel: &str, src: &[u8], lang: &'static Language) ->
         }
         // upstream drops an empty package name
         if src[k + 1] == b'/' {
+            continue;
+        }
+        // an import type is no runtime dependency (D-045)
+        if type_imports.contains(&(at as u32)) {
             continue;
         }
         res.imps.push(Imp {
@@ -633,6 +649,10 @@ impl Js {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
             }
         } else if f.kind() == "import" {
+            if js_in_type_position(n) {
+                self.js_type_imports.insert(f.start_byte());
+                return;
+            }
             // TS import-equals parses as a call
             let between = go_text(&src[f.end_byte() as usize..args.start_byte() as usize]);
             if !gostd::strings::trim_space(&between).is_empty()
@@ -2313,6 +2333,26 @@ fn js_in_signature(n: Node<'_>, body: &JsBody) -> bool {
             _ => {}
         }
         (c, p) = (pp, pp.parent());
+    }
+    false
+}
+
+/// Whether `n` sits in a type annotation, alias, query, interface, constraint or default type
+/// below the nearest statement block or program (upstream's list; `type_arguments` is not one).
+fn js_in_type_position(n: Node<'_>) -> bool {
+    let mut p = n.parent();
+    while let Some(a) = p {
+        match a.kind() {
+            "statement_block" | "program" => return false,
+            "type_annotation"
+            | "type_alias_declaration"
+            | "type_query"
+            | "interface_declaration"
+            | "constraint"
+            | "default_type" => return true,
+            _ => {}
+        }
+        p = a.parent();
     }
     false
 }

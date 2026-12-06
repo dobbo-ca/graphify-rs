@@ -21,3 +21,28 @@ fn test_js_dynamic_import_lines() {
     let want = "./a@L1 ./b@L3 ./e@L5 ./f@L5";
     assert_eq!(got.join(" "), want, "got {got:?}, want {want}");
 }
+
+/// graphify-rs-0gc.4 (D-045): the `import('./mod')` of a type (an annotation, `typeof import`,
+/// a generic default) is no runtime dependency; a call in a function body is.
+#[test]
+fn test_import_in_type_position_is_no_dynamic_import_d045() {
+    crate::extract::kinds::register_kinds();
+    let specs = |rel: &str, src: &str| -> Vec<String> {
+        file_from_bytes(rel, src.as_bytes())
+            .imps
+            .iter()
+            .filter(|im| im.dynamic != 0)
+            .map(|im| format!("{}@{}", im.spec, im.loc))
+            .collect()
+    };
+    let typeimp2 = "export function h(c: import('./mod').Cfg): void {}\n";
+    assert!(specs("typeimp2.ts", typeimp2).is_empty());
+    let tagged = "let x: import(\"./mod\").Cfg<number>;\ntype T = typeof import('./mod');\ninterface I<U extends import('./mod').Cfg = import('./mod').Cfg> {}\n";
+    assert!(specs("tagged.ts", tagged).is_empty());
+    let typeimp = "export function f(c: import('./mod').Cfg): void {}\nexport async function g() { const m = await import('./mod'); m.loadIt(); }\n";
+    let got = specs("typeimp.ts", typeimp);
+    assert!(
+        !got.is_empty() && got.iter().all(|s| s.starts_with("./mod@L2")),
+        "{got:?}"
+    );
+}
