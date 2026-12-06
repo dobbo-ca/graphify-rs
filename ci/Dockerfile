@@ -3,6 +3,9 @@
 # new commit does not install it again.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy && rustup target add aarch64-unknown-linux-gnu
+# ripgrep: the `callers` cross-check tests (cli_lookup, cli_lookup_review) run it. Under qemu-user
+# (the aarch64 stages) the x86 rg cannot start from an aarch64 process, and those tests skip.
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo install cargo-deny --locked --version ~0.18
 WORKDIR /src

@@ -1,0 +1,505 @@
+//! Terse `file:line` lookups (`def`, `callers`, `callees`, `chain`, `importers`, `tests`,
+//! `outline`): a port of upstream graphify v0.9.127 `tests/test_terse_commands.py`
+//! (graphify-rs-a9n.1, graphify-rs-a9n.2), plus the cases for the two upstream flaws we fix:
+//! `FILE:NAME` matches the full relative path, and the `callers` rg cross-check is quiet.
+//! graphify-go has no such commands, so there is no Go golden.
+
+#![allow(clippy::disallowed_methods)] // no graphify-go twin: Go string semantics buy nothing
+
+mod common;
+
+use common::{Run, TempDir, run_in};
+
+// Line numbers below MUST match the node source_locations in `nodes()`.
+const APP_PY: &str = "\
+# app module
+
+
+
+def alpha():
+    return beta()
+    # prose about alpha
+
+
+def beta():
+    return gamma()
+
+
+
+def gamma():
+    return 42
+
+
+
+class Widget:
+
+    def run(self):
+        return gamma()
+";
+
+const OTHER_PY: &str = "\
+import app
+from app import beta
+def alpha():
+    return 1
+";
+
+// helper.py calls beta() at L4: the fixture graph has NO edge for it, so the rg cross-check
+// must flag it.
+const HELPER_PY: &str = "\
+from app import beta
+import app
+def use():
+    return beta()
+";
+
+const TEST_APP_PY: &str = "\
+import app
+
+
+
+def test_beta():
+    app.gamma()
+    app.beta()
+";
+
+fn node(id: &str, label: &str, file: &str, loc: &str, ft: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","label":"{label}","file_type":"{ft}","source_file":"{file}","source_location":"{loc}"}}"#
+    )
+}
+
+fn link(src: &str, tgt: &str, rel: &str, file: &str, loc: &str) -> String {
+    format!(
+        r#"{{"source":"{src}","target":"{tgt}","relation":"{rel}","confidence":"EXTRACTED","source_file":"{file}","source_location":"{loc}"}}"#
+    )
+}
+
+fn nodes() -> Vec<String> {
+    vec![
+        node("app", "app.py", "app.py", "L1", "code"),
+        node("app_alpha", "alpha()", "app.py", "L5", "code"),
+        node("app_beta", "beta()", "app.py", "L10", "code"),
+        node("app_gamma", "gamma()", "app.py", "L15", "code"),
+        node("app_widget", "Widget", "app.py", "L20", "code"),
+        node("app_widget_run", ".run()", "app.py", "L22", "code"),
+        // a prose node sharing app.py: never a symbol
+        node(
+            "app_rationale",
+            "Some prose about the alpha helper",
+            "app.py",
+            "L7",
+            "rationale",
+        ),
+        node("other", "other.py", "other.py", "L1", "code"),
+        node("other_alpha", "alpha()", "other.py", "L3", "code"),
+        node("helper", "helper.py", "helper.py", "L1", "code"),
+        node(
+            "tests_test_app",
+            "test_app.py",
+            "tests/test_app.py",
+            "L1",
+            "code",
+        ),
+        node(
+            "tests_test_beta",
+            "test_beta()",
+            "tests/test_app.py",
+            "L5",
+            "code",
+        ),
+    ]
+}
+
+fn links() -> Vec<String> {
+    vec![
+        link("app_alpha", "app_beta", "calls", "app.py", "L6"),
+        link("app_beta", "app_gamma", "calls", "app.py", "L11"),
+        link("app_widget_run", "app_gamma", "calls", "app.py", "L23"),
+        link(
+            "tests_test_beta",
+            "app_gamma",
+            "calls",
+            "tests/test_app.py",
+            "L6",
+        ),
+        link(
+            "tests_test_beta",
+            "app_beta",
+            "calls",
+            "tests/test_app.py",
+            "L7",
+        ),
+        link("app_widget", "app_widget_run", "method", "app.py", "L22"),
+        link("app", "app_alpha", "contains", "app.py", "L5"),
+        link("app", "app_beta", "contains", "app.py", "L10"),
+        link("app", "app_gamma", "contains", "app.py", "L15"),
+        link("app", "app_widget", "contains", "app.py", "L20"),
+        link("other", "app", "imports", "other.py", "L1"),
+        link("helper", "app", "imports_from", "helper.py", "L1"),
+    ]
+}
+
+fn write_graph(dir: &TempDir, nodes: &[String], links: &[String]) {
+    dir.write(
+        "graphify-out/graph.json",
+        &format!(
+            r#"{{"directed":true,"multigraph":false,"graph":{{}},"nodes":[{}],"links":[{}]}}"#,
+            nodes.join(","),
+            links.join(",")
+        ),
+    );
+}
+
+fn fixture() -> TempDir {
+    let d = TempDir::new();
+    d.write("app.py", APP_PY);
+    d.write("other.py", OTHER_PY);
+    d.write("helper.py", HELPER_PY);
+    d.write("tests/test_app.py", TEST_APP_PY);
+    write_graph(&d, &nodes(), &links());
+    d
+}
+
+fn go(d: &TempDir, args: &[&str]) -> Run {
+    run_in(d.path(), args, &[])
+}
+
+// ---------------------------------------------------------------- def
+
+#[test]
+fn def_single() {
+    let r = go(&fixture(), &["def", "gamma"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout.trim(), "app.py:15  def gamma():");
+}
+
+#[test]
+fn def_lists_all_when_ambiguous() {
+    let r = go(&fixture(), &["def", "alpha"]);
+    assert_eq!(r.code, Some(0));
+    assert_eq!(
+        r.stdout.lines().collect::<Vec<_>>(),
+        ["app.py:5  def alpha():", "other.py:3  def alpha():"]
+    );
+}
+
+#[test]
+fn def_file_qualifier() {
+    let r = go(&fixture(), &["def", "other.py:alpha"]);
+    assert_eq!(r.code, Some(0));
+    assert_eq!(r.stdout.trim(), "other.py:3  def alpha():");
+}
+
+#[test]
+fn def_class_method() {
+    // The method label is ".run()": the class comes from the `method` edge.
+    let r = go(&fixture(), &["def", "Widget.run"]);
+    assert_eq!(r.code, Some(0));
+    assert_eq!(r.stdout.trim(), "app.py:22  def run(self):");
+}
+
+#[test]
+fn def_not_found_exits_4_and_hints_outline() {
+    let r = go(&fixture(), &["def", "does_not_exist"]);
+    assert_eq!(r.code, Some(4));
+    assert!(r.stderr.contains("not found"), "{}", r.stderr);
+    assert!(r.stderr.contains("outline"), "{}", r.stderr);
+}
+
+#[test]
+fn prose_node_is_not_a_definition() {
+    assert_eq!(go(&fixture(), &["def", "Some"]).code, Some(4));
+}
+
+#[test]
+fn file_qualifier_is_the_full_relative_path_not_the_basename() {
+    // Upstream matches the basename, so `a/util.py:run` also finds b/util.py:run.
+    let d = TempDir::new();
+    d.write("a/util.py", "def run():\n    pass\n");
+    d.write("b/util.py", "def run():\n    pass\n");
+    write_graph(
+        &d,
+        &[
+            node("a_run", "run()", "a/util.py", "L1", "code"),
+            node("b_run", "run()", "b/util.py", "L1", "code"),
+        ],
+        &[],
+    );
+    let r = go(&d, &["def", "a/util.py:run"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout.trim(), "a/util.py:1  def run():");
+    // a bare basename still reaches both, so the answer is honest about the tie
+    let r = go(&d, &["def", "util.py:run"]);
+    assert_eq!(r.stdout.lines().count(), 2, "{}", r.stdout);
+    // a different directory with the same basename matches nothing
+    assert_eq!(go(&d, &["def", "c/util.py:run"]).code, Some(4));
+}
+
+#[test]
+fn external_node_without_a_file_is_not_a_definition() {
+    let d = fixture();
+    let mut ns = nodes();
+    ns.push(node("ext_gamma", "gamma()", "", "", "code"));
+    write_graph(&d, &ns, &links());
+    let r = go(&d, &["def", "gamma"]);
+    assert_eq!(r.stdout.trim(), "app.py:15  def gamma():", "{}", r.stdout);
+}
+
+#[test]
+fn unknown_flag_is_an_error() {
+    let r = go(&fixture(), &["def", "gamma", "--bogus"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("unknown flag --bogus"), "{}", r.stderr);
+}
+
+// ------------------------------------------------------------ callers
+
+#[test]
+fn callers_lists_graph_sites() {
+    let r = go(&fixture(), &["callers", "gamma"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("app.py:11  beta()"), "{}", r.stdout);
+    assert!(r.stdout.contains("app.py:23  .run()"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("tests/test_app.py:6  test_beta()"),
+        "{}",
+        r.stdout
+    );
+}
+
+#[test]
+fn callers_ambiguous_exits_3_and_lists_candidates() {
+    let r = go(&fixture(), &["callers", "alpha"]);
+    assert_eq!(r.code, Some(3));
+    assert!(r.stderr.contains("ambiguous"), "{}", r.stderr);
+    assert!(r.stderr.contains("app.py:5") && r.stderr.contains("other.py:3"));
+}
+
+#[test]
+fn callers_rg_agrees_when_the_graph_covers_every_call_line() {
+    if !common::rg_usable("callers_rg_agrees_when_the_graph_covers_every_call_line") {
+        return;
+    }
+    let r = go(&fixture(), &["callers", "gamma"]);
+    assert!(r.stdout.contains("rg agrees"), "{}", r.stdout);
+    assert!(!r.stdout.contains("no edge for"), "{}", r.stdout);
+}
+
+#[test]
+fn callers_rg_flags_a_call_line_the_graph_has_no_edge_for() {
+    if !common::rg_usable("callers_rg_flags_a_call_line_the_graph_has_no_edge_for") {
+        return;
+    }
+    let r = go(&fixture(), &["callers", "beta"]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stdout.contains("app.py:6  alpha()"), "{}", r.stdout);
+    let (_, miss) = r
+        .stdout
+        .split_once("rg found 1 call line(s) the graph has no edge for")
+        .unwrap_or_else(|| panic!("no miss notice in {}", r.stdout));
+    assert!(miss.contains("helper.py:4"), "{miss}");
+    assert!(!miss.contains("app.py:10"), "the def line: {miss}");
+    assert!(!miss.contains("app.py:6"), "a graph site: {miss}");
+    assert!(
+        !miss.contains("tests/test_app.py:7"),
+        "a graph site: {miss}"
+    );
+}
+
+#[test]
+fn callers_rg_check_ignores_comments_other_languages_and_other_targets_edges() {
+    if !common::rg_usable(
+        "callers_rg_check_ignores_comments_other_languages_and_other_targets_edges",
+    ) {
+        return;
+    }
+    // helper.py:4 stays the one real miss; every line below is noise upstream reports.
+    let d = fixture();
+    d.write("notes.js", "beta();\n");
+    d.write("c.py", "# beta() is called later\nx = 1\n");
+    // a call the graph resolved to a different `beta`
+    d.write("d.py", "def f(o):\n    return o.beta()\n");
+    write_graph(
+        &d,
+        &[
+            nodes(),
+            vec![
+                node("d", "d.py", "d.py", "L1", "code"),
+                node("d_f", "f()", "d.py", "L1", "code"),
+                node("d_beta", ".beta()", "d.py", "L9", "code"),
+            ],
+        ]
+        .concat(),
+        &[links(), vec![link("d_f", "d_beta", "calls", "d.py", "L2")]].concat(),
+    );
+    let r = go(&d, &["callers", "app.py:beta"]);
+    assert!(
+        r.stdout.contains("rg found 1 call line(s)"),
+        "want exactly the helper.py miss: {}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("helper.py:4"));
+    for noise in ["notes.js", "c.py", "d.py:2"] {
+        let (_, tail) = r.stdout.split_once("no edge for").unwrap();
+        assert!(!tail.contains(noise), "{noise} reported: {}", r.stdout);
+    }
+}
+
+#[test]
+fn callers_without_rg_says_the_check_was_skipped() {
+    let d = fixture();
+    let r = run_in(d.path(), &["callers", "gamma"], &[("PATH", "/nonexistent")]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("rg cross-check skipped"), "{}", r.stdout);
+    assert!(r.stdout.contains("app.py:11  beta()"));
+}
+
+#[test]
+fn callers_depth_indents_callers_of_callers() {
+    let r = go(&fixture(), &["callers", "gamma", "--depth", "2"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert!(lines.contains(&"app.py:11  beta()"), "{lines:?}");
+    // alpha calls beta: indented under beta's line
+    let i = lines
+        .iter()
+        .position(|l| *l == "app.py:11  beta()")
+        .unwrap();
+    assert_eq!(lines[i + 1], "  app.py:6  alpha()", "{lines:?}");
+}
+
+#[test]
+fn callers_depth_must_be_a_positive_integer() {
+    for bad in ["0", "x"] {
+        let r = go(&fixture(), &["callers", "gamma", "--depth", bad]);
+        assert_eq!(r.code, Some(1), "--depth {bad}");
+        assert!(r.stderr.contains("--depth"), "{}", r.stderr);
+    }
+}
+
+// ------------------------------------------------------------ callees
+
+#[test]
+fn callees() {
+    let r = go(&fixture(), &["callees", "beta"]);
+    assert_eq!(r.code, Some(0));
+    assert_eq!(r.stdout.trim(), "app.py:11  gamma()");
+}
+
+#[test]
+fn callees_class_method() {
+    let r = go(&fixture(), &["callees", "Widget.run"]);
+    assert!(r.stdout.contains("app.py:23  gamma()"), "{}", r.stdout);
+}
+
+#[test]
+fn callees_none() {
+    let r = go(&fixture(), &["callees", "gamma"]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stdout.contains("no callees recorded"), "{}", r.stdout);
+}
+
+// -------------------------------------------------------------- chain
+
+#[test]
+fn chain() {
+    let r = go(&fixture(), &["chain", "alpha", "gamma"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines[0], "app.py:6  alpha() -> beta()  return beta()");
+    assert_eq!(lines[1], "app.py:11  beta() -> gamma()  return gamma()");
+}
+
+#[test]
+fn chain_no_path() {
+    let r = go(&fixture(), &["chain", "gamma", "alpha"]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stdout.contains("no call path"), "{}", r.stdout);
+}
+
+// ---------------------------------------------------------- importers
+
+#[test]
+fn importers_by_file() {
+    let r = go(&fixture(), &["importers", "app.py"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stdout.contains("other.py:1"), "{}", r.stdout);
+    assert!(r.stdout.contains("helper.py:1"), "{}", r.stdout);
+}
+
+#[test]
+fn importers_by_module_name() {
+    let r = go(&fixture(), &["importers", "app"]);
+    assert!(r.stdout.contains("other.py:1"), "{}", r.stdout);
+}
+
+#[test]
+fn importers_unknown_exits_4() {
+    assert_eq!(go(&fixture(), &["importers", "nope.py"]).code, Some(4));
+}
+
+// -------------------------------------------------------------- tests
+
+#[test]
+fn tests_command() {
+    let r = go(&fixture(), &["tests", "beta"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(
+        r.stdout.contains("tests/test_app.py:7  test_beta()"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        !r.stdout.contains("app.py:6"),
+        "a non-test caller: {}",
+        r.stdout
+    );
+}
+
+#[test]
+fn tests_none() {
+    let r = go(&fixture(), &["tests", "app.py:alpha"]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stdout.contains("no tests found"), "{}", r.stdout);
+}
+
+// ------------------------------------------------------------ outline
+
+#[test]
+fn outline_sorted_by_line_without_prose() {
+    let r = go(&fixture(), &["outline", "app.py"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(
+        r.stdout.lines().collect::<Vec<_>>(),
+        [
+            "app.py:5  alpha()",
+            "app.py:10  beta()",
+            "app.py:15  gamma()",
+            "app.py:20  Widget",
+            "app.py:22  .run()",
+        ]
+    );
+}
+
+#[test]
+fn outline_not_found_exits_4() {
+    assert_eq!(go(&fixture(), &["outline", "nope.py"]).code, Some(4));
+}
+
+// ---------------------------------------------------------------- misc
+
+#[test]
+fn missing_graph_file() {
+    let d = TempDir::new();
+    let r = go(&d, &["def", "x"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("graphify-out/graph.json"), "{}", r.stderr);
+}
+
+#[test]
+fn usage_on_missing_argument() {
+    let r = go(&fixture(), &["chain", "onlyone"]);
+    assert_eq!(r.code, Some(2));
+    assert!(r.stderr.contains("usage: graphify chain"), "{}", r.stderr);
+}
