@@ -2889,6 +2889,9 @@ pub(crate) fn import_targets(
                 add(&mut out, f.clone());
             }
         }
+        // D-107: an absolute bash `source /x.sh` stays external; joining it onto the script's
+        // directory would bind an in-root file of the same relative path.
+        ".sh" | ".bash" if im.spec.starts_with('/') => {}
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {

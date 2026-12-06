@@ -221,7 +221,7 @@ const ESCAPING_SPECS: [&str; 6] = [
 #[test]
 fn test_bash_script_invocation_outside_root_d107() {
     for spec in ESCAPING_SPECS {
-        for cmd in [format!("bash {spec}"), format!("{spec}")] {
+        for cmd in [format!("bash {spec}"), spec.to_string()] {
             if !cmd.starts_with("bash ") && !spec.ends_with(".sh") {
                 continue;
             }
@@ -242,17 +242,17 @@ fn test_bash_script_invocation_outside_root_d107() {
 
 #[test]
 fn test_bash_source_outside_root_d107() {
-    // A plain absolute `source /x.sh` stays an external include (see leaves_root).
-    for spec in ESCAPING_SPECS.iter().filter(|s| **s != "/helpers.sh") {
+    // An absolute `source /x.sh` stays external and never binds an in-root helpers.sh.
+    for spec in ESCAPING_SPECS {
         for kw in ["source", "."] {
             let root = TempDir::new();
             write_script(&root, "helpers.sh", "#!/bin/bash\necho helper\n");
             write_script(&root, "deploy.sh", &format!("#!/bin/bash\n{kw} {spec}\n"));
             let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
             assert!(
-                !ext.edges
-                    .iter()
-                    .any(|e| e.source == make_id(&["deploy.sh"])),
+                !ext.edges.iter().any(|e| e.source == make_id(&["deploy.sh"])
+                    // An absolute spec may stay an external include, but not bind helpers.sh.
+                    && (*spec != "/helpers.sh" || e.target == make_id(&["helpers.sh"]))),
                 "{kw} {spec}: out-of-root source produced an edge; edges={:?}",
                 ext.edges
             );
