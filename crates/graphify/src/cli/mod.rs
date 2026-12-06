@@ -13,6 +13,7 @@ macro_rules! w {
 
 mod githead;
 pub mod install;
+mod lookup;
 pub mod main;
 pub mod maintenance;
 mod outfp;
@@ -36,6 +37,8 @@ pub type Out<'a> = &'a mut dyn Write;
 pub enum Error {
     /// Any Go error, as its text.
     Msg(String),
+    /// The command already printed its message: exit with this code (3 ambiguous, 4 no match).
+    Exit(i32),
     /// A write hit a closed pipe (Go `isBrokenPipe`): the process exits 0.
     BrokenPipe,
 }
@@ -44,6 +47,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Msg(s) => f.write_str(s),
+            Error::Exit(_) => Ok(()),
             Error::BrokenPipe => f.write_str("write /dev/stdout: broken pipe"),
         }
     }
@@ -125,6 +129,9 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"ask" => main::cmd_ask(rest, stdout, stderr),
         b"explain" => main::cmd_explain(rest, stdout, stderr),
         b"path" => main::cmd_path(rest, stdout, stderr),
+        b"def" | b"callers" | b"callees" | b"chain" | b"importers" | b"tests" | b"outline" => {
+            lookup::cmd_lookup(cmd.as_encoded_bytes(), rest, stdout, stderr)
+        }
         b"god-nodes" => main::cmd_god_nodes(rest, stdout, stderr),
         b"extract" if rest.is_empty() => return must_arg(stderr, "extract <file>"),
         b"extract" => main::cmd_extract(rest, stdout, stderr),
@@ -147,6 +154,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
     };
     match result {
         Ok(()) | Err(Error::BrokenPipe) => 0,
+        Err(Error::Exit(code)) => code,
         Err(e) => match w!(stderr, "graphify: {e}\n") {
             Err(_) => 0,
             Ok(()) => 1,
@@ -179,6 +187,13 @@ usage:
   graphify ask "<question>"    NL retrieval: relevant subgraph as text [--dfs --budget N --context REL --graph path]
   graphify explain <node>      show a node and its neighbours [--graph path]
   graphify path <from> <to>    shortest dependency path between two nodes [--undirected --graph path]
+  graphify def NAME            file:line and source line of a definition [--graph path]; NAME is Name, Class.method or FILE:NAME; exit 3 ambiguous, 4 no match
+  graphify callers NAME        every call site of NAME, checked against rg [--depth N --graph path]
+  graphify callees NAME        what NAME calls [--graph path]
+  graphify chain FROM TO       call path from FROM to TO [--graph path]
+  graphify importers FILE      files that import FILE or a module [--graph path]
+  graphify tests NAME          test call sites of NAME [--graph path]
+  graphify outline FILE        symbols of FILE by line [--graph path]
   graphify god-nodes           most-connected nodes [--top N --graph path --json]
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots

@@ -1,0 +1,831 @@
+//! Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`, `importers`, `tests` and
+//! `outline` (graphify-rs-a9n.1, graphify-rs-a9n.2).
+//!
+//! Port of upstream graphify 0.9.127 `graphify/terse.py`. They read graph.json and the source
+//! tree, never build, and print one answer per line, as `rg` does. graphify-go has no such
+//! commands (`parity/DIVERGENCES.md` D-013).
+//!
+//! Two upstream flaws are fixed. `FILE:NAME` matches the full relative path, not the basename
+//! (`a/x.py:f` no longer finds `b/x.py:f`). The `callers` rg cross-check reports only call
+//! syntax in the target's language family, and skips comments, definition lines and lines the
+//! graph already resolves to some call edge.
+
+// These commands have no graphify-go twin, so Go's string semantics (the R7 bans on `trim`,
+// `to_lowercase` and friends) buy no parity here.
+#![allow(clippy::disallowed_methods)]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::process::Command;
+
+use gostd::filepath::{is_abs, join};
+
+use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
+use super::{Error, Out};
+use crate::detect::go_lossy;
+use crate::query::{Graph, Link, Node};
+
+pub(crate) const EXIT_AMBIGUOUS: i32 = 3;
+pub(crate) const EXIT_NOT_FOUND: i32 = 4;
+
+const CALLS: [&str; 2] = ["calls", "indirect_call"];
+const IMPORTS: [&str; 2] = ["imports", "imports_from"];
+/// Node file types that are prose or evidence about a file, never a code symbol.
+const NON_SYMBOL: [&str; 8] = [
+    "rationale",
+    "section",
+    "doc",
+    "document",
+    "paper",
+    "image",
+    "video",
+    "url",
+];
+/// How many rg misses `callers` prints.
+const MISS_CAP: usize = 50;
+
+fn usage(cmd: &str) -> &'static str {
+    match cmd {
+        "def" => "usage: graphify def NAME [--graph path]",
+        "callers" => "usage: graphify callers NAME [--depth N] [--graph path]",
+        "callees" => "usage: graphify callees NAME [--graph path]",
+        "chain" => "usage: graphify chain FROM TO [--graph path]",
+        "importers" => "usage: graphify importers FILE_OR_MODULE [--graph path]",
+        "tests" => "usage: graphify tests NAME [--graph path]",
+        _ => "usage: graphify outline FILE [--graph path]",
+    }
+}
+
+struct Opts {
+    pos: Vec<String>,
+    graph: String,
+    depth: usize,
+}
+
+/// Flags: `--graph`, and `--depth` for `callers`. Any other `-x` is an error (upstream drops
+/// unknown flags silently, graphify-rs-0td.74).
+fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
+    let mut o = Opts {
+        pos: Vec::new(),
+        graph: default_graph_path(),
+        depth: 1,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let value = |it: &mut std::slice::Iter<'_, String>| {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .ok_or_else(|| Error::Msg(format!("{flag} needs a value")))
+        };
+        match flag {
+            "--graph" => o.graph = value(&mut it)?,
+            "--depth" if cmd == "callers" => {
+                o.depth = value(&mut it)?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|d| *d > 0)
+                    .ok_or_else(|| Error::Msg("--depth must be a positive integer".into()))?;
+            }
+            _ if a.starts_with('-') && a.len() > 1 => {
+                return Err(Error::Msg(format!("unknown flag {flag}")));
+            }
+            _ => o.pos.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+pub(super) fn cmd_lookup(
+    cmd: &[u8],
+    args: &[OsString],
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let cmd = std::str::from_utf8(cmd).unwrap_or_default();
+    let o = parse(cmd, &strs(args))?;
+    let need = if cmd == "chain" { 2 } else { 1 };
+    if o.pos.len() != need {
+        w!(stderr, "{}\n", usage(cmd))?;
+        return Err(Error::Exit(2));
+    }
+    let g = load_graph_at(o.graph.clone())?;
+    let v = View::new(&g, &o.graph);
+    let p = &o.pos;
+    match cmd {
+        "def" => def(&v, &p[0], stdout, stderr),
+        "callers" => callers(&v, &p[0], o.depth, stdout, stderr),
+        "callees" => callees(&v, &p[0], stdout, stderr),
+        "chain" => chain(&v, &p[0], &p[1], stdout, stderr),
+        "importers" => importers(&v, &p[0], stdout, stderr),
+        "tests" => tests(&v, &p[0], stdout, stderr),
+        _ => outline(&v, &p[0], stdout, stderr),
+    }
+}
+
+// ------------------------------------------------------------------ graph view
+
+struct View<'a> {
+    g: &'a Graph,
+    /// The source tree the graph was built from, for the `file:line` text.
+    root: String,
+    by_id: HashMap<&'a str, &'a Node>,
+    files: RefCell<HashMap<String, Vec<String>>>,
+}
+
+impl<'a> View<'a> {
+    fn new(g: &'a Graph, graph_path: &str) -> Self {
+        let out = gostd::filepath::dir(graph_path);
+        let base = gostd::filepath::dir(&out);
+        let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
+        if rec.is_empty() {
+            rec = base.clone();
+        } else if !is_abs(&rec) {
+            rec = join(&[&base, &rec]);
+        }
+        if !root_usable(&rec, &base) {
+            rec = base;
+        }
+        View {
+            g,
+            root: rec,
+            by_id: g.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
+            files: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn label(&self, id: &str) -> String {
+        self.by_id
+            .get(id)
+            .map_or_else(|| id.to_string(), |n| n.label.clone())
+    }
+
+    /// The trimmed text of `file` at the 1-based `line`; `""` when unreadable.
+    fn text(&self, file: &str, line: Option<u32>) -> String {
+        let Some(line) = line.filter(|l| *l > 0 && !file.is_empty()) else {
+            return String::new();
+        };
+        // The path comes from graph.json: keep it inside the root.
+        if is_abs(file) || file.split(['/', '\\']).any(|c| c == "..") {
+            return String::new();
+        }
+        let mut files = self.files.borrow_mut();
+        let lines = files.entry(file.to_string()).or_insert_with(|| {
+            fs::read(join(&[&self.root, file])).map_or_else(
+                |_| Vec::new(),
+                |b| go_lossy(&b).lines().map(str::to_string).collect(),
+            )
+        });
+        lines
+            .get(line as usize - 1)
+            .map_or_else(String::new, |l| l.trim().to_string())
+    }
+}
+
+/// `"L15"` to 15.
+fn line_of(loc: &str) -> Option<u32> {
+    loc.strip_prefix('L').unwrap_or(loc).parse().ok()
+}
+
+fn node_line(n: &Node) -> Option<u32> {
+    line_of(&n.source_location)
+}
+
+fn fmt_loc(file: &str, line: Option<u32>) -> String {
+    match line {
+        Some(l) => format!("{file}:{l}"),
+        None if file.is_empty() => "(unknown)".to_string(),
+        None => file.to_string(),
+    }
+}
+
+fn fmt_def(v: &View<'_>, n: &Node) -> String {
+    let loc = fmt_loc(&n.source_file, node_line(n));
+    match v.text(&n.source_file, node_line(n)) {
+        t if t.is_empty() => loc,
+        t => format!("{loc}  {t}"),
+    }
+}
+
+fn base_name(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn stem(p: &str) -> &str {
+    p.rsplit_once('.').map_or(p, |(s, _)| s)
+}
+
+// ------------------------------------------------------------------ name resolution
+
+/// The dotted symbol a label names: no trailing `()`, no leading `.`.
+fn symbol(label: &str) -> &str {
+    let s = label.trim();
+    s.strip_suffix("()").unwrap_or(s).trim_start_matches('.')
+}
+
+fn simple(s: &str) -> &str {
+    s.rsplit('.').next().unwrap_or(s)
+}
+
+/// `FILE:NAME` has exactly one colon with both sides set; `Class.method` has none.
+fn split_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(':') {
+        Some((f, s)) if !f.is_empty() && !s.is_empty() && !s.contains(':') => (Some(f), s),
+        _ => (None, name),
+    }
+}
+
+/// A `FILE` filter names the full relative path, or a path suffix from a directory boundary.
+fn path_matches(source_file: &str, want: &str) -> bool {
+    let want = want.replace('\\', "/");
+    let want = want.strip_prefix("./").unwrap_or(&want);
+    source_file == want || source_file.ends_with(&format!("/{want}"))
+}
+
+fn is_file_node(n: &Node) -> bool {
+    !n.source_file.is_empty() && n.label == base_name(&n.source_file)
+}
+
+/// Every definition node `name` matches, in `file, line, label, id` order.
+fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
+    let (file, sym) = split_name(name);
+    let sym = symbol(sym);
+    let (class_part, want) = match sym.rsplit_once('.') {
+        Some((c, _)) => (Some(c), sym),
+        None => (None, sym),
+    };
+    let want_simple = simple(sym);
+    // A Python-style method label drops its class: recover it from the `method` edge.
+    let mut class_of: HashMap<&str, &str> = HashMap::new();
+    if class_part.is_some() {
+        for l in v.g.links.iter().filter(|l| l.relation == "method") {
+            if let Some(c) = v.by_id.get(l.source.as_str()) {
+                class_of.insert(l.target.as_str(), symbol(&c.label));
+            }
+        }
+    }
+    let mut hits: Vec<&Node> =
+        v.g.nodes
+            .iter()
+            .filter(|n| {
+                if n.label.is_empty()
+                    || n.source_file.is_empty()
+                    || NON_SYMBOL.contains(&n.file_type.as_str())
+                    || is_file_node(n)
+                {
+                    return false;
+                }
+                if let Some(f) = file
+                    && !path_matches(&n.source_file, f)
+                {
+                    return false;
+                }
+                let ns = symbol(&n.label);
+                let Some(cp) = class_part else {
+                    return ns == want || simple(ns) == want_simple;
+                };
+                let label_ok = ns == want || ns.ends_with(&format!(".{want}"));
+                let edge_ok = simple(ns) == want_simple
+                    && class_of
+                        .get(n.id.as_str())
+                        .is_some_and(|c| *c == cp || c.ends_with(&format!(".{cp}")));
+                label_ok || edge_ok
+            })
+            .collect();
+    hits.sort_by(|a, b| node_key(a).cmp(&node_key(b)));
+    hits.dedup_by(|a, b| a.id == b.id);
+    hits
+}
+
+fn node_key(n: &Node) -> (&str, u32, &str, &str) {
+    (&n.source_file, node_line(n).unwrap_or(0), &n.label, &n.id)
+}
+
+fn not_found(stderr: Out<'_>, name: &str) -> Result<(), Error> {
+    let (file, sym) = split_name(name);
+    w!(stderr, "not found: no symbol matching '{name}'\n")?;
+    w!(
+        stderr,
+        "  try `graphify def {}`, or `graphify outline {}` to list a file's symbols\n",
+        symbol(sym),
+        file.unwrap_or("<file>")
+    )?;
+    Err(Error::Exit(EXIT_NOT_FOUND))
+}
+
+fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Result<(), Error> {
+    w!(
+        stderr,
+        "ambiguous: '{name}' matches {} definitions; disambiguate with Class.method or FILE:NAME:\n",
+        nodes.len()
+    )?;
+    for n in nodes {
+        w!(stderr, "  {}\n", fmt_def(v, n))?;
+    }
+    Err(Error::Exit(EXIT_AMBIGUOUS))
+}
+
+/// The one node `name` resolves to: a miss is exit 4, a tie exit 3.
+fn resolve_one<'a>(v: &View<'a>, stderr: Out<'_>, name: &str) -> Result<&'a Node, Error> {
+    let nodes = resolve(v, name);
+    match nodes.as_slice() {
+        [] => not_found(stderr, name).map(|()| unreachable!()),
+        [n] => Ok(n),
+        _ => ambiguous(v, stderr, name, &nodes).map(|()| unreachable!()),
+    }
+}
+
+fn is_call(l: &Link) -> bool {
+    CALLS.contains(&l.relation.as_str())
+}
+
+// ------------------------------------------------------------------ commands
+
+fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let nodes = resolve(v, name);
+    if nodes.is_empty() {
+        return not_found(stderr, name);
+    }
+    for n in nodes {
+        w!(stdout, "{}\n", fmt_def(v, n))?;
+    }
+    Ok(())
+}
+
+/// `(file, line, other end's label, other end's id)` of every call edge into (`incoming`) or out
+/// of `id`, sorted and unique.
+fn call_rows(v: &View<'_>, id: &str, incoming: bool) -> Vec<(String, Option<u32>, String, String)> {
+    let mut rows: Vec<_> =
+        v.g.links
+            .iter()
+            .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
+            .map(|l| {
+                let other = if incoming { &l.source } else { &l.target };
+                (
+                    l.source_file.clone(),
+                    line_of(&l.source_location),
+                    v.label(other),
+                    other.clone(),
+                )
+            })
+            .collect();
+    rows.sort_by(|a, b| (&a.0, a.1.unwrap_or(0), &a.2).cmp(&(&b.0, b.1.unwrap_or(0), &b.2)));
+    rows.dedup_by(|a, b| (&a.0, a.1, &a.2) == (&b.0, b.1, &b.2));
+    rows
+}
+
+fn callers(
+    v: &View<'_>,
+    name: &str,
+    depth: usize,
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let node = resolve_one(v, stderr, name)?;
+    let mut seen = HashSet::from([node.id.clone()]);
+    walk_callers(v, &node.id, 0, depth, &mut seen, stdout)?;
+    let sites: HashSet<(String, u32)> = call_rows(v, &node.id, true)
+        .into_iter()
+        .filter_map(|(f, l, ..)| l.map(|l| (f, l)))
+        .collect();
+    match rg_misses(v, node, &sites) {
+        None => w!(
+            stdout,
+            "note: rg cross-check skipped (ripgrep not installed); graph callers may under-report\n"
+        ),
+        Some(m) if m.is_empty() => w!(stdout, "rg agrees\n"),
+        Some(m) => {
+            w!(
+                stdout,
+                "rg found {} call line(s) the graph has no edge for:\n",
+                m.len()
+            )?;
+            for (f, l, t) in m.iter().take(MISS_CAP) {
+                w!(stdout, "  {f}:{l}  {t}\n")?;
+            }
+            match m.len().saturating_sub(MISS_CAP) {
+                0 => Ok(()),
+                n => w!(stdout, "  ... and {n} more\n"),
+            }
+        }
+    }
+}
+
+fn walk_callers(
+    v: &View<'_>,
+    id: &str,
+    level: usize,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    stdout: Out<'_>,
+) -> Result<(), Error> {
+    for (f, l, label, caller) in call_rows(v, id, true) {
+        w!(
+            stdout,
+            "{}{}  {label}\n",
+            "  ".repeat(level),
+            fmt_loc(&f, l)
+        )?;
+        if level + 1 < depth && seen.insert(caller.clone()) {
+            walk_callers(v, &caller, level + 1, depth, seen, stdout)?;
+        }
+    }
+    Ok(())
+}
+
+fn callees(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let node = resolve_one(v, stderr, name)?;
+    let rows = call_rows(v, &node.id, false);
+    if rows.is_empty() {
+        return w!(stdout, "no callees recorded for {}\n", node.label);
+    }
+    for (f, l, label, _) in rows {
+        w!(stdout, "{}  {label}\n", fmt_loc(&f, l))?;
+    }
+    Ok(())
+}
+
+fn chain(
+    v: &View<'_>,
+    from: &str,
+    to: &str,
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let (starts, goals) = (resolve(v, from), resolve(v, to));
+    if starts.is_empty() {
+        return not_found(stderr, from);
+    }
+    if goals.is_empty() {
+        return not_found(stderr, to);
+    }
+    let goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
+    let mut start: Vec<&str> = starts.iter().map(|n| n.id.as_str()).collect();
+    start.sort();
+    let mut adj: HashMap<&str, Vec<&Link>> = HashMap::new();
+    for l in v.g.links.iter().filter(|l| is_call(l)) {
+        adj.entry(l.source.as_str()).or_default().push(l);
+    }
+    for edges in adj.values_mut() {
+        edges.sort_by(|a, b| a.target.cmp(&b.target));
+    }
+    let mut prev: HashMap<&str, &Link> = HashMap::new();
+    let mut seen: HashSet<&str> = start.iter().copied().collect();
+    let mut queue: VecDeque<&str> = start.iter().copied().collect();
+    let mut found = None;
+    'bfs: while let Some(cur) = queue.pop_front() {
+        for l in adj.get(cur).into_iter().flatten() {
+            if seen.insert(l.target.as_str()) {
+                prev.insert(l.target.as_str(), l);
+                queue.push_back(l.target.as_str());
+                if goal.contains(l.target.as_str()) {
+                    found = Some(l.target.as_str());
+                    break 'bfs;
+                }
+            }
+        }
+    }
+    let Some(mut cur) = found else {
+        return w!(stdout, "no call path from '{from}' to '{to}'\n");
+    };
+    let mut path = Vec::new();
+    while let Some(l) = prev.get(cur) {
+        path.push(*l);
+        cur = l.source.as_str();
+    }
+    for l in path.iter().rev() {
+        let line = line_of(&l.source_location);
+        let text = v.text(&l.source_file, line);
+        let tail = if text.is_empty() {
+            String::new()
+        } else {
+            format!("  {text}")
+        };
+        w!(
+            stdout,
+            "{}  {} -> {}{tail}\n",
+            fmt_loc(&l.source_file, line),
+            v.label(&l.source),
+            v.label(&l.target)
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `n` is the file or module `target` names. A `/` in `target` means a full relative
+/// path; a bare name matches an id, a label or a file basename, with or without its extension.
+fn is_target(n: &Node, target: &str) -> bool {
+    if target.contains('/') {
+        return path_matches(&n.source_file, target);
+    }
+    let want = [target, stem(target)];
+    let bn = base_name(&n.source_file);
+    [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
+        .iter()
+        .any(|c| !c.is_empty() && want.contains(c))
+}
+
+fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let ids: HashSet<&str> =
+        v.g.nodes
+            .iter()
+            .filter(|n| is_target(n, target))
+            .map(|n| n.id.as_str())
+            .collect();
+    if ids.is_empty() {
+        w!(stderr, "not found: no file or module matching '{target}'\n")?;
+        return Err(Error::Exit(EXIT_NOT_FOUND));
+    }
+    let mut rows: Vec<(String, u32)> = Vec::new();
+    for l in
+        v.g.links
+            .iter()
+            .filter(|l| IMPORTS.contains(&l.relation.as_str()) && ids.contains(l.target.as_str()))
+    {
+        let file = match l.source_file.as_str() {
+            "" => v
+                .by_id
+                .get(l.source.as_str())
+                .map_or("", |n| &n.source_file),
+            f => f,
+        };
+        rows.push((file.to_string(), line_of(&l.source_location).unwrap_or(0)));
+    }
+    rows.sort();
+    rows.dedup();
+    if rows.is_empty() {
+        return w!(stdout, "no importers recorded for '{target}'\n");
+    }
+    for (f, l) in rows {
+        w!(stdout, "{}\n", fmt_loc(&f, Some(l).filter(|l| *l > 0)))?;
+    }
+    Ok(())
+}
+
+fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let nodes = resolve(v, name);
+    if nodes.is_empty() {
+        return not_found(stderr, name);
+    }
+    let mut rows: Vec<(String, u32, String)> = Vec::new();
+    for l in v.g.links.iter().filter(|l| is_call(l)) {
+        if !nodes.iter().any(|n| n.id == l.target) {
+            continue;
+        }
+        let file = match l.source_file.as_str() {
+            "" => v
+                .by_id
+                .get(l.source.as_str())
+                .map_or("", |n| &n.source_file),
+            f => f,
+        };
+        if is_test_path(file) {
+            rows.push((
+                file.to_string(),
+                line_of(&l.source_location).unwrap_or(0),
+                v.label(&l.source),
+            ));
+        }
+    }
+    rows.sort();
+    rows.dedup();
+    if rows.is_empty() {
+        return w!(stdout, "no tests found exercising {}\n", nodes[0].label);
+    }
+    for (f, l, label) in rows {
+        w!(
+            stdout,
+            "{}  {label}\n",
+            fmt_loc(&f, Some(l).filter(|l| *l > 0))
+        )?;
+    }
+    Ok(())
+}
+
+/// Upstream `paths._is_test_path`: a whole path segment `tests`, `test`, `spec`, `specs` or
+/// `__tests__`, or a test file name convention. Never a raw substring (`latest.py` is no test).
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    if path.split('/').any(|s| {
+        matches!(
+            s.to_lowercase().as_str(),
+            "tests" | "test" | "spec" | "specs" | "__tests__"
+        )
+    }) {
+        return true;
+    }
+    let name = base_name(&path);
+    let low = name.to_lowercase();
+    let infix = |p: &str| low.find(p).is_some_and(|i| low.len() > i + p.len());
+    low.starts_with("test_")
+        || infix("_test.")
+        || infix(".test.")
+        || infix(".spec.")
+        || infix("_spec.")
+        || low.ends_with(".tests.ps1")
+        || name.ends_with("Test.java")
+        || name.ends_with("Tests.java")
+        || name.ends_with("Tests.cs")
+}
+
+fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let in_file = |sf: &str| {
+        if target.contains('/') {
+            path_matches(sf, target)
+        } else {
+            let bn = base_name(sf);
+            !sf.is_empty() && (bn == target || stem(bn) == target)
+        }
+    };
+    let files: HashSet<&str> =
+        v.g.nodes
+            .iter()
+            .map(|n| n.source_file.as_str())
+            .filter(|sf| in_file(sf))
+            .collect();
+    if files.is_empty() {
+        w!(stderr, "not found: no file matching '{target}'\n")?;
+        return Err(Error::Exit(EXIT_NOT_FOUND));
+    }
+    let mut rows: Vec<(&str, u32, &str, &str)> =
+        v.g.nodes
+            .iter()
+            .filter(|n| {
+                files.contains(n.source_file.as_str())
+                    && !NON_SYMBOL.contains(&n.file_type.as_str())
+                    && !is_file_node(n)
+            })
+            .map(|n| {
+                (
+                    node_key(n).0,
+                    node_key(n).1,
+                    n.label.as_str(),
+                    n.id.as_str(),
+                )
+            })
+            .collect();
+    rows.sort();
+    rows.dedup_by(|a, b| a.3 == b.3);
+    if rows.is_empty() {
+        return w!(stdout, "no symbols recorded for '{target}'\n");
+    }
+    for (f, l, label, _) in rows {
+        w!(
+            stdout,
+            "{}  {label}\n",
+            fmt_loc(f, Some(l).filter(|l| *l > 0))
+        )?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ rg cross-check
+
+/// The ripgrep globs of a language family, and whether `#` starts a comment there.
+fn family(ext: &str) -> Option<(&'static [&'static str], bool)> {
+    Some(match ext {
+        "py" | "pyi" => (&["*.py", "*.pyi"], true),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => (
+            &[
+                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts",
+            ],
+            false,
+        ),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => (
+            &[
+                "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx",
+            ],
+            false,
+        ),
+        "go" => (&["*.go"], false),
+        "rs" => (&["*.rs"], false),
+        "java" => (&["*.java"], false),
+        "rb" => (&["*.rb"], true),
+        "cs" => (&["*.cs"], false),
+        "kt" | "kts" => (&["*.kt", "*.kts"], false),
+        "swift" => (&["*.swift"], false),
+        "php" => (&["*.php"], true),
+        "scala" => (&["*.scala"], false),
+        "ex" | "exs" => (&["*.ex", "*.exs"], true),
+        "dart" => (&["*.dart"], false),
+        _ => return None,
+    })
+}
+
+/// Keywords that start a definition: a name right after them is a declaration, not a call.
+const DEF_KEYWORDS: [&str; 9] = [
+    "def", "func", "fn", "function", "fun", "sub", "proc", "defn", "class",
+];
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The call lines `rg` finds that the graph has no edge for; `None` when rg cannot run.
+fn rg_misses(
+    v: &View<'_>,
+    target: &Node,
+    graph_sites: &HashSet<(String, u32)>,
+) -> Option<Vec<(String, u32, String)>> {
+    let name = simple(symbol(&target.label));
+    if name.is_empty() {
+        return Some(Vec::new());
+    }
+    let ext = target.source_file.rsplit_once('.').map_or("", |(_, e)| e);
+    let fam = family(ext);
+    let escaped: String = name
+        .chars()
+        .flat_map(|c| if is_ident(c) { vec![c] } else { vec!['\\', c] })
+        .collect();
+    let mut cmd = Command::new("rg");
+    cmd.args([
+        "--no-heading",
+        "--no-messages",
+        "--null",
+        "-n",
+        "--color",
+        "never",
+    ])
+    .args(["-g", "!graphify-out"]);
+    for g in fam.map_or(&[][..], |f| f.0) {
+        cmd.args(["-g", g]);
+    }
+    cmd.arg("-e")
+        .arg(format!(r"(^|[^A-Za-z0-9_$]){escaped}\s*\("))
+        .arg(".")
+        .current_dir(&v.root);
+    let out = cmd.output().ok()?;
+    // rg exits 1 for no match; 2 is a failure.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let hash_comment = fam.is_some_and(|f| f.1);
+    // A line the graph resolved to any call edge belongs to some callee already (possibly a
+    // same-named symbol elsewhere), and a node of this name defines on its own line.
+    let known: HashSet<(&str, u32)> =
+        v.g.links
+            .iter()
+            .filter(|l| is_call(l))
+            .filter_map(|l| line_of(&l.source_location).map(|n| (l.source_file.as_str(), n)))
+            .chain(
+                v.g.nodes
+                    .iter()
+                    .filter(|n| simple(symbol(&n.label)) == name)
+                    .filter_map(|n| node_line(n).map(|l| (n.source_file.as_str(), l))),
+            )
+            .collect();
+    let mut misses = Vec::new();
+    for raw in go_lossy(&out.stdout).lines() {
+        let Some((file, rest)) = raw.split_once('\0') else {
+            continue;
+        };
+        let Some((line, text)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line) = line.parse::<u32>() else {
+            continue;
+        };
+        let file = file.strip_prefix("./").unwrap_or(file);
+        let text = text.trim();
+        if graph_sites.contains(&(file.to_string(), line))
+            || known.contains(&(file, line))
+            || is_comment(text, hash_comment)
+            || is_definition(text, name)
+        {
+            continue;
+        }
+        misses.push((file.to_string(), line, text.to_string()));
+    }
+    misses.sort();
+    Some(misses)
+}
+
+fn is_comment(text: &str, hash: bool) -> bool {
+    text.starts_with("//")
+        || text.starts_with("/*")
+        || text.starts_with('*')
+        || (hash && text.starts_with('#'))
+}
+
+/// A definition keyword before the first `name(`: `def f(`, `func (r T) f(`, `pub fn f(`.
+fn is_definition(text: &str, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(name) {
+        let at = from + i;
+        let (before, after) = (&text[..at], &text[at + name.len()..]);
+        let bounded = !before.chars().next_back().is_some_and(is_ident);
+        if bounded && after.trim_start().starts_with('(') {
+            return before
+                .split(|c: char| !is_ident(c))
+                .any(|t| DEF_KEYWORDS.contains(&t));
+        }
+        from = at + name.len();
+    }
+    false
+}

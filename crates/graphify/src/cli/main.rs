@@ -82,7 +82,7 @@ fn spawn_big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinH
 }
 
 /// The Go strings of the arguments (plan R3).
-fn strs(args: &[OsString]) -> Vec<String> {
+pub(super) fn strs(args: &[OsString]) -> Vec<String> {
     args.iter()
         .map(|a| go_lossy(a.as_encoded_bytes()))
         .collect()
@@ -142,7 +142,7 @@ pub(crate) fn out_dir_for(root: &str) -> String {
 }
 
 /// Go `defaultGraphPath`.
-fn default_graph_path() -> String {
+pub(super) fn default_graph_path() -> String {
     join(&[&out_dir(), "graph.json"])
 }
 
@@ -176,7 +176,7 @@ fn scan_root_marked(stderr: Out<'_>) -> Result<(String, bool), Error> {
 }
 
 /// Go `readRootMarker`: the recorded scan root, at most 4096 bytes read; `""` when missing.
-fn read_root_marker(path: &str) -> String {
+pub(super) fn read_root_marker(path: &str) -> String {
     let Ok(f) = File::open(path) else {
         return String::new();
     };
@@ -189,7 +189,7 @@ fn read_root_marker(path: &str) -> String {
 }
 
 /// Go `rootUsable`: whether a recorded scan root may be trusted.
-fn root_usable(rec: &str, base: &str) -> bool {
+pub(super) fn root_usable(rec: &str, base: &str) -> bool {
     if !fs::metadata(rec).is_ok_and(|m| m.is_dir()) {
         return false;
     }
@@ -1353,7 +1353,7 @@ fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
 }
 
 /// Go `loadGraphAt`: the containment guard for a path other than the default, then the load.
-fn load_graph_at(graph_path: String) -> Result<query::Graph, Error> {
+pub(super) fn load_graph_at(graph_path: String) -> Result<query::Graph, Error> {
     let graph_path = if graph_path != default_graph_path() {
         safe_graph_path(&graph_path)?
     } else {
