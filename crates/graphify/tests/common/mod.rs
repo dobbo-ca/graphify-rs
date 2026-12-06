@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `graphify <args>` as a `Command`. Under qemu-user (the arm64 CI stage) a child aarch64 binary
 /// cannot be exec'd directly (no binfmt_misc in BuildKit): `GRAPHIFY_TEST_RUNNER` names the
-/// emulator to run it with.
+/// emulator to run it with. The emulator is resolved against the test's own PATH here, not the
+/// child's: a test that sets `PATH` for the child (to hide `rg`) must not hide the emulator.
 pub fn graphify(args: &[&str]) -> Command {
     let bin = env!("CARGO_BIN_EXE_graphify");
     let mut cmd = match std::env::var("GRAPHIFY_TEST_RUNNER") {
         Ok(runner) if !runner.is_empty() => {
             // Space-separated; clippy.toml bans split_whitespace.
             let mut parts = runner.split(' ').filter(|p| !p.is_empty());
-            let mut c = Command::new(parts.next().unwrap());
+            let mut c = Command::new(on_path(parts.next().unwrap()));
             c.args(parts).arg(bin);
             c
         }
@@ -22,6 +23,18 @@ pub fn graphify(args: &[&str]) -> Command {
     };
     cmd.args(args);
     cmd
+}
+
+/// `prog` as an absolute path when it is a bare name found on this process's PATH.
+fn on_path(prog: &str) -> PathBuf {
+    if prog.contains('/') {
+        return PathBuf::from(prog);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|d| d.join(prog))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(prog))
 }
 
 /// What a run printed and how it ended.
