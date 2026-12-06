@@ -135,7 +135,12 @@ fn interface_methods_are_no_markdown_symbols() {
             "s.ts",
             "export interface StoreIface { fetchRows(): number[]; }\nexport class Store implements StoreIface { fetchRows() { return []; } }\n",
         ),
-        ("README.md", "# R\n\nCall `fetchRows` to read rows.\n"),
+        // graphify-rs-0gc.8 (B08, D-044): a bare method span binds only with evidence, so the
+        // document also mentions its owner `Store`.
+        (
+            "README.md",
+            "# R\n\nCall `Store` and `fetchRows` to read rows.\n",
+        ),
     ]);
     assert!(
         edges
