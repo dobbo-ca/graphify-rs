@@ -118,6 +118,33 @@ pub fn resolve_parts(
         }
     }
 
+    // The methods of an interface have a node and a `contains` edge but no def, so no call binds
+    // to them by name; a receiver of a known type finds them here.
+    let mut typed_methods = methods.clone();
+    for r in results {
+        let label: HashMap<&str, &str> = r
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
+            if let (Some(ls), Some(lt)) =
+                (label.get(e.source.as_str()), label.get(e.target.as_str()))
+                && let Some(name) = lt
+                    .strip_prefix(ls)
+                    .and_then(|x| x.strip_prefix('.'))
+                    .and_then(|x| x.strip_suffix("()"))
+            {
+                let ms = typed_methods
+                    .entry(format!("{}\x00{name}", e.source))
+                    .or_default();
+                if !contains(ms, &e.target) {
+                    ms.push(e.target.clone());
+                }
+            }
+        }
+    }
+
     // Definitions by name (global) and by file and name (local); each definition's file.
     let mut global: HashMap<String, Vec<String>> = HashMap::new();
     let mut local: HashMap<Key2, Vec<String>> = HashMap::new();
@@ -614,6 +641,7 @@ pub fn resolve_parts(
         export: &export,
         quals: &quals,
         methods: &methods,
+        typed_methods: &typed_methods,
         supers: &supers,
         open_super: &open_super,
         imp_targets: &imp_targets,
@@ -1001,6 +1029,8 @@ struct Binder<'a, 'j> {
     export: &'a HashSet<String>,
     quals: &'a HashMap<String, QualSet>,
     methods: &'a HashMap<String, Vec<String>>,
+    /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
+    typed_methods: &'a HashMap<String, Vec<String>>,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
@@ -1138,15 +1168,13 @@ impl Binder<'_, '_> {
                     }
                 }
                 if tgt.is_empty() && !typed.is_empty() {
+                    // Only a type the file declares or imports binds; a name that nothing here
+                    // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<String> = ids2(self.local, &r.file, &typed).to_vec();
                     if cls.is_empty() {
-                        let g = ids(self.global, &typed);
-                        cls = keep(g, |id| {
+                        cls = keep(ids(self.global, &typed), |id| {
                             sym_imp(id) || imported.has(&r.file, text(id_file, id))
                         });
-                        if cls.is_empty() {
-                            cls = g.to_vec();
-                        }
                     }
                     // The class or interface that has the method, itself or by inheritance.
                     let hits: Vec<String> = cls
@@ -1156,7 +1184,7 @@ impl Binder<'_, '_> {
                                 k,
                                 &c.callee,
                                 false,
-                                self.methods,
+                                self.typed_methods,
                                 self.supers,
                                 self.open_super,
                             )

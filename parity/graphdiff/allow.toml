@@ -890,4 +890,83 @@ id = "D-073"
 op = "add"
 kind = "edge"
 relation = "defines"
+
+
+# D-072: TS/JS `this.field.m()` binds to the method of the field's declared type (graphify-rs-0td.1,
+# upstream engine.py:6416). graphify-go has no field types and binds none, so the rule only adds.
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.ts"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.tsx"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.mts"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cts"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.js"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.jsx"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.mjs"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.cjs"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.vue"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.svelte"
+
+[[rule]]
+id = "D-072"
+op = "add"
+kind = "edge"
+relation = "calls"
 source_file = "*.astro"

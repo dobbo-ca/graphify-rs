@@ -76,3 +76,90 @@ fn typed_field_binds_across_files_through_an_import() {
         "{c:?}"
     );
 }
+
+fn has(c: &BTreeSet<(String, String)>, a: &str, b: &str) -> bool {
+    c.contains(&(a.to_string(), b.to_string()))
+}
+
+// Review of #193 (1): a type that comes from an external package binds to no local class of
+// the same name.
+#[test]
+fn external_type_binds_to_nothing() {
+    let c = calls(&[
+        (
+            "src/ext.ts",
+            "import type { Repo } from 'ext-pkg';\nexport class ExtUser { constructor(private repo: Repo) {} go() { this.repo.save(); } }\n",
+        ),
+        (
+            "src/local/repo.ts",
+            "export class Repo { save() {} }\nexport class OtherRepo { save() {} }\n",
+        ),
+    ]);
+    assert!(c.is_empty(), "{c:?}");
+}
+
+// Review of #193 (2): a builtin type name is no user class.
+#[test]
+fn builtin_type_names_bind_to_nothing() {
+    let c = calls(&[
+        (
+            "src/f.ts",
+            "export class Fetcher { res: Response; run() { return this.res.json(); } }\n",
+        ),
+        ("src/r.ts", "export class Response { json() {} }\n"),
+    ]);
+    assert!(c.is_empty(), "{c:?}");
+}
+
+// Review of #193 (3, 4, 5): static and instance fields apart; tiers; conflicts; `this` of a
+// nested function or class is not the class's.
+#[test]
+fn field_table_follows_upstream_tiers() {
+    let c = calls(&[(
+        "src/t.ts",
+        r#"
+export class Foo { ping() {} }
+export class Bar { ping() {} }
+export class Baz { m() {} }
+export class Statics { static x: Foo; x: Bar; inst() { this.x.ping(); } static st() { this.x.ping(); } }
+export class Reassign {
+  reset() { this.r = new Bar(); }
+  constructor() { this.r = new Foo(); }
+  r: any;
+  use() { this.r.ping(); }
+}
+export class Conflict {
+  k: any;
+  constructor(f: boolean) { if (f) { this.k = new Foo(); } else { this.k = new Bar(); } }
+  use() { this.k.ping(); }
+}
+export class NestedThis {
+  q: any;
+  setup() { function inner(this: any) { this.q = new Baz(); } class Inner { make() { this.q = new Foo(); } } }
+  use() { this.q.m(); }
+}
+export class Nullable { n: Foo | null = null; use() { this.n.ping(); } }
+export class Generic { g: Box<Bar>; use() { this.g.ping(); } }
+export class Qualified { w: ns.Foo; use() { this.w.ping(); } }
+"#,
+    )]);
+    assert!(has(&c, "Statics.inst()", "Bar.ping()"), "{c:?}");
+    assert!(has(&c, "Statics.st()", "Foo.ping()"), "{c:?}");
+    assert!(has(&c, "Reassign.use()", "Foo.ping()"), "{c:?}");
+    assert!(!c.iter().any(|e| e.0 == "Conflict.use()"), "{c:?}");
+    assert!(!c.iter().any(|e| e.0 == "NestedThis.use()"), "{c:?}");
+    assert!(has(&c, "Nullable.use()", "Foo.ping()"), "{c:?}");
+    assert!(!c.iter().any(|e| e.0 == "Qualified.use()"), "{c:?}");
+}
+
+// Review of #193 (8) and the non-null receiver `this.s!.m()`.
+#[test]
+fn js_field_initializer_and_non_null_receiver() {
+    let c = calls(&[(
+        "src/car.js",
+        "class Engine { start() {} }\nclass Car { engine = new Engine(); go() { this.engine.start(); } }\n",
+    )]);
+    assert!(has(&c, "Car.go()", "Engine.start()"), "{c:?}");
+    let c = calls(&[("src/o.ts", SRC)]);
+    assert!(has(&c, "Other.viaField()", "Stack.compute()"), "{c:?}");
+}

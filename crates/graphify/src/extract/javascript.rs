@@ -152,6 +152,14 @@ struct IfacePending {
     loc: Loc,
 }
 
+/// The declared types of one class's fields: instance fields (read by `this.x` in a method) and
+/// static fields (read by `this.x` in a static method).
+#[derive(Default)]
+struct TsFields {
+    inst: HashMap<String, String>,
+    stat: HashMap<String, String>,
+}
+
 /// The Go `builder` fields javascript.go reads, beside the [`Builder`].
 struct Js {
     b: Builder,
@@ -189,9 +197,9 @@ struct Js {
     js_iface_pending: Vec<IfacePending>,
     /// Class id to field name to declared type name (a TS field, parameter property or
     /// `this.x = new T()`), for calls through `this.field`.
-    ts_fields: HashMap<String, HashMap<String, String>>,
-    /// Method id to the id of its class.
-    ts_class_of: HashMap<String, String>,
+    ts_fields: HashMap<String, TsFields>,
+    /// Method id to the id of its class and whether the method is static.
+    ts_class_of: HashMap<String, (String, bool)>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -820,7 +828,7 @@ impl Js {
             return;
         };
         let fields = ts_class_fields(body, src);
-        if !fields.is_empty() {
+        if !(fields.inst.is_empty() && fields.stat.is_empty()) {
             self.ts_fields.insert(class_id.clone(), fields);
         }
         // Decorators written before the next member.
@@ -901,7 +909,10 @@ impl Js {
             let mid = self.b.id(&[&name, &mname]);
             // The class owns an id another symbol took first too, as upstream.
             push_contains(&mut self.b, &class_id, &mid, line(m));
-            self.ts_class_of.insert(mid.clone(), class_id.clone());
+            self.ts_class_of.insert(
+                mid.clone(),
+                (class_id.clone(), child_by_kind(m, "static").is_some()),
+            );
             // An overload's node sits at its first signature.
             if !self.b.seen.contains(&mid) {
                 self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
@@ -2046,17 +2057,21 @@ impl Js {
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
                     }
-                    // `this.field.m()`: the resolver binds to the declared type's `m`.
-                    if let Some(o) = f.child_by_field_name("object")
+                    // `this.field.m()` (also `this.field!.m()`): the resolver binds to the
+                    // declared type's `m`.
+                    let mut o = f.child_by_field_name("object");
+                    if let Some(x) = o.filter(|x| x.kind() == "non_null_expression") {
+                        o = x.named_child(0);
+                    }
+                    if let Some(o) = o
                         && o.kind() == "member_expression"
                         && o.child_by_field_name("object")
                             .is_some_and(|t| t.kind() == "this")
                         && let Some(fp) = o.child_by_field_name("property")
-                        && let Some(ty) = self
-                            .ts_class_of
-                            .get(caller_id)
-                            .and_then(|c| self.ts_fields.get(c))
-                            .and_then(|t| t.get(node_text(fp, src).as_ref()))
+                        && let Some((cls, st)) = self.ts_class_of.get(caller_id)
+                        && let Some(fs) = self.ts_fields.get(cls)
+                        && let Some(ty) =
+                            (if *st { &fs.stat } else { &fs.inst }).get(node_text(fp, src).as_ref())
                     {
                         recv = format!("{TS_TYPED_RECV}{ty}\x00{recv}");
                     }
@@ -2104,26 +2119,29 @@ impl Js {
     }
 }
 
-/// The class a type annotation or `new` names: `T`, `T<A>`, `ns.T`, `T | null`; none for a
-/// primitive, an array or a builtin.
+/// The class a type annotation names, as upstream's `_ts_receiver_type_table` reads it: `T`,
+/// `T<A>`, or `T | null | undefined`. None for a primitive, a builtin (`Response`, `Map`, ...),
+/// an array, a qualified name or a union of several types.
 fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
     match n.kind() {
-        "type_annotation" | "parenthesized_type" => ts_type_name(n.named_child(0)?, src),
+        "type_annotation" => ts_type_name(n.named_child(0)?, src),
         "type_identifier" => {
             let t = node_text(n, src).into_owned();
-            (!JS_PRIMITIVE.contains(t.as_str())).then_some(t)
+            (!JS_PRIMITIVE.contains(t.as_str()) && !JS_NEW_BUILTINS.contains(t.as_str()))
+                .then_some(t)
         }
         "generic_type" => ts_type_name(n.child_by_field_name("name")?, src),
-        "nested_type_identifier" => Some(field_text(n, "name", src)).filter(|t| !t.is_empty()),
         "union_type" => {
             let mut found = None;
             for i in 0..n.named_child_count() {
-                if let Some(t) = ts_type_name(n.named_child(i)?, src) {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(t);
+                let m = n.named_child(i)?;
+                if matches!(node_text(m, src).as_ref(), "null" | "undefined") {
+                    continue;
                 }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ts_type_name(m, src)?);
             }
             found
         }
@@ -2131,79 +2149,104 @@ fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
-/// Field name to type name for one class body, in upstream's order: declared fields (type, else
-/// `= new T()`), constructor parameter properties, then `this.x = new T()` in any method.
-fn ts_class_fields(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+/// Field types of one class body, in upstream's tiers: declared (type, else `= new T()`), then
+/// constructor parameter properties, then `this.x = new T()` in the constructor, then in other
+/// methods. A field takes the type of the first tier that has one; assignments of different
+/// types in that tier give it none. Static fields are kept apart.
+fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
     let new_type = |v: Node<'_>| {
         let c = v.child_by_field_name("constructor")?;
         (v.kind() == "new_expression" && c.kind() == "identifier")
             .then(|| node_text(c, src).into_owned())
             .filter(|t| !JS_NEW_BUILTINS.contains(t.as_str()))
     };
-    let mut out: HashMap<String, String> = HashMap::new();
-    let mut put = |k: String, v: Option<String>| {
-        if let Some(v) = v
-            && !k.is_empty()
-        {
-            out.entry(k).or_insert(v);
-        }
-    };
+    let is_static = |m: Node<'_>| child_by_kind(m, "static").is_some();
+    // (tier, static, field, type)
+    let mut found: Vec<(u8, bool, String, String)> = Vec::new();
     for i in 0..body.named_child_count() {
         let Some(m) = body.named_child(i) else {
             continue;
         };
-        if m.kind() == "public_field_definition" {
-            let ty = m
-                .child_by_field_name("type")
-                .and_then(|t| ts_type_name(t, src))
-                .or_else(|| m.child_by_field_name("value").and_then(new_type));
-            put(field_text(m, "name", src), ty);
-        }
-    }
-    for i in 0..body.named_child_count() {
-        let Some(m) = body.named_child(i) else {
-            continue;
-        };
-        if m.kind() != "method_definition" || field_text(m, "name", src) != "constructor" {
-            continue;
-        }
-        let Some(ps) = m.child_by_field_name("parameters") else {
-            continue;
-        };
-        for j in 0..ps.named_child_count() {
-            let Some(p) = ps.named_child(j) else { continue };
-            if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
-                && (child_by_kind(p, "accessibility_modifier").is_some()
-                    || child_by_kind(p, "readonly").is_some())
-            {
-                let ty = p
+        match m.kind() {
+            "public_field_definition" | "field_definition" => {
+                let mut name = field_text(m, "name", src);
+                if name.is_empty() {
+                    name = field_text(m, "property", src);
+                }
+                let ty = m
                     .child_by_field_name("type")
-                    .and_then(|t| ts_type_name(t, src));
-                put(field_text(p, "pattern", src), ty);
+                    .and_then(|t| ts_type_name(t, src))
+                    .or_else(|| m.child_by_field_name("value").and_then(new_type));
+                if let Some(ty) = ty {
+                    found.push((0, is_static(m), name, ty));
+                }
             }
+            "method_definition" => {
+                let ctor = field_text(m, "name", src) == "constructor";
+                if ctor && let Some(ps) = m.child_by_field_name("parameters") {
+                    for j in 0..ps.named_child_count() {
+                        let Some(p) = ps.named_child(j) else { continue };
+                        if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
+                            && (child_by_kind(p, "accessibility_modifier").is_some()
+                                || child_by_kind(p, "readonly").is_some())
+                            && let Some(ty) = p
+                                .child_by_field_name("type")
+                                .and_then(|t| ts_type_name(t, src))
+                        {
+                            found.push((1, false, field_text(p, "pattern", src), ty));
+                        }
+                    }
+                }
+                let (tier, st) = (if ctor { 2 } else { 3 }, is_static(m));
+                // `this` is the class's only outside nested functions, methods and classes.
+                walk(m.child_by_field_name("body"), |c| {
+                    if matches!(
+                        c.kind(),
+                        "function_declaration"
+                            | "generator_function_declaration"
+                            | "function_expression"
+                            | "function"
+                            | "generator_function"
+                            | "method_definition"
+                            | "class_declaration"
+                            | "abstract_class_declaration"
+                            | "class"
+                    ) {
+                        return false;
+                    }
+                    if c.kind() == "assignment_expression"
+                        && let Some(l) = c.child_by_field_name("left")
+                        && l.kind() == "member_expression"
+                        && l.child_by_field_name("object")
+                            .is_some_and(|o| o.kind() == "this")
+                        && let Some(ty) = c.child_by_field_name("right").and_then(new_type)
+                    {
+                        found.push((tier, st, field_text(l, "property", src), ty));
+                    }
+                    true
+                });
+            }
+            _ => {}
         }
     }
-    for i in 0..body.named_child_count() {
-        let Some(m) = body.named_child(i) else {
-            continue;
-        };
-        if m.kind() != "method_definition" {
-            continue;
+    let mut out = TsFields::default();
+    for (_, st, name, _) in &found {
+        let tier = found
+            .iter()
+            .filter(|f| f.1 == *st && f.2 == *name)
+            .map(|f| f.0)
+            .min();
+        let mut tys = found
+            .iter()
+            .filter(|f| f.1 == *st && f.2 == *name && Some(f.0) == tier)
+            .map(|f| &f.3);
+        let first = tys.next();
+        if let Some(t) = first
+            && !name.is_empty()
+            && tys.all(|x| x == t)
+        {
+            (if *st { &mut out.stat } else { &mut out.inst }).insert(name.clone(), t.clone());
         }
-        walk(m.child_by_field_name("body"), |c| {
-            if c.kind() == "assignment_expression"
-                && let Some(l) = c.child_by_field_name("left")
-                && l.kind() == "member_expression"
-                && l.child_by_field_name("object")
-                    .is_some_and(|o| o.kind() == "this")
-            {
-                put(
-                    field_text(l, "property", src),
-                    c.child_by_field_name("right").and_then(new_type),
-                );
-            }
-            true
-        });
     }
     out
 }
