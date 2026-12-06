@@ -25,8 +25,18 @@ static MD_REF_DEF: LazyLock<Regexp> =
 static MD_WIKILINK: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"\[\[([^\]|#\\]+)\\?(?:[#|][^\]]*)?\]\]"));
 
-/// Go `mdHeading`: an ATX heading line.
-static MD_HEADING: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^(#{1,6})\s+(.+)"));
+/// CommonMark ATX heading (D-115): up to 3 spaces of indent, 1-6 `#`, then a space or the end.
+static MD_HEADING: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$"));
+
+/// An opening or closing code fence: the fence char and its run length, plus the rest of the
+/// line.
+fn fence(line: &str) -> Option<(u8, usize, &str)> {
+    let t = line.trim_start();
+    let c = *t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~'))?;
+    let n = t.bytes().take_while(|&b| b == c).count();
+    (n >= 3).then(|| (c, n, &t[n..]))
+}
 
 /// Go `mdCodeSpan`: an inline `code` span.
 static MD_CODE_SPAN: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile("`([^`\n]+)`"));
@@ -66,17 +76,25 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
 
     let mut seen: HashSet<String> = HashSet::from([concept_id.clone()]);
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut in_code = false;
+    let mut open_fence: Option<(u8, usize)> = None;
 
     for (i, line_text) in body.split('\n').enumerate() {
         let n = (offset + i + 1) as i64;
         let loc = line(n);
-        if trim_space(line_text).starts_with("```") {
-            in_code = !in_code;
+        // D-115: a fence closes only on the same char, at least as long, with nothing after it.
+        if let Some((oc, on)) = open_fence {
+            if fence(line_text).is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
+            {
+                open_fence = None;
+            }
             continue;
         }
-        if in_code {
-            continue;
+        if let Some((c, k, rest)) = fence(line_text) {
+            // a backtick fence's info string has no backtick (else it is an inline span)
+            if c == b'~' || !rest.contains('`') {
+                open_fence = Some((c, k));
+                continue;
+            }
         }
 
         // References anywhere in the doc (scanned on heading lines too). Inline `code` spans are
@@ -103,7 +121,15 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             continue;
         };
         let level = m[1].unwrap_or("").len();
-        let title = trim_space(m[2].unwrap_or(""));
+        let mut title = trim_space(m[2].unwrap_or(""));
+        // strip a closing `#` run (all of the title, or preceded by a space or tab)
+        let stripped = title.trim_end_matches('#');
+        if stripped.is_empty() || stripped.ends_with([' ', '\t']) {
+            title = trim_space(stripped);
+        }
+        if title.is_empty() {
+            continue;
+        }
         let mut hid = make_id(&[&concept_id, title]);
         if seen.contains(&hid) {
             // disambiguate a repeated heading title by its line
