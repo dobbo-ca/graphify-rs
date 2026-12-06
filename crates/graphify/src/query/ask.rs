@@ -625,7 +625,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
         }
         a.id < b.id
     });
-    let mut per_term: Vec<(&str, (f64, usize, usize, &str))> = best.into_iter().collect();
+    let mut per_term: Vec<_> = best.into_iter().collect();
     per_term.sort_by(|(ta, a), (tb, b)| {
         b.0.total_cmp(&a.0)
             .then(b.1.cmp(&a.1))

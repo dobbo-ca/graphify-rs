@@ -617,8 +617,8 @@ fn test_ask_prefers_source_over_tests() {
 fn test_score_query_demotes_docs_with_an_opt_out() {
     let g = load_json(&graph_json(
         &[
-            node_json("a_doc", "deploy()", "docs/guide.md", "L1"),
-            node_json("b_src", "deploy()", "src/deploy.py", "L1"),
+            node_json("a_doc", "deploy()", "docs/deploy.md", "L1"),
+            node_json("b_src", "deploy()", "src/main.py", "L1"),
         ],
         &[],
     ));
