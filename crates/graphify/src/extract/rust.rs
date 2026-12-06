@@ -18,6 +18,10 @@ use crate::model::{Confidence, Edge, Loc, Relation, rel};
 /// Prefix of the receiver of a call `module::f()`, whose path ends in a module, not a type: the
 /// callee is a free function, never a method. The resolver strips it.
 pub(crate) const RS_MODULE_RECV: &str = "\x00mod:";
+/// The receiver of a bare call of a name that a file-level `use` binds: `\x00use:` and the
+/// module path of the `use`. The resolver narrows by it, and keeps the old candidates when the
+/// path names no file that declares the callee (a re-export, a `#[path]` module).
+pub(crate) const RS_USED_RECV: &str = "\x00use:";
 
 /// The receiver of a bare call whose callee name is also bound by a parameter or a pattern of
 /// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
@@ -46,7 +50,10 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             used: HashMap::new(),
         };
         walk(Some(root), |cv| {
-            if cv.kind() == "use_declaration" {
+            // A `use` of a module or a function body binds in that scope only: ignored here.
+            if cv.kind() == "use_declaration"
+                && cv.parent().is_some_and(|p| p.kind() == "source_file")
+            {
                 let arg = cv.child_by_field_name("argument");
                 let mut names = HashSet::new();
                 use_names(arg, src, &mut names);
@@ -54,17 +61,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 if let Some(a) = arg {
                     crate_imports(a, None, src, &mut rooted);
                 }
-                let mut inline = false;
-                let mut up = cv.parent();
-                while let Some(p) = up {
-                    inline |= p.kind() == "mod_item";
-                    up = p.parent();
-                }
                 for name in names {
                     let mut path = rooted.get(&name).cloned().unwrap_or_default();
-                    if inline && !path.starts_with("crate")
-                        || matches!(path.as_str(), "crate" | "self" | "super")
-                    {
+                    if matches!(path.as_str(), "crate" | "self" | "super") {
                         path.clear();
                     }
                     match ex.used.get(&name) {
@@ -429,7 +428,7 @@ struct Ex<'a> {
     tparams: HashSet<String>,
     /// The names that a `use` of the file binds, whatever the module that holds it, each with
     /// the module path of a `crate::`, `self::` or `super::` import; empty for any other import,
-    /// for two imports of the name, and for a `self::` or `super::` path inside an inline `mod`.
+    /// and for two imports of the name. Only a `use` at the top of the file counts.
     used: HashMap<String, String>,
 }
 
@@ -958,7 +957,7 @@ impl Ex<'_> {
                             if rust_bound(c, &name, src) || imp.is_some_and(String::is_empty) {
                                 self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
                             } else if let Some(path) = imp {
-                                let recv = format!("{RS_MODULE_RECV}{path}");
+                                let recv = format!("{RS_USED_RECV}{path}");
                                 self.b.call_recv(caller_id, &name, &recv, line(c));
                             } else {
                                 self.b.call(caller_id, &name, line(c));

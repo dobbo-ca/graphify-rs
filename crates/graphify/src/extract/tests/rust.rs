@@ -2638,3 +2638,71 @@ fn test_rust_guard_attribute_and_lifetime_are_not_bindings() {
         assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
     }
 }
+
+#[test]
+fn test_rust_use_keeps_the_edge_when_its_path_does_not_name_the_file_of_the_target() {
+    let ext = run(&[
+        // (a) a re-export
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/prelude.rs", "pub use crate::util::helper;\n"),
+        (
+            "src/user.rs",
+            "use crate::prelude::helper;\npub fn via_reexport() { helper() }\n",
+        ),
+        // (b) a `#[path]` module
+        (
+            "src/cargo.rs",
+            "#[cfg(test)]\n#[path = \"tests/cargo.rs\"]\nmod cargo_tests;\n\
+             #[cfg(test)]\n#[path = \"tests/cargo_rename.rs\"]\nmod cargo_rename_tests;\n",
+        ),
+        ("src/tests/cargo.rs", "pub(super) fn write_manifest() {}\n"),
+        (
+            "src/tests/cargo_rename.rs",
+            "use super::cargo_tests::write_manifest;\n#[test]\nfn via_path_attr() { write_manifest() }\n",
+        ),
+        // (c) a glob import with two namesakes
+        ("src/lib.rs", "mod i;\nmod j;\nmod k;\n"),
+        ("src/i.rs", "pub fn glob_h() {}\n"),
+        ("src/j.rs", "pub fn glob_h() {}\n"),
+        (
+            "src/k.rs",
+            "use crate::j::*;\npub fn c_glob() { glob_h() }\n",
+        ),
+    ]);
+    let to = |from: &str, file: &str| {
+        let id = node_id(&ext, from).to_string();
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+    };
+    assert!(to("via_reexport()", "src_util_rs_"), "re-export");
+    assert!(to("via_path_attr()", "src_tests_cargo_rs_"), "#[path]");
+    assert!(to("c_glob()", "src_j_rs_"), "glob");
+}
+
+#[test]
+fn test_rust_use_in_an_inline_module_or_a_function_applies_to_its_own_scope_only() {
+    let ext = run(&[
+        (
+            "src/e.rs",
+            "pub fn leak() {}\npub fn c_leak() { leak() }\n\
+             #[cfg(test)]\nmod tests {\n    use crate::f::leak;\n    fn t_leak() { leak() }\n}\n",
+        ),
+        ("src/f.rs", "pub fn leak() {}\n"),
+        (
+            "src/g.rs",
+            "pub fn w() {}\npub fn c_w1() { use crate::h::w; w() }\npub fn c_w2() { w() }\n",
+        ),
+        ("src/h.rs", "pub fn w() {}\n"),
+    ]);
+    let to = |from: &str, file: &str| {
+        let id = node_id(&ext, from).to_string();
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+    };
+    assert!(to("c_leak()", "src_e_rs_"), "c_leak");
+    assert!(!to("c_leak()", "src_f_rs_"), "c_leak leaked");
+    assert!(to("c_w2()", "src_g_rs_"), "c_w2");
+    assert!(!to("c_w2()", "src_h_rs_"), "c_w2 leaked");
+}

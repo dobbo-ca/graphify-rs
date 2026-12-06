@@ -24,7 +24,7 @@ use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::py_spec_stem;
-use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV};
+use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_USED_RECV};
 use crate::idutil::make_id;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
@@ -1369,8 +1369,12 @@ impl Binder<'_, '_> {
                 if local_var {
                     c.recv.clear();
                 }
-                let module_path = c.recv.starts_with(RS_MODULE_RECV);
-                if module_path {
+                let used_path = c.recv.starts_with(RS_USED_RECV);
+                if used_path {
+                    c.recv.drain(..RS_USED_RECV.len());
+                }
+                let module_path = used_path || c.recv.starts_with(RS_MODULE_RECV);
+                if c.recv.starts_with(RS_MODULE_RECV) {
                     c.recv.drain(..RS_MODULE_RECV.len());
                 }
                 let is_new = c.recv == JS_NEW_RECV;
@@ -1658,6 +1662,8 @@ impl Binder<'_, '_> {
                             here = Cow::Owned(vec![best]);
                         }
                     }
+                    // A `use` only narrows the candidates: with none left, the old ones stay.
+                    let before = used_path.then(|| (here.clone(), all.clone()));
                     if !c.recv.is_empty() {
                         let q = recv_tail(&c.recv);
                         // An interface method answers to a receiver typed as its interface, not to
@@ -1767,7 +1773,7 @@ impl Binder<'_, '_> {
                                         } else if own.len() == 1 {
                                             own
                                         } else if f.len() > 1 {
-                                            Vec::new()
+                                            all.to_vec()
                                         } else {
                                             f
                                         }
@@ -1775,6 +1781,12 @@ impl Binder<'_, '_> {
                                     .as_slice(),
                             );
                         }
+                    }
+                    if let Some((h, a)) = before
+                        && here.is_empty()
+                        && all.is_empty()
+                    {
+                        (here, all) = (h, a);
                     }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.
