@@ -350,12 +350,24 @@ pub struct Match {
 /// Go `Query`: the nodes whose label, id or norm_label match `(?i)` + `pattern`, sorted by label
 /// (`sort.Slice`: `gostd::sort::slice`).
 pub fn query(g: &Graph, pattern: &str) -> Result<Vec<Match>, Error> {
+    query_where(g, pattern, &|_| true)
+}
+
+/// [`query`] over the nodes `keep` accepts (`--no-docs`, `--no-tests`).
+pub fn query_where(
+    g: &Graph,
+    pattern: &str,
+    keep: &dyn Fn(&Node) -> bool,
+) -> Result<Vec<Match>, Error> {
     let re = Regexp::compile(&format!("(?i){pattern}")).map_err(|e| Error::Other(e.to_string()))?;
     let mut out: Vec<Match> = g
         .nodes
         .iter()
         .filter(|n| {
-            re.match_string(&n.label) || re.match_string(&n.id) || re.match_string(&n.norm_label)
+            keep(n)
+                && (re.match_string(&n.label)
+                    || re.match_string(&n.id)
+                    || re.match_string(&n.norm_label))
         })
         .map(|n| Match {
             id: n.id.clone(),

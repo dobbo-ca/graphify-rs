@@ -21,6 +21,7 @@ use gostd::strconv::{atoi, quote};
 use gostd::strings::trim_space;
 
 use super::githead::git_head;
+use super::lookup::Filter;
 use super::outfp::{out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check};
 use super::semantic::{SemanticOpts, enrich};
 use super::{Error, Out, msg, path_error};
@@ -1079,11 +1080,28 @@ fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
     }
 }
 
-/// Go `cmdQuery`: `query <pattern>` (`run` checks the pattern is there). No match exits 4.
+/// Go `cmdQuery`: `query <pattern> [--no-docs] [--no-tests]` (`run` checks an argument is
+/// there). The flags may come before the pattern; any other `--flag` is an error. No match exits 4.
 pub fn cmd_query(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
-    let pattern = go_lossy(args[0].as_encoded_bytes());
+    let mut filter = Filter::from_rc()?;
+    let mut pattern = None;
+    for a in args {
+        let a = go_lossy(a.as_encoded_bytes());
+        match a.as_str() {
+            "--no-docs" => filter.docs = false,
+            "--docs" => filter.docs = true,
+            "--no-tests" => filter.tests = false,
+            "--tests" => filter.tests = true,
+            _ if a.starts_with("--") => return Err(Error::Msg(format!("unknown flag {a}"))),
+            _ if pattern.is_none() => pattern = Some(a),
+            _ => {}
+        }
+    }
+    let Some(pattern) = pattern else {
+        return Err(Error::Msg("usage: graphify query <pattern>".to_string()));
+    };
     let g = query_load(&default_graph_path())?;
-    let matches = query::query(&g, &pattern).map_err(msg)?;
+    let matches = query::query_where(&g, &pattern, &|n| filter.keep(n)).map_err(msg)?;
     if matches.is_empty() {
         w!(stdout, "no matches\n")?;
         return Err(Error::Exit(4));

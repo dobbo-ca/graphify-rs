@@ -64,6 +64,84 @@ struct Opts {
     pos: Vec<String>,
     graph: String,
     depth: usize,
+    filter: Filter,
+}
+
+/// Which nodes a lookup keeps (graphify-rs-a9n.4): `--no-docs` drops Markdown headings and other
+/// prose files, `--no-tests` drops test files. `.graphifyrc` sets the defaults.
+#[derive(Clone, Copy)]
+pub(super) struct Filter {
+    pub docs: bool,
+    pub tests: bool,
+}
+
+impl Filter {
+    pub(super) const ALL: Filter = Filter {
+        docs: true,
+        tests: true,
+    };
+
+    pub(super) fn keep(self, n: &Node) -> bool {
+        (self.docs || !is_doc(n)) && (self.tests || !is_test_path(&n.source_file))
+    }
+
+    /// `.graphifyrc` from the working directory or the nearest directory above it: `key = value`
+    /// lines (`no-docs`, `no-tests`; `true` or `false`), `#` comments. An unknown key is an error,
+    /// so a typo does not pass silently.
+    pub(super) fn from_rc() -> Result<Filter, Error> {
+        let mut f = Filter::ALL;
+        let Ok(mut dir) = std::env::current_dir() else {
+            return Ok(f);
+        };
+        let text = loop {
+            if let Ok(b) = fs::read(dir.join(".graphifyrc")) {
+                break go_lossy(&b);
+            }
+            if !dir.pop() {
+                return Ok(f);
+            }
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, val) = line
+                .split_once('=')
+                .map_or((line, "true"), |(k, v)| (k.trim(), v.trim()));
+            let on = match val {
+                "true" | "yes" | "1" => true,
+                "false" | "no" | "0" => false,
+                _ => {
+                    return Err(Error::Msg(format!(
+                        ".graphifyrc: {key} takes true or false, not {val:?}"
+                    )));
+                }
+            };
+            match key {
+                "no-docs" => f.docs = !on,
+                "no-tests" => f.tests = !on,
+                _ => return Err(Error::Msg(format!(".graphifyrc: unknown key {key:?}"))),
+            }
+        }
+        Ok(f)
+    }
+}
+
+/// A node of a prose file: a Markdown heading or document, or any file that is not code.
+pub(super) fn is_doc(n: &Node) -> bool {
+    matches!(
+        n.file_type.as_str(),
+        "heading" | "document" | "doc" | "section" | "paper"
+    ) || n
+        .source_file
+        .rsplit_once('.')
+        .is_some_and(|(_, e)| matches!(e, "md" | "mdx" | "markdown" | "rst" | "adoc"))
+}
+
+/// Whether `cmd` takes the filter flags.
+fn filters(cmd: &str) -> bool {
+    matches!(cmd, "def" | "callers" | "callees")
 }
 
 /// Flags: `--graph`, and `--depth` for `callers`. Any other `-x` is an error (upstream drops
@@ -73,6 +151,11 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
         pos: Vec::new(),
         graph: default_graph_path(),
         depth: 1,
+        filter: if filters(cmd) {
+            Filter::from_rc()?
+        } else {
+            Filter::ALL
+        },
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -95,6 +178,10 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
                     .filter(|d| *d > 0)
                     .ok_or_else(|| Error::Msg("--depth must be a positive integer".into()))?;
             }
+            "--no-docs" if filters(cmd) => o.filter.docs = false,
+            "--docs" if filters(cmd) => o.filter.docs = true,
+            "--no-tests" if filters(cmd) => o.filter.tests = false,
+            "--tests" if filters(cmd) => o.filter.tests = true,
             _ if a.starts_with('-') && a.len() > 1 => {
                 return Err(Error::Msg(format!("unknown flag {flag}")));
             }
@@ -118,7 +205,7 @@ pub(super) fn cmd_lookup(
         return Err(Error::Exit(2));
     }
     let g = load_graph_at(o.graph.clone())?;
-    let v = View::new(&g, &o.graph);
+    let v = View::new(&g, &o.graph, o.filter);
     let p = &o.pos;
     match cmd {
         "def" => def(&v, &p[0], stdout, stderr),
@@ -139,11 +226,12 @@ struct View<'a> {
     /// The source tree the graph was built from, for the `file:line` text.
     root: String,
     by_id: HashMap<&'a str, &'a Node>,
+    filter: Filter,
     files: RefCell<HashMap<String, Rc<Vec<String>>>>,
 }
 
 impl<'a> View<'a> {
-    fn new(g: &'a Graph, graph_path: &str) -> Self {
+    fn new(g: &'a Graph, graph_path: &str, filter: Filter) -> Self {
         let out = gostd::filepath::dir(graph_path);
         let base = gostd::filepath::dir(&out);
         let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
@@ -159,6 +247,7 @@ impl<'a> View<'a> {
             g,
             root: rec,
             by_id: g.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
+            filter,
             files: RefCell::new(HashMap::new()),
         }
     }
@@ -314,6 +403,7 @@ fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
                     || n.source_file.is_empty()
                     || NON_SYMBOL.contains(&n.file_type.as_str())
                     || is_file_node(n)
+                    || !v.filter.keep(n)
                 {
                     return false;
                 }
@@ -401,6 +491,7 @@ fn call_rows(v: &View<'_>, id: &str, incoming: bool) -> Vec<(String, Option<u32>
         v.g.links
             .iter()
             .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
+            .filter(|l| v.filter.tests || !is_test_path(&l.source_file))
             .map(|l| {
                 let other = if incoming { &l.source } else { &l.target };
                 (
@@ -1072,6 +1163,7 @@ fn rg_misses(
         let text = text.trim();
         if graph_sites.contains(&(file.to_string(), line))
             || known.contains(&(file, line))
+            || (!v.filter.tests && is_test_path(file))
             || is_comment(text, hash_comment)
             || is_definition(text, name, typed)
         {
