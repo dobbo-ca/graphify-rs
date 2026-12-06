@@ -1082,28 +1082,49 @@ fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
 
 /// Go `cmdQuery`: `query <pattern> [--no-docs] [--no-tests]` (`run` checks an argument is
 /// there). The flags may come before the pattern; any other `--flag` is an error. No match exits 4.
-pub fn cmd_query(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
-    let mut filter = Filter::from_rc()?;
+pub fn cmd_query(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let (mut docs, mut tests) = (None, None);
     let mut pattern = None;
+    let mut flags = true;
     for a in args {
         let a = go_lossy(a.as_encoded_bytes());
         match a.as_str() {
-            "--no-docs" => filter.docs = false,
-            "--docs" => filter.docs = true,
-            "--no-tests" => filter.tests = false,
-            "--tests" => filter.tests = true,
-            _ if a.starts_with("--") => return Err(Error::Msg(format!("unknown flag {a}"))),
+            // `--` ends the flags: a pattern may start with `--`
+            "--" if flags => flags = false,
+            "--no-docs" if flags => docs = Some(false),
+            "--docs" if flags => docs = Some(true),
+            "--no-tests" if flags => tests = Some(false),
+            "--tests" if flags => tests = Some(true),
+            _ if flags && a.starts_with("--") => {
+                return Err(Error::Msg(format!("unknown flag {a}")));
+            }
             _ if pattern.is_none() => pattern = Some(a),
             _ => {}
         }
     }
     let Some(pattern) = pattern else {
-        return Err(Error::Msg("usage: graphify query <pattern>".to_string()));
+        w!(
+            stderr,
+            "usage: graphify query <pattern> [--no-docs] [--no-tests]\n"
+        )?;
+        return Err(Error::Exit(2));
     };
-    let g = query_load(&default_graph_path())?;
+    let graph_path = default_graph_path();
+    let filter = Filter::load(&graph_path, docs, tests, stderr)?;
+    let g = query_load(&graph_path)?;
     let matches = query::query_where(&g, &pattern, &|n| filter.keep(n)).map_err(msg)?;
     if matches.is_empty() {
         w!(stdout, "no matches\n")?;
+        if !filter.is_all() {
+            let all = query::query_where(&g, &pattern, &|_| true).map_err(msg)?;
+            if !all.is_empty() {
+                w!(
+                    stdout,
+                    "note: {} match(es) hidden by --no-docs, --no-tests or .graphifyrc; pass --docs or --tests to show them\n",
+                    all.len()
+                )?;
+            }
+        }
         return Err(Error::Exit(4));
     }
     for m in &matches {

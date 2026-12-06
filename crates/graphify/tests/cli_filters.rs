@@ -74,6 +74,9 @@ fn def_no_tests_drops_test_files() {
 
 #[test]
 fn callers_no_tests_drops_test_call_sites_and_the_rg_noise_from_them() {
+    if !common::rg_usable("callers_no_tests_drops_test_call_sites_and_the_rg_noise_from_them") {
+        return;
+    }
     let d = fixture();
     let all = go(&d, &["callers", "gamma"]);
     assert!(
@@ -106,7 +109,8 @@ fn query_filters_by_file_kind() {
     let d = fixture();
     assert!(go(&d, &["query", "^Rules$"]).stdout.contains("README.md"));
     let r = go(&d, &["query", "^Rules$", "--no-docs"]);
-    assert_eq!((r.code, r.stdout.as_str()), (Some(4), "no matches\n"));
+    assert_eq!(r.code, Some(4));
+    assert!(r.stdout.starts_with("no matches\n"), "{}", r.stdout);
     // the flag may come first
     let r = go(&d, &["query", "--no-docs", "rules"]);
     assert!(!r.stdout.contains("README"), "{}", r.stdout);
@@ -134,13 +138,139 @@ fn graphifyrc_sets_the_defaults_and_a_flag_turns_them_back() {
 }
 
 #[test]
-fn graphifyrc_with_an_unknown_key_is_an_error() {
+fn a_graphifyrc_of_upstream_keys_changes_nothing() {
+    // upstream `rcfile.py:124-131`: unknown keys are ignored, so a newer graphify's file works
     let d = fixture();
-    d.write(".graphifyrc", "no-doc = true\n");
-    let r = go(&d, &["def", "gamma"]);
-    assert_eq!(r.code, Some(1));
-    assert!(r.stderr.contains(".graphifyrc"), "{}", r.stderr);
-    assert!(r.stderr.contains("no-doc"), "{}", r.stderr);
+    let base: Vec<Run> = [
+        vec!["query", "gamma"],
+        vec!["def", "Rules"],
+        vec!["callers", "gamma"],
+        vec!["callees", "alpha"],
+    ]
+    .iter()
+    .map(|a| go(&d, a))
+    .collect();
+    d.write(
+        ".graphifyrc",
+        "query_budget=4000\nviz_node_limit=5000\nlanguage.inc=php\ndemote_docs=true\nno-doc = true\n",
+    );
+    for (a, b) in [
+        vec!["query", "gamma"],
+        vec!["def", "Rules"],
+        vec!["callers", "gamma"],
+        vec!["callees", "alpha"],
+    ]
+    .iter()
+    .zip(&base)
+    {
+        let r = go(&d, a);
+        assert_eq!(
+            (r.code, &r.stdout, &r.stderr),
+            (b.code, &b.stdout, &b.stderr),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_graphifyrc_line_is_warned_about_and_skipped() {
+    let d = fixture();
+    d.write(
+        ".graphifyrc",
+        "no-docs = maybe\nno-tests\nno-tests = true\n",
+    );
+    let r = go(&d, &["def", "test_gamma"]);
+    // the good line applies, the two bad ones are skipped
+    assert_eq!(r.code, Some(4), "{}", r.stdout);
+    assert!(
+        r.stderr.contains("warning: ignoring \"no-docs = maybe\"")
+            && r.stderr.contains("takes true or false"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("warning: ignoring \"no-tests\"") && r.stderr.contains("not key = value"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(go(&d, &["def", "Rules"]).code, Some(0));
+}
+
+#[test]
+fn graphifyrc_reads_like_upstream() {
+    // a BOM, upper case, on/off, `no_tests`, a trailing comment
+    let d = fixture();
+    d.write(
+        ".graphifyrc",
+        "\u{feff}no_tests = True # agents\nNO-DOCS = on\n",
+    );
+    let r = go(&d, &["def", "test_gamma"]);
+    assert_eq!(r.code, Some(4), "{}", r.stdout);
+    assert!(
+        r.stderr
+            .contains("hidden by --no-docs, --no-tests or .graphifyrc"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(go(&d, &["def", "Rules"]).code, Some(4));
+    d.write(".graphifyrc", "no-tests = off\n");
+    assert_eq!(go(&d, &["def", "test_gamma"]).code, Some(0));
+}
+
+#[test]
+fn graphifyrc_comes_from_the_graph_root_not_the_working_directory() {
+    let outer = TempDir::new();
+    outer.write(".graphifyrc", "no-tests = true\nno-docs = true\n");
+    let inner = fixture();
+    // move the fixture under `outer/repo`
+    let repo = outer.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for f in ["app.py", "README.md", "graphify-out", "tests"] {
+        std::fs::rename(inner.join(f), repo.join(f)).unwrap();
+    }
+    let out = repo.join("graphify-out");
+    let env = [("GRAPHIFY_OUT", out.to_str().unwrap())];
+    let r = run_in(outer.path(), &["def", "test_gamma"], &env);
+    assert_eq!(r.code, Some(0), "{}{}", r.stdout, r.stderr);
+    // the repo's own file applies
+    std::fs::write(repo.join(".graphifyrc"), "no-tests = true\n").unwrap();
+    let r = run_in(outer.path(), &["def", "test_gamma"], &env);
+    assert_eq!(r.code, Some(4));
+}
+
+#[test]
+fn a_filter_says_how_much_it_hid() {
+    let d = fixture();
+    let r = go(&d, &["def", "Rules", "--no-docs"]);
+    assert_eq!(r.code, Some(4));
+    assert!(
+        r.stderr.contains("note: 1 match(es) hidden by --no-docs, --no-tests or .graphifyrc; pass --docs or --tests to show them"),
+        "{}",
+        r.stderr
+    );
+    let r = go(&d, &["query", "^Rules$", "--no-docs"]);
+    assert_eq!(
+        r.stdout,
+        "no matches\nnote: 1 match(es) hidden by --no-docs, --no-tests or .graphifyrc; pass --docs or --tests to show them\n"
+    );
+    // `callers` where every caller is a test: not just `rg agrees`
+    let r = go(&d, &["callers", "gamma", "--no-tests"]);
+    assert!(r.stdout.contains("1 call row(s) hidden by"), "{}", r.stdout);
+    let r = go(&d, &["callers", "alpha", "--no-tests"]);
+    assert!(!r.stdout.contains("hidden"), "{}", r.stdout);
+}
+
+#[test]
+fn query_flag_edge_cases() {
+    let d = fixture();
+    // no pattern: usage and exit 2, with or without a flag
+    assert_eq!(go(&d, &["query"]).code, Some(2));
+    let r = go(&d, &["query", "--no-docs"]);
+    assert_eq!(r.code, Some(2), "{}", r.stderr);
+    assert!(r.stderr.contains("usage: graphify query"), "{}", r.stderr);
+    // `--` ends the flags
+    let r = go(&d, &["query", "--", "--no-docs"]);
+    assert_eq!((r.code, r.stdout.as_str()), (Some(4), "no matches\n"));
 }
 
 #[test]

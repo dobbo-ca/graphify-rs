@@ -64,7 +64,8 @@ struct Opts {
     pos: Vec<String>,
     graph: String,
     depth: usize,
-    filter: Filter,
+    docs: Option<bool>,
+    tests: Option<bool>,
 }
 
 /// Which nodes a lookup keeps (graphify-rs-a9n.4): `--no-docs` drops Markdown headings and other
@@ -81,54 +82,82 @@ impl Filter {
         tests: true,
     };
 
+    pub(super) fn is_all(self) -> bool {
+        self.docs && self.tests
+    }
+
     pub(super) fn keep(self, n: &Node) -> bool {
         (self.docs || !is_doc(n)) && (self.tests || !is_test_path(&n.source_file))
     }
 
-    /// `.graphifyrc` from the working directory or the nearest directory above it: `key = value`
-    /// lines (`no-docs`, `no-tests`; `true` or `false`), `#` comments. An unknown key is an error,
-    /// so a typo does not pass silently.
-    pub(super) fn from_rc() -> Result<Filter, Error> {
+    /// The filter for a graph at `graph_path`: `docs` and `tests` are the command line's
+    /// `--docs`/`--no-docs` and `--tests`/`--no-tests`, which beat the `.graphifyrc` in the
+    /// graph's root (the directory above `graphify-out`).
+    pub(super) fn load(
+        graph_path: &str,
+        docs: Option<bool>,
+        tests: Option<bool>,
+        stderr: Out<'_>,
+    ) -> Result<Filter, Error> {
+        let root = gostd::filepath::dir(&gostd::filepath::dir(graph_path));
+        let mut f = Filter::from_rc(&join(&[&root, ".graphifyrc"]), stderr)?;
+        f.docs = docs.unwrap_or(f.docs);
+        f.tests = tests.unwrap_or(f.tests);
+        Ok(f)
+    }
+
+    /// A `.graphifyrc`: `key = value` lines, `#` comments, a leading BOM ignored. As upstream
+    /// `rcfile.py`, an unknown key is ignored (a newer graphify's key must not break this one)
+    /// and a line that cannot be read is warned about on stderr and skipped. The keys are
+    /// `no-docs` and `no-tests` (also `no_docs`, `no_tests`); the value is `true` or `false`
+    /// (also `yes`/`no`, `on`/`off`, `1`/`0`), in any case.
+    fn from_rc(path: &str, stderr: Out<'_>) -> Result<Filter, Error> {
         let mut f = Filter::ALL;
-        let Ok(mut dir) = std::env::current_dir() else {
+        let Ok(b) = fs::read(path) else {
             return Ok(f);
         };
-        let text = loop {
-            if let Ok(b) = fs::read(dir.join(".graphifyrc")) {
-                break go_lossy(&b);
-            }
-            if !dir.pop() {
-                return Ok(f);
-            }
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+        let text = go_lossy(&b);
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
                 continue;
             }
-            let (key, val) = line
-                .split_once('=')
-                .map_or((line, "true"), |(k, v)| (k.trim(), v.trim()));
-            let on = match val {
-                "true" | "yes" | "1" => true,
-                "false" | "no" | "0" => false,
-                _ => {
-                    return Err(Error::Msg(format!(
-                        ".graphifyrc: {key} takes true or false, not {val:?}"
-                    )));
+            let Some((key, val)) = line.split_once('=') else {
+                w!(
+                    stderr,
+                    "warning: ignoring {line:?} in {path}: not key = value\n"
+                )?;
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase().replace('_', "-");
+            if key != "no-docs" && key != "no-tests" {
+                continue;
+            }
+            let on = match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => true,
+                "false" | "no" | "off" | "0" => false,
+                v => {
+                    w!(
+                        stderr,
+                        "warning: ignoring {line:?} in {path}: {key} takes true or false, not {v:?}\n"
+                    )?;
+                    continue;
                 }
             };
-            match key {
-                "no-docs" => f.docs = !on,
-                "no-tests" => f.tests = !on,
-                _ => return Err(Error::Msg(format!(".graphifyrc: unknown key {key:?}"))),
+            if key == "no-docs" {
+                f.docs = !on;
+            } else {
+                f.tests = !on;
             }
         }
         Ok(f)
     }
 }
 
-/// A node of a prose file: a Markdown heading or document, or any file that is not code.
+/// A node of a prose file: a Markdown heading or document, or a node of a `.md`, `.mdx`,
+/// `.markdown`, `.rst` or `.adoc` file. Other files that are not code (`.txt`, `.html`,
+/// `package.json`) stay: upstream `DOC_EXTENSIONS` is wider, and this list is the prose that
+/// agents skip.
 pub(super) fn is_doc(n: &Node) -> bool {
     matches!(
         n.file_type.as_str(),
@@ -151,11 +180,8 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
         pos: Vec::new(),
         graph: default_graph_path(),
         depth: 1,
-        filter: if filters(cmd) {
-            Filter::from_rc()?
-        } else {
-            Filter::ALL
-        },
+        docs: None,
+        tests: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -178,10 +204,10 @@ fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
                     .filter(|d| *d > 0)
                     .ok_or_else(|| Error::Msg("--depth must be a positive integer".into()))?;
             }
-            "--no-docs" if filters(cmd) => o.filter.docs = false,
-            "--docs" if filters(cmd) => o.filter.docs = true,
-            "--no-tests" if filters(cmd) => o.filter.tests = false,
-            "--tests" if filters(cmd) => o.filter.tests = true,
+            "--no-docs" if filters(cmd) => o.docs = Some(false),
+            "--docs" if filters(cmd) => o.docs = Some(true),
+            "--no-tests" if filters(cmd) => o.tests = Some(false),
+            "--tests" if filters(cmd) => o.tests = Some(true),
             _ if a.starts_with('-') && a.len() > 1 => {
                 return Err(Error::Msg(format!("unknown flag {flag}")));
             }
@@ -205,7 +231,12 @@ pub(super) fn cmd_lookup(
         return Err(Error::Exit(2));
     }
     let g = load_graph_at(o.graph.clone())?;
-    let v = View::new(&g, &o.graph, o.filter);
+    let filter = if filters(cmd) {
+        Filter::load(&o.graph, o.docs, o.tests, stderr)?
+    } else {
+        Filter::ALL
+    };
+    let v = View::new(&g, &o.graph, filter);
     let p = &o.pos;
     match cmd {
         "def" => def(&v, &p[0], stdout, stderr),
@@ -366,6 +397,10 @@ fn is_file_node(n: &Node) -> bool {
 
 /// Every definition node `name` matches, in `file, line, label, id` order.
 fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
+    resolve_with(v, name, v.filter)
+}
+
+fn resolve_with<'a>(v: &View<'a>, name: &str, filter: Filter) -> Vec<&'a Node> {
     let (file, sym) = split_name(name);
     let sym = symbol(sym);
     let (class_part, want) = match sym.rsplit_once('.') {
@@ -403,7 +438,7 @@ fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
                     || n.source_file.is_empty()
                     || NON_SYMBOL.contains(&n.file_type.as_str())
                     || is_file_node(n)
-                    || !v.filter.keep(n)
+                    || !filter.keep(n)
                 {
                     return false;
                 }
@@ -433,9 +468,22 @@ fn node_key(n: &Node) -> (&str, u32, &str, &str) {
     (&n.source_file, node_line(n).unwrap_or(0), &n.label, &n.id)
 }
 
-fn not_found(stderr: Out<'_>, name: &str) -> Result<(), Error> {
+/// The note for matches or rows a filter hid, so an exit 4 is not read as "no such symbol".
+fn hidden_note(n: usize, what: &str) -> String {
+    format!(
+        "note: {n} {what} hidden by --no-docs, --no-tests or .graphifyrc; pass --docs or --tests to show them"
+    )
+}
+
+fn not_found(v: &View<'_>, stderr: Out<'_>, name: &str) -> Result<(), Error> {
     let (file, sym) = split_name(name);
     w!(stderr, "not found: no symbol matching '{name}'\n")?;
+    if !v.filter.is_all() {
+        let n = resolve_with(v, name, Filter::ALL).len();
+        if n > 0 {
+            w!(stderr, "{}\n", hidden_note(n, "match(es)"))?;
+        }
+    }
     w!(
         stderr,
         "  try `graphify def {}`, or `graphify outline {}` to list a file's symbols\n",
@@ -461,7 +509,7 @@ fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Resu
 fn resolve_one<'a>(v: &View<'a>, stderr: Out<'_>, name: &str) -> Result<&'a Node, Error> {
     let nodes = resolve(v, name);
     match nodes.as_slice() {
-        [] => not_found(stderr, name).map(|()| unreachable!()),
+        [] => not_found(v, stderr, name).map(|()| unreachable!()),
         [n] => Ok(n),
         _ => ambiguous(v, stderr, name, &nodes).map(|()| unreachable!()),
     }
@@ -476,7 +524,7 @@ fn is_call(l: &Link) -> bool {
 fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let nodes = resolve(v, name);
     if nodes.is_empty() {
-        return not_found(stderr, name);
+        return not_found(v, stderr, name);
     }
     for n in nodes {
         w!(stdout, "{}\n", fmt_def(v, n))?;
@@ -487,11 +535,20 @@ fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(),
 /// `(file, line, other end's label, other end's id)` of every call edge into (`incoming`) or out
 /// of `id`, sorted and unique.
 fn call_rows(v: &View<'_>, id: &str, incoming: bool) -> Vec<(String, Option<u32>, String, String)> {
+    call_rows_if(v, id, incoming, v.filter.tests)
+}
+
+fn call_rows_if(
+    v: &View<'_>,
+    id: &str,
+    incoming: bool,
+    tests: bool,
+) -> Vec<(String, Option<u32>, String, String)> {
     let mut rows: Vec<_> =
         v.g.links
             .iter()
             .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
-            .filter(|l| v.filter.tests || !is_test_path(&l.source_file))
+            .filter(|l| tests || !is_test_path(&l.source_file))
             .map(|l| {
                 let other = if incoming { &l.source } else { &l.target };
                 (
@@ -517,6 +574,8 @@ fn callers(
     let node = resolve_one(v, stderr, name)?;
     let mut seen = HashSet::from([node.id.clone()]);
     walk_callers(v, &node.id, 0, depth, &mut seen, stdout)?;
+    let shown = call_rows(v, &node.id, true).len();
+    hidden_rows(v, &node.id, true, shown, stdout)?;
     let sites: HashSet<(String, u32)> = call_rows(v, &node.id, true)
         .into_iter()
         .filter_map(|(f, l, ..)| l.map(|l| (f, l)))
@@ -575,16 +634,31 @@ fn walk_callers(
     Ok(())
 }
 
+/// A note of the call rows `--no-tests` hid, so an empty answer is not read as "no calls".
+fn hidden_rows(
+    v: &View<'_>,
+    id: &str,
+    incoming: bool,
+    shown: usize,
+    stdout: Out<'_>,
+) -> Result<(), Error> {
+    let n = call_rows_if(v, id, incoming, true).len() - shown;
+    if n > 0 {
+        w!(stdout, "{}\n", hidden_note(n, "call row(s)"))?;
+    }
+    Ok(())
+}
+
 fn callees(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let node = resolve_one(v, stderr, name)?;
     let rows = call_rows(v, &node.id, false);
     if rows.is_empty() {
-        return w!(stdout, "no callees recorded for {}\n", node.label);
+        w!(stdout, "no callees recorded for {}\n", node.label)?;
     }
-    for (f, l, label, _) in rows {
-        w!(stdout, "{}  {label}\n", fmt_loc(&f, l))?;
+    for (f, l, label, _) in rows.iter() {
+        w!(stdout, "{}  {label}\n", fmt_loc(f, *l))?;
     }
-    Ok(())
+    hidden_rows(v, &node.id, false, rows.len(), stdout)
 }
 
 fn chain(
@@ -596,10 +670,10 @@ fn chain(
 ) -> Result<(), Error> {
     let (starts, goals) = (resolve(v, from), resolve(v, to));
     if starts.is_empty() {
-        return not_found(stderr, from);
+        return not_found(v, stderr, from);
     }
     if goals.is_empty() {
-        return not_found(stderr, to);
+        return not_found(v, stderr, to);
     }
     let goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
     let mut start: Vec<&str> = starts.iter().map(|n| n.id.as_str()).collect();
@@ -718,7 +792,7 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
 fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let nodes = resolve(v, name);
     if nodes.is_empty() {
-        return not_found(stderr, name);
+        return not_found(v, stderr, name);
     }
     let mut rows: Vec<(String, u32, String)> = Vec::new();
     for l in v.g.links.iter().filter(|l| is_call(l)) {
