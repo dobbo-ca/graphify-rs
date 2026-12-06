@@ -483,7 +483,7 @@ fn missing_graph_file() {
     let d = TempDir::new();
     let r = go(&d, &["def", "x"]);
     assert_eq!(r.code, Some(1));
-    assert!(!r.stderr.is_empty());
+    assert!(r.stderr.contains("graphify-out/graph.json"), "{}", r.stderr);
 }
 
 #[test]

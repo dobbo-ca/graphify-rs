@@ -3,7 +3,7 @@
 //!
 //! Port of upstream graphify 0.9.127 `graphify/terse.py`. They read graph.json and the source
 //! tree, never build, and print one answer per line, as `rg` does. graphify-go has no such
-//! commands (`parity/DIVERGENCES.md` D-013).
+//! commands (`parity/DIVERGENCES.md` D-080).
 //!
 //! Two upstream flaws are fixed. `FILE:NAME` matches the full relative path, not the basename
 //! (`a/x.py:f` no longer finds `b/x.py:f`). The `callers` rg cross-check reports only call
@@ -264,9 +264,18 @@ fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
     // A Python-style method label drops its class: recover it from the `method` edge.
     let mut class_of: HashMap<&str, &str> = HashMap::new();
     if class_part.is_some() {
-        for l in v.g.links.iter().filter(|l| l.relation == "method") {
-            if let Some(c) = v.by_id.get(l.source.as_str()) {
-                class_of.insert(l.target.as_str(), symbol(&c.label));
+        // graphify-rs has no `method` edge for enum members and fields: they hang off their
+        // owner by `case_of`, `defines` or `contains`.
+        for l in v.g.links.iter().filter(|l| {
+            matches!(
+                l.relation.as_str(),
+                "method" | "case_of" | "defines" | "contains"
+            )
+        }) {
+            if let Some(c) = v.by_id.get(l.source.as_str()).filter(|c| !is_file_node(c)) {
+                class_of
+                    .entry(l.target.as_str())
+                    .or_insert(symbol(&c.label));
             }
         }
     }
@@ -314,7 +323,7 @@ fn not_found(stderr: Out<'_>, name: &str) -> Result<(), Error> {
         stderr,
         "  try `graphify def {}`, or `graphify outline {}` to list a file's symbols\n",
         symbol(sym),
-        file.unwrap_or("<file>")
+        file.filter(|f| f.contains(['.', '/'])).unwrap_or("<file>")
     )?;
     Err(Error::Exit(EXIT_NOT_FOUND))
 }
@@ -397,22 +406,31 @@ fn callers(
     match rg_misses(v, node, &sites) {
         None => w!(
             stdout,
-            "note: rg cross-check skipped (ripgrep not installed); graph callers may under-report\n"
+            "note: rg cross-check skipped (rg is not installed or failed); graph callers may under-report\n"
         ),
-        Some(m) if m.is_empty() => w!(stdout, "rg agrees\n"),
-        Some(m) => {
-            w!(
-                stdout,
-                "rg found {} call line(s) the graph has no edge for:\n",
-                m.len()
-            )?;
-            for (f, l, t) in m.iter().take(MISS_CAP) {
-                w!(stdout, "  {f}:{l}  {t}\n")?;
+        Some((m, partial)) => {
+            if m.is_empty() {
+                w!(stdout, "rg agrees\n")?;
+            } else {
+                w!(
+                    stdout,
+                    "rg found {} call line(s) the graph has no edge for:\n",
+                    m.len()
+                )?;
+                for (f, l, t) in m.iter().take(MISS_CAP) {
+                    w!(stdout, "  {f}:{l}  {t}\n")?;
+                }
+                if m.len() > MISS_CAP {
+                    w!(stdout, "  ... and {} more\n", m.len() - MISS_CAP)?;
+                }
             }
-            match m.len().saturating_sub(MISS_CAP) {
-                0 => Ok(()),
-                n => w!(stdout, "  ... and {n} more\n"),
+            if partial {
+                w!(
+                    stdout,
+                    "note: rg could not read some files; this list may be incomplete\n"
+                )?;
             }
+            Ok(())
         }
     }
 }
@@ -522,7 +540,18 @@ fn chain(
 /// path; a bare name matches an id, a label or a file basename, with or without its extension.
 fn is_target(n: &Node, target: &str) -> bool {
     if target.contains('/') {
-        return path_matches(&n.source_file, target);
+        // A path (`py/util`, `./js/app.ts`) or a package (`crypto/sha256`, `@scope/pkg`), which
+        // is a node of its own with a label and no file.
+        let t = target.strip_prefix("./").unwrap_or(target);
+        let no_ext = n
+            .source_file
+            .rsplit_once('.')
+            .filter(|(_, e)| !e.contains('/'))
+            .map_or(n.source_file.as_str(), |(s, _)| s);
+        return n.id == t
+            || n.label == t
+            || (!n.source_file.is_empty()
+                && (path_matches(&n.source_file, t) || path_matches(no_ext, t)));
     }
     let want = [target, stem(target)];
     let bn = base_name(&n.source_file);
@@ -640,7 +669,7 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
             path_matches(sf, target)
         } else {
             let bn = base_name(sf);
-            !sf.is_empty() && (bn == target || stem(bn) == target)
+            !sf.is_empty() && bn == target
         }
     };
     let files: HashSet<&str> =
@@ -732,16 +761,22 @@ fn rg_misses(
     v: &View<'_>,
     target: &Node,
     graph_sites: &HashSet<(String, u32)>,
-) -> Option<Vec<(String, u32, String)>> {
+) -> Option<(Vec<(String, u32, String)>, bool)> {
     let name = simple(symbol(&target.label));
     if name.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), false));
     }
     let ext = target.source_file.rsplit_once('.').map_or("", |(_, e)| e);
     let fam = family(ext);
     let escaped: String = name
         .chars()
-        .flat_map(|c| if is_ident(c) { vec![c] } else { vec!['\\', c] })
+        .flat_map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                vec![c]
+            } else {
+                vec!['\\', c]
+            }
+        })
         .collect();
     let mut cmd = Command::new("rg");
     cmd.args([
@@ -761,17 +796,25 @@ fn rg_misses(
         .arg(".")
         .current_dir(&v.root);
     let out = cmd.output().ok()?;
-    // rg exits 1 for no match; 2 is a failure.
-    if !matches!(out.status.code(), Some(0 | 1)) {
+    // rg exits 1 for no match, and 2 when it could not read some file but may still have
+    // printed hits: keep them and say the list may be short.
+    let partial = out.status.code() == Some(2);
+    if !matches!(out.status.code(), Some(0..=2)) || (partial && out.stdout.is_empty()) {
         return None;
     }
     let hash_comment = fam.is_some_and(|f| f.1);
-    // A line the graph resolved to any call edge belongs to some callee already (possibly a
-    // same-named symbol elsewhere), and a node of this name defines on its own line.
+    // A line the graph resolved to a call edge into some node of this name belongs to that
+    // callee already (a same-named method elsewhere); a line whose edges go to other names
+    // may still hold a call to this one. A node of this name defines on its own line.
     let known: HashSet<(&str, u32)> =
         v.g.links
             .iter()
             .filter(|l| is_call(l))
+            .filter(|l| {
+                v.by_id
+                    .get(l.target.as_str())
+                    .is_some_and(|t| simple(symbol(&t.label)) == name)
+            })
             .filter_map(|l| line_of(&l.source_location).map(|n| (l.source_file.as_str(), n)))
             .chain(
                 v.g.nodes
@@ -803,17 +846,21 @@ fn rg_misses(
         misses.push((file.to_string(), line, text.to_string()));
     }
     misses.sort();
-    Some(misses)
+    Some((misses, partial))
 }
 
 fn is_comment(text: &str, hash: bool) -> bool {
     text.starts_with("//")
         || text.starts_with("/*")
-        || text.starts_with('*')
+        || text == "*"
+        || text.starts_with("* ")
+        || text.starts_with("*/")
         || (hash && text.starts_with('#'))
 }
 
-/// A definition keyword before the first `name(`: `def f(`, `func (r T) f(`, `pub fn f(`.
+/// `name(` is a declaration when a definition keyword stands right before it, past a Go
+/// receiver: `def f(`, `pub fn f(`, `func (r T) f(`. A keyword earlier on the line (`go func() {
+/// f() }()`, `xs.map(function (x) { return f(x) })`) leaves it a call.
 fn is_definition(text: &str, name: &str) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(name) {
@@ -821,9 +868,26 @@ fn is_definition(text: &str, name: &str) -> bool {
         let (before, after) = (&text[..at], &text[at + name.len()..]);
         let bounded = !before.chars().next_back().is_some_and(is_ident);
         if bounded && after.trim_start().starts_with('(') {
-            return before
-                .split(|c: char| !is_ident(c))
-                .any(|t| DEF_KEYWORDS.contains(&t));
+            let mut p = before.trim_end();
+            if p.ends_with(')') {
+                // a receiver group: back to its opening parenthesis
+                let mut depth = 0;
+                for (k, c) in p.char_indices().rev() {
+                    match c {
+                        ')' => depth += 1,
+                        '(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                p = p[..k].trim_end();
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let last = p.rsplit(|c: char| !is_ident(c)).next().unwrap_or("");
+            return DEF_KEYWORDS.contains(&last);
         }
         from = at + name.len();
     }
