@@ -704,8 +704,40 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
             rep.skipped
         )?;
     }
+    let seen = rep.files.len() as i64 + rep.skipped;
+    if rep.skipped >= UNCLASSIFIED_WARN_MIN_FILES && rep.skipped * 5 >= seen {
+        // Python `round`: half to even.
+        let q = rep.skipped * 100;
+        let (mut pct, r) = (q / seen, q % seen);
+        if r * 2 > seen || (r * 2 == seen && pct % 2 == 1) {
+            pct += 1;
+        }
+        w!(
+            stderr,
+            "[graphify] warning: {} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.\n",
+            rep.skipped
+        )?;
+    }
+    if !rep.ignored.is_empty() {
+        let mut ignored: Vec<&str> = rep.ignored.iter().map(String::as_str).collect();
+        ignored.sort();
+        let shown: Vec<String> = ignored.iter().take(3).map(|p| format!("'{p}'")).collect();
+        let more = match ignored.len() {
+            0..=3 => String::new(),
+            n => format!(" (+{} more)", n - 3),
+        };
+        w!(
+            stderr,
+            "[graphify] {} path(s) ignored by ignore rules (pruned directories count once): {}{more}\n[graphify] Review .gitignore and .graphifyignore if source is missing.\n",
+            ignored.len(),
+            shown.join(", ")
+        )?;
+    }
     Ok(())
 }
+
+/// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
+const UNCLASSIFIED_WARN_MIN_FILES: i64 = 20;
 
 /// The error of a walk that found nothing.
 fn no_files(root: &str) -> Error {
@@ -1765,3 +1797,6 @@ mod upstream_out_dir_evidence_tests;
 #[cfg(test)]
 #[path = "tests/upstream_update.rs"]
 mod upstream_update_tests;
+#[cfg(test)]
+#[path = "tests/walk_warn.rs"]
+mod walk_warn_tests;

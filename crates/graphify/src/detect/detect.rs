@@ -732,6 +732,9 @@ pub struct WalkReport {
     pub skipped: i64,
     /// `skipped` by lowercased extension (`"(no extension)"` for none); sums to `skipped`.
     pub skipped_exts: BTreeMap<String, i64>,
+    /// Paths the ignore rules dropped, relative to the root; a pruned directory counts once and
+    /// ends in `/` (D-119). In walk order, not sorted.
+    pub ignored: Vec<String>,
 }
 
 /// Go `walkTree`'s callback: records into the report it is handed (one per directory) and returns
@@ -796,10 +799,11 @@ pub(super) fn collect_files_report_in(
             if slash_rel == GRAPHIFY_OUT || in_memory_dir(slash_rel) {
                 return Walk::Continue;
             }
-            if skip_dir(&dir_of(path), &d.name, env)
-                || is_nested_worktree(path, slash_rel, env)
-                || ign.ignored(slash_rel, true)
-            {
+            if skip_dir(&dir_of(path), &d.name, env) || is_nested_worktree(path, slash_rel, env) {
+                return Walk::SkipDir;
+            }
+            if ign.ignored(slash_rel, true) {
+                rep.ignored.push(format!("{slash_rel}/"));
                 return Walk::SkipDir;
             }
             return Walk::Continue;
@@ -831,7 +835,11 @@ pub(super) fn collect_files_report_in(
                 return Walk::Continue;
             }
         }
-        if is_sensitive(&rel) || (!in_memory_dir(slash_rel) && ign.ignored(slash_rel, false)) {
+        if is_sensitive(&rel) {
+            return Walk::Continue;
+        }
+        if !in_memory_dir(slash_rel) && ign.ignored(slash_rel, false) {
+            rep.ignored.push(rel);
             return Walk::Continue;
         }
         if std::str::from_utf8(rel_b).is_err() {
@@ -869,6 +877,7 @@ fn join_nodes(mut nodes: Vec<WalkNode>) -> WalkReport {
         out.walk_errors.extend(n.rep.walk_errors);
         out.raw.extend(n.rep.raw);
         out.skipped += n.rep.skipped;
+        out.ignored.extend(n.rep.ignored);
         for (k, v) in n.rep.skipped_exts {
             *out.skipped_exts.entry(k).or_insert(0) += v;
         }
