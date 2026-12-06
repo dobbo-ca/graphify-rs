@@ -368,7 +368,7 @@ fn test_an_init_block_is_attributed_like_a_property_initializer_in_a_nested_clas
         ("util/Helper.kt", HELPER_KT),
         (
             "app/Outer.kt",
-            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  class A { val x = helper() }\n  class B { init { other() } }\n}\n",
+            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  class A { val x = helper() }\n  class B { init { other() }\n  }\n}\n",
         ),
     ]);
     assert!(
@@ -387,7 +387,7 @@ fn test_object_and_companion_init_blocks_produce_an_edge() {
         ("util/Helper.kt", HELPER_KT),
         (
             "app/O.kt",
-            "package app\nimport util.helper\nimport util.other\nobject O { init { helper() } }\nclass C { companion object { init { other() } } }\n",
+            "package app\nimport util.helper\nimport util.other\nobject O { init { helper() } }\nclass C {\n  companion object {\n    init { other() }\n  }\n}\n",
         ),
     ]);
     assert!(edges.contains(&pair("O:O", "Helper:helper()")), "{edges:?}");
@@ -415,7 +415,7 @@ fn test_a_nested_enum_class_and_a_type_in_a_companion_get_their_init_calls() {
         ("util/Helper.kt", HELPER_KT),
         (
             "app/Outer.kt",
-            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  enum class E { X; init { helper() } }\n  companion object { class In { init { other() } } }\n}\n",
+            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  enum class E { X; init { helper() }\n  }\n  companion object { class In { init { other() }\n  } }\n}\n",
         ),
     ]);
     assert!(

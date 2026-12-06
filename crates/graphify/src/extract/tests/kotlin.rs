@@ -630,7 +630,7 @@ fn test_kotlin_init_block_and_property_initializer_calls() {
 fn test_kotlin_init_block_in_top_level_class() {
     let ext = run(&[(
         "K.kt",
-        "fun helper() {}\nclass Boot {\n  init { helper() }\n  companion object { val c = helper() }\n}\nclass Quiet { class Nested { fun m() { helper() } } }\n",
+        "fun helper() {}\nclass Boot {\n  init { helper() }\n  companion object {\n    val c = helper()\n  }\n}\nclass Quiet {\n  class Nested { fun m() { helper() } }\n}\n",
     )]);
     assert!(has_edge(&ext, "Boot", "calls", "helper()"));
     assert!(
