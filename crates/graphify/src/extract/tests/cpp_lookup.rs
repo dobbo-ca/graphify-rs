@@ -33,6 +33,37 @@ fn has(e: &BTreeSet<(String, String, String)>, s: &str, r: &str, t: &str) -> boo
     e.contains(&(s.to_string(), r.to_string(), t.to_string()))
 }
 
+/// `(id, label)` of every node and `(source id, relation, target id)` of every edge.
+type RawGraph = (Vec<(String, String)>, Vec<(String, String, String)>);
+
+fn raw(files: &[(&str, &str)]) -> RawGraph {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    (
+        ext.nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.label.clone()))
+            .collect(),
+        ext.edges
+            .iter()
+            .map(|e| (e.source.clone(), e.relation.to_string(), e.target.clone()))
+            .collect(),
+    )
+}
+
+fn ids_of<'a>(nodes: &'a [(String, String)], label: &str) -> Vec<&'a str> {
+    nodes
+        .iter()
+        .filter(|(_, l)| l == label)
+        .map(|(i, _)| i.as_str())
+        .collect()
+}
+
 #[test]
 fn struct_and_class_fields_are_nodes() {
     let (nodes, edges) = graph(&[(
@@ -218,4 +249,44 @@ fn pointer_to_member_fields_make_no_node() {
     assert!(nodes.contains("ok"), "{nodes:?}");
     assert_eq!(nodes.iter().filter(|l| *l == "Q").count(), 1, "{nodes:?}");
     assert!(!has(&edges, "Q", "defines", "Q"), "{edges:?}");
+}
+
+// Review of #187: a field never takes the id of the stub node of a type the file only names.
+#[test]
+fn field_never_takes_the_id_of_a_type_stub() {
+    let (nodes, edges) = raw(&[(
+        "router.cc",
+        "#include <vector>\nclass Router : public Router_base { std::vector<int> routes; Router_base* base; };\nusing Conn_ptr = std::shared_ptr<Conn>;\nclass Conn { Conn_ptr ptr; };\n",
+    )]);
+    let label = |id: &str| {
+        nodes
+            .iter()
+            .find(|(i, _)| i == id)
+            .map_or(id.to_string(), |(_, l)| l.clone())
+    };
+    let has_edge = |s: &str, r: &str, t: &str| {
+        edges
+            .iter()
+            .any(|(a, b, c)| label(a) == s && b == r && label(c) == t)
+    };
+    assert!(has_edge("Router", "inherits", "Router_base"), "{edges:?}");
+    assert!(has_edge("Router", "references", "Router_base"), "{edges:?}");
+    assert!(has_edge("Router", "defines", "base"), "{edges:?}");
+    assert!(has_edge("Conn", "references", "Conn_ptr"), "{edges:?}");
+    assert!(has_edge("Conn", "defines", "ptr"), "{edges:?}");
+}
+
+// A class read twice defines each field once: counted by id, not by label.
+#[test]
+fn a_class_repeated_in_both_branches_of_an_if_defines_each_field_once() {
+    let (nodes, edges) = raw(&[(
+        "ifdef3.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    assert_eq!(ids_of(&nodes, "n").len(), 1, "{nodes:?}");
+    assert_eq!(
+        edges.iter().filter(|(_, r, _)| r == "defines").count(),
+        1,
+        "{edges:?}"
+    );
 }

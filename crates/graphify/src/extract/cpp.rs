@@ -22,6 +22,9 @@ struct Cpp {
     t_params: HashSet<String>,
     /// The data members seen so far, emitted once the whole file is read.
     late_fields: Vec<LateField>,
+    /// The ids of the stub nodes resolve makes for the types this file names and does not define
+    /// (`make_id(stem, Name)`): a member never takes one.
+    stub_ids: HashSet<String>,
 }
 
 /// A data member waiting for the end of the file: by then every function, method and type has
@@ -42,9 +45,11 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             b: Builder::new(rel),
             t_params: HashSet::new(),
             late_fields: Vec::new(),
+            stub_ids: HashSet::new(),
         };
 
         c.cpp_items(root, src);
+        c.cpp_reserve_stubs();
         c.cpp_flush_fields();
         c.b.res
     })
@@ -412,6 +417,21 @@ impl Cpp {
         }
     }
 
+    /// Reserves the id of the stub node of every type the file names (`Router_base` in
+    /// `class Router : public Router_base`): resolve makes it after this pass, from the same
+    /// `make_id(stem, Name)` a definition of the type has, and a node with that id owns it.
+    fn cpp_reserve_stubs(&mut self) {
+        let ids: Vec<String> = self
+            .b
+            .res
+            .type_refs
+            .iter()
+            .filter(|t| t.stub)
+            .map(|t| self.b.id(&[&t.name]))
+            .collect();
+        self.stub_ids.extend(ids);
+    }
+
     /// Emits the data members once the file is read. A field never takes the id of another
     /// node, whichever came first (`value_` beside `value()`, `Dev::ops` beside a later
     /// `struct Dev_ops`): it tries `make_id(stem, class, name)`, then `...field`, `...field_2`.
@@ -438,24 +458,18 @@ impl Cpp {
 
     /// The first of `parts`, `parts + suffix`, `parts + suffix + 2`, ... that no node has.
     fn cpp_free_id(&self, parts: &[&str], suffix: &str) -> String {
-        let id = self.b.id(parts);
-        if !self.b.seen.contains(&id) {
-            return id;
-        }
         let mut p = parts.to_vec();
+        let plain = self.b.id(&p);
         p.push(suffix);
-        let id = self.b.id(&p);
-        if !self.b.seen.contains(&id) {
-            return id;
-        }
-        (2..)
-            .map(|n| {
+        std::iter::once(plain)
+            .chain(std::iter::once(self.b.id(&p)))
+            .chain((2..).map(|n| {
                 let num = n.to_string();
                 let mut q = p.clone();
                 q.push(&num);
                 self.b.id(&q)
-            })
-            .find(|id| !self.b.seen.contains(id))
+            }))
+            .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
             .expect("unbounded range")
     }
 
