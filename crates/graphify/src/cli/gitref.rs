@@ -228,8 +228,7 @@ pub(super) fn open(
             &sha[..sha.len().min(7)]
         )));
     }
-    let exe = std::env::current_exe().map_err(super::msg)?;
-    let out = Command::new(exe)
+    let out = self_command()?
         .arg("build")
         .arg(".")
         .current_dir(&root)
@@ -239,7 +238,8 @@ pub(super) fn open(
         .map_err(super::msg)?;
     if !out.status.success() {
         return Err(Error::Msg(format!(
-            "--ref: build of {rev} failed: {}",
+            "--ref: build of {rev} failed ({}): {}",
+            out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
@@ -250,6 +250,24 @@ pub(super) fn open(
     fs::write(&stamp, super::main::VERSION).map_err(super::msg)?;
     drop(tree);
     Ok(rev_out(&graph))
+}
+
+/// A command that runs this executable again. Under qemu-user (the arm64 CI stage) a guest binary
+/// cannot be exec'd directly (no binfmt_misc in BuildKit), so `GRAPHIFY_TEST_RUNNER`, the emulator
+/// the tests already use to start graphify, is put in front, as in `tests/common`.
+fn self_command() -> Result<Command, Error> {
+    let exe = std::env::current_exe().map_err(super::msg)?;
+    let runner = std::env::var("GRAPHIFY_TEST_RUNNER").unwrap_or_default();
+    // Space-separated; clippy.toml bans split_whitespace.
+    let mut parts = runner.split(' ').filter(|p| !p.is_empty());
+    Ok(match parts.next() {
+        Some(emu) => {
+            let mut c = Command::new(emu);
+            c.args(parts).arg(exe);
+            c
+        }
+        None => Command::new(exe),
+    })
 }
 
 /// The text of `file` (a path under the scan root) at the revision; `None` if it has none.
