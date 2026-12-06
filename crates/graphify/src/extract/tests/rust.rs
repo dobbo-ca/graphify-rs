@@ -2928,4 +2928,20 @@ fn test_rust_glob_use_in_a_block_or_inline_module_keeps_the_candidates_of_main()
         calls_to(&ext, "d_super_glob()", "src_d_rs_"),
         "d_super_glob"
     );
+    // Globs in a braced list: `h::*` after the prefix `crate`, and `*` after `crate::h`.
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod h;\nmod sp;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        ("src/sp.rs", "pub fn spawn() {}\n"),
+        (
+            "src/b.rs",
+            "pub struct K;\nimpl K {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn b5() { use crate::{h::*, sp}; let _ = sp::spawn; w() }\n\
+             pub mod m8 {\n    use crate::h::{self, *};\n    pub fn b6() { let _ = h::w; w() }\n}\n\
+             pub fn b7() { use crate::h::*; w() }\n",
+        ),
+    ]);
+    for caller in ["b5()", "b6()", "b7()"] {
+        assert!(calls_to(&ext, caller, "src_h_rs_"), "{caller}");
+    }
 }
