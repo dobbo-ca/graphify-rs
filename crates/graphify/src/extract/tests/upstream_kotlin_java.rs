@@ -1,5 +1,5 @@
 //! upstream graphify v0.9.107 `test_kotlin_java_call_edges_4935.py` (17 tests), ported for
-//! graphify-go v0.12.0: 11 ported, 6 not.
+//! graphify-go v0.12.0: all ported.
 //!
 //! Upstream names the nodes of a method `.name()`; Go labels them `Owner.name()`. The pairs are
 //! `"<source file stem>:<label>"` as upstream's `_calls` builds them.
@@ -9,13 +9,8 @@
 //! guard for a class with an out-of-corpus base, so a bare call there binds to the only
 //! definition of the name in the corpus (P3 B25 / D-105 adds the guard, so these now match upstream).
 //!
-//! Not ported, all "Go lacks it" (B43: Go reads no property initializer and no `init` block, so no
-//! call of either has an edge): `test_a_property_initializer_call_still_resolves`,
-//! `test_an_init_block_call_attaches_to_its_class`,
-//! `test_an_init_block_call_to_an_overloaded_method_resolves`,
-//! `test_a_class_with_a_property_and_an_init_block_gets_both_edges`,
-//! `test_an_init_block_is_attributed_like_a_property_initializer_in_a_nested_class`,
-//! `test_object_and_companion_init_blocks_produce_an_edge`.
+//!
+//! The six B43 tests (property initializer, `init {}` block) are ported at the end (D-110).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -295,6 +290,140 @@ fn test_a_member_imported_by_name_survives_an_external_base_in_java() {
     ]);
     assert!(
         edges.contains(&pair("Screen:Screen.t()", "JSettings:JSettings.helperJ()")),
+        "{edges:?}"
+    );
+}
+
+// ---- initializers and init blocks (B43 / D-110) ----
+
+const HELPER_KT: &str = "package util\nfun helper() {}\nfun other() {}\n";
+
+#[test]
+fn test_a_property_initializer_call_still_resolves() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/Box.kt",
+            "package app\nimport util.helper\nclass Box { val x = helper() }\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Box:Box", "Helper:helper()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_an_init_block_call_attaches_to_its_class() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/Box.kt",
+            "package app\nimport util.helper\nclass Box { init { helper() } }\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Box:Box", "Helper:helper()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_an_init_block_call_to_an_overloaded_method_resolves() {
+    let edges = calls(&[
+        ("util/Logger.java", LOGGER_JAVA),
+        (
+            "app/Box.kt",
+            "package app\nimport util.Logger\nclass Box { init { Logger.overloaded(\"a\") } }\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Box:Box", "Logger:Logger.overloaded()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_a_class_with_a_property_and_an_init_block_gets_both_edges() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/Box.kt",
+            "package app\nimport util.helper\nimport util.other\nclass Box {\n  val x = helper()\n  init { other() }\n}\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Box:Box", "Helper:helper()")),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&pair("Box:Box", "Helper:other()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_an_init_block_is_attributed_like_a_property_initializer_in_a_nested_class() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/Outer.kt",
+            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  class A { val x = helper() }\n  class B { init { other() } }\n}\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Outer:A", "Helper:helper()")),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&pair("Outer:B", "Helper:other()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_object_and_companion_init_blocks_produce_an_edge() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/O.kt",
+            "package app\nimport util.helper\nimport util.other\nobject O { init { helper() } }\nclass C { companion object { init { other() } } }\n",
+        ),
+    ]);
+    assert!(edges.contains(&pair("O:O", "Helper:helper()")), "{edges:?}");
+    assert!(edges.contains(&pair("O:C", "Helper:other()")), "{edges:?}");
+}
+
+#[test]
+fn test_an_init_block_in_a_class_with_an_external_base_gets_the_same_guard() {
+    let edges = calls(&[
+        ("util/Prefs.java", PREFS_JAVA),
+        (
+            "app/Screen.kt",
+            "package app\nimport android.app.Activity\nclass Screen : Activity() { init { getString(1) } }\n",
+        ),
+    ]);
+    assert!(
+        !edges.contains(&pair("Screen:Screen", "Prefs:Prefs.getString()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn test_a_nested_enum_class_and_a_type_in_a_companion_get_their_init_calls() {
+    let edges = calls(&[
+        ("util/Helper.kt", HELPER_KT),
+        (
+            "app/Outer.kt",
+            "package app\nimport util.helper\nimport util.other\nclass Outer {\n  enum class E { X; init { helper() } }\n  companion object { class In { init { other() } } }\n}\n",
+        ),
+    ]);
+    assert!(
+        edges.contains(&pair("Outer:E", "Helper:helper()")),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&pair("Outer:In", "Helper:other()")),
         "{edges:?}"
     );
 }

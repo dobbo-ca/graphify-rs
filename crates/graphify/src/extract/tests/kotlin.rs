@@ -555,8 +555,6 @@ class Service {
 
 #[test]
 fn test_kotlin_literal_initializer_emits_nothing() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B43
-    // Go records no call of a property initializer at all, a literal or not.
     let ext = run(&INIT_CORPUS);
     let service = find(&ext, "Service");
     let plain_line = INIT_CORPUS[1]
@@ -572,6 +570,32 @@ fn test_kotlin_literal_initializer_emits_nothing() {
             .any(|e| e.source == service && e.source_location.to_string() == at),
         "`val plain = 5` contains no call: nothing to emit"
     );
+}
+
+#[test]
+fn test_kotlin_class_property_initializer_calls() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "createRepo()"));
+    assert!(has_edge(&ext, "Service", "calls", "HttpClient"));
+    assert!(has_edge(&ext, "Service", "calls", "base()"));
+}
+
+#[test]
+fn test_kotlin_delegate_initializer_calls() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "compute()"));
+}
+
+#[test]
+fn test_kotlin_companion_property_initializer_attributes_to_class() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "companionInit()"));
+}
+
+#[test]
+fn test_kotlin_top_level_property_initializer_attributes_to_file() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "TopLevel.kt", "calls", "createRepo()"));
 }
 
 #[test]
