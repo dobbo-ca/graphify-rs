@@ -672,8 +672,9 @@ fn test_js_dynamic_import_absolute() {
     );
 }
 
-// Upstream's closure walk skips the params and type of a nested callable, so
-// an import() there gives the file its dynamic_import and no deferred edge.
+// Upstream's closure walk skips the params and type of a nested callable.
+// D-045: an import() under a type_annotation is a type, so the signature
+// imports (a-f) make no edge at all; the default value (h) and bodies stay.
 #[test]
 fn test_js_dynamic_import_nested_signature() {
     crate::extract::kinds::register_kinds();
@@ -702,13 +703,7 @@ export let sys = (() => { function nf() { return import('./i1.js'); } const o = 
     check_edges(
         &got,
         &[
-            "main.ts:main.ts imports_from b.ts:b.ts deferred", // arrow params stay
             "main.ts:inner() imports_from g.ts:g.ts deferred", // bodies stay
-            "main.ts:main.ts dynamic_import a.ts:a.ts",
-            "main.ts:main.ts dynamic_import c.ts:c.ts",
-            "main.ts:main.ts dynamic_import d.ts:d.ts",
-            "main.ts:main.ts dynamic_import e.ts:e.ts",
-            "main.ts:main.ts dynamic_import f.ts:f.ts",
             "main.ts:main.ts dynamic_import h.ts:h.ts",
             "main.ts:sys imports_from i1.ts:i1.ts deferred", // var IIFE body stays
             "main.ts:sys imports_from i4.ts:i4.ts deferred",
@@ -722,6 +717,14 @@ export let sys = (() => { function nf() { return import('./i1.js'); } const o = 
             "main.ts:main.ts imports_from e.ts:e.ts deferred",
             "main.ts:main.ts imports_from f.ts:f.ts deferred",
             "main.ts:f() imports_from h.ts:h.ts deferred",
+            // D-045: signature types are types, so no edge at all
+            "main.ts:main.ts imports_from b.ts:b.ts deferred",
+            "main.ts:main.ts dynamic_import a.ts:a.ts",
+            "main.ts:main.ts dynamic_import b.ts:b.ts",
+            "main.ts:main.ts dynamic_import c.ts:c.ts",
+            "main.ts:main.ts dynamic_import d.ts:d.ts",
+            "main.ts:main.ts dynamic_import e.ts:e.ts",
+            "main.ts:main.ts dynamic_import f.ts:f.ts",
         ],
     );
 }
@@ -753,8 +756,6 @@ export function m12() { return foo<(typeof import('./l'))['vl']>(); }
             "s.ts:s.ts dynamic_import t1.ts:t1.ts",
             "s.ts:s.ts dynamic_import t3.ts:t3.ts",
             "s.ts:s.ts dynamic_import u.ts:u.ts",
-            "s.ts:a2() imports_from t2.ts:t2.ts deferred",
-            "s.ts:a4() imports_from t4.ts:t4.ts deferred",
         ],
         &[
             "s.ts:a1() imports_from t1.ts:t1.ts deferred",
@@ -763,6 +764,11 @@ export function m12() { return foo<(typeof import('./l'))['vl']>(); }
             "s.ts:n1() imports_from a.ts:a.ts deferred",
             "s.ts:n3() imports_from c.ts:c.ts deferred",
             "s.ts:m12() imports_from l.ts:l.ts deferred",
+            // D-045: these parse as type_arguments > type_query, a type
+            "s.ts:a2() imports_from t2.ts:t2.ts deferred",
+            "s.ts:a4() imports_from t4.ts:t4.ts deferred",
+            "s.ts:s.ts dynamic_import t2.ts:t2.ts",
+            "s.ts:s.ts dynamic_import t4.ts:t4.ts",
         ],
     );
 }
