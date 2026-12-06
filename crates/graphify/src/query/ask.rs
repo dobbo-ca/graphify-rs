@@ -36,8 +36,8 @@ pub const NO_SEED_MATCH: &str = "No unique node match for --seed: ";
 
 /// `graphify ask` (graphify-rs-0td.16, graphify-rs-a9n.6): [`ask`] with explicit `--seed`s and a
 /// leading `[!] TRUNCATED` notice when the budget cuts nodes. Each seed resolves like an
-/// `explain` argument; a seed matching more than one node is [`Error::Ambiguous`], and no
-/// seed resolving is the [`NO_SEED_MATCH`] answer. Unresolved seeds are named in the header.
+/// `explain` argument; a seed that matches no node or more than one is skipped and named as
+/// unresolved, and no seed resolving is the [`NO_SEED_MATCH`] answer. Unresolved seeds are named in the header.
 /// With no `seeds` the traversal starts where `ask` does.
 pub fn ask_cli(
     g: &Graph,
@@ -61,10 +61,11 @@ pub fn ask_cli(
     }
     let (mut ids, mut unresolved) = (Vec::<String>::new(), Vec::<String>::new());
     for s in seeds {
-        match g.resolve(s)? {
-            Some(n) if !ids.contains(&n.id) => ids.push(n.id.clone()),
-            Some(_) => {}
-            None => unresolved.push(s.clone()),
+        match g.resolve(s) {
+            Ok(Some(n)) if !ids.contains(&n.id) => ids.push(n.id.clone()),
+            Ok(Some(_)) => {}
+            // no match or a tie: skipped like upstream `serve.py:2044-2058`
+            Ok(None) | Err(_) => unresolved.push(s.clone()),
         }
     }
     if ids.is_empty() {
@@ -117,7 +118,9 @@ fn ask_inner(
     let skipped = if unresolved.is_empty() {
         String::new()
     } else {
-        format!("\nUnresolved seeds (skipped): [{}]", unresolved.join(", "))
+        // a Python list repr, as upstream `serve.py:2118-2123`
+        let names: Vec<String> = unresolved.iter().map(|u| format!("'{u}'")).collect();
+        format!(" | Unresolved seeds (skipped): [{}]", names.join(", "))
     };
     let header = format!(
         "Traversal: {mode} depth={depth} | Start: [{}] | {} nodes found{skipped}\n\n",
@@ -742,6 +745,17 @@ fn subgraph_to_text(
         let budget = char_budget as usize;
         let cut = match b[..budget].iter().rposition(|&c| c == b'\n') {
             Some(i) if i > 0 => i,
+            // no whole line fits: `ask_cli` answers in full with an `[i]` line, as upstream
+            // `serve.py:1873-1885`; plain `ask` cuts the bytes, as Go
+            _ if notice => {
+                let need = output.len().div_ceil(3);
+                return (
+                    format!(
+                        "[i] Complete answer over budget: it needs ~{need} tokens, the budget is ~{token_budget}. Showing all of it.\n\n"
+                    ),
+                    output,
+                );
+            }
             _ => budget,
         };
         let total = lines.iter().filter(|l| l.starts_with("NODE ")).count();
@@ -753,7 +767,14 @@ fn subgraph_to_text(
             shown += 1;
         }
         let cut_nodes = total - shown;
-        let full = output.len().div_ceil(3);
+        // the smallest budget that keeps every node line: the node text and its newline
+        let node_chars: usize = lines
+            .iter()
+            .filter(|l| l.starts_with("NODE "))
+            .map(|l| l.len() + 1)
+            .sum::<usize>();
+        let every = output.len().div_ceil(3);
+        let full = node_chars.min(output.len()).div_ceil(3);
         let flag = if !notice {
             String::new()
         } else if cut_nodes > 0 {
@@ -762,7 +783,7 @@ fn subgraph_to_text(
             )
         } else {
             format!(
-                "[!] TRUNCATED: showing all {total} nodes but cut edge lines (~{token_budget}-token budget); to see every edge, raise --budget to {full}.\n\n"
+                "[!] TRUNCATED: showing all {total} nodes but cut edge lines (~{token_budget}-token budget); to see every edge, raise --budget to {every}.\n\n"
             )
         };
         return (

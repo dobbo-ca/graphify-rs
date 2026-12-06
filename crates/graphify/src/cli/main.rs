@@ -1106,7 +1106,7 @@ fn ask_budget(s: &str) -> Result<i64, Error> {
 }
 
 /// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--context REL] [--seed X]... [--graph
-/// path]`. Go ignores any other flag; here it is an error (graphify-rs-0td.74).
+/// path]`. Any other flag is ignored, as Go and upstream do.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let Some(question) = args.first() else {
@@ -1125,30 +1125,30 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
             Some((f, v)) if f.starts_with("--") => (f, Some(v)),
             _ => (a, None),
         };
-        if flag == "--dfs" && inline.is_none() {
+        if a == "--dfs" {
             dfs = true;
         } else if matches!(flag, "--budget" | "--context" | "--seed" | "--graph") {
             let v = match inline {
-                Some(v) => v.to_string(),
-                None => {
+                Some(v) => Some(v.to_string()),
+                None if i + 1 < rest.len() => {
                     i += 1;
-                    rest.get(i).cloned().unwrap_or_default()
+                    Some(rest[i].clone())
                 }
+                None => None,
             };
-            if v.is_empty() {
-                return Err(Error::Msg(match flag {
-                    "--seed" => "--seed needs a value (node id, label or file path)".to_string(),
-                    _ => format!("{flag} needs a value"),
-                }));
+            match (flag, v) {
+                ("--seed", None) => {
+                    return Err(Error::Msg(
+                        "--seed needs a value (node id, label or file path)".to_string(),
+                    ));
+                }
+                // as Go and upstream: a flag with no value, and any other flag, is ignored
+                (_, None) => {}
+                ("--budget", Some(v)) => budget = ask_budget(&v)?,
+                ("--context", Some(v)) => relations.push(v),
+                ("--seed", Some(v)) => seeds.push(v),
+                (_, Some(v)) => graph_path = v,
             }
-            match flag {
-                "--budget" => budget = ask_budget(&v)?,
-                "--context" => relations.push(v),
-                "--seed" => seeds.push(v),
-                _ => graph_path = v,
-            }
-        } else if a.starts_with('-') && a.len() > 1 {
-            return Err(Error::Msg(format!("unknown flag {flag}")));
         }
         i += 1;
     }

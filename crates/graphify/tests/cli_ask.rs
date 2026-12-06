@@ -28,7 +28,7 @@ fn test_cmd_ask_graph_traversal() {
     let inside = cwd.join("graphify-out/alt.json");
     write(&inside, r#"{"nodes":[],"links":[]}"#);
     let r = run_in(cwd, &["ask", "q", "--graph", s(&inside)], &[]);
-    // The graph is empty, so nothing matches: exit 4 (D-CLI-02; Go exits 0). Exit 4 and the
+    // The graph is empty, so nothing matches: exit 4 (D-081; Go exits 0). Exit 4 and the
     // text prove the load passed the containment guard.
     assert_eq!(
         r.code,
