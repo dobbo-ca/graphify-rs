@@ -13,6 +13,7 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds
 use super::c::sig_types;
 use super::extract::{Def, Result};
 use super::lua::first_named;
+use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// The Go `builder` plus its `cppTParams` (the template parameters in scope).
@@ -27,10 +28,19 @@ struct Cpp {
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
+    /// The enumerators seen so far, emitted once the whole file is read.
+    late_enums: Vec<LateEnum>,
     /// The nested types seen so far, read once the whole file is: see `cpp_nested_type`.
     late_nested: VecDeque<LateNested>,
     /// The id key of the type whose body is being read (`Outer_Inner` for a nested type).
     scope: String,
+}
+
+/// An enumerator waiting for the end of the file, like a `LateField`.
+struct LateEnum {
+    enum_id: String,
+    name: String,
+    loc: Loc,
 }
 
 /// A class, struct, union or enum written in a class body, found again by its byte range.
@@ -73,6 +83,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             late_fields: Vec::new(),
             late_decls: Vec::new(),
             stub_ids: HashSet::new(),
+            late_enums: Vec::new(),
             late_nested: VecDeque::new(),
             scope: String::new(),
         };
@@ -81,6 +92,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
         c.cpp_flush_decls();
+        c.cpp_flush_enums();
         c.cpp_flush_fields();
         c.b.res
     })
@@ -387,7 +399,7 @@ impl Cpp {
             let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
             let saved = std::mem::replace(&mut self.scope, key);
             if n.kind() == "enum_specifier" {
-                self.cpp_enumerators(body, &type_id, &name, src);
+                self.cpp_enumerators(body, &type_id, src);
             }
             self.cpp_members(body, &type_id, &name, src);
             self.scope = saved;
@@ -459,8 +471,8 @@ impl Cpp {
     }
 
     /// A node per enumerator of an `enum` / `enum class`, with a `case_of` edge from the enum.
-    /// Upstream 0.9.127 `engine.py:8235-8245`.
-    fn cpp_enumerators(&mut self, body: Node<'_>, enum_id: &str, owner: &str, src: &[u8]) {
+    /// Upstream 0.9.127 `engine.py:8200-8249`.
+    fn cpp_enumerators(&mut self, body: Node<'_>, enum_id: &str, src: &[u8]) {
         for i in 0..body.named_child_count() {
             let Some(e) = body.named_child(i) else {
                 continue;
@@ -469,26 +481,36 @@ impl Cpp {
                 continue;
             }
             let mname = cpp_name_text(e.child_by_field_name("name"), src);
-            if mname.is_empty() {
-                continue;
-            }
-            // A member never takes the id of another node (`A_` and `A` in one enum).
-            let mut mid = self.b.id(&[owner, &mname]);
-            if self.b.seen.contains(&mid) {
-                mid = self.b.id(&[owner, &mname, "case"]);
-            }
-            if !self.b.seen.contains(&mid) {
-                self.b.add_node(&mid, &mname, line(e));
-                self.b.res.edges.push(Edge {
-                    source: enum_id.to_string(),
-                    target: mid,
-                    relation: Relation::CASE_OF,
-                    confidence: Confidence::EXTRACTED,
-                    source_file: self.b.src,
-                    source_location: line(e),
-                    ..Edge::default()
+            if !mname.is_empty() {
+                self.late_enums.push(LateEnum {
+                    enum_id: enum_id.to_string(),
+                    name: mname,
+                    loc: line(e),
                 });
             }
+        }
+    }
+
+    /// Emits the enumerators once the file is read. A member is scoped to the id of its own enum
+    /// (so `A::Kind::X` and `B::Kind::X` are two nodes) and never takes the id of another node:
+    /// `make_id(enum id, name)`, then `..., "variant"`, `..., "variant", "2"`.
+    fn cpp_flush_enums(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for en in std::mem::take(&mut self.late_enums) {
+            if !done.insert((en.enum_id.clone(), en.name.clone())) {
+                continue;
+            }
+            let mid = self.cpp_free_id_with(&|p| make_id(p), &[&en.enum_id, &en.name], "variant");
+            self.b.add_node(&mid, &en.name, en.loc);
+            self.b.res.edges.push(Edge {
+                source: en.enum_id,
+                target: mid,
+                relation: Relation::CASE_OF,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: en.loc,
+                ..Edge::default()
+            });
         }
     }
 
@@ -680,16 +702,28 @@ impl Cpp {
 
     /// The first of `parts`, `parts + suffix`, `parts + suffix + 2`, ... that no node has.
     fn cpp_free_id(&self, parts: &[&str], suffix: &str) -> String {
+        self.cpp_free_id_with(&|p| self.b.id(p), parts, suffix)
+    }
+
+    /// `cpp_free_id` for ids made by `mk` (`make_id` without the file stem, for a key that
+    /// already holds it).
+    fn cpp_free_id_with(
+        &self,
+        mk: &dyn Fn(&[&str]) -> String,
+        parts: &[&str],
+        suffix: &str,
+    ) -> String {
         let mut p = parts.to_vec();
-        let plain = self.b.id(&p);
-        p.push(suffix);
-        std::iter::once(plain)
-            .chain(std::iter::once(self.b.id(&p)))
+        std::iter::once(mk(&p))
+            .chain({
+                p.push(suffix);
+                std::iter::once(mk(&p))
+            })
             .chain((2..).map(|n| {
                 let num = n.to_string();
                 let mut q = p.clone();
                 q.push(&num);
-                self.b.id(&q)
+                mk(&q)
             }))
             .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
             .expect("unbounded range")

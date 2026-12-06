@@ -551,3 +551,74 @@ fn enum_members_with_one_normalised_id_stay_separate() {
         "{edges:?}"
     );
 }
+
+// Review of #197: an enumerator never takes the id of a function, type or other member, whichever
+// comes first.
+#[test]
+fn enumerator_never_takes_a_later_function_or_type_id() {
+    let (nodes, edges) = graph(&[(
+        "s.cpp",
+        "enum Shape { Circle, Square };\nvoid Shape_Circle() {}\nvoid caller() { Shape_Circle(); }\n",
+    )]);
+    for n in ["Shape_Circle()", "caller()", "Circle", "Square"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(
+        has(&edges, "caller()", "calls", "Shape_Circle()"),
+        "{edges:?}"
+    );
+    assert!(!has(&edges, "caller()", "calls", "Circle"), "{edges:?}");
+    assert!(has(&edges, "Shape", "case_of", "Circle"), "{edges:?}");
+
+    let (nodes, edges) = graph(&[(
+        "t.cpp",
+        "enum Color { Red };\nstruct color_red { int v; void paint() {} };\nvoid f() { color_red c; c.paint(); }\n",
+    )]);
+    assert!(nodes.contains("color_red"), "{nodes:?}");
+    assert!(has(&edges, "color_red", "defines", "v"), "{edges:?}");
+    assert!(
+        has(&edges, "color_red", "contains", "color_red.paint()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Color", "case_of", "Red"), "{edges:?}");
+}
+
+#[test]
+fn enumerator_step_aside_id_is_checked_again() {
+    // `A` steps aside from `A_`, and again from the function that has the first step-aside id.
+    let (nodes, edges) = graph(&[(
+        "d.cpp",
+        "enum E { A_, A };\nvoid E_A_variant() {}\nvoid g() { E_A_variant(); }\n",
+    )]);
+    assert!(nodes.contains("E_A_variant()"), "{nodes:?}");
+    assert!(has(&edges, "g()", "calls", "E_A_variant()"), "{edges:?}");
+    assert!(
+        has(&edges, "E", "case_of", "A_") && has(&edges, "E", "case_of", "A"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn same_named_nested_enums_have_their_own_members() {
+    let (nodes, edges) = raw(&[(
+        "colors.hpp",
+        "struct Outer { enum Kind { A, B }; struct Inner { enum Kind { A, C }; }; };\nstruct Other { enum Kind { A, Z }; };\n",
+    )]);
+    let kinds = ids_of(&nodes, "Kind");
+    assert_eq!(kinds.len(), 3, "{nodes:?}");
+    assert_eq!(ids_of(&nodes, "A").len(), 3, "{nodes:?}");
+    for k in kinds {
+        let members: Vec<_> = edges
+            .iter()
+            .filter(|(s, r, _)| s == k && r == "case_of")
+            .collect();
+        assert_eq!(members.len(), 2, "{k}: {edges:?}");
+    }
+    for z in ids_of(&nodes, "Z") {
+        let owner: Vec<_> = edges
+            .iter()
+            .filter(|(_, r, t)| r == "case_of" && t == z)
+            .collect();
+        assert_eq!(owner.len(), 1, "{edges:?}");
+    }
+}
