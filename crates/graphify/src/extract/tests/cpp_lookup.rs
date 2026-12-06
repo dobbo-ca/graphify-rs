@@ -342,3 +342,25 @@ fn out_of_line_method_has_class_container() {
         "{edges:?}"
     );
 }
+
+// Review of #187, with declarations: a bodiless `value()` and a `value_` field are two nodes.
+#[test]
+fn field_beside_declared_getter_stays_two_nodes() {
+    let (nodes, edges) = graph(&[(
+        "c.h",
+        "class Counter {\npublic:\n  int value() const;\nprivate:\n  int value_;\n};\n",
+    )]);
+    assert!(
+        nodes.contains("Counter.value()") && nodes.contains("value_"),
+        "{nodes:?}"
+    );
+    assert!(
+        has(&edges, "Counter", "contains", "Counter.value()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Counter", "defines", "value_"), "{edges:?}");
+    assert!(
+        !has(&edges, "Counter", "defines", "Counter.value()"),
+        "{edges:?}"
+    );
+}
