@@ -371,7 +371,7 @@ fn rust_params_bind(ps: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
 
 /// Whether the call `c` sits in the scope of a binding of `name`: a parameter of the function or
 /// of an enclosing closure, an earlier `let` of an enclosing block, or the pattern of an
-/// enclosing `match` arm, `for` loop, `if let` or `while let`.
+/// enclosing `match` arm, `for` loop, `if let` or `while let`; and a nested `fn` of an enclosing block.
 fn same(a: Node<'_>, b: Node<'_>) -> bool {
     a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte() && a.kind() == b.kind()
 }
@@ -386,10 +386,12 @@ fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
             "closure_expression" => {
                 rust_params_bind(a.child_by_field_name("parameters"), name, src)
             }
+            // An item of the block (a nested `fn`) is visible in the whole block.
             "block" => (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
-                s.end_byte() <= prev.start_byte()
-                    && s.kind() == "let_declaration"
-                    && rust_pat_binds(s.child_by_field_name("pattern"), name, src)
+                (s.kind() == "function_item" && field_text(s, "name", src) == name)
+                    || (s.end_byte() <= prev.start_byte()
+                        && s.kind() == "let_declaration"
+                        && rust_pat_binds(s.child_by_field_name("pattern"), name, src))
             }),
             "match_arm" | "for_expression" => {
                 let field = if a.kind() == "match_arm" {

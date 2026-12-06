@@ -2408,7 +2408,9 @@ fn test_rust_call_of_a_local_variable_does_not_bind_to_a_free_function() {
     assert!(!ext.edges.iter().any(
         |e| e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"parse()")
     ));
-    assert!(has_edge(&ext, "run()", "calls", "resolve()"));
+    // No `use` and no file of its own: the old candidates (the free `resolve` and `R.resolve`)
+    // leave the call ambiguous, as on main.
+    assert_eq!(out_calls(&ext, "run()"), 0);
 }
 
 // Third review of #195.
@@ -2455,7 +2457,11 @@ fn test_rust_trait_method_never_takes_the_id_of_a_trait_const() {
         "pub trait Unmarshal {\n    const GO_TYPE: &'static str;\n    fn go_type() -> String { Self::GO_TYPE.to_string() }\n}\n",
     )]);
     assert!(node_id(&ext, "Unmarshal.GO_TYPE").ends_with("unmarshal_go_type"));
-    assert!(node_id(&ext, "Unmarshal.go_type()").ends_with("_decl"));
+    // The twin spelled another way takes the D-040 salt; one spelled alike takes `_decl`.
+    assert_ne!(
+        node_id(&ext, "Unmarshal.go_type()"),
+        node_id(&ext, "Unmarshal.GO_TYPE")
+    );
     assert_unique_ids(&ext);
 }
 
@@ -2823,4 +2829,34 @@ fn test_rust_bare_call_never_binds_to_a_trait_method() {
     );
     assert_eq!(out_calls(&ext, "x7_std()"), 0, "x7_std");
     assert_eq!(out_calls(&ext, "x4_alias()"), 0, "x4_alias");
+}
+
+#[test]
+fn test_rust_bare_call_binds_to_no_free_function_the_caller_cannot_name() {
+    let ext = run(&[
+        ("src/lib.rs", "mod rt;\nmod user;\nmod nest;\nmod g;\n"),
+        (
+            "src/rt.rs",
+            "pub struct Rt;\nimpl Rt {\n    pub fn block_on(&self) {}\n    pub fn run(&self) {}\n    pub fn spawn(&self) {}\n}\n\
+             pub(crate) fn block_on() {}\npub(crate) fn run() {}\nfn spawn() {}\n",
+        ),
+        (
+            "src/user.rs",
+            "mod loom_tests {\n    use loom::future::block_on;\n    fn t_inner_use() { block_on() }\n}\n\
+             use std::thread::spawn;\n\
+             mod group_a {\n    use super::*;\n    fn t_super_glob() { spawn(|| {}); }\n}\n",
+        ),
+        (
+            "src/nest.rs",
+            "pub fn t_nested() {\n    fn run() {}\n    run();\n}\n",
+        ),
+        (
+            "src/g.rs",
+            "use loom::future::*;\npub fn t_glob_ext() { block_on() }\n",
+        ),
+    ]);
+    for caller in ["t_inner_use()", "t_super_glob()", "t_glob_ext()"] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+    assert!(!calls_to(&ext, "t_nested()", "src_rt_rs_"), "t_nested");
 }

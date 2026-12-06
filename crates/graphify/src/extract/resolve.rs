@@ -1856,18 +1856,10 @@ impl Binder<'_, '_> {
                                     .entry(format!("{}\x00{}", c.callee, r.file))
                                     .or_insert_with(|| {
                                         let f = keep(&all, free);
-                                        // The call names the free function of its own file,
-                                        // or one only: two of the crate leave no target.
+                                        // The call names the one free function of its own
+                                        // file; with none there, the old candidates stay.
                                         let own = keep(&f, |id| text(id_file, id) == r.file);
-                                        if f.is_empty() {
-                                            all.to_vec()
-                                        } else if own.len() == 1 {
-                                            own
-                                        } else if f.len() > 1 {
-                                            all.to_vec()
-                                        } else {
-                                            f
-                                        }
+                                        if own.len() == 1 { own } else { all.to_vec() }
                                     })
                                     .as_slice(),
                             );
