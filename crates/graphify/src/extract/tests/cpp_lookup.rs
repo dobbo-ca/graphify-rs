@@ -662,3 +662,68 @@ fn global_variable_and_function_with_one_normalised_id_stay_separate() {
     assert!(has(&edges, "v.cpp", "contains", "count_"), "{edges:?}");
     assert!(has(&edges, "v.cpp", "contains", "count()"), "{edges:?}");
 }
+
+// Review of #215: a variable never takes the id of a function, method or type, whichever comes
+// first, and several variables with one normalised id stay separate.
+#[test]
+fn variable_never_takes_a_later_function_method_or_type_id() {
+    let (nodes, edges) = graph(&[
+        (
+            "env.h",
+            "class Env { public: std::string var(const char* k); };\n",
+        ),
+        (
+            "env.cpp",
+            "static Env* env = nullptr;\nstd::string Env::var(const char* k) { return k; }\nstd::string home() { return env->var(\"HOME\"); }\nint flags = 0;\nbool flags_var() { return true; }\nbool check() { return flags_var(); }\n",
+        ),
+        (
+            "shapes.hpp",
+            "extern int expr;\nextern int box;\nextern int point;\nclass Expr { public: virtual int var() const = 0; };\nstruct Box { int var() { return 1; } int other(); };\nstruct Point_var { int x; };\n",
+        ),
+    ]);
+    for n in [
+        "Env.var()",
+        "flags_var()",
+        "Expr.var()",
+        "Box.var()",
+        "Point_var",
+        "env",
+        "flags",
+        "expr",
+        "box",
+        "point",
+    ] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(has(&edges, "check()", "calls", "flags_var()"), "{edges:?}");
+    assert!(!has(&edges, "check()", "calls", "flags"), "{edges:?}");
+    assert!(has(&edges, "home()", "calls", "Env.var()"), "{edges:?}");
+    assert!(!has(&edges, "home()", "calls", "env"), "{edges:?}");
+    assert!(has(&edges, "Expr", "contains", "Expr.var()"), "{edges:?}");
+    assert!(has(&edges, "Point_var", "defines", "x"), "{edges:?}");
+    assert!(!has(&edges, "point", "defines", "x"), "{edges:?}");
+}
+
+#[test]
+fn variable_after_a_function_with_its_step_aside_id_keeps_its_node() {
+    let (nodes, _) = graph(&[(
+        "late.cpp",
+        "int count_var() { return 0; }\nint count = 0;\nstruct Opt { int var(); };\nOpt opt;\nint count_var_2() { return 1; }\nint count_var2 = 0;\n",
+    )]);
+    for n in ["count", "opt", "count_var()", "Opt.var()", "count_var2"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+}
+
+#[test]
+fn namespace_variables_are_scoped_and_structured_bindings_have_every_name() {
+    let (nodes, _) = raw(&[(
+        "ns.cpp",
+        "namespace a { int x; }\nnamespace b { int x; }\nnamespace c::d { int y; }\nauto [ba, bb] = f();\nvoid (*signal_like(int))(int);\nvoid (*cb)(int) = nullptr;\n",
+    )]);
+    assert_eq!(ids_of(&nodes, "x").len(), 2, "{nodes:?}");
+    for l in ["y", "ba", "bb", "cb"] {
+        assert_eq!(ids_of(&nodes, l).len(), 1, "{l}: {nodes:?}");
+    }
+    assert!(ids_of(&nodes, "signal_like").is_empty(), "{nodes:?}");
+}

@@ -30,10 +30,22 @@ struct Cpp {
     stub_ids: HashSet<String>,
     /// The enumerators seen so far, emitted once the whole file is read.
     late_enums: Vec<LateEnum>,
+    /// The variables seen so far, emitted once the whole file is read.
+    late_globals: Vec<LateGlobal>,
+    /// The names of the namespaces being read.
+    ns: Vec<String>,
     /// The nested types seen so far, read once the whole file is: see `cpp_nested_type`.
     late_nested: VecDeque<LateNested>,
     /// The id key of the type whose body is being read (`Outer_Inner` for a nested type).
     scope: String,
+}
+
+/// A namespace or file scope variable waiting for the end of the file, like a `LateField`.
+struct LateGlobal {
+    /// The namespaces it is in, then its name.
+    parts: Vec<String>,
+    name: String,
+    loc: Loc,
 }
 
 /// An enumerator waiting for the end of the file, like a `LateField`.
@@ -84,6 +96,8 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             late_decls: Vec::new(),
             stub_ids: HashSet::new(),
             late_enums: Vec::new(),
+            late_globals: Vec::new(),
+            ns: Vec::new(),
             late_nested: VecDeque::new(),
             scope: String::new(),
         };
@@ -93,6 +107,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         c.cpp_reserve_stubs();
         c.cpp_flush_decls();
         c.cpp_flush_enums();
+        c.cpp_flush_globals();
         c.cpp_flush_fields();
         c.b.res
     })
@@ -189,7 +204,18 @@ impl Cpp {
                 "using_declaration" => self.cpp_using(c, src),
                 "namespace_definition" => {
                     if let Some(body) = c.child_by_field_name("body") {
+                        // `namespace a::b {` is one entry; an anonymous namespace adds none.
+                        let name = cpp_name_text(c.child_by_field_name("name"), src);
+                        let depth = self.ns.len();
+                        if !name.is_empty() {
+                            self.ns.extend(
+                                node_text(c.child_by_field_name("name").unwrap(), src)
+                                    .split("::")
+                                    .map(str::to_string),
+                            );
+                        }
                         self.cpp_items(body, src);
+                        self.ns.truncate(depth);
                     }
                 }
                 "template_declaration" => {
@@ -241,8 +267,10 @@ impl Cpp {
 
     /// Beyond upstream (graphify-rs-a9n.19): a node, contained by the file, for each variable a
     /// namespace or file scope `declaration` declares (`constexpr int N = 8;`, `int g;`,
-    /// `extern int e;`). A prototype is no variable, and a variable is no call target, so it
-    /// registers no definition; a declaration with a syntax error gives none.
+    /// `extern int e;`), each name of a structured binding. A prototype (`int f(int);`,
+    /// `void (*signal(int))(int);`) is no variable, and a variable is no call target, so it
+    /// registers no definition; a declaration with a syntax error gives none. The node is
+    /// emitted once the whole file is read (`cpp_flush_globals`).
     fn cpp_globals(&mut self, n: Node<'_>, src: &[u8]) {
         // A damaged declaration (or one the parser recovered inside an ERROR) names junk.
         if n.has_error() || n.parent().is_some_and(|p| p.is_error()) {
@@ -250,21 +278,50 @@ impl Cpp {
         }
         for i in 0..n.child_count() {
             let Some(d) = n.child(i) else { continue };
-            if n.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+            if n.field_name_for_child(i) != Some("declarator")
+                || cpp_is_method_decl(Some(d))
+                || cpp_returns_function_pointer(d)
+            {
                 continue;
             }
-            let name = cpp_field_name(d, src);
-            if name.is_empty() {
+            for (name, _) in cpp_bound_names(d, src) {
+                if !name.is_empty() {
+                    let mut parts = self.ns.clone();
+                    parts.push(name.clone());
+                    self.late_globals.push(LateGlobal {
+                        parts,
+                        name,
+                        loc: line(d),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Emits the variables once the file is read. A variable never takes the id of another node,
+    /// whichever came first (`int x;` beside `bool x_var() {...}`): `make_id(stem, ns..., name,
+    /// "var")`, then `..., "var", "2"`. The namespaces keep `a::x` and `b::x` apart.
+    fn cpp_flush_globals(&mut self) {
+        let mut done: HashSet<Vec<String>> = HashSet::new();
+        for g in std::mem::take(&mut self.late_globals) {
+            if !done.insert(g.parts.clone()) {
                 continue;
             }
-            // `size` and `size_` normalise alike, and a function may share the name: a variable
-            // never takes a function's id.
-            let id = self.b.id(&[&name, "var"]);
-            if self.b.seen.contains(&id) {
-                continue;
-            }
-            self.b.add_node(&id, &name, line(d));
-            self.b.contains(&id, line(d));
+            let mut parts: Vec<&str> = g.parts.iter().map(String::as_str).collect();
+            parts.push("var");
+            let id = (1..)
+                .map(|n| {
+                    let mut p = parts.clone();
+                    let num = n.to_string();
+                    if n > 1 {
+                        p.push(&num);
+                    }
+                    self.b.id(&p)
+                })
+                .find(|id| !self.b.seen.contains(id))
+                .expect("unbounded range");
+            self.b.add_node(&id, &g.name, g.loc);
+            self.b.contains(&id, g.loc);
         }
     }
 
@@ -856,6 +913,78 @@ fn cpp_node_at<'t>(n: Node<'t>, start: u32, end: u32) -> Option<Node<'t>> {
         .filter_map(|i| n.child(i))
         .find(|c| c.start_byte() <= start && end <= c.end_byte())
         .and_then(|c| cpp_node_at(c, start, end))
+}
+
+/// The nodes that open a block scope in a function body.
+const CPP_BLOCKS: [&str; 6] = [
+    "compound_statement",
+    "for_statement",
+    "for_range_loop",
+    "if_statement",
+    "while_statement",
+    "switch_statement",
+];
+
+/// The lines `n` spans, as `Loc` holds them.
+fn cpp_span(n: Node<'_>) -> (u32, u32) {
+    (n.start_position().row + 2, n.end_position().row + 2)
+}
+
+/// The lines of the nearest ancestor of `n` that is one of `kinds`, else `whole`.
+fn cpp_scope(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if kinds.contains(&x.kind()) {
+            return cpp_span(x);
+        }
+        p = x.parent();
+    }
+    whole
+}
+
+/// The names a declarator binds, each with whether its type is the declared one: a structured
+/// binding (`auto [a, b] = f();`) binds several names of types the declaration does not give.
+fn cpp_bound_names(d: Node<'_>, src: &[u8]) -> Vec<(String, bool)> {
+    // `auto [a, b] = f();` is an init declarator holding the binding, `auto& [a, b]` a reference.
+    let mut cur = d;
+    while cur.kind() != "structured_binding_declarator" {
+        match cur.child_by_field_name("declarator") {
+            Some(x) => cur = x,
+            None => return vec![(cpp_field_name(d, src), true)],
+        }
+    }
+    (0..cur.named_child_count())
+        .filter_map(|i| cur.named_child(i))
+        .filter(|c| c.kind() == "identifier")
+        .map(|c| (node_text(c, src).into_owned(), false))
+        .collect()
+}
+
+/// Whether the declarator is a prototype that returns a function pointer
+/// (`void (*signal(int))(int);`), not a variable. A function pointer variable
+/// (`void (*cb)(int) = f;`) has one function declarator, the prototype has a second inside the
+/// parentheses.
+fn cpp_returns_function_pointer(d: Node<'_>) -> bool {
+    let (mut cur, mut calls) = (d, 0);
+    loop {
+        match cur.kind() {
+            "function_declarator" => {
+                calls += 1;
+                if calls == 2 {
+                    return true;
+                }
+            }
+            "identifier" | "field_identifier" => return false,
+            _ => {}
+        }
+        match cur
+            .child_by_field_name("declarator")
+            .or_else(|| first_named(cur))
+        {
+            Some(x) => cur = x,
+            None => return false,
+        }
+    }
 }
 
 /// Go `cppTemplateParams`: returns outer plus the type parameter names of the
