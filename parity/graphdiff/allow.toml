@@ -302,3 +302,11 @@ op = "add"
 kind = "edge"
 relation = "references"
 source_file = "*.go"
+
+# D-035: Go iota const blocks of a named type are enum members of it (graphify-rs-a9n.27).
+[[rule]]
+id = "D-035"
+op = "add"
+kind = "edge"
+relation = "case_of"
+source_file = "*.go"

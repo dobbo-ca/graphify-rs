@@ -10,7 +10,7 @@ use super::builder::{
 };
 use super::extract::Result;
 use super::lua::first_named;
-use crate::model::Loc;
+use crate::model::{Confidence, Edge, Loc, Relation};
 
 /// Go `goTypeKinds`, set by `register_kinds`.
 static GO_TYPE_KINDS: OnceLock<u32> = OnceLock::new();
@@ -64,6 +64,22 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
 
+        // The types this file declares: an iota block of one has its enum members.
+        let mut local_types: HashSet<String> = HashSet::new();
+        for i in 0..root.child_count() {
+            if let Some(d) = root.child(i)
+                && d.kind() == "type_declaration"
+            {
+                walk(Some(d), |c| {
+                    if c.kind() == "type_spec" {
+                        local_types.insert(field_text(c, "name", src));
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+
         // Go `b.goPkgs`: per-file state, kept here rather than on `Builder`.
         let pkgs = go_pkg_paths(root, src);
         for i in 0..root.child_count() {
@@ -82,7 +98,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             if let Some(n) = root.child(i)
                 && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
             {
-                b.go_values(n, src, &pkgs);
+                b.go_values(n, src, &pkgs, &local_types);
             }
         }
         b.res
@@ -213,11 +229,46 @@ impl Builder {
 
     /// A node for each name a package-level `const` or `var` declares, contained by the file,
     /// with a `references` edge to its declared type. No `Def`: no call binds to one.
-    fn go_values(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
+    fn go_values(
+        &mut self,
+        n: Node<'_>,
+        src: &[u8],
+        pkgs: &HashMap<String, String>,
+        types: &HashSet<String>,
+    ) {
         let no_skip = HashSet::new();
+        // The type of a const block's running `iota` sequence; a spec with no type and no
+        // value repeats the one before it. An enum member is a const of such a type. Only a
+        // type named by a bare identifier starts a sequence: `time.Duration` is not a type
+        // of this package.
+        let (mut seq_type, mut seq_iota) = (String::new(), false);
         walk(Some(n), |s| {
-            if s.kind() != "const_spec" && s.kind() != "var_spec" {
+            let is_const = s.kind() == "const_spec";
+            if !is_const && s.kind() != "var_spec" {
                 return true;
+            }
+            let typ = s.child_by_field_name("type");
+            let val = s.child_by_field_name("value");
+            if is_const {
+                if let Some(t) = typ {
+                    seq_type = if t.kind() == "type_identifier" {
+                        node_text(t, src).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    // The enum is the node at the type's id, when that node is the type: a
+                    // function that differs only by case may own the id.
+                    seq_iota = val.is_some_and(|v| mentions_iota(v, src))
+                        && types.contains(&seq_type)
+                        && self
+                            .res
+                            .nodes
+                            .iter()
+                            .any(|x| x.label == seq_type && x.id == self.id(&[&seq_type]));
+                } else if val.is_some() {
+                    seq_type.clear();
+                    seq_iota = false;
+                }
             }
             for k in 0..s.named_child_count() {
                 let Some(v) = s.named_child(k) else { continue };
@@ -230,24 +281,24 @@ impl Builder {
                 }
                 // A function `maxGridBits` for a const `MaxGridBits` (casefolded ids), a type or
                 // an earlier value owns the id first; then the value steps aside.
-                let kind = if s.kind() == "const_spec" {
-                    "const"
-                } else {
-                    "var"
-                };
+                let kind = if is_const { "const" } else { "var" };
                 let Some(id) = self.member_id(self.id(&[&name]), kind) else {
                     continue;
                 };
                 self.add_node(&id, &name, line(v));
                 self.contains(&id, line(v));
-                self.go_refs(
-                    &id,
-                    s.child_by_field_name("type"),
-                    &no_skip,
-                    src,
-                    line(s),
-                    pkgs,
-                );
+                self.go_refs(&id, typ, &no_skip, src, line(s), pkgs);
+                if is_const && seq_iota {
+                    self.res.edges.push(Edge {
+                        source: self.id(&[&seq_type]),
+                        target: id,
+                        relation: Relation::CASE_OF,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: self.src,
+                        source_location: line(v),
+                        ..Edge::default()
+                    });
+                }
             }
             false
         });
@@ -577,6 +628,18 @@ fn go_type_name(t: Option<Node<'_>>, src: &[u8]) -> String {
         Some(t) if t.kind() == "type_identifier" => node_text(t, src).into_owned(),
         _ => String::new(),
     }
+}
+
+/// Whether the expression n names `iota`.
+fn mentions_iota(n: Node<'_>, src: &[u8]) -> bool {
+    let mut found = false;
+    walk(Some(n), |c| {
+        if c.kind() == "iota" || (c.kind() == "identifier" && node_text(c, src) == "iota") {
+            found = true;
+        }
+        !found
+    });
+    found
 }
 
 // Go fieldText (golang.go:388)
