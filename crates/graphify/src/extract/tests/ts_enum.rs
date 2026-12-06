@@ -34,3 +34,38 @@ fn enum_members_are_nodes_with_case_of_edges() {
         "{cases:?}"
     );
 }
+
+// Review of #189: a member whose id a later declaration of the file takes steps aside; the
+// class keeps its node, label and the file's `contains` edge.
+#[test]
+fn enum_member_does_not_take_the_id_of_a_later_declaration() {
+    crate::extract::kinds::register_kinds();
+    let src = "enum Color { Red, Green = 2 }\nclass Color_Green {}\n";
+    let r = file_from_bytes("src/a.ts", src.as_bytes());
+    let class = r.nodes.iter().find(|n| n.label == "Color_Green").expect("class node");
+    assert_eq!(class.id, "src_a_ts_color_green");
+    assert!(
+        r.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "contains" && e.target == class.id),
+        "the file contains the class"
+    );
+    let green = r.nodes.iter().find(|n| n.label == "Green").expect("member node");
+    assert_ne!(green.id, class.id);
+    assert!(r.edges.iter().any(|e| e.relation.as_str() == "case_of" && e.target == green.id));
+}
+
+// Review of #189: `.mts`, `.cts` and the `<script lang="ts">` of components use the TS walk.
+#[test]
+fn enum_members_in_mts_cts_and_components() {
+    crate::extract::kinds::register_kinds();
+    for (f, src, member) in [
+        ("src/c.mts", "export enum MtsE { M1 }\n", "M1"),
+        ("src/d.cts", "export enum CtsE { C1 }\n", "C1"),
+        ("src/e.vue", "<script lang=\"ts\">export enum VueE { V1, V2 }</script>\n", "V1"),
+        ("src/f.svelte", "<script lang=\"ts\">enum SvE { S1 }</script>\n", "S1"),
+    ] {
+        let r = file_from_bytes(f, src.as_bytes());
+        assert!(r.nodes.iter().any(|n| n.label == member), "{f}: {:?}", r.nodes);
+    }
+}

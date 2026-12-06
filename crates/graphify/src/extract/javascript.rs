@@ -157,6 +157,8 @@ struct Js {
     js_linked: HashSet<(String, String)>,
     /// Go `jsOwned`: `None` until first asked.
     js_owned: Option<HashSet<String>>,
+    /// Enum id, member name and line of each enum member, until [`Js::flush_enum_members`].
+    js_enum_pending: Vec<(String, String, Loc)>,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -175,6 +177,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_parent: HashMap::new(),
             js_linked: HashSet::new(),
             js_owned: None,
+            js_enum_pending: Vec::new(),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -183,6 +186,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
                 js.js_statement(n, src, "");
             }
         }
+        js.flush_enum_members();
         // One walk serves the import calls and every body jsCalls registered. The
         // bodies are in source order and nest, so a stack holds the open ones and
         // its top is the innermost body of the call.
@@ -912,9 +916,9 @@ impl Js {
         }
     }
 
-    /// A node per member of an enum body, `case_of` the enum (upstream `engine.py:7820`). A bare
-    /// member is a `property_identifier`; `A = 1` is an `enum_assignment` whose name may be a
-    /// quoted string.
+    /// The members of an enum body, `case_of` the enum (upstream `engine.py:7820`), kept for
+    /// [`Js::flush_enum_members`]. A bare member is a `property_identifier`; `A = 1` is an
+    /// `enum_assignment` whose name may be a quoted string.
     fn js_enum_members(&mut self, enum_id: &str, body: Node<'_>, src: &[u8]) {
         for i in 0..body.named_child_count() {
             let Some(m) = body.named_child(i) else {
@@ -928,22 +932,39 @@ impl Js {
             let Some(nn) = name_node else { continue };
             let text = node_text(nn, src);
             let name = text.trim_matches(['\'', '"', '`']);
-            if name.is_empty() {
+            if !name.is_empty() {
+                self.js_enum_pending
+                    .push((enum_id.to_string(), name.to_string(), line(m)));
+            }
+        }
+    }
+
+    /// Makes the nodes of the members [`Js::js_enum_members`] kept, once the file's own
+    /// declarations have their ids: a member whose id another declaration took (`enum Color {
+    /// Green }` and `class Color_Green {}`) steps aside to `<id>_case`, and one that repeats an
+    /// earlier member of the same enum (`Value`, `value`) adds nothing, as upstream.
+    fn flush_enum_members(&mut self) {
+        let mut members: HashSet<String> = HashSet::new();
+        for (enum_id, name, loc) in std::mem::take(&mut self.js_enum_pending) {
+            let mut mid = make_id(&[&enum_id, &name]);
+            if members.contains(&mid) {
                 continue;
             }
-            let mid = make_id(&[enum_id, name]);
-            // TS is case-sensitive but the id folds case: the first member keeps the node.
             if self.b.seen.contains(&mid) {
-                continue;
+                mid = make_id(&[&mid, "case"]);
+                if self.b.seen.contains(&mid) {
+                    continue;
+                }
             }
-            self.b.add_node(&mid, name, line(m));
+            members.insert(mid.clone());
+            self.b.add_node(&mid, &name, loc);
             self.b.res.edges.push(Edge {
-                source: enum_id.to_string(),
+                source: enum_id,
                 target: mid,
                 relation: Relation::CASE_OF,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
-                source_location: line(m),
+                source_location: loc,
                 ..Edge::default()
             });
         }
