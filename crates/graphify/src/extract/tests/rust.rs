@@ -3081,6 +3081,22 @@ fn test_rust_typed_field_call_binds_only_for_an_impl_of_a_struct_of_its_own_scop
 }
 
 #[test]
+fn test_rust_typed_field_call_binds_nothing_through_a_type_parameter_of_the_impl() {
+    // g1: `W` of the impl is a type parameter, not the struct `W` of the file.
+    let a = format!(
+        "{FOO_GO}pub struct W {{\n    pub f: Foo,\n}}\npub trait Tr {{\n    fn run(&self);\n}}\n\
+         impl<W: Tr> Tr for W {{\n    fn run(&self) {{ self.f.go(); }}\n}}\n"
+    );
+    let ext = run(&[("src/lib.rs", "pub mod a;\n"), ("src/a.rs", a.as_str())]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("_run")
+            && e.target.starts_with("src_a_rs_foo")),
+        "bound through a type parameter"
+    );
+}
+
+#[test]
 fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
     // hA: `src/bin/tool.rs` is its own crate root; `crate::helpers` is not `src/helpers.rs`.
     let ext = run(&[

@@ -1161,9 +1161,12 @@ impl Ex<'_> {
                     && t.child_by_field_name("type")
                         .is_some_and(|b| b.kind() == "type_identifier"))
         });
-        self.impl_scope = (bare && self.type_decls.get(&type_name) == Some(&1))
-            .then(|| field_scope(n))
-            .flatten();
+        // `new` holds the type parameters of this impl and of the items around it.
+        self.impl_scope = (bare
+            && !self.tparams.contains(&type_name)
+            && self.type_decls.get(&type_name) == Some(&1))
+        .then(|| field_scope(n))
+        .flatten();
         self.rust_impl_body(n, &type_name);
         self.impl_scope = None;
         self.tparams = outer;
