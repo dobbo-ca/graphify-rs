@@ -24,7 +24,7 @@ use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::py_spec_stem;
-use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_USED_RECV};
+use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::make_id;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
@@ -166,6 +166,7 @@ pub fn resolve_parts(
         .map(|r| (r.file.clone(), r.go_pkg.clone()))
         .collect();
     let mut value: HashSet<String> = HashSet::new();
+    let mut nested: HashSet<String> = HashSet::new();
     let mut export: HashSet<String> = HashSet::new();
     {
         let mut abstract_: HashSet<&str> = HashSet::new();
@@ -191,6 +192,9 @@ pub fn resolve_parts(
                 }
                 if d.value {
                     value.insert(d.id.clone());
+                }
+                if d.nested {
+                    nested.insert(d.id.clone());
                 }
                 if d.export {
                     export.insert(d.id.clone());
@@ -758,6 +762,7 @@ pub fn resolve_parts(
         global_c: &global_c,
         local_c: &local_c,
         id_file: &id_file,
+        nested: &nested,
         owner: &owner,
         export: &export,
         quals: &quals,
@@ -1272,6 +1277,7 @@ struct Binder<'a, 'j> {
     global_c: &'a HashMap<String, Vec<String>>,
     local_c: &'a HashMap<Key2, Vec<String>>,
     id_file: &'a HashMap<String, String>,
+    nested: &'a HashSet<String>,
     owner: &'a HashMap<String, String>,
     export: &'a HashSet<String>,
     quals: &'a HashMap<String, QualSet>,
@@ -1441,6 +1447,13 @@ impl Binder<'_, '_> {
                 if c.recv.starts_with(RS_MODULE_RECV) {
                     c.recv.drain(..RS_MODULE_RECV.len());
                 }
+                // Rust `self.field.m()`: the same, with the module path of the type.
+                if let Some(rest) = c.recv.strip_prefix(RS_TYPED_RECV)
+                    && let Some((t, orig)) = rest.split_once('\0')
+                {
+                    typed = t.to_string();
+                    c.recv = orig.to_string();
+                }
                 let is_new = c.recv == JS_NEW_RECV;
                 if is_new {
                     c.recv.clear();
@@ -1504,12 +1517,22 @@ impl Binder<'_, '_> {
                     }
                 }
                 if tgt.is_empty() && !typed.is_empty() {
+                    // Rust: `module\x01Type`, the type the file imports through the path of `module`.
+                    let (hint, typed) = typed.split_once('\x01').unwrap_or(("", &typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
-                    let mut cls: Vec<String> = ids2(self.local, &r.file, &typed).to_vec();
+                    let mut cls: Vec<String> = ids2(self.local, &r.file, typed).to_vec();
                     if cls.is_empty() {
-                        cls = keep(ids(self.global, &typed), |id| {
+                        cls = keep(ids(self.global, typed), |id| {
                             sym_imp(id) || imported.has(&r.file, text(id_file, id))
+                        });
+                    }
+                    // The file the path names declares it: a re-export hides the real type.
+                    if !hint.is_empty() {
+                        let files = rs_module_files(&r.file, hint, corpus);
+                        cls = keep(&cls, |id| {
+                            !self.nested.contains(id)
+                                && files.iter().any(|f| f == text(id_file, id))
                         });
                     }
                     // Exactly one visible type, as upstream: two of one name bind to nothing.

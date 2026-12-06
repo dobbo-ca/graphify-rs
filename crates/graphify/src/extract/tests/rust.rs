@@ -2263,6 +2263,80 @@ fn test_rust_bare_call_prefers_the_free_function_over_a_same_named_method() {
     assert!(!has_edge(&ext, "smoke()", "calls", "Schedule.yield_now()"));
 }
 
+// ---- graphify-rs-a9n.10: calls through typed struct fields ----
+// Beyond upstream 0.9.127 (its Rust extractor only types `self.m()` through `rust_self_type`).
+// `self.field.m()` in an impl binds to `m` of the type the struct declares for `field`.
+
+const FIELD_CALLS_SRC: &str = "pub trait Store {\n    fn fetch_rows(&self) -> u8;\n}\n\
+    pub struct Mem;\nimpl Mem {\n    pub fn fetch_rows(&self) -> u8 { 1 }\n    pub fn flush(&self) {}\n}\n\
+    pub struct Disk;\nimpl Disk {\n    pub fn flush(&self) {}\n}\n\
+    pub struct Svc<S: Store> {\n    dynamic: Box<dyn Store>,\n    direct: Mem,\n    shared: std::sync::Arc<Mem>,\n    borrowed: &'static Mem,\n    generic: S,\n    items: Vec<Mem>,\n    maybe: Option<Disk>,\n    disk: Disk,\n}\n\
+    impl<S: Store> Svc<S> {\n\
+    pub fn by_dyn(&self) -> u8 { self.dynamic.fetch_rows() }\n\
+    pub fn by_direct(&self) -> u8 { self.direct.fetch_rows() }\n\
+    pub fn by_arc(&self) { self.shared.flush() }\n\
+    pub fn by_ref(&self) { self.borrowed.flush() }\n\
+    pub fn by_generic(&self) -> u8 { self.generic.fetch_rows() }\n\
+    pub fn by_vec(&self) { self.items.flush() }\n\
+    pub fn by_option(&self) { self.maybe.flush() }\n\
+    pub fn by_disk(&self) { self.disk.flush() }\n\
+    }\n";
+
+#[test]
+fn test_rust_typed_field_calls_bind_to_the_field_type() {
+    let ext = run(&[("lib.rs", FIELD_CALLS_SRC)]);
+    let has = |s: &str, t: &str| has_edge(&ext, s, "calls", t);
+    // Box<dyn Trait> binds to the trait method.
+    assert!(has("Svc.by_dyn()", "Store.fetch_rows()"));
+    assert!(!has("Svc.by_dyn()", "Mem.fetch_rows()"));
+    // A plain type, an Arc and a reference bind to that type's method, not a namesake's.
+    assert!(has("Svc.by_direct()", "Mem.fetch_rows()"));
+    assert!(has("Svc.by_arc()", "Mem.flush()"));
+    assert!(!has("Svc.by_arc()", "Disk.flush()"));
+    assert!(has("Svc.by_ref()", "Mem.flush()"));
+    assert!(has("Svc.by_disk()", "Disk.flush()"));
+    assert!(!has("Svc.by_disk()", "Mem.flush()"));
+}
+
+#[test]
+fn test_rust_typed_field_calls_skip_generics_and_containers() {
+    let ext = run(&[("lib.rs", FIELD_CALLS_SRC)]);
+    // A type parameter is no type of the corpus, a Vec or an Option owns the method itself.
+    for caller in ["Svc.by_generic()", "Svc.by_vec()", "Svc.by_option()"] {
+        let out: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .filter(|e| id2label(&ext).get(e.source.as_str()) == Some(&caller))
+            .collect();
+        assert!(out.is_empty(), "{caller} must bind nothing: {out:?}");
+    }
+}
+
+#[test]
+fn test_rust_typed_field_call_keeps_the_receiver_heuristic_for_an_undeclared_type() {
+    // tokio shape: `Registration` is declared inside a macro, so no type node or `Def` of that
+    // name exists. The call keeps binding by the receiver text, as before.
+    let ext = run(&[
+        (
+            "io/registration.rs",
+            "cfg_io! {\n    pub(crate) struct Registration;\n}\n\
+             impl Registration {\n    pub(crate) fn deregister(&self) {}\n}\n",
+        ),
+        (
+            "io/async_fd.rs",
+            "pub struct AsyncFd {\n    registration: Registration,\n}\n\
+             impl AsyncFd {\n    pub fn close(&self) { self.registration.deregister() }\n}\n",
+        ),
+    ]);
+    assert!(has_edge(
+        &ext,
+        "AsyncFd.close()",
+        "calls",
+        "Registration.deregister()"
+    ));
+}
+
 // Review of #195.
 
 #[test]
@@ -2579,6 +2653,323 @@ fn test_rust_module_path_in_a_type_or_pattern_is_not_a_binding() {
     for caller in ["ptype()", "pgeneric()", "cltype()", "mpath()", "plain()"] {
         assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
     }
+}
+
+// Review of #216: a field type counts only when the file declares it or imports it from the crate.
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_std_type_that_shares_a_corpus_name() {
+    let ext = run(&[
+        (
+            "src/sync/mutex.rs",
+            "pub struct Mutex;\nimpl Mutex {\n    pub fn lock(&self) {}\n}\n",
+        ),
+        (
+            "src/svc.rs",
+            "use std::sync::Mutex;\npub struct Svc {\n    m: Mutex<u8>,\n}\n\
+             impl Svc {\n    pub fn by_mutex(&self) { self.m.lock() }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Svc.by_mutex()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_a_type_imported_from_the_crate() {
+    let ext = run(&[
+        (
+            "src/other.rs",
+            "pub struct Remote;\nimpl Remote {\n    pub fn run(&self) {}\n}\n\
+             pub struct Far;\nimpl Far {\n    pub fn run(&self) {}\n}\n",
+        ),
+        (
+            "src/svc.rs",
+            "use crate::other::Remote;\nuse super::other::{Far as Alias};\n\
+             pub struct Svc {\n    r: Remote,\n    a: Alias,\n}\n\
+             impl Svc {\n    pub fn by_remote(&self) { self.r.run() }\n    pub fn by_alias(&self) { self.a.run() }\n}\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "Svc.by_remote()", "calls", "Remote.run()"));
+    assert!(!has_edge(&ext, "Svc.by_remote()", "calls", "Far.run()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_in_a_nested_impl_is_untyped() {
+    // `self` of the nested impl is `Other`, not `Svc`: `Svc`'s field types do not apply.
+    let ext = run(&[(
+        "lib.rs",
+        "pub struct Mem;\nimpl Mem {\n    pub fn flush(&self) {}\n}\n\
+         pub struct Svc {\n    mem: Mem,\n}\n\
+         impl Svc {\n    pub fn outer(&self) {\n        struct Other { mem: u8 }\n\
+         \x20       impl Other {\n            fn nested(&self) { self.mem.flush() }\n        }\n    }\n}\n",
+    )]);
+    assert!(!has_edge(&ext, "Svc.outer()", "calls", "Mem.flush()"));
+}
+
+// Second review of #216.
+
+const MUTEX_RS: (&str, &str) = (
+    "src/sync/mutex.rs",
+    "pub struct Mutex;\nimpl Mutex {\n    pub fn lock(&self) {}\n}\n",
+);
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_std_type_reached_through_a_reexport() {
+    let ext = run(&[
+        MUTEX_RS,
+        ("src/reexp.rs", "pub use std::sync::Mutex;\n"),
+        (
+            "src/h4.rs",
+            "use crate::reexp::Mutex;\npub struct Locked {\n    m: Mutex<u8>,\n}\n\
+             impl Locked {\n    pub fn grab(&self) { self.m.lock(); }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Locked.grab()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_use_of_a_nested_module() {
+    // `use crate::` inside `mod tests` names a type for that module only.
+    let ext = run(&[
+        MUTEX_RS,
+        ("src/lib.rs", "pub mod sync { pub mod mutex; }\nmod h2;\n"),
+        (
+            "src/h2.rs",
+            "use std::sync::Mutex;\npub struct Guarded {\n    m: Mutex<u8>,\n}\n\
+             impl Guarded {\n    pub fn take(&self) { self.m.lock(); }\n}\n\
+             #[cfg(test)]\nmod tests {\n    use crate::sync::mutex::Mutex;\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Guarded.take()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_with_two_imported_namesakes_is_untyped() {
+    // `Foo` of a.rs has no `clone` (derived); the `Foo` of b.rs, also imported, has one.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod h5;\nmod h6;\n"),
+        (
+            "src/a.rs",
+            "#[derive(Clone)]\npub struct Foo;\nimpl Foo {\n    pub fn other(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Bar;\npub struct Foo;\nimpl Clone for Foo {\n    fn clone(&self) -> Self { Foo }\n}\n\
+             impl Bar {\n    pub fn bar(&self) {}\n}\n",
+        ),
+        (
+            "src/h5.rs",
+            "use crate::a::Foo;\nuse crate::b::Bar;\npub struct S5 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl S5 {\n    pub fn dup(&self) { self.f.clone(); self.b.bar(); }\n}\n",
+        ),
+        (
+            "src/h6.rs",
+            "use crate::a::Foo;\nuse crate::b;\npub struct S6 {\n    f: Foo,\n    b: b::Bar,\n}\n\
+             impl S6 {\n    pub fn dup(&self) { self.f.clone(); }\n}\n",
+        ),
+    ]);
+    for caller in ["S5.dup()", "S6.dup()"] {
+        assert!(!has_edge(&ext, caller, "calls", "Foo.clone()"), "{caller}");
+    }
+    // The one `Bar` still binds.
+    assert!(has_edge(&ext, "S5.dup()", "calls", "Bar.bar()"));
+}
+
+// Third review of #216.
+
+#[test]
+fn test_rust_typed_field_call_through_a_reexport_does_not_bind_a_namesake() {
+    // `crate::a::Foo` is `c::Foo` (re-exported by a.rs); b.rs declares another `Foo`.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\nmod h1;\n"),
+        (
+            "src/c.rs",
+            "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n",
+        ),
+        ("src/a.rs", "pub use crate::c::Foo;\n"),
+        (
+            "src/b.rs",
+            "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n\
+             pub struct Bar;\nimpl Bar {\n    pub fn bar(&self) {}\n}\n",
+        ),
+        (
+            "src/h1.rs",
+            "use crate::a::Foo;\nuse crate::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    let files: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let labels = id2label(&ext);
+    for e in ext.edges.iter().filter(|e| {
+        e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"H1.run()")
+    }) {
+        assert!(
+            !files[e.target.as_str()].ends_with("b.rs") || labels[e.target.as_str()] == "Bar.bar()",
+            "H1.run() bound to {}",
+            labels[e.target.as_str()]
+        );
+    }
+    assert!(has_edge(&ext, "H1.run()", "calls", "Bar.bar()"));
+}
+
+// Fourth review of #216: the `use` path names the file that must declare the type.
+
+const FOO_GO: &str = "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n";
+
+fn assert_no_foo_go(ext: &Extraction, caller: &str) {
+    assert!(
+        !has_edge(ext, caller, "calls", "Foo.go()"),
+        "{caller} bound to a Foo.go()"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_through_a_crate_root_reexport_binds_nothing() {
+    // fx4: `crate::Foo` is `pub use crate::c::Foo` in lib.rs; b.rs declares another `Foo`.
+    let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod b;\nmod c;\nmod h1;\npub use crate::c::Foo;\n",
+        ),
+        ("src/c.rs", FOO_GO),
+        ("src/b.rs", b.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::Foo;\nuse crate::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+    assert!(has_edge(&ext, "H1.run()", "calls", "Bar.bar()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_through_a_super_reexport_binds_nothing() {
+    // fx5: `super::Foo` is a re-export in m/mod.rs.
+    let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod c;\nmod m;\n"),
+        ("src/c.rs", FOO_GO),
+        ("src/m/mod.rs", "mod b;\nmod h1;\npub use crate::c::Foo;\n"),
+        ("src/m/b.rs", b.as_str()),
+        (
+            "src/m/h1.rs",
+            "use super::Foo;\nuse super::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_hint_is_not_matched_against_the_crate_directory() {
+    // fx6: the hint `server` also names the crate directory of `server/src/b.rs`.
+    let ext = run(&[
+        (
+            "server/src/lib.rs",
+            "mod b;\nmod c;\nmod server;\nmod h1;\n",
+        ),
+        ("server/src/c.rs", FOO_GO),
+        ("server/src/server.rs", "pub use crate::c::Foo;\n"),
+        ("server/src/b.rs", FOO_GO),
+        (
+            "server/src/h1.rs",
+            "use crate::server::Foo;\npub struct H1 {\n    f: Foo,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_hint_is_not_matched_against_a_sibling_module() {
+    // fx7: a/mod.rs re-exports `inner::Foo`; `a/other.rs` declares its own `Foo` and `Bar`.
+    let other = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod h1;\n"),
+        (
+            "src/a/mod.rs",
+            "mod inner;\npub mod other;\npub use self::inner::Foo;\n",
+        ),
+        ("src/a/inner.rs", FOO_GO),
+        ("src/a/other.rs", other.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::a::Foo;\nuse crate::a::other::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_namesake_in_an_inline_module_of_the_resolved_file() {
+    // hM: `crate::b::Foo` is `pub use crate::c::Foo`; b.rs holds another `Foo` in `mod tests`.
+    let b = format!("pub use crate::c::Foo;\n#[cfg(test)]\nmod tests {{\n{FOO_GO}}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod c;\nmod h1;\n"),
+        ("src/c.rs", FOO_GO),
+        ("src/b.rs", b.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::b::Foo;\npub struct H1 {\n    f: Foo,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert!(
+        !ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target.starts_with("src_b_rs_")),
+        "bound into the inline module of b.rs"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
+    // hA: `src/bin/tool.rs` is its own crate root; `crate::helpers` is not `src/helpers.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod helpers;\n"),
+        ("src/helpers.rs", FOO_GO),
+        ("src/bin/helpers.rs", FOO_GO),
+        (
+            "src/bin/tool.rs",
+            "mod helpers;\nuse crate::helpers::Foo;\nstruct T {\n    f: Foo,\n}\n\
+             impl T {\n    fn run(&self) { self.f.go(); }\n}\nfn main() {}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "T.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_nothing() {
+    // hI4: inside `mod tests` of a/mod.rs, `super::b` is `crate::a::b`, not `src/b.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/a/b.rs", FOO_GO),
+        (
+            "src/a/mod.rs",
+            "mod b;\n#[cfg(test)]\nmod tests {\n    use super::b::Foo;\n    struct Fx {\n        f: Foo,\n    }\n\
+             impl Fx {\n        fn run(&self) { self.f.go(); }\n    }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "Fx.run()");
+    // hI2: the same in an inline module of a plain file, with a decoy `src/b.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod h1;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/h1/b.rs", FOO_GO),
+        (
+            "src/h1.rs",
+            "mod b;\npub mod inner {\n    use super::b::Foo;\n    pub struct H {\n        f: Foo,\n    }\n\
+             impl H {\n        pub fn run(&self) { self.f.go(); }\n    }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H.run()");
 }
 
 #[test]

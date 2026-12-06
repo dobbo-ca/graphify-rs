@@ -118,3 +118,20 @@ op = "add"
 kind = "node"
 source_file = "*.rs"
 corpus = "rust"
+
+# D-024: self.field.m() binds to a method of the field's declared type (graphify-rs-a9n.10).
+[[rule]]
+id = "D-024"
+op = "add"
+kind = "edge"
+relation = "calls"
+source_file = "*.rs"
+corpus = "rust"
+
+[[rule]]
+id = "D-024"
+op = "remove"
+kind = "edge"
+relation = "calls"
+source_file = "*.rs"
+corpus = "rust"

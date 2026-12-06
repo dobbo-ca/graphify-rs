@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 
 use gositter::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
+};
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
@@ -27,6 +29,10 @@ pub(crate) const RS_USED_RECV: &str = "\x00use:";
 /// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
 /// not a free function. The resolver strips it and skips the free-function preference.
 pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
+
+/// Prefix of a call receiver `self.field` whose declared type is known: `\0ty:` + the type name +
+/// `\0` + the receiver text. The resolver strips it and falls back to the text.
+pub(crate) const RS_TYPED_RECV: &str = "\x00ty:";
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -48,6 +54,8 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             stub_ids: HashSet::new(),
             tparams: HashSet::new(),
             used: HashMap::new(),
+            field_types: HashMap::new(),
+            mod_depth: 0,
         };
         walk(Some(root), |cv| {
             // A `use` of a module or a function body binds in that scope only: ignored here.
@@ -81,6 +89,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             }
             true
         });
+        ex.rust_field_pass(root);
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
         // Consts, then variants, then fields: a new kind never renames a node of an older kind.
@@ -496,6 +505,89 @@ fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
     false
 }
 
+/// The type a struct field is declared with, as far as a call through the field reaches it: a
+/// type of the corpus, through `&`, `Box`, `Rc` and `Arc` (they deref to it) and `dyn Trait`.
+/// `local` holds the names that are known to name a type of the corpus: the types the file
+/// declares and the names it imports with `use crate::`, `use self::` or `use super::`.
+/// `None` for what a call through the field does not reach: a type parameter of the struct, a
+/// name that is neither (a prelude, `std` or external crate type: it can share its name with a
+/// type of the corpus), `impl Trait`, a scoped path (it can name a namesake of the type the file
+/// declares), a tuple, an array, a function type.
+fn field_type_name(
+    t: Node<'_>,
+    tparams: &HashSet<String>,
+    local: &HashSet<String>,
+    src: &[u8],
+) -> Option<String> {
+    let user = |n: &str| !tparams.contains(n) && local.contains(n);
+    match t.kind() {
+        "type_identifier" => {
+            let n = node_text(t, src);
+            user(&n).then(|| n.into_owned())
+        }
+        "reference_type" => field_type_name(t.child_by_field_name("type")?, tparams, local, src),
+        "generic_type" => {
+            let base = t.child_by_field_name("type")?;
+            // `Box` or `std::sync::Arc`: a pointer that derefs to its argument.
+            let wrapper = match base.kind() {
+                "type_identifier" => node_text(base, src),
+                "scoped_type_identifier"
+                    if matches!(
+                        node_text(base.child_by_field_name("path")?, src)
+                            .split("::")
+                            .next(),
+                        Some("std" | "alloc" | "core")
+                    ) =>
+                {
+                    field_text(base, "name", src)
+                }
+                _ => Cow::Borrowed(""),
+            };
+            if matches!(&*wrapper, "Box" | "Rc" | "Arc") && !local.contains(&*wrapper) {
+                let args = t.child_by_field_name("type_arguments")?;
+                let first = (0..args.named_child_count())
+                    .filter_map(|i| args.named_child(i))
+                    .find(|a| a.kind() != "lifetime")?;
+                field_type_name(first, tparams, local, src)
+            } else {
+                field_type_name(base, tparams, local, src)
+            }
+        }
+        "dynamic_type" => field_type_name(t.child_by_field_name("trait")?, tparams, local, src),
+        "bounded_type" => {
+            // `dyn A + Send`: the one trait that is not a marker.
+            let mut found = None;
+            for i in 0..t.named_child_count() {
+                if let Some(n) = field_type_name(t.named_child(i)?, tparams, local, src) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(n);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Whether `n` sits inside an `impl` or a trait declared within `body`: there `self` is another
+/// type than the one of the method that holds `body`.
+fn nested_impl(n: Node<'_>, body: Option<Node<'_>>) -> bool {
+    let Some(body) = body else { return false };
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if x == body {
+            return false;
+        }
+        if matches!(x.kind(), "impl_item" | "trait_item") {
+            return true;
+        }
+        p = x.parent();
+    }
+    false
+}
+
 /// Go `builder` plus the fields `rust.go` adds to it.
 struct Ex<'a> {
     b: Builder,
@@ -510,6 +602,11 @@ struct Ex<'a> {
     /// the module path of a `crate::`, `self::` or `super::` import; empty for any other import,
     /// and for two imports of the name. Only a `use` at the top of the file counts.
     used: HashMap<String, String>,
+    /// `Struct\0field` to the name of the type the field is declared with, for `self.field.m()`
+    /// calls. A struct declared twice with different types for a field clears it.
+    field_types: HashMap<String, String>,
+    /// How many inline `mod` bodies enclose the item being walked.
+    mod_depth: u32,
 }
 
 impl Ex<'_> {
@@ -606,7 +703,9 @@ impl Ex<'_> {
                 "use_declaration" => self.rust_use(c),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
+                        self.mod_depth += 1;
                         self.rust_items(body);
+                        self.mod_depth -= 1;
                     } else {
                         let name = field_text(c, "name", self.src);
                         if !name.is_empty() {
@@ -828,6 +927,78 @@ impl Ex<'_> {
         self.rust_type_refs(&id, n.child_by_field_name("type"), "references");
     }
 
+    /// Records the field types of the structs directly under `n` (a source_file or a mod's
+    /// declaration_list), then of the nested modules. A `use crate::` counts for the structs of
+    /// its own scope only.
+    fn rust_field_pass(&mut self, n: Node<'_>) {
+        let mut imports = HashMap::new();
+        for i in 0..n.child_count() {
+            if let Some(c) = n.child(i)
+                && c.kind() == "use_declaration"
+                && let Some(arg) = c.child_by_field_name("argument")
+            {
+                crate_imports(arg, None, self.src, &mut imports);
+            }
+        }
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            match c.kind() {
+                "struct_item" => self.rust_field_types(c, &imports),
+                "mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.mod_depth += 1;
+                        self.rust_field_pass(body);
+                        self.mod_depth -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Records the declared type of each named field of the struct `n` (see [`field_type_name`]).
+    fn rust_field_types(&mut self, n: Node<'_>, imports: &HashMap<String, String>) {
+        let name = field_text(n, "name", self.src);
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        if name.is_empty() || body.kind() != "field_declaration_list" {
+            return;
+        }
+        let own = rust_t_params(
+            n.child_by_field_name("type_parameters"),
+            &HashSet::new(),
+            self.src,
+        );
+        let known: HashSet<String> = self.local.iter().chain(imports.keys()).cloned().collect();
+        for i in 0..body.named_child_count() {
+            let Some(f) = body.named_child(i) else {
+                continue;
+            };
+            let fname = field_text(f, "name", self.src);
+            if f.kind() != "field_declaration" || fname.is_empty() {
+                continue;
+            }
+            let mut ty = f
+                .child_by_field_name("type")
+                .and_then(|t| field_type_name(t, &own, &known, self.src))
+                .unwrap_or_default();
+            // A type the file imports names the module path: `crate::a\x01Type`.
+            if !self.local.contains(&ty)
+                && let Some(h) = imports.get(&ty)
+            {
+                // Inside an inline `mod`, `self::` and `super::` start at that module, not at
+                // the module of the file: the path names no file.
+                if self.mod_depth > 0 && matches!(h.split("::").next(), Some("self" | "super")) {
+                    ty.clear();
+                } else {
+                    ty = format!("{h}\x01{ty}");
+                }
+            }
+            bind_type(&mut self.field_types, &format!("{name}\0{fname}"), &ty);
+        }
+    }
+
     fn rust_func(&mut self, n: Node<'_>) {
         let name = field_text(n, "name", self.src);
         if name.is_empty() {
@@ -836,7 +1007,7 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.rust_signature(&id, n);
-        self.rust_calls(n.child_by_field_name("body"), &id);
+        self.rust_calls(n.child_by_field_name("body"), &id, None);
     }
 
     fn rust_type(&mut self, n: Node<'_>) {
@@ -846,6 +1017,11 @@ impl Ex<'_> {
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
+        if self.mod_depth > 0
+            && let Some(d) = self.b.res.defs.last_mut()
+        {
+            d.nested = true;
+        }
         let new = rust_t_params(
             n.child_by_field_name("type_parameters"),
             &self.tparams,
@@ -978,7 +1154,22 @@ impl Ex<'_> {
             ..Def::default()
         });
         self.rust_signature(&mid, m);
-        self.rust_calls(m.child_by_field_name("body"), &mid);
+        self.rust_calls(m.child_by_field_name("body"), &mid, Some(type_name));
+    }
+
+    /// The declared type of the field `f` names when `f` is `self.field`: `f` is the callee of
+    /// `self.field.m()`, so its `value` is the `self.field` expression.
+    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<&String> {
+        let o = f.child_by_field_name("value")?;
+        if o.kind() != "field_expression"
+            || node_text(o.child_by_field_name("value")?, self.src) != "self"
+        {
+            return None;
+        }
+        let fname = node_text(o.child_by_field_name("field")?, self.src);
+        self.field_types
+            .get(&format!("{}\0{fname}", owner?))
+            .filter(|t| !t.is_empty())
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -1018,7 +1209,10 @@ impl Ex<'_> {
     /// Go `rustCalls`: walks a function body and records each call site. Direct calls (`f()`),
     /// path calls (`mod::f()`), and method calls (`x.f()`) all record the trailing name; macro
     /// invocations (`f!()`) record the macro name.
-    fn rust_calls(&mut self, body: Option<Node<'_>>, caller_id: &str) {
+    ///
+    /// `owner` is the type of the enclosing impl. A call `self.field.m()` there takes the type
+    /// the struct declares for `field` as its receiver, so it binds to that type's `m`.
+    fn rust_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, owner: Option<&str>) {
         let src = self.src;
         let mask = *CALL_KINDS
             .get()
@@ -1064,7 +1258,12 @@ impl Ex<'_> {
                         }
                         "field_expression" => {
                             if let Some(fld) = f.child_by_field_name("field") {
-                                let recv = recv_text(Some(f), Some(fld), src);
+                                let mut recv = recv_text(Some(f), Some(fld), src);
+                                if !nested_impl(c, body)
+                                    && let Some(t) = self.self_field_type(owner, f)
+                                {
+                                    recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
+                                }
                                 self.b
                                     .call_recv(caller_id, &node_text(fld, src), &recv, line(c));
                             }
