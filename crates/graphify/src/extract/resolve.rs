@@ -1646,6 +1646,15 @@ fn md_evidence(
     if defs.contains_key(o) {
         return cited_ids.contains(o);
     }
+    // A Go method, or a method whose class sits in its own file: the owner is "dir\0Type".
+    if let Some((dir, ty)) = o.split_once('\0') {
+        return defs.values().any(|t| {
+            t.name == ty
+                && t.owner.is_empty()
+                && path::dir(&t.file) == dir
+                && cited_ids.contains(&t.id)
+        });
+    }
     distinct_identifier(&d.name, &d.file)
         || cited_files.contains(&d.file)
         || cited_ids

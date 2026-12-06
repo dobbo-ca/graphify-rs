@@ -898,8 +898,10 @@ fn test_b08_bare_builtin_name_never_binds() {
     );
 }
 
-// D-044 (B08), fixture v105adv/mdcite2: a JavaScript PascalCase function is no evidence of
-// itself, a class is never gated, and a Go PascalCase function is exported by convention.
+// D-044 (B08), fixture v105adv/mdcite2: a Go PascalCase function is exported by convention. Evidence
+// is document-wide, not section-scoped (deferred, B48/vi5.9): the cited class `Widget` is a
+// sibling of `Render` in web/charts.js, so `Render` binds too. Upstream binds only Widget and
+// Serve.
 #[test]
 fn test_b08_pascal_case_function_in_javascript_needs_evidence() {
     let r = run(&[
@@ -916,8 +918,30 @@ fn test_b08_pascal_case_function_in_javascript_needs_evidence() {
     assert_eq!(
         r.refs(&doc("docs/guide.md")),
         set(&[
+            &r.def("web/charts.js", "Render"),
             &r.def("web/charts.js", "Widget"),
             &r.def("gopkg/s.go", "Serve")
         ])
+    );
+}
+
+// D-044: a Go method binds only when its receiver type is cited.
+#[test]
+fn test_go_method_needs_its_receiver_cited() {
+    let files = |doc: &'static str| {
+        run(&[
+            (
+                "srv/s.go",
+                "package srv\ntype Server struct{}\nfunc (s *Server) Close() {}\n",
+            ),
+            ("notes.md", doc),
+        ])
+    };
+    let r = files("# N\n\nCall `Close`.\n");
+    assert!(r.refs(&doc("notes.md")).is_empty());
+    let r = files("# N\n\nUse `Server`, then `Close`.\n");
+    assert!(
+        r.refs(&doc("notes.md"))
+            .contains(&r.def("srv/s.go", "Close"))
     );
 }
