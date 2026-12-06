@@ -100,14 +100,17 @@ fn java_type(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
             "method_declaration" | "constructor_declaration" => {
                 java_member(b, rets, &type_id, &name, m, &skip, src)
             }
-            "field_declaration" => java_type_refs(
-                b,
-                &type_id,
-                m.child_by_field_name("type"),
-                &skip,
-                false,
-                src,
-            ),
+            "field_declaration" => {
+                java_field_types(b, &type_id, m, src);
+                java_type_refs(
+                    b,
+                    &type_id,
+                    m.child_by_field_name("type"),
+                    &skip,
+                    false,
+                    src,
+                )
+            }
             "annotation_type_element_declaration" => {
                 java_type_refs(b, &type_id, m.child_by_field_name("type"), &skip, true, src)
             }
@@ -130,6 +133,25 @@ fn java_type(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// graphify-rs-0gc.91 (D-105): records the declared type of each field of `owner_id` in
+/// `java_rets` under the key `owner_id.name` (an id has no dot), so `Type.field.m()` can be typed.
+fn java_field_types(b: &mut Builder, owner_id: &str, f: Node<'_>, src: &[u8]) {
+    let t = java_recv_type(f.child_by_field_name("type"), src);
+    if t.is_empty() {
+        return;
+    }
+    for i in 0..f.named_child_count() {
+        if let Some(d) = f.named_child(i)
+            && d.kind() == "variable_declarator"
+        {
+            let name = field_text(d, "name", src);
+            if !name.is_empty() {
+                b.res.java_rets.push(format!("{owner_id}.{name} {t}"));
+            }
         }
     }
 }
@@ -327,6 +349,18 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
             let t = java_recv_type(n.child_by_field_name("type"), src);
             let ok = !t.is_empty();
             return (t, ok);
+        }
+        // graphify-rs-0gc.91 (D-105): `Type.field`, a static field read.
+        "field_access" => {
+            if let (Some(o), Some(f)) = (
+                n.child_by_field_name("object"),
+                n.child_by_field_name("field"),
+            ) && o.kind() == "identifier"
+                && let (root, true) = java_chain(Some(o), src, depth + 1)
+            {
+                return (format!("{root}.{}", node_text(f, src)), true);
+            }
+            return (String::new(), false);
         }
         "this" | "super" => return (n.kind().to_string(), true),
         "identifier" => {
@@ -1042,7 +1076,13 @@ pub(crate) fn resolve_java_chains(
                 return String::new();
             }
             let m = method_on(&t, call);
-            t = type_named(rets.get(&m).map_or("", String::as_str), &m);
+            // No method of that name: a field of the type.
+            let (key, near) = if m.is_empty() {
+                (format!("{t}.{call}"), t.clone())
+            } else {
+                (m.clone(), m)
+            };
+            t = type_named(rets.get(&key).map_or("", String::as_str), &near);
         }
         t
     };
