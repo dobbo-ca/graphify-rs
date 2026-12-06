@@ -22,6 +22,8 @@ struct Cpp {
     t_params: HashSet<String>,
     /// The data members seen so far, emitted once the whole file is read.
     late_fields: Vec<LateField>,
+    /// The method declarations seen so far, emitted with the data members.
+    late_decls: Vec<LateDecl>,
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
@@ -38,6 +40,17 @@ struct LateNested {
     start: u32,
     end: u32,
     t_params: HashSet<String>,
+}
+
+/// A method declaration without a body, waiting for the end of the file like a data member.
+struct LateDecl {
+    type_id: String,
+    /// The type's name, for the label.
+    owner: String,
+    /// The type's id key (`Outer_Inner` for a nested type), for the id.
+    key: String,
+    name: String,
+    loc: Loc,
 }
 
 /// A data member waiting for the end of the file: by then every function, method and type has
@@ -58,6 +71,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
             b: Builder::new(rel),
             t_params: HashSet::new(),
             late_fields: Vec::new(),
+            late_decls: Vec::new(),
             stub_ids: HashSet::new(),
             late_nested: VecDeque::new(),
             scope: String::new(),
@@ -66,6 +80,7 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         c.cpp_items(root, src);
         c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
+        c.cpp_flush_decls();
         c.cpp_flush_fields();
         c.b.res
     })
@@ -417,7 +432,7 @@ impl Cpp {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.id(&[name, &mname]);
+            let mid = self.b.id(&[&self.scope, &mname]);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
             self.b.res.edges.push(Edge {
                 source: type_id.to_string(),
@@ -481,36 +496,56 @@ impl Cpp {
             if mname.is_empty() {
                 continue;
             }
-            let mut mid = self.b.id(&[owner, &mname]);
-            let label = format!("{owner}.{mname}()");
-            if self.b.seen.contains(&mid) {
-                // `Counter();` and `~Counter();` normalise to one id: the second is its own
-                // node. Another overload of the same name is the node already there.
-                let other = (mname.starts_with('~') || mname == owner)
-                    && self
-                        .b
-                        .res
-                        .nodes
-                        .iter()
-                        .any(|n| n.id == mid && n.label != label);
-                if !other {
-                    continue;
-                }
-                mid = self.cpp_free_id(&[owner, &mname], "dtor");
+            self.late_decls.push(LateDecl {
+                type_id: type_id.to_string(),
+                owner: owner.to_string(),
+                key: self.scope.clone(),
+                name: mname,
+                loc: line(d),
+            });
+        }
+    }
+
+    /// Emits the method declarations once the file is read. A declaration never takes the id of
+    /// another node, whichever came first (`Node::visit();` beside a later `node_visit()`): it
+    /// tries `make_id(stem, class, name)`, then `...decl`, `...decl_2`. A node of the same label
+    /// there (an overload, or the inline definition) is the node already. `Counter();` and
+    /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
+    fn cpp_flush_decls(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for d in std::mem::take(&mut self.late_decls) {
+            if !done.insert((d.type_id.clone(), d.name.clone())) {
+                continue;
             }
-            self.b.add_node(&mid, &label, line(d));
+            let label = format!("{}.{}()", d.owner, d.name);
+            let plain = self.b.id(&[&d.key, &d.name]);
+            if self
+                .b
+                .res
+                .nodes
+                .iter()
+                .any(|n| n.id == plain && n.label == label)
+            {
+                continue;
+            }
+            let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
+            let mid = self.cpp_free_id(
+                &[&d.key, &d.name],
+                if ctor_or_dtor { "dtor" } else { "decl" },
+            );
+            self.b.add_node(&mid, &label, d.loc);
             self.b.res.edges.push(Edge {
-                source: type_id.to_string(),
+                source: d.type_id,
                 target: mid.clone(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
-                source_location: line(d),
+                source_location: d.loc,
                 ..Edge::default()
             });
             self.b.res.defs.push(Def {
                 id: mid,
-                name: mname,
+                name: d.name,
                 file: self.b.file.clone(),
                 is_abstract: true,
                 ..Def::default()
@@ -537,7 +572,7 @@ impl Cpp {
             }
             self.late_fields.push(LateField {
                 type_id: type_id.to_string(),
-                owner: owner.to_string(),
+                owner: self.scope.clone(),
                 name: fname,
                 loc: line(d),
             });

@@ -403,6 +403,67 @@ fn same_named_nested_types_are_separate_nodes() {
     );
 }
 
+// Review of #192: a nested type's members are keyed by the type's scope, not its bare name.
+#[test]
+fn nested_type_members_never_land_in_a_free_function() {
+    let (nodes, edges) = raw(&[(
+        "net.hpp",
+        "void node_visit() {}\nvoid helper() {}\nclass A { struct Node { void visit() { helper(); } int x; }; };\nclass B { struct Node { int x; void stop(); }; };\n",
+    )]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    let free = ids_of(&nodes, "node_visit()")[0].to_string();
+    let helper = ids_of(&nodes, "helper()")[0].to_string();
+    let visit = ids_of(&nodes, "Node.visit()");
+    let stop = ids_of(&nodes, "Node.stop()");
+    assert_eq!((visit.len(), stop.len()), (1, 1), "{nodes:?}");
+    assert_ne!(visit[0], free);
+    assert!(has_edge(visit[0], "calls", &helper), "{edges:?}");
+    assert!(
+        !edges
+            .iter()
+            .any(|(s, r, t)| r == "calls" && *s == free && *t == helper),
+        "{edges:?}"
+    );
+    // Each nested type contains its own members only.
+    let nodes_of_type = ids_of(&nodes, "Node");
+    let owners: Vec<_> = nodes_of_type
+        .iter()
+        .map(|n| {
+            edges
+                .iter()
+                .filter(|(s, r, _)| s == n && r == "contains")
+                .count()
+        })
+        .collect();
+    assert_eq!(owners.iter().sum::<usize>(), 2, "{edges:?}");
+    assert!(
+        !edges
+            .iter()
+            .any(|(s, r, t)| r == "contains" && *t == free && s != "net_hpp"),
+        "{edges:?}"
+    );
+}
+
+// Review of #192: a declaration steps aside from a free function that comes later.
+#[test]
+fn a_declaration_never_takes_the_id_of_a_later_free_function() {
+    let (nodes, edges) = raw(&[(
+        "walk.hpp",
+        "struct Node { void visit(); };\nvoid helper() {}\nvoid node_visit() { helper(); }\n",
+    )]);
+    let has_edge =
+        |s: &str, r: &str, t: &str| edges.iter().any(|(a, b, c)| a == s && b == r && c == t);
+    let free = ids_of(&nodes, "node_visit()");
+    let decl = ids_of(&nodes, "Node.visit()");
+    assert_eq!((free.len(), decl.len()), (1, 1), "{nodes:?}");
+    assert_ne!(free[0], decl[0]);
+    let helper = ids_of(&nodes, "helper()")[0].to_string();
+    assert!(has_edge(free[0], "calls", &helper), "{edges:?}");
+    assert!(!has_edge(decl[0], "calls", &helper), "{edges:?}");
+    assert!(has_edge("walk_hpp", "contains", free[0]), "{edges:?}");
+}
+
 #[test]
 fn a_nested_type_never_takes_a_function_or_method_id() {
     // Function first, function last, and a method named like the nested type.
