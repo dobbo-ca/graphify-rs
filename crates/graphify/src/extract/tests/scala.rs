@@ -695,3 +695,51 @@ fn test_scala_extension_methods_scoped_to_receiver() {
     assert!(has_edge(&ext, "Circle", "contains", "Circle.grow()"));
     assert!(has_edge(&ext, "scext.scala", "contains", "shout()"));
 }
+
+/// Upstream `test_type_parameter_receiver_is_not_invented_as_a_type`, plus the class's own
+/// parameter: no extension method mints a stub for a type parameter.
+#[test]
+fn test_extension_type_parameter_mints_no_stub() {
+    let ext = run(&[(
+        "tp.scala",
+        "extension [T](t: T)\n\
+         \x20 def self2: T = t\n\
+         \n\
+         extension [A](xs: List[A])\n\
+         \x20 def second: A = xs.head\n\
+         \n\
+         class Box[T] {\n\
+         \x20 extension (t: T)\n\
+         \x20   def m: T = t\n\
+         }\n",
+    )]);
+    let stubs = sourceless_labels(&ext);
+    for p in ["T", "A"] {
+        assert!(!stubs.contains(p), "sourceless {p}: {stubs:?}");
+    }
+}
+
+/// A receiver nested in an object has no node, so the method falls back to the file; a receiver
+/// declared in another file is not attached either (D-123, unlike upstream).
+#[test]
+fn test_extension_receiver_without_node_in_this_file_is_file_level() {
+    let ext = run(&[
+        (
+            "nest.scala",
+            "object Shapes {\n\
+             \x20 case class Circle(r: Double)\n\
+             }\n\
+             \n\
+             extension (c: Shapes.Circle)\n\
+             \x20 def area: Double = c.r\n",
+        ),
+        (
+            "PointOps.scala",
+            "extension (p: Point)\n\
+             \x20 def flip(): Point = p\n",
+        ),
+        ("Point.scala", "class Point\n"),
+    ]);
+    assert!(has_edge(&ext, "nest.scala", "contains", "area()"));
+    assert!(has_edge(&ext, "PointOps.scala", "contains", "flip()"));
+}

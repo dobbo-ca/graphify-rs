@@ -33,19 +33,23 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// The names of the types this file declares, nested ones included.
+/// The names of the types this file gives a node: top-level ones and those in braced packages.
 fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut stack = vec![root];
+    let mut stack: Vec<Node<'_>> = (0..root.child_count())
+        .filter_map(|i| root.child(i))
+        .collect();
     while let Some(n) = stack.pop() {
-        if matches!(
-            n.kind(),
-            "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
-        ) {
-            out.insert(field_text(n, "name", src));
-        }
-        for i in 0..n.child_count() {
-            stack.extend(n.child(i));
+        match n.kind() {
+            "class_definition" | "object_definition" | "trait_definition" | "enum_definition" => {
+                out.insert(field_text(n, "name", src));
+            }
+            "package_clause" => {
+                if let Some(body) = n.child_by_field_name("body") {
+                    stack.extend((0..body.child_count()).filter_map(|i| body.child(i)));
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -83,8 +87,8 @@ impl Builder {
         let mut stack = vec![n];
         while let Some(n) = stack.pop() {
             match n.kind() {
-                "function_definition" => self.scala_func(n, src),
-                "extension_definition" => self.scala_extension(n, local, src),
+                "function_definition" => self.scala_func(n, &HashSet::new(), src),
+                "extension_definition" => self.scala_extension(n, local, &HashSet::new(), src),
                 "class_definition" | "object_definition" | "trait_definition"
                 | "enum_definition" | "package_object" => self.scala_type(n, local, src),
                 "import_declaration" => self.scala_import(n, src),
@@ -104,14 +108,14 @@ impl Builder {
     }
 
     /// Go `scalaFunc`.
-    fn scala_func(&mut self, n: Node<'_>, src: &[u8]) {
+    fn scala_func(&mut self, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &format!("{name}()"), line(n));
-        self.scala_signature(&id, n, &HashSet::new(), src);
+        self.scala_signature(&id, n, skip, src);
         self.scala_calls(n.child_by_field_name("body"), &id, src);
     }
 
@@ -146,7 +150,7 @@ impl Builder {
                 _ => {}
             }
             if m.kind() == "extension_definition" {
-                self.scala_extension(m, local, src);
+                self.scala_extension(m, local, &skip, src);
                 continue;
             }
             self.scala_member(&type_id, &name, m, &skip, src);
@@ -195,9 +199,15 @@ impl Builder {
 
     /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else
     /// it is a file-level function (upstream mints a stub for `T`; here it attaches to the file).
-    fn scala_extension(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
+    fn scala_extension(
+        &mut self,
+        n: Node<'_>,
+        local: &HashSet<String>,
+        outer: &HashSet<String>,
+        src: &[u8],
+    ) {
         let recv = scala_extension_receiver(n, src).filter(|r| local.contains(r));
-        let skip = scala_type_params(n, &HashSet::new(), src);
+        let skip = scala_type_params(n, outer, src);
         for i in 0..n.child_count() {
             let Some(m) = n.child(i) else { continue };
             match &recv {
@@ -205,7 +215,7 @@ impl Builder {
                     let type_id = self.id(&[r]);
                     self.scala_member(&type_id, r, m, &skip, src);
                 }
-                None if m.kind() == "function_definition" => self.scala_func(m, src),
+                None if m.kind() == "function_definition" => self.scala_func(m, &skip, src),
                 None => {}
             }
         }
