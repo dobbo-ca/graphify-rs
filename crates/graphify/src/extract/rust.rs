@@ -47,7 +47,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         });
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
-        ex.rust_late(root);
+        // Consts first, then variants: a new kind never renames a node of an older kind.
+        ex.rust_late(root, false);
+        ex.rust_late(root, true);
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
@@ -322,22 +324,22 @@ impl Ex<'_> {
 
     /// A second walk of the items for the nodes that must not take the id of a function or a
     /// type: `const` and `static` items, and the associated consts of an impl or a trait.
-    fn rust_late(&mut self, n: Node<'_>) {
+    fn rust_late(&mut self, n: Node<'_>, variants: bool) {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "const_item" | "static_item" => self.rust_const(c, None),
+                "const_item" | "static_item" if !variants => self.rust_const(c, None),
                 // `extern "C" { static ERRNO: i32; }`
                 "foreign_mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.rust_late(body);
+                        self.rust_late(body, variants);
                     }
                 }
-                "impl_item" | "trait_item" => self.rust_late_members(c),
-                "enum_item" => self.rust_variants(c),
+                "impl_item" | "trait_item" if !variants => self.rust_late_members(c),
+                "enum_item" if variants => self.rust_variants(c),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.rust_late(body);
+                        self.rust_late(body, variants);
                     }
                 }
                 _ => {}
@@ -368,7 +370,7 @@ impl Ex<'_> {
             }
             let id = self.b.id(&[&name, &vname]);
             // A method of the enum that folds to the same id (`Idle`, `idle()`) keeps it.
-            let id = self.free_id(id, "variant");
+            let id = self.free_id(id, "case");
             self.b.add_node(&id, &vname, line(v));
             self.b.res.edges.push(Edge {
                 source: enum_id.clone(),
