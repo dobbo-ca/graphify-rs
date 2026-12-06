@@ -24,6 +24,7 @@ use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::py_spec_stem;
+use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV};
 use crate::idutil::make_id;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
@@ -732,6 +733,13 @@ pub fn resolve_parts(
         }
     }
     let jm_lock = Mutex::new(jm);
+    let rs_not_fn: HashSet<String> = results
+        .iter()
+        .filter(|r| r.file.ends_with(".rs"))
+        .flat_map(|r| &r.defs)
+        .filter(|d| node(&d.id) == Some(false))
+        .map(|d| d.id.clone())
+        .collect();
     let binder = Binder {
         abs_go: &abs_go,
         go_fields: &go_fields,
@@ -762,6 +770,7 @@ pub fn resolve_parts(
         new_pos: &new_pos,
         refd: &refd,
         jvm_imp: &jvm_imp,
+        rs_not_fn: &rs_not_fn,
         jm: &jm_lock,
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
@@ -1171,6 +1180,26 @@ impl GoScope {
     }
 }
 
+/// The scope in which a free function of a Rust file is visible: the package `src/` for a file
+/// under `src/`, and the `tests/`, `examples/` or `benches/` directory for a file of one. `None`
+/// for any other file.
+fn rs_scope(file: &str) -> Option<&str> {
+    let at = |d: &str| {
+        file.strip_prefix(&d[1..])
+            .map(|_| &file[..d.len() - 2])
+            .or_else(|| file.find(d).map(|i| &file[..i + d.len() - 1]))
+    };
+    ["/src/", "/tests/", "/examples/", "/benches/"]
+        .iter()
+        .find_map(|d| at(d))
+}
+
+/// Whether a free function in `callee` is a candidate for a bare call made in `caller`: the same
+/// file, or a file of the same scope (the package `src/`, or the target tree of a test).
+fn rs_visible(caller: &str, callee: &str) -> bool {
+    caller == callee || rs_scope(caller).is_some_and(|c| rs_scope(callee) == Some(c))
+}
+
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
     abs_go: &'a HashMap<String, String>,
@@ -1204,6 +1233,8 @@ struct Binder<'a, 'j> {
     refd: &'a HashSet<Key2>,
     /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
     jvm_imp: &'a HashMap<Key2, String>,
+    /// Rust `Def`s whose node is not a function: a type that took the id of a function.
+    rs_not_fn: &'a HashSet<String>,
     jm: &'a Mutex<JsMods<'j>>,
 }
 
@@ -1228,6 +1259,7 @@ impl Binder<'_, '_> {
         let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
         let mut bare_go: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bare_rs: HashMap<String, Vec<String>> = HashMap::new();
         let mut csm = CsMemo::default();
         for r in results {
             let rf = file_of(&r.file);
@@ -1331,6 +1363,15 @@ impl Binder<'_, '_> {
                 {
                     typed = t.to_string();
                     c.recv = orig.to_string();
+                }
+                // `module::f()`: the callee is a free function.
+                let local_var = c.recv == RS_LOCAL_RECV;
+                if local_var {
+                    c.recv.clear();
+                }
+                let module_path = c.recv.starts_with(RS_MODULE_RECV);
+                if module_path {
+                    c.recv.drain(..RS_MODULE_RECV.len());
                 }
                 let is_new = c.recv == JS_NEW_RECV;
                 if is_new {
@@ -1687,6 +1728,42 @@ impl Binder<'_, '_> {
                                 })
                                 .as_slice(),
                         );
+                    }
+                    // A Rust method is called through a receiver or a type path, never as `name()`
+                    // or `module::name()`: a free function of that name wins over the methods that
+                    // share it. With no free function the methods stay candidates.
+                    if (c.recv.is_empty() || module_path)
+                        && !local_var
+                        && langfamily::of(&r.file) == "rust"
+                    {
+                        // A free function of the caller's crate, contained by its file node. A
+                        // type that shares its id with a function is not one.
+                        let free = |id: &str| {
+                            let o = text(owner, id);
+                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                                && !self.rs_not_fn.contains(id)
+                                && rs_visible(&r.file, text(id_file, id))
+                        };
+                        let f = keep(&here, free);
+                        if !f.is_empty() {
+                            here = Cow::Owned(f);
+                        }
+                        if module_path {
+                            let f = keep(&all, free);
+                            if !f.is_empty() {
+                                all = Cow::Owned(f);
+                            }
+                        } else {
+                            all = Cow::Borrowed(
+                                bare_rs
+                                    .entry(format!("{}\x00{}", c.callee, r.file))
+                                    .or_insert_with(|| {
+                                        let f = keep(&all, free);
+                                        if f.is_empty() { all.to_vec() } else { f }
+                                    })
+                                    .as_slice(),
+                            );
+                        }
                     }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.

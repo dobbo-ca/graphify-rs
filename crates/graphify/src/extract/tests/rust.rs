@@ -2207,3 +2207,318 @@ fn test_rust_fields_of_a_struct_whose_id_a_function_holds_hang_on_no_function() 
     );
     assert_unique_ids(&ext);
 }
+
+// ---- graphify-rs-a9n.8: trait method nodes ----
+// Upstream 0.9.127 `extractors/rust.py:687-704` (`function_signature_item`) and the
+// `trait_item` descent: a node per trait method, a signature or a default body.
+
+const TRAIT_SRC: &str = "pub struct Row;\n\
+    pub trait Store {\n    fn fetch_rows(&self) -> Vec<Row>;\n    fn count(&self) -> usize {\n        self.fetch_rows().len() + helper()\n    }\n}\n\
+    fn helper() -> usize { 1 }\n";
+
+#[test]
+fn test_rust_trait_methods_are_nodes() {
+    let ext = run(&[("store.rs", TRAIT_SRC)]);
+    assert!(has_edge(&ext, "Store", "contains", "Store.fetch_rows()"));
+    assert!(has_edge(&ext, "Store", "contains", "Store.count()"));
+    // The signature references the types it names.
+    assert!(has_edge(&ext, "Store.fetch_rows()", "references", "Row"));
+    // A default method body is walked for calls.
+    assert!(has_edge(&ext, "Store.count()", "calls", "helper()"));
+}
+
+#[test]
+fn test_rust_trait_method_calls_bind_by_the_qualifying_type() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub trait Store {\n    fn fetch_rows(&self) -> u8;\n    fn count(&self) -> u8 { self.fetch_rows() }\n}\n\
+         pub struct Mem;\nimpl Store for Mem {\n    fn fetch_rows(&self) -> u8 { 1 }\n}\n\
+         pub fn by_type(m: &Mem) -> u8 { Mem::fetch_rows(m) }\n\
+         pub fn by_trait(s: &dyn Store) -> u8 { Store::fetch_rows(s) }\n",
+    )]);
+    assert!(has_edge(&ext, "by_type()", "calls", "Mem.fetch_rows()"));
+    assert!(has_edge(&ext, "by_trait()", "calls", "Store.fetch_rows()"));
+    // `self.fetch_rows()` in a default method reaches the trait's own declaration.
+    assert!(has_edge(
+        &ext,
+        "Store.count()",
+        "calls",
+        "Store.fetch_rows()"
+    ));
+}
+
+#[test]
+fn test_rust_bare_call_prefers_the_free_function_over_a_same_named_method() {
+    // A method is called through a receiver or a path, never as `name()`: a trait method of the
+    // same name must not make the call to the free function ambiguous (tokio `yield_now`).
+    let ext = run(&[
+        ("src/task/yield_now.rs", "pub async fn yield_now() {}\n"),
+        (
+            "src/task/mod.rs",
+            "pub trait Schedule {\n    fn yield_now(&self) {}\n}\n",
+        ),
+        ("src/t.rs", "pub fn smoke() { yield_now() }\n"),
+    ]);
+    assert!(has_edge(&ext, "smoke()", "calls", "yield_now()"));
+    assert!(!has_edge(&ext, "smoke()", "calls", "Schedule.yield_now()"));
+}
+
+// Review of #195.
+
+#[test]
+fn test_rust_bare_call_does_not_bind_to_a_free_function_of_another_crate() {
+    // A closure `next` is no function; the only free `next` is in `bench`, another crate.
+    let ext = run(&[
+        (
+            "app/src/rng.rs",
+            "pub fn shuffle() -> u64 {\n    let mut next = || 1u64;\n    next() + next()\n}\n",
+        ),
+        ("bench/src/main.rs", "fn next(x: &mut u64) -> u64 { *x }\n"),
+        (
+            "lib2/src/iter.rs",
+            "pub struct Iter;\nimpl Iter {\n    pub fn next(&mut self) -> u8 { 0 }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "shuffle()", "calls", "next()"));
+    assert!(!has_edge(&ext, "shuffle()", "calls", "Iter.next()"));
+}
+
+#[test]
+fn test_rust_module_path_call_prefers_the_free_function_over_a_same_named_method() {
+    // tokio shape: `crate::task::yield_now()` and a trait method `yield_now` under `task/`.
+    let ext = run(&[
+        ("src/task/yield_now.rs", "pub async fn yield_now() {}\n"),
+        (
+            "src/task/mod.rs",
+            "pub trait Schedule {\n    fn yield_now(&self) {}\n}\n",
+        ),
+        (
+            "src/t.rs",
+            "pub fn scoped() { crate::task::yield_now() }\npub fn short() { task::yield_now() }\n",
+        ),
+    ]);
+    for caller in ["scoped()", "short()"] {
+        assert!(has_edge(&ext, caller, "calls", "yield_now()"), "{caller}");
+        assert!(!has_edge(&ext, caller, "calls", "Schedule.yield_now()"));
+    }
+}
+
+#[test]
+fn test_rust_free_function_that_shares_an_id_with_a_type_is_not_preferred() {
+    // `fn marshal` and `trait Marshal` fold to one id, and the trait node holds it.
+    let ext = run(&[
+        (
+            "enc.rs",
+            "pub trait Marshal {\n    fn size(&self) -> u8;\n}\npub fn marshal() {}\n",
+        ),
+        ("call.rs", "pub fn go() { marshal(); }\n"),
+        (
+            "other.rs",
+            "pub struct W;\nimpl W {\n    pub fn marshal(&self) {}\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "go()", "calls", "Marshal"));
+}
+
+#[test]
+fn test_rust_trait_method_never_takes_the_id_of_an_impl_method() {
+    let ext = run(&[(
+        "collide.rs",
+        "pub trait Shape {\n    fn area(&self) -> f64;\n}\n\
+         pub mod a {\n    pub struct Shape;\n    impl Shape {\n        pub fn area(&self) -> f64 { 0.0 }\n    }\n}\n",
+    )]);
+    assert_eq!(
+        ext.nodes
+            .iter()
+            .filter(|n| n.label == "Shape.area()")
+            .count(),
+        2
+    );
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    // The impl method keeps the id it has on main.
+    let n = ext
+        .nodes
+        .iter()
+        .find(|n| n.id.ends_with("shape_area"))
+        .unwrap();
+    assert!(n.source_location.contains("L7"), "{}", n.source_location);
+}
+
+// Second review of #195.
+
+#[test]
+fn test_rust_free_function_list_of_one_crate_does_not_leak_to_a_later_crate() {
+    // `bench` binds `next()` to its free function first; `zapp` (a later file of the same run)
+    // must not reuse that list.
+    let big = format!("pub fn big() {{ {} }}\n", "foo(); ".repeat(200));
+    let ext = run(&[
+        (
+            "bench/src/main.rs",
+            "fn next(x: &mut u64) -> u64 { *x }\npub fn bench() { let mut s = 0; next(&mut s); }\n",
+        ),
+        (
+            "lib2/src/iter.rs",
+            "pub struct Iter;\nimpl Iter {\n    pub fn next(&mut self) -> u8 { 0 }\n}\n",
+        ),
+        ("zapp/src/rng.rs", "pub fn shuffle() -> u64 { next() }\n"),
+        // Enough calls to keep the files above in one binding run.
+        ("zz/src/big.rs", big.as_str()),
+    ]);
+    assert!(has_edge(&ext, "bench()", "calls", "next()"));
+    assert!(!has_edge(&ext, "shuffle()", "calls", "next()"));
+}
+
+#[test]
+fn test_rust_free_function_of_an_example_is_no_candidate_for_a_test_or_another_crate() {
+    let ext = run(&[
+        (
+            "crates/a/examples/bench.rs",
+            "fn parse(x: u8) -> u8 { x }\npub fn main() { parse(1); }\n",
+        ),
+        (
+            "crates/a/src/lib.rs",
+            "pub struct P;\nimpl P {\n    pub fn parse(&self) {}\n}\n",
+        ),
+        ("crates/a/tests/t.rs", "fn t() { parse(1); }\n"),
+        ("crates/b/tests/u.rs", "fn u() { parse(1); }\n"),
+    ]);
+    // The example calls its own function; no other file reaches it.
+    assert!(has_edge(&ext, "main()", "calls", "parse()"));
+    assert!(!has_edge(&ext, "t()", "calls", "parse()"));
+    assert!(!has_edge(&ext, "u()", "calls", "parse()"));
+}
+
+#[test]
+fn test_rust_call_of_a_local_variable_does_not_bind_to_a_free_function() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn resolve() {}\n"),
+        (
+            "src/b.rs",
+            "pub struct R;\nimpl R {\n    pub fn resolve(&self) {}\n}\n\
+             pub fn other() {}\n",
+        ),
+        (
+            "src/d.rs",
+            "pub fn parse() { let resolve = || 1; resolve(); }\n",
+        ),
+        ("src/c.rs", "pub fn run() { resolve(); }\n"),
+    ]);
+    let labels = id2label(&ext);
+    assert!(!ext.edges.iter().any(
+        |e| e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"parse()")
+    ));
+    assert!(has_edge(&ext, "run()", "calls", "resolve()"));
+}
+
+// Third review of #195.
+
+#[test]
+fn test_rust_test_file_sees_the_helper_modules_of_its_own_tests_tree() {
+    let ext = run(&[
+        (
+            "p/tests/common/mod.rs",
+            "pub fn read(p: &str) -> String { p.into() }\n",
+        ),
+        (
+            "p/tests/it.rs",
+            "mod common;\nuse common::read;\nfn t() { let s = read(\"x\"); }\n",
+        ),
+        (
+            "p/src/cli/mod.rs",
+            "#[cfg(test)]\nmod tests {\n    fn read(p: &str) {}\n    fn u() { read(\"y\"); }\n}\n",
+        ),
+    ]);
+    let files: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let labels = id2label(&ext);
+    let targets: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"t()"))
+        .map(|e| files[e.target.as_str()])
+        .collect();
+    assert!(
+        targets.iter().all(|f| f.ends_with("tests/common/mod.rs")),
+        "{targets:?}"
+    );
+    assert!(!targets.is_empty());
+}
+
+#[test]
+fn test_rust_trait_method_never_takes_the_id_of_a_trait_const() {
+    let ext = run(&[(
+        "src/lib.rs",
+        "pub trait Unmarshal {\n    const GO_TYPE: &'static str;\n    fn go_type() -> String { Self::GO_TYPE.to_string() }\n}\n",
+    )]);
+    assert!(node_id(&ext, "Unmarshal.GO_TYPE").ends_with("unmarshal_go_type"));
+    assert!(node_id(&ext, "Unmarshal.go_type()").ends_with("_decl"));
+    assert_unique_ids(&ext);
+}
+
+// Fourth review of #195.
+
+fn out_calls(ext: &Extraction, caller: &str) -> usize {
+    let labels = id2label(ext);
+    ext.edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&caller)
+        })
+        .count()
+}
+
+#[test]
+fn test_rust_macro_call_does_not_bind_to_a_free_function() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "macro_rules! row { () => {} }\n\
+             pub fn testdata() -> String { env!(\"CARGO_MANIFEST_DIR\").to_string() }\n\
+             pub fn table() { row!(); }\n",
+        ),
+        ("src/a.rs", "fn env() -> u8 { 0 }\nfn row() -> u8 { 0 }\n"),
+        (
+            "src/b.rs",
+            "pub struct Cmd;\nimpl Cmd {\n    pub fn env(&self) {}\n    pub fn row(&self) {}\n}\n",
+        ),
+    ]);
+    assert_eq!(out_calls(&ext, "testdata()"), 0);
+    assert_eq!(out_calls(&ext, "table()"), 0);
+}
+
+#[test]
+fn test_rust_call_of_a_parameter_or_pattern_binding_does_not_bind_to_a_free_function() {
+    let names = ["next", "handler", "cb", "op", "item"];
+    let mut util = String::new();
+    let mut iter = String::from("pub struct Iter;\nimpl Iter {\n");
+    for n in names {
+        util += &format!("pub fn {n}() {{}}\n");
+        iter += &format!("    pub fn {n}(&self) {{}}\n");
+    }
+    iter += "}\n";
+    let ext = run(&[
+        ("src/util.rs", util.as_str()),
+        ("src/iter.rs", iter.as_str()),
+        (
+            "src/lib.rs",
+            "fn run_param<F: Fn()>(op: F) { op(); }\n\
+             fn run_iflet(x: Option<u8>) { if let Some(cb) = x { cb(); } }\n\
+             fn run_match(x: Option<u8>) { match x { Some(handler) => handler(), None => {} } }\n\
+             fn run_for(v: Vec<u8>) { for next in v { next(); } }\n\
+             fn run_whilelet(mut v: Vec<u8>) { while let Some(item) = v.pop() { item(); } }\n",
+        ),
+    ]);
+    for caller in [
+        "run_param()",
+        "run_iflet()",
+        "run_match()",
+        "run_for()",
+        "run_whilelet()",
+    ] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+}

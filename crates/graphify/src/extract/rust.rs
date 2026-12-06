@@ -15,6 +15,15 @@ use super::extract::{Def, Result};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
+/// Prefix of the receiver of a call `module::f()`, whose path ends in a module, not a type: the
+/// callee is a free function, never a method. The resolver strips it.
+pub(crate) const RS_MODULE_RECV: &str = "\x00mod:";
+
+/// The receiver of a bare call whose callee name is also bound by a parameter or a pattern of
+/// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
+/// not a free function. The resolver strips it and skips the free-function preference.
+pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
+
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
@@ -51,6 +60,8 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         for pass in 0..3 {
             ex.rust_late(root, pass);
         }
+        // Last: a trait method steps aside for the id of any other node.
+        ex.rust_trait_methods(root);
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
@@ -201,6 +212,29 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
         true
     });
     name
+}
+
+/// The names that a function parameter, a `let`, an `if let`, a `while let`, a `match` arm, a
+/// `for` loop or a closure parameter binds in the function that holds `body`.
+fn rust_locals(body: Option<Node<'_>>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk(body.and_then(|b| b.parent()).or(body), |n| {
+        let pat = match n.kind() {
+            "let_declaration" | "let_condition" | "for_expression" | "parameter" | "match_arm" => {
+                n.child_by_field_name("pattern")
+            }
+            "closure_parameters" => Some(n),
+            _ => None,
+        };
+        walk(pat, |p| {
+            if p.kind() == "identifier" {
+                out.insert(node_text(p, src).into_owned());
+            }
+            true
+        });
+        true
+    });
+    out
 }
 
 /// Go `builder` plus the fields `rust.go` adds to it.
@@ -557,12 +591,54 @@ impl Ex<'_> {
         let outer = std::mem::replace(&mut self.tparams, new);
         if n.kind() != "trait_item" {
             self.rust_type_refs(&id, n.child_by_field_name("body"), "references");
-        } else if let Some(bounds) = n.child_by_field_name("bounds") {
-            for i in 0..bounds.named_child_count() {
-                self.rust_type_refs(&id, bounds.named_child(i), "inherits");
+        } else {
+            if let Some(bounds) = n.child_by_field_name("bounds") {
+                for i in 0..bounds.named_child_count() {
+                    self.rust_type_refs(&id, bounds.named_child(i), "inherits");
+                }
             }
         }
         self.tparams = outer;
+    }
+
+    /// The methods of each trait under `n` (a source_file or a mod's declaration_list), in a
+    /// second walk: a trait method never takes the id of a function or an impl method.
+    fn rust_trait_methods(&mut self, n: Node<'_>) {
+        for i in 0..n.child_count() {
+            let Some(c) = n.child(i) else { continue };
+            match c.kind() {
+                "trait_item" => {
+                    let name = field_text(c, "name", self.src);
+                    let Some(body) = c.child_by_field_name("body") else {
+                        continue;
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let id = self.b.id(&[&name]);
+                    let new = rust_t_params(
+                        c.child_by_field_name("type_parameters"),
+                        &self.tparams,
+                        self.src,
+                    );
+                    let outer = std::mem::replace(&mut self.tparams, new);
+                    for j in 0..body.child_count() {
+                        if let Some(m) = body.child(j)
+                            && matches!(m.kind(), "function_item" | "function_signature_item")
+                        {
+                            self.rust_method(&name, &id, m, true);
+                        }
+                    }
+                    self.tparams = outer;
+                }
+                "mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_trait_methods(body);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Go `rustImpl`: the methods of an `impl Type { ... }` (or `impl Trait for Type`) block,
@@ -590,35 +666,55 @@ impl Ex<'_> {
         };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
-            if m.kind() != "function_item" {
-                continue;
+            if m.kind() == "function_item" {
+                self.rust_method(type_name, &type_id, m, false);
             }
-            let mname = field_text(m, "name", self.src);
-            if mname.is_empty() {
-                continue;
-            }
-            let mid = self.b.id(&[type_name, &mname]);
-            self.b
-                .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
-            self.b.res.edges.push(Edge {
-                source: type_id.clone(),
-                target: mid.clone(),
-                relation: Relation::CONTAINS,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
-            // Register under the bare method name so `x.method()` call sites resolve.
-            self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname.into_owned(),
-                file: self.b.file.clone(),
-                ..Def::default()
-            });
-            self.rust_signature(&mid, m);
-            self.rust_calls(m.child_by_field_name("body"), &mid);
         }
+    }
+
+    /// A method of `type_name`: a node the type contains, a `Def` for `x.method()` call sites,
+    /// the types of its signature and the calls of its body. A trait signature (upstream
+    /// `function_signature_item`) has no body. It is a plain `Def`, not an abstract one: abstract
+    /// would hide it from `Store::method(x)`, the one call that names the trait.
+    fn rust_method(&mut self, type_name: &str, type_id: &str, m: Node<'_>, step_aside: bool) {
+        let mname = field_text(m, "name", self.src);
+        if mname.is_empty() {
+            return;
+        }
+        let mut mid = self.b.id(&[type_name, &mname]);
+        if step_aside {
+            // `trait Shape { fn area }` and `mod a { impl Shape { fn area } }` fold to one id.
+            let base = mid.clone();
+            let mut n = 1;
+            while self.b.seen.contains(&mid) {
+                mid = if n == 1 {
+                    make_id(&[&base, "decl"])
+                } else {
+                    make_id(&[&base, "decl", &n.to_string()])
+                };
+                n += 1;
+            }
+        }
+        self.b
+            .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        // Register under the bare method name so `x.method()` call sites resolve.
+        self.b.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname.into_owned(),
+            file: self.b.file.clone(),
+            ..Def::default()
+        });
+        self.rust_signature(&mid, m);
+        self.rust_calls(m.child_by_field_name("body"), &mid);
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -663,6 +759,7 @@ impl Ex<'_> {
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_rust");
+        let locals = rust_locals(body, src);
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -670,10 +767,24 @@ impl Ex<'_> {
                         return true;
                     };
                     match f.kind() {
-                        "identifier" => self.b.call(caller_id, &node_text(f, src), line(c)),
+                        "identifier" => {
+                            let name = node_text(f, src);
+                            if locals.contains(&*name) {
+                                self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                            } else {
+                                self.b.call(caller_id, &name, line(c));
+                            }
+                        }
                         "scoped_identifier" => {
                             if let Some(name) = f.child_by_field_name("name") {
-                                let recv = recv_text(Some(f), Some(name), src);
+                                let mut recv = recv_text(Some(f), Some(name), src);
+                                // `task::f()`, `crate::task::f()`: the path ends in a module.
+                                if recv.rsplit("::").next().is_some_and(|l| {
+                                    l.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                                }) && !matches!(recv.as_str(), "self" | "super" | "crate")
+                                {
+                                    recv = format!("{RS_MODULE_RECV}{recv}");
+                                }
                                 self.b
                                     .call_recv(caller_id, &node_text(name, src), &recv, line(c));
                             }
@@ -698,7 +809,9 @@ impl Ex<'_> {
                             None => return true,
                         }
                     }
-                    self.b.call(caller_id, &node_text(m, src), line(c));
+                    // A macro is no free function: the resolver skips the preference.
+                    self.b
+                        .call_recv(caller_id, &node_text(m, src), RS_LOCAL_RECV, line(c));
                 }
                 _ => {}
             }
