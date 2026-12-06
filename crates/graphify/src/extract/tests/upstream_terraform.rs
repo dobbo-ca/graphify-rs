@@ -450,10 +450,8 @@ fn test_terraform_name_value_pair_secret_is_redacted() {
     assert_no_secret(&r, &["hunter2", "in-a-map", "parameter/api"]);
 }
 
-// Two `provider "aws" {...}` blocks distinguished only by `alias` collapse onto one node, and the
-// second block's attributes replace the first's.
-// pins Go v0.12.0 (one node `provider.aws`, holding the last block's attributes); upstream
-// 0.9.107 emits `provider.aws.west` and `provider.aws.east`, each with its own region -> P3 B07
+// Two `provider "aws" {...}` blocks distinguished by `alias` are two nodes, each with its own
+// attributes. Go v0.12.0 collapsed them onto `provider.aws` (D-043).
 #[test]
 fn test_aliased_providers_of_the_same_type_get_distinct_nodes() {
     let body = r#"provider "aws" {
@@ -468,16 +466,15 @@ provider "aws" {
 "#;
     let r = extract("main.tf", body);
     let labels = labels(&r);
-    assert!(labels.contains("provider.aws"));
-    assert!(!labels.contains("provider.aws.west"));
-    assert!(!labels.contains("provider.aws.east"));
-    let providers: Vec<&Node> = r
-        .nodes
-        .iter()
-        .filter(|n| n.label == "provider.aws")
-        .collect();
-    assert_eq!(providers.len(), 1);
-    assert_eq!(get(&providers[0].attributes, "region"), "us-east-1");
+    assert!(!labels.contains("provider.aws"));
+    assert_eq!(
+        get(&node(&r, "provider.aws.west").attributes, "region"),
+        "us-west-1"
+    );
+    assert_eq!(
+        get(&node(&r, "provider.aws.east").attributes, "region"),
+        "us-east-1"
+    );
 }
 
 // The common case, a single provider block for a type with no `alias`.
@@ -492,37 +489,48 @@ fn test_unaliased_provider_keeps_its_plain_id() {
     assert!(!labels.contains("provider.aws.None"));
 }
 
-// `provider = aws.west` in a resource reads as a resource reference `aws.west`.
-// pins Go v0.12.0 (a `references` edge from aws_instance.web to the id of `aws.west`, a node that
-// is never minted, and none to `provider.aws`); upstream 0.9.107 emits an edge to
-// `provider.aws.west` and no dangling target -> P3 B07
+// `provider = aws.west` in a resource is a `references` edge to `provider.aws.west`, and
+// `provider = aws` one to `provider.aws`. Go v0.12.0 minted a dangling `aws.west` id (D-043).
 #[test]
 fn test_provider_reference_resolves_to_its_aliased_block() {
     let body = r#"provider "aws" {
-  alias  = "west"
-  region = "us-west-1"
+  region = "us-east-1"
 }
 
-resource "aws_instance" "web" {
+provider "aws" {
+  alias  = "west"
+  region = "us-west-2"
+}
+
+resource "aws_s3_bucket" "b" {
   provider = aws.west
+  bucket   = "x"
+}
+
+data "aws_ami" "a" {
+  provider = aws
+}
+
+locals {
+  provider = "foo"
 }
 "#;
     let r = extract("main.tf", body);
+    assert_eq!(node(&r, "provider.aws").source_location, "L1");
+    assert_eq!(node(&r, "provider.aws.west").source_location, "L5");
     let refs = rel_pairs(&r, "references");
-    assert!(!has_pair(&refs, "aws_instance.web", "provider.aws"));
-    assert!(!has_pair(&refs, "aws_instance.web", "provider.aws.west"));
+    assert!(has_pair(&refs, "aws_s3_bucket.b", "provider.aws.west"));
+    assert!(!has_pair(&refs, "aws_s3_bucket.b", "provider.aws"));
+    assert!(has_pair(&refs, "data.aws_ami.a", "provider.aws"));
+    assert_eq!(refs.len(), 2, "refs: {refs:?}");
     let ids: BTreeSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
-    let targets: BTreeSet<&str> = r
-        .edges
-        .iter()
-        .filter(|e| e.relation == Relation::REFERENCES)
-        .map(|e| e.target.as_str())
-        .collect();
-    assert_eq!(targets.len(), 1, "targets: {targets:?}");
     assert!(
-        !targets.is_subset(&ids),
-        "the target of `provider = aws.west` should be a dangling id"
+        r.edges
+            .iter()
+            .filter(|e| e.relation == Relation::REFERENCES)
+            .all(|e| ids.contains(e.target.as_str()))
     );
+    assert!(labels(&r).contains("local.provider"));
 }
 
 // A local variable that happens to be NAMED `provider` is a local definition, not a provider

@@ -80,20 +80,31 @@ impl Tf<'_> {
     }
 
     /// Go `refsFrom`: an edge from `src_id` to every address interpolated within `node`.
-    fn refs_from(&mut self, src_id: &str, node: Option<Node<'_>>) {
+    fn refs_from(&mut self, src_id: &str, node: Option<Node<'_>>, in_block: bool) {
         let src = self.src;
         let scope = &self.scope;
         let rel_f = self.rel_f;
         let edges = &mut self.res.edges;
         let var_kinds = mask(&TF_VAR_KINDS);
         walk_kinds(node, mask(&TF_ATTR_KINDS), |c| {
-            let rel2 = match &*tf_child(c, "identifier", src) {
+            let key = tf_child(c, "identifier", src);
+            // D-043: `provider = aws.west` in a resource/data/module block names a provider node.
+            let is_provider = in_block && key == "provider";
+            let rel2 = match &*key {
                 "depends_on" => Relation::DEPENDS_ON,
                 "context" => model::rel("inherits_context"),
                 _ => Relation::REFERENCES,
             };
             walk_kinds(Some(c), var_kinds, |v| {
-                let addr = tf_ref_address(v, src);
+                let mut addr = tf_ref_address(v, src);
+                if is_provider {
+                    if addr.is_empty() {
+                        addr = first_ident(v, src).into_owned();
+                    }
+                    if !addr.is_empty() {
+                        addr = format!("provider.{addr}");
+                    }
+                }
                 if !addr.is_empty() {
                     let tgt = make_id(&[scope, &addr]);
                     if tgt != src_id {
@@ -162,12 +173,12 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 "resource" if labels.len() >= 2 => {
                     let a = format!("{}.{}", labels[0], labels[1]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody);
+                    t.refs_from(&owner, bbody, true);
                 }
                 "data" if labels.len() >= 2 => {
                     let a = format!("data.{}.{}", labels[0], labels[1]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody);
+                    t.refs_from(&owner, bbody, true);
                 }
                 "module" if !labels.is_empty() => {
                     let addr = format!("module.{}", labels[0]);
@@ -182,7 +193,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     }
                     let id = t.def_node(&addr, &label, loc, &computed);
                     owner = id.clone();
-                    t.refs_from(&id, bbody);
+                    t.refs_from(&id, bbody, true);
                     if !s.is_empty() {
                         t.res.mod_refs.push(ModRef {
                             from_id: id.clone(),
@@ -216,10 +227,16 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 "output" if !labels.is_empty() => {
                     let a = format!("output.{}", labels[0]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody);
+                    t.refs_from(&owner, bbody, false);
                 }
                 "provider" if !labels.is_empty() => {
-                    let a = format!("provider.{}", labels[0]);
+                    // D-043: an aliased provider is its own node, `provider.<name>.<alias>`.
+                    let alias = tf_attr_string(bbody, "alias", src);
+                    let a = if alias.is_empty() {
+                        format!("provider.{}", labels[0])
+                    } else {
+                        format!("provider.{}.{alias}", labels[0])
+                    };
                     owner = t.def(&a, &a, loc);
                 }
                 "locals" => {
@@ -239,7 +256,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         }
                         let k = format!("local.{key}");
                         let id = t.def(&k, &k, line(a));
-                        t.refs_from(&id, Some(a));
+                        t.refs_from(&id, Some(a), false);
                     }
                 }
                 _ => {}
