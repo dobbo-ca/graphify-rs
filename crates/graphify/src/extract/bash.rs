@@ -113,7 +113,8 @@ fn bash_command(
     }
     if name == "source" || name == "." {
         let spec = first_arg(n, src);
-        if !spec.is_empty() {
+        // D-107: a spec that leaves the scan root is dropped, not bound.
+        if !spec.is_empty() && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
         }
         return;
@@ -169,8 +170,28 @@ fn script_invocation_target(b: &Builder, n: Node<'_>, cmd_name: &str, src: &[u8]
     if gostd::path::ext(&raw).is_empty() {
         return String::new();
     }
+    // An absolute script path would be joined onto the script's own directory: no edge.
+    if raw.starts_with('/') || leaves_root(&b.file, &raw) {
+        return String::new();
+    }
     let dir = gostd::path::dir(&b.file);
     make_id(&[&gostd::path::join(&[&dir, &raw])])
+}
+
+/// D-107 (GHSA-g6c9-j4vm-mwq4): whether `spec`, taken relative to `file`'s directory, can name a
+/// file outside the scan root: a UNC or backslash-rooted path, a drive path, or a `..` chain that
+/// climbs above the root. Such a target is never bound to a corpus file. A single leading `/`
+/// is left to the caller (`source /etc/profile` stays an external include).
+fn leaves_root(file: &str, spec: &str) -> bool {
+    let b = spec.as_bytes();
+    if spec.starts_with(['\\'])
+        || spec.starts_with("//")
+        || (b.len() >= 3 && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+    {
+        return true;
+    }
+    let joined = gostd::path::join(&[&gostd::path::dir(file), spec]);
+    joined == ".." || joined.starts_with("../")
 }
 
 /// Go `bashScriptRunners`: the interpreters whose first non-flag argument names an invoked
