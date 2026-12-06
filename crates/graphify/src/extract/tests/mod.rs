@@ -19,6 +19,7 @@ mod idsalt;
 mod inherits;
 mod js_default_object;
 mod js_dynamic_import;
+mod js_module_binding;
 mod js_new_receivers;
 mod json;
 mod kinds;

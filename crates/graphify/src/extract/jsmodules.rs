@@ -45,6 +45,8 @@ pub(crate) struct JsMods<'a> {
     by_file: Option<HashMap<String, usize>>,
     /// File -> its exports of imported names, no `names`.
     exp: HashMap<String, Vec<Imp>>,
+    /// Ids of the value defs (consts) of the JS/TS files: no call target.
+    values: HashSet<String>,
     memo: HashMap<[String; 2], String>,
 }
 
@@ -66,12 +68,15 @@ impl<'a> JsMods<'a> {
             reex: HashMap::new(),
             by_file: None,
             exp: HashMap::new(),
+            values: HashSet::new(),
             memo: HashMap::new(),
         };
         for r in results {
             if !js_like(&r.file) {
                 continue;
             }
+            m.values
+                .extend(r.defs.iter().filter(|d| d.value).map(|d| d.id.clone()));
             if !r.default.is_empty() {
                 m.defaults.insert(r.file.clone(), r.default.clone());
             }
@@ -289,6 +294,37 @@ impl<'a> JsMods<'a> {
             }
         }
         out
+    }
+
+    /// graphify-rs-0gc.2: maps each local name `r` binds to a whole module (`import * as ns`,
+    /// `const m = require('./m')`) to the file it names.
+    pub(crate) fn modules(&mut self, r: &Result) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for im in r.imps.iter().filter(|im| !im.export) {
+            let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("* as ")) else {
+                continue;
+            };
+            let t = self.targets(im);
+            if let Some(f) = t.first() {
+                out.insert(local.to_string(), f.clone());
+            }
+        }
+        out
+    }
+
+    /// graphify-rs-0gc.2: whether `id` is a value def (a const) of a JS/TS file.
+    pub(crate) fn is_value(&self, id: &str) -> bool {
+        self.values.contains(id)
+    }
+
+    /// graphify-rs-0gc.2: [`def`](Self::def) for a call: "" when the definition is a value (a
+    /// const), which no call binds. A class stays callable.
+    pub(crate) fn callable(&mut self, file: &str, name: &str) -> String {
+        let id = self.def(file, name);
+        if self.values.contains(&id) {
+            return String::new();
+        }
+        id
     }
 
     /// Go `bound`: maps the local names `r`'s named imports bind to their definitions.

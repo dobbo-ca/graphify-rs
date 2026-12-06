@@ -1155,6 +1155,8 @@ impl Binder<'_, '_> {
             let named: OnceCell<HashSet<String>> = OnceCell::new();
             // graphify-rs-0gc.41: `import m from './obj'; m.foo()` with `export default { foo() {} }`.
             let default_objs: OnceCell<HashMap<String, HashMap<String, String>>> = OnceCell::new();
+            // graphify-rs-0gc.2: `ns.f()` through `import * as ns` or `const ns = require('./m')`.
+            let modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| {
@@ -1333,6 +1335,36 @@ impl Binder<'_, '_> {
                         tgt.clone_from(&hits[0]);
                     }
                 }
+                // graphify-rs-0gc.2: a receiver that is a whole module binds to a callable
+                // definition the module exports; failing that, only to a non-value of its file.
+                let mod_file: Option<&String> = (langfamily::of(&r.file) == "jsts"
+                    && !c.recv.is_empty())
+                .then(|| {
+                    modules
+                        .get_or_init(|| {
+                            let mut jm = self
+                                .jm
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            jm.modules(r)
+                        })
+                        .get(&c.recv)
+                })
+                .flatten();
+                let mut from_mod = false;
+                if tgt.is_empty()
+                    && let Some(file) = mod_file
+                {
+                    let mut jm = self
+                        .jm
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tgt = jm.callable(file, &c.callee);
+                    from_mod = !tgt.is_empty();
+                    if from_mod {
+                        conf = Confidence::EXTRACTED;
+                    }
+                }
                 if !tgt.is_empty() {
                 } else if !c.recv.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
                     (tgt, conf) = self
@@ -1461,9 +1493,15 @@ impl Binder<'_, '_> {
                         };
                         // A field call (`h.q.Get()`) keeps to the scope of the field's type.
                         let in_scope = |id: &str| scope.has(text(id_file, id), self.go_pkg_of);
+                        // A JS/TS receiver binds by what contains the definition, a path token
+                        // only through a module the receiver names.
+                        let js_caller = langfamily::of(&r.file) == "jsts" && mod_file.is_none();
                         let ok = |id: &str| {
-                            qual_has(self.quals, id, q)
-                                && in_scope(id)
+                            (if js_caller {
+                                self.quals.get(id).is_some_and(|s| s.has_own(q))
+                            } else {
+                                qual_has(self.quals, id, q)
+                            }) && in_scope(id)
                                 && self.abs_go.get(id).is_none_or(|o| {
                                     o == q
                                         && go_typed.is_some_and(|p| {
@@ -1488,7 +1526,11 @@ impl Binder<'_, '_> {
                         here = Cow::Owned(keep(&here, |id| !q.is_empty() && ok(id)));
                         // all depends on the callee alone and can run to thousands of ids, so
                         // the filtered list is kept per qualifier and scope.
-                        let key = format!("{}\x00{q}\x00{go_typed:?}\x00{}", c.callee, scope.key());
+                        let key = format!(
+                            "{}\x00{q}\x00{go_typed:?}\x00{}\x00{js_caller}",
+                            c.callee,
+                            scope.key()
+                        );
                         all = Cow::Borrowed(
                             kept.entry(key)
                                 .or_insert_with(|| {
@@ -1524,6 +1566,19 @@ impl Binder<'_, '_> {
                     } else if tgt.is_empty() {
                         tgt = disambiguate(&all, &r.file, id_file, &imported);
                     }
+                }
+                // Through a module, not to a value and not to another file's definition.
+                if let Some(file) = mod_file
+                    && !from_mod
+                    && !tgt.is_empty()
+                    && (text(id_file, &tgt) != file.as_str()
+                        || self
+                            .jm
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_value(&tgt))
+                {
+                    tgt.clear();
                 }
                 // Never bind a call to a definition in a different language family.
                 let component_alias = langfamily::component(&r.file)
@@ -1997,6 +2052,12 @@ struct QualSet {
 impl QualSet {
     fn has(&self, q: &str) -> bool {
         self.path.as_ref().is_some_and(|p| p.contains(q)) || contains(&self.own, q)
+    }
+
+    /// graphify-rs-0gc.2: `has` without the path tokens: a JS/TS receiver named like a file or
+    /// a directory (`app.get()` next to `app/routes.js`) says nothing about it.
+    fn has_own(&self, q: &str) -> bool {
+        contains(&self.own, q)
     }
 }
 
