@@ -290,3 +290,55 @@ fn a_class_repeated_in_both_branches_of_an_if_defines_each_field_once() {
         "{edges:?}"
     );
 }
+
+// graphify-rs-0td.39: in-class declarations without a body are method nodes.
+#[test]
+fn in_class_method_declarations_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "store.h",
+        "class Store {\npublic:\n  virtual Row fetchRows() = 0;\n  virtual ~Store();\n  void put(int k);\n  static int make();\n  int value;\n};\nvoid use(Store* s) { s->fetchRows(); }\n",
+    )]);
+    for m in [
+        "Store.fetchRows()",
+        "Store.put()",
+        "Store.make()",
+        "Store.~Store()",
+    ] {
+        assert!(nodes.contains(m), "missing {m}: {nodes:?}");
+        assert!(
+            has(&edges, "Store", "contains", m),
+            "no contains for {m}: {edges:?}"
+        );
+    }
+    assert!(!nodes.contains("value()"), "{nodes:?}");
+}
+
+// Members of nested types are nodes under the nested type, contained by the outer type.
+#[test]
+fn nested_type_members_are_nodes() {
+    let (nodes, edges) = graph(&[(
+        "o.h",
+        "class Outer {\n  struct Inner {\n    void go() {}\n    void stop();\n    int f;\n  };\n  Inner in_;\n};\n",
+    )]);
+    assert!(nodes.contains("Inner"), "{nodes:?}");
+    assert!(has(&edges, "Outer", "contains", "Inner"), "{edges:?}");
+    assert!(has(&edges, "Inner", "contains", "Inner.go()"), "{edges:?}");
+    assert!(
+        has(&edges, "Inner", "contains", "Inner.stop()"),
+        "{edges:?}"
+    );
+    assert!(has(&edges, "Inner", "defines", "f"), "{edges:?}");
+}
+
+// An out-of-line definition has its class as container, the class living in a header.
+#[test]
+fn out_of_line_method_has_class_container() {
+    let (_, edges) = graph(&[
+        ("s.h", "class Service {\npublic:\n  void run();\n};\n"),
+        ("s.cpp", "#include \"s.h\"\nvoid Service::run() {}\n"),
+    ]);
+    assert!(
+        has(&edges, "Service", "contains", "Service.run()"),
+        "{edges:?}"
+    );
+}

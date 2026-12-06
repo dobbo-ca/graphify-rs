@@ -349,6 +349,7 @@ impl Cpp {
                 self.cpp_type_refs(type_id, m.child_by_field_name("type"), src, line(m));
             }
             if m.kind() == "field_declaration" {
+                self.cpp_nested_type(m, type_id, src);
                 self.cpp_fields(m, type_id, name, src);
             }
             // `template <class T> static T v;` is a variable template member.
@@ -360,6 +361,10 @@ impl Cpp {
                         self.cpp_fields(c, type_id, name, src);
                     }
                 }
+            }
+            // A destructor or constructor declaration (`virtual ~T();`) is a `declaration`.
+            if matches!(m.kind(), "field_declaration" | "declaration") {
+                self.cpp_method_decls(m, type_id, name, src);
             }
             if m.kind() != "function_definition" {
                 continue;
@@ -388,6 +393,74 @@ impl Cpp {
             });
             self.cpp_signature(&mid, m, src);
             self.cpp_calls(m.child_by_field_name("body"), &mid, src);
+        }
+    }
+
+    /// A class, struct, union or enum written in a class body (`struct Inner {...};`): its own
+    /// type node, contained by the enclosing type. Upstream `engine.py:11663-11689`.
+    fn cpp_nested_type(&mut self, m: Node<'_>, outer_id: &str, src: &[u8]) {
+        let Some(spec) = m.child_by_field_name("type") else {
+            return;
+        };
+        if !matches!(
+            spec.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+        ) || spec.child_by_field_name("body").is_none()
+        {
+            return;
+        }
+        let iname = cpp_name_text(spec.child_by_field_name("name"), src);
+        if iname.is_empty() {
+            return;
+        }
+        self.cpp_type(spec, src);
+        let inner_id = self.b.id(&[&iname]);
+        self.b.res.edges.push(Edge {
+            source: outer_id.to_string(),
+            target: inner_id,
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(spec),
+            ..Edge::default()
+        });
+    }
+
+    /// A method declared without a body (`void put(int);`, `virtual Row f() = 0;`): a node, a
+    /// `contains` edge from the class, and a bodiless definition for resolution. Upstream
+    /// `engine.py:11699-11721`.
+    fn cpp_method_decls(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
+        for i in 0..m.child_count() {
+            let Some(d) = m.child(i) else { continue };
+            if m.field_name_for_child(i) != Some("declarator") || !cpp_is_method_decl(Some(d)) {
+                continue;
+            }
+            let (_, mname) = cpp_declarator_name(Some(d), src);
+            if mname.is_empty() {
+                continue;
+            }
+            let mid = self.b.id(&[owner, &mname]);
+            if self.b.seen.contains(&mid) {
+                continue;
+            }
+            self.b
+                .add_node(&mid, &format!("{owner}.{mname}()"), line(d));
+            self.b.res.edges.push(Edge {
+                source: type_id.to_string(),
+                target: mid.clone(),
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(d),
+                ..Edge::default()
+            });
+            self.b.res.defs.push(Def {
+                id: mid,
+                name: mname,
+                file: self.b.file.clone(),
+                is_abstract: true,
+                ..Def::default()
+            });
         }
     }
 
