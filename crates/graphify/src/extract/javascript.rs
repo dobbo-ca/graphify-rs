@@ -819,6 +819,61 @@ impl Js {
         for (bd, id) in scans {
             self.js_member_scan(bd, &class_id, &name, &id, src);
         }
+        // After the methods, so a method keeps an id it shares with a field.
+        self.js_field_nodes(&class_id, &name, body, src);
+    }
+
+    /// A node `Class.field` with a `defines` edge from the class for each data field and each
+    /// constructor parameter property (beyond upstream; as the C++ members of a9n.16). A field
+    /// with a function value is a method already; no Def, so no call binds to a field.
+    fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
+        let mut names: Vec<(String, Node<'_>)> = Vec::new();
+        for i in 0..body.named_child_count() {
+            let Some(m) = body.named_child(i) else {
+                continue;
+            };
+            match m.kind() {
+                "public_field_definition" | "field_definition"
+                    if !m.child_by_field_name("value").is_some_and(js_func_value) =>
+                {
+                    names.push((field_text(m, "name", src), m));
+                }
+                "method_definition" if field_text(m, "name", src) == "constructor" => {
+                    let Some(ps) = m.child_by_field_name("parameters") else {
+                        continue;
+                    };
+                    for j in 0..ps.named_child_count() {
+                        let Some(p) = ps.named_child(j) else { continue };
+                        if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
+                            && (child_by_kind(p, "accessibility_modifier").is_some()
+                                || child_by_kind(p, "readonly").is_some())
+                        {
+                            names.push((field_text(p, "pattern", src), p));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (fname, m) in names {
+            if degenerate_name(&fname) {
+                continue;
+            }
+            let fid = self.b.id(&[class, &fname]);
+            if self.b.seen.contains(&fid) {
+                continue;
+            }
+            self.b.add_node(&fid, &format!("{class}.{fname}"), line(m));
+            self.b.res.edges.push(Edge {
+                source: class_id.to_string(),
+                target: fid,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(m),
+                ..Edge::default()
+            });
+        }
     }
 
     /// Go `jsSignature`: records the types the parameters and the return type of the method
