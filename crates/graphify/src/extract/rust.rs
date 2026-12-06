@@ -298,6 +298,28 @@ fn crate_imports(
     }
 }
 
+/// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` binds `name`.
+/// Where the name comes from is then not known here, so the call keeps the candidates of main.
+fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut up = n.parent();
+    while let Some(a) = up {
+        if matches!(a.kind(), "block" | "declaration_list") {
+            let hit = (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
+                let mut names = HashSet::new();
+                if s.kind() == "use_declaration" {
+                    use_names(s.child_by_field_name("argument"), src, &mut names);
+                }
+                names.contains(name)
+            });
+            if hit {
+                return true;
+            }
+        }
+        up = a.parent();
+    }
+    false
+}
+
 /// Whether `n` sits inside a `mod` with a body.
 fn in_inline_mod(n: Node<'_>) -> bool {
     let mut up = n.parent();
@@ -970,7 +992,10 @@ impl Ex<'_> {
                             // is the item of the module that the path names, or no item.
                             // A `use` of the file does not reach into an inline module.
                             let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
-                            if rust_bound(c, &name, src) || imp.is_some_and(String::is_empty) {
+                            if rust_bound(c, &name, src)
+                                || use_in_scope(c, &name, src)
+                                || imp.is_some_and(String::is_empty)
+                            {
                                 self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
                             } else if let Some(path) = imp {
                                 let recv = format!("{RS_USED_RECV}{path}");

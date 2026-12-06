@@ -2860,3 +2860,47 @@ fn test_rust_bare_call_binds_to_no_free_function_the_caller_cannot_name() {
     }
     assert!(!calls_to(&ext, "t_nested()", "src_rt_rs_"), "t_nested");
 }
+
+#[test]
+fn test_rust_use_in_a_function_or_inline_module_keeps_the_candidates_of_main() {
+    let ext = run(&[
+        ("src/lib.rs", "mod g;\nmod h;\nmod sp;\nmod rtx;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/g.rs",
+            "pub struct K;\nimpl K {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn c_body_use() { use crate::h::w; w() }\n\
+             mod inner {\n    use crate::h::w;\n    pub fn c_mod_use() { w() }\n}\n",
+        ),
+        (
+            "src/sp.rs",
+            "pub struct Pool;\nimpl Pool {\n    pub fn spawn(&self) {}\n}\nfn spawn() {}\n\
+             mod group_a {\n    use std::thread::spawn;\n    fn c_std_in_mod() { spawn(|| {}); }\n}\n",
+        ),
+        (
+            "src/rtx.rs",
+            "pub struct Rt;\nimpl Rt {\n    pub fn block_on(&self) {}\n}\npub fn block_on() {}\n\
+             mod loom_tests {\n    use loom::future::block_on;\n    fn t_loom_own() { block_on() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c_body_use()", "src_h_rs_"), "c_body_use");
+    assert!(calls_to(&ext, "c_mod_use()", "src_h_rs_"), "c_mod_use");
+    assert_eq!(out_calls(&ext, "c_std_in_mod()"), 0, "c_std_in_mod");
+    assert_eq!(out_calls(&ext, "t_loom_own()"), 0, "t_loom_own");
+}
+
+#[test]
+fn test_rust_nested_fn_is_a_local_binding_of_its_block() {
+    let ext = run(&[(
+        "src/n.rs",
+        "pub fn tick() {}\npub struct S;\nimpl S {\n    fn tick(&self) {}\n}\n\
+         pub fn n_shadow_after() { fn tick() {} tick(); }\n\
+         pub fn n_shadow_before() { tick(); fn tick() {} }\n\
+         pub fn n_closure() { let c = || { fn tick() {} tick() }; c(); }\n\
+         pub fn n_inner_blk() { { fn tick() {} tick(); } tick(); }\n",
+    )]);
+    for caller in ["n_shadow_after()", "n_shadow_before()", "n_closure()"] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+    assert!(calls_to(&ext, "n_inner_blk()", "src_n_rs_"), "n_inner_blk");
+}
