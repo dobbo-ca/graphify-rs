@@ -78,6 +78,31 @@ impl Builder {
         });
     }
 
+    /// The id of a member node (a field, const, var or interface method): `id`, or `id` with
+    /// `kind` added when another node of the file already owns it (`make_id` casefolds, so
+    /// a field `name` and a method `Name()` share an id). `None` when both are taken.
+    pub(crate) fn member_id(&self, id: String, kind: &str) -> Option<String> {
+        // The resolver makes the stub of a referenced type that no node of the file defines as
+        // `make_id(file, name)` (`make_id(file, "pkg.name")` when qualified); a node with that
+        // id would take the stub's place and drop the references to it.
+        let taken = |i: &str| {
+            self.seen.contains(i)
+                || self.res.type_refs.iter().any(|t| {
+                    let label = if t.qual.is_empty() {
+                        t.name.clone()
+                    } else {
+                        format!("{}.{}", t.qual, t.name)
+                    };
+                    make_id(&[&t.file, &label]) == i
+                })
+        };
+        if !taken(&id) {
+            return Some(id);
+        }
+        let alt = make_id(&[&id, kind]);
+        (!taken(&alt)).then_some(alt)
+    }
+
     /// Go `id`: `make_id(stem, parts...)`, inside a JS namespace `make_id(stem, "ns", ns...,
     /// parts...)`. A name that is all punctuation must not take the file's id: it becomes
     /// `id("blank")`.

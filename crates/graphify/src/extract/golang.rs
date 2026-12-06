@@ -76,6 +76,15 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 _ => {}
             }
         }
+        // Value nodes come after every function, method and type of the file, so that they
+        // step aside for a node that owns their id.
+        for i in 0..root.child_count() {
+            if let Some(n) = root.child(i)
+                && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
+            {
+                b.go_values(n, src, &pkgs);
+            }
+        }
         b.res
     })
 }
@@ -200,6 +209,48 @@ impl Builder {
                 _ => {}
             }
         }
+    }
+
+    /// A node for each name a package-level `const` or `var` declares, contained by the file,
+    /// with a `references` edge to its declared type. No `Def`: no call binds to one.
+    fn go_values(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
+        let no_skip = HashSet::new();
+        walk(Some(n), |s| {
+            if s.kind() != "const_spec" && s.kind() != "var_spec" {
+                return true;
+            }
+            for k in 0..s.named_child_count() {
+                let Some(v) = s.named_child(k) else { continue };
+                if v.kind() != "identifier" {
+                    continue;
+                }
+                let name = node_text(v, src).into_owned();
+                if name == "_" {
+                    continue;
+                }
+                // A function `maxGridBits` for a const `MaxGridBits` (casefolded ids), a type or
+                // an earlier value owns the id first; then the value steps aside.
+                let kind = if s.kind() == "const_spec" {
+                    "const"
+                } else {
+                    "var"
+                };
+                let Some(id) = self.member_id(self.id(&[&name]), kind) else {
+                    continue;
+                };
+                self.add_node(&id, &name, line(v));
+                self.contains(&id, line(v));
+                self.go_refs(
+                    &id,
+                    s.child_by_field_name("type"),
+                    &no_skip,
+                    src,
+                    line(s),
+                    pkgs,
+                );
+            }
+            false
+        });
     }
 
     /// Go `goTypeArgs` records the types in the type arguments under n.
