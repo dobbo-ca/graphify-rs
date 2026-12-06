@@ -105,10 +105,16 @@ impl Builder {
     fn verilog_method(&mut self, cm: Node<'_>, type_name: &str, class_id: &str, src: &[u8]) {
         for k in 0..cm.child_count() {
             let Some(sub) = cm.child(k) else { continue };
-            if sub.kind() != "function_declaration" && sub.kind() != "task_declaration" {
+            let ctor = sub.kind() == "class_constructor_declaration";
+            if !ctor && sub.kind() != "function_declaration" && sub.kind() != "task_declaration" {
                 continue;
             }
-            let mname = subroutine_name(sub, src);
+            // D-113: a constructor has no function_identifier; its name is `new`.
+            let mname = if ctor {
+                "new".to_string()
+            } else {
+                subroutine_name(sub, src)
+            };
             if mname.is_empty() {
                 continue;
             }
@@ -173,7 +179,7 @@ impl Builder {
                 match c.kind() {
                     "tf_call" => {
                         let name = first_child_ident(c, src);
-                        if !name.is_empty() {
+                        if !name.is_empty() && name != "new" {
                             self.call(caller_id, &name, line(c));
                         }
                     }
@@ -181,7 +187,10 @@ impl Builder {
                         if let Some(mb) = child_of_kind(c, "method_call_body")
                             && let Some(mi) = child_of_kind(mb, "method_identifier")
                         {
-                            self.call(caller_id, &first_simple_ident(Some(mi), src), line(c));
+                            let name = first_simple_ident(Some(mi), src);
+                            if name != "new" {
+                                self.call(caller_id, &name, line(c));
+                            }
                         }
                     }
                     _ => {}
