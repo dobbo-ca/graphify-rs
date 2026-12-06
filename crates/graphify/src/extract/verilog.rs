@@ -179,7 +179,7 @@ impl Builder {
                 match c.kind() {
                     "tf_call" => {
                         let name = first_child_ident(c, src);
-                        if !name.is_empty() {
+                        if !name.is_empty() && name != "new" {
                             self.call(caller_id, &name, line(c));
                         }
                     }
@@ -187,7 +187,10 @@ impl Builder {
                         if let Some(mb) = child_of_kind(c, "method_call_body")
                             && let Some(mi) = child_of_kind(mb, "method_identifier")
                         {
-                            self.call(caller_id, &first_simple_ident(Some(mi), src), line(c));
+                            let name = first_simple_ident(Some(mi), src);
+                            if name != "new" {
+                                self.call(caller_id, &name, line(c));
+                            }
                         }
                     }
                     _ => {}

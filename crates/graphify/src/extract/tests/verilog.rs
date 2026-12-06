@@ -123,3 +123,16 @@ fn test_verilog_class_constructor_new_d113() {
         "constructor named after a port type"
     );
 }
+
+/// D-113: `c = new();` constructs a class; it must not bind to a `Pkt.new()` constructor.
+#[test]
+fn test_verilog_new_call_not_a_call_edge_d113() {
+    kinds::register_kinds();
+    let src = b"class Cfg;\nendclass\nclass Pkt;\n  function new(Cfg c);\n  endfunction\n  task send(Cfg c);\n    c = new();\n  endtask\nendclass\n";
+    let res = super::extract_verilog("p.sv", src).expect("parse budget");
+    assert!(
+        !res.call_text.iter().any(|t| t == "new"),
+        "constructor call recorded as a call: {:?}",
+        res.call_text
+    );
+}
