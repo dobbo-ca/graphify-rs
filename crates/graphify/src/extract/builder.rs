@@ -78,6 +78,17 @@ impl Builder {
         });
     }
 
+    /// The id of a member node (a field, const, var or interface method): `id`, or `id` with
+    /// `kind` added when another node of the file already owns it (`make_id` casefolds, so
+    /// a field `name` and a method `Name()` share an id). `None` when both are taken.
+    pub(crate) fn member_id(&self, id: String, kind: &str) -> Option<String> {
+        if !self.seen.contains(&id) {
+            return Some(id);
+        }
+        let alt = make_id(&[&id, kind]);
+        (!self.seen.contains(&alt)).then_some(alt)
+    }
+
     /// Go `id`: `make_id(stem, parts...)`, inside a JS namespace `make_id(stem, "ns", ns...,
     /// parts...)`. A name that is all punctuation must not take the file's id: it becomes
     /// `id("blank")`.

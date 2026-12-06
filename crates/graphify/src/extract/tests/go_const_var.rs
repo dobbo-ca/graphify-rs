@@ -53,3 +53,79 @@ func f() {\n\tconst local = 1\n\tvar lv int\n}\n",
         r.type_refs
     );
 }
+
+fn nodes(src: &str) -> (Vec<(String, String)>, crate::extract::Result) {
+    crate::extract::kinds::register_kinds();
+    let r = file_from_bytes("p/c.go", src.as_bytes());
+    (
+        r.nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.label.clone()))
+            .collect(),
+        r,
+    )
+}
+
+#[test]
+fn a_value_steps_aside_for_a_function_of_the_same_casefolded_name() {
+    // security.go: `const MaxGraphFileBytes` and `func maxGraphFileBytes()`; `var Budget`, `func budget()`.
+    let (n, r) = nodes(
+        "package p\nconst MaxGraphFileBytes = 1\nfunc maxGraphFileBytes() int { return 1 }\nvar Budget = budget()\nfunc budget() int { return 2 }\nvar debug = 1\nfunc Debug() {}\nfunc other() { Debug() }\n",
+    );
+    let has = |l: &str| n.iter().any(|(_, x)| x == l);
+    assert!(
+        has("maxGraphFileBytes()") && has("MaxGraphFileBytes"),
+        "{n:?}"
+    );
+    assert!(has("budget()") && has("Budget"), "{n:?}");
+    assert!(has("Debug()") && has("debug"), "{n:?}");
+    let mut ids: Vec<&String> = n.iter().map(|(i, _)| i).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), n.len(), "{n:?}");
+    // The function keeps its call: no call is made to a value node (values have no Def).
+    let debug = r.defs.iter().find(|d| d.name == "Debug").unwrap();
+    assert!(
+        r.nodes
+            .iter()
+            .any(|x| x.id == debug.id && x.label == "Debug()")
+    );
+}
+
+#[test]
+fn a_value_steps_aside_for_a_type_and_for_a_method_id() {
+    // `type config` then `var Config`; `var Server_Start` and method `Server.Start()`.
+    let (n, r) = nodes(
+        "package p\nimport \"io\"\ntype config struct{ path string }\nvar Config io.Reader\ntype Server struct{}\nfunc (s *Server) Start() {}\nvar Server_Start = \"s\"\n",
+    );
+    let has = |l: &str| n.iter().any(|(_, x)| x == l);
+    assert!(
+        has("config") && has("Config") && has("Server.Start()") && has("Server_Start"),
+        "{n:?}"
+    );
+    // The type `config` gets no reference to io.Reader from the var.
+    let config = r.nodes.iter().find(|x| x.label == "config").unwrap();
+    assert!(
+        !r.type_refs
+            .iter()
+            .any(|t| t.from_id == config.id && t.name == "Reader"),
+        "{:?}",
+        r.type_refs
+    );
+    let contains_config = r
+        .edges
+        .iter()
+        .filter(|e| e.target == config.id && e.relation.as_str() == "contains")
+        .count();
+    assert_eq!(contains_config, 1, "{:?}", r.edges);
+}
+
+#[test]
+fn two_vars_of_one_casefolded_name_are_both_nodes() {
+    let (n, _) = nodes("package p\nvar B_ = 1\nvar b = 2\n");
+    let labels: Vec<&str> = n.iter().map(|(_, l)| l.as_str()).collect();
+    assert!(
+        labels.contains(&"B_") && labels.contains(&"b"),
+        "{labels:?}"
+    );
+}

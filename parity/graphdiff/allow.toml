@@ -2,6 +2,7 @@
 # Empty: graphify-rs must equal graphify-go v0.12.0 on node and edge sets.
 
 # D-030: a bare Go call binds only to a function of its own package, never to a method.
+
 [[rule]]
 id = "D-030"
 op = "remove"
@@ -19,6 +20,7 @@ source_file = "*.go"
 # D-071: TS enum members are nodes with a case_of edge from the enum (graphify-rs-a9n.12,
 # upstream engine.py:7820-7852). The node rule cannot select by label (graphify-rs-a9n.29), so it
 # allows any added node in these files.
+
 [[rule]]
 id = "D-071"
 op = "add"
@@ -113,6 +115,7 @@ source_file = "*.astro"
 # D-074: TS interface properties and the non-function properties of a type literal bound to a type
 # alias are nodes with a defines edge from the type (graphify-rs-a9n.14; beyond upstream). The node
 # rule cannot select by label (graphify-rs-a9n.29), so it allows any added node in these files.
+
 [[rule]]
 id = "D-074"
 op = "add"
@@ -209,6 +212,7 @@ source_file = "*.astro"
 # nogrammar, so filter.sh drops every .rs file); a rule for a corpus that is not in the run is ignored.
 # Enable a "rust" corpus in the gate to turn these on. The stub rule covers the sourceless nodes of the
 # types a const names (`static X: Mutex<u8>` stubs `Mutex`).
+
 [[rule]]
 id = "D-020"
 op = "add"
@@ -240,6 +244,7 @@ source_file = "*.rs"
 corpus = "rust"
 
 # D-021: Rust enum variants are nodes with a case_of edge from the enum (graphify-rs-a9n.7).
+
 [[rule]]
 id = "D-021"
 op = "add"
@@ -256,6 +261,7 @@ source_file = "*.rs"
 corpus = "rust"
 
 # D-023: Rust named struct and union fields are nodes with a defines edge from the type (graphify-rs-a9n.9).
+
 [[rule]]
 id = "D-023"
 op = "add"
@@ -270,3 +276,29 @@ op = "add"
 kind = "node"
 source_file = "*.rs"
 corpus = "rust"
+
+[[rule]]
+id = "D-034"
+op = "add"
+kind = "node"
+source_file = "*.go"
+
+[[rule]]
+id = "D-034"
+op = "add"
+kind = "node"
+source_file = ""
+
+[[rule]]
+id = "D-034"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "*.go"
+
+[[rule]]
+id = "D-034"
+op = "add"
+kind = "edge"
+relation = "references"
+source_file = "*.go"

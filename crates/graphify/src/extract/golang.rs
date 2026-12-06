@@ -73,8 +73,16 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 "method_declaration" => b.go_method(n, src, &rets, &pkgs),
                 "type_declaration" => b.go_types(n, src, &pkgs),
                 "import_declaration" => b.go_imports(n, src),
-                "const_declaration" | "var_declaration" => b.go_values(n, src, &pkgs),
                 _ => {}
+            }
+        }
+        // Value nodes come after every function, method and type of the file, so that they
+        // step aside for a node that owns their id.
+        for i in 0..root.child_count() {
+            if let Some(n) = root.child(i)
+                && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
+            {
+                b.go_values(n, src, &pkgs);
             }
         }
         b.res
@@ -220,7 +228,16 @@ impl Builder {
                 if name == "_" {
                     continue;
                 }
-                let id = self.id(&[&name]);
+                // A function `maxGridBits` for a const `MaxGridBits` (casefolded ids), a type or
+                // an earlier value owns the id first; then the value steps aside.
+                let kind = if s.kind() == "const_spec" {
+                    "const"
+                } else {
+                    "var"
+                };
+                let Some(id) = self.member_id(self.id(&[&name]), kind) else {
+                    continue;
+                };
                 self.add_node(&id, &name, line(v));
                 self.contains(&id, line(v));
                 self.go_refs(
