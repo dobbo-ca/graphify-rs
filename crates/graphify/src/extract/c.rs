@@ -42,6 +42,7 @@ fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
             "struct_specifier" | "union_specifier" | "enum_specifier" => c_type(b, n, src),
             "preproc_include" => c_include(b, n, src),
             "declaration" | "type_definition" => {
+                c_static_decl(b, n, src);
                 // A struct/union/enum can be introduced inside a declaration
                 // (`struct S {...} x;`) or a typedef (`typedef struct {...} S;`).
                 if let Some(spec) = n.child_by_field_name("type") {
@@ -82,6 +83,10 @@ fn c_func(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     }
     let id = b.id(&[&name]);
     b.def(&id, &name, &format!("{name}()"), line(n));
+    // A `static` function has internal linkage: the same fact as a `static` prototype.
+    if c_is_static(n, src) {
+        b.res.cpp_types.push(format!("T\t\t{name}"));
+    }
     c_refs(b, &id, n, src);
     c_calls(b, n.child_by_field_name("body"), &id, src);
 }
@@ -309,3 +314,39 @@ pub(super) fn register_kinds() {
 #[cfg(test)]
 #[path = "tests/c.rs"]
 mod c_tests;
+
+/// `T\t\tname` for a function declared `static` (`static double log(double);`): a later
+/// definition of it without `static` keeps the internal linkage, in the file that includes it.
+fn c_static_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+    if !c_is_static(n, src) {
+        return;
+    }
+    for i in 0..n.child_count() {
+        let Some(mut d) = n.child(i) else { continue };
+        if n.field_name_for_child(i) != Some("declarator") {
+            continue;
+        }
+        while matches!(d.kind(), "pointer_declarator" | "parenthesized_declarator") {
+            let Some(x) = d.child_by_field_name("declarator") else {
+                break;
+            };
+            d = x;
+        }
+        if d.kind() != "function_declarator" {
+            continue;
+        }
+        if let Some(id) = d.child_by_field_name("declarator")
+            && id.kind() == "identifier"
+        {
+            b.res.cpp_types.push(format!("T\t\t{}", node_text(id, src)));
+        }
+    }
+}
+
+/// Whether the declaration or definition `n` has the `static` storage class.
+fn c_is_static(n: Node<'_>, src: &[u8]) -> bool {
+    (0..n.child_count()).any(|i| {
+        n.child(i)
+            .is_some_and(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static")
+    })
+}
