@@ -940,10 +940,22 @@ impl Ex<'_> {
                 crate_imports(arg, None, self.src, &mut imports);
             }
         }
+        // The types this scope declares: a declaration of another scope never counts.
+        let mut decls: HashSet<String> = HashSet::new();
+        for i in 0..n.child_count() {
+            if let Some(c) = n.child(i)
+                && matches!(
+                    c.kind(),
+                    "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+                )
+            {
+                decls.insert(field_text(c, "name", self.src).into_owned());
+            }
+        }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "struct_item" => self.rust_field_types(c, &imports),
+                "struct_item" => self.rust_field_types(c, &imports, &decls),
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
                         self.mod_depth += 1;
@@ -957,7 +969,12 @@ impl Ex<'_> {
     }
 
     /// Records the declared type of each named field of the struct `n` (see [`field_type_name`]).
-    fn rust_field_types(&mut self, n: Node<'_>, imports: &HashMap<String, String>) {
+    fn rust_field_types(
+        &mut self,
+        n: Node<'_>,
+        imports: &HashMap<String, String>,
+        decls: &HashSet<String>,
+    ) {
         let name = field_text(n, "name", self.src);
         let Some(body) = n.child_by_field_name("body") else {
             return;
@@ -970,7 +987,7 @@ impl Ex<'_> {
             &HashSet::new(),
             self.src,
         );
-        let known: HashSet<String> = self.local.iter().chain(imports.keys()).cloned().collect();
+        let known: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
         for i in 0..body.named_child_count() {
             let Some(f) = body.named_child(i) else {
                 continue;
@@ -984,7 +1001,7 @@ impl Ex<'_> {
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
             // A type the file imports names the module path: `crate::a\x01Type`.
-            if !self.local.contains(&ty)
+            if !decls.contains(&ty)
                 && let Some(h) = imports.get(&ty)
             {
                 // Inside an inline `mod`, `self::` and `super::` start at that module, not at

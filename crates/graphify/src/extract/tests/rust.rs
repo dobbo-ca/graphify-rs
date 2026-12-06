@@ -2929,6 +2929,45 @@ fn test_rust_typed_field_call_ignores_a_namesake_in_an_inline_module_of_the_reso
 }
 
 #[test]
+fn test_rust_typed_field_call_binds_only_to_a_type_of_its_own_scope() {
+    // n2b: `Foo` of `inner` is `crate::b::Foo`; the `Foo` that a.rs declares at file level
+    // belongs to another scope and never counts.
+    let a = format!(
+        "{FOO_GO}pub mod inner {{\n    use crate::b::Foo;\n    pub struct H {{\n        f: Foo,\n    }}\n\
+         impl H {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/a.rs", a.as_str()),
+    ]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("h_run")
+            && e.target.starts_with("src_a_rs_")),
+        "bound to the Foo of another scope"
+    );
+    // A struct at file level still binds to the type its own scope declares.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\n"),
+        (
+            "src/a.rs",
+            format!(
+                "{FOO_GO}pub struct G {{\n    f: Foo,\n}}\n\
+                 impl G {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n"
+            )
+            .as_str(),
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target == "src_a_rs_foo_go"),
+        "own-scope type lost"
+    );
+}
+
+#[test]
 fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
     // hA: `src/bin/tool.rs` is its own crate root; `crate::helpers` is not `src/helpers.rs`.
     let ext = run(&[
