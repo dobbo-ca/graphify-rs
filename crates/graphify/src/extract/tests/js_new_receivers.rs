@@ -180,3 +180,67 @@ fn own_name_of_a_class_expression() {
         "const s = new Cache();\nexport function f() { const k = class s {}; return s.get(); }";
     assert_eq!(owner_of_get(outside, "app_js_f"), ["lib_js_cache_get"]);
 }
+
+// Round 4 of the #183 review: TS declarations that bind a name also shadow an outer `new T()`.
+fn ts_get_targets(body: &str, caller: &str) -> Vec<String> {
+    let src = format!("import {{ Store, Cache }} from './lib';\n{body}");
+    let results: Vec<_> = [
+        (
+            "lib.ts",
+            "export class Store { get() {} }\nexport class Cache { get() {} }\n",
+        ),
+        ("app.ts", src.as_str()),
+    ]
+    .iter()
+    .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+    .collect();
+    let files = vec!["lib.ts".to_string(), "app.ts".to_string()];
+    crate::extract::resolve(&results, &files, 1)
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && e.source.contains(caller))
+        .map(|e| e.target.clone())
+        .filter(|t| t.ends_with("_get"))
+        .collect()
+}
+
+#[test]
+fn ts_inner_declarations_shadow_the_outer_binding() {
+    let top = "const s = new Cache();\n";
+    let cases = [
+        (
+            "abstract class",
+            "export function f() { abstract class s { static get() { return 0; } } return s.get(); }",
+            "app_ts_f",
+        ),
+        (
+            "abstract class method",
+            "{ abstract class s { run() { return s.get(); } } }",
+            "app_ts_s_run",
+        ),
+        (
+            "import alias",
+            "namespace N { import s = Store; export function k() { return s.get(); } }",
+            "app_ts_ns_n_k",
+        ),
+        (
+            "nested namespace",
+            "namespace N { namespace s { export function get() { return 0; } } export function h() { return s.get(); } }",
+            "app_ts_ns_n_h",
+        ),
+        (
+            "enum",
+            "export function f() { enum s { get } return s.get(); }",
+            "app_ts_f",
+        ),
+    ];
+    for (what, body, caller) in cases {
+        let t = ts_get_targets(&format!("{top}{body}"), caller);
+        assert!(t.is_empty(), "{what}: {t:?}");
+    }
+    // controls: no inner `s`, and a type-space `s`
+    let ctl = format!("{top}namespace N {{ export function h() {{ return s.get(); }} }}");
+    assert_eq!(ts_get_targets(&ctl, "app_ts_ns_n_h"), ["lib_ts_cache_get"]);
+    let ty = format!("{top}type s = Store;\nexport function f() {{ return s.get(); }}");
+    assert_eq!(ts_get_targets(&ty, "app_ts_f"), ["lib_ts_cache_get"]);
+}

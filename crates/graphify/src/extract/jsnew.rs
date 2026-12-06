@@ -162,8 +162,28 @@ impl JsNews {
                     self.clear(body, &x);
                 }
             }
-            "function_declaration" | "generator_function_declaration" | "class_declaration" => {
-                if let Some(nm) = n.child_by_field_name("name") {
+            // Declarations that bind a name in the enclosing scope. A `namespace a.b` binds `a`;
+            // a `namespace "m"` binds no name.
+            "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "internal_module"
+            | "module"
+            | "import_alias" => {
+                let nm = n
+                    .child_by_field_name("name")
+                    .or_else(|| n.named_child(0))
+                    .map(|c| {
+                        if c.kind() == "nested_identifier" {
+                            c.named_child(0).unwrap_or(c)
+                        } else {
+                            c
+                        }
+                    })
+                    .filter(|c| matches!(c.kind(), "identifier" | "type_identifier"));
+                if let Some(nm) = nm {
                     let nm = node_text(nm, src).into_owned();
                     self.clear(outer, &nm);
                 }
