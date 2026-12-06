@@ -151,7 +151,12 @@ impl Builder {
     /// declaration (`_x`/`x`, `Run`/`run`, `Foo.bar`/`foo_bar`) gets `plain` + a hash of its
     /// spelling (upstream `DeclIdRegistry`). The same spelling again is the same id.
     pub(crate) fn claim(&self, plain: String, raw: &str) -> String {
+        super::idsalt::note(&plain, raw);
         let id = match self.claims.borrow_mut().entry(plain.clone()) {
+            // The pre-scan gave the plain id to another spelling (public over underscore).
+            Entry::Vacant(_) if super::idsalt::preferred(&plain).is_some_and(|p| p != raw) => {
+                salt_id(&plain, raw)
+            }
             Entry::Vacant(v) => {
                 v.insert(raw.to_string());
                 plain

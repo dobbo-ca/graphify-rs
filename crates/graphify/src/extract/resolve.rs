@@ -558,7 +558,9 @@ pub fn resolve_parts(
                     t.name.clone()
                 };
                 tgt = make_id(&[&t.file, &label]);
-                if node(&tgt).is_some() {
+                // A salted type of the file (D-040) owns it too.
+                if node(&tgt).is_some() || (!go_qual && !type_defs(own, &name, &id_file).is_empty())
+                {
                     continue;
                 }
                 if stub_seen.insert(tgt.clone()) {
@@ -2076,7 +2078,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
     for r in results {
         for d in &r.defs {
             if let Some(v) = sibling.get_mut(&k2(no_ext(&d.file), &d.name))
-                && d.id == make_id(&[&d.file, &d.name])
+                && is_plain_or_salted(&d.id, &make_id(&[&d.file, &d.name]))
             {
                 v.push(d);
             }
@@ -2428,13 +2430,17 @@ pub(crate) fn type_defs(
 ) -> Vec<String> {
     keep(ids, |id| {
         let file = id_file.get(id).map_or("", String::as_str);
-        let plain = make_id(&[file, name]);
-        id.strip_prefix(plain.as_str()).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.strip_prefix('_').is_some_and(|h| {
-                    h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-        })
+        is_plain_or_salted(id, &make_id(&[file, name]))
+    })
+}
+
+/// `id` is `plain` or its salted form `<plain>_<12 hex>`.
+fn is_plain_or_salted(id: &str, plain: &str) -> bool {
+    id.strip_prefix(plain).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix('_').is_some_and(|h| {
+                h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
     })
 }
 
