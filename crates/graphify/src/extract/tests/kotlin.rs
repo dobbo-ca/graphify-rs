@@ -555,8 +555,6 @@ class Service {
 
 #[test]
 fn test_kotlin_literal_initializer_emits_nothing() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 B43
-    // Go records no call of a property initializer at all, a literal or not.
     let ext = run(&INIT_CORPUS);
     let service = find(&ext, "Service");
     let plain_line = INIT_CORPUS[1]
@@ -575,10 +573,70 @@ fn test_kotlin_literal_initializer_emits_nothing() {
 }
 
 #[test]
+fn test_kotlin_class_property_initializer_calls() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "createRepo()"));
+    assert!(has_edge(&ext, "Service", "calls", "HttpClient"));
+    assert!(has_edge(&ext, "Service", "calls", "base()"));
+}
+
+#[test]
+fn test_kotlin_delegate_initializer_calls() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "compute()"));
+}
+
+#[test]
+fn test_kotlin_companion_property_initializer_attributes_to_class() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "Service", "calls", "companionInit()"));
+}
+
+#[test]
+fn test_kotlin_top_level_property_initializer_attributes_to_file() {
+    let ext = run(&INIT_CORPUS);
+    assert!(has_edge(&ext, "TopLevel.kt", "calls", "createRepo()"));
+}
+
+#[test]
 fn test_kotlin_function_body_calls_unchanged() {
     let ext = run(&INIT_CORPUS);
     assert!(has_edge(&ext, "Service.go()", "calls", "createRepo()"));
     assert!(has_edge(&ext, "createRepo()", "calls", "Repo"));
+}
+
+// graphify-rs-0gc.43 (D-110): calls in `init {}` blocks and property initializers, the v102r/kt2
+// fixture.
+const INIT_BLOCK_CORPUS: [(&str, &str); 2] = [
+    (
+        "util/Logger.java",
+        "package util;\npublic class Logger {\n    public static int single(String t) { return 0; }\n}\n",
+    ),
+    (
+        "app/P.kt",
+        "package app\nimport util.Logger\nclass P {\n  val x = Logger.single(\"b\")\n  class Inner { init { Logger.single(\"c\") } }\n}\n",
+    ),
+];
+
+#[test]
+fn test_kotlin_init_block_and_property_initializer_calls() {
+    let ext = run(&INIT_BLOCK_CORPUS);
+    assert!(has_edge(&ext, "P", "calls", "Logger.single()"));
+    assert!(has_edge(&ext, "Inner", "calls", "Logger.single()"));
+    assert!(has_edge(&ext, "P", "contains", "Inner"));
+}
+
+#[test]
+fn test_kotlin_init_block_in_top_level_class() {
+    let ext = run(&[(
+        "K.kt",
+        "fun helper() {}\nclass Boot {\n  init { helper() }\n  companion object {\n    val c = helper()\n  }\n}\nclass Quiet {\n  class Nested { fun m() { helper() } }\n}\n",
+    )]);
+    assert!(has_edge(&ext, "Boot", "calls", "helper()"));
+    assert!(
+        !ext.nodes.iter().any(|n| n.label == "Nested"),
+        "a nested type without initializer calls keeps no node"
+    );
 }
 
 // ---- test_kotlin_generic_type_params.py ----
