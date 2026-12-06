@@ -655,7 +655,6 @@ relation = "case_of"
 source_file = "*.cpp"
 
 
-
 # D-070: TS interface method signatures and abstract methods with a body are method nodes owned
 # by their type (graphify-rs-a9n.11, upstream extract.py:1616). The node rule cannot select by
 # label (graphify-rs-a9n.29), so it allows any added node in these files.
