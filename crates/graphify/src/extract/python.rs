@@ -368,8 +368,9 @@ impl<'t> Py<'t> {
     /// around it contains, and the caller of the calls in its own body. `ext` is false when no
     /// call of `func` can name an external module: upstream gives that edge to a function of the
     /// file alone, and to no function of a file pyDynamic holds for.
-    // ponytail: the types and bound names are one flat scope for fn and the defs
-    // inside it; add scopes if a repo shows wrong edges.
+    // ponytail: the types are one flat scope for fn and the defs inside it; add scopes if a
+    // repo shows wrong edges. A bound name hides only inside the def or lambda that binds it
+    // (D-100).
     fn py_calls(&mut self, func: Node<'t>, caller_id: &str, ext: bool, src: &[u8]) {
         let Some(body) = func.child_by_field_name("body") else {
             return;
@@ -379,7 +380,10 @@ impl<'t> Py<'t> {
             of.is_some_and(|of| c.start_byte() >= of.start_byte() && c.end_byte() <= of.end_byte())
         }
         let mut types: HashMap<String, String> = HashMap::new();
-        let mut bound: HashSet<String> = HashSet::new();
+        // name -> the byte ranges of the def or lambda that bind it
+        let mut bound: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        // the defs and lambdas around the node walked, innermost last
+        let mut bscopes: Vec<(u32, u32)> = vec![(func.start_byte(), func.end_byte())];
         // function, name -> what an import inside it binds
         let mut mods: HashMap<(String, String), String> = HashMap::new();
         // ids of the defs inside fn
@@ -397,6 +401,7 @@ impl<'t> Py<'t> {
             loc: Loc,
             member: bool,
             local: bool,
+            at: u32,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
@@ -432,8 +437,22 @@ impl<'t> Py<'t> {
             {
                 return true;
             }
+            while bscopes.len() > 1 && c.start_byte() >= bscopes[bscopes.len() - 1].1 {
+                bscopes.pop();
+            }
             if within(c, Some(body)) || within(c, params) {
-                py_bind(c, src, true, &mut bound);
+                let mut names: HashSet<String> = HashSet::new();
+                py_bind(c, src, true, &mut names);
+                let top = bscopes[bscopes.len() - 1];
+                for n in names {
+                    bound.entry(n).or_default().push(top);
+                }
+                // The names of a def or lambda are those of its parameters and body alone.
+                if c.kind() == "lambda"
+                    || (c.kind() == "function_definition" && c.start_byte() != func.start_byte())
+                {
+                    bscopes.push((c.start_byte(), c.end_byte()));
+                }
             }
             if matches!(c.kind(), "function_definition" | "class_definition") {
                 let name = field_text(c, "name", src);
@@ -504,6 +523,7 @@ impl<'t> Py<'t> {
                     loc: line(c),
                     member: false,
                     local: false,
+                    at: c.start_byte(),
                 }),
                 "attribute" => {
                     if let Some(a) = f.child_by_field_name("attribute") {
@@ -514,6 +534,7 @@ impl<'t> Py<'t> {
                             loc: line(c),
                             member: true,
                             local: inn.local,
+                            at: c.start_byte(),
                         });
                     }
                 }
@@ -523,8 +544,11 @@ impl<'t> Py<'t> {
         });
         // imported is what name names by an import no other binding hides: one inside the
         // caller or a function around it before one of the module.
-        let imported = |caller: &str, name: &str| -> (String, bool) {
-            if bound.contains(name) {
+        let imported = |caller: &str, name: &str, at: u32| -> (String, bool) {
+            if bound
+                .get(name)
+                .is_some_and(|r| r.iter().any(|&(lo, hi)| lo <= at && at < hi))
+            {
                 return (String::new(), false);
             }
             for s in py_chain(&parent, caller) {
@@ -557,7 +581,7 @@ impl<'t> Py<'t> {
                         continue 'sites;
                     }
                 }
-                let (val, in_fn) = imported(&c.caller, &c.callee);
+                let (val, in_fn) = imported(&c.caller, &c.callee, c.at);
                 // A builtin names nothing of another file unless an import or a def of this
                 // file has its name. A star import can bind any name.
                 if val.is_empty()
@@ -590,7 +614,7 @@ impl<'t> Py<'t> {
                 if is_self_recv(&recv) && c.local {
                     continue;
                 }
-                let (val, in_fn) = imported(&c.caller, &recv);
+                let (val, in_fn) = imported(&c.caller, &recv, c.at);
                 // Upstream gives a call on an external module to a top-level function, and to a
                 // plain module-level import, alone.
                 modname = val.clone();
@@ -1532,6 +1556,10 @@ mod python_nested_tests;
 #[cfg(test)]
 #[path = "tests/python.rs"]
 mod python_tests;
+
+#[cfg(test)]
+#[path = "tests/python_scope_imports.rs"]
+mod python_scope_imports_tests;
 
 #[cfg(test)]
 #[path = "tests/python_type_only.rs"]
