@@ -405,13 +405,15 @@ impl Ex<'_> {
                 continue;
             }
             let fname = field_text(f, "name", self.src);
+            // A raw identifier `r#type` names the field `type`.
+            let fname = fname.strip_prefix("r#").unwrap_or(&fname);
             if fname.is_empty() {
                 continue;
             }
-            let id = self.b.id(&[&name, &fname]);
+            let id = self.b.id(&[&name, fname]);
             // A method of the type that folds to the same id (`name`, `name()`) keeps it.
             let id = self.free_id(id, "field");
-            self.b.add_node(&id, &fname, line(f));
+            self.b.add_node(&id, fname, line(f));
             self.b.res.edges.push(Edge {
                 source: type_id.clone(),
                 target: id,

@@ -263,3 +263,10 @@ kind = "edge"
 relation = "defines"
 source_file = "*.rs"
 corpus = "rust"
+
+[[rule]]
+id = "D-023"
+op = "add"
+kind = "node"
+source_file = "*.rs"
+corpus = "rust"

@@ -2146,3 +2146,51 @@ fn test_rust_field_is_never_dropped_for_a_taken_id() {
     let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
 }
+
+#[test]
+fn test_rust_field_never_renames_a_const_or_variant_declared_after_its_type() {
+    // Review of #202: a field steps aside whatever the declaration order.
+    let cases = [
+        // (source, node label that keeps the plain id, id suffix)
+        (
+            "pub struct Config { pub port: u16 }\npub const CONFIG_PORT: u16 = 8080;\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub const CONFIG_PORT: u16 = 8080;\npub struct Config { pub port: u16 }\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub struct Pool { max: u8 }\nimpl Pool { pub const MAX: u8 = 8; }\n",
+            "Pool.MAX",
+            "pool_max",
+        ),
+        (
+            "pub struct Mode { pub fast: bool }\npub enum Mode2 { Fast }\n",
+            "Fast",
+            "mode2_fast",
+        ),
+    ];
+    for (src, label, suffix) in cases {
+        let ext = run(&[("e.rs", src)]);
+        let id = node_id(&ext, label);
+        assert!(id.ends_with(suffix), "{label} got {id} in {src}");
+        assert_unique_ids(&ext);
+    }
+    // A field of a type that folds with a variant of the same type.
+    let ext = run(&[(
+        "g.rs",
+        "pub struct Mode { pub fast: bool }\npub mod m { pub enum Mode { Fast } }\n",
+    )]);
+    assert!(node_id(&ext, "Fast").ends_with("mode_fast"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_raw_identifier_field_label_drops_the_prefix() {
+    let ext = run(&[("w.rs", "pub struct Wrapper { pub r#type: u8 }\n")]);
+    assert!(has_edge(&ext, "Wrapper", "defines", "type"));
+    assert_unique_ids(&ext);
+}
