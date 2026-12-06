@@ -16,6 +16,7 @@ use gostd::strings::{bytes_trim_space, fields, to_upper};
 use super::builder::{Builder, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{DYN_IMPORT, Def, Imp, Result};
 use super::golang::{field_text, unquote};
+use super::jsnew::JsNews;
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
 use crate::idutil::{make_id, normalize_id};
@@ -164,6 +165,8 @@ struct Js {
     /// Class id, class name, field name, natural id and line of each field, until
     /// [`Js::flush_field_nodes`].
     js_field_pending: Vec<(String, String, String, String, Loc)>,
+    /// graphify-rs-a9n.15: receivers bound by `new T()`.
+    js_news: JsNews,
 }
 
 /// Go `extractJS`: `None` when the parse budget stops the parse (see `builder`).
@@ -185,6 +188,7 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
+            js_news: JsNews::build(root, src),
         };
         let [call, new, method, export] = js_masks(lang);
 
@@ -1848,12 +1852,17 @@ impl Js {
                 if let Some(p) = f.child_by_field_name("property")
                     && !is_new
                 {
-                    self.b.call_recv(
-                        caller_id,
-                        &node_text(p, src),
-                        &recv_text(Some(f), Some(p), src),
-                        line(c),
-                    );
+                    let mut recv = recv_text(Some(f), Some(p), src);
+                    // `s.get()` with `const s = new Store()`: the receiver is the class.
+                    if f.child_by_field_name("object")
+                        .is_some_and(|o| o.kind() == "identifier")
+                        && let Some(t) = self.js_news.type_of(c, &recv)
+                        && !JS_NEW_BUILTINS.contains(t)
+                    {
+                        recv = t.to_string();
+                    }
+                    self.b
+                        .call_recv(caller_id, &node_text(p, src), &recv, line(c));
                 }
             }
             _ => {}

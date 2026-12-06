@@ -14,6 +14,7 @@ mod gotargets;
 mod handoff_js_resolve;
 mod inherits;
 mod js_dynamic_import;
+mod js_new_receivers;
 mod json;
 mod kinds;
 mod local_imports;
