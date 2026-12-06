@@ -298,7 +298,8 @@ fn crate_imports(
     }
 }
 
-/// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` binds `name`.
+/// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` binds `name`,
+/// by name or by a glob.
 /// Where the name comes from is then not known here, so the call keeps the candidates of main.
 fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
     let mut up = n.parent();
@@ -307,7 +308,17 @@ fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
             let hit = (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
                 let mut names = HashSet::new();
                 if s.kind() == "use_declaration" {
-                    use_names(s.child_by_field_name("argument"), src, &mut names);
+                    let arg = s.child_by_field_name("argument");
+                    use_names(arg, src, &mut names);
+                    // A glob of another module may bring the name; `self::*` and `super::*`
+                    // reach the module that holds the call, which the own-file rule covers.
+                    if let Some(g) = arg.filter(|g| g.kind() == "use_wildcard") {
+                        let text = node_text(g, src);
+                        let path = text.strip_suffix("::*").unwrap_or(&text);
+                        if !path.split("::").all(|s| matches!(s, "self" | "super" | "")) {
+                            return true;
+                        }
+                    }
                 }
                 names.contains(name)
             });

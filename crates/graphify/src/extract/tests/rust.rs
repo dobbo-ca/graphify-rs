@@ -2904,3 +2904,28 @@ fn test_rust_nested_fn_is_a_local_binding_of_its_block() {
     }
     assert!(calls_to(&ext, "n_inner_blk()", "src_n_rs_"), "n_inner_blk");
 }
+
+#[test]
+fn test_rust_glob_use_in_a_block_or_inline_module_keeps_the_candidates_of_main() {
+    let ext = run(&[
+        ("src/lib.rs", "mod a1;\nmod d;\nmod h;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/a1.rs",
+            "pub struct K1;\nimpl K1 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn a_body_glob() { use crate::h::*; w() }\n\
+             mod m4 {\n    use crate::h::*;\n    pub fn a_mod_glob() { w() }\n}\n",
+        ),
+        (
+            "src/d.rs",
+            "pub struct K2;\nimpl K2 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             mod tests {\n    use super::*;\n    fn d_super_glob() { w() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "a_body_glob()", "src_h_rs_"), "a_body_glob");
+    assert!(calls_to(&ext, "a_mod_glob()", "src_h_rs_"), "a_mod_glob");
+    assert!(
+        calls_to(&ext, "d_super_glob()", "src_d_rs_"),
+        "d_super_glob"
+    );
+}
