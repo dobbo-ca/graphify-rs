@@ -865,7 +865,7 @@ fn test_java_interface_and_implementation_get_the_jvm_dispatch_edge() {
         ),
     ]);
     // the C# pass leaves Java alone; the JVM pass (P3 B25 / D-105) links it by itself
-    let want = BTreeSet::from([("IReport.java".to_string(), "Report.java".to_string())]);
+    let want = BTreeSet::from([("IReport.build()".to_string(), "Report.build()".to_string())]);
     assert_eq!(dispatch_pairs(&ext), want);
 }
 
