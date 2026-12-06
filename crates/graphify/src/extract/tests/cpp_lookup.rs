@@ -130,3 +130,92 @@ fn template_static_and_reference_members_are_fields() {
         assert!(has(&edges, "Outer", "defines", f), "{edges:?}");
     }
 }
+
+#[test]
+fn field_never_takes_a_later_function_or_type_id() {
+    // `Buf_len()` and `Dev_ops` come after the fields that normalise to their ids.
+    let (nodes, edges) = graph(&[(
+        "buf.hpp",
+        "#include <string>\nstruct Buf { std::string data; int len; };\ninline int Buf_len(const Buf& b) { return b.len; }\nstruct Dev { struct Dev_ops* ops; };\nstruct Dev_ops { int open() { return 0; } };\n",
+    )]);
+    for n in ["Buf_len()", "Dev_ops", "Dev_ops.open()", "len", "ops"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    assert!(has(&edges, "Buf", "defines", "len"), "{edges:?}");
+    assert!(has(&edges, "Dev", "defines", "ops"), "{edges:?}");
+    assert!(
+        has(&edges, "Dev_ops", "contains", "Dev_ops.open()"),
+        "{edges:?}"
+    );
+    assert!(!has(&edges, "Dev", "defines", "Dev_ops"), "{edges:?}");
+}
+
+#[test]
+fn step_aside_id_is_checked_again() {
+    // `value_field()` takes the first step-aside id, in either order, and a same-named class in
+    // two namespaces does not relabel its method.
+    for src in [
+        "class D { int value_; int value() const { return 0; } int value_field() const { return 1; } };\n",
+        "class D { public: int value() const { return 0; } int value_field() const { return 1; } private: int value_; };\n",
+    ] {
+        let (nodes, edges) = graph(&[("sa.cc", src)]);
+        for n in ["D.value()", "D.value_field()", "value_"] {
+            assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+        }
+        assert!(has(&edges, "D", "defines", "value_"), "{edges:?}");
+        assert!(!has(&edges, "D", "defines", "D.value_field()"), "{edges:?}");
+    }
+    let (nodes, edges) = graph(&[(
+        "twons.cc",
+        "namespace a { class S { int x_; public: int x() const { return 0; } }; }\nnamespace b { class S { int x_; public: int x() const { return 1; } }; }\n",
+    )]);
+    assert!(nodes.contains("S.x()") && nodes.contains("x_"), "{nodes:?}");
+    assert!(has(&edges, "S", "defines", "x_"), "{edges:?}");
+    assert!(!has(&edges, "S", "defines", "S.x()"), "{edges:?}");
+}
+
+#[test]
+fn three_members_with_one_normalised_id_are_three_nodes() {
+    let (nodes, edges) = graph(&[(
+        "three.cc",
+        "class C { static const int SIZE = 4; int size_; public: int size() const { return 0; } };\nclass T { int a; int a_; int A; };\n",
+    )]);
+    for n in ["SIZE", "size_", "C.size()"] {
+        assert!(nodes.contains(n), "missing {n}: {nodes:?}");
+    }
+    for f in ["SIZE", "size_"] {
+        assert!(has(&edges, "C", "defines", f), "{f}: {edges:?}");
+    }
+    for f in ["a", "a_", "A"] {
+        assert!(has(&edges, "T", "defines", f), "{f}: {edges:?}");
+    }
+}
+
+#[test]
+fn a_class_repeated_in_both_branches_of_an_if_has_one_node_per_field() {
+    let (_, edges) = graph(&[(
+        "ifdef.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    let n = edges
+        .iter()
+        .filter(|(s, r, t)| s == "K" && r == "defines" && t == "n")
+        .count();
+    assert_eq!(n, 1, "{edges:?}");
+    let (nodes, _) = graph(&[(
+        "ifdef2.h",
+        "#if X\nclass K { int n; };\n#else\nclass K { int n; };\n#endif\n",
+    )]);
+    assert_eq!(nodes.iter().filter(|l| *l == "n").count(), 1, "{nodes:?}");
+}
+
+#[test]
+fn pointer_to_member_fields_make_no_node() {
+    let (nodes, edges) = graph(&[(
+        "macro.h",
+        "class Q { int (Q::*pmf)(int); int Q::*pm; int ok; };\n",
+    )]);
+    assert!(nodes.contains("ok"), "{nodes:?}");
+    assert_eq!(nodes.iter().filter(|l| *l == "Q").count(), 1, "{nodes:?}");
+    assert!(!has(&edges, "Q", "defines", "Q"), "{edges:?}");
+}

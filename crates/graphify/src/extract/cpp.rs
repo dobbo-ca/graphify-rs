@@ -20,8 +20,17 @@ struct Cpp {
     b: Builder,
     /// Go `cppTParams`.
     t_params: HashSet<String>,
-    /// The ids the methods of the class being read would take: a field never takes one.
-    method_ids: HashSet<String>,
+    /// The data members seen so far, emitted once the whole file is read.
+    late_fields: Vec<LateField>,
+}
+
+/// A data member waiting for the end of the file: by then every function, method and type has
+/// its node, so the member can step aside from any of them.
+struct LateField {
+    type_id: String,
+    owner: String,
+    name: String,
+    loc: Loc,
 }
 
 /// Go `extractCpp`: `None` when the parse budget stops the parse (see `builder`).
@@ -32,10 +41,11 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         let mut c = Cpp {
             b: Builder::new(rel),
             t_params: HashSet::new(),
-            method_ids: HashSet::new(),
+            late_fields: Vec::new(),
         };
 
         c.cpp_items(root, src);
+        c.cpp_flush_fields();
         c.b.res
     })
 }
@@ -315,11 +325,7 @@ impl Cpp {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
-            let mut ids = HashSet::new();
-            self.cpp_method_ids(body, &name, src, &mut ids);
-            let outer = std::mem::replace(&mut self.method_ids, ids);
             self.cpp_members(body, &type_id, &name, src);
-            self.method_ids = outer;
         }
     }
 
@@ -380,32 +386,6 @@ impl Cpp {
         }
     }
 
-    /// The ids the methods declared or defined in a class body (also behind `#if`) would take.
-    fn cpp_method_ids(&self, body: Node<'_>, owner: &str, src: &[u8], out: &mut HashSet<String>) {
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
-            if m.kind().starts_with("preproc_") {
-                self.cpp_method_ids(m, owner, src, out);
-                continue;
-            }
-            if !matches!(
-                m.kind(),
-                "function_definition" | "field_declaration" | "declaration"
-            ) {
-                continue;
-            }
-            for j in 0..m.child_count() {
-                let Some(d) = m.child(j) else { continue };
-                if m.field_name_for_child(j) == Some("declarator") && cpp_is_method_decl(Some(d)) {
-                    let (_, mname) = cpp_declarator_name(Some(d), src);
-                    if !mname.is_empty() {
-                        out.insert(self.b.id(&[owner, &mname]));
-                    }
-                }
-            }
-        }
-    }
-
     /// Upstream 0.9.127 `engine.py:11651`: a node and a `defines` edge from the class for each
     /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
     /// A method declaration is not a field.
@@ -415,27 +395,68 @@ impl Cpp {
             if m.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
                 continue;
             }
+            // `int Q::*pm;` parses as the field `Q` followed by an ERROR: a pointer to member.
+            if m.child(i + 1).is_some_and(|x| x.is_error()) {
+                continue;
+            }
             let fname = cpp_field_name(d, src);
             if fname.is_empty() {
                 continue;
             }
-            // A field never takes the id of a method or of another node: `value_` beside
-            // `value()` normalises to one id, so the field steps aside.
-            let mut fid = self.b.id(&[owner, &fname]);
-            if self.method_ids.contains(&fid) || self.b.seen.contains(&fid) {
-                fid = self.b.id(&[owner, &fname, "field"]);
+            self.late_fields.push(LateField {
+                type_id: type_id.to_string(),
+                owner: owner.to_string(),
+                name: fname,
+                loc: line(d),
+            });
+        }
+    }
+
+    /// Emits the data members once the file is read. A field never takes the id of another
+    /// node, whichever came first (`value_` beside `value()`, `Dev::ops` beside a later
+    /// `struct Dev_ops`): it tries `make_id(stem, class, name)`, then `...field`, `...field_2`.
+    /// A (class, name) pair seen twice (a class in both branches of an `#if`) is one node.
+    fn cpp_flush_fields(&mut self) {
+        let mut done: HashSet<(String, String)> = HashSet::new();
+        for f in std::mem::take(&mut self.late_fields) {
+            if !done.insert((f.type_id.clone(), f.name.clone())) {
+                continue;
             }
-            self.b.add_node(&fid, &fname, line(d));
+            let fid = self.cpp_free_id(&[&f.owner, &f.name], "field");
+            self.b.add_node(&fid, &f.name, f.loc);
             self.b.res.edges.push(Edge {
-                source: type_id.to_string(),
+                source: f.type_id,
                 target: fid,
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
-                source_location: line(d),
+                source_location: f.loc,
                 ..Edge::default()
             });
         }
+    }
+
+    /// The first of `parts`, `parts + suffix`, `parts + suffix + 2`, ... that no node has.
+    fn cpp_free_id(&self, parts: &[&str], suffix: &str) -> String {
+        let id = self.b.id(parts);
+        if !self.b.seen.contains(&id) {
+            return id;
+        }
+        let mut p = parts.to_vec();
+        p.push(suffix);
+        let id = self.b.id(&p);
+        if !self.b.seen.contains(&id) {
+            return id;
+        }
+        (2..)
+            .map(|n| {
+                let num = n.to_string();
+                let mut q = p.clone();
+                q.push(&num);
+                self.b.id(&q)
+            })
+            .find(|id| !self.b.seen.contains(id))
+            .expect("unbounded range")
     }
 
     /// Go `cppInclude`: records the included header. `#include "x.h"` records the path without
@@ -579,12 +600,15 @@ fn cpp_is_method_decl(d: Option<Node<'_>>) -> bool {
 }
 
 /// The member name inside a field declarator: pointers, references, arrays, initialisers and
-/// function-pointer wrappers (`(*cb)(int)`) are stripped down to the `field_identifier`.
+/// function-pointer wrappers (`(*cb)(int)`) are stripped down to the `field_identifier`. A
+/// pointer to member (`int (Q::*pmf)(int)`) is no field: the walk stops at the ERROR the
+/// grammar makes of `Q::`, so no name comes back.
 fn cpp_field_name(d: Node<'_>, src: &[u8]) -> String {
     let mut cur = d;
     loop {
         match cur.kind() {
             "field_identifier" | "identifier" => return node_text(cur, src).into_owned(),
+            "ERROR" => return String::new(),
             "parenthesized_declarator" => match first_named(cur) {
                 Some(x) => cur = x,
                 None => return String::new(),
