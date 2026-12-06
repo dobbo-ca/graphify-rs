@@ -86,7 +86,7 @@ fn the_graph_of_a_revision_is_built_once_and_cached_by_sha() {
         first.stderr
     );
     let cached = d.join(&format!(
-        "graphify-out/refs/{}/@/graph.json",
+        "graphify-out/refs/{}/top/graph.json",
         sha(d.path(), "HEAD~1")
     ));
     assert!(cached.exists(), "{}", cached.display());
@@ -293,16 +293,37 @@ fn ref_takes_a_commit_message_search() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
 }
 
+/// Removes its worktrees when dropped, so a failed assertion leaves none behind.
+struct Worktrees(std::path::PathBuf, Vec<std::path::PathBuf>);
+
+impl Drop for Worktrees {
+    fn drop(&mut self) {
+        for t in &self.1 {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(["worktree", "remove", "--force"])
+                .arg(t)
+                .output();
+            let _ = std::fs::remove_dir_all(t);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn ref_leaves_a_user_worktree_that_only_looks_like_ours() {
     let d = repo();
     let uwt = TempDir::new();
-    // the right name pattern in the wrong place, and the wrong name in the right place
+    // a dead pid in both names, so only the location and the name check keep them
+    let dead = 4_000_000_000u32 - std::process::id();
     let theirs = [
-        uwt.join("graphify-ref-deadbeef0000-4000000001"),
-        std::env::temp_dir().join(format!("graphify-ref-notes-{}", std::process::id())),
+        // the right name pattern in the wrong place
+        uwt.join(&format!("graphify-ref-deadbeef0000-{dead}")),
+        // the wrong name in the right place
+        std::env::temp_dir().join(format!("graphify-ref-notes-{dead}")),
     ];
+    let guard = Worktrees(d.path().to_path_buf(), theirs.to_vec());
     for t in &theirs {
         git(
             d.path(),
@@ -314,11 +335,8 @@ fn ref_leaves_a_user_worktree_that_only_looks_like_ours() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     for t in &theirs {
         assert!(t.join("notes.txt").exists(), "{} was removed", t.display());
-        git(
-            d.path(),
-            &["worktree", "remove", "--force", t.to_str().unwrap()],
-        );
     }
+    drop(guard);
 }
 
 #[test]
@@ -357,4 +375,36 @@ fn the_cache_is_per_scan_root_with_graphify_out_outside_the_repository() {
     // and `sub/` again after the top
     let sub2 = run_in(&d.join("sub"), &["show", "Sub", "--ref", "HEAD"], &env);
     assert!(sub2.stdout.starts_with("s.go:3-"), "{}", sub2.stdout);
+}
+
+#[test]
+fn a_directory_named_at_does_not_share_the_top_cache() {
+    // `@` is a legal directory name: it must not be the key of the top
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write("a.go", "package a\n\nfunc Top() int { return 1 }\n");
+    d.write("@/s.go", "package s\n\nfunc At() int { return 2 }\n");
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    for order in [[true, false], [false, true]] {
+        let out = TempDir::new();
+        let out_dir = out.join("o");
+        let env = [("GRAPHIFY_OUT", out_dir.to_str().unwrap())];
+        for at in order {
+            let (cwd, name, want) = if at {
+                (d.join("@"), "At", "s.go:3  func At() int { return 2 }\n")
+            } else {
+                (
+                    d.path().to_path_buf(),
+                    "Top",
+                    "a.go:3  func Top() int { return 1 }\n",
+                )
+            };
+            let r = run_in(&cwd, &["def", name, "--ref", "HEAD"], &env);
+            assert_eq!(r.code, Some(0), "{order:?} {name}: {}", r.stderr);
+            assert_eq!(r.stdout, want, "{order:?} {name}");
+        }
+    }
 }

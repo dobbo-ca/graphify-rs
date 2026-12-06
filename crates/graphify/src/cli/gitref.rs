@@ -1,8 +1,8 @@
 //! `--ref <rev>` (graphify-rs-a9n.5): the graph of another git revision, without a checkout.
 //!
 //! The revision's graph is built once, in a temporary worktree that is removed afterwards, and
-//! cached in `graphify-out/refs/<sha>/<scan root>/graph.json`. A commit never changes, so the
-//! sha and the scan root's path in the repository (`@` for the top) are the whole cache key; the file `version` there holds the graphify version that built it, and a
+//! cached in `graphify-out/refs/<sha>/top/graph.json` (or `.../dir/<path>/`). A commit never changes, so the
+//! sha and the scan root's path in the repository (`top`, or `dir/<path>`) are the whole cache key; the file `version` there holds the graphify version that built it, and a
 //! different version rebuilds. Source text and the call cross-check read the revision through
 //! `git show` and `git grep`, so the working tree is never read.
 //!
@@ -23,7 +23,7 @@ use super::{Error, Out};
 
 /// Where a revision's graph and sources are.
 pub(super) struct Rev {
-    /// `graphify-out/refs/<sha>/graph.json`.
+    /// `graphify-out/refs/<sha>/top/graph.json`, or under `dir/<path>`.
     pub graph_path: String,
     /// The repository's top directory.
     pub repo: String,
@@ -153,12 +153,15 @@ pub(super) fn open(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    // the graph of `sub/` is not the graph of the top: the scan root is part of the key
+    // the graph of `sub/` is not the graph of the top: the scan root is part of the key. `top`
+    // and `dir/<path>` are different directories, so no path can collide with the top.
     let scan = prefix.trim_end_matches('/');
-    let cache = Path::new(out_dir)
-        .join("refs")
-        .join(&sha)
-        .join(if scan.is_empty() { "@" } else { scan });
+    let base = Path::new(out_dir).join("refs").join(&sha);
+    let cache = if scan.is_empty() {
+        base.join("top")
+    } else {
+        base.join("dir").join(scan)
+    };
     let graph = cache.join("graph.json");
     let stamp = cache.join("version");
     let rev_out = |graph: &Path| Rev {
