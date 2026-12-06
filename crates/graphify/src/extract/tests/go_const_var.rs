@@ -129,3 +129,34 @@ fn two_vars_of_one_casefolded_name_are_both_nodes() {
         "{labels:?}"
     );
 }
+
+#[test]
+fn a_value_steps_aside_for_the_stub_id_of_a_type_the_file_references() {
+    // `func serve(h Handler)` makes the stub `Handler` (id of the file and the name); the
+    // var `handler` casefolds to it. The var steps aside and the reference stays.
+    crate::extract::kinds::register_kinds();
+    let r = file_from_bytes(
+        "h/h.go",
+        b"package h\nimport . \"net/http\"\nvar handler Handler\nfunc serve(h Handler) {}\n",
+    );
+    let handler = r.nodes.iter().find(|n| n.label == "handler").unwrap();
+    assert!(handler.id.ends_with("_var"), "{}", handler.id);
+    // The qualified stub of `func f(p sync.Pool)` and a var `Sync_pool`.
+    let r = file_from_bytes(
+        "e/e.go",
+        b"package e\nimport \"sync\"\nvar Sync_pool = 1\nfunc f(p sync.Pool) {}\n",
+    );
+    let v = r.nodes.iter().find(|n| n.label == "Sync_pool").unwrap();
+    assert!(v.id.ends_with("_var"), "{}", v.id);
+    // Resolved, `f` still references `sync.Pool`.
+    let (_, edges) = crate::extract::tests::util::resolve_src(&[(
+        "e/e.go",
+        "package e\nimport \"sync\"\nvar Sync_pool = 1\nfunc f(p sync.Pool) {}\n",
+    )]);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e[0].ends_with(":f()") && e[1] == "references" && e[2].ends_with("sync.Pool")),
+        "{edges:?}"
+    );
+}
