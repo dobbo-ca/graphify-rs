@@ -133,3 +133,34 @@ fn decorated_field_is_on_the_name_line() {
     let n = r.nodes.iter().find(|n| n.label == "D.status").unwrap();
     assert_eq!(n.source_location, "L5");
 }
+
+// Review of #198: an unresolved decorator's stub node has the id `make_id(file, name)`; a field
+// must step aside from it, or the stub is relabelled and its `references` edges are lost.
+#[test]
+fn field_does_not_take_the_id_of_a_decorator_stub() {
+    crate::extract::kinds::register_kinds();
+    let src = "import { Api_prop } from 'some-decorators';\nexport class Api { prop = 1; }\n@Api_prop\nexport class Handler {}\n";
+    let results = vec![file_from_bytes("src/dext.ts", src.as_bytes())];
+    let ext = crate::extract::resolve(&results, &["src/dext.ts".to_string()], 1);
+    let stub = ext
+        .nodes
+        .iter()
+        .find(|n| n.id == "src_dext_ts_api_prop")
+        .expect("stub node");
+    assert_eq!(stub.label, "Api_prop");
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "references" && e.target == stub.id),
+        "the decorator's references edge"
+    );
+    assert!(ext.nodes.iter().any(|n| n.label == "Api.prop"));
+}
+
+// Review of #198: a field whose `<id>_field` is taken too still gets a node.
+#[test]
+fn field_steps_aside_more_than_once() {
+    crate::extract::kinds::register_kinds();
+    let r = file_from_bytes("src/a.ts", b"class A { x() {} x = 2; x_field() {} }\n");
+    assert!(r.nodes.iter().any(|n| n.label == "A.x"), "{:?}", r.nodes);
+}

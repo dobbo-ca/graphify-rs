@@ -892,12 +892,30 @@ impl Js {
             if !done.insert((class_id.clone(), fname.clone())) {
                 continue;
             }
+            // Taken: a node, or the stub of an unresolved decorator (id `make_id(file, name)`).
+            let taken = |b: &Builder, id: &str| {
+                b.seen.contains(id)
+                    || b.res
+                        .type_refs
+                        .iter()
+                        .any(|t| t.stub && make_id(&[&b.file, &t.name]) == id)
+            };
+            let fid_base = fid.clone();
             let mut id = fid;
-            if self.b.seen.contains(&id) {
-                id = make_id(&[&id, "field"]);
-                if self.b.seen.contains(&id) {
-                    continue;
+            let mut n = 1;
+            while taken(&self.b, &id) {
+                n += 1;
+                id = make_id(&[
+                    &fid_base,
+                    "field",
+                    &(if n > 2 { n.to_string() } else { String::new() }),
+                ]);
+                if n > 50 {
+                    break;
                 }
+            }
+            if taken(&self.b, &id) {
+                continue;
             }
             self.b.add_node(&id, &format!("{class}.{fname}"), loc);
             self.b.res.edges.push(Edge {
