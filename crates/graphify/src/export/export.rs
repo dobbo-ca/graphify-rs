@@ -265,6 +265,8 @@ pub(super) fn write_json(
         out.graph.unclassified_exts.insert(ext.clone(), *n);
         out.graph.unclassified_files += *n;
     }
+    let edges = g.edges();
+    out.multigraph = has_parallel_links(edges);
     let env = marshal_indent(&out, "", "  ").map_err(Error::Json)?;
     let Some(at) = env
         .windows(ENVELOPE_SPLIT.len())
@@ -283,13 +285,22 @@ pub(super) fn write_json(
         append_json_node(b, &to_json_node(n, &nc))
     })?;
     w.write_all(b",\n  \"links\": ")?;
-    let edges = g.edges();
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
         append_json_link(b, &to_json_link(&edges[i]))
     })?;
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
     Ok(())
+}
+
+/// Upstream `build.has_parallel_links` for an undirected graph (graph.json always says
+/// `directed: false`): two links share an unordered endpoint pair (D-116).
+pub(super) fn has_parallel_links(edges: &[Edge]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(edges.len());
+    edges.iter().any(|e| {
+        let (a, b) = (e.source.as_str(), e.target.as_str());
+        !seen.insert(if a <= b { (a, b) } else { (b, a) })
+    })
 }
 
 /// The per-record encoder of [`write_chunks`]: appends record `i` to the buffer. `'a` lets it

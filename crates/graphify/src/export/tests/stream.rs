@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::cluster::node_community;
-use crate::export::export::{JsonGraph, to_json_link, to_json_node, write_json};
+use crate::export::export::{
+    JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
+};
 use crate::model::{Edge, Graph, Node, conf, file_of, line, rel};
 
 /// Go `wholeJSON`: the pre-streaming encoder, one MarshalIndent of the document.
@@ -18,6 +20,7 @@ fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<String>>, commit: &str)
         out.graph.unclassified_exts.insert(ext.clone(), *n);
         out.graph.unclassified_files += *n;
     }
+    out.multigraph = has_parallel_links(g.edges());
     let nodes: Vec<_> = g
         .node_ids()
         .iter()
