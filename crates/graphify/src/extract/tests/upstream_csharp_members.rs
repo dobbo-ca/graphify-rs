@@ -241,8 +241,8 @@ public class Exporter {
     }
 }
 
-// pins Go v0.12.0 (labels `CsvReport.Build()`, `Exporter.Run()`, ..., no constructor node);
-// upstream 0.9.107 emits the bare `.Build()`, `.Run()` and `.Exporter()` -> P3
+// pins Go v0.12.0 (labels `CsvReport.Build()`, `Exporter.Run()`, ...);
+// upstream 0.9.107 emits the bare `.Build()`, `.Run()` and `.Exporter()` -> P3; D-127 adds the `Exporter.Exporter()` constructor node
 #[test]
 fn test_extraction_keeps_the_bare_resolver_label() {
     let ext = run(&[(
@@ -268,6 +268,7 @@ public class Exporter {
         methods,
         [
             "CsvReport.Build()",
+            "Exporter.Exporter()",
             "Exporter.Run()",
             "IReport.Build()",
             "PdfReport.Build()"
