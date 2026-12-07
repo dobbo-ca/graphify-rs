@@ -11,7 +11,7 @@ use gositter::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::sig_types;
-use super::cpp_blank::{Excluded, blank_decl_macros, blank_define_comments};
+use super::cpp_blank::{Excluded, blank_decl_macros, blank_define_comments, cond_views};
 use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::idutil::make_id;
@@ -101,6 +101,74 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         src = b;
     }
     let src = &src[..];
+    let (mut res, err) = extract_cpp_src(rel, src, &[])?;
+    if err && let Some(views) = cond_views(src) {
+        // graphify-rs-0gc.32: a `#if` inside an argument or initializer list made the parse
+        // fail. Keep the union of the calls of one view per branch, if every view parses.
+        let mut merged: Option<Result> = None;
+        for (v, starts) in &views {
+            match extract_cpp_src(rel, v, starts) {
+                Some((r, false)) => match merged.as_mut() {
+                    None => merged = Some(r),
+                    Some(m) => merge_view_calls(m, r),
+                },
+                _ => return Some(res),
+            }
+        }
+        res = merged.unwrap_or(res);
+    }
+    Some(res)
+}
+
+/// Adds the calls, receiver facts and type references of `v` that `m` has not.
+// ponytail: nodes and edges of a declaration inside a branch are not merged, the first view's stay.
+fn merge_view_calls(m: &mut Result, v: Result) {
+    let text = |r: &Result, i: u32| r.call_text[i as usize].clone();
+    let key = |r: &Result, c: &super::extract::Call| {
+        (
+            text(r, c.caller_id),
+            text(r, c.callee),
+            text(r, c.recv),
+            c.loc,
+        )
+    };
+    let mut seen: HashSet<_> = m.calls.iter().map(|c| key(m, c)).collect();
+    for c in &v.calls {
+        let k = key(&v, c);
+        if seen.insert(k.clone()) {
+            let mut at = |s: &str| {
+                if m.call_text.is_empty() {
+                    m.call_text.push(String::new());
+                }
+                m.call_text.iter().position(|t| t == s).unwrap_or_else(|| {
+                    m.call_text.push(s.to_string());
+                    m.call_text.len() - 1
+                }) as u32
+            };
+            let (caller_id, callee, recv) = (at(&k.0), at(&k.1), at(&k.2));
+            m.calls.push(super::extract::Call {
+                caller_id,
+                callee,
+                loc: k.3,
+                recv,
+            });
+        }
+    }
+    for t in v.cpp_types {
+        if !m.cpp_types.contains(&t) {
+            m.cpp_types.push(t);
+        }
+    }
+    for t in v.type_refs {
+        if !m.type_refs.contains(&t) {
+            m.type_refs.push(t);
+        }
+    }
+}
+
+/// The parse and walk of one source; the flag is whether the tree has an error, or a group at
+/// `starts` (upstream's recovery check) does not sit in an initializer or argument list.
+fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, bool)> {
     parse_root(src, gositter_grammars::cpp::language(), |root| {
         let mut c = Cpp {
             b: Builder::new(rel),
@@ -125,8 +193,32 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         c.cpp_flush_enums();
         c.cpp_flush_fields();
         c.cpp_flush_globals();
-        c.b.res
+        (
+            c.b.res,
+            root.has_error() || !starts.iter().all(|&b| in_list(root, b)),
+        )
     })
+}
+
+/// Upstream's check on a recovered group: the first `initializer_list`, `argument_list` or
+/// `compound_statement` around byte `b` is not a `compound_statement`, and there is one.
+fn in_list(root: Node<'_>, b: usize) -> bool {
+    let mut n = root;
+    while let Some(c) = (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .find(|c| c.start_byte() as usize <= b && b < c.end_byte() as usize)
+    {
+        n = c;
+    }
+    let mut n = Some(n);
+    while let Some(x) = n {
+        match x.kind() {
+            "initializer_list" | "argument_list" => return true,
+            "compound_statement" => return false,
+            _ => n = x.parent(),
+        }
+    }
+    false
 }
 
 /// Go `cppExportMacroRe` (`cpp.go:28`). Anchored: it runs only where a keyword starts, not over
