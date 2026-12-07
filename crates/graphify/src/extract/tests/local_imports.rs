@@ -194,6 +194,8 @@ const CASES: &[Case] = &[
             "src_main_rs imports std",
             "src_main_rs imports_from src_deep_leaf_rs",
             "src_main_rs imports_from src_deep_mod_rs",
+            // D-125: the file imports the declaration its `use` names
+            "src_main_rs imports_from src_helper_assist",
             "src_main_rs imports_from src_helper_rs",
         ],
     ),

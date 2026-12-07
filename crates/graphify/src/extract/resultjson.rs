@@ -30,6 +30,9 @@ impl Result {
             boolean(b, r#","Export":"#, d.export);
             boolean(b, r#","TraitMethod":"#, d.trait_method);
             boolean(b, r#","Nested":"#, d.nested);
+            if !d.mods.is_empty() {
+                fields(b, &[(r#","Mods":"#, &d.mods)]);
+            }
             b.push(b'}');
             Ok(())
         })?;

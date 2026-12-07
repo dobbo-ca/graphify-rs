@@ -52,6 +52,7 @@ fn full() -> Result {
                 export: true,
                 trait_method: true,
                 nested: true,
+                mods: s(6),
             },
             Def {
                 id: s(5),

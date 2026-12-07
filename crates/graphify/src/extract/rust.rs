@@ -54,6 +54,8 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             stub_ids: HashSet::new(),
             tparams: HashSet::new(),
             used: HashMap::new(),
+            roots: HashMap::new(),
+            mods: Vec::new(),
             field_types: HashMap::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
@@ -70,6 +72,20 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 let mut rooted = HashMap::new();
                 if let Some(a) = arg {
                     crate_imports(a, None, src, &mut rooted);
+                }
+                let mut pairs = Vec::new();
+                if let Some(a) = arg {
+                    use_roots(a, None, src, &mut pairs);
+                }
+                for (name, root) in pairs {
+                    match ex.roots.get(&name) {
+                        Some(old) if *old != root => {
+                            ex.roots.insert(name, String::new());
+                        }
+                        _ => {
+                            ex.roots.insert(name, root);
+                        }
+                    }
                 }
                 for name in names {
                     let mut path = rooted.get(&name).cloned().unwrap_or_default();
@@ -388,6 +404,53 @@ fn in_inline_mod(n: Node<'_>) -> bool {
     false
 }
 
+/// Each name that the `use` argument `n` binds, with the first segment of the path it comes by
+/// (`Value` and `serde_json` for `use serde_json::Value`). `root` is that segment when an
+/// enclosing `{..}` list has one.
+fn use_roots(n: Node<'_>, root: Option<&str>, src: &[u8], out: &mut Vec<(String, String)>) {
+    let first = |p: Node<'_>| {
+        node_text(p, src)
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let root_of = |n: Node<'_>| {
+        root.map(str::to_string)
+            .or_else(|| n.child_by_field_name("path").map(first))
+    };
+    match n.kind() {
+        "identifier" => {
+            if let Some(r) = root {
+                out.push((node_text(n, src).into_owned(), r.to_string()));
+            }
+        }
+        "scoped_identifier" => {
+            if let (Some(name), Some(r)) = (n.child_by_field_name("name"), root_of(n)) {
+                out.push((node_text(name, src).into_owned(), r));
+            }
+        }
+        "use_as_clause" => {
+            if let (Some(alias), Some(r)) = (n.child_by_field_name("alias"), root_of(n)) {
+                out.push((node_text(alias, src).into_owned(), r));
+            }
+        }
+        "scoped_use_list" => {
+            if let (Some(list), Some(r)) = (n.child_by_field_name("list"), root_of(n)) {
+                use_roots(list, Some(&r), src, out);
+            }
+        }
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                if let Some(c) = n.named_child(i) {
+                    use_roots(c, root, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The names that the `use` argument `n` binds: the last segment of a path, the alias of
 /// `as`, and each item of a `{..}` list. A glob binds none that the file can name.
 fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
@@ -632,6 +695,11 @@ struct Ex<'a> {
     /// the module path of a `crate::`, `self::` or `super::` import; empty for any other import,
     /// and for two imports of the name. Only a `use` at the top of the file counts.
     used: HashMap<String, String>,
+    /// The names that a `use` at the top of the file binds, each with the first segment of its
+    /// path (`serde_json` for `use serde_json::Value`); empty for two imports of the name.
+    roots: HashMap<String, String>,
+    /// The inline `mod`s that enclose the item being walked.
+    mods: Vec<String>,
     /// `Struct\0field` to the name of the type the field is declared with, for `self.field.m()`
     /// calls. A struct declared twice with different types for a field clears it.
     field_types: HashMap<String, String>,
@@ -653,7 +721,7 @@ impl Ex<'_> {
         let src = self.src;
         match t.kind() {
             "primitive_type" => {}
-            "type_identifier" => self.rust_ref(id, &node_text(t, src), rel, line(t)),
+            "type_identifier" => self.rust_ref(id, &node_text(t, src), rel, line(t), true),
             "scoped_type_identifier" => {
                 if let Some(p) = t.child_by_field_name("path")
                     && p.kind() != "bracketed_type"
@@ -661,7 +729,7 @@ impl Ex<'_> {
                     let text = node_text(p, src);
                     let first = text.split_once("::").map_or(&*text, |(f, _)| f);
                     if first != "Self" && !self.tparams.contains(first) {
-                        self.rust_ref(id, &field_text(t, "name", src), rel, line(t));
+                        self.rust_ref(id, &field_text(t, "name", src), rel, line(t), false);
                     }
                 }
             }
@@ -696,9 +764,20 @@ impl Ex<'_> {
         }
     }
 
-    fn rust_ref(&mut self, id: &str, name: &str, rel: &str, loc: Loc) {
+    /// `plain`: the name is written bare, so a `use` of the file may bring it in.
+    fn rust_ref(&mut self, id: &str, name: &str, rel: &str, loc: Loc, plain: bool) {
         if !self.tparams.contains(name) && (!rust_builtin(name) || self.local.contains(name)) {
+            let n = self.b.res.type_refs.len();
             self.b.ref_(id, name, rel, false, loc);
+            // graphify-rs-0gc.5: the resolver binds it by the crate the path of the `use` starts
+            // in. A `use` of the file does not reach into an inline module.
+            if plain
+                && self.mod_depth == 0
+                && let Some(root) = self.roots.get(name).filter(|r| !r.is_empty()).cloned()
+                && let Some(t) = self.b.res.type_refs.get_mut(n)
+            {
+                t.qual = root;
+            }
         }
     }
 
@@ -738,7 +817,9 @@ impl Ex<'_> {
                 "mod_item" => {
                     if let Some(body) = c.child_by_field_name("body") {
                         self.mod_depth += 1;
+                        self.mods.push(field_text(c, "name", self.src).into_owned());
                         self.rust_items(body);
+                        self.mods.pop();
                         self.mod_depth -= 1;
                     } else {
                         let name = field_text(c, "name", self.src);
@@ -1066,6 +1147,11 @@ impl Ex<'_> {
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
+        if !self.mods.is_empty()
+            && let Some(d) = self.b.res.defs.last_mut()
+        {
+            d.mods = self.mods.join("::");
+        }
         self.rust_signature(&id, n);
         self.rust_calls(n.child_by_field_name("body"), &id, None);
     }

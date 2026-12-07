@@ -31,6 +31,8 @@ pub struct Def {
     pub trait_method: bool,
     /// A Rust type declared inside an inline `mod`: a `crate::m::T` path does not name it.
     pub nested: bool,
+    /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
+    pub mods: String,
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -43,6 +45,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     export => "Export",
     trait_method => "TraitMethod",
     nested => "Nested",
+    mods => "Mods" omitempty,
 });
 
 /// Go `extract.Call`: indexes into `Result::call_text`.
