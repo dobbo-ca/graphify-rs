@@ -290,3 +290,73 @@ fn test_csharp_scala_nested_sibling_call_does_not_bind_to_namesake() {
     assert!(out_of(&nodes, &edges, "Builder.Build()", "calls").is_empty());
     assert!(out_of(&nodes, &edges, "Builder.build()", "calls").is_empty());
 }
+
+/// A file of `jtype` made public in `pkg`.
+fn ptype(pkg: &str, name: &str) -> String {
+    format!(
+        "package {pkg};\n{}",
+        jtype(name).replace("class ", "public class ")
+    )
+}
+
+/// `test_nested_receiver_uses_package_and_explicit_import`
+#[test]
+fn test_java_nested_receiver_uses_package_and_explicit_import() {
+    for (import, recv) in [
+        ("", "alpha.Item.Builder"),
+        ("import alpha.Item;\n", "Item.Builder"),
+        ("import alpha.Item.Builder;\n", "Builder"),
+    ] {
+        let (alpha, beta) = (ptype("alpha", "Item"), ptype("beta", "Item"));
+        let loader = format!(
+            "{import}class Loader {{\n void run() {{ new {recv}().size(1).setEnabled(true); }}\n}}\n"
+        );
+        let all = [
+            ("alpha/Item.java", alpha.as_str()),
+            ("beta/Item.java", beta.as_str()),
+            ("Loader.java", loader.as_str()),
+        ];
+        for srcs in [all, [all[2], all[1], all[0]]] {
+            let (nodes, edges) = run(&srcs);
+            let got = run_targets(&nodes, &edges);
+            assert_eq!(got.len(), 1, "{import}{recv} {got:?}");
+            assert_eq!(got[0].0, "alpha/Item.java", "{import}{recv}");
+        }
+    }
+}
+
+/// `test_top_level_package_receivers_do_not_lose_qualification`
+#[test]
+fn test_java_top_level_package_receivers_keep_qualification() {
+    for (import, recv) in [
+        ("", "alpha.Builder"),
+        ("import alpha.Builder;\n", "Builder"),
+    ] {
+        let top = |p: &str| {
+            format!(
+                "package {p};\npublic class Builder {{\n public void setEnabled(boolean x) {{}}\n}}\n"
+            )
+        };
+        let (alpha, beta) = (top("alpha"), top("beta"));
+        let loader = format!(
+            "{import}class Loader {{\n void run() {{ new {recv}().setEnabled(true); }}\n}}\n"
+        );
+        let (nodes, edges) = run(&[
+            ("alpha/Builder.java", &alpha),
+            ("beta/Builder.java", &beta),
+            ("Loader.java", &loader),
+        ]);
+        let got = run_targets(&nodes, &edges);
+        assert_eq!(got.len(), 1, "{import}{recv} {got:?}");
+        assert_eq!(got[0].0, "alpha/Builder.java");
+    }
+}
+
+/// `test_unknown_qualified_type_does_not_bind_same_named_local`
+#[test]
+fn test_java_unknown_qualified_type_does_not_bind_same_named_local() {
+    let item = jtype("Item");
+    let loader = "import external.Item;\nclass Loader {\n void run() { new Item.Builder().setEnabled(true); }\n}\n";
+    let (nodes, edges) = run(&[("Item.java", &item), ("Loader.java", loader)]);
+    assert!(run_targets(&nodes, &edges).is_empty());
+}

@@ -1417,36 +1417,95 @@ pub(crate) fn resolve_java_chains(
             }
         }
     }
+    // D-166: a file's package and the type paths it imports (`a.b.*` as `a.b`).
+    let file_pkg: HashMap<&str, &str> = results
+        .iter()
+        .map(|r| (r.file.as_str(), r.go_pkg.as_str()))
+        .collect();
+    let file_imps: HashMap<&str, Vec<&str>> = results
+        .iter()
+        .map(|r| {
+            (
+                r.file.as_str(),
+                r.imps.iter().map(|i| i.spec.as_str()).collect(),
+            )
+        })
+        .collect();
+    // The labels of a type node and its owners, outermost first.
+    let chain_of = |id: &str| -> Vec<&str> {
+        let mut out = vec![node_label.get(id).copied().unwrap_or("")];
+        let mut cur = id;
+        while let Some(p) = parent.get(cur) {
+            out.push(node_label.get(p).copied().unwrap_or(""));
+            cur = p;
+        }
+        out.reverse();
+        out
+    };
     // A name defined twice is the near file's.
     let type_named = |name: &str, near: &str| -> String {
         let mut defs: Vec<String> = types.get(type_tail(name)).cloned().unwrap_or_default();
         // D-162: `Item/Builder` keeps the `Builder` nested in an `Item`, and, with none, the
         // namesakes it could not tell apart.
         let quals: Vec<&str> = name.split('/').rev().skip(1).collect();
-        if !quals.is_empty() {
-            let depth = |id: &String| -> Option<usize> {
-                let (mut cur, mut hit) = (id.as_str(), 0);
-                for q in &quals {
-                    let Some(p) = parent.get(cur) else { break };
-                    if node_label.get(p) != Some(q) {
-                        return None;
-                    }
-                    (cur, hit) = (p, hit + 1);
-                }
-                Some(hit)
-            };
-            let fit: Vec<(String, usize)> = defs
-                .iter()
-                .filter_map(|d| depth(d).map(|h| (d.clone(), h)))
-                .collect();
-            let best = fit.iter().map(|f| f.1).max().unwrap_or(0);
-            defs = fit
-                .into_iter()
-                .filter(|f| f.1 == best)
-                .map(|f| f.0)
-                .collect();
-        }
         let near_file = id_file.get(near).map_or("", String::as_str);
+        // D-166: a qualifier past the owners spells the package, and a single-type import of
+        // the first name fixes the type it means (upstream #5185).
+        let first = name.split('/').next().unwrap_or("");
+        let want: Vec<&str> = file_imps
+            .get(near_file)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .copied()
+            .filter(|i| i.rsplit('.').next() == Some(first) && i.contains('.'))
+            .collect();
+        let depth = |id: &String| -> Option<usize> {
+            let (mut cur, mut hit) = (id.as_str(), 0);
+            for q in &quals {
+                let Some(p) = parent.get(cur) else { break };
+                if node_label.get(p) != Some(q) {
+                    return None;
+                }
+                (cur, hit) = (p, hit + 1);
+            }
+            if id.starts_with('#') {
+                return Some(hit);
+            }
+            let file = node_file.get(id).map_or("", String::as_str);
+            let pkg = file_pkg.get(file).copied().unwrap_or("");
+            let spare = quals[hit..]
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()
+                .join(".");
+            if !spare.is_empty() && spare != pkg {
+                return None;
+            }
+            if !want.is_empty() && file != near_file {
+                let chain = chain_of(id);
+                let owner = chain[..chain.len() - hit].join(".");
+                let fqn = if pkg.is_empty() {
+                    owner
+                } else {
+                    format!("{pkg}.{owner}")
+                };
+                if !want.contains(&fqn.as_str()) {
+                    return None;
+                }
+            }
+            Some(hit)
+        };
+        let fit: Vec<(String, usize)> = defs
+            .iter()
+            .filter_map(|d| depth(d).map(|h| (d.clone(), h)))
+            .collect();
+        let best = fit.iter().map(|f| f.1).max().unwrap_or(0);
+        defs = fit
+            .into_iter()
+            .filter(|f| f.1 == best)
+            .map(|f| f.0)
+            .collect();
         if defs.len() > 1 {
             defs = keep(&defs, |id| {
                 node_file.get(id).map_or("", String::as_str) == near_file
@@ -1457,6 +1516,7 @@ pub(crate) fn resolve_java_chains(
         if defs.len() == 1
             && !defs[0].starts_with('#')
             && (!quals.is_empty()
+                || !want.is_empty()
                 || !parent.contains_key(defs[0].as_str())
                 || node_file.get(&defs[0]).map_or("", String::as_str) == near_file)
         {
