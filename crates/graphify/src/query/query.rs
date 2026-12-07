@@ -446,16 +446,43 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
     let mut g: Graph = json::unmarshal(data).map_err(|e| parsing(path, &e))?;
     g.path = path.to_path_buf();
-    for (i, n) in g.nodes.iter().enumerate() {
-        g.by_id.insert(n.id.clone(), i);
-    }
-    for (i, l) in g.links.iter().enumerate() {
-        let (s, t) = (l.source.clone(), l.target.clone());
-        g.adj.entry(s.clone()).or_default().insert(t.clone());
-        g.adj.entry(t.clone()).or_default().insert(s.clone());
-        g.edge.entry((s, t)).or_default().push(i);
-    }
+    g.reindex();
     Ok(g)
+}
+
+impl Graph {
+    /// Builds `by_id`, `adj` and `edge` from `nodes` and `links`.
+    fn reindex(&mut self) {
+        self.by_id.clear();
+        self.adj.clear();
+        self.edge.clear();
+        for (i, n) in self.nodes.iter().enumerate() {
+            self.by_id.insert(n.id.clone(), i);
+        }
+        for (i, l) in self.links.iter().enumerate() {
+            let (s, t) = (l.source.clone(), l.target.clone());
+            self.adj.entry(s.clone()).or_default().insert(t.clone());
+            self.adj.entry(t.clone()).or_default().insert(s.clone());
+            self.edge.entry((s, t)).or_default().push(i);
+        }
+    }
+
+    /// The graph without the nodes `drop` accepts and the links touching them, so a dropped node
+    /// neither seeds nor bridges a traversal (upstream `query --no-tests` / `--exclude`).
+    pub fn without_nodes(&self, drop: impl Fn(&Node) -> bool) -> Graph {
+        let gone: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .filter(|n| drop(n))
+            .map(|n| n.id.as_str())
+            .collect();
+        let mut g = self.clone();
+        g.nodes.retain(|n| !gone.contains(n.id.as_str()));
+        g.links
+            .retain(|l| !gone.contains(l.source.as_str()) && !gone.contains(l.target.as_str()));
+        g.reindex();
+        g
+    }
 }
 
 /// Go `os.ReadFile`, its error as Go's `*PathError` text.

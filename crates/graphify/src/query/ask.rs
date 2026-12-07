@@ -490,7 +490,7 @@ fn qualified_tail(norm: &str) -> Option<(usize, String)> {
     (n > 0).then(|| (n, search_tokens(tail).join(" ")))
 }
 
-/// Upstream `_query_path_weight`: tests and docs count `DEMOTE_WEIGHT` unless the question asks
+/// Upstream `_query_path_weight`: tests, docs and images count `DEMOTE_WEIGHT` unless the question asks
 /// for them (`config` is no keep word).
 fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
     let path = n.source_file.replace('\\', "/");
@@ -508,6 +508,7 @@ fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
         && (path.is_empty()
             || n.file_type == "document"
             || n.file_type == "paper"
+            || n.file_type == "image"
             || DOC_SUFFIXES.iter().any(|s| file[0].ends_with(s))
             || dirs.iter().any(|d| DOC_DIRS.contains(d)))
     {
