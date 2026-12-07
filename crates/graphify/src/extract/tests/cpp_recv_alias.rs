@@ -310,6 +310,19 @@ fn inherited_field_in_a_method_and_through_a_qualified_base() {
 }
 
 #[test]
+fn inherited_field_in_a_method_of_a_class_with_an_outside_base() {
+    // `ext::Base` is not the corpus `Base`: the fields of `D` are unknown inside its methods.
+    let e = edges(&[(
+        "a.cpp",
+        "struct Actions { void Work(); };\nstruct Base { Actions actions; };\nstruct D : ext::Base {\n  void Run();\n  void Tick() { this->actions.Work(); }\n  Actions own;\n  void Mine() { own.Work(); }\n};\nvoid D::Run() { actions.Work(); }\n",
+    )]);
+    for s in ["D.Run()", "D.Tick()"] {
+        assert!(!has(&e, s, "Actions.Work()"), "{s}: {e:?}");
+    }
+    assert!(has(&e, "D.Mine()", "Actions.Work()"), "{e:?}");
+}
+
+#[test]
 fn nearest_field_hides_a_base_field() {
     let e = edges(&[(
         "a.cpp",

@@ -628,7 +628,8 @@ impl CppTypes {
     /// The type of a field of `class`, unless the class is defined more than once. D-174: a field
     /// the class does not declare is the one a base, however far up, declares; "" when two paths
     /// reach one, a base is not defined in the corpus, or a method of that name lies in between.
-    fn field(&self, class: &str, name: &str) -> &str {
+    /// Without `inherit` only the class's own field counts.
+    fn field(&self, class: &str, name: &str, inherit: bool) -> &str {
         let own = |c: &str| {
             self.fields
                 .get(&(c.to_string(), name.to_string()))
@@ -640,6 +641,9 @@ impl CppTypes {
         }
         if let Some(t) = own(class) {
             return t;
+        }
+        if !inherit {
+            return "";
         }
         let mut found: Vec<&str> = Vec::new();
         let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
@@ -838,11 +842,13 @@ impl CppTypes {
                 // The one local of that name: its type, which is not known or not certain.
                 Some(local) => local?.to_string(),
                 None if class.is_empty() || self.globals.contains(first) => return None,
-                None => self.field(class, first).to_string(),
+                None => self.field(class, first, class_known).to_string(),
             }
         };
         t = self.expand(&t);
         let mut op = parts[0].1;
+        // `this->f` in a method whose bases are not all known (#209 review): own fields only.
+        let mut inherit = first != "this" || class_known;
         for (f, next) in &parts[1..] {
             // Only `->` reaches through a smart pointer.
             if let Some(inner) = t.strip_prefix('~') {
@@ -854,7 +860,8 @@ impl CppTypes {
             if t.is_empty() {
                 return None;
             }
-            t = self.expand(self.field(&t, f));
+            t = self.expand(self.field(&t, f, inherit));
+            inherit = true;
             op = next;
         }
         // The last operator is the call's own, which `recv` does not hold.
