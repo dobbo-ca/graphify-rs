@@ -273,7 +273,7 @@ pub(super) fn cmd_lookup(
 
 /// The source tree the graph at `graph_path` was built from: the root its `.graphify_root`
 /// marker records when that is usable, else the directory above graphify-out.
-fn source_root(graph_path: &str) -> String {
+pub(super) fn source_root(graph_path: &str) -> String {
     let out = gostd::filepath::dir(graph_path);
     let base = gostd::filepath::dir(&out);
     let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));

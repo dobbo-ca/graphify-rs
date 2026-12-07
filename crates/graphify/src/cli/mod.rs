@@ -20,6 +20,7 @@ pub mod maintenance;
 mod outfp;
 mod prof;
 pub mod save_result;
+mod section;
 mod semantic;
 pub mod serve;
 mod sigpipe;
@@ -137,6 +138,11 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"def" | b"callers" | b"callees" | b"chain" | b"importers" | b"tests" | b"outline"
         | b"show" => lookup::cmd_lookup(cmd.as_encoded_bytes(), rest, stdout, stderr),
         b"god-nodes" => main::cmd_god_nodes(rest, stdout, stderr),
+        // D-147 (upstream 0.9.126): the text of a Markdown section; file-level import cycles.
+        b"section" => section::cmd_section(rest, stdout, stderr),
+        b"cycles" | b"import-cycles" | b"import_cycles" => {
+            section::cmd_cycles(rest, stdout, stderr)
+        }
         b"extract" if rest.is_empty() => return must_arg(stderr, "extract <file>"),
         b"extract" => main::cmd_extract(rest, stdout, stderr),
         b"export" if rest.is_empty() => {
@@ -201,6 +207,8 @@ usage:
   graphify show NAME           the full source body of a symbol [--graph path]
   (def, callers, callees, chain, importers, tests, outline, show and query also take --ref REV: answer for another git revision, without a checkout)
   graphify god-nodes           most-connected nodes [--top N --graph path --json]
+  graphify section "X"         print the text of a Markdown section (heading and subsections) [--max-chars N --graph path]; "docs/api.md::X" picks X in one file; exit 3 ambiguous, 4 no match
+  graphify cycles              circular import dependencies at the file level [--max-length N --top N --graph path --json]
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots
   graphify merge-driver <base> <current> <other>  git merge driver: union-merge two graph.json files

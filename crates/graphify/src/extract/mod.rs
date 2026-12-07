@@ -50,6 +50,7 @@ pub use extract::{
     SegVal, TypeRef, file, file_from_bytes,
 };
 pub use manifest::introspect_manifests;
+pub(crate) use markdown::headings as markdown_headings;
 pub use mcpconfig::is_mcp_config_path;
 pub use resolve::{join, resolve, resolve_parts};
 

@@ -118,19 +118,10 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             }
         }
 
-        let Some(m) = MD_HEADING.find_string_submatch(line_text) else {
+        let Some((level, title)) = heading_of(line_text) else {
             continue;
         };
-        let level = m[1].unwrap_or("").len();
-        let mut title = trim_space(m[2].unwrap_or(""));
-        // strip a closing `#` run (all of the title, or preceded by a space or tab)
-        let stripped = title.trim_end_matches('#');
-        if stripped.is_empty() || stripped.ends_with([' ', '\t']) {
-            title = trim_space(stripped);
-        }
-        if title.is_empty() {
-            continue;
-        }
+        let title = title.as_str();
         let mut hid = make_id(&[&concept_id, title]);
         if seen.contains(&hid) {
             // disambiguate a repeated heading title by its line
@@ -164,6 +155,49 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         stack.push((level, hid));
     }
     res
+}
+
+/// An ATX heading line as its level and title (closing `#` run stripped); `None` for a line that
+/// is no heading or has an empty title.
+fn heading_of(line_text: &str) -> Option<(usize, String)> {
+    let m = MD_HEADING.find_string_submatch(line_text)?;
+    let level = m[1].unwrap_or("").len();
+    let mut title = trim_space(m[2].unwrap_or(""));
+    // strip a closing `#` run (all of the title, or preceded by a space or tab)
+    let stripped = title.trim_end_matches('#');
+    if stripped.is_empty() || stripped.ends_with([' ', '\t']) {
+        title = trim_space(stripped);
+    }
+    (!title.is_empty()).then(|| (level, title.to_string()))
+}
+
+/// The headings [`extract_markdown`] turns into nodes, as `(file-absolute line, level, title)`:
+/// ATX headings outside frontmatter and code fences (the `section` command reads them back).
+pub(crate) fn headings(s: &str) -> Vec<(usize, usize, String)> {
+    let (_, body) = split_frontmatter(s);
+    let offset = s[..s.len() - body.len()].matches('\n').count();
+    let mut out = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+    for (i, line_text) in body.split('\n').enumerate() {
+        if let Some((oc, on)) = open_fence {
+            if fence(line_text)
+                .is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
+            {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((c, k, rest)) = fence(line_text)
+            && (c == b'~' || !rest.contains('`'))
+        {
+            open_fence = Some((c, k));
+            continue;
+        }
+        if let Some((level, title)) = heading_of(line_text) {
+            out.push((offset + i + 1, level, title));
+        }
+    }
+    out
 }
 
 /// Go `addRef`: records `target`, trimmed, as an MDRef of the concept node unless it is empty.
