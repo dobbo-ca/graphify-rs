@@ -316,15 +316,17 @@ impl McpServer {
             Ok(d) => d.clamp(1, 6),
             Err(e) => return e,
         };
-        if let Err(e) = safe_int_arg(args, "token_budget", 2000) {
-            return e;
-        }
+        let budget = match safe_int_arg(args, "token_budget", 2000) {
+            Ok(b) if b >= 1 => b,
+            Ok(_) => 2000,
+            Err(e) => return e,
+        };
         query::ask(
             &self.ctx.g,
             question,
             dfs,
             depth,
-            arg_token_budget(args),
+            budget,
             &arg_strings(args, "context_filter"),
         )
     }

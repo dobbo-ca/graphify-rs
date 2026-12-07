@@ -867,3 +867,16 @@ fn test_tool_graph_stats_reports_unclassified() {
         "graph_stats missing the coverage line:\n{out}"
     );
 }
+
+#[test]
+fn test_tool_query_graph_token_budget_numeric_string() {
+    let srv = big_server(500);
+    let q = |v: Option<Value>| {
+        let mut a = vec![("question", s("hub"))];
+        a.extend(v.map(|v| ("token_budget", v)));
+        srv.tool_query_graph(&args(&a))
+    };
+    let num = q(Some(n(50.0)));
+    assert_eq!(q(Some(s("50"))), num);
+    assert_ne!(q(None), num);
+}
