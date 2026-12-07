@@ -2206,6 +2206,40 @@ fn test_php_two_traits_declaring_a_name_tie_for_explicit_scope() {
 }
 
 #[test]
+fn test_php_tied_traits_in_different_dirs_bind_nothing_for_explicit_scope() {
+    let ext = run(&[
+        (
+            "app/Mixin.php",
+            "<?php\ntrait Mixin {\n    public function helper() { return 2; }\n}\n",
+        ),
+        (
+            "lib/Other.php",
+            "<?php\ntrait Other {\n    public function helper() { return 4; }\n}\n",
+        ),
+        (
+            "app/Child.php",
+            "<?php\nclass Child {\n    use Mixin, Other;\n}\n",
+        ),
+        (
+            "app/Caller.php",
+            "<?php\nclass Caller {\n    public function viaScope() { return Child::helper(); }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Mixin.helper()"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Other.helper()"
+    ));
+}
+
+#[test]
 fn test_php_static_calls_resolve_through_self_and_parent() {
     let ext = run(&[
         (

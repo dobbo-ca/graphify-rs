@@ -794,6 +794,7 @@ pub fn resolve_parts(
     }
 
     // D-144: `Child::m()` cites the using type by its label, so a trait method answers to it too.
+    // A tie (several ids for one name) gets no label: it binds nothing, as in upstream.
     let labels: HashMap<&str, &str> = results
         .iter()
         .flat_map(|r| &r.nodes)
@@ -803,7 +804,7 @@ pub fn resolve_parts(
         if let Some((cls, _)) = k.split_once('\x00')
             && let Some(l) = labels.get(cls)
         {
-            for id in &v {
+            for id in v.iter().filter(|_| v.len() == 1) {
                 if let Some(q) = quals.get_mut(id)
                     && !contains(&q.own, l)
                 {
