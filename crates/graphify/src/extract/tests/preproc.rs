@@ -77,8 +77,8 @@ fn test_c_items_inside_conditionals() {
         ["guard.h:in_extern()", "calls", "guard.h:inl()"],
         ["a.c:in_else()", "calls", "a.c:base()"],
         ["a.c:nested()", "calls", "a.c:in_if()"],
-        ["guard.h:guard.h", "imports_from", "other.h:other.h"],
-        ["a.c:a.c", "imports_from", "guard.h:guard.h"],
+        ["guard.h:guard.h", "imports", "other.h:other.h"],
+        ["a.c:a.c", "imports", "guard.h:guard.h"],
     ] {
         assert!(has_edge(&edges, want), "missing edge {want:?}\n{edges:?}");
     }
@@ -115,7 +115,7 @@ fn test_cpp_items_inside_conditionals() {
         ["w.hpp:Widget", "contains", "w.hpp:Widget.extra()"],
         ["w.hpp:Widget.extra()", "calls", "w.hpp:Widget.draw()"],
         ["w.hpp:Widget", "inherits", "dep.hpp:Base"],
-        ["w.hpp:w.hpp", "imports_from", "dep.hpp:dep.hpp"],
+        ["w.hpp:w.hpp", "imports", "dep.hpp:dep.hpp"],
         ["e.cpp:single_extern()", "calls", "e.cpp:plain_extern()"],
     ] {
         assert!(has_edge(&edges, want), "missing edge {want:?}\n{edges:?}");

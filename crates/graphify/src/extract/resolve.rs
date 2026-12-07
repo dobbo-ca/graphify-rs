@@ -1110,6 +1110,10 @@ fn import_edges<'r>(
             }
             file_has = Some(fh);
         }
+        let c_fam = {
+            let ext = to_lower(path::ext(&r.file));
+            is_c_source(&ext) || is_c_header(&ext)
+        };
         for (im, targets) in r.imps.iter().zip(tg) {
             let next = src_num.len() as u32;
             let src = *src_num.entry(&im.file_id).or_insert(next);
@@ -1196,7 +1200,12 @@ fn import_edges<'r>(
                     ImpRec {
                         imp: im,
                         tgt: tid,
-                        rel: Relation::default(),
+                        // D-134: a resolved C include is `imports`, as upstream.
+                        rel: if c_fam {
+                            Relation::IMPORTS
+                        } else {
+                            Relation::default()
+                        },
                         type_only: im.type_only,
                         external: false,
                         deferred: false,
@@ -1217,7 +1226,17 @@ fn import_edges<'r>(
                 continue;
             }
             if ext_seen.insert(dep.clone()) {
-                imp_nodes.push(dep_node(&im.spec, &dep));
+                // D-134: a C include is labelled by its module stem (`stdio`), as upstream.
+                let label = if c_fam {
+                    let base = im.spec.rsplit('/').next().unwrap_or_default();
+                    base.split('.').next().unwrap_or_default()
+                } else {
+                    &im.spec
+                };
+                imp_nodes.push(dep_node(
+                    if label.is_empty() { &im.spec } else { label },
+                    &dep,
+                ));
             }
             push(
                 &mut parts,

@@ -303,9 +303,5 @@ fn import_query_and_fragment_are_stripped_d099() {
             "#include \"C#/api.h\"\nint m(void) {\n  return api();\n}\n",
         ),
     ]);
-    assert!(
-        has(&c, "m.c:m.c", "imports_from", "C#/api.h:api.h"),
-        "{:?}",
-        c.1
-    );
+    assert!(has(&c, "m.c:m.c", "imports", "C#/api.h:api.h"), "{:?}", c.1);
 }
