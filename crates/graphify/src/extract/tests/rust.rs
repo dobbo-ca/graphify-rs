@@ -3989,3 +3989,153 @@ fn test_module_path_call_into_an_inline_module_binds_in_the_file_d125() {
         assert!(conf("src/lib.rs:run()", t).is_empty(), "{t}");
     }
 }
+
+/// The `implements` / `inherits` / `references` edges of one file, as (source, relation, target).
+fn trait_edges(src: &str) -> BTreeSet<(String, String, String)> {
+    let ext = run(&[("lib.rs", src)]);
+    let mut out = BTreeSet::new();
+    for r in ["implements", "inherits", "references"] {
+        for (s, t) in pairs(&ext, r) {
+            out.insert((s, r.to_string(), t));
+        }
+    }
+    out
+}
+
+fn edge_set(v: &[(&str, &str, &str)]) -> BTreeSet<(String, String, String)> {
+    v.iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect()
+}
+
+const TEMPS: &str = "pub struct Celsius(pub f64);\npub struct Fahrenheit(pub f64);\n";
+const JOBS: &str = "pub struct Job;\npub struct Report;\n";
+
+#[test]
+fn test_rust_prelude_trait_argument_is_not_implemented_d141() {
+    // Upstream #5332: `impl From<Celsius> for Fahrenheit` made `Fahrenheit implements Celsius`.
+    let got = trait_edges(&format!(
+        "{TEMPS}impl From<Celsius> for Fahrenheit {{\n    fn from(c: Celsius) -> Self {{\n        Fahrenheit(c.0)\n    }}\n}}\n"
+    ));
+    assert!(!got.iter().any(|e| e.1 == "implements"), "{got:?}");
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "references", "Celsius")])
+                .into_iter()
+                .next()
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn test_rust_prelude_supertrait_argument_is_not_inherited_d141() {
+    let got = trait_edges(&format!("{TEMPS}pub trait Reading: Into<Celsius> {{}}\n"));
+    assert!(!got.iter().any(|e| e.1 == "inherits"), "{got:?}");
+}
+
+#[test]
+fn test_rust_fn_sugar_supertrait_is_not_inherited_d141() {
+    for sup in ["Fn(Job) -> Report", "for<'a> Fn(&'a Job) -> Report"] {
+        let got = trait_edges(&format!("{JOBS}pub trait Handler: {sup} {{}}\n"));
+        assert!(!got.iter().any(|e| e.1 == "inherits"), "{sup}: {got:?}");
+    }
+}
+
+#[test]
+fn test_rust_user_trait_argument_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait Convert<T> {{}}\nimpl Convert<Celsius> for Fahrenheit {{}}\npub trait Reading: Convert<Celsius> {{}}\npub trait Borrowed: for<'a> Convert<&'a Celsius> {{}}\n"
+    ));
+    for e in [
+        ("Fahrenheit", "implements", "Convert"),
+        ("Reading", "inherits", "Convert"),
+        ("Borrowed", "inherits", "Convert"),
+        ("Borrowed", "references", "Celsius"),
+    ] {
+        assert!(
+            got.contains(&edge_set(&[e]).into_iter().next().unwrap()),
+            "{e:?} {got:?}"
+        );
+    }
+    assert!(
+        !got.iter().any(|e| e.2 == "Celsius" && e.1 != "references"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_local_prelude_name_trait_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait From<T> {{}}\nimpl From<Celsius> for Fahrenheit {{}}\n"
+    ));
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "implements", "From")])
+                .into_iter()
+                .next()
+                .unwrap()
+        ),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_generic_type_parameter_is_not_a_reference_d141() {
+    // Upstream #5680: `T` is a parameter, but a real type of the same name outside it resolves.
+    let got = trait_edges(
+        "pub trait Tr {}\npub struct Box<T: Tr> {\n    inner: T,\n}\nimpl<T: Tr> Box<T> {\n    pub fn get(&self) -> &T {\n        &self.inner\n    }\n}\n",
+    );
+    assert!(!got.iter().any(|e| e.2 == "T"), "{got:?}");
+}
+
+#[test]
+fn test_rust_qualified_path_matching_a_type_parameter_is_kept_d141() {
+    // Upstream #5680: `tree::Node` cannot name a parameter, even beside `<Node>`.
+    let got = trait_edges(
+        "pub mod tree {\n    pub struct Node;\n    pub struct Error;\n}\npub fn convert<Node: Clone>(input: Node, real: tree::Node) -> tree::Node {\n    real\n}\npub struct Wrapper<Error> {\n    inner: Error,\n    cause: tree::Error,\n}\npub enum Msg<Node> {\n    Local(Node),\n    Remote(crate::tree::Node),\n}\n",
+    );
+    for e in [
+        ("convert()", "references", "Node"),
+        ("Wrapper", "references", "Error"),
+        ("Msg", "references", "Node"),
+    ] {
+        assert!(
+            got.contains(&edge_set(&[e]).into_iter().next().unwrap()),
+            "{e:?} {got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_type_parameters_emit_no_references_d141() {
+    // Upstream #5680: blanket impl, const generic, trait and impl scoped parameters.
+    let ext = run(&[
+        (
+            "lib.rs",
+            "pub trait Runtime {}\npub trait Named {\n    fn name(&self) -> String;\n}\npub struct App<R: Runtime> {\n    runtime: R,\n}\nimpl<R: Runtime> App<R> {\n    pub fn runtime(&self) -> &R {\n        &self.runtime\n    }\n}\npub fn spawn<R: Runtime, F: Fn() -> R>(make: F) -> App<R> {\n    App { runtime: make() }\n}\nimpl<T: Clone> Named for T {\n    fn name(&self) -> String {\n        String::new()\n    }\n}\npub fn first<T>(items: Vec<T>) -> Option<T> {\n    items.into_iter().next()\n}\npub struct Wrap<W>(W);\npub enum Either<A, B> {\n    Left(A),\n    Right { value: B },\n}\npub struct Buf<const N: usize> {\n    data: [u8; N],\n}\npub trait Store<K> {\n    fn get(&self, key: K) -> Option<App<K>>;\n}\npub trait Sub<Q>: Store<Q> {}\nimpl<V: Clone> Store<V> for Wrap<V> {\n    fn get(&self, key: V) -> Option<App<V>> {\n        None\n    }\n}\nimpl<C> Wrap<C> {\n    const EMPTY: Option<Wrap<C>> = None;\n}\n",
+        ),
+        (
+            "other.rs",
+            "pub struct R;\npub fn make_r() -> R {\n    R\n}\n",
+        ),
+    ]);
+    let refs = pairs(&ext, "references");
+    let params = ["R", "F", "T", "W", "A", "B", "N", "K", "Q", "V", "C"];
+    let leaked: Vec<_> = refs
+        .iter()
+        .filter(|(s, t)| params.contains(&t.as_str()) && s != "make_r()")
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+    for (s, t) in [
+        ("spawn()", "App"),
+        ("Wrap.get()", "App"),
+        ("Wrap.EMPTY", "Wrap"),
+        ("make_r()", "R"),
+    ] {
+        assert!(
+            refs.contains(&(s.to_string(), t.to_string())),
+            "{s} {t} {refs:?}"
+        );
+    }
+}
