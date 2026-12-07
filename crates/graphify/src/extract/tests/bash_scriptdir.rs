@@ -27,6 +27,7 @@ fn test_dirname_invocation_in_own_folder() {
         r#""$(dirname "$0")/helpers.sh" --flag"#,
         r#"bash "$(dirname "$0")/helpers.sh" build"#,
         r#""$(dirname "${BASH_SOURCE[0]}")/helpers.sh""#,
+        r#"$(dirname "$0")/helpers.sh"#,
     ] {
         let root = TempDir::new();
         root.write("helpers.sh", b"#!/bin/bash\necho helper\n");
@@ -129,4 +130,65 @@ fn test_command_substitution_call_in_argument_and_test() {
         &run,
         &make_id(&["a.sh", "build"])
     ));
+}
+
+#[test]
+fn test_unquoted_root_variable_invocation() {
+    let root = TempDir::new();
+    root.write("helpers.sh", b"echo helper\n");
+    root.write(
+        "deploy.sh",
+        b"ROOT=\"$(dirname \"$0\")\"\n$ROOT/helpers.sh --x\n",
+    );
+    let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
+    assert!(
+        has(
+            &ext.edges,
+            "calls",
+            &make_id(&["deploy.sh"]),
+            &make_id(&["helpers.sh"])
+        ),
+        "{:?}",
+        ext.edges
+    );
+}
+
+#[test]
+fn test_zero_hop_source_binds_sibling_not_root_file() {
+    let root = TempDir::new();
+    root.write("lib.sh", b"r() { :; }\n");
+    root.write("lib/x.sh", b"r() { :; }\n");
+    root.write("bin/lib.sh", b"l() { :; }\n");
+    root.write("bin/lib/x.sh", b"l() { :; }\n");
+    root.write(
+        "bin/tool.sh",
+        concat!(
+            "source \"$(dirname \"$0\")/lib.sh\"\n",
+            "D=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n",
+            "source \"$D/lib/x.sh\"\n",
+        )
+        .as_bytes(),
+    );
+    let fs = [
+        "bin/tool.sh",
+        "bin/lib.sh",
+        "bin/lib/x.sh",
+        "lib.sh",
+        "lib/x.sh",
+    ];
+    let ext = resolve_files(&root, &fs);
+    let tool = make_id(&["bin/tool.sh"]);
+    for f in ["bin/lib.sh", "bin/lib/x.sh"] {
+        assert!(
+            has(&ext.edges, "imports_from", &tool, &make_id(&[f])),
+            "{f}: {:?}",
+            ext.edges
+        );
+    }
+    for f in ["lib.sh", "lib/x.sh"] {
+        assert!(
+            !has(&ext.edges, "imports_from", &tool, &make_id(&[f])),
+            "{f}"
+        );
+    }
 }

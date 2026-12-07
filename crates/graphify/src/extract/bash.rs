@@ -146,7 +146,13 @@ fn bash_command(
     }
     if name == "source" || name == "." {
         let raw = first_arg(n, src);
-        let spec = script_dir_path(&raw, vars, true).unwrap_or_else(|| unquote(&raw).to_string());
+        // A script-dir path is relative to this file: `./` keeps a zero-hop `lib/x.sh` from
+        // being read as a root-level corpus path.
+        let spec = match script_dir_path(&raw, vars, true) {
+            Some(p) if !p.starts_with('.') => format!("./{p}"),
+            Some(p) => p,
+            None => unquote(&raw).to_string(),
+        };
         // D-107: a spec that leaves the scan root is dropped, not bound.
         if !spec.is_empty() && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
@@ -194,16 +200,17 @@ fn script_invocation_target(
     let Some(name_node) = n.child_by_field_name("name") else {
         return String::new();
     };
-    let raw = if cmd_name.ends_with(".sh") {
+    let raw = if let Some(p) = script_dir_path(cmd_name, vars, true).filter(|p| p.ends_with(".sh"))
+    {
+        // D-145: a bare `$(dirname "$0")/x.sh` or `$ROOT/x.sh` in the script's own tree.
+        p
+    } else if cmd_name.ends_with(".sh") {
         // Bare `./x.sh`: the command name is the script and must be a literal
         // (no $VAR/command-substitution in the name).
         if bash_has_expansion(name_node) {
             return String::new();
         }
         cmd_name.to_string()
-    } else if let Some(p) = script_dir_path(cmd_name, vars, true).filter(|p| p.ends_with(".sh")) {
-        // D-145: a bare `$(dirname "$0")/x.sh` or `$ROOT/x.sh` in the script's own tree.
-        p
     } else if is_script_runner(cmd_name) {
         match first_arg_literal(n, src, cmd_name, vars) {
             Some(lit) => lit,
