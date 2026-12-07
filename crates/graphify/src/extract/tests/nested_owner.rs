@@ -315,7 +315,7 @@ fn test_csharp_scala_nested_calls_through_the_owner_chain() {
         ),
         (
             "Types.scala",
-            "object Left {\n  class Builder {\n    def run(): Unit = { make() }\n    def make(): Unit = {}\n  }\n}\nobject Right {\n  class Builder {\n    def run(): Unit = { make() }\n    def make(): Unit = {}\n  }\n}\nobject App {\n  def go(): Unit = { Left.Builder.make() }\n}\n",
+            "object Left {\n  class Builder {\n    def run(): Unit = { make() }\n    def make(): Unit = {}\n  }\n}\nobject Right {\n  class Builder {\n    def run(): Unit = { this.make() }\n    def make(): Unit = {}\n  }\n}\nobject App {\n  def go(): Unit = { Left.Builder.make() }\n}\n",
         ),
     ]);
     for (run_label, make_label, go, ext) in [
@@ -350,6 +350,24 @@ fn test_csharp_scala_nested_calls_through_the_owner_chain() {
             .collect();
         assert_eq!(from_go, [targets[0].clone()], "{ext}");
     }
+}
+
+/// D-168: a receiver that is no nested type in scope (a top-level `Builder`) never binds to a
+/// namesake nested elsewhere in the file.
+#[test]
+fn test_csharp_scala_nested_namesake_out_of_scope_is_not_bound() {
+    let (nodes, edges) = run(&[
+        (
+            "Top.cs",
+            "class Outer {\n public class Builder {\n  public static void Make() {}\n }\n}\nclass App {\n void Go() { Builder.Make(); }\n}\n",
+        ),
+        (
+            "Top.scala",
+            "object Outer {\n  object Builder {\n    def make(): Unit = {}\n  }\n}\nobject App {\n  def go(): Unit = { Builder.make() }\n}\n",
+        ),
+    ]);
+    assert!(out_of(&nodes, &edges, "App.Go()", "calls").is_empty());
+    assert!(out_of(&nodes, &edges, "App.go()", "calls").is_empty());
 }
 
 /// A file of `jtype` made public in `pkg`.

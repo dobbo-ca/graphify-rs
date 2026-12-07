@@ -553,13 +553,14 @@ fn trim_trailing_dot(s: &str) -> &str {
 fn scala_path(n: Option<Node<'_>>, src: &[u8]) -> Option<Vec<String>> {
     let n = n?;
     match n.kind() {
+        // tree-sitter-scala parses `this` as an identifier.
+        "identifier" if node_text(n, src) == "this" => Some(Vec::new()),
         "identifier" => Some(vec![node_text(n, src).into_owned()]),
         "field_expression" => {
             let mut segs = scala_path(n.child_by_field_name("value"), src)?;
             segs.push(node_text(n.child_by_field_name("field")?, src).into_owned());
             Some(segs)
         }
-        _ if n.kind() == "this" => Some(Vec::new()),
         _ => None,
     }
 }

@@ -61,8 +61,8 @@ impl Nested {
     }
 
     /// The method `name` of the nested type the receiver `segs` names from `scope`: the nearest
-    /// enclosing type that has such a nested type, else a type of that whole path, else the one
-    /// nested type the path ends.
+    /// enclosing type that has such a nested type, else a type of that whole path. A path no scope
+    /// reaches (a top-level or imported type) binds nothing.
     fn target(&self, scope: &str, segs: &[String], name: &str) -> Option<&str> {
         let ty = if segs.is_empty() {
             self.types.get(scope)
@@ -79,12 +79,7 @@ impl Nested {
                     break Some(t);
                 }
                 if q.is_empty() {
-                    let suffix = format!(".{tail}");
-                    let mut hit = self.types.iter().filter(|(k, _)| k.ends_with(&suffix));
-                    break match (hit.next(), hit.next()) {
-                        (Some((_, t)), None) => Some(t),
-                        _ => None,
-                    };
+                    break None;
                 }
                 q = q.rfind('.').map_or("", |i| &q[..i]);
             }
