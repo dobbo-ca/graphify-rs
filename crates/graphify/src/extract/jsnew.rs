@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use gositter::Node;
 
 use super::builder::{bind_type, node_text};
+use super::javascript::TS_TYPED_RECV;
 
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
@@ -69,7 +70,7 @@ fn annotated_class(n: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
     }
     let t = n.child_by_field_name("type")?;
     let t = t.named_child(0).filter(|t| t.kind() == "type_identifier")?;
-    Some(node_text(t, src).into_owned())
+    Some(format!("{TS_TYPED_RECV}{}", node_text(t, src)))
 }
 
 /// Every name a binding or assignment pattern holds. A property or element target
@@ -311,7 +312,6 @@ impl JsNews {
             .and_then(|v| v.child_by_field_name("constructor"))
             .filter(|c| c.kind() == "identifier")
             .map(|c| node_text(c, src).into_owned())
-            .or_else(|| annotated_class(n, "name", src))
             .unwrap_or_default();
         // "!fn" marks a function value; "=name@end" an alias of `name`, valid after `end`, with
         // a chain followed to its root where it is declared.
@@ -338,7 +338,8 @@ impl JsNews {
                 None => format!("={}@{}", v, n.end_byte()),
             }
         } else {
-            String::new()
+            // Last resort, after the alias and function-value forms: `const r: Repo = make()`.
+            annotated_class(n, "name", src).unwrap_or_default()
         };
         let nm = node_text(nm, src).into_owned();
         bind_type(self.scopes.entry(at).or_default(), &nm, &typ);
