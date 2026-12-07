@@ -435,7 +435,14 @@ impl Ex<'_> {
             if ps.kind() == "parameter_list" {
                 cs_params(&mut self.b, &type_id, ps, &skip, src);
                 // D-127: the primary constructor, a node with no body to walk.
-                let cid = self.cs_member(&type_id, &name, &name, &format!("{name}()"), ps);
+                let cid = self.cs_member(
+                    &type_id,
+                    &name,
+                    &name,
+                    &format!("{name}()"),
+                    ps,
+                    Relation::METHOD,
+                );
                 self.cs_shape_code(di, '$', &cid, Some(ps));
             }
         }
@@ -479,14 +486,22 @@ impl Ex<'_> {
                     if pname.is_empty() {
                         continue;
                     }
-                    let pid = self.cs_member(&type_id, &name, &pname, &pname, m);
+                    let pid =
+                        self.cs_member(&type_id, &name, &pname, &pname, m, Relation::CONTAINS);
                     let mtps = cs_type_params(m, &tps, src);
                     self.cs_calls(m, &pid, &fields, &mtps);
                     continue;
                 }
                 "operator_declaration" | "conversion_operator_declaration" => {
                     let oname = cs_operator_name(m, src);
-                    let pid = self.cs_member(&type_id, &name, &oname, &format!("{oname}()"), m);
+                    let pid = self.cs_member(
+                        &type_id,
+                        &name,
+                        &oname,
+                        &format!("{oname}()"),
+                        m,
+                        Relation::METHOD,
+                    );
                     let mtps = cs_type_params(m, &tps, src);
                     self.cs_calls(m, &pid, &fields, &mtps);
                     continue;
@@ -494,7 +509,14 @@ impl Ex<'_> {
                 "constructor_declaration" => {
                     // D-127: an instance or static constructor: a node owned by the type, never
                     // a call target by name.
-                    let cid = self.cs_member(&type_id, &name, &name, &format!("{name}()"), m);
+                    let cid = self.cs_member(
+                        &type_id,
+                        &name,
+                        &name,
+                        &format!("{name}()"),
+                        m,
+                        Relation::METHOD,
+                    );
                     // A static constructor runs once, never on `new`.
                     if !cs_static(m, src) {
                         self.cs_shape_code(di, '$', &cid, m.child_by_field_name("parameters"));
@@ -523,7 +545,14 @@ impl Ex<'_> {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.cs_member(&type_id, &name, &mname, &format!("{mname}()"), m);
+            let mid = self.cs_member(
+                &type_id,
+                &name,
+                &mname,
+                &format!("{mname}()"),
+                m,
+                Relation::METHOD,
+            );
             self.decls[di].methods.push(mname.clone());
             self.cs_shape_code(di, '#', &mid, m.child_by_field_name("parameters"));
             let mtps = cs_type_params(m, &tps, src);
@@ -753,7 +782,8 @@ impl Ex<'_> {
         });
     }
 
-    /// A type member's node and its `method` edge from the type (D-167).
+    /// A type member's node and its `rel` edge from the type: `method` for methods, operators and
+    /// constructors, `contains` for properties and indexers (D-167).
     fn cs_member(
         &mut self,
         type_id: &str,
@@ -761,6 +791,7 @@ impl Ex<'_> {
         mname: &str,
         label: &str,
         m: Node<'_>,
+        rel: Relation,
     ) -> String {
         let ps = if m.kind() == "parameter_list" {
             Some(m)
@@ -779,7 +810,7 @@ impl Ex<'_> {
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
-            relation: Relation::METHOD,
+            relation: rel,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(m),

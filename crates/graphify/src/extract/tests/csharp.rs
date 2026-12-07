@@ -48,6 +48,19 @@ pub(super) fn has_edge(ext: &Extraction, src: &str, relation: &str, tgt: &str) -
 }
 
 #[test]
+fn test_cs_property_is_not_a_method() {
+    kinds::register_kinds();
+    let src = b"class C {\n  public int P { get; set; }\n  public int this[int i] { get { return 0; } }\n  public void M() {}\n}\n";
+    let r = extract_csharp("c.cs", src).expect("parse budget");
+    let ext = resolve(&[r], &["c.cs".to_string()], 1);
+    assert!(has_edge(&ext, "C", "method", "C.M()"));
+    assert!(has_edge(&ext, "C", "contains", "C.P"));
+    assert!(has_edge(&ext, "C", "contains", "C.this[]"));
+    assert!(!has_edge(&ext, "C", "method", "C.P"));
+    assert!(!has_edge(&ext, "C", "method", "C.this[]"));
+}
+
+#[test]
 fn test_extract_c_sharp() {
     kinds::register_kinds();
     let root = testdata().join("extract").join("csharpproj");
