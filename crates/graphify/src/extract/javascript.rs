@@ -1210,7 +1210,7 @@ impl Js {
             }
             "type_identifier" | "identifier" => {
                 let name = node_text(c, src);
-                if !JS_PRIMITIVE.contains(&*name) {
+                if !JS_PRIMITIVE.contains(&*name) && !js_type_param_in_scope(c, &name, src) {
                     self.b.type_ref(id, &name, "references", loc);
                 }
                 true
@@ -1309,15 +1309,18 @@ impl Js {
                 }
             }
         }
-        // `type T = { a: number }`: the literal's properties are the alias's.
+        // `type T = { a: number }` (also unqualified `Readonly<{..}>`): the literal's direct
+        // method signatures and function-typed properties are methods, as an interface's
+        // signatures; its other properties are the alias's.
         if n.kind() == "type_alias_declaration"
-            && let Some(v) = n.child_by_field_name("value")
-            && v.kind() == "object_type"
+            && let Some(value) = n.child_by_field_name("value")
+            && let Some(v) = js_alias_literal(value, src)
         {
             for i in 0..v.named_child_count() {
-                if let Some(m) = v.named_child(i)
-                    && m.kind() == "property_signature"
-                {
+                let Some(m) = v.named_child(i) else { continue };
+                if m.kind() == "method_signature" || js_fn_property(m) {
+                    self.js_iface_method(&id, &name, m, src);
+                } else if m.kind() == "property_signature" && value.kind() == "object_type" {
                     self.js_prop_node(&id, &name, m, true, src);
                 }
             }
@@ -1346,11 +1349,7 @@ impl Js {
         if degenerate_name(&pname) {
             return;
         }
-        if literal
-            && m.child_by_field_name("type")
-                .and_then(|t| t.named_child(0))
-                .is_some_and(|t| t.kind() == "function_type")
-        {
+        if literal && js_fn_property(m) {
             return;
         }
         self.js_prop_pending
@@ -2468,6 +2467,124 @@ fn js_in_signature(n: Node<'_>, body: &JsBody) -> bool {
         (c, p) = (pp, pp.parent());
     }
     false
+}
+
+/// A property signature with an explicit function type, through parentheses: `read: () => T`.
+fn js_fn_property(m: Node<'_>) -> bool {
+    if m.kind() != "property_signature" {
+        return false;
+    }
+    let mut t = m.child_by_field_name("type");
+    while let Some(x) = t
+        && matches!(x.kind(), "type_annotation" | "parenthesized_type")
+    {
+        let mut kids = (0..x.named_child_count())
+            .filter_map(|i| x.named_child(i))
+            .filter(|c| c.kind() != "comment");
+        t = kids.next().filter(|_| kids.next().is_none());
+    }
+    t.is_some_and(|x| x.kind() == "function_type")
+}
+
+/// The object type of an alias value: `{..}` itself or the one literal argument of an
+/// unqualified `Readonly<{..}>` that no declaration in scope shadows.
+fn js_alias_literal<'t>(v: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    if v.kind() == "object_type" {
+        return Some(v);
+    }
+    let name = v.child_by_field_name("name")?;
+    let args = v.child_by_field_name("type_arguments")?;
+    if v.kind() != "generic_type"
+        || name.kind() != "type_identifier"
+        || node_text(name, src) != "Readonly"
+    {
+        return None;
+    }
+    let mut kids = (0..args.named_child_count())
+        .filter_map(|i| args.named_child(i))
+        .filter(|c| c.kind() != "comment");
+    let lit = kids.next().filter(|c| c.kind() == "object_type")?;
+    if kids.next().is_some() || js_type_shadowed(v, "Readonly", src) {
+        return None;
+    }
+    Some(lit)
+}
+
+/// Whether a type named `name` is bound at `n` by an enclosing generic's type parameter, or by
+/// a type, class, enum or import declared in an enclosing block, namespace or the program.
+/// ponytail: a namespace reopened in another block or `A.B` form is not merged; add when seen.
+fn js_type_shadowed(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut p = n.parent();
+    while let Some(a) = p {
+        if js_binds_type_param(a, name, src) {
+            return true;
+        }
+        if matches!(a.kind(), "program" | "statement_block") {
+            for i in 0..a.named_child_count() {
+                let Some(mut d) = a.named_child(i) else {
+                    continue;
+                };
+                if d.kind() == "export_statement" {
+                    let Some(x) = d.child_by_field_name("declaration") else {
+                        continue;
+                    };
+                    d = x;
+                }
+                let bound = match d.kind() {
+                    "type_alias_declaration"
+                    | "interface_declaration"
+                    | "class_declaration"
+                    | "abstract_class_declaration"
+                    | "enum_declaration" => field_text(d, "name", src) == name,
+                    "import_statement" => js_import_binds(d, name, src),
+                    _ => false,
+                };
+                if bound {
+                    return true;
+                }
+            }
+        }
+        p = a.parent();
+    }
+    false
+}
+
+/// Whether the declaration `a` is generic over a type parameter called `name`.
+fn js_binds_type_param(a: Node<'_>, name: &str, src: &[u8]) -> bool {
+    a.child_by_field_name("type_parameters").is_some_and(|tp| {
+        (0..tp.named_child_count())
+            .filter_map(|i| tp.named_child(i))
+            .any(|t| t.kind() == "type_parameter" && field_text(t, "name", src) == name)
+    })
+}
+
+/// Whether an enclosing generic declaration of `n` binds `name` as a type parameter, so the
+/// name is no reference to a type of that name (`class Box<Item> { item: Item }`).
+fn js_type_param_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    std::iter::successors(n.parent(), |a| a.parent()).any(|a| js_binds_type_param(a, name, src))
+}
+
+/// Whether the import statement `d` binds the local name `name`.
+fn js_import_binds(d: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut hit = false;
+    walk(Some(d), |c| {
+        match c.kind() {
+            "import_specifier" => {
+                let local = c
+                    .child_by_field_name("alias")
+                    .or_else(|| c.child_by_field_name("name"));
+                hit |= local.is_some_and(|l| node_text(l, src) == name);
+            }
+            "import_clause" | "namespace_import" => {
+                hit |= (0..c.named_child_count())
+                    .filter_map(|i| c.named_child(i))
+                    .any(|x| x.kind() == "identifier" && node_text(x, src) == name);
+            }
+            _ => {}
+        }
+        !hit
+    });
+    hit
 }
 
 /// Whether `n` sits in a type annotation, alias, query, interface, constraint or default type

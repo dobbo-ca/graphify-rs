@@ -1206,6 +1206,8 @@ type TL = { tm(): void };
             ("a.ts:a.ts", "contains", "a.ts:cm2()"),
             ("a.ts:a.ts", "contains", "a.ts:cbm()"),
             ("a.ts:tv", "contains", "a.ts:tv.vsig()"),
+            // D-138: an object type alias owns its method signatures.
+            ("a.ts:TL", "contains", "a.ts:TL.tm()"),
             ("a.ts:CE.cm()", "calls", "a.ts:helper()"),
             ("a.ts:vo.vm()", "calls", "a.ts:helper()"),
             ("a.ts:mm()", "calls", "a.ts:helper()"),
@@ -1221,7 +1223,6 @@ type TL = { tm(): void };
         "fm()",
         "rm2()",
         "tm()",
-        "TL.tm()",
     ] {
         assert!(!has_node(&nodes, "a.ts", l), "unexpected node {l}");
     }
