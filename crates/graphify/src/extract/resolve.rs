@@ -575,6 +575,8 @@ pub fn resolve_parts(
             let mut stub_only = no_tag;
             let own = ids2(&local, &t.file, &name);
             let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
+            // graphify-rs-0gc.79: a `std::`-qualified C++ type is the standard library's.
+            let std_ref = t.qual == "std" && c_fam;
             // graphify-rs-0gc.24: a type the file imports by its full name.
             let jvm_id = if t.qual.is_empty() && !t.deco && is_jvm(&t.file) {
                 jvm_imp.get(&k2(&t.file, &t.name))
@@ -626,6 +628,8 @@ pub fn resolve_parts(
                 tgt = unique(&cands(ids(&global, &name), &name), |id| {
                     contains(&files, text(&id_file, id))
                 });
+                stub_only = true;
+            } else if std_ref {
                 stub_only = true;
             } else {
                 let c = cands(own, &name);
@@ -723,9 +727,14 @@ pub fn resolve_parts(
                 } else {
                     t.name.clone()
                 };
-                tgt = make_id(&[&t.file, &label]);
+                tgt = if std_ref {
+                    make_id(&["std", &label])
+                } else {
+                    make_id(&[&t.file, &label])
+                };
                 // A salted type of the file (D-040) owns it too.
-                if node(&tgt).is_some() || (!go_qual && !type_defs(own, &name, &id_file).is_empty())
+                if node(&tgt).is_some()
+                    || (!go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty())
                 {
                     continue;
                 }
