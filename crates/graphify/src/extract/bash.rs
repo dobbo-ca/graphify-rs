@@ -1,6 +1,6 @@
 //! Port of `bash.go`. Owner: the gostd stream; filled by graphify-rs-ihc.35.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use gositter::Node;
@@ -68,10 +68,22 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
     let mut callers: Vec<String> = vec![String::new()];
     let mut stack: Vec<(Node<'_>, usize)> = Vec::new();
     let mut buf: Vec<Node<'_>> = Vec::new();
+    // D-145: file-scope variables holding a directory relative to the script's own.
+    let mut vars: HashMap<String, String> = HashMap::new();
     n.children(&mut buf);
     stack.extend(buf.iter().rev().map(|&c| (c, 0)));
     while let Some((c, caller)) = stack.pop() {
         match c.kind() {
+            "variable_assignment" if caller == 0 => {
+                let name = field_text(c, "name", src);
+                match script_dir_path(&field_text(c, "value", src), &vars, false) {
+                    Some(dir) => vars.insert(name, dir),
+                    None => vars.remove(&name),
+                };
+                buf.clear();
+                c.children(&mut buf);
+                stack.extend(buf.iter().rev().map(|&k| (k, caller)));
+            }
             "function_definition" => {
                 let name = field_text(c, "name", src);
                 if name.is_empty() {
@@ -87,7 +99,27 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
                     stack.extend(buf.iter().rev().map(|&k| (k, idx)));
                 }
             }
-            "command" => bash_command(b, c, src, &callers[caller], funcs),
+            "command" => {
+                bash_command(b, c, src, &callers[caller], funcs, &vars);
+                // D-145: a `$(fn)` in an argument runs fn; one as the command name does not.
+                let name = c.child_by_field_name("name");
+                buf.clear();
+                c.children(&mut buf);
+                let mut subs: Vec<Node<'_>> = Vec::new();
+                let mut walk: Vec<Node<'_>> =
+                    buf.iter().copied().filter(|&k| Some(k) != name).collect();
+                while let Some(k) = walk.pop() {
+                    if k.kind() == "command_substitution" {
+                        subs.push(k);
+                    } else {
+                        let mut kids: Vec<Node<'_>> = Vec::new();
+                        k.children(&mut kids);
+                        walk.extend(kids);
+                    }
+                }
+                subs.sort_by_key(|k| std::cmp::Reverse(k.start_byte()));
+                stack.extend(subs.into_iter().map(|k| (k, caller)));
+            }
             _ => {
                 buf.clear();
                 c.children(&mut buf);
@@ -106,13 +138,15 @@ fn bash_command(
     src: &[u8],
     caller_id: &str,
     funcs: &HashSet<String>,
+    vars: &HashMap<String, String>,
 ) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
     }
     if name == "source" || name == "." {
-        let spec = first_arg(n, src);
+        let raw = first_arg(n, src);
+        let spec = script_dir_path(&raw, vars, true).unwrap_or_else(|| unquote(&raw).to_string());
         // D-107: a spec that leaves the scan root is dropped, not bound.
         if !spec.is_empty() && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
@@ -122,7 +156,7 @@ fn bash_command(
     // A command whose name shadows a defined function is that function, not a
     // program invoking another script: skip the script-invocation edge (#1756).
     if !funcs.contains(&name) {
-        let tgt = script_invocation_target(b, n, &name, src);
+        let tgt = script_invocation_target(b, n, &name, src, vars);
         if !tgt.is_empty() {
             // At file scope, the script's own file node is the caller.
             let caller = if caller_id.is_empty() {
@@ -150,16 +184,28 @@ fn bash_command(
 /// Go `scriptInvocationTarget`: the file-node id of a script this command runs, or `""` when
 /// the command is not a static script invocation (a bare `./x.sh`, or a runner `bash x.sh`
 /// with a literal first argument), resolved against the invoking script's directory.
-fn script_invocation_target(b: &Builder, n: Node<'_>, cmd_name: &str, src: &[u8]) -> String {
+fn script_invocation_target(
+    b: &Builder,
+    n: Node<'_>,
+    cmd_name: &str,
+    src: &[u8],
+    vars: &HashMap<String, String>,
+) -> String {
+    let Some(name_node) = n.child_by_field_name("name") else {
+        return String::new();
+    };
     let raw = if cmd_name.ends_with(".sh") {
         // Bare `./x.sh`: the command name is the script and must be a literal
         // (no $VAR/command-substitution in the name).
-        match n.child_by_field_name("name") {
-            Some(name_node) if !bash_has_expansion(name_node) => cmd_name.to_string(),
-            _ => return String::new(),
+        if bash_has_expansion(name_node) {
+            return String::new();
         }
+        cmd_name.to_string()
+    } else if let Some(p) = script_dir_path(cmd_name, vars, true).filter(|p| p.ends_with(".sh")) {
+        // D-145: a bare `$(dirname "$0")/x.sh` or `$ROOT/x.sh` in the script's own tree.
+        p
     } else if is_script_runner(cmd_name) {
-        match first_arg_literal(n, src, cmd_name) {
+        match first_arg_literal(n, src, cmd_name, vars) {
             Some(lit) => lit,
             None => return String::new(),
         }
@@ -215,21 +261,93 @@ fn is_script_runner(name: &str) -> bool {
     )
 }
 
-/// Go `firstArg`: the text of a command's first argument, quotes stripped.
+/// Go `firstArg` without the quote strip: the text of a command's first argument.
 fn first_arg(n: Node<'_>, src: &[u8]) -> String {
     match n.child_by_field_name("argument") {
-        Some(arg) => unquote(&node_text(arg, src)).to_string(),
+        Some(arg) => node_text(arg, src).into_owned(),
         None => String::new(),
     }
 }
 
+/// D-145 (upstream #5560, #5562, #5575, #2596): `word`, a double-quoted or bare path built from
+/// the script's own directory, as a path relative to that directory: `$(dirname "$0")/x.sh`,
+/// `$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/x.sh`, or `$VAR/x.sh` where `VAR` was
+/// assigned one of those at file scope. `None` for anything else, and for a literal tail that
+/// has an expansion or a `..`. With `file` set the tail must be non-empty (a file, not a dir).
+fn script_dir_path(word: &str, vars: &HashMap<String, String>, file: bool) -> Option<String> {
+    let w = word.trim_matches(' ');
+    let w = w
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(w);
+    let (base, rest) = if let Some(r) = w.strip_prefix("$(cd ") {
+        let r = dirname_call(r.trim_start_matches(' ').trim_start_matches('"'))?;
+        let mut hops = 0;
+        let mut r = r;
+        while let Some(x) = r.strip_prefix("/..") {
+            hops += 1;
+            r = x;
+        }
+        let r = r.trim_start_matches('"').trim_start_matches(' ');
+        let r = r
+            .strip_prefix("&&")?
+            .trim_start_matches(' ')
+            .strip_prefix("pwd")?;
+        let r = r.trim_start_matches(' ').strip_prefix(')')?;
+        (vec![".."; hops].join("/"), r)
+    } else if w.starts_with("$(dirname ") {
+        (String::new(), dirname_call(w)?)
+    } else {
+        let r = w.strip_prefix('$')?;
+        let (name, r) = match r.strip_prefix('{') {
+            Some(b) => b.split_once('}')?,
+            None => r.split_at(
+                r.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(r.len()),
+            ),
+        };
+        (vars.get(name)?.clone(), r)
+    };
+    let tail = match rest {
+        "" => "",
+        _ => rest.strip_prefix('/')?,
+    };
+    if tail.split('/').any(|s| s == "..")
+        || !tail
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+        || (file && tail.is_empty())
+    {
+        return None;
+    }
+    Some(gostd::path::join(&[&base, tail]))
+}
+
+/// `$(dirname X)` at the start of `s`, `X` being `$0` or `$BASH_SOURCE` (quoted or braced, with
+/// an optional `[0]`): the text after the closing paren.
+fn dirname_call(s: &str) -> Option<&str> {
+    let (arg, rest) = s.strip_prefix("$(dirname ")?.split_once(')')?;
+    let arg = arg.trim_matches(' ').trim_matches('"');
+    let arg = arg.strip_prefix('$')?;
+    let arg = arg
+        .strip_prefix('{')
+        .and_then(|a| a.strip_suffix('}'))
+        .unwrap_or(arg);
+    matches!(arg, "0" | "BASH_SOURCE" | "BASH_SOURCE[0]").then_some(rest)
+}
+
 /// Go `firstArgLiteral`: the first argument's text, only when that argument is a static
 /// literal (no shell expansion) and not a code flag; leading `-` flags are skipped.
-fn first_arg_literal(n: Node<'_>, src: &[u8], runner: &str) -> Option<String> {
+fn first_arg_literal(
+    n: Node<'_>,
+    src: &[u8],
+    runner: &str,
+    vars: &HashMap<String, String>,
+) -> Option<String> {
     let mut cur = n.walk();
     for arg in n.children_by_field_name("argument", &mut cur) {
         if bash_has_expansion(arg) {
-            return None;
+            return script_dir_path(&node_text(arg, src), vars, true);
         }
         let txt = node_text(arg, src);
         let txt = unquote(&txt);
@@ -281,3 +399,7 @@ mod bash_tests;
 #[cfg(test)]
 #[path = "tests/bash_scriptinvocation.rs"]
 mod bash_scriptinvocation_tests;
+
+#[cfg(test)]
+#[path = "tests/bash_scriptdir.rs"]
+mod bash_scriptdir_tests;

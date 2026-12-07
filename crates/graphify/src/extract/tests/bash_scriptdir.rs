@@ -1,0 +1,132 @@
+//! D-145: upstream graphify 0.9.126 `tests/test_extract.py` (#5560, #5561, #5562, #5575, #2596).
+
+use crate::extract::{file, kinds, resolve};
+use crate::idutil::make_id;
+use crate::model::{Edge, Extraction, Relation};
+use crate::testutil::TempDir;
+
+fn resolve_files(root: &TempDir, files: &[&str]) -> Extraction {
+    kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|f| file(root.path(), f).unwrap_or_else(|e| panic!("File({f}): {e}")))
+        .collect();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    resolve(&results, &files, 1)
+}
+
+fn has(edges: &[Edge], rel: &str, from: &str, to: &str) -> bool {
+    edges
+        .iter()
+        .any(|e| e.relation.as_str() == rel && e.source == from && e.target == to)
+}
+
+#[test]
+fn test_dirname_invocation_in_own_folder() {
+    for cmd in [
+        r#""$(dirname "$0")/helpers.sh" --flag"#,
+        r#"bash "$(dirname "$0")/helpers.sh" build"#,
+        r#""$(dirname "${BASH_SOURCE[0]}")/helpers.sh""#,
+    ] {
+        let root = TempDir::new();
+        root.write("helpers.sh", b"#!/bin/bash\necho helper\n");
+        root.write("deploy.sh", format!("#!/bin/bash\n{cmd}\n").as_bytes());
+        let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
+        let (from, to) = (make_id(&["deploy.sh"]), make_id(&["helpers.sh"]));
+        assert!(
+            ext.edges
+                .iter()
+                .any(|e| e.relation == Relation::CALLS && e.source == from && e.target == to),
+            "{cmd}: {:?}",
+            ext.edges
+        );
+    }
+}
+
+#[test]
+fn test_dirname_invocation_with_dotdot_not_followed() {
+    let root = TempDir::new();
+    root.write("helpers.sh", b"#!/bin/bash\necho helper\n");
+    root.write(
+        "bin/deploy.sh",
+        b"#!/bin/bash\n\"$(dirname \"$0\")/../helpers.sh\"\n",
+    );
+    let ext = resolve_files(&root, &["bin/deploy.sh", "helpers.sh"]);
+    assert!(!ext.edges.iter().any(|e| e.relation == Relation::CALLS));
+}
+
+#[test]
+fn test_source_via_directory_variable_and_inline_idiom() {
+    let root = TempDir::new();
+    root.write("lib/x.sh", b"x() { :; }\n");
+    root.write("lib/y.sh", b"y() { :; }\n");
+    root.write(
+        "bin/tool.sh",
+        concat!(
+            "#!/bin/bash\n",
+            "ROOT=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")/..\" && pwd)\"\n",
+            "source \"${ROOT}/lib/x.sh\"\n",
+            ". \"$(cd \"$(dirname \"$0\")/..\" && pwd)/lib/y.sh\"\n",
+            "bash \"$ROOT/lib/x.sh\"\n",
+        )
+        .as_bytes(),
+    );
+    let ext = resolve_files(&root, &["bin/tool.sh", "lib/x.sh", "lib/y.sh"]);
+    let tool = make_id(&["bin/tool.sh"]);
+    for f in ["lib/x.sh", "lib/y.sh"] {
+        assert!(
+            has(&ext.edges, "imports_from", &tool, &make_id(&[f])),
+            "{f}: {:?}",
+            ext.edges
+        );
+    }
+    assert!(has(&ext.edges, "calls", &tool, &make_id(&["lib/x.sh"])));
+}
+
+#[test]
+fn test_unknown_or_reassigned_variable_binds_nothing() {
+    let root = TempDir::new();
+    root.write("lib/x.sh", b"x() { :; }\n");
+    root.write(
+        "tool.sh",
+        b"D=\"$(dirname \"$0\")\"\nD=\"$OTHER\"\nsource \"$D/lib/x.sh\"\nsource \"$NOPE/lib/x.sh\"\n",
+    );
+    let ext = resolve_files(&root, &["tool.sh", "lib/x.sh"]);
+    assert!(!has(
+        &ext.edges,
+        "imports_from",
+        &make_id(&["tool.sh"]),
+        &make_id(&["lib/x.sh"])
+    ));
+}
+
+#[test]
+fn test_command_substitution_call_in_argument_and_test() {
+    let root = TempDir::new();
+    root.write(
+        "a.sh",
+        concat!(
+            "helper() { :; }\n",
+            "build() { :; }\n",
+            "run() {\n",
+            "  echo \"at $(helper)\"\n",
+            "  if [ \"$(helper)\" = x ]; then :; fi\n",
+            "  $(build)\n",
+            "}\n",
+        )
+        .as_bytes(),
+    );
+    let ext = resolve_files(&root, &["a.sh"]);
+    let run = make_id(&["a.sh", "run"]);
+    assert!(
+        has(&ext.edges, "calls", &run, &make_id(&["a.sh", "helper"])),
+        "{:?}",
+        ext.edges
+    );
+    assert!(!has(
+        &ext.edges,
+        "calls",
+        &run,
+        &make_id(&["a.sh", "build"])
+    ));
+}
