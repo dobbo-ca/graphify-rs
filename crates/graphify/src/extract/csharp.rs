@@ -1816,10 +1816,12 @@ fn cs_params(b: &mut Builder, id: &str, ps: Node<'_>, skip: &HashSet<String>, sr
     for p in named(ps) {
         if p.kind() == "parameter" {
             cs_type_refs(b, id, p.child_by_field_name("type"), skip, src);
-        } else if matches!(p.kind(), "array_type" | "generic_name" | "qualified_name") {
-            // The grammar leaves the type of `params T[] xs` beside its parameter node.
-            cs_type_refs(b, id, Some(p), skip, src);
         }
+    }
+    // The grammar gives the type of `params T[] xs` to the list itself, beside its parameter.
+    let mut cur = ps.walk();
+    for t in ps.children_by_field_name("type", &mut cur) {
+        cs_type_refs(b, id, Some(t), skip, src);
     }
 }
 
