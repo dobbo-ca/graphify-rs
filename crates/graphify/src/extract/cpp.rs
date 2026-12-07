@@ -77,6 +77,8 @@ struct LateDecl {
     key: String,
     name: String,
     loc: Loc,
+    /// `cpp_member_sig` of the declaration: empty when it cannot fold with a definition.
+    sig: String,
 }
 
 /// A data member waiting for the end of the file: by then every function, method and type has
@@ -362,8 +364,7 @@ impl Cpp {
             return;
         }
         if !scope.is_empty() {
-            // The class is the qualifier just before the name (`Store` in `db::Store::sync`).
-            let scope_name = cpp_inner_scope(n.child_by_field_name("declarator"), src, &scope);
+            let scope_name = scope.clone();
             let mid = self.b.id(&[&scope, &name]);
             self.b.add_node(&mid, &format!("{scope}.{name}()"), line(n));
             // The full qualifier (`net::io` for `net::io::f`): the function lies there if it is a
@@ -373,6 +374,13 @@ impl Cpp {
             if !self.b.seen.contains(&type_id) {
                 // class is in a header: Resolve finds it
                 self.b.contains(&mid, line(n));
+                // B12: a zero-argument definition of a class a header declares may fold into
+                // the declaration (`Y` facts, see `cpp_resolve`).
+                let sig = cpp_member_sig(n, src);
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("Y\tf\t{mid}\t{}\t{name}\t{sig}", self.qual));
                 self.b.res.defs.push(Def {
                     id: mid.clone(),
                     name,
@@ -673,7 +681,9 @@ impl Cpp {
         while let Some(d) = decl
             && d.kind() != "function_declarator"
         {
-            decl = d.child_by_field_name("declarator");
+            decl = d
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(d));
         }
         if let Some(params) = decl.and_then(|d| d.child_by_field_name("parameters")) {
             for i in 0..params.named_child_count() {
@@ -898,6 +908,7 @@ impl Cpp {
                 key: self.scope.clone(),
                 name: mname,
                 loc: line(d),
+                sig: cpp_member_sig(m, src),
             });
         }
     }
@@ -911,6 +922,11 @@ impl Cpp {
         let mut done: HashSet<(String, String)> = HashSet::new();
         for d in std::mem::take(&mut self.late_decls) {
             if !done.insert((d.type_id.clone(), d.name.clone())) {
+                // An overload: the name is no longer one declaration.
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("Y\td\t\t{}\t{}\t", d.owner, d.name));
                 continue;
             }
             let label = format!("{}.{}()", d.owner, d.name);
@@ -930,6 +946,11 @@ impl Cpp {
                 if ctor_or_dtor { "dtor" } else { "decl" },
             );
             self.b.add_node(&mid, &label, d.loc);
+            self.b.res.cpp_types.push(format!("M\t{mid}\t{}", d.owner));
+            self.b
+                .res
+                .cpp_types
+                .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.owner, d.name, d.sig));
             self.b.res.edges.push(Edge {
                 source: d.type_id,
                 target: mid.clone(),
@@ -1425,6 +1446,111 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
     out
 }
 
+/// The signature of a zero-argument method declaration or out-of-line definition, as one string
+/// to compare (leading cv, return type, `*`/`&` of the declarator, then what follows the
+/// parameter list: `const`, `&`, `noexcept`). Empty when the member cannot fold with its
+/// counterpart: it takes arguments, is a template, a constructor, destructor or operator, is
+/// pure (`= 0`), defaulted or deleted, or lies under a preprocessor conditional.
+fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
+    let norm = |n: Node<'_>| {
+        node_text(n, src)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let Some(ty) = m.child_by_field_name("type") else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for i in 0..m.child_count() {
+        if let Some(c) = m.child(i) {
+            match c.kind() {
+                "type_qualifier" => parts.push(norm(c)),
+                "=" | "default_method_clause" | "delete_method_clause" => return String::new(),
+                _ => {}
+            }
+        }
+    }
+    if m.parent()
+        .is_some_and(|p| p.kind() == "template_declaration")
+        || cpp_conditional(m, src)
+        || (m.kind() == "function_definition"
+            && m.child_by_field_name("body")
+                .is_none_or(|b| b.kind() != "compound_statement"))
+    {
+        return String::new();
+    }
+    parts.push(norm(ty));
+    let mut d = m.child_by_field_name("declarator");
+    while let Some(cur) = d
+        && matches!(cur.kind(), "pointer_declarator" | "reference_declarator")
+    {
+        parts.push(cur.child(0).map_or_else(String::new, norm));
+        d = cur
+            .child_by_field_name("declarator")
+            .or_else(|| first_named(cur));
+    }
+    let Some(f) = d.filter(|f| f.kind() == "function_declarator") else {
+        return String::new();
+    };
+    let Some(params) = f.child_by_field_name("parameters") else {
+        return String::new();
+    };
+    let mut name = f.child_by_field_name("declarator");
+    while let Some(x) = name
+        && x.kind() == "qualified_identifier"
+    {
+        name = x.child_by_field_name("name");
+    }
+    if params.named_child_count() != 0
+        || !name.is_some_and(|x| matches!(x.kind(), "field_identifier" | "identifier"))
+    {
+        return String::new();
+    }
+    for i in 0..f.child_count() {
+        if let Some(c) = f.child(i)
+            && c.start_byte() >= params.end_byte()
+            && c.kind() != "virtual_specifier"
+        {
+            parts.push(norm(c));
+        }
+    }
+    parts.join("\u{1f}")
+}
+
+/// Whether `n` lies in a preprocessor conditional that is not the include guard of its file
+/// (`#ifndef X` / `#define X` first in the file).
+fn cpp_conditional(n: Node<'_>, src: &[u8]) -> bool {
+    let mut p = n.parent();
+    while let Some(a) = p {
+        if matches!(
+            a.kind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" | "preproc_elifdef"
+        ) && !cpp_include_guard(a, src)
+        {
+            return true;
+        }
+        p = a.parent();
+    }
+    false
+}
+
+fn cpp_include_guard(a: Node<'_>, src: &[u8]) -> bool {
+    if a.kind() != "preproc_ifdef"
+        || a.parent().is_none_or(|p| p.kind() != "translation_unit")
+        || !node_text(a, src).trim_start().starts_with("#ifndef")
+    {
+        return false;
+    }
+    let (Some(name), Some(def)) = (a.named_child(0), a.named_child(1)) else {
+        return false;
+    };
+    def.kind() == "preproc_def"
+        && def
+            .child_by_field_name("name")
+            .is_some_and(|d| node_text(d, src) == node_text(name, src))
+}
+
 /// Go `cppIsMethodDecl`: reports whether the declarator of a class member declares a method
 /// (`T* m(int);`) and not a field or a function pointer (`T (*cb)(int);`).
 fn cpp_is_method_decl(d: Option<Node<'_>>) -> bool {
@@ -1469,19 +1595,30 @@ fn cpp_field_name(d: Node<'_>, src: &[u8]) -> String {
 
 /// Go `cppDeclaratorName`: descends a function_definition's declarator chain to its innermost
 /// name, returning (scope, name). scope is non-empty only for out-of-line `Scope::name`
-/// definitions.
+/// definitions, and is the qualifier just before the name (`Service` in `api::Service::Stop`).
+/// A `reference_declarator` has no `declarator` field: its first named child is the next one.
 fn cpp_declarator_name(n: Option<Node<'_>>, src: &[u8]) -> (String, String) {
     let mut n = n;
     while let Some(cur) = n {
         match cur.kind() {
-            "function_declarator"
-            | "reference_declarator"
-            | "pointer_declarator"
-            | "parenthesized_declarator" => n = cur.child_by_field_name("declarator"),
+            "function_declarator" | "parenthesized_declarator" => {
+                n = cur.child_by_field_name("declarator")
+            }
+            "reference_declarator" | "pointer_declarator" => {
+                n = cur
+                    .child_by_field_name("declarator")
+                    .or_else(|| first_named(cur))
+            }
             "qualified_identifier" => {
+                let mut q = cur;
+                while let Some(x) = q.child_by_field_name("name")
+                    && x.kind() == "qualified_identifier"
+                {
+                    q = x;
+                }
                 return (
-                    cpp_name_text(cur.child_by_field_name("scope"), src),
-                    cpp_name_text(cur.child_by_field_name("name"), src),
+                    cpp_name_text(q.child_by_field_name("scope"), src),
+                    cpp_name_text(q.child_by_field_name("name"), src),
                 );
             }
             "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
@@ -1497,10 +1634,14 @@ fn cpp_scope_chain(n: Option<Node<'_>>, src: &[u8]) -> String {
     let mut n = n;
     while let Some(cur) = n {
         match cur.kind() {
-            "function_declarator"
-            | "reference_declarator"
-            | "pointer_declarator"
-            | "parenthesized_declarator" => n = cur.child_by_field_name("declarator"),
+            "function_declarator" | "parenthesized_declarator" => {
+                n = cur.child_by_field_name("declarator")
+            }
+            "reference_declarator" | "pointer_declarator" => {
+                n = cur
+                    .child_by_field_name("declarator")
+                    .or_else(|| first_named(cur))
+            }
             "qualified_identifier" => {
                 let mut parts = Vec::new();
                 let mut q = cur;
@@ -1517,31 +1658,6 @@ fn cpp_scope_chain(n: Option<Node<'_>>, src: &[u8]) -> String {
         }
     }
     String::new()
-}
-
-/// The qualifier just before the name of an out-of-line definition (`Store` in
-/// `db::Store::sync`); `outer` (the first qualifier) when the name is not nested.
-fn cpp_inner_scope(n: Option<Node<'_>>, src: &[u8], outer: &str) -> String {
-    let mut n = n;
-    while let Some(cur) = n {
-        match cur.kind() {
-            "function_declarator"
-            | "reference_declarator"
-            | "pointer_declarator"
-            | "parenthesized_declarator" => n = cur.child_by_field_name("declarator"),
-            "qualified_identifier" => {
-                let mut q = cur;
-                while let Some(x) = q.child_by_field_name("name")
-                    && x.kind() == "qualified_identifier"
-                {
-                    q = x;
-                }
-                return cpp_name_text(q.child_by_field_name("scope"), src);
-            }
-            _ => break,
-        }
-    }
-    outer.to_string()
 }
 
 /// Go `cppNameText`: returns the simple text of a name node, unwrapping a nested

@@ -987,6 +987,8 @@ pub fn resolve_parts(
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
     edges.push(dispatch);
+    // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
+    cpp.fold_members(&mut nodes, &mut edges);
     (nodes, edges)
 }
 
@@ -1750,6 +1752,32 @@ impl Binder<'_, '_> {
                         {
                             all = Cow::Borrowed(kept);
                         }
+                    } else if c.recv.is_empty()
+                        && langfamily::of(&r.file) == "native"
+                        && self.cpp.owns_member(&c.caller_id, &c.callee)
+                        && self
+                            .cpp
+                            .fn_kind(&c.caller_id, text(owner, &c.caller_id), &r.file)
+                            == FnKind::Method
+                    {
+                        // B12: a bare call in a method (`Next()` in `Box::Run`) names a member
+                        // of the method's own class when the class has one of that name: a free
+                        // function of that name is not a candidate. A definition is preferred to
+                        // a declaration, and a class defined twice has no one member. Otherwise
+                        // the set stands.
+                        let class = self.cpp.class_of(&c.caller_id);
+                        let own = |id: &str| self.cpp.class_of(id) == class;
+                        let pick = |concrete: &[String], full: &[String]| -> Vec<String> {
+                            if !self.cpp.single_class(class) {
+                                return Vec::new();
+                            }
+                            let m = keep(concrete, own);
+                            if m.is_empty() { keep(full, own) } else { m }
+                        };
+                        let h = pick(&*here, ids2(self.local, &r.file, &c.callee));
+                        let a = pick(&*all, ids(self.global, &c.callee));
+                        here = Cow::Owned(h);
+                        all = Cow::Owned(a);
                     }
                     if c.recv.is_empty() && r.file.ends_with(".zig") {
                         // A bare Zig call names a free function or a method of its own container.
