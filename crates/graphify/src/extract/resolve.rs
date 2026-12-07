@@ -1923,6 +1923,15 @@ impl Binder<'_, '_> {
                                 .as_slice(),
                         );
                     }
+                    if c.recv.is_empty() && r.file.ends_with(".py") && !is_new {
+                        // graphify-rs-0gc.38 (D-129): a bare call in a method names the free
+                        // function of its own file, never one of another file.
+                        let free = keep(&here, |id| text(owner, id).is_empty());
+                        if !free.is_empty() {
+                            all = Cow::Owned(free.clone());
+                            here = Cow::Owned(free);
+                        }
+                    }
                     if c.recv.is_empty() && r.file.ends_with(".go") {
                         // A bare Go call names a function of its own package, never a method
                         // (B16) and never a function of another directory. One directory stands
