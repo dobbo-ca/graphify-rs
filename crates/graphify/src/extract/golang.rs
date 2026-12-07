@@ -493,15 +493,24 @@ impl Builder {
                 if m.kind() == "method_elem" || m.kind() == "method_spec" {
                     self.go_iface_method(&id, &name, m, &skip, src, pkgs);
                 } else if m.kind() == "type_elem" {
-                    // D-136: a lone type name embeds; a union, `~T`, a qualified or a generic
-                    // type leaves the method set unknown.
-                    let e = m.named_child(0).filter(|e| e.kind() == "type_identifier");
-                    self.res.go_ifaces.push(match e {
-                        Some(e) if m.named_child_count() == 1 => {
-                            format!("{name} +{}", node_text(e, src))
-                        }
-                        _ => format!("{name} !"),
+                    // D-136: a lone type name or generic `Base[T]` embeds (a predeclared name
+                    // adds no methods); a union, `~T` or a qualified type leaves the method
+                    // set unknown.
+                    let e = m.named_child(0).filter(|_| m.named_child_count() == 1);
+                    let e = e.and_then(|e| match e.kind() {
+                        "type_identifier" => Some(e),
+                        "generic_type" => e.child_by_field_name("type"),
+                        _ => None,
                     });
+                    match e.filter(|e| e.kind() == "type_identifier") {
+                        Some(e) => {
+                            let t = node_text(e, src);
+                            if !GO_PREDECLARED.contains(&*t) {
+                                self.res.go_ifaces.push(format!("{name} +{t}"));
+                            }
+                        }
+                        None => self.res.go_ifaces.push(format!("{name} !")),
+                    }
                 }
             }
         }

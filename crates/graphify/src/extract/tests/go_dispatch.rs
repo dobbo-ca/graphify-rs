@@ -154,3 +154,24 @@ fn more_than_ten_implementers_are_skipped() {
     assert_eq!(d.len(), 10, "{d:?}");
     assert!(d.iter().all(|(_, _, c)| *c == 0.65));
 }
+
+#[test]
+fn an_interface_embedding_error_dispatches_on_its_own_methods() {
+    let d = dispatch(&[(
+        "e/e.go",
+        "package e\ntype CodedError interface {\n\terror\n\tCode() int\n}\ntype E struct{}\nfunc (e E) Error() string { return \"\" }\nfunc (e E) Code() int { return 0 }\n",
+    )]);
+    assert!(
+        d.contains(&pair("CodedError.Code()", "E.Code()", 0.85)),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn an_interface_embedding_a_generic_interface_counts_its_methods() {
+    let d = dispatch(&[(
+        "g/g.go",
+        "package g\ntype Base[T any] interface {\n\tGet() T\n}\ntype Box interface {\n\tBase[int]\n\tPut(v int)\n}\ntype B struct{}\nfunc (b B) Get() int { return 0 }\nfunc (b B) Put(v int) {}\n",
+    )]);
+    assert!(d.contains(&pair("Box.Put()", "B.Put()", 0.85)), "{d:?}");
+}
