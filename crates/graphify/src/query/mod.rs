@@ -14,8 +14,8 @@ pub use diff::{DiffEdge, DiffNode, DiffResult, diff};
 pub use merge::merge;
 pub use query::{
     AmbiguousError, ERR_NO_DIRECTED_PATH, Error, Explanation, Graph, GraphAttrs, Link, Match,
-    MaxHopsError, Neighbor, Node, PathEdge, PathResult, SameNodeError, explain, load, path_edges,
-    query, query_where,
+    MaxHopsError, Neighbor, Node, PathEdge, PathResult, SameNodeError, explain, is_section_node,
+    load, path_edges, query, query_where, resolve_section,
 };
 pub use validate::validate;
 

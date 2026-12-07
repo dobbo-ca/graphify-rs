@@ -1081,7 +1081,7 @@ fn loc_of(n: &query::Node) -> String {
 }
 
 /// Go `json.NewEncoder(os.Stdout)` with `SetIndent("", "  ")`, then `Encode(v)`.
-fn encode_indented(stdout: Out<'_>, v: &impl gostd::json::Marshal) -> Result<(), Error> {
+pub(super) fn encode_indented(stdout: Out<'_>, v: &impl gostd::json::Marshal) -> Result<(), Error> {
     let mut buf = Vec::new();
     let mut enc = gostd::json::Encoder::new(&mut buf);
     enc.set_indent("", "  ");
@@ -1102,7 +1102,7 @@ fn refusal(e: &query::Error) -> Option<i32> {
 
 /// `e` as a command error: a refusal prints `graphify: <e>` and exits 3 or 4, anything else is
 /// the usual exit 1.
-fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
+pub(super) fn lookup_err(e: query::Error, stderr: Out<'_>) -> Error {
     let Some(code) = refusal(&e) else {
         return msg(e);
     };
@@ -1487,7 +1487,7 @@ fn explain_lines_cap(nbrs: &[query::Neighbor], cap: usize) -> Vec<String> {
 
 /// Go `modelOf` (`serve.go:113`): a `model::Graph` of the loaded graph.json, for
 /// `analyze::god_nodes`.
-fn model_of(g: &query::Graph) -> Graph {
+pub(super) fn model_of(g: &query::Graph) -> Graph {
     let mut m = Graph::new();
     for n in &g.nodes {
         m.add_node(crate::model::Node {
@@ -1500,13 +1500,16 @@ fn model_of(g: &query::Graph) -> Graph {
         });
     }
     for l in &g.links {
-        m.add_edge(crate::model::Edge {
+        let mut e = crate::model::Edge {
             source: l.source.clone(),
             target: l.target.clone(),
             relation: crate::model::rel(&l.relation),
             confidence: crate::model::conf(&l.confidence),
             ..Default::default()
-        });
+        };
+        e.set_type_only(l.type_only);
+        e.set_deferred(l.deferred);
+        m.add_edge(e);
     }
     m
 }
@@ -1579,7 +1582,7 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Re
 }
 
 /// Go `parseGraphFlag`: the positionals and the `--graph` path (default `default_graph_path`).
-fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
+pub(super) fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
     let mut graph_path = default_graph_path();
     let mut positionals = Vec::new();
     let mut args = args.into_iter();

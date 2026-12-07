@@ -133,6 +133,10 @@ pub struct Link {
     pub confidence_score: f64,
     pub source_file: String,
     pub source_location: String,
+    /// An import erased at compile time (`import type`): no runtime cycle.
+    pub type_only: bool,
+    /// An `import()` edge: no static cycle.
+    pub deferred: bool,
 }
 
 gostd::json_fields!(decode Link, "query.Link", {
@@ -143,6 +147,8 @@ gostd::json_fields!(decode Link, "query.Link", {
     confidence_score => "confidence_score",
     source_file => "source_file",
     source_location => "source_location",
+    type_only => "type_only",
+    deferred => "deferred",
 });
 
 impl Graph {
@@ -523,6 +529,34 @@ pub struct Neighbor {
 pub struct Explanation {
     pub node: Node,
     pub neighbors: Vec<Neighbor>,
+}
+
+/// Whether `n` is a Markdown heading, the only node `section` can read.
+pub fn is_section_node(n: &Node) -> bool {
+    let ext = gostd::filepath::ext(&n.source_file).to_ascii_lowercase();
+    n.file_type == "heading" && matches!(ext.as_str(), ".md" | ".mdx" | ".qmd" | ".skill")
+}
+
+/// The node a `section` query names: [`Graph::resolve`], retried over the heading nodes alone so a
+/// code symbol of the same name cannot hide a heading (an exact node id still wins).
+pub fn resolve_section<'g>(g: &'g Graph, q: &str) -> Result<&'g Node, Error> {
+    let first = g.resolve(q);
+    if let Ok(Some(n)) = &first
+        && (n.id == q || is_section_node(n))
+    {
+        return Ok(n);
+    }
+    let mut view = Graph::default();
+    for (i, n) in g.nodes.iter().filter(|n| is_section_node(n)).enumerate() {
+        view.by_id.insert(n.id.clone(), i);
+        view.nodes.push(n.clone());
+    }
+    match view.resolve(q) {
+        Ok(Some(n)) => return g.node(&n.id).ok_or_else(|| no_node(q)),
+        Err(e @ Error::Ambiguous(_)) => return Err(e),
+        _ => {}
+    }
+    first?.ok_or_else(|| no_node(q))
 }
 
 /// Go `Explain`: the node `id` resolves to and its neighbours, most connected first.
