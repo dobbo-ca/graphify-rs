@@ -42,7 +42,7 @@ fn interface_method_signature_is_a_method_node() {
     assert!(
         edges.contains(&(
             "StoreIface".into(),
-            "contains".into(),
+            "method".into(),
             "StoreIface.fetchRows()".into()
         )),
         "{edges:?}"
@@ -151,7 +151,7 @@ fn interface_methods_are_no_markdown_symbols() {
 }
 
 // Review of #184: with declaration merging the class's method keeps its node and location
-// (the interface signature is first in the file); overloads add one `contains` edge.
+// (the interface signature is first in the file); overloads add one `method` edge.
 #[test]
 fn merged_class_method_keeps_its_location_and_overloads_one_edge() {
     crate::extract::kinds::register_kinds();
@@ -171,7 +171,7 @@ fn merged_class_method_keeps_its_location_and_overloads_one_edge() {
     let k = r
         .edges
         .iter()
-        .filter(|e| e.relation.as_str() == "contains" && e.target == find.id)
+        .filter(|e| e.relation.as_str() == "method" && e.target == find.id)
         .count();
     assert_eq!(k, 1);
 }

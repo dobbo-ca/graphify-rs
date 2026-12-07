@@ -44,6 +44,12 @@ pub(crate) fn same_named_nested(
     method: &str,
     outer_edge: bool,
 ) {
+    // D-167: `method`, but C++ (not yet ported) keeps `contains`.
+    let rel = if file.ends_with(".cpp") {
+        "contains"
+    } else {
+        "method"
+    };
     for owners in [["Left", "Right"], ["Right", "Left"]] {
         let src: String = owners
             .iter()
@@ -58,7 +64,7 @@ pub(crate) fn same_named_nested(
         assert_eq!(locs(&nodes, method).len(), 2);
         let member: BTreeSet<_> = edges
             .iter()
-            .filter(|e| e.relation.as_str() == "contains" && methods.contains(&e.target))
+            .filter(|e| e.relation.as_str() == rel && methods.contains(&e.target))
             .map(|e| (e.source.clone(), e.target.clone()))
             .collect();
         assert_eq!(member.len(), 2, "{file} member edges");

@@ -55,8 +55,8 @@ fn test_extract_kotlin() {
     };
     // Method scoped under its class, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot (method, resolved locally).
     assert!(
@@ -121,8 +121,8 @@ fn test_extract_kotlin_enum() {
     );
     // Anonymous-body method attaches to the entry, not the enum class.
     assert!(
-        has("GREEN", "contains", "GREEN.greet()"),
-        "expected GREEN --contains--> GREEN.greet"
+        has("GREEN", "method", "GREEN.greet()"),
+        "expected GREEN --method--> GREEN.greet"
     );
 }
 
@@ -444,15 +444,15 @@ fn test_kotlin_object_member_call_ambiguous_receiver_yields_no_edge() {
     );
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_kotlin_one_line_class_with_fun_still_extracts() {
     let ext = run(&[("VM.kt", "class VM { fun f() = 1 }\nfun After() { }\n")]);
     find(&ext, "After()");
-    assert!(has_edge(&ext, "VM", "contains", "VM.f()"));
+    assert!(has_edge(&ext, "VM", "method", "VM.f()"));
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_multiline_kotlin_unchanged() {
     // The field reference is asserted without its `field` context: Go edges have none.
@@ -471,13 +471,13 @@ fn test_multiline_kotlin_unchanged() {
     ] {
         assert!(labels.contains(want), "missing node label {want:?}");
     }
-    assert!(has_edge(&ext, "Cart", "contains", "Cart.checkout()"));
-    assert!(has_edge(&ext, "Cart", "contains", "Cart.total()"));
+    assert!(has_edge(&ext, "Cart", "method", "Cart.checkout()"));
+    assert!(has_edge(&ext, "Cart", "method", "Cart.total()"));
     assert!(has_edge(&ext, "Cart.checkout()", "calls", "Cart.total()"));
     assert!(has_edge(&ext, "Cart", "references", "Inventory"));
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_kotlin_annotated_inferred_property_keeps_the_file() {
     // Not `failed_sources` (Python) and not the `attribute` context (Go edges have none).
@@ -490,7 +490,7 @@ fn test_kotlin_annotated_inferred_property_keeps_the_file() {
         "the annotation is a references edge on the class"
     );
     assert!(
-        has_edge(&ext, "Repro", "contains", "Repro.ping()"),
+        has_edge(&ext, "Repro", "method", "Repro.ping()"),
         "a sibling method in the same file must survive"
     );
 }
@@ -678,16 +678,16 @@ fn test_user_and_container_types_still_referenced() {
 
 // ---- test_kotlin_object_literal.py ----
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_named_object_and_plain_class_unchanged() {
     let ext = run(&[(
         "Mix.kt",
         "object Singleton {\n    fun go() { }\n}\nclass Plain {\n    fun run() { go2() }\n    fun go2() { }\n}\n",
     )]);
-    assert!(has_edge(&ext, "Singleton", "contains", "Singleton.go()"));
-    assert!(has_edge(&ext, "Plain", "contains", "Plain.run()"));
-    assert!(has_edge(&ext, "Plain", "contains", "Plain.go2()"));
+    assert!(has_edge(&ext, "Singleton", "method", "Singleton.go()"));
+    assert!(has_edge(&ext, "Plain", "method", "Plain.run()"));
+    assert!(has_edge(&ext, "Plain", "method", "Plain.go2()"));
     assert!(has_edge(&ext, "Plain.run()", "calls", "Plain.go2()"));
     assert!(
         !ext.nodes.iter().any(|n| n.label.starts_with("object@")),

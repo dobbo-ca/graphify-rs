@@ -158,7 +158,7 @@ impl Rb {
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(m),

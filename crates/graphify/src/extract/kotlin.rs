@@ -163,7 +163,7 @@ impl Builder {
         self.res.edges.push(Edge {
             source: owner_id.to_string(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
             source_location: line(m),

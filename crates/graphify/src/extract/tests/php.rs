@@ -56,8 +56,8 @@ fn test_extract_php() {
     };
     // Method scoped under its type, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot.
     assert!(

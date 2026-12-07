@@ -491,3 +491,19 @@ fn upstream_test_exact_dotted_node_id_is_not_refused_as_a_missing_member() {
         &[fwd("calls", "EXTRACTED")],
     );
 }
+
+/// D-167: the directed walk takes a `contains` edge upward (symbol to file), as upstream does,
+/// but not a `method` edge: upstream finds no directed route from a method to its type.
+#[test]
+fn test_directed_path_walks_contains_upward_not_method() {
+    let g = write_nodes(
+        &[
+            ("k", "K", "k.py", "L1"),
+            ("k_m", ".m()", "k.py", "L2"),
+            ("k_f", "f()", "k.py", "L5"),
+        ],
+        &[("k", "k_m", "method"), ("k", "k_f", "contains")],
+    );
+    assert!(path_edges(&g, ".m()", "K", 0, false).is_err());
+    assert!(path_edges(&g, "f()", "K", 0, false).is_ok());
+}

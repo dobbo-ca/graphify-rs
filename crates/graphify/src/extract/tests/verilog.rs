@@ -48,10 +48,10 @@ fn test_extract_verilog() {
                 && id2label.get(e.target.as_str()) == Some(&tgt)
         })
     };
-    // Class method scoped under its type, with a contains edge.
+    // Class method scoped under its type, with a method edge.
     assert!(
-        has("Counter", "contains", "Counter.step()"),
-        "expected Counter --contains--> Counter.step()"
+        has("Counter", "method", "Counter.step()"),
+        "expected Counter --method--> Counter.step()"
     );
     // Same-file call inside a function body: compute -> add.
     assert!(
@@ -96,11 +96,11 @@ fn test_extract_verilog_unresolved() {
         .collect();
     assert!(
         res.edges.iter().any(|e| {
-            e.relation.as_str() == "contains"
+            e.relation.as_str() == "method"
                 && id2label.get(e.source.as_str()) == Some(&"Counter")
                 && id2label.get(e.target.as_str()) == Some(&"Counter.step()")
         }),
-        "expected Counter --contains--> Counter.step()"
+        "expected Counter --method--> Counter.step()"
     );
     assert!(
         res.imps.iter().any(|i| i.spec == "defs.svh"),

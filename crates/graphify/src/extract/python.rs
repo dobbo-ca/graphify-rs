@@ -337,7 +337,7 @@ impl<'t> Py<'t> {
             self.b.res.edges.push(Edge {
                 source: class_id.clone(),
                 target: mid.clone(),
-                relation: Relation::CONTAINS,
+                relation: Relation::METHOD,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
                 source_location: line(m),

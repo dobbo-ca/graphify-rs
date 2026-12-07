@@ -47,10 +47,10 @@ fn test_extract_zig() {
                 && id2label.get(e.target.as_str()) == Some(&tgt)
         })
     };
-    // Method scoped under its container type, with a contains edge.
+    // Method scoped under its container type, with a method edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot.
     assert!(
@@ -117,13 +117,10 @@ fn test_extract_zig_unresolved() {
     assert_eq!(server.imps[0].spec, "std");
     let (server_id, start_id) = (id_of(&server, "Server"), id_of(&server, "Server.start()"));
     assert!(
-        server
-            .edges
-            .iter()
-            .any(|e| e.relation.as_str() == "contains"
-                && e.source == server_id
-                && e.target == start_id),
-        "expected Server --contains--> Server.start"
+        server.edges.iter().any(|e| e.relation.as_str() == "method"
+            && e.source == server_id
+            && e.target == start_id),
+        "expected Server --method--> Server.start"
     );
     // zig.go:87 the method is registered under its bare name.
     assert!(

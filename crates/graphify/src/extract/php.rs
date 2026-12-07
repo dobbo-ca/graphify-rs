@@ -114,7 +114,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         b.res.edges.push(Edge {
             source: type_id.clone(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
             source_location: line(m),

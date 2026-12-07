@@ -396,10 +396,19 @@ pub(super) fn degenerate_name(name: &str) -> bool {
 /// The `contains` edge literal Go writes out in `jsClass`, `jsMethodNode`, `jsMemberScan` and
 /// `jsNestedFuncs`: `source` contains `target`.
 fn push_contains(b: &mut Builder, source: &str, target: &str, loc: Loc) {
+    push_rel(b, Relation::CONTAINS, source, target, loc);
+}
+
+/// D-167: a `method` edge from a type or object to a method it owns (Go writes `contains`).
+fn push_method(b: &mut Builder, source: &str, target: &str, loc: Loc) {
+    push_rel(b, Relation::METHOD, source, target, loc);
+}
+
+fn push_rel(b: &mut Builder, relation: Relation, source: &str, target: &str, loc: Loc) {
     b.res.edges.push(Edge {
         source: source.to_string(),
         target: target.to_string(),
-        relation: Relation::CONTAINS,
+        relation,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
         source_location: loc,
@@ -1038,7 +1047,7 @@ impl Js {
             }
             let mid = self.b.id(&[&name, &mname]);
             // The class owns an id another symbol took first too, as upstream.
-            push_contains(&mut self.b, &class_id, &mid, line(m));
+            push_method(&mut self.b, &class_id, &mid, line(m));
             self.ts_class_of.insert(
                 mid.clone(),
                 (class_id.clone(), child_by_kind(m, "static").is_some()),
@@ -1505,7 +1514,7 @@ impl Js {
                 && !self.b.seen.contains(id)
             {
                 self.b.add_node(id, &p.label, p.loc);
-                push_contains(&mut self.b, &p.iface_id, id, p.loc);
+                push_method(&mut self.b, &p.iface_id, id, p.loc);
             }
             fin.insert(p.placeholder, res);
         }
@@ -1790,7 +1799,7 @@ impl Js {
             return;
         }
         self.b.add_node(id, &format!("{owner}.{name}()"), loc);
-        push_contains(&mut self.b, owner_id, id, loc);
+        push_method(&mut self.b, owner_id, id, loc);
     }
 
     /// Go `jsExportedObj`: reports whether a module-level statement of `prog` exports `name`, as
@@ -2163,7 +2172,7 @@ impl Js {
                             || !self.b.res.edges.iter().any(|e| {
                                 e.source == id
                                     && e.target == *caller_id
-                                    && e.relation == Relation::CONTAINS
+                                    && matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
                             })
                         {
                             js_nested_call(

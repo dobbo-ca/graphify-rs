@@ -114,9 +114,12 @@ fn test_python_nested_functions() {
         "    helper()\n",
         "    inner()\n"
     );
-    let got = py_edges(&[("a.py", src)], &[Relation::CONTAINS, Relation::CALLS]);
+    let got = py_edges(
+        &[("a.py", src)],
+        &[Relation::CONTAINS, Relation::METHOD, Relation::CALLS],
+    );
     let want = [
-        "K -contains-> K.m()",
+        "K -method-> K.m()",
         "K.m() -calls-> in_m()",
         "K.m() -contains-> in_m()",
         "a.py -contains-> K",
@@ -388,10 +391,10 @@ const EDGE_CASES: &[Case] = &[
                 "            other()\n"
             ),
         )],
-        &[Relation::CALLS, Relation::CONTAINS],
+        &[Relation::CALLS, Relation::CONTAINS, Relation::METHOD],
         &[
-            "K -contains-> K.m()",
-            "K -contains-> K.m_helper()",
+            "K -method-> K.m()",
+            "K -method-> K.m_helper()",
             "K.m() -contains-> helper()",
             "a.py -contains-> K",
             "a.py -contains-> other()",
@@ -893,4 +896,20 @@ fn test_python_builtin_calls() {
         let got = py_edges(srcs, &[Relation::CALLS]);
         assert_eq!(got, *want, "{name}: edges:\n got {got:?}\nwant {want:?}");
     }
+}
+
+// D-167: a class owns its method by a `method` edge, and no `contains` edge links the pair
+// (upstream 0.9.126 `engine.py`; Go writes `contains`).
+#[test]
+fn test_python_class_method_is_a_method_edge_not_contains() {
+    let src = "class K:\n    def m(self):\n        pass\n\ndef f():\n    pass\n";
+    let got = py_edges(&[("a.py", src)], &[Relation::CONTAINS, Relation::METHOD]);
+    assert_eq!(
+        got,
+        vec![
+            "K -method-> K.m()",
+            "a.py -contains-> K",
+            "a.py -contains-> f()",
+        ],
+    );
 }

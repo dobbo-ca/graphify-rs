@@ -12,7 +12,7 @@
 
 use crate::extract::tests::util::{extract_all, extract_bytes};
 
-/// `(owner label, member label)` of every `contains` edge to a `.m()`-style signature node.
+/// `(owner label, member label)` of every `method` edge to a `.m()`-style signature node.
 fn members(src: &str) -> Vec<(String, String)> {
     let r = extract_bytes("src/ports.ts", src.as_bytes());
     let label = |id: &str| {
@@ -24,7 +24,7 @@ fn members(src: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = r
         .edges
         .iter()
-        .filter(|e| e.relation.as_str() == "contains")
+        .filter(|e| e.relation.as_str() == "method")
         .map(|e| (label(&e.source), label(&e.target)))
         .filter(|(s, t)| s != "ports.ts" && t.ends_with("()"))
         .collect();

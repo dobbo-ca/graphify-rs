@@ -55,8 +55,8 @@ fn test_extract_rust() {
     };
     // Inherent impl method scoped under its type, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot.
     assert!(
@@ -418,7 +418,7 @@ fn test_struct_keeps_its_id_and_methods_when_a_function_shares_it() {
     assert_eq!(solo_ids.len(), 2);
     let ext = run(&[("dir.rs", IGNORE_RS)]);
     assert_eq!(ids(&ext), solo_ids);
-    assert!(has_edge(&ext, "Ignore", "contains", "Ignore.matched()"));
+    assert!(has_edge(&ext, "Ignore", "method", "Ignore.matched()"));
 }
 
 // D-040: the call inside `ignore()` is `ignore()`'s own (Go credited it to the node `Ignore`).
@@ -443,7 +443,7 @@ fn test_type_keeps_the_plain_id_whatever_the_declaration_order() {
     for ext in [&forward, &reordered] {
         assert!(label_set(ext).contains("Ignore"));
         assert!(label_set(ext).contains("ignore()"));
-        assert!(has_edge(ext, "Ignore", "contains", "Ignore.matched()"));
+        assert!(has_edge(ext, "Ignore", "method", "Ignore.matched()"));
     }
 }
 
@@ -2077,7 +2077,7 @@ fn test_rust_const_and_fn_that_fold_to_one_id_stay_two_nodes() {
     assert!(has_edge(&ext, "lib.rs", "contains", "SIZE"));
     assert!(has_edge(&ext, "lib.rs", "contains", "size()"));
     assert!(has_edge(&ext, "Mem", "contains", "Mem.MAX"));
-    assert!(has_edge(&ext, "Mem", "contains", "Mem.max()"));
+    assert!(has_edge(&ext, "Mem", "method", "Mem.max()"));
 }
 
 // Round 2 of the review of #185: a Rust const must not join the type counts of the Java chained
@@ -2196,7 +2196,7 @@ fn test_rust_enum_variant_and_method_that_fold_to_one_id_stay_two_nodes() {
         "pub enum State {\n    Idle,\n}\nimpl State {\n    pub fn idle() -> State { State::Idle }\n}\n",
     )]);
     assert!(has_edge(&ext, "State", "case_of", "Idle"));
-    assert!(has_edge(&ext, "State", "contains", "State.idle()"));
+    assert!(has_edge(&ext, "State", "method", "State.idle()"));
 }
 
 fn node_id<'a>(ext: &'a Extraction, label: &str) -> &'a str {
@@ -2240,7 +2240,7 @@ fn test_rust_variants_with_two_taken_ids_are_never_dropped() {
     )]);
     assert!(has_edge(&ext, "Mode", "case_of", "Fast"));
     assert!(has_edge(&ext, "Mode", "case_of", "FAST"));
-    assert!(has_edge(&ext, "Mode", "contains", "Mode.fast()"));
+    assert!(has_edge(&ext, "Mode", "method", "Mode.fast()"));
     assert_unique_ids(&ext);
 }
 
@@ -2292,7 +2292,7 @@ fn test_rust_struct_fields_are_defines_nodes() {
     assert!(!ext.edges.iter().any(|e| e.relation.as_str() == "defines"
         && id2label(&ext).get(e.source.as_str()) == Some(&"Pair")));
     // The getter and the field fold to one id and stay two nodes.
-    assert!(has_edge(&ext, "Mem", "contains", "Mem.name()"));
+    assert!(has_edge(&ext, "Mem", "method", "Mem.name()"));
     let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
 }
@@ -2386,8 +2386,8 @@ const TRAIT_SRC: &str = "pub struct Row;\n\
 #[test]
 fn test_rust_trait_methods_are_nodes() {
     let ext = run(&[("store.rs", TRAIT_SRC)]);
-    assert!(has_edge(&ext, "Store", "contains", "Store.fetch_rows()"));
-    assert!(has_edge(&ext, "Store", "contains", "Store.count()"));
+    assert!(has_edge(&ext, "Store", "method", "Store.fetch_rows()"));
+    assert!(has_edge(&ext, "Store", "method", "Store.count()"));
     // The signature references the types it names.
     assert!(has_edge(&ext, "Store.fetch_rows()", "references", "Row"));
     // A default method body is walked for calls.

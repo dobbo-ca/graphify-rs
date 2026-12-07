@@ -90,7 +90,7 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
         b.res.edges.push(Edge {
             source: type_id.clone(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
             source_location: line(m),
