@@ -60,7 +60,8 @@ fn text<'m>(m: &'m HashMap<String, String>, k: &str) -> &'m str {
     m.get(k).map_or("", String::as_str)
 }
 
-/// Go `jsResolveExts`: tried in order when resolving a relative JS/TS import.
+/// Go `jsResolveExts`: the extensions of a relative JS/TS import. The implementations (all but the
+/// last) are tried first, then the directory indexes; the declaration `.d.ts` (last) only after both.
 const JS_RESOLVE_EXTS: [&str; 9] = [
     ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".d.ts",
 ];
@@ -3710,19 +3711,28 @@ fn rel_base(from_file: &str, spec: &str) -> Option<String> {
 }
 
 /// Go `resolveModulePath` (`resolve.go:1877`): the corpus file a JS/TS module path names (the
-/// path itself, then the extensions, then a directory index), or "" when nothing matches.
+/// path itself, then the implementation extensions, then a directory index, then a `.d.ts`
+/// declaration), or "" when nothing matches.
 pub(crate) fn resolve_module_path(base: &str, corpus: &Corpus) -> String {
     if corpus.contains(base) {
         return base.to_string();
     }
-    for ext in JS_RESOLVE_EXTS {
+    // D-133: `.d.ts` (the last extension) is tried after the implementations and the directory
+    // indexes, so `./api` keeps `api/index.ts` over a sibling `api.d.ts` (upstream #5472).
+    let (decl, impls) = JS_RESOLVE_EXTS.split_last().expect("non-empty");
+    for ext in impls {
         let t = format!("{base}{ext}");
         if corpus.contains(&t) {
             return t;
         }
     }
-    for ext in JS_RESOLVE_EXTS {
+    for ext in impls {
         let t = format!("{base}/index{ext}");
+        if corpus.contains(&t) {
+            return t;
+        }
+    }
+    for t in [format!("{base}{decl}"), format!("{base}/index{decl}")] {
         if corpus.contains(&t) {
             return t;
         }
