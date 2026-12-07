@@ -25,6 +25,12 @@ find "$root" -type f -name pyproject.toml -exec sh -c '
     if grep -qF tool.poetry "$f"; then echo "D-002: remove $f"; rm -f "$f"; fi
   done' sh {} +
 
+# 2b. D-115: curl docs where a `#` line sits in a `~~~` block or a heading has a closing `#` run
+for f in docs/CURLDOWN.md docs/libcurl/curl_mprintf.md docs/libcurl/opts/CURLOPT_PINNEDPUBLICKEY.md \
+  docs/libcurl/opts/CURLOPT_PROXY_PINNEDPUBLICKEY.md; do
+  if [ -f "$root/curl/$f" ]; then echo "D-115: remove $root/curl/$f"; rm -f "$root/curl/$f"; fi
+done
+
 # 3. group filter
 listed() { grep -v '^#' "$cfg/groups.txt" | grep -qx "$1"; }
 while read -r ext grp; do
