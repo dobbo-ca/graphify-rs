@@ -113,6 +113,37 @@ fn test_no_extra_getter_node() {
 }
 
 #[test]
+fn test_lombok_import_may_span_lines() {
+    for imp in [
+        "import lombok.Getter;",
+        "  import   lombok . Getter ;",
+        "import\nlombok\n.\nGetter\n;",
+        "import lombok.*\n;",
+    ] {
+        let labels = labels_of(&format!(
+            "{imp}\nclass T {{\n  @Getter private int x;\n}}\n"
+        ));
+        assert!(
+            labels.iter().any(|l| l == "T.getX()"),
+            "{imp:?}: {labels:?}"
+        );
+    }
+    for imp in [
+        "importlombok.Getter;",
+        "import static lombok.Getter;",
+        "import lombok.Getters;",
+    ] {
+        let labels = labels_of(&format!(
+            "{imp}\nclass T {{\n  @Getter private int x;\n}}\n"
+        ));
+        assert!(
+            !labels.iter().any(|l| l == "T.getX()"),
+            "{imp:?}: {labels:?}"
+        );
+    }
+}
+
+#[test]
 fn test_kotlin_call_under_prefix_operator_is_kept() {
     let (_, calls) = graph(&[(
         "Validator.kt",

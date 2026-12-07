@@ -157,19 +157,41 @@ fn java_field_types(b: &mut Builder, owner_id: &str, f: Node<'_>, src: &[u8]) {
     }
 }
 
+/// Upstream's `^\s*import\s+lombok\s*\.\s*(?:Getter|\*)\s*;` (MULTILINE): whitespace, newlines
+/// included, may sit between the tokens.
+fn lombok_imported(src: &[u8]) -> bool {
+    fn ws(s: &[u8]) -> &[u8] {
+        let n = s
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace() || **b == 0x0b)
+            .count();
+        &s[n..]
+    }
+    fn matches(s: &[u8]) -> Option<()> {
+        let s = ws(s).strip_prefix(b"import")?;
+        let t = ws(s);
+        if t.len() == s.len() {
+            return None;
+        }
+        let s = ws(t.strip_prefix(b"lombok")?).strip_prefix(b".")?;
+        let s = ws(s);
+        let s = s.strip_prefix(b"Getter").or_else(|| s.strip_prefix(b"*"))?;
+        ws(s).starts_with(b";").then_some(())
+    }
+    std::iter::once(0)
+        .chain(
+            src.iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .map(|(i, _)| i + 1),
+        )
+        .any(|i| matches(&src[i..]).is_some())
+}
+
 /// The `@Getter` annotation on `decl` when it is Lombok's: `@lombok.Getter`, or a bare `@Getter`
 /// when the file imports `lombok.Getter` or `lombok.*`. `Some(true)` for `@Getter(AccessLevel.NONE)`.
 fn lombok_getter(decl: Node<'_>, src: &[u8]) -> Option<bool> {
-    let imported = || {
-        src.split(|b| *b == b'\n').any(|l| {
-            let l: Vec<u8> = l
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            l == b"importlombok.Getter;" || l == b"importlombok.*;"
-        })
-    };
+    let imported = || lombok_imported(src);
     for i in 0..decl.named_child_count() {
         let Some(mods) = decl.named_child(i).filter(|m| m.kind() == "modifiers") else {
             continue;
