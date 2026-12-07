@@ -232,3 +232,55 @@ version = "0.1.0"
         res.edges
     );
 }
+
+// Upstream 0.9.126 #5496: the scan root holds no Cargo.toml; the workspace manifest sits in
+// `src-tauri/`, so inherited paths resolve against that manifest's dir, not the scan root.
+#[test]
+fn test_introspect_cargo_inherited_deps_resolve_from_manifest_dir() {
+    let root = TempDir::new();
+    let tauri = root.join("src-tauri");
+    write_manifest(
+        &tauri,
+        r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+core = { path = "crates/core" }
+db = { path = "crates/storage", package = "internal-storage" }
+serde = "1"
+"#,
+    );
+    write_manifest(
+        &tauri.join("crates/app"),
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { workspace = true }
+db = { workspace = true }
+serde = { workspace = true }
+"#,
+    );
+    write_manifest(
+        &tauri.join("crates/core"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    );
+    write_manifest(
+        &tauri.join("crates/storage"),
+        "[package]\nname = \"internal-storage\"\nversion = \"0.1.0\"\n",
+    );
+    let res = introspect(root.path(), "IntrospectCargo");
+    let file = "src-tauri/crates/app/Cargo.toml";
+    for t in ["crate:core", "crate:internal-storage"] {
+        let want = crate_edge("crate:app", t, file);
+        assert!(
+            has_edge(&res, &want),
+            "missing {want:?}, got {:?}",
+            res.edges
+        );
+    }
+    assert_eq!(res.edges.len(), 2, "got {:?}", res.edges);
+}
