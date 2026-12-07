@@ -2630,13 +2630,16 @@ pub(crate) const IMP_PART: usize = 4096;
 /// Go `mdExts`: the markdown suffixes a link target may resolve to in the corpus.
 const MD_EXTS: [&str; 3] = [".md", ".mdx", ".markdown"];
 
-/// Go `mdCodeSymbol`: the identifier shape a backtick span must have to name a definition.
+/// Go `mdCodeSymbol`: the identifier shape a backtick span must have to name a definition. D-158:
+/// `\` also separates (no leading one) and one trailing `()` is allowed.
 static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*$")
+    Regexp::must_compile(
+        r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.|\\)[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?$",
+    )
 });
 
 /// Go `mdCodeSep`: splits a qualified code span into its segments.
-static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\."));
+static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\.|\\"));
 
 /// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds.
 const MD_BUILTIN_GLOBALS: &[&str] = &[
@@ -2903,7 +2906,7 @@ fn resolve_markdown(
         let mut cited_files: HashSet<String> = HashSet::new();
         let mut hits: Vec<(String, String, bool)> = Vec::with_capacity(r.md_refs.len());
         for m in &r.md_refs {
-            let tgt = resolve_md_target(&m.file, &m.target, corpus);
+            let tgt = resolve_md_target(&m.file, &m.target, m.wiki, corpus);
             if !tgt.is_empty() {
                 cited_files.insert(tgt.clone());
                 hits.push((tgt, String::new(), false));
@@ -2916,15 +2919,16 @@ fn resolve_markdown(
                 cited_files.insert(f);
             }
             // A backtick symbol naming one code definition.
-            let bare = !m.target.contains(['.', ':']);
+            let sym = m.target.strip_suffix("()").unwrap_or(&m.target);
+            let bare = !sym.contains(['.', ':', '\\']);
             let mut id = unique_code_def(&m.target, sym_defs, quals, value);
-            if bare && MD_BUILTIN_GLOBALS.contains(&m.target.as_str()) {
+            if bare && MD_BUILTIN_GLOBALS.contains(&sym) {
                 id.clear();
             }
             // D-092: `Type::member` where `Type` is a corpus type binds only a member owned by it,
             // never a free function or another type's def that merely shares the file.
             if let Some(d) = defs.get(id.as_str()) {
-                let segs = MD_CODE_SEP.split(&m.target, -1);
+                let segs = MD_CODE_SEP.split(sym, -1);
                 // The owner comes from the `owner` map (method id -> container id): `Def.owner`
                 // is empty for most extractors. The container is a def (its name) or `dir\0Type`.
                 let o = text(owner, &id);
@@ -2942,7 +2946,8 @@ fn resolve_markdown(
                     id.clear();
                 }
             }
-            let gated = bare && funcs.contains(id.as_str());
+            // D-158: a trailing `()` is explicit evidence (upstream pass 1).
+            let gated = bare && !m.target.ends_with("()") && funcs.contains(id.as_str());
             if !id.is_empty() && !gated {
                 cited_ids.insert(id.clone());
             }
@@ -2952,7 +2957,12 @@ fn resolve_markdown(
             if !tgt.is_empty() {
                 out.push(Edge {
                     source: m.from_id.clone(),
-                    target: make_id(&[no_ext(&tgt)]),
+                    // D-158: a source file's node id keeps its extension.
+                    target: make_id(&[if is_markdown(&tgt) {
+                        no_ext(&tgt)
+                    } else {
+                        &tgt
+                    }]),
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
@@ -3330,7 +3340,9 @@ pub(crate) fn keep(ids: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
 }
 
 /// Go `uniqueCodeDef`: the one code definition a backtick span names, or "" when the span is
-/// no identifier or zero or several definitions match.
+/// no identifier or zero or several definitions match. D-158: a trailing `()` is dropped;
+/// `Type::class` and `Type::UPPER` (a constant, no `()`) name no definition; a `\` span that
+/// matches nothing retries without its leading qualifiers (a namespace the files do not spell).
 fn unique_code_def(
     sym: &str,
     index: &HashMap<String, Vec<String>>,
@@ -3340,28 +3352,45 @@ fn unique_code_def(
     if !MD_CODE_SYMBOL.match_string(sym) {
         return String::new();
     }
+    let call = sym.ends_with("()");
+    let sym = sym.strip_suffix("()").unwrap_or(sym);
     let segs = MD_CODE_SEP.split(sym, -1);
     let Some((name, prefix)) = segs.split_last() else {
         return String::new();
     };
-    let mut hit = "";
-    for id in ids(index, name) {
-        if value.contains(id) || !prefix.iter().all(|q| qual_has(quals, id, q)) {
-            continue;
-        }
-        if !hit.is_empty() {
-            return String::new(); // several definitions match
-        }
-        hit = id;
+    let is_const = |n: &str| n == "class" || n.bytes().all(|b| !b.is_ascii_lowercase());
+    if !call && sym.contains("::") && is_const(name) {
+        return String::new();
     }
-    hit.to_string()
+    let mut prefix = prefix;
+    loop {
+        let mut hit = "";
+        for id in ids(index, name) {
+            if value.contains(id) || !prefix.iter().all(|q| qual_has(quals, id, q)) {
+                continue;
+            }
+            if !hit.is_empty() {
+                return String::new(); // several definitions match
+            }
+            hit = id;
+        }
+        if !hit.is_empty() || !sym.contains('\\') || prefix.is_empty() {
+            return hit.to_string();
+        }
+        prefix = &prefix[1..];
+    }
 }
 
 /// Go `resolveMDTarget` (`resolve.go:1356`): the corpus file a markdown link target names (an
 /// `#anchor` dropped; a leading `/` from the corpus root, else from the linking file's
 /// directory; the target as written, then each markdown extension; then the same with the
 /// target `%`-unescaped), or "" for an external, in-page or off-corpus target.
-pub(crate) fn resolve_md_target(from_file: &str, target: &str, corpus: &Corpus) -> String {
+pub(crate) fn resolve_md_target(
+    from_file: &str,
+    target: &str,
+    wiki: bool,
+    corpus: &Corpus,
+) -> String {
     let target = target.find('#').map_or(target, |i| &target[..i]); // drop in-page anchor
     if target.is_empty() || is_external_link(target) {
         return String::new();
@@ -3374,9 +3403,40 @@ pub(crate) fn resolve_md_target(from_file: &str, target: &str, corpus: &Corpus) 
     if let Ok(u) = gostd::url::path_unescape(target)
         && u != target.as_bytes()
     {
-        return lookup_md(from_file, &crate::detect::go_lossy(&u), corpus);
+        let hit = lookup_md(from_file, &crate::detect::go_lossy(&u), corpus);
+        if !hit.is_empty() {
+            return hit;
+        }
+    }
+    if wiki {
+        return lookup_vault(target, corpus);
     }
     String::new()
+}
+
+/// D-158 (upstream `_match_cited_file_any_form`): the corpus file a wikilink names anywhere in
+/// the vault: a path that ends with the target, with or without a markdown extension. Ties go
+/// to the shallowest path, then the first in byte order. A miss retries without the target's
+/// leading folder (the scan root's own name).
+fn lookup_vault(target: &str, corpus: &Corpus) -> String {
+    let mut t = path::clean(target.trim_start_matches('/'));
+    loop {
+        let sfx = format!("/{t}");
+        let best = corpus
+            .iter()
+            .filter(|f| {
+                let stem = if is_markdown(f) { no_ext(f) } else { f };
+                [*f, stem].iter().any(|c| *c == t || c.ends_with(&sfx))
+            })
+            .min_by_key(|f| (f.matches('/').count(), *f));
+        if let Some(f) = best {
+            return f.to_string();
+        }
+        match t.split_once('/') {
+            Some((_, rest)) => t = rest.to_string(),
+            None => return String::new(),
+        }
+    }
 }
 
 /// Go `lookupMD`.

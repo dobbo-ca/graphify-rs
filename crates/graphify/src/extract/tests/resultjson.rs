@@ -179,6 +179,7 @@ fn full() -> Result {
                 target: s(2),
                 file: s(3),
                 loc: line(4),
+                wiki: true,
             },
             MdRef {
                 from_id: s(5),

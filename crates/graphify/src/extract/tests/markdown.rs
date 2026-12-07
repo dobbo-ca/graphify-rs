@@ -247,7 +247,7 @@ fn test_resolve_md_target() {
         ("escaped fallback", "index.md", "c%20d.md", "c d.md"),
     ];
     for (name, from, target, want) in TESTS {
-        let got = resolve_md_target(from, target, &corpus);
+        let got = resolve_md_target(from, target, false, &corpus);
         assert_eq!(
             got, want,
             "{name}: resolveMDTarget({from:?}, {target:?}) = {got:?}, want {want:?}"
