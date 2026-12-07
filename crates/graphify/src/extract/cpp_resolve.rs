@@ -625,14 +625,49 @@ impl CppTypes {
         self.classes.contains_key(name)
     }
 
-    /// The type of a field of `class`, unless the class is defined more than once.
+    /// The type of a field of `class`, unless the class is defined more than once. D-174: a field
+    /// the class does not declare is the one a base, however far up, declares; "" when two paths
+    /// reach one, a base is not defined in the corpus, or a method of that name lies in between.
     fn field(&self, class: &str, name: &str) -> &str {
-        if self.classes.get(class).is_some_and(|d| d.len() > 1) {
+        let own = |c: &str| {
+            self.fields
+                .get(&(c.to_string(), name.to_string()))
+                .map(String::as_str)
+        };
+        let once = |c: &str| !self.classes.get(c).is_some_and(|d| d.len() > 1);
+        if !once(class) {
             return "";
         }
-        self.fields
-            .get(&(class.to_string(), name.to_string()))
-            .map_or("", String::as_str)
+        if let Some(t) = own(class) {
+            return t;
+        }
+        let mut found: Vec<&str> = Vec::new();
+        let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
+        while let Some((c, depth)) = todo.pop() {
+            if depth > 64 || !self.classes.contains_key(c) || !once(c) {
+                return "";
+            }
+            if depth > 0
+                && let Some(t) = own(c)
+            {
+                found.push(t);
+                continue;
+            }
+            if self.members.contains(&(c.to_string(), name.to_string())) {
+                return "";
+            }
+            todo.extend(
+                self.bases
+                    .get(c)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| (self.base_class(b), depth + 1)),
+            );
+        }
+        match found[..] {
+            [one] => one,
+            _ => "",
+        }
     }
 
     /// Whether the fields of `class` are all known: it and every base, however far up, are

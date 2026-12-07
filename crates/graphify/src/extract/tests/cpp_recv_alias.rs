@@ -284,3 +284,52 @@ fn qualified_base_binds_inherited_method() {
     ]);
     assert!(has(&e, "Run()", "Base.Work()"), "{e:?}");
 }
+
+// D-174: inherited fields in a receiver chain (upstream test_inherited_methods_and_fields,
+// test_inherited_this_and_implicit_fields, test_nearest_member_hides_a_base_member,
+// test_unknown_derived_field_hides_the_base_field).
+#[test]
+fn inherited_field_in_a_chain() {
+    let e = edges(&[(
+        "a.cpp",
+        "namespace app {\nstruct Actions { void Work(); };\nstruct Base { Actions actions; void Work(); };\nstruct Mid : Base {};\nstruct Derived : Mid {};\n}\nvoid Run(app::Derived& x) {\n  x.actions.Work();\n}\n",
+    )]);
+    assert!(has(&e, "Run()", "Actions.Work()"), "{e:?}");
+    assert!(!has(&e, "Run()", "Base.Work()"), "{e:?}");
+}
+
+#[test]
+fn inherited_field_in_a_method_and_through_a_qualified_base() {
+    let e = edges(&[(
+        "a.cpp",
+        "namespace app { struct Actions { void Work(); }; struct Base { Actions actions; }; }\nstruct Plain : app::Base {};\nstruct Derived : Plain {};\nstruct Own : Base2 {\n  void Run() { actions.Work(); }\n  void Tick() { this->actions.Work(); }\n};\nstruct Base2 { app::Actions actions; };\nvoid Go(Derived& d) { d.actions.Work(); }\n",
+    )]);
+    for s in ["Own.Run()", "Own.Tick()", "Go()"] {
+        assert!(has(&e, s, "Actions.Work()"), "{s}: {e:?}");
+    }
+}
+
+#[test]
+fn nearest_field_hides_a_base_field() {
+    let e = edges(&[(
+        "a.cpp",
+        "struct First { void Work(); };\nstruct Second { void Work(); };\nstruct Base { First actions; };\nstruct Derived : Base { Second actions; };\nvoid Run(Derived& x) { x.actions.Work(); }\n",
+    )]);
+    assert!(has(&e, "Run()", "Second.Work()"), "{e:?}");
+    assert!(!has(&e, "Run()", "First.Work()"), "{e:?}");
+    let e = edges(&[(
+        "a.cpp",
+        "struct Actions { void Work(); };\nstruct Base { Actions actions; };\nstruct Derived : Base { Missing actions; };\nvoid Run(Derived& x) { x.actions.Work(); }\n",
+    )]);
+    assert!(e.is_empty(), "{e:?}");
+}
+
+#[test]
+fn inherited_field_fails_closed() {
+    // two bases with the field, a diamond, an unknown base, a method of that name in between
+    let e = edges(&[(
+        "a.cpp",
+        "struct A1 { void Work(); };\nstruct A2 { void Work(); };\nstruct L { A1 actions; };\nstruct R { A2 actions; };\nstruct Two : L, R {};\nstruct Dia1 : L {};\nstruct Dia2 : L {};\nstruct Dia : Dia1, Dia2 {};\nstruct Ext : L, Missing {};\nstruct Mid : L { int actions(); };\nstruct Low : Mid {};\nvoid A(Two& x) { x.actions.Work(); }\nvoid B(Dia& x) { x.actions.Work(); }\nvoid C(Ext& x) { x.actions.Work(); }\nvoid D(Low& x) { x.actions.Work(); }\n",
+    )]);
+    assert!(e.is_empty(), "{e:?}");
+}
