@@ -33,7 +33,69 @@ use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
-pub(crate) type Corpus = HashSet<String>;
+/// The `src/` namespace index sits beside the set and is built on the first Python miss.
+#[derive(Default)]
+pub(crate) struct Corpus {
+    files: HashSet<String>,
+    py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
+}
+
+impl std::ops::Deref for Corpus {
+    type Target = HashSet<String>;
+    fn deref(&self) -> &HashSet<String> {
+        &self.files
+    }
+}
+
+impl FromIterator<String> for Corpus {
+    fn from_iter<I: IntoIterator<Item = String>>(it: I) -> Self {
+        Corpus {
+            files: it.into_iter().collect(),
+            ..Corpus::default()
+        }
+    }
+}
+
+impl Corpus {
+    /// Dotted module path (as `a/b`) -> the files claiming it, flagged true when the file is a
+    /// PEP 420 namespace module under a `src/` root (no `__init__.py` beside it, nearest `src`)
+    /// and false when it is a regular package copy (its whole `__init__.py` chain spells the
+    /// path, upstream `_repoint_python_package_imports`).
+    fn py_modules(&self) -> &HashMap<String, Vec<(String, bool)>> {
+        self.py_modules.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+            for f in &self.files {
+                let Some(stem) = f.strip_suffix(".py") else {
+                    continue;
+                };
+                let comps: Vec<&str> = stem.split('/').collect();
+                let n = comps.len();
+                // Contiguous ancestor dirs carrying an `__init__.py`.
+                let mut run = 0;
+                while run + 1 < n
+                    && self
+                        .files
+                        .contains(&format!("{}/__init__.py", comps[..n - 1 - run].join("/")))
+                {
+                    run += 1;
+                }
+                if run > 0 {
+                    let pkg = comps[n - 1 - run..].join("/");
+                    let key = match pkg.strip_suffix("/__init__") {
+                        Some(dir) => dir.to_string(),
+                        None => pkg,
+                    };
+                    idx.entry(key).or_default().push((f.clone(), false));
+                } else if let Some(i) = comps[..n - 1].iter().rposition(|c| *c == "src") {
+                    idx.entry(comps[i + 1..].join("/"))
+                        .or_default()
+                        .push((f.clone(), true));
+                }
+            }
+            idx
+        })
+    }
+}
 
 /// A Go `[2]string` map key.
 type Key2 = [String; 2];
@@ -2722,7 +2784,7 @@ fn resolve_markdown(
         .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
     if any {
-        for f in corpus {
+        for f in corpus.iter() {
             by_base.entry(path::base(f)).or_default().push(f);
         }
     }
@@ -3714,7 +3776,251 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
         }
         dir = path::dir(&dir);
     }
+    if found.is_empty() {
+        return resolve_py_src_namespace(&rel, corpus);
+    }
     found
+}
+
+/// Python names that a bare `import` means before any project file (upstream
+/// `_PYTHON_STDLIB_MODULE_NAMES`).
+const PY_STDLIB: &[&str] = &[
+    "abc",
+    "aifc",
+    "annotationlib",
+    "antigravity",
+    "argparse",
+    "array",
+    "ast",
+    "asynchat",
+    "asyncio",
+    "asyncore",
+    "atexit",
+    "audioop",
+    "base64",
+    "bdb",
+    "binascii",
+    "bisect",
+    "builtins",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "cgi",
+    "cgitb",
+    "chunk",
+    "cmath",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "compression",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
+    "crypt",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "doctest",
+    "email",
+    "encodings",
+    "ensurepip",
+    "enum",
+    "errno",
+    "faulthandler",
+    "fcntl",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "gc",
+    "genericpath",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "grp",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "idlelib",
+    "imaplib",
+    "imghdr",
+    "imp",
+    "importlib",
+    "inspect",
+    "io",
+    "ipaddress",
+    "itertools",
+    "json",
+    "keyword",
+    "lib2to3",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "mailcap",
+    "marshal",
+    "math",
+    "mimetypes",
+    "mmap",
+    "modulefinder",
+    "msilib",
+    "msvcrt",
+    "multiprocessing",
+    "netrc",
+    "nis",
+    "nntplib",
+    "nt",
+    "ntpath",
+    "nturl2path",
+    "numbers",
+    "opcode",
+    "operator",
+    "optparse",
+    "os",
+    "ossaudiodev",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pickletools",
+    "pipes",
+    "pkgutil",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posix",
+    "posixpath",
+    "pprint",
+    "profile",
+    "pstats",
+    "pty",
+    "pwd",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "pyexpat",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "readline",
+    "reprlib",
+    "resource",
+    "rlcompleter",
+    "runpy",
+    "sched",
+    "secrets",
+    "select",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtpd",
+    "smtplib",
+    "sndhdr",
+    "socket",
+    "socketserver",
+    "spwd",
+    "sqlite3",
+    "sre_compile",
+    "sre_constants",
+    "sre_parse",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "sunau",
+    "symtable",
+    "sys",
+    "sysconfig",
+    "syslog",
+    "tabnanny",
+    "tarfile",
+    "telnetlib",
+    "tempfile",
+    "termios",
+    "textwrap",
+    "this",
+    "threading",
+    "time",
+    "timeit",
+    "tkinter",
+    "token",
+    "tokenize",
+    "tomllib",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "turtle",
+    "turtledemo",
+    "types",
+    "typing",
+    "unicodedata",
+    "unittest",
+    "urllib",
+    "uu",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "winreg",
+    "winsound",
+    "wsgiref",
+    "xdrlib",
+    "xml",
+    "xmlrpc",
+    "zipapp",
+    "zipfile",
+    "zipimport",
+    "zlib",
+    "zoneinfo",
+];
+
+/// A PEP 420 namespace module under a `src/` root (upstream eaa4aba, #4929): `a/b.py` is
+/// `<...>/src/a/b.py` with `src` the nearest `src` directory and no `__init__.py` beside the
+/// file. Binds only when exactly one file, regular-package copies included, holds it.
+fn resolve_py_src_namespace(rel: &str, corpus: &Corpus) -> String {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() < 2 || PY_STDLIB.contains(&parts[0]) {
+        return String::new();
+    }
+    // A `src` inside the module path means the nearest `src` is not the one before it.
+    if parts.contains(&"src") {
+        return String::new();
+    }
+    match corpus.py_modules().get(rel).map(Vec::as_slice) {
+        Some([(f, true)]) => f.clone(),
+        _ => String::new(),
+    }
 }
 
 /// Go `relBase`: the corpus path a relative specifier names, before any probing; `None` for a
