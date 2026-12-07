@@ -8,7 +8,7 @@ fn test_c_include_relation_and_label() {
     let results = vec![
         file_from_bytes(
             "a.c",
-            b"#include \"x.h\"\n#include <stdio.h>\n#include <sys/types.h>\nint f(void) {\n    return g();\n}\n",
+            b"#include \"x.h\"\n#include <stdio.h>\n#include <sys/types.h>\n#include <my-lib.h>\nint f(void) {\n    return g();\n}\n",
         ),
         file_from_bytes("x.h", b"int g(void);\n"),
     ];
@@ -28,6 +28,7 @@ fn test_c_include_relation_and_label() {
         .collect();
     got.sort();
     let want: Vec<(String, String)> = [
+        ("imports", "my_lib"),
         ("imports", "stdio"),
         ("imports", "types"),
         ("imports", "x.h"),

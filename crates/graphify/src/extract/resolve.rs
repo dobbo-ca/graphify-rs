@@ -1226,15 +1226,16 @@ fn import_edges<'r>(
                 continue;
             }
             if ext_seen.insert(dep.clone()) {
-                // D-134: a C include is labelled by its module stem (`stdio`), as upstream.
+                // D-134: a C include is labelled by its normalised module stem
+                // (`make_id(stem)`: `my-lib.h` -> `my_lib`), as upstream.
                 let label = if c_fam {
                     let base = im.spec.rsplit('/').next().unwrap_or_default();
-                    base.split('.').next().unwrap_or_default()
+                    make_id(&[base.split('.').next().unwrap_or_default()])
                 } else {
-                    &im.spec
+                    im.spec.clone()
                 };
                 imp_nodes.push(dep_node(
-                    if label.is_empty() { &im.spec } else { label },
+                    if label.is_empty() { &im.spec } else { &label },
                     &dep,
                 ));
             }
