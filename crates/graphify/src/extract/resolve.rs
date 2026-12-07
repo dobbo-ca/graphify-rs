@@ -690,13 +690,16 @@ pub fn resolve_parts(
                 let all = cands(ids(&global, &name), &name);
                 let here = keep(&all, |id| dirs.contains(&rs_crates.of(text(&id_file, id))));
                 // A crate that only re-exports the name holds no definition of it.
-                let named = dirs
+                let from: Vec<&String> = dirs
                     .iter()
-                    .any(|d| rs_crates.imported.contains(&(d.clone(), name.clone())));
+                    .filter_map(|d| rs_crates.imported.get(&(d.clone(), name.clone())))
+                    .flatten()
+                    .collect();
+                let via = keep(&all, |id| from.contains(&&rs_crates.of(text(&id_file, id))));
                 tgt = if !here.is_empty() {
                     disambiguate(&here, &t.file, &id_file, &imported)
-                } else if named {
-                    disambiguate(&all, &t.file, &id_file, &imported)
+                } else if !via.is_empty() {
+                    disambiguate(&via, &t.file, &id_file, &imported)
                 } else {
                     String::new()
                 };
@@ -1412,8 +1415,9 @@ struct RsCrates {
     names: HashMap<String, Vec<String>>,
     /// A free function's id to the inline modules around it (`b::c`).
     mods: HashMap<String, String>,
-    /// (manifest directory, name): a name that a file of the crate takes from another package.
-    imported: HashSet<(String, String)>,
+    /// (manifest directory, name) to the directories of the packages a bare `pub use` of the
+    /// crate takes the name from.
+    imported: HashMap<(String, String), Vec<String>>,
 }
 
 impl RsCrates {
@@ -1467,17 +1471,31 @@ impl RsCrates {
             }
             // A name that the crate takes from another package of the corpus may be a re-export.
             let at = me.of(&r.file);
-            for im in &r.imps {
+            for im in r.imps.iter().filter(|im| im.export) {
                 let root = im.spec.split("::").next().unwrap_or("");
-                if me
+                let from: Vec<String> = me
                     .names
                     .get(root)
-                    .is_some_and(|ds| ds.iter().any(|d| *d != at))
-                {
-                    for n in &im.names {
-                        let leaf = n.rsplit("::").next().unwrap_or(n);
-                        me.imported.insert((at.clone(), leaf.to_string()));
-                    }
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter(|d| **d != at)
+                    .cloned()
+                    .collect();
+                if from.is_empty() {
+                    continue;
+                }
+                for n in &im.names {
+                    let leaf = n.rsplit("::").next().unwrap_or(n);
+                    let e = me
+                        .imported
+                        .entry((at.clone(), leaf.to_string()))
+                        .or_default();
+                    e.extend(
+                        from.iter()
+                            .filter(|d| !e.contains(d))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
                 }
             }
         }

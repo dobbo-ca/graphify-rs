@@ -4166,3 +4166,19 @@ fn test_a_name_with_no_use_binds_in_its_own_crate_only_b05() {
         BTreeSet::from(["INFERRED"])
     );
 }
+
+// graphify-rs-02k (B05): a private `use a::Value` in a sibling file is no re-export, so a name
+// with no use root in another file of the crate keeps a stub.
+#[test]
+fn test_private_use_in_a_sibling_file_does_not_bind_across_crates_b05() {
+    let pkgs: &[(&str, &str, &[&str])] = &[("a", "a", &[]), ("b", "b", &[])];
+    let ext = run_crates(
+        &[
+            ("a/src/lib.rs", STRUCT_VALUE),
+            ("b/src/y.rs", "use a::Value;\n"),
+            ("b/src/lib.rs", USE_VALUE),
+        ],
+        pkgs,
+    );
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}

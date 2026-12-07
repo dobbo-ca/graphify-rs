@@ -1357,6 +1357,10 @@ impl Ex<'_> {
         let Some(imp) = self.b.res.imps.last_mut() else {
             return;
         };
+        // A bare `pub use` re-exports its names (upstream `_rust_pub_use`).
+        imp.export = (0..n.child_count())
+            .filter_map(|i| n.child(i))
+            .any(|c| c.kind() == "visibility_modifier" && node_text(c, src) == "pub");
         match arg.kind() {
             "scoped_identifier" => imp.names = vec![field_text(arg, "name", src).into_owned()],
             "use_as_clause" => {
