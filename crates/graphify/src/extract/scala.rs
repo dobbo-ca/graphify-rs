@@ -29,6 +29,7 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
                 b.scala_item(n, &local, src);
             }
         }
+        b.flush_nested_calls();
         b.res
     })
 }
@@ -88,7 +89,10 @@ impl Builder {
         while let Some(n) = stack.pop() {
             match n.kind() {
                 "function_definition" => self.scala_func(n, &HashSet::new(), src),
-                "extension_definition" => self.scala_extension(n, local, &HashSet::new(), src),
+                "extension_definition" => {
+                    self.nested.scope.clear();
+                    self.scala_extension(n, local, &HashSet::new(), src)
+                }
                 "class_definition" | "object_definition" | "trait_definition"
                 | "enum_definition" | "package_object" => self.scala_type(n, local, src),
                 "import_declaration" => self.scala_import(n, src),
@@ -116,7 +120,8 @@ impl Builder {
         let id = self.id(&[&name]);
         self.def(&id, &name, &format!("{name}()"), line(n));
         self.scala_signature(&id, n, skip, src);
-        self.scala_calls(n.child_by_field_name("body"), &id, src);
+        self.nested.scope.clear();
+        self.scala_calls(n.child_by_field_name("body"), &id, true, src);
     }
 
     /// Go `scalaType` records a class/object/trait/enum and the methods in its template body,
@@ -138,6 +143,7 @@ impl Builder {
         };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            self.nested.scope = name.clone();
             match m.kind() {
                 "val_definition" | "var_definition" => {
                     self.scala_type_refs(&type_id, m.child_by_field_name("type"), &skip, src);
@@ -157,7 +163,7 @@ impl Builder {
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &skip, src);
+                self.scala_nested_type(m, &type_id, &name, &skip, src);
                 continue;
             }
             self.scala_member(&type_id, &name, m, &skip, false, src);
@@ -166,11 +172,13 @@ impl Builder {
 
     /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
     /// `contains` edge from it, and a node for each method. Like a method of a nested type in the
-    /// other languages it has no def, so nothing binds to it by name; its calls are not recorded.
+    /// other languages it has no def, so nothing binds to it by name. D-168: its calls bind to the
+    /// nested methods of the file (`nested_calls`), `outer_path` being the path of the owner.
     fn scala_nested_type(
         &mut self,
         n: Node<'_>,
         outer_id: &str,
+        outer_path: &str,
         outer: &HashSet<String>,
         src: &[u8],
     ) {
@@ -179,6 +187,8 @@ impl Builder {
             return;
         }
         let type_id = self.child_id(outer_id, &name);
+        let path = format!("{outer_path}.{name}");
+        self.nested.add_type(&path);
         self.add_node(&type_id, &name, line(n));
         self.res.edges.push(Edge {
             source: outer_id.to_string(),
@@ -198,11 +208,12 @@ impl Builder {
         let Some(body) = body else { return };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            self.nested.scope = path.clone();
             if matches!(
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &skip, src);
+                self.scala_nested_type(m, &type_id, &path, &skip, src);
             } else {
                 self.scala_member(&type_id, &name, m, &skip, true, src);
             }
@@ -232,6 +243,10 @@ impl Builder {
         } else {
             self.id(&[name, &mname])
         };
+        if nested {
+            let scope = self.nested.scope.clone();
+            self.nested.add_method(&scope, &mname, &mid);
+        }
         self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
             source: type_id.to_string(),
@@ -253,10 +268,7 @@ impl Builder {
             });
         }
         self.scala_signature(&mid, m, skip, src);
-        // A nested method has no def, so a call from it could not bind to its siblings.
-        if !nested {
-            self.scala_calls(m.child_by_field_name("body"), &mid, src);
-        }
+        self.scala_calls(m.child_by_field_name("body"), &mid, !nested, src);
     }
 
     /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else
@@ -306,10 +318,13 @@ impl Builder {
 
     /// Go `scalaCalls` walks a definition body and records each call site. Direct calls (`f()`)
     /// record the identifier; field calls (`x.f()`) record the trailing field name.
-    fn scala_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+    /// D-168: every call is offered to `nested_calls`; only a call of a type's own method is also
+    /// recorded for the resolver (`record`), as a nested method has no def to bind it.
+    fn scala_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, record: bool, src: &[u8]) {
         if body.is_none() {
             return;
         }
+        let scope = self.nested.scope.clone();
         let mask = *SCALA_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
             let Some(mut f) = c.child_by_field_name("function") else {
@@ -322,11 +337,25 @@ impl Builder {
                 f = g;
             }
             match f.kind() {
-                "identifier" => self.call(caller_id, &node_text(f, src), line(c)),
+                "identifier" => {
+                    let name = node_text(f, src);
+                    self.nested
+                        .call(caller_id, &scope, Vec::new(), &name, line(c));
+                    if record {
+                        self.call(caller_id, &name, line(c));
+                    }
+                }
                 "field_expression" => {
                     if let Some(name) = f.child_by_field_name("field") {
                         let recv = recv_text(Some(f), Some(name), src);
-                        self.call_recv(caller_id, &node_text(name, src), &recv, line(c));
+                        let segs = scala_path(f.child_by_field_name("value"), src);
+                        let name = node_text(name, src);
+                        if let Some(segs) = segs {
+                            self.nested.call(caller_id, &scope, segs, &name, line(c));
+                        }
+                        if record {
+                            self.call_recv(caller_id, &name, &recv, line(c));
+                        }
                     }
                 }
                 _ => {}
@@ -521,6 +550,22 @@ fn push_named_rev<'t>(stack: &mut Vec<Node<'t>>, n: Node<'t>) {
 /// Go `trimTrailingDot` (scala.go).
 fn trim_trailing_dot(s: &str) -> &str {
     s.strip_suffix('.').unwrap_or(s)
+}
+
+/// D-168: the names of a receiver written as a dotted path of identifiers, none for `this`.
+fn scala_path(n: Option<Node<'_>>, src: &[u8]) -> Option<Vec<String>> {
+    let n = n?;
+    match n.kind() {
+        // tree-sitter-scala parses `this` as an identifier.
+        "identifier" if node_text(n, src) == "this" => Some(Vec::new()),
+        "identifier" => Some(vec![node_text(n, src).into_owned()]),
+        "field_expression" => {
+            let mut segs = scala_path(n.child_by_field_name("value"), src)?;
+            segs.push(node_text(n.child_by_field_name("field")?, src).into_owned());
+            Some(segs)
+        }
+        _ => None,
+    }
 }
 
 /// Go `scalaNested` returns the names of the types nested in the template body. They have no

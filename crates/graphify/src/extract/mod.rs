@@ -31,6 +31,7 @@ mod lua;
 mod manifest;
 mod markdown;
 mod mcpconfig;
+mod nested_calls;
 mod nulllabel;
 mod nulllabel_resolve;
 mod php;

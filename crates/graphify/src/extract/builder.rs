@@ -47,6 +47,8 @@ pub(crate) struct Builder {
     claims: RefCell<HashMap<String, String>>,
     /// Every id [`Builder::claim`] gave out -> its spelling (the key of its children).
     raws: RefCell<HashMap<String, String>>,
+    /// D-168: the nested types and method calls of a C# or Scala file.
+    pub(crate) nested: super::nested_calls::Nested,
 }
 
 impl Builder {
@@ -69,6 +71,7 @@ impl Builder {
             go_imps: HashMap::new(),
             claims: RefCell::default(),
             raws: RefCell::default(),
+            nested: super::nested_calls::Nested::default(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
         b

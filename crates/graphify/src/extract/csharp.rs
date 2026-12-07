@@ -77,6 +77,7 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
         ex.cs_twins();
+        ex.b.flush_nested_calls();
         ex.b.res
     })
 }
@@ -354,6 +355,7 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.own_nested = HashSet::new();
+        self.b.nested.scope.clear();
         let tps = cs_type_params(n, &HashSet::new(), src);
         self.cs_calls(n, &id, &HashMap::new(), &tps);
     }
@@ -382,6 +384,7 @@ impl Ex<'_> {
         let tps = cs_type_params(n, &HashSet::new(), src);
         let key = cs_arity_key(&name, tps.len());
         self.cur_key = key.clone();
+        self.b.nested.scope = name.clone();
         let fields = self.cs_fields_up(&key);
         let mut nested = HashSet::new();
         cs_nested_types(n, src, &mut nested);
@@ -536,7 +539,7 @@ impl Ex<'_> {
                 }
                 "method_declaration" => {}
                 k if is_type_decl(k) => {
-                    self.cs_nested(m, &type_id, &tps);
+                    self.cs_nested(m, &type_id, &name, &tps);
                     continue;
                 }
                 _ => continue,
@@ -606,13 +609,9 @@ impl Ex<'_> {
         fields: &HashMap<String, String>,
         tps: &HashSet<String>,
     ) {
-        // A property or indexer has accessor lists and expression bodies, not a `body` field.
-        let bodies: Vec<Node<'_>> = match fn_node.child_by_field_name("body") {
-            Some(body) => vec![body],
-            None => kids(fn_node)
-                .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
-                .collect(),
-        };
+        let scope = self.b.nested.scope.clone();
+        self.cs_nested_calls(fn_node, caller_id, &scope);
+        let bodies = cs_bodies(fn_node);
         let src = self.src;
         let mut skip = tps.clone();
         skip.extend(self.own_nested.iter().cloned());
@@ -696,6 +695,48 @@ impl Ex<'_> {
         }
     }
 
+    /// D-168: offers the calls of the method `fn_node` made in the type path `scope` to
+    /// `nested_calls`: a bare or `this.` call and a `Path.To.Type.M()` one.
+    fn cs_nested_calls(&mut self, fn_node: Node<'_>, caller_id: &str, scope: &str) {
+        let src = self.src;
+        let mask = *CALL_KINDS.get().expect("kinds::register_kinds not called");
+        let nested = &mut self.b.nested;
+        let mut visit = |c: Node<'_>| {
+            let Some(f) = c.child_by_field_name("function") else {
+                return true;
+            };
+            let (segs, name) = match f.kind() {
+                "identifier" | "generic_name" => (Some(Vec::new()), Some(f)),
+                "member_access_expression" => {
+                    let recv = f.child_by_field_name("expression");
+                    let segs = match recv {
+                        Some(r) if matches!(r.kind(), "this" | "this_expression") => {
+                            Some(Vec::new())
+                        }
+                        Some(r) => cs_path(r, src),
+                        None => None,
+                    };
+                    (segs, f.child_by_field_name("name"))
+                }
+                _ => (None, None),
+            };
+            if let (Some(segs), Some(name)) = (segs, name) {
+                let name = if name.kind() == "generic_name" {
+                    named(name).find(|id| id.kind() == "identifier")
+                } else {
+                    Some(name)
+                };
+                if let Some(name) = name {
+                    nested.call(caller_id, scope, segs, &node_text(name, src), line(c));
+                }
+            }
+            true
+        };
+        for body in cs_bodies(fn_node) {
+            walk_kinds(Some(body), mask, &mut visit);
+        }
+    }
+
     /// D-127: the id of the member `mname` of `tname` with the parameter list `sig`: the first
     /// signature declared keeps the plain id, each later one (an overload) takes a salted id of
     /// its own, and a signature declared twice (behind `#if`) is one node.
@@ -734,15 +775,18 @@ impl Ex<'_> {
     /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
     /// `contains` edge from it, and a node for each method and constructor, so same-named nested
     /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
-    /// nothing binds to it by name; its calls are not recorded, as they could not bind to its siblings.
+    /// nothing binds to it by name. D-168: its calls bind to the nested methods of the file
+    /// (`nested_calls`).
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
-    fn cs_nested(&mut self, n: Node<'_>, outer_id: &str, tps: &HashSet<String>) {
+    fn cs_nested(&mut self, n: Node<'_>, outer_id: &str, outer_path: &str, tps: &HashSet<String>) {
         let src = self.src;
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
         }
+        let path = format!("{outer_path}.{name}");
+        self.b.nested.add_type(&path);
         let type_id = self.b.child_id(outer_id, &name);
         self.b.add_node(&type_id, &name, line(n));
         self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
@@ -753,7 +797,7 @@ impl Ex<'_> {
         for m in kids(body) {
             let mname = match m.kind() {
                 k if is_type_decl(k) => {
-                    self.cs_nested(m, &type_id, &tps);
+                    self.cs_nested(m, &type_id, &path, &tps);
                     continue;
                 }
                 "constructor_declaration" => name.clone(),
@@ -766,6 +810,10 @@ impl Ex<'_> {
             let mid = self.b.child_id(&type_id, &mname);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
             self.cs_contains(&type_id, &mid, m, Relation::METHOD);
+            if m.kind() == "method_declaration" {
+                self.b.nested.add_method(&path, &mname, &mid);
+            }
+            self.cs_nested_calls(m, &mid, &path);
         }
     }
 
@@ -2449,3 +2497,14 @@ mod csharp_overloads_tests;
 #[cfg(test)]
 #[path = "tests/csharp_qualified_recv.rs"]
 mod csharp_qualified_recv_tests;
+
+/// The nodes holding the calls of a method, property or indexer: its `body`, or else its accessor
+/// lists and expression bodies.
+fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
+    match fn_node.child_by_field_name("body") {
+        Some(body) => vec![body],
+        None => kids(fn_node)
+            .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
+            .collect(),
+    }
+}

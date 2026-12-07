@@ -37,6 +37,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("manifest", include_str!("../manifest.rs")),
     ("markdown", include_str!("../markdown.rs")),
     ("mcpconfig", include_str!("../mcpconfig.rs")),
+    ("nested_calls", include_str!("../nested_calls.rs")),
     ("mod", include_str!("../mod.rs")),
     ("nulllabel", include_str!("../nulllabel.rs")),
     ("nulllabel_resolve", include_str!("../nulllabel_resolve.rs")),
