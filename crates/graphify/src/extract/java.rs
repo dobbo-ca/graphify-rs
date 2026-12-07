@@ -191,8 +191,8 @@ fn java_member(
             b.res.java_ovl.push(format!("{key}{a}"));
         }
         mid = b.child_id(owner_id, &format!("{mname}({sig})"));
-        first_id = Some(first);
         b.res.java_ovl.push(format!("m {first} {mid} {arity}"));
+        first_id = Some(first);
     }
     rets.insert(format!("{mid}\0"), arity);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
