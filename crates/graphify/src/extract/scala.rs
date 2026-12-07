@@ -153,7 +153,59 @@ impl Builder {
                 self.scala_extension(m, local, &skip, src);
                 continue;
             }
-            self.scala_member(&type_id, &name, m, &skip, src);
+            if matches!(
+                m.kind(),
+                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+            ) {
+                self.scala_nested_type(m, &type_id, &skip, src);
+                continue;
+            }
+            self.scala_member(&type_id, &name, m, &skip, false, src);
+        }
+    }
+
+    /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
+    /// `contains` edge from it, and a node for each method. Like a method of a nested type in the
+    /// other languages it has no def, so nothing binds to it by name; its calls are not recorded.
+    fn scala_nested_type(
+        &mut self,
+        n: Node<'_>,
+        outer_id: &str,
+        outer: &HashSet<String>,
+        src: &[u8],
+    ) {
+        let name = field_text(n, "name", src);
+        if name.is_empty() {
+            return;
+        }
+        let type_id = self.child_id(outer_id, &name);
+        self.add_node(&type_id, &name, line(n));
+        self.res.edges.push(Edge {
+            source: outer_id.to_string(),
+            target: type_id.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: line(n),
+            ..Edge::default()
+        });
+        let body = n.child_by_field_name("body");
+        // The owner's type parameters and nested types, and this type's own name, are not refs.
+        let mut known = scala_nested(body, src);
+        known.extend(outer.iter().cloned());
+        known.insert(name.clone());
+        let skip = scala_type_params(n, &known, src);
+        let Some(body) = body else { return };
+        for i in 0..body.child_count() {
+            let Some(m) = body.child(i) else { continue };
+            if matches!(
+                m.kind(),
+                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+            ) {
+                self.scala_nested_type(m, &type_id, &skip, src);
+            } else {
+                self.scala_member(&type_id, &name, m, &skip, true, src);
+            }
         }
     }
 
@@ -165,6 +217,7 @@ impl Builder {
         name: &str,
         m: Node<'_>,
         skip: &HashSet<String>,
+        nested: bool,
         src: &[u8],
     ) {
         if m.kind() != "function_definition" && m.kind() != "function_declaration" {
@@ -174,7 +227,11 @@ impl Builder {
         if mname.is_empty() {
             return;
         }
-        let mid = self.id(&[name, &mname]);
+        let mid = if nested {
+            self.child_id(type_id, &mname)
+        } else {
+            self.id(&[name, &mname])
+        };
         self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
             source: type_id.to_string(),
@@ -186,15 +243,20 @@ impl Builder {
             ..Edge::default()
         });
         // Register under the bare method name so `x.method()` call sites resolve.
-        self.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: self.file.clone(),
-            is_abstract: m.kind() == "function_declaration",
-            ..Def::default()
-        });
+        if !nested {
+            self.res.defs.push(Def {
+                id: mid.clone(),
+                name: mname,
+                file: self.file.clone(),
+                is_abstract: m.kind() == "function_declaration",
+                ..Def::default()
+            });
+        }
         self.scala_signature(&mid, m, skip, src);
-        self.scala_calls(m.child_by_field_name("body"), &mid, src);
+        // A nested method has no def, so a call from it could not bind to its siblings.
+        if !nested {
+            self.scala_calls(m.child_by_field_name("body"), &mid, src);
+        }
     }
 
     /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else
@@ -213,7 +275,7 @@ impl Builder {
             match &recv {
                 Some(r) => {
                     let type_id = self.id(&[r]);
-                    self.scala_member(&type_id, r, m, &skip, src);
+                    self.scala_member(&type_id, r, m, &skip, false, src);
                 }
                 None if m.kind() == "function_definition" => self.scala_func(m, &skip, src),
                 None => {}

@@ -32,7 +32,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
                 | "interface_declaration"
                 | "enum_declaration"
                 | "record_declaration"
-                | "annotation_type_declaration" => java_type(&mut b, &mut rets, n, src),
+                | "annotation_type_declaration" => java_type(&mut b, &mut rets, n, None, src),
                 "import_declaration" => java_import(&mut b, n, src),
                 "package_declaration" => b.res.go_pkg = jvm_package(n, src),
                 _ => {}
@@ -51,7 +51,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
         walk_kinds(Some(root), mask, |n| {
             let mut name = String::new();
             if n.kind() != "object_creation_expression" {
-                if n.parent().is_some_and(|p| p.kind() != "program") {
+                if n.parent().is_some_and(|p| p.kind() != "program") && !java_has_node(n) {
                     name = field_text(n, "name", src);
                 }
             } else if let Some(t) = n.child_by_field_name("type")
@@ -70,20 +70,73 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
+/// D-162: a nested type that [`java_type`] reads (a member of a type, however deep) has a node, so
+/// it no longer shadows its namesakes.
+fn java_has_node(n: Node<'_>) -> bool {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "program" => return true,
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+            | "class_body"
+            | "interface_body"
+            | "enum_body"
+            | "enum_body_declarations"
+            | "annotation_type_body" => p = x.parent(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Go `javaShadowKinds` (`java.go:61`).
 static JAVA_SHADOW_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `javaType`: records a type definition and the methods/constructors in its body, scoping
 /// each method under the type's name.
-fn java_type(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, src: &[u8]) {
+///
+/// D-162: a type nested in `outer` (id, name) is keyed under the outer type's id, with a `contains`
+/// edge from it and no def, so same-named nested types of two owners stay apart.
+fn java_type(
+    b: &mut Builder,
+    rets: &mut HashMap<String, String>,
+    n: Node<'_>,
+    outer: Option<(&str, &str, &HashSet<String>)>,
+    src: &[u8],
+) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
     }
-    let type_id = b.id(&[&name]);
-    b.def(&type_id, &name, &name, line(n));
+    let type_id = if let Some((oid, _, _)) = outer {
+        let id = b.child_id(oid, &name);
+        b.add_node(&id, &name, line(n));
+        b.res.edges.push(Edge {
+            source: oid.to_string(),
+            target: id.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: b.src,
+            source_location: line(n),
+            ..Edge::default()
+        });
+        id
+    } else {
+        let id = b.id(&[&name]);
+        b.def(&id, &name, &name, line(n));
+        id
+    };
     let mut nested = HashSet::new();
     java_nested_types(n, src, &mut nested);
+    // A nested type sees its owner's type parameters, its own name and its siblings.
+    if let Some((_, _, o)) = outer {
+        nested.extend(o.iter().cloned());
+        nested.insert(name.clone());
+    }
     let skip = java_type_params(n, src, &nested);
     java_supertypes(b, &type_id, n, &skip, src);
     java_annotations(b, &type_id, n, &skip, src);
@@ -115,21 +168,35 @@ fn java_type(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
             "annotation_type_element_declaration" => {
                 java_type_refs(b, &type_id, m.child_by_field_name("type"), &skip, true, src)
             }
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration" => {
+                java_type(b, rets, m, Some((&type_id, &name, &skip)), src)
+            }
             "enum_constant" => java_enum_constant(b, rets, &type_id, m, src),
             "enum_body_declarations" => {
                 // Enum methods have no node here, only the fields count.
                 for j in 0..m.named_child_count() {
-                    if let Some(f) = m.named_child(j)
-                        && f.kind() == "field_declaration"
-                    {
-                        java_type_refs(
+                    let Some(f) = m.named_child(j) else { continue };
+                    match f.kind() {
+                        "field_declaration" => java_type_refs(
                             b,
                             &type_id,
                             f.child_by_field_name("type"),
                             &skip,
                             false,
                             src,
-                        );
+                        ),
+                        "class_declaration"
+                        | "interface_declaration"
+                        | "enum_declaration"
+                        | "record_declaration"
+                        | "annotation_type_declaration" => {
+                            java_type(b, rets, f, Some((&type_id, &name, &skip)), src)
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -723,10 +790,17 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
 /// Go `javaRecvType`: names a resolvable declared type.
 fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
     let Some(t) = t else { return String::new() };
+    // D-162: a qualified type keeps its qualifier, joined by `/` (a `.` splits a chain).
+    let mut qual = String::new();
     let name = match t.kind() {
         "type_identifier" => node_text(t, src).into_owned(),
         "scoped_type_identifier" => {
             let raw = node_text(t, src);
+            qual = raw
+                .split('.')
+                .map(gostd::strings::trim_space)
+                .collect::<Vec<_>>()
+                .join("/");
             raw[raw.rfind('.').map_or(0, |i| i + 1)..].to_string()
         }
         "generic_type" => {
@@ -759,7 +833,7 @@ fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
         }
         p = x.parent();
     }
-    name
+    if qual.is_empty() { name } else { qual }
 }
 
 /// Go `javaSupertypes`: records the declared parents of a type: `extends X` on a class is an
@@ -1275,14 +1349,28 @@ pub(crate) fn resolve_java_chains(
             let (id, t) = s.split_once(' ').unwrap_or((s, ""));
             if !id.is_empty() {
                 rets.insert(id.to_string(), t.to_string());
-                types.insert(t.to_string(), Vec::new());
+                types.insert(type_tail(t).to_string(), Vec::new());
             }
         }
     }
     for ch in &chains {
         let rest = &ch.c.recv[1..];
         let root = rest.split_once('.').map_or(rest, |(a, _)| a);
-        types.insert(root.to_string(), Vec::new());
+        types.insert(type_tail(root).to_string(), Vec::new());
+    }
+    let mut parent: HashMap<&str, &str> = HashMap::new(); // nested type node -> its owner
+    let mut node_label: HashMap<&str, &str> = HashMap::new();
+    for r in results {
+        for n in &r.nodes {
+            node_label.insert(&n.id, &n.label);
+        }
+        // The file node is the first; it owns no type.
+        let file_node = r.nodes.first().map_or("", |n| n.id.as_str());
+        for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
+            if e.source != file_node {
+                parent.insert(&e.target, &e.source);
+            }
+        }
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
@@ -1331,15 +1419,47 @@ pub(crate) fn resolve_java_chains(
     }
     // A name defined twice is the near file's.
     let type_named = |name: &str, near: &str| -> String {
-        let mut defs: Vec<String> = types.get(name).cloned().unwrap_or_default();
+        let mut defs: Vec<String> = types.get(type_tail(name)).cloned().unwrap_or_default();
+        // D-162: `Item/Builder` keeps the `Builder` nested in an `Item`, and, with none, the
+        // namesakes it could not tell apart.
+        let quals: Vec<&str> = name.split('/').rev().skip(1).collect();
+        if !quals.is_empty() {
+            let depth = |id: &String| -> Option<usize> {
+                let (mut cur, mut hit) = (id.as_str(), 0);
+                for q in &quals {
+                    let Some(p) = parent.get(cur) else { break };
+                    if node_label.get(p) != Some(q) {
+                        return None;
+                    }
+                    (cur, hit) = (p, hit + 1);
+                }
+                Some(hit)
+            };
+            let fit: Vec<(String, usize)> = defs
+                .iter()
+                .filter_map(|d| depth(d).map(|h| (d.clone(), h)))
+                .collect();
+            let best = fit.iter().map(|f| f.1).max().unwrap_or(0);
+            defs = fit
+                .into_iter()
+                .filter(|f| f.1 == best)
+                .map(|f| f.0)
+                .collect();
+        }
+        let near_file = id_file.get(near).map_or("", String::as_str);
         if defs.len() > 1 {
-            let near_file = id_file.get(near).map_or("", String::as_str);
             defs = keep(&defs, |id| {
                 node_file.get(id).map_or("", String::as_str) == near_file
             });
         }
         // A "#" def has no node to bind.
-        if defs.len() == 1 && !defs[0].starts_with('#') {
+        // ponytail: an unqualified nested type binds only in its own file, not through an import.
+        if defs.len() == 1
+            && !defs[0].starts_with('#')
+            && (!quals.is_empty()
+                || !parent.contains_key(defs[0].as_str())
+                || node_file.get(&defs[0]).map_or("", String::as_str) == near_file)
+        {
             return defs.swap_remove(0);
         }
         String::new()
@@ -1385,6 +1505,13 @@ pub(crate) fn resolve_java_chains(
         }
         String::new()
     };
+    let nested_in = |t: &str, name: &str| -> Option<String> {
+        let mut hit = parent
+            .iter()
+            .filter(|(id, p)| **p == t && node_label.get(**id) == Some(&name));
+        let first = hit.next()?.0;
+        hit.next().is_none().then(|| first.to_string())
+    };
     let chain_type = |enc: &str, caller: &str| -> String {
         let links: Vec<&str> = enc.split('.').collect();
         let mut t = owner.get(caller).cloned().unwrap_or_default();
@@ -1406,6 +1533,13 @@ pub(crate) fn resolve_java_chains(
                 return String::new();
             }
             let m = method_on(&t, call);
+            // `Outer.Inner.m()`: a link naming a type nested in `t`.
+            if m.is_empty()
+                && let Some(nt) = nested_in(&t, call)
+            {
+                t = nt;
+                continue;
+            }
             // No method of that name: a field of the type.
             let (key, near) = if m.is_empty() {
                 (format!("{t}.{call}"), t.clone())
@@ -1470,6 +1604,11 @@ pub(crate) fn resolve_java_chains(
         });
     }
     out
+}
+
+/// D-162: the type name of a possibly qualified `Outer/Inner` one.
+fn type_tail(t: &str) -> &str {
+    t.rsplit('/').next().unwrap_or(t)
 }
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).

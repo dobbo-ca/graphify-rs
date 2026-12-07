@@ -311,7 +311,9 @@ fn test_java_chain_through_cached_result() {
     panic!("missing Client.run --calls--> Builder.build after a cache round trip");
 }
 
-// Upstream's nested and anonymous Items make the name ambiguous.
+// Upstream's nested and anonymous Items make the name ambiguous. D-162: a nested type now has a
+// node, so the file that holds it binds its own `Item` (the label `Item.run()` is the nested
+// one's), while a file that does not hold it still finds the name ambiguous.
 #[test]
 fn test_java_chain_nested_namesake_unlinked() {
     for shadow in [
@@ -328,18 +330,16 @@ fn test_java_chain_nested_namesake_unlinked() {
                     "class Own { static class Item { void run() {} } void u() { new Item().run(); } }\n",
                 ),
             ]),
-            &[],
-            &[
-                ("Use.u()", "calls", "Item.run()"),
-                ("Own.u()", "calls", "Item.run()"),
-            ],
+            &[("Own.u()", "calls", "Item.run()")],
+            &[("Use.u()", "calls", "Item.run()")],
         );
     }
 }
 
-// Upstream binds the nested Builder, which has no node here.
+// Upstream binds the nested Builder; D-162 gives it a node, so the chains bind to it (the labels
+// `Builder.size()` and `Builder.build()` are the nested one's, the top-level Builder is far).
 #[test]
-fn test_java_chain_nested_return_type_unlinked() {
+fn test_java_chain_nested_return_type_linked() {
     want_edges(
         &srcs_of(&[
             (
@@ -359,12 +359,12 @@ fn test_java_chain_nested_return_type_unlinked() {
                 "class Use { void u() { Foo.builder().size(3).build(); } }\n",
             ),
         ]),
-        &[],
         &[
             ("Foo.make()", "calls", "Builder.size()"),
             ("Foo.make()", "calls", "Builder.build()"),
             ("Use.u()", "calls", "Builder.size()"),
             ("Use.u()", "calls", "Builder.build()"),
         ],
+        &[],
     );
 }

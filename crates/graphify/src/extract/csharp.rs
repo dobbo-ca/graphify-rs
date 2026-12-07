@@ -513,6 +513,10 @@ impl Ex<'_> {
                     continue;
                 }
                 "method_declaration" => {}
+                k if is_type_decl(k) => {
+                    self.cs_nested(m, &type_id, &tps);
+                    continue;
+                }
                 _ => continue,
             }
             let mname = field_text(m, "name", src);
@@ -696,6 +700,57 @@ impl Ex<'_> {
         };
         let entry = self.decls[di].entry;
         self.b.res.cs_types[entry].push_str(&format!(" {tag}{id}/{low}/{max}"));
+    }
+
+    /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
+    /// `contains` edge from it, and a node for each method and constructor, so same-named nested
+    /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
+    /// nothing binds to it by name; its calls are not recorded, as they could not bind to its siblings.
+    // ponytail: overloads of a nested method share one node; add the signature to the key when
+    // the call resolver learns nested types.
+    fn cs_nested(&mut self, n: Node<'_>, outer_id: &str, tps: &HashSet<String>) {
+        let src = self.src;
+        let name = field_text(n, "name", src);
+        if name.is_empty() {
+            return;
+        }
+        let type_id = self.b.child_id(outer_id, &name);
+        self.b.add_node(&type_id, &name, line(n));
+        self.cs_contains(outer_id, &type_id, n);
+        let Some(body) = n.child_by_field_name("body") else {
+            return;
+        };
+        let tps = cs_type_params(n, tps, src);
+        for m in kids(body) {
+            let mname = match m.kind() {
+                k if is_type_decl(k) => {
+                    self.cs_nested(m, &type_id, &tps);
+                    continue;
+                }
+                "constructor_declaration" => name.clone(),
+                "method_declaration" => field_text(m, "name", src),
+                _ => continue,
+            };
+            if mname.is_empty() {
+                continue;
+            }
+            let mid = self.b.child_id(&type_id, &mname);
+            self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+            self.cs_contains(&type_id, &mid, m);
+        }
+    }
+
+    /// A `contains` edge from `from` to `to`, declared at `at`.
+    fn cs_contains(&mut self, from: &str, to: &str, at: Node<'_>) {
+        self.b.res.edges.push(Edge {
+            source: from.to_string(),
+            target: to.to_string(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(at),
+            ..Edge::default()
+        });
     }
 
     /// A type member's node and its `contains` edge from the type.
