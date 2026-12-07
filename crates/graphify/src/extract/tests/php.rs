@@ -2019,3 +2019,175 @@ fn smoke_extract_php_sources() {
         );
     }
 }
+
+// test_php_member_call_gaps.py (0gc.95, D-144): `$this->m()` binds through the enclosing class,
+// a scoped or `$this` call looks the method up the `inherits` chain (a used trait before the
+// parent), and every call site to one callee keeps its line.
+
+fn calls_to(ext: &Extraction, src: &str, tgt: &str) -> Vec<String> {
+    let label = id2label(ext);
+    let mut v: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls"
+                && label.get(e.source.as_str()) == Some(&src)
+                && label.get(e.target.as_str()) == Some(&tgt)
+        })
+        .map(|e| e.source_location.to_string())
+        .collect();
+    v.sort();
+    v
+}
+
+const BASE_HELPER: (&str, &str) = (
+    "Base.php",
+    "<?php\nclass Base {\n    public function helper() { return 1; }\n}\n",
+);
+const DECOY_HELPER: (&str, &str) = (
+    "Decoy.php",
+    "<?php\nclass Decoy {\n    public function helper() { return 2; }\n}\n",
+);
+
+#[test]
+fn test_php_this_call_to_an_inherited_method_binds_the_parent_method() {
+    let ext = run(&[
+        BASE_HELPER,
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+        DECOY_HELPER,
+    ]);
+    assert_eq!(calls_to(&ext, "Child.run()", "Base.helper()").len(), 1);
+    assert!(!has_edge(&ext, "Child.run()", "calls", "Decoy.helper()"));
+}
+
+#[test]
+fn test_php_parent_call_two_levels_up_binds_the_grandparent_method() {
+    let ext = run(&[
+        (
+            "Base.php",
+            "<?php\nclass Base {\n    public function setup() { return 1; }\n}\n",
+        ),
+        ("Middle.php", "<?php\nclass Middle extends Base {\n}\n"),
+        (
+            "Leaf.php",
+            "<?php\nclass Leaf extends Middle {\n    public function boot() { return parent::setup(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Leaf.boot()", "Base.setup()").len(), 1);
+}
+
+#[test]
+fn test_php_nearest_declaring_class_wins() {
+    let ext = run(&[
+        BASE_HELPER,
+        (
+            "Middle.php",
+            "<?php\nclass Middle extends Base {\n    public function helper() { return 2; }\n}\n",
+        ),
+        (
+            "Leaf.php",
+            "<?php\nclass Leaf extends Middle {\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Leaf.run()", "Middle.helper()").len(), 1);
+    assert!(!has_edge(&ext, "Leaf.run()", "calls", "Base.helper()"));
+}
+
+#[test]
+fn test_php_this_call_with_no_declaring_class_in_the_chain_binds_nothing() {
+    let ext = run(&[
+        ("Base.php", "<?php\nclass Base {\n}\n"),
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+        DECOY_HELPER,
+    ]);
+    assert!(!has_edge(&ext, "Child.run()", "calls", "Decoy.helper()"));
+}
+
+const MIXIN: (&str, &str) = (
+    "Mixin.php",
+    "<?php\ntrait Mixin {\n    public function helper() { return 2; }\n}\n",
+);
+
+#[test]
+fn test_php_a_trait_method_wins_over_the_inherited_one() {
+    let ext = run(&[
+        BASE_HELPER,
+        MIXIN,
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    use Mixin;\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Child.run()", "Mixin.helper()").len(), 1);
+    assert!(!has_edge(&ext, "Child.run()", "calls", "Base.helper()"));
+}
+
+#[test]
+fn test_php_the_class_own_method_wins_over_its_trait() {
+    let ext = run(&[
+        BASE_HELPER,
+        MIXIN,
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    use Mixin;\n    public function helper() { return 3; }\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Child.run()", "Child.helper()").len(), 1);
+    assert!(!has_edge(&ext, "Child.run()", "calls", "Mixin.helper()"));
+}
+
+#[test]
+fn test_php_a_method_from_a_trait_used_by_a_trait_is_found() {
+    let ext = run(&[
+        (
+            "Inner.php",
+            "<?php\ntrait Inner {\n    public function helper() { return 1; }\n}\n",
+        ),
+        ("Outer.php", "<?php\ntrait Outer {\n    use Inner;\n}\n"),
+        (
+            "Child.php",
+            "<?php\nclass Child {\n    use Outer;\n    public function run() { return $this->helper(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Child.run()", "Inner.helper()").len(), 1);
+}
+
+#[test]
+fn test_php_static_calls_resolve_through_self_and_parent() {
+    let ext = run(&[
+        (
+            "Base.php",
+            "<?php\nclass Base {\n    public static function setup() { return 0; }\n}\n",
+        ),
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    public function run($x) { return 1; }\n    public function again() { return self::run(1); }\n    public function boot() { return parent::setup(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(calls_to(&ext, "Child.again()", "Child.run()").len(), 1);
+    assert_eq!(calls_to(&ext, "Child.boot()", "Base.setup()").len(), 1);
+}
+
+#[test]
+fn test_php_a_repeat_call_keeps_both_lines() {
+    let ext = run(&[
+        (
+            "Helper.php",
+            "<?php\nclass Helper {\n    public static function format($x) { return $x; }\n}\n",
+        ),
+        (
+            "Caller.php",
+            "<?php\nclass Caller {\n    public function run($x) {\n        $a = Helper::format($x);\n        $b = Helper::format($a);\n        return $b;\n    }\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_to(&ext, "Caller.run()", "Helper.format()"),
+        ["L4", "L5"]
+    );
+}

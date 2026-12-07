@@ -482,6 +482,8 @@ pub fn resolve_parts(
     let imported = ImportedSet::new(&imp_targets);
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     let mut open_super: HashSet<String> = HashSet::new();
+    // 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
+    let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
     let mut edged_super: HashSet<String> = HashSet::new();
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
     let js_alias = jm.aliases();
@@ -751,6 +753,11 @@ pub fn resolve_parts(
                     .entry(t.from_id.clone())
                     .or_default()
                     .push(tgt.clone());
+            } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
+                php_traits
+                    .entry(t.from_id.clone())
+                    .or_default()
+                    .push(tgt.clone());
             }
             let confidence = if js || is_ref || jvm_id.is_some() {
                 Confidence::EXTRACTED
@@ -768,6 +775,8 @@ pub fn resolve_parts(
             });
         }
     }
+
+    php_trait_methods(&mut methods, &php_traits);
 
     let cs = new_cs_index(
         results,
@@ -3095,6 +3104,66 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
         }
     }
     owner
+}
+
+/// 0gc.95 (D-144): a PHP type has the methods of the traits it uses (nearest `use` first,
+/// through traits that use traits) unless it declares the name itself, so `$this->m()` finds them
+/// before the parent's. Two traits on one level that declare a name leave both: a tie.
+fn php_trait_methods(
+    methods: &mut HashMap<String, Vec<String>>,
+    traits: &HashMap<String, Vec<String>>,
+) {
+    let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
+    for k in methods.keys() {
+        if let Some((o, n)) = k.split_once('\x00') {
+            names.entry(o).or_default().push(n);
+        }
+    }
+    let mut add: Vec<(String, Vec<String>)> = Vec::new();
+    for (cls, used) in traits {
+        let mut seen: HashSet<&str> = HashSet::from([cls.as_str()]);
+        let mut level: Vec<&str> = used.iter().map(String::as_str).collect();
+        let mut got: HashSet<&str> = names
+            .get(cls.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        // Bounded so a cyclic `use` chain can't hang.
+        for _ in 0..16 {
+            level.retain(|t| seen.insert(t));
+            if level.is_empty() {
+                break;
+            }
+            let mut found: Vec<(&str, Vec<String>)> = Vec::new();
+            for t in &level {
+                for n in names
+                    .get(t)
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| !got.contains(*n))
+                {
+                    let ids = ids(methods, &format!("{t}\x00{n}"));
+                    match found.iter_mut().find(|(m, _)| m == n) {
+                        Some((_, v)) => v.extend_from_slice(ids),
+                        None => found.push((n, ids.to_vec())),
+                    }
+                }
+            }
+            let mut next: Vec<&str> = Vec::new();
+            for (n, v) in found {
+                got.insert(n);
+                add.push((format!("{cls}\x00{n}"), v));
+            }
+            for t in &level {
+                next.extend(traits.get(*t).into_iter().flatten().map(String::as_str));
+            }
+            level = next;
+        }
+    }
+    for (k, v) in add {
+        methods.entry(k).or_default().extend(v);
+    }
 }
 
 /// Go `noExt`: the path without its extension.
