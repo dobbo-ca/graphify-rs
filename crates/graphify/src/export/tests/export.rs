@@ -837,7 +837,7 @@ fn link_source_location_strips_flag_bits() {
     let data = fs::read(&path).expect("read");
     let text = String::from_utf8(data.clone()).expect("graph.json is UTF-8");
     assert!(
-        text.contains("\"source_location\": \"L12\""),
+        text.contains("\"source_location\":\"L12\""),
         "graph.json link has no source_location L12:\n{text}"
     );
     let out = unmarshal::<JsonGraph>(&data).expect("unmarshal");

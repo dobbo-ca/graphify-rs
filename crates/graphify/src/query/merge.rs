@@ -101,7 +101,12 @@ pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
         hyperedges: cur.hyperedges,
         built_at_commit: cur.built_at_commit,
     };
-    let data = json::marshal_indent(&out, "", "  ").map_err(|e| Error::Other(e.to_string()))?;
+    let mut data = json::marshal_indent(&out, "", "  ").map_err(|e| Error::Other(e.to_string()))?;
+    if !crate::export::pretty_json() {
+        let mut c = Vec::with_capacity(data.len());
+        json::compact(&mut c, &data, false).map_err(|e| Error::Other(e.to_string()))?;
+        data = c;
+    }
     std::fs::write(current, data)
         .map_err(|e| Error::Other(path_error("open", current, &e).to_string()))
 }

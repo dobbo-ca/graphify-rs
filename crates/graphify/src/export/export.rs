@@ -233,7 +233,19 @@ pub fn to_json(
     // `write_atomic` carries `io::Error`: the export error of `write_json` waits here.
     let mut failed = None;
     write_atomic(path, 0o644, |w| {
-        write_json(w, g, c, built_at_commit, workers, JSON_CHUNK).map_err(|e| match e {
+        let res = if pretty_json() {
+            write_json(w, g, c, built_at_commit, workers, JSON_CHUNK)
+        } else {
+            write_json(
+                &mut CompactWriter::new(w),
+                g,
+                c,
+                built_at_commit,
+                workers,
+                JSON_CHUNK,
+            )
+        };
+        res.map_err(|e| match e {
             Error::Io(e) => e,
             e => {
                 failed = Some(e);
@@ -243,6 +255,57 @@ pub fn to_json(
     })
     // fsutil's errors already carry Go's text for their step (open/write/chmod/rename/createtemp).
     .map_err(|e| failed.take().unwrap_or_else(|| Error::Other(e.to_string())))
+}
+
+/// D-172: graph.json is written compact (upstream 0.9.126, separators `,` and `:`); the Go
+/// indented form stays behind `GRAPHIFY_PRETTY_JSON=1`.
+pub fn pretty_json() -> bool {
+    std::env::var_os("GRAPHIFY_PRETTY_JSON").is_some_and(|v| !v.is_empty())
+}
+
+/// Drops the whitespace outside strings from indented JSON written through it.
+pub(crate) struct CompactWriter<'a> {
+    w: &'a mut dyn Write,
+    in_str: bool,
+    esc: bool,
+}
+
+impl<'a> CompactWriter<'a> {
+    pub(crate) fn new(w: &'a mut dyn Write) -> Self {
+        Self {
+            w,
+            in_str: false,
+            esc: false,
+        }
+    }
+}
+
+impl Write for CompactWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut out = Vec::with_capacity(buf.len());
+        for &b in buf {
+            if self.in_str {
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' {
+                    self.esc = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                }
+            } else if b == b'"' {
+                self.in_str = true;
+            } else if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
+                continue;
+            }
+            out.push(b);
+        }
+        self.w.write_all(&out)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
 }
 
 /// Go `writeJSON` (`export.go:119`): streams the document `marshal_indent(JsonGraph, "", "  ")`
