@@ -2159,6 +2159,87 @@ fn test_php_a_method_from_a_trait_used_by_a_trait_is_found() {
 }
 
 #[test]
+fn test_php_explicit_scope_finds_trait_methods() {
+    let ext = run(&[
+        MIXIN,
+        ("Child.php", "<?php\nclass Child {\n    use Mixin;\n}\n"),
+        (
+            "Caller.php",
+            "<?php\nclass Caller {\n    public function viaScope() { return Child::helper(); }\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_to(&ext, "Caller.viaScope()", "Mixin.helper()").len(),
+        1
+    );
+}
+
+#[test]
+fn test_php_two_traits_declaring_a_name_tie_for_explicit_scope() {
+    let ext = run(&[
+        MIXIN,
+        (
+            "Other.php",
+            "<?php\ntrait Other {\n    public function helper() { return 4; }\n}\n",
+        ),
+        (
+            "Child.php",
+            "<?php\nclass Child {\n    use Mixin, Other;\n}\n",
+        ),
+        (
+            "Caller.php",
+            "<?php\nclass Caller {\n    public function viaScope() { return Child::helper(); }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Mixin.helper()"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Other.helper()"
+    ));
+}
+
+#[test]
+fn test_php_tied_traits_in_different_dirs_bind_nothing_for_explicit_scope() {
+    let ext = run(&[
+        (
+            "app/Mixin.php",
+            "<?php\ntrait Mixin {\n    public function helper() { return 2; }\n}\n",
+        ),
+        (
+            "lib/Other.php",
+            "<?php\ntrait Other {\n    public function helper() { return 4; }\n}\n",
+        ),
+        (
+            "app/Child.php",
+            "<?php\nclass Child {\n    use Mixin, Other;\n}\n",
+        ),
+        (
+            "app/Caller.php",
+            "<?php\nclass Caller {\n    public function viaScope() { return Child::helper(); }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Mixin.helper()"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Other.helper()"
+    ));
+}
+
+#[test]
 fn test_php_static_calls_resolve_through_self_and_parent() {
     let ext = run(&[
         (

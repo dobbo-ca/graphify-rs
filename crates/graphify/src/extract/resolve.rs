@@ -180,7 +180,7 @@ pub fn resolve_parts(
     let corpus: Corpus = files.iter().cloned().collect();
     let rs_crates = RsCrates::new(results, &corpus);
 
-    let quals = def_qualifiers(results);
+    let mut quals = def_qualifiers(results);
     let owner = def_owners(results);
     let mut methods: HashMap<String, Vec<String>> = HashMap::new(); // owner\0name -> method ids
     for r in results {
@@ -761,7 +761,7 @@ pub fn resolve_parts(
                         .entry(t.from_id.clone())
                         .or_default()
                         .push(tgt.clone());
-                } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
+                } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     php_traits
                         .entry(t.from_id.clone())
                         .or_default()
@@ -793,7 +793,27 @@ pub fn resolve_parts(
         }
     }
 
-    php_trait_methods(&mut methods, &php_traits);
+    // D-144: `Child::m()` cites the using type by its label, so a trait method answers to it too.
+    // A tie (several ids for one name) gets no label: it binds nothing, as in upstream.
+    let labels: HashMap<&str, &str> = results
+        .iter()
+        .flat_map(|r| &r.nodes)
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    for (k, v) in php_trait_methods(&methods, &php_traits) {
+        if let Some((cls, _)) = k.split_once('\x00')
+            && let Some(l) = labels.get(cls)
+        {
+            for id in v.iter().filter(|_| v.len() == 1) {
+                if let Some(q) = quals.get_mut(id)
+                    && !contains(&q.own, l)
+                {
+                    q.own.push((*l).to_string());
+                }
+            }
+        }
+        methods.entry(k).or_default().extend(v);
+    }
 
     let cs = new_cs_index(
         results,
@@ -3144,9 +3164,9 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
 /// through traits that use traits) unless it declares the name itself, so `$this->m()` finds them
 /// before the parent's. Two traits on one level that declare a name leave both: a tie.
 fn php_trait_methods(
-    methods: &mut HashMap<String, Vec<String>>,
+    methods: &HashMap<String, Vec<String>>,
     traits: &HashMap<String, Vec<String>>,
-) {
+) -> Vec<(String, Vec<String>)> {
     let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
     for k in methods.keys() {
         if let Some((o, n)) = k.split_once('\x00') {
@@ -3195,9 +3215,7 @@ fn php_trait_methods(
             level = next;
         }
     }
-    for (k, v) in add {
-        methods.entry(k).or_default().extend(v);
-    }
+    add
 }
 
 /// Go `noExt`: the path without its extension.
