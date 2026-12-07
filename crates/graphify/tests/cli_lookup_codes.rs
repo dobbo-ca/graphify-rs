@@ -545,3 +545,29 @@ fn ask_graphifyrc_bad_value_warns_and_is_ignored() {
     );
     assert!(!r.stdout.contains("delta()"), "{}", r.stdout);
 }
+
+#[test]
+fn ask_graphifyrc_follows_upstream_graph_root() {
+    let d = chain_fixture();
+    // a graph outside graphify-out reads the .graphifyrc beside it, not the grandparent's
+    d.write(
+        "graphify-out/sub/graph.json",
+        &std::fs::read_to_string(d.path().join("graphify-out/graph.json")).unwrap(),
+    );
+    d.write(".graphifyrc", "query_depth = 3\n");
+    let g = d.path().join("graphify-out/sub/graph.json");
+    let g = g.to_str().unwrap();
+    let r = go(&d, &["ask", "alpha", "--graph", g]);
+    assert!(!r.stdout.contains("delta()"), "{}{}", r.stdout, r.stderr);
+    d.write("graphify-out/sub/.graphifyrc", "query_depth = 3\n");
+    let r = go(&d, &["ask", "alpha", "--graph", g]);
+    assert!(r.stdout.contains("delta()"), "{}{}", r.stdout, r.stderr);
+    // an absolute .graphify_root marker beside the graph wins
+    std::fs::remove_file(d.path().join("graphify-out/sub/.graphifyrc")).unwrap();
+    d.write(
+        "graphify-out/sub/.graphify_root",
+        d.path().to_str().unwrap(),
+    );
+    let r = go(&d, &["ask", "alpha", "--graph", g]);
+    assert!(r.stdout.contains("delta()"), "{}{}", r.stdout, r.stderr);
+}

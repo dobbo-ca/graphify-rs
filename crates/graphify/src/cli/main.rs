@@ -1195,6 +1195,39 @@ struct AskRc {
     demote_docs: Option<bool>,
 }
 
+/// Upstream `paths.graph_root_for`: an absolute `.graphify_root` marker beside the graph that
+/// names an existing directory, else the graph's directory minus a trailing relative
+/// `GRAPHIFY_OUT` (default `graphify-out`), else the graph's own directory.
+fn graph_root_for(graph_path: &str) -> String {
+    let gdir = dir(graph_path);
+    let rec = read_root_marker(&join(&[&gdir, ROOT_FILE_NAME]));
+    if is_abs(&rec)
+        && let Ok(r) = fs::canonicalize(&rec)
+        && r.is_dir()
+    {
+        return path_str(&r);
+    }
+    let mut out = getenv("GRAPHIFY_OUT");
+    if out.is_empty() {
+        out = "graphify-out".to_string();
+    }
+    let parts: Vec<&str> = out
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if !parts.is_empty() && !is_abs(&out) && !parts.contains(&"..") {
+        let mut root = gdir.clone();
+        for want in parts.iter().rev() {
+            if root.rsplit('/').next() != Some(want) {
+                return gdir;
+            }
+            root = dir(&root);
+        }
+        return root;
+    }
+    gdir
+}
+
 fn ask_rc(path: &str) -> Result<AskRc, String> {
     let mut rc = AskRc::default();
     let Ok(b) = fs::read(path) else {
@@ -1320,8 +1353,7 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         graph_path = safe_graph_path(&graph_path)?;
     }
     let g = query_load(&graph_path)?;
-    let root = gostd::filepath::dir(&gostd::filepath::dir(&graph_path));
-    let rc_path = join(&[&root, ".graphifyrc"]);
+    let rc_path = join(&[&graph_root_for(&graph_path), ".graphifyrc"]);
     let rc = ask_rc(&rc_path).unwrap_or_else(|e| {
         let _ = w!(
             stderr,
