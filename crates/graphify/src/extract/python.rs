@@ -15,7 +15,7 @@ use gostd::strings::{bytes_trim_space, trim_space};
 use super::builder::{
     Builder, base_type_name, bind_type, go_text, line, node_text, parse_root, recv_text, walk_kinds,
 };
-use super::extract::{Def, ImportAlias, Result};
+use super::extract::{Def, INDIRECT_RECV, ImportAlias, Result};
 use super::golang::field_text;
 use super::javascript::TS_TYPED_RECV;
 use crate::idutil::make_id;
@@ -114,6 +114,18 @@ struct Py<'t> {
 impl<'t> Py<'t> {
     /// Go `pyStatement`: handles one module-level statement, unwrapping decorators first.
     fn py_statement(&mut self, n: Node<'t>, src: &[u8]) {
+        if matches!(
+            n.kind(),
+            "expression_statement"
+                | "if_statement"
+                | "try_statement"
+                | "with_statement"
+                | "for_statement"
+                | "while_statement"
+                | "match_statement"
+        ) {
+            self.py_table_scan(n, src);
+        }
         match n.kind() {
             "decorated_definition" => match n.child_by_field_name("definition") {
                 Some(d) if d.kind() == "function_definition" => self.py_func(d, Some(n), src),
@@ -163,6 +175,69 @@ impl<'t> Py<'t> {
             | "while_statement"
             | "match_statement" => self.py_nested_imports(n, src, false),
             _ => {}
+        }
+    }
+
+    /// D-152: `mod.f` as an element or dict value of a dict, list, set or tuple anywhere in a
+    /// module-level statement (an assignment of any form, a call argument, an `if`/`try` body) is
+    /// an indirect call of the file. Defs, classes and lambdas are not entered.
+    // ponytail: tables in function bodies are not scanned; that needs local-shadow tracking.
+    fn py_table_scan(&mut self, n: Node<'t>, src: &[u8]) {
+        match n.kind() {
+            "function_definition" | "class_definition" | "lambda" => return,
+            "dictionary" | "list" | "set" | "tuple" => {
+                for i in 0..n.named_child_count() {
+                    let Some(c) = n.named_child(i) else { continue };
+                    let v = if c.kind() == "pair" {
+                        c.child_by_field_name("value")
+                    } else {
+                        Some(c)
+                    };
+                    if let Some(v) = v.filter(|v| v.kind() == "attribute") {
+                        self.py_table_attr(v, src);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for i in 0..n.named_child_count() {
+            if let Some(c) = n.named_child(i) {
+                self.py_table_scan(c, src);
+            }
+        }
+    }
+
+    /// D-152: records `mod.f` of an imported module `mod` for the resolver, which binds it through
+    /// the import to a function the module itself defines.
+    fn py_table_attr(&mut self, n: Node<'t>, src: &[u8]) {
+        let (Some(o), Some(a)) = (
+            n.child_by_field_name("object"),
+            n.child_by_field_name("attribute"),
+        ) else {
+            return;
+        };
+        if o.kind() != "identifier" {
+            return;
+        }
+        let recv = node_text(o, src);
+        let Some(val) = self
+            .py_mods
+            .as_ref()
+            .and_then(|m| m.get(recv.as_ref()))
+            .filter(|v| !v.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        let id = self.b.file_id.clone();
+        let recv = format!("{INDIRECT_RECV}{recv}");
+        let k = self.b.res.calls.len();
+        self.b.call_recv(&id, &node_text(a, src), &recv, line(n));
+        if self.b.res.calls.len() > k {
+            while self.b.res.call_mods.len() < k {
+                self.b.res.call_mods.push(String::new());
+            }
+            self.b.res.call_mods.push(val);
         }
     }
 

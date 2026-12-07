@@ -25,6 +25,7 @@ mod go_var_init;
 mod gotargets;
 mod handoff_js_resolve;
 mod idsalt;
+mod indirect_call;
 mod inherits;
 mod java_overloads;
 mod js_alias_members;

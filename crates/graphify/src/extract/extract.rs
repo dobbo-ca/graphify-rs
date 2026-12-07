@@ -48,6 +48,10 @@ gostd::json_fields!(decode Def, "extract.Def", {
     mods => "Mods" omitempty,
 });
 
+/// D-152: the mark on the receiver of a call that is a function passed or listed as a value
+/// (`Wrap(s.Health)`, `{"a": mod.f}`); the resolver makes an `indirect_call` edge of it.
+pub(crate) const INDIRECT_RECV: &str = "\x00ic:";
+
 /// Go `extract.Call`: indexes into `Result::call_text`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
