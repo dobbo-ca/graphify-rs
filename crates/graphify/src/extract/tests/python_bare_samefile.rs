@@ -57,7 +57,8 @@ fn test_py_bare_call_never_corpus_wide() {
     assert!(!has(&got, "a.py:T.helper()", "b.py:helper()"), "{got:?}");
 }
 
-// A call in a class body is not a method call.
+// A call in a class body is not a method call. The extractor records no
+// class-body call sites, so this guards the extractor, not the resolver.
 #[test]
 fn test_py_bare_call_skips_class_body() {
     let got = calls(&[(
@@ -74,5 +75,4 @@ fn test_py_bare_call_skips_class_body() {
         ),
     )]);
     assert!(got.is_empty(), "{got:?}");
-    assert!(!has(&got, "a.py:T", "a.py:T.helper()"), "{got:?}");
 }
