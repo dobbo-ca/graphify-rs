@@ -1775,6 +1775,9 @@ mod core_tests;
 #[path = "tests/core_util.rs"]
 pub(crate) mod core_util;
 #[cfg(test)]
+#[path = "tests/incr_equals_full.rs"]
+mod incr_equals_full_tests;
+#[cfg(test)]
 #[path = "tests/largefirst.rs"]
 mod largefirst_tests;
 #[cfg(test)]
