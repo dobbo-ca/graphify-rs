@@ -834,3 +834,15 @@ fn smoke_extract_ruby_sources() {
         );
     }
 }
+
+// ruby test (graphify-rs-0gc.94, D-143; upstream #5310): `private def x` stays a class member.
+#[test]
+fn test_private_def_stays_a_class_member() {
+    let ext = extract_one(
+        "billing.rb",
+        "class Billing\n  def charge\n    validate\n  end\n\n  private def validate\n    1\n  end\nend\n",
+    );
+    let labels: BTreeSet<&str> = ext.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert!(labels.contains("Billing.validate()"), "{labels:?}");
+    assert!(!labels.contains("validate()"), "{labels:?}");
+}

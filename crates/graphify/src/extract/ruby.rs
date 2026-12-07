@@ -125,35 +125,52 @@ impl Rb {
                 continue;
             };
             match m.kind() {
-                "method" => {
-                    let mname = field_text(m, "name", src);
-                    if mname.is_empty() {
-                        continue;
-                    }
-                    let mid = self.b.id(&[&name, &mname]);
-                    self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-                    self.b.res.edges.push(Edge {
-                        source: type_id.clone(),
-                        target: mid.clone(),
-                        relation: Relation::CONTAINS,
-                        confidence: Confidence::EXTRACTED,
-                        source_file: self.b.src,
-                        source_location: line(m),
-                        ..Edge::default()
-                    });
-                    self.b.res.defs.push(Def {
-                        id: mid.clone(),
-                        name: mname,
-                        file: self.b.file.clone(),
-                        ..Def::default()
-                    });
-                    self.ruby_calls(m.child_by_field_name("body"), &mid, src);
-                }
+                "method" => self.ruby_member(m, &name, &type_id, src),
                 // require/include inside a class body still counts as a file import.
-                "call" => ruby_require(&mut self.b, m, &type_id, src),
+                "call" => {
+                    ruby_require(&mut self.b, m, &type_id, src);
+                    // `private def x`: the definition is an argument, still a class member.
+                    if m.child_by_field_name("receiver").is_none()
+                        && let Some(args) = m.child_by_field_name("arguments")
+                    {
+                        for j in 0..args.child_count() {
+                            if let Some(d) = args.child(j)
+                                && d.kind() == "method"
+                            {
+                                self.ruby_member(d, &name, &type_id, src);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// A method defined in the body of the type `name` (id `type_id`).
+    fn ruby_member(&mut self, m: Node<'_>, name: &str, type_id: &str, src: &[u8]) {
+        let mname = field_text(m, "name", src);
+        if mname.is_empty() {
+            return;
+        }
+        let mid = self.b.id(&[name, &mname]);
+        self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        self.b.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname,
+            file: self.b.file.clone(),
+            ..Def::default()
+        });
+        self.ruby_calls(m.child_by_field_name("body"), &mid, src);
     }
 
     /// Go `rubyCalls`: walks a method body and records each call site.
