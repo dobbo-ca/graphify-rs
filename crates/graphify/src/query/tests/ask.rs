@@ -649,3 +649,103 @@ fn test_ask_groups_the_answer_by_file() {
     let (util, helper) = (out.find("alpha_util()"), out.find("alpha_helper()"));
     assert!(util < helper, "{out}");
 }
+
+/// Upstream `test_query_path_exclusions_apply_before_traversal`: a dropped node neither seeds
+/// nor bridges, so `behind` (reachable only through `fixture`) leaves the answer too.
+#[test]
+fn test_ask_excluded_nodes_neither_seed_nor_bridge() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("entry", "entry", "src/entry.py", "L1"),
+            node_json("fixture", "fixture", "pkg/tests/fixture.py", "L1"),
+            node_json("behind", "behind", "src/behind.py", "L1"),
+            node_json("tool", "tool", "tools/tool.py", "L1"),
+        ],
+        &[
+            link_json("entry", "fixture", "calls", "EXTRACTED", "", "", ""),
+            link_json("fixture", "behind", "calls", "EXTRACTED", "", "", ""),
+            link_json("entry", "tool", "calls", "EXTRACTED", "", "", ""),
+        ],
+    ));
+    let full = ask(&g, "entry", false, 3, 2000, &[]);
+    assert!(
+        full.contains("NODE behind") && full.contains("NODE tool"),
+        "{full}"
+    );
+    let g = g.without_nodes(|n| {
+        n.source_file.contains("/tests/") || n.source_file.starts_with("tools/")
+    });
+    let out = ask(&g, "entry", false, 3, 2000, &[]);
+    assert!(out.contains("NODE entry"), "{out}");
+    for gone in ["fixture", "behind", "tool"] {
+        assert!(
+            !out.contains(&format!("NODE {gone}")),
+            "{gone} kept:\n{out}"
+        );
+    }
+}
+
+/// Upstream #445: an image's caption label must not outrank the code node the question names.
+#[test]
+fn test_ask_image_nodes_are_demoted() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("src", "validate_username()", "src/v.py", "L1"),
+            r#"{"id":"img","label":"validate_username allows trailing newline golden render","file_type":"image","source_file":"gold/a.png","source_location":"L1","community":0}"#.to_string(),
+        ],
+        &[],
+    ));
+    let terms = query_terms("validate_username allows a trailing newline");
+    let ranked = score_query(
+        &g,
+        &terms,
+        Some(("validate_username allows a trailing newline", true)),
+    )
+    .ranked;
+    assert_eq!(
+        ranked[0].id,
+        "src",
+        "{:?}",
+        ranked.iter().map(|s| (&s.id, s.score)).collect::<Vec<_>>()
+    );
+    let plain = score_query(
+        &g,
+        &terms,
+        Some(("validate_username allows a trailing newline", false)),
+    )
+    .ranked;
+    assert_eq!(plain[0].id, "img");
+}
+
+/// Upstream #5178, #5257: `--context` matches a relation by name, so heritage edges and a
+/// `calls` edge a merge tagged `cross_repo` are reached, and an unrelated relation is not.
+#[test]
+fn test_ask_context_reaches_heritage_and_cross_repo_calls() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("a", "alpha()", "a.py", "L1"),
+            node_json("b", "bravo()", "b.py", "L1"),
+            node_json("c", "charlie()", "c.py", "L1"),
+            node_json("d", "delta()", "d.py", "L1"),
+        ],
+        &[
+            link_json("a", "b", "inherits", "EXTRACTED", "", "", ""),
+            link_json(
+                "a",
+                "c",
+                "calls",
+                "EXTRACTED",
+                "",
+                "",
+                r#","context":"cross_repo""#,
+            ),
+            link_json("a", "d", "references", "EXTRACTED", "", "", ""),
+        ],
+    ));
+    let out = ask(&g, "alpha", false, 2, 2000, &rels(&["inherits", "calls"]));
+    assert!(
+        out.contains("bravo()") && out.contains("charlie()"),
+        "{out}"
+    );
+    assert!(!out.contains("delta()"), "{out}");
+}

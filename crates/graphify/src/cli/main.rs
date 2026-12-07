@@ -17,6 +17,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use gostd::filepath::{abs, clean, dir, eval_symlinks, is_abs, join, rel};
+use gostd::regexp::Regexp;
 use gostd::strconv::{atoi, quote};
 use gostd::strings::trim_space;
 
@@ -1294,17 +1295,19 @@ fn ask_depth(s: &str) -> Result<i64, Error> {
 }
 
 /// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]...
-/// [--graph path]`. Any other flag is ignored, as Go and upstream do.
+/// [--no-tests] [--exclude REGEX]... [--graph path]`. `--no-tests` and `--exclude` (a regex on a
+/// node's source file) drop the nodes before seeding and traversal, as upstream `query`. Any other flag is ignored, as Go and upstream do.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let Some(question) = args.first() else {
         return Err(Error::Msg(
-            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--graph path]"#
+            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#
                 .to_string(),
         ));
     };
     let (mut dfs, mut budget, mut relations, mut seeds) = (false, None, Vec::new(), Vec::new());
     let (mut depth, mut demote_docs) = (None, None);
+    let (mut no_tests, mut exclusions) = (false, Vec::new());
     let mut graph_path = default_graph_path();
     let rest = &args[1..];
     let mut i = 0;
@@ -1316,7 +1319,27 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         };
         if a == "--dfs" {
             dfs = true;
-        } else if a == "--no-doc-demotion" {
+        } else if a == "--no-tests" {
+            no_tests = true;
+        } else if flag == "--exclude" {
+            let pat = match inline {
+                Some(v) => v.to_string(),
+                None if i + 1 < rest.len() && !rest[i + 1].starts_with("--") => {
+                    i += 1;
+                    rest[i].clone()
+                }
+                None => String::new(),
+            };
+            if pat.is_empty() {
+                return Err(Error::Msg(
+                    "--exclude needs a source path regex".to_string(),
+                ));
+            }
+            exclusions.push(
+                Regexp::compile(&pat)
+                    .map_err(|e| Error::Msg(format!("invalid --exclude regex: {e}")))?,
+            );
+        } else if matches!(a, "--no-doc-demotion" | "--no-demote-docs") {
             demote_docs = Some(false);
         } else if matches!(a, "--demote-docs" | "--doc-demotion") {
             demote_docs = Some(true);
@@ -1352,7 +1375,14 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     if graph_path != default_graph_path() {
         graph_path = safe_graph_path(&graph_path)?;
     }
-    let g = query_load(&graph_path)?;
+    let mut g = query_load(&graph_path)?;
+    if no_tests || !exclusions.is_empty() {
+        g = g.without_nodes(|n| {
+            let src = n.source_file.replace('\\', "/");
+            (no_tests && super::lookup::is_test_path(&src))
+                || exclusions.iter().any(|x| x.match_string(&src))
+        });
+    }
     let rc_path = join(&[&graph_root_for(&graph_path), ".graphifyrc"]);
     let rc = ask_rc(&rc_path).unwrap_or_else(|e| {
         let _ = w!(

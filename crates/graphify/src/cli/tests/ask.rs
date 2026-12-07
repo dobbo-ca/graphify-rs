@@ -22,3 +22,20 @@ fn test_cmd_ask_negative_budget() {
         }
     }
 }
+
+// `--exclude` needs a valid regex, as upstream `query`.
+#[test]
+fn test_cmd_ask_exclude_rejects_missing_or_invalid_regex() {
+    const CASES: [&[&str]; 3] = [
+        &["q", "--exclude"],
+        &["q", "--exclude="],
+        &["q", "--exclude", "["],
+    ];
+    for a in CASES {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        match cmd_ask(&args(a), &mut out, &mut err) {
+            Err(e) if e.to_string().contains("--exclude") => {}
+            r => panic!("cmd_ask({a:?}) = {r:?}, want --exclude error"),
+        }
+    }
+}
