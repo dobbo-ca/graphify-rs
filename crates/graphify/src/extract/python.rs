@@ -17,6 +17,7 @@ use super::builder::{
 };
 use super::extract::{Def, ImportAlias, Result};
 use super::golang::field_text;
+use super::javascript::TS_TYPED_RECV;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation};
 
@@ -29,6 +30,8 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
+            py_singletons: py_singletons(root, src),
+            py_fields: HashMap::new(),
             js_linked: HashSet::new(),
         };
 
@@ -61,6 +64,11 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         p.b.res
     })
 }
+
+/// D-137: the mark on the receiver of an attribute read that may run a `@property` getter; the
+/// resolver binds it as a member call, keeps only a property target and makes a `references`
+/// edge.
+pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
 /// below it alone: `func` and the body are those of the function around. `outer` is the function
@@ -95,6 +103,10 @@ struct Py<'t> {
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
+    /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
+    py_singletons: HashMap<String, String>,
+    /// D-137: the typed `self.x` fields of a class by the start of its node.
+    py_fields: HashMap<u32, HashMap<String, String>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
     js_linked: HashSet<(String, String)>,
 }
@@ -263,6 +275,9 @@ impl<'t> Py<'t> {
                 ..Def::default()
             });
             self.py_refs(&mid, m, mdeco, src);
+            if mdeco.is_some_and(|d| py_is_property(d, src)) {
+                self.b.res.py_props.push(mid.clone());
+            }
             self.py_bodies.push(PyBody {
                 func: m,
                 id: mid,
@@ -380,6 +395,9 @@ impl<'t> Py<'t> {
             of.is_some_and(|of| c.start_byte() >= of.start_byte() && c.end_byte() <= of.end_byte())
         }
         let mut types: HashMap<String, String> = HashMap::new();
+        // D-137: the typed fields of the class around, and the call of a def that returns a class.
+        let fields = self.py_class_fields(func, src);
+        let ret = |f: Node<'_>| py_call_ret(func, f, src);
         // name -> the byte ranges of the def or lambda that bind it
         let mut bound: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         // the defs and lambdas around the node walked, innermost last
@@ -402,6 +420,8 @@ impl<'t> Py<'t> {
             member: bool,
             local: bool,
             at: u32,
+            /// D-137: an attribute read, not a call.
+            prop: bool,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
@@ -415,7 +435,7 @@ impl<'t> Py<'t> {
         }];
         let mask = *PY_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
-            py_local_typer(c, &mut types, src);
+            py_local_typer(c, &mut types, src, &ret);
             while scopes.len() > 1 && c.start_byte() >= scopes[scopes.len() - 1].end {
                 scopes.pop();
             }
@@ -500,6 +520,30 @@ impl<'t> Py<'t> {
                 scopes.push(sc);
                 return true;
             }
+            if c.kind() == "attribute" {
+                // D-137: `x.a` that is no call and no store may run the getter of `a`.
+                if c.start_byte() >= inn.body_lo
+                    && c.end_byte() <= inn.body_hi
+                    && !py_is_call_or_store(c)
+                    && let (Some(o), Some(a)) = (
+                        c.child_by_field_name("object"),
+                        c.child_by_field_name("attribute"),
+                    )
+                    && (o.kind() == "identifier" || o.kind() == "attribute")
+                {
+                    sites.push(Site {
+                        caller: inn.func.clone(),
+                        callee: node_text(a, src).into_owned(),
+                        recv: recv_text(Some(c), Some(a), src),
+                        loc: line(c),
+                        member: true,
+                        local: inn.local,
+                        at: c.start_byte(),
+                        prop: true,
+                    });
+                }
+                return true;
+            }
             if c.kind() != "call" {
                 return true;
             }
@@ -524,6 +568,7 @@ impl<'t> Py<'t> {
                     member: false,
                     local: false,
                     at: c.start_byte(),
+                    prop: false,
                 }),
                 "attribute" => {
                     if let Some(a) = f.child_by_field_name("attribute") {
@@ -535,6 +580,7 @@ impl<'t> Py<'t> {
                             member: true,
                             local: inn.local,
                             at: c.start_byte(),
+                            prop: false,
                         });
                     }
                 }
@@ -564,6 +610,7 @@ impl<'t> Py<'t> {
                 .unwrap_or_default();
             (val, false)
         };
+        let mut reads: HashSet<(String, String, String)> = HashSet::new();
         'sites: for c in &sites {
             let n = self.b.res.calls.len();
             let mut modname;
@@ -615,6 +662,9 @@ impl<'t> Py<'t> {
                     continue;
                 }
                 let (val, in_fn) = imported(&c.caller, &recv, c.at);
+                if c.prop && !val.is_empty() {
+                    continue;
+                }
                 // Upstream gives a call on an external module to a top-level function, and to a
                 // plain module-level import, alone.
                 modname = val.clone();
@@ -623,8 +673,36 @@ impl<'t> Py<'t> {
                 {
                     modname.push(':');
                 }
+                let mut typed = false;
                 if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
                     recv = t.clone();
+                    typed = true;
+                } else if let Some(t) = recv
+                    .strip_prefix("self.")
+                    .and_then(|f| fields.get(f))
+                    .filter(|t| !t.is_empty())
+                {
+                    // D-137: `self.repo.m()` with `repo` bound to one class.
+                    recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
+                    typed = true;
+                } else if let Some(t) = self
+                    .py_singletons
+                    .get(&recv)
+                    // ponytail: any binding of the name in the function hides the singleton.
+                    .filter(|_| !bound.contains_key(&recv))
+                {
+                    typed = true;
+                    recv.clone_from(t);
+                }
+                if c.prop {
+                    // Only a receiver typed as a call's is; `self` is, but not for a field the
+                    // class assigns.
+                    if !(typed || recv == "self" && !fields.contains_key(&c.callee))
+                        || !reads.insert((c.caller.clone(), c.callee.clone(), recv.clone()))
+                    {
+                        continue;
+                    }
+                    recv.insert_str(0, PY_PROP_RECV);
                 }
                 self.b.call_recv(&c.caller, &c.callee, &recv, c.loc);
             }
@@ -1032,7 +1110,12 @@ static PY_CLASS_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r
 /// function, it maps the locals to their class in `types`, from a parameter annotation
 /// (`c: Client`) or a constructor binding (`c = Client()`). A local also bound by anything else
 /// (assignment, unpacking, for, with, except, `:=`) maps to "".
-fn py_local_typer(c: Node<'_>, types: &mut HashMap<String, String>, src: &[u8]) {
+fn py_local_typer(
+    c: Node<'_>,
+    types: &mut HashMap<String, String>,
+    src: &[u8],
+    ret: &dyn Fn(Node<'_>) -> String,
+) {
     let mut name: Option<Node<'_>> = None;
     match c.kind() {
         "typed_parameter" => name = c.named_child(0),
@@ -1060,12 +1143,238 @@ fn py_local_typer(c: Node<'_>, types: &mut HashMap<String, String>, src: &[u8]) 
         }
         if r.kind() == "call" {
             typ = field_text(r, "function", src);
+            // D-137: a call of a def whose return annotation names a class.
+            if !PY_CLASS_NAME.match_string(&typ)
+                && let Some(f) = r.child_by_field_name("function")
+            {
+                typ = ret(f);
+            }
         }
     }
     if !PY_CLASS_NAME.match_string(&typ) {
         typ = String::new();
     }
     bind_type(types, &node_text(name, src), &typ);
+}
+
+/// D-137: the class a call of `f` returns, from the return annotation of the one def of that
+/// name: a module-level def for `f()`, a method of the class around `func` for `self.f()`.
+fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8]) -> String {
+    let (name, scope) = match f.kind() {
+        "identifier" => {
+            let mut top = func;
+            while let Some(p) = top.parent() {
+                top = p;
+            }
+            (node_text(f, src).into_owned(), top)
+        }
+        "attribute"
+            if f.child_by_field_name("object")
+                .is_some_and(|o| node_text(o, src) == "self") =>
+        {
+            let mut p = func.parent();
+            while let Some(n) = p.filter(|n| n.kind() != "class_definition") {
+                p = n.parent();
+            }
+            let Some(body) = p.and_then(|k| k.child_by_field_name("body")) else {
+                return String::new();
+            };
+            (field_text(f, "attribute", src), body)
+        }
+        _ => return String::new(),
+    };
+    let mut found = Vec::new();
+    for i in 0..scope.named_child_count() {
+        let Some(mut d) = scope.named_child(i) else {
+            continue;
+        };
+        if d.kind() == "decorated_definition" {
+            let Some(x) = d.child_by_field_name("definition") else {
+                continue;
+            };
+            d = x;
+        }
+        if d.kind() == "function_definition" && field_text(d, "name", src) == name {
+            found.push(field_text(d, "return_type", src));
+        }
+    }
+    match found.as_slice() {
+        [t] if PY_CLASS_NAME.match_string(t) => t.clone(),
+        _ => String::new(),
+    }
+}
+
+/// D-137: whether a decorator of the def reads as a getter (upstream `_python_is_property`).
+fn py_is_property(deco: Node<'_>, src: &[u8]) -> bool {
+    (0..deco.named_child_count())
+        .filter_map(|i| deco.named_child(i))
+        .filter(|d| d.kind() == "decorator")
+        .filter_map(|d| d.named_child(0))
+        .any(|e| {
+            let t = node_text(e, src);
+            matches!(
+                &*t,
+                "property" | "cached_property" | "functools.cached_property"
+            ) || t.ends_with(".getter")
+        })
+}
+
+/// D-137: `x.a(...)` is a call and `x.a = ...`, `for x.a in ...`, `del x.a` store; neither reads
+/// `a`. `x.a += ...` does.
+fn py_is_call_or_store(a: Node<'_>) -> bool {
+    let mut child = a;
+    let mut parent = a.parent();
+    while let Some(p) = parent.filter(|p| {
+        matches!(
+            p.kind(),
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern"
+        )
+    }) {
+        child = p;
+        parent = p.parent();
+    }
+    let Some(p) = parent else { return false };
+    let is = |f: &str| {
+        p.child_by_field_name(f).is_some_and(|n| {
+            (n.start_byte(), n.end_byte()) == (child.start_byte(), child.end_byte())
+        })
+    };
+    match p.kind() {
+        "call" => is("function"),
+        "assignment" | "for_statement" | "for_in_clause" => is("left"),
+        "delete_statement" => true,
+        _ => false,
+    }
+}
+
+/// D-137: the module-level `g = Ctor()` whose name the file binds nowhere else (upstream's
+/// module singleton): name -> `Ctor`.
+fn py_singletons(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut count: HashMap<String, u32> = HashMap::new();
+    let mut typ: HashMap<String, String> = HashMap::new();
+    for i in 0..root.child_count() {
+        let Some(st) = root.child(i) else { continue };
+        let mut names: HashSet<String> = HashSet::new();
+        py_binds(st, src, false, &mut names);
+        for n in names {
+            *count.entry(n).or_default() += 1;
+        }
+        if let Some(a) = st
+            .named_child(0)
+            .filter(|a| st.kind() == "expression_statement" && a.kind() == "assignment")
+            && let (Some(l), Some(r)) = (
+                a.child_by_field_name("left"),
+                a.child_by_field_name("right"),
+            )
+            && l.kind() == "identifier"
+            && r.kind() == "call"
+        {
+            let t = field_text(r, "function", src);
+            if PY_CLASS_NAME.match_string(&t) {
+                typ.insert(node_text(l, src).into_owned(), t);
+            }
+        }
+    }
+    typ.retain(|n, _| count.get(n) == Some(&1));
+    typ
+}
+
+impl Py<'_> {
+    /// D-137: the `self.x` fields the methods of the class around `func` give one class each
+    /// (an annotation, `Ctor()`, or a parameter an annotation types); `""` for a field they
+    /// bind to anything else or to two classes. `func` outside a class has none.
+    fn py_class_fields(&mut self, func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+        let mut p = func.parent();
+        while let Some(n) = p.filter(|n| n.kind() != "class_definition") {
+            p = n.parent();
+        }
+        let Some(class) = p else {
+            return HashMap::new();
+        };
+        if let Some(f) = self.py_fields.get(&class.start_byte()) {
+            return f.clone();
+        }
+        let mut fields: HashMap<String, String> = HashMap::new();
+        let body = class.child_by_field_name("body");
+        for i in 0..body.map_or(0, |b| b.named_child_count()) {
+            let Some(mut m) = body.and_then(|b| b.named_child(i)) else {
+                continue;
+            };
+            if m.kind() == "decorated_definition" {
+                let Some(d) = m.child_by_field_name("definition") else {
+                    continue;
+                };
+                m = d;
+            }
+            if m.kind() != "function_definition" {
+                continue;
+            }
+            let mut params: HashMap<String, String> = HashMap::new();
+            if let Some(ps) = m.child_by_field_name("parameters") {
+                for j in 0..ps.named_child_count() {
+                    let Some(q) = ps.named_child(j) else { continue };
+                    let nm = match q.kind() {
+                        "typed_parameter" => q.named_child(0),
+                        "typed_default_parameter" => q.child_by_field_name("name"),
+                        _ => continue,
+                    };
+                    if let Some(nm) = nm {
+                        params.insert(node_text(nm, src).into_owned(), field_text(q, "type", src));
+                    }
+                }
+            }
+            super::builder::walk(m.child_by_field_name("body"), |c| {
+                if matches!(
+                    c.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                ) {
+                    return false;
+                }
+                if c.kind() != "assignment" {
+                    return true;
+                }
+                let Some(left) = c.child_by_field_name("left") else {
+                    return true;
+                };
+                let multi = left.kind() != "attribute";
+                let targets: Vec<Node<'_>> = if multi {
+                    (0..left.named_child_count())
+                        .filter_map(|k| left.named_child(k))
+                        .collect()
+                } else {
+                    vec![left]
+                };
+                let mut typ = field_text(c, "type", src);
+                if let Some(r) = c.child_by_field_name("right").filter(|_| typ.is_empty()) {
+                    match r.kind() {
+                        "none" => return true,
+                        "call" => typ = field_text(r, "function", src),
+                        "identifier" => {
+                            typ = params
+                                .get(node_text(r, src).as_ref())
+                                .cloned()
+                                .unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                }
+                if multi || !PY_CLASS_NAME.match_string(&typ) {
+                    typ = String::new();
+                }
+                for t in targets {
+                    if t.kind() == "attribute"
+                        && t.child_by_field_name("object")
+                            .is_some_and(|o| node_text(o, src) == "self")
+                    {
+                        bind_type(&mut fields, &field_text(t, "attribute", src), &typ);
+                    }
+                }
+                true
+            });
+        }
+        self.py_fields.insert(class.start_byte(), fields.clone());
+        fields
+    }
 }
 
 /// Go `untype` (inside `pyLocalTyper`): clears every name a binding target rebinds.
@@ -1565,6 +1874,7 @@ pub(super) fn register_kinds() {
             "typed_default_parameter",
             "as_pattern_target",
             "call",
+            "attribute",
         ]),
     );
     let _ = PY_DEF_KINDS.set(lang.kind_mask(&["function_definition", "class_definition"]));
@@ -1583,6 +1893,10 @@ mod python_nested_tests;
 #[cfg(test)]
 #[path = "tests/python.rs"]
 mod python_tests;
+
+#[cfg(test)]
+#[path = "tests/python_recv_props.rs"]
+mod python_recv_props_tests;
 
 #[cfg(test)]
 #[path = "tests/python_scope_imports.rs"]
