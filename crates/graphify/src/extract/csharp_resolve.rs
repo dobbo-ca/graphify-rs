@@ -88,6 +88,10 @@ pub(crate) struct CsIndex<'a> {
     /// D-102: type id\0cs_key of method name -> the extension methods of that type
     /// (method id, fewest and most arguments `x.M(rest)` takes; `usize::MAX` for `params`)
     ext: HashMap<String, Vec<(String, usize, usize)>>,
+    /// D-127: method id -> (fewest, most) arguments it takes; `usize::MAX` for `params`
+    sig: HashMap<String, (usize, usize)>,
+    /// D-127: type id -> its instance constructors, as (id, fewest, most)
+    ctors: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
     foreign: OnceLock<HashMap<String, usize>>,
     results: &'a [Result],
@@ -165,6 +169,8 @@ pub(crate) fn new_cs_index<'a>(
         upper: HashMap::new(),
         mname: HashMap::new(),
         ext: HashMap::new(),
+        sig: HashMap::new(),
+        ctors: HashMap::new(),
         foreign: OnceLock::new(),
         results,
         test: HashMap::new(),
@@ -243,6 +249,26 @@ pub(crate) fn new_cs_index<'a>(
                             let max = max.parse().unwrap_or(usize::MAX);
                             let low = low.parse().unwrap_or(0);
                             exts.push((id.to_string(), m.to_string(), t.to_string(), low, max));
+                        }
+                        continue;
+                    }
+                    b'#' | b'$' => {
+                        // D-127: `#id/fewest/most` a method, `$id/...` a constructor.
+                        let mut p = rest.splitn(3, '/');
+                        if let (false, Some(m), Some(low), Some(max)) =
+                            (upper, p.next(), p.next(), p.next())
+                        {
+                            let shape =
+                                (low.parse().unwrap_or(0), max.parse().unwrap_or(usize::MAX));
+                            if c == b'#' {
+                                x.sig.insert(m.to_string(), shape);
+                            } else {
+                                x.ctors.entry(id.to_string()).or_default().push((
+                                    m.to_string(),
+                                    shape.0,
+                                    shape.1,
+                                ));
+                            }
                         }
                         continue;
                     }
@@ -512,6 +538,17 @@ impl CsIndex<'_> {
                 return (String::new(), conf);
             }
             return (t, conf);
+        } else if let Some(which) = recv.strip_prefix("ctor ") {
+            // D-127: `: this(args)` of a constructor, `: base(args)` when there is one base.
+            let t = if which == "this" {
+                enc.to_string()
+            } else {
+                match self.bases(enc, self.twin_of(enc, caller)) {
+                    Some(bs) if bs.len() == 1 => bs[0].clone(),
+                    _ => String::new(),
+                }
+            };
+            return (self.ctor(&t, argc.unwrap_or(0)), Confidence::EXTRACTED);
         } else if !self.on {
             // Only member calls need a .cs file.
         } else if recv == "this" {
@@ -540,7 +577,7 @@ impl CsIndex<'_> {
             };
             t = self.resolve(u, enc, true);
             if !t.is_empty() && t != "^" && chain {
-                let hit = self.lookup(&t, None, f, &self.fields);
+                let hit = self.lookup(&t, None, f, &self.fields, None);
                 let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
                 t = self.resolve(typ, o, true);
             }
@@ -549,7 +586,7 @@ impl CsIndex<'_> {
             return (String::new(), conf);
         }
         let key = cs_key(callee);
-        let hit = self.lookup(&t, tw, &key, &self.mkey);
+        let hit = self.lookup(&t, tw, &key, &self.mkey, argc);
         if hit.is_empty() && !untyped {
             let ext = self.extension(&t, &key, enc, argc);
             if !ext.is_empty() {
@@ -603,7 +640,14 @@ impl CsIndex<'_> {
     /// Go `lookup`: upstream's search for `key` on type `t` and its bases: a branch stops where
     /// it is declared, one distinct hit wins, and an open base the walk reaches spoils it. A
     /// twinned type is its twin `d`, else the kept one.
-    fn lookup(&self, t: &str, d: Twin, key: &str, table: &HashMap<String, Vec<String>>) -> String {
+    fn lookup(
+        &self,
+        t: &str,
+        d: Twin,
+        key: &str,
+        table: &HashMap<String, Vec<String>>,
+        argc: Option<usize>,
+    ) -> String {
         let mut hits: Vec<String> = Vec::new();
         let mut seen: HashSet<(String, Twin)> = HashSet::new();
         let mut q: Vec<(String, Twin)> = vec![(t.to_string(), d)];
@@ -616,7 +660,9 @@ impl CsIndex<'_> {
             }
             let ids = list(table, &format!("{id}\0{key}"));
             if !ids.is_empty() && d.is_none_or(|i| contains(&self.twin_store[i].methods, key)) {
-                for h in ids {
+                // D-127: of several overloads, the ones the argument count fits.
+                let fit = argc.and_then(|n| self.by_arity(ids, n));
+                for h in fit.as_deref().unwrap_or(ids) {
                     if !contains(&hits, h) {
                         hits.push(h.clone());
                     }
@@ -634,6 +680,50 @@ impl CsIndex<'_> {
             return String::new();
         }
         hits.swap_remove(0)
+    }
+
+    /// D-127: whether a call with `argc` arguments fits the signature of method `id`; a method
+    /// with no recorded signature fits any.
+    fn fits(&self, id: &str, argc: usize) -> bool {
+        self.sig
+            .get(id)
+            .is_none_or(|&(low, max)| low <= argc && argc <= max)
+    }
+
+    /// D-127: of the overloads among `ids`, the ones a call with `argc` arguments fits; `None`
+    /// when there is nothing to pick from (fewer than two, none with a signature). Several that
+    /// fit in one type are no pick: empty.
+    pub(crate) fn by_arity(&self, ids: &[String], argc: usize) -> Option<Vec<String>> {
+        if ids.len() < 2 || !ids.iter().any(|id| self.sig.contains_key(id)) {
+            return None;
+        }
+        let kept: Vec<String> = ids
+            .iter()
+            .filter(|id| self.fits(id, argc))
+            .cloned()
+            .collect();
+        let one_type = kept
+            .windows(2)
+            .all(|w| text(self.owner, &w[0]) == text(self.owner, &w[1]));
+        Some(if one_type && kept.len() > 1 {
+            Vec::new()
+        } else {
+            kept
+        })
+    }
+
+    /// D-127: the one instance constructor of type `t` that `argc` arguments fit, or "".
+    pub(crate) fn ctor(&self, t: &str, argc: usize) -> String {
+        let mut fit = self
+            .ctors
+            .get(t)
+            .into_iter()
+            .flatten()
+            .filter(|(_, low, max)| *low <= argc && argc <= *max);
+        match (fit.next(), fit.next()) {
+            (Some((id, ..)), None) => id.clone(),
+            _ => String::new(),
+        }
     }
 
     /// Go `twinOf`: the twin of type `t` that declares method `caller`, else the kept one, `None`

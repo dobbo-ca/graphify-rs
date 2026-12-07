@@ -154,7 +154,8 @@ fn test_receiver_qualified_calls_are_not_rebound_to_the_own_type() {
 }
 
 // ---------------------------------------------------------------------------
-// upstream `test_csharp_overloads.py` (13 tests): none ported.
+// upstream `test_csharp_overloads.py` (13 tests): none ported here; D-127 ports the call-binding
+// ones in `csharp_overloads.rs`.
 // Go gives overloads one node (the id is the type and method name), so every test that needs a
 // node per overload, a call bound by argument count, `arity`/`signature` metadata or a salted id
 // has nothing to assert on. `test_identical_signature_behind_preprocessor_stays_one_node` is
@@ -240,8 +241,8 @@ public class Exporter {
     }
 }
 
-// pins Go v0.12.0 (labels `CsvReport.Build()`, `Exporter.Run()`, ..., no constructor node);
-// upstream 0.9.107 emits the bare `.Build()`, `.Run()` and `.Exporter()` -> P3
+// pins Go v0.12.0 (labels `CsvReport.Build()`, `Exporter.Run()`, ...);
+// upstream 0.9.107 emits the bare `.Build()`, `.Run()` and `.Exporter()` -> P3; D-127 adds the `Exporter.Exporter()` constructor node
 #[test]
 fn test_extraction_keeps_the_bare_resolver_label() {
     let ext = run(&[(
@@ -267,6 +268,7 @@ public class Exporter {
         methods,
         [
             "CsvReport.Build()",
+            "Exporter.Exporter()",
             "Exporter.Run()",
             "IReport.Build()",
             "PdfReport.Build()"

@@ -46,6 +46,8 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             own_nested: HashSet::new(),
             gens: Vec::new(),
             decls: Vec::new(),
+            cur_key: String::new(),
+            nth: HashMap::new(),
         };
         let ifaces = cs_interface_names(root, src);
         ex.cs_collect(root, &ifaces);
@@ -138,6 +140,11 @@ struct Ex<'a> {
     gens: Vec<CsGen>,
     /// Go `csDecls`.
     decls: Vec<CsDecl>,
+    /// D-127: the `cs_arity_key` of the type whose members are walked.
+    cur_key: String,
+    /// D-127: the signatures of the members of one name the type (by `cur_key`) declared so far;
+    /// a member with a new signature is an overload and takes a salted id.
+    nth: HashMap<String, Vec<String>>,
 }
 
 impl Ex<'_> {
@@ -374,6 +381,7 @@ impl Ex<'_> {
         self.b.def(&type_id, &name, &name, line(n));
         let tps = cs_type_params(n, &HashSet::new(), src);
         let key = cs_arity_key(&name, tps.len());
+        self.cur_key = key.clone();
         let fields = self.cs_fields_up(&key);
         let mut nested = HashSet::new();
         cs_nested_types(n, src, &mut nested);
@@ -426,6 +434,9 @@ impl Ex<'_> {
         for ps in kids(n) {
             if ps.kind() == "parameter_list" {
                 cs_params(&mut self.b, &type_id, ps, &skip, src);
+                // D-127: the primary constructor, a node with no body to walk.
+                let cid = self.cs_member(&type_id, &name, &name, &format!("{name}()"), ps);
+                self.cs_shape_code(di, '$', &cid, Some(ps));
             }
         }
 
@@ -480,6 +491,27 @@ impl Ex<'_> {
                     self.cs_calls(m, &pid, &fields, &mtps);
                     continue;
                 }
+                "constructor_declaration" => {
+                    // D-127: an instance or static constructor: a node owned by the type, never
+                    // a call target by name.
+                    let cid = self.cs_member(&type_id, &name, &name, &format!("{name}()"), m);
+                    // A static constructor runs once, never on `new`.
+                    if !cs_static(m, src) {
+                        self.cs_shape_code(di, '$', &cid, m.child_by_field_name("parameters"));
+                    }
+                    if let Some(init) = kids(m).find(|k| k.kind() == "constructor_initializer") {
+                        let which = if kids(init).any(|k| k.kind() == "base") {
+                            "base"
+                        } else {
+                            "this"
+                        };
+                        let code = format!("ctor {which}\u{1}{}", cs_argc(init));
+                        self.b.call_recv(&cid, &name, &code, line(init));
+                    }
+                    let mtps = cs_type_params(m, &tps, src);
+                    self.cs_calls(m, &cid, &fields, &mtps);
+                    continue;
+                }
                 "method_declaration" => {}
                 _ => continue,
             }
@@ -489,6 +521,7 @@ impl Ex<'_> {
             }
             let mid = self.cs_member(&type_id, &name, &mname, &format!("{mname}()"), m);
             self.decls[di].methods.push(mname.clone());
+            self.cs_shape_code(di, '#', &mid, m.child_by_field_name("parameters"));
             let mtps = cs_type_params(m, &tps, src);
             // D-102: `static R M(this X x, ...)` extends X; the `@id/X` code tells the resolver.
             if let Some(x) = cs_this_type(m, &mtps, src) {
@@ -565,6 +598,8 @@ impl Ex<'_> {
                         recv.push(' ');
                         recv.push_str(&prefix);
                     }
+                    // D-127: the argument count, for the constructor pick.
+                    recv.push_str(&format!("\u{1}{}", cs_argc(c)));
                     b.call_recv(caller_id, &tail, &recv, line(c));
                 }
                 return true;
@@ -575,7 +610,13 @@ impl Ex<'_> {
             let mut name = None;
             let mut recv = None;
             match f.kind() {
-                "identifier" => b.call(caller_id, &node_text(f, src), line(c)),
+                // D-127: the argument count, for the overload pick.
+                "identifier" => b.call_recv(
+                    caller_id,
+                    &node_text(f, src),
+                    &format!("\u{1}{}", cs_argc(c)),
+                    line(c),
+                ),
                 "generic_name" => cs_targs(b, caller_id, f, &skip, src),
                 "member_access_expression" => {
                     name = f.child_by_field_name("name");
@@ -607,9 +648,7 @@ impl Ex<'_> {
             let code = cs_recv(recv, c.start_byte(), &mut type_at, src);
             if !code.is_empty() {
                 // D-102: the argument count, for the extension arity check.
-                let argc = c
-                    .child_by_field_name("arguments")
-                    .map_or(0, |a| named(a).filter(|k| k.kind() == "argument").count());
+                let argc = cs_argc(c);
                 b.call_recv(caller_id, &callee, &format!("{code}\u{1}{argc}"), line(c));
             }
             true
@@ -617,6 +656,41 @@ impl Ex<'_> {
         for body in bodies {
             walk_kinds(Some(body), mask, &mut visit);
         }
+    }
+
+    /// D-127: the id of the member `mname` of `tname` with the parameter list `sig`: the first
+    /// signature declared keeps the plain id, each later one (an overload) takes a salted id of
+    /// its own, and a signature declared twice (behind `#if`) is one node.
+    fn cs_overload_id(&mut self, tname: &str, mname: &str, sig: String) -> String {
+        let sigs = self
+            .nth
+            .entry(format!("{}\0{mname}", self.cur_key))
+            .or_default();
+        let n = match sigs.iter().position(|s| *s == sig) {
+            Some(i) => i + 1,
+            None => {
+                sigs.push(sig);
+                sigs.len()
+            }
+        };
+        if n == 1 {
+            return self.b.id(&[tname, mname]);
+        }
+        let plain = self.b.plain_id(&[tname, mname]);
+        self.b.claim(plain, &format!("{tname}\0{mname}\0{n}"))
+    }
+
+    /// D-127: records the argument counts `id` accepts on the type's `CsTypes` entry, as
+    /// ` <tag>id/fewest/most` (`-` for `params`): `#` a method, `$` a constructor.
+    fn cs_shape_code(&mut self, di: usize, tag: char, id: &str, ps: Option<Node<'_>>) {
+        let (low, arity, variadic) = cs_shape(ps, self.src);
+        let max = if variadic {
+            "-".to_string()
+        } else {
+            arity.to_string()
+        };
+        let entry = self.decls[di].entry;
+        self.b.res.cs_types[entry].push_str(&format!(" {tag}{id}/{low}/{max}"));
     }
 
     /// A type member's node and its `contains` edge from the type.
@@ -628,7 +702,19 @@ impl Ex<'_> {
         label: &str,
         m: Node<'_>,
     ) -> String {
-        let mid = self.b.id(&[tname, mname]);
+        let ps = if m.kind() == "parameter_list" {
+            Some(m)
+        } else {
+            m.child_by_field_name("parameters")
+        };
+        let mut sig: String = ps.map_or(String::new(), |p| {
+            let t = node_text(p, self.src);
+            t.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+        });
+        if cs_static(m, self.src) {
+            sig.insert_str(0, "static");
+        }
+        let mid = self.cs_overload_id(tname, mname, sig);
         self.b.add_node(&mid, &format!("{tname}.{label}"), line(m));
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
@@ -1682,8 +1768,20 @@ fn cs_this_type(m: Node<'_>, tps: &HashSet<String>, src: &[u8]) -> Option<String
 /// D-102: the argument counts `x.M(rest)` of the extension method `m` accepts, as (fewest, most;
 /// `-` for `params`): upstream's `min_arity` and `arity - 1`.
 fn cs_ext_shape(m: Node<'_>, src: &[u8]) -> (usize, String) {
-    let Some(ps) = m.child_by_field_name("parameters") else {
-        return (0, "0".to_string());
+    let (required, arity, variadic) = cs_shape(m.child_by_field_name("parameters"), src);
+    let max = if variadic {
+        "-".to_string()
+    } else {
+        arity.saturating_sub(1).to_string()
+    };
+    (required.saturating_sub(1), max)
+}
+
+/// D-127: (required parameters, parameters, has `params`) of the parameter_list `ps`: upstream's
+/// `min_arity`, `arity` and `variadic`.
+fn cs_shape(ps: Option<Node<'_>>, src: &[u8]) -> (usize, usize, bool) {
+    let Some(ps) = ps else {
+        return (0, 0, false);
     };
     let (mut arity, mut required, mut variadic) = (0usize, 0usize, false);
     for p in kids(ps) {
@@ -1698,12 +1796,19 @@ fn cs_ext_shape(m: Node<'_>, src: &[u8]) -> (usize, String) {
             }
         }
     }
-    let max = if variadic {
-        "-".to_string()
-    } else {
-        (arity - 1).to_string()
-    };
-    (required.saturating_sub(1), max)
+    (required, arity, variadic)
+}
+
+/// D-127: whether the declaration `m` has the modifier `static`.
+fn cs_static(m: Node<'_>, src: &[u8]) -> bool {
+    kids(m).any(|k| k.kind() == "modifier" && node_text(k, src) == "static")
+}
+
+/// D-127: the number of arguments of the call or creation `c`.
+fn cs_argc(c: Node<'_>) -> usize {
+    c.child_by_field_name("arguments")
+        .or_else(|| kids(c).find(|k| k.kind() == "argument_list"))
+        .map_or(0, |a| named(a).filter(|k| k.kind() == "argument").count())
 }
 
 /// Go `csParams`: the type of each parameter of the parameter_list `ps`.
@@ -2166,3 +2271,7 @@ mod csharp_preproc_bodies_tests;
 #[cfg(test)]
 #[path = "tests/csharp_ext_methods.rs"]
 mod csharp_ext_methods_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_overloads.rs"]
+mod csharp_overloads_tests;

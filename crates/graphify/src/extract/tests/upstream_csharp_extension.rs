@@ -808,10 +808,10 @@ fn test_no_matching_member_produces_no_edge() {
     assert!(dispatch_pairs(&ext).is_empty());
 }
 
-/// Go keeps one node per method name (overloads share an id), so the interface's `M()` pairs with
-/// the one `A.M()`.
+/// D-127: each overload is a node of its own, so the interface's `M()` has two candidates on `A`
+/// and links to neither.
 #[test]
-fn test_overloaded_implementer_still_links() {
+fn test_overloaded_implementer_is_ambiguous() {
     let ext = run(&[(
         "S.cs",
         concat!(
@@ -819,7 +819,7 @@ fn test_overloaded_implementer_still_links() {
             "public class A : IR { public void M() { } public void M(int x) { } }\n",
         ),
     )]);
-    assert!(has_edge(&ext, "IR.M()", "dispatches_to", "A.M()"));
+    assert!(!has_edge(&ext, "IR.M()", "dispatches_to", "A.M()"));
 }
 
 /// `class Impl : Base` is an `inherits` edge, and a base method may well be the real target, so

@@ -790,9 +790,8 @@ public interface IM{ T Map<S,T>(S s); T Map<T>(object s); }
             ),
         ],
         want: &[
-            // Map<Src, Dst> references Src.
-            "U.A()[Use.cs] -> IM.Map()[Lib.cs] INFERRED 0.85",
-            "U.B()[Use.cs] -> IM.Map()[Lib.cs] INFERRED 0.85",
+            // D-127 leaves the two same-count `Map` overloads unbound (upstream binds the first),
+            // so neither call gets an IM.Map edge.
             "U.B()[Use.cs] -> Src[Lib.cs] INFERRED 0.85",
         ],
     },
