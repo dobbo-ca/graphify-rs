@@ -3416,27 +3416,19 @@ pub(crate) fn resolve_md_target(
 
 /// D-158 (upstream `_match_cited_file_any_form`): the corpus file a wikilink names anywhere in
 /// the vault: a path that ends with the target, with or without a markdown extension. Ties go
-/// to the shallowest path, then the first in byte order. A miss retries without the target's
-/// leading folder (the scan root's own name).
+/// to the shallowest path, then the first in byte order. Upstream's retry without the scan
+/// root's own leading folders (#4559) is left out: the corpus does not carry the root name.
 fn lookup_vault(target: &str, corpus: &Corpus) -> String {
-    let mut t = path::clean(target.trim_start_matches('/'));
-    loop {
-        let sfx = format!("/{t}");
-        let best = corpus
-            .iter()
-            .filter(|f| {
-                let stem = if is_markdown(f) { no_ext(f) } else { f };
-                [*f, stem].iter().any(|c| *c == t || c.ends_with(&sfx))
-            })
-            .min_by_key(|f| (f.matches('/').count(), *f));
-        if let Some(f) = best {
-            return f.to_string();
-        }
-        match t.split_once('/') {
-            Some((_, rest)) => t = rest.to_string(),
-            None => return String::new(),
-        }
-    }
+    let t = path::clean(target.trim_start_matches('/'));
+    let sfx = format!("/{t}");
+    corpus
+        .iter()
+        .filter(|f| {
+            let stem = if is_markdown(f) { no_ext(f) } else { f };
+            [*f, stem].iter().any(|c| *c == t || c.ends_with(&sfx))
+        })
+        .min_by_key(|f| (f.matches('/').count(), *f))
+        .map_or_else(String::new, |f| f.to_string())
 }
 
 /// Go `lookupMD`.

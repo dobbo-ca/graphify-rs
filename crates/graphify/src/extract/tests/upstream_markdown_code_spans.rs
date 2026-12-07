@@ -653,7 +653,7 @@ fn test_wikilink_to_scanned_source_file_yields_only_a_file_edge() {
 }
 
 // D-158 (upstream a93/vault, vault2): a wikilink resolves vault-wide, the shallowest path first
-// then byte order, and retries without the leading scan-root folder
+// then byte order; a path-qualified link whose path is missing links nothing (no scan-root retry)
 #[test]
 fn test_wikilinks_resolve_vault_wide() {
     let r = run(&[
@@ -676,10 +676,7 @@ fn test_wikilinks_resolve_vault_wide() {
         r.refs(&doc("notes/home.md")),
         set(&[doc("notes/sub/Page.md"), doc("notes/other/Other.md")])
     );
-    assert_eq!(
-        r.refs(&doc("sub/home.md")),
-        set(&[doc("wiki/Fox.md"), doc("a/Dup.md")])
-    );
+    assert_eq!(r.refs(&doc("sub/home.md")), set(&[doc("a/Dup.md")]));
 }
 
 // nogrammar test (ihc.17): needs resolve
