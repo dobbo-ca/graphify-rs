@@ -1249,15 +1249,38 @@ fn cs_scope_of<'f>(
         .filter(|h| s.declared(h))
         .collect();
     for d in s.binds.values_mut().flatten() {
+        // `x.P` with a typed `x` is kept: it is read through the type of `x` below.
         if d.typ
             .strip_prefix('@')
-            .is_some_and(|p| heads.contains(cut_before(p, ".")))
+            .is_some_and(|p| heads.contains(cut_before(p, ".")) && p.matches('.').count() != 1)
         {
             d.typ.clear();
         }
     }
     for bs in s.binds.values_mut() {
         bs.sort_by_key(|d| d.lo);
+    }
+    // D-142: `var a = x.P;` with `x` a typed value is read as `x`'s type and its member `P`.
+    let mut typed: Vec<(String, usize, String)> = Vec::new();
+    for (k, bs) in &s.binds {
+        for (i, d) in bs.iter().enumerate() {
+            let Some((h, m)) = d.typ.strip_prefix('@').and_then(|p| p.split_once('.')) else {
+                continue;
+            };
+            if !heads.contains(h) || m.contains('.') {
+                continue;
+            }
+            let t = s.type_at(h, d.lo);
+            let t = if t.is_empty() || t.starts_with('@') || t.contains(' ') {
+                String::new()
+            } else {
+                format!("{t} {m}")
+            };
+            typed.push((k.clone(), i, t));
+        }
+    }
+    for (k, i, t) in typed {
+        s.binds.get_mut(&k).unwrap()[i].typ = t;
     }
     s
 }

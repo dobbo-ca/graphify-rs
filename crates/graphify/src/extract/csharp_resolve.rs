@@ -649,10 +649,7 @@ impl CsIndex<'_> {
             segs = aliased.split('.').collect();
             roots.push(String::new());
         } else {
-            t = self.resolve(head, enc, true);
-            if t == "^" {
-                return none;
-            }
+            t = self.resolve(head, enc, false);
             let mut ns = text(&self.ns, enc);
             loop {
                 roots.push(ns.to_string());
@@ -660,6 +657,17 @@ impl CsIndex<'_> {
                     break;
                 }
                 ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+            }
+            // A type the caller cannot see only stands in when no namespace answers the head.
+            if t.is_empty()
+                && !roots
+                    .iter()
+                    .any(|r| self.namespaces.contains(&join(r, head)))
+            {
+                t = self.resolve(head, enc, true);
+            }
+            if t == "^" {
+                return none;
             }
         }
         let mut i = 1;

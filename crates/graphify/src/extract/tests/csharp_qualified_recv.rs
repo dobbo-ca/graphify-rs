@@ -266,3 +266,38 @@ fn test_new_is_not_suppressed_by_a_references_edge() {
         "{got:?}"
     );
 }
+
+#[test]
+fn test_invisible_type_named_like_the_head_does_not_hide_the_namespace() {
+    let audio = mixer("Acme.Systems.Audio");
+    let other = "namespace Other\n{\n    public class Audio { }\n}\n";
+    for (body, want) in [
+        (
+            "Audio.Mixer.Reset();",
+            "Mixer.Reset()[Audio.cs] EXTRACTED 1",
+        ),
+        (
+            "Audio.Mixer.Instance.Play();",
+            "Mixer.Play()[Audio.cs] INFERRED 0.85",
+        ),
+    ] {
+        let c = net(body);
+        let got = run_targets(&[("Audio.cs", &audio), ("Other.cs", other), ("Caller.cs", &c)]);
+        assert_eq!(got, [want], "{body}");
+    }
+}
+
+#[test]
+fn test_local_initialised_from_a_member_of_a_typed_value_binds() {
+    let model = "namespace M\n{\n    public class Look { public void Animate() { } }\n    public class Agent { public Look Look2 { get; set; } }\n}\n";
+    for (members, params, body) in [
+        ("", "Agent p", "var a = p.Look2; a.Animate();"),
+        ("Agent p;", "", "var a = p.Look2; a?.Animate();"),
+    ] {
+        let c = format!(
+            "using M;\nnamespace U\n{{\n    public class Caller\n    {{\n        {members}\n        public void Run({params})\n        {{\n            {body}\n        }}\n    }}\n}}\n"
+        );
+        let got = run_targets(&[("Model.cs", model), ("Caller.cs", &c)]);
+        assert_eq!(got, ["Look.Animate()[Model.cs] INFERRED 0.85"], "{body}");
+    }
+}
