@@ -468,6 +468,12 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ".tf" | ".tfvars" | ".hcl" => super::terraform::extract_terraform(rel, src),
         ".json" => super::json::extract_json(rel, src),
+        // D-173: a package manifest (`manifest.rs`), never YAML keys (upstream routes it first).
+        ".yaml" | ".yml"
+            if matches!(gostd::filepath::base(rel).as_str(), "apm.yml" | "apm.yaml") =>
+        {
+            Some(Result::default())
+        }
         ".yaml" | ".yml" => super::yaml::extract_yaml(rel, src),
         ".py" => super::python::extract_python(rel, src),
         ".rs" => super::rust::extract_rust(rel, src),

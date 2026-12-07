@@ -62,3 +62,14 @@ fn alias_is_a_distinct_entry_and_exclusion_keeps_the_target() {
     must_write(&d.join(".graphifyignore"), "link.py\n");
     assert_eq!(collect_files(d.path()).expect("collect"), ["b.py"]);
 }
+
+#[test]
+fn apm_manifests_are_collected() {
+    let d = TempDir::new();
+    must_write(&d.join("apm.yml"), "name: a\n");
+    must_write(&d.join("sub/apm.yaml"), "name: b\n");
+    assert_eq!(
+        collect_manifests(d.path()).expect("manifests"),
+        ["apm.yml", "sub/apm.yaml"]
+    );
+}

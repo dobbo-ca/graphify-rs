@@ -305,3 +305,16 @@ fn merge_key_sequence_earlier_map_wins() {
         .expect("web common");
     assert_eq!(n.source_location, "L2");
 }
+
+/// Upstream routes `apm.yml`/`apm.yaml` to the package-manifest extractor before suffix dispatch
+/// (extract.py:12534), so they never get YAML key nodes.
+#[test]
+fn apm_manifests_get_no_yaml_nodes() {
+    for rel in ["apm.yml", "apm.yaml", "pkg/apm.yml"] {
+        let res = run(rel, "name: p\nversion: 1.0.0\ndependencies:\n  - a\n");
+        assert!(
+            res.nodes.is_empty() && res.edges.is_empty(),
+            "{rel}: {res:?}"
+        );
+    }
+}
