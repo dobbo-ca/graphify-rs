@@ -1304,13 +1304,20 @@ impl Cpp {
         let Some(body) = spec.child_by_field_name("body") else {
             return;
         };
-        for i in 0..body.named_child_count() {
-            let Some(f) = body.named_child(i) else {
-                continue;
-            };
-            if f.kind() != "field_declaration" {
-                continue;
+        // The members, also those inside a preprocessor block of the body (as cpp_members reads).
+        let mut decls = Vec::new();
+        let mut stack = vec![body];
+        while let Some(b) = stack.pop() {
+            for i in 0..b.named_child_count() {
+                let Some(f) = b.named_child(i) else { continue };
+                if f.kind() == "field_declaration" {
+                    decls.push(f);
+                } else if f.kind().starts_with("preproc_") {
+                    stack.push(f);
+                }
             }
+        }
+        for f in decls {
             for j in 0..f.child_count() {
                 let Some(d) = f.child(j) else { continue };
                 if f.field_name_for_child(j) != Some("declarator") || cpp_is_method_decl(Some(d)) {

@@ -351,4 +351,10 @@ fn inherited_field_fails_closed() {
         "struct First { void Work(); };\nstruct Second { void Work(); };\nstruct Base { First actions; };\nstruct Derived : Base {\n  union { Second actions; int k; };\n};\nvoid Run(Derived& x) { x.actions.Work(); }\n",
     )]);
     assert!(e.is_empty(), "{e:?}");
+    // also when the member sits in a preprocessor block of the anonymous union
+    let e = edges(&[(
+        "a.cpp",
+        "struct First { void Work(); };\nstruct Second { void Work(); };\nstruct Base { First actions; };\nstruct Derived : Base {\n  union {\n#ifdef X\n    Second actions;\n#endif\n    int k;\n  };\n};\nvoid Run(Derived& x) { x.actions.Work(); }\n",
+    )]);
+    assert!(e.is_empty(), "{e:?}");
 }
