@@ -39,7 +39,7 @@ fn ignored(root: &Path, rel: &str, is_dir: bool) -> bool {
 /// `test_classify_skill` (#1901), `test_classify_unknown_returns_none`.
 #[test]
 fn classify_by_extension() {
-    for ext in [".py", ".ts", ".md", ".skill"] {
+    for ext in [".py", ".ts", ".md", ".skill", ".yaml", ".yml"] {
         assert!(SUPPORTED_EXTENSIONS.contains(&ext), "{ext} is supported");
     }
     assert!(!SUPPORTED_EXTENSIONS.contains(&".zip"), ".zip is not");
@@ -253,7 +253,7 @@ fn detect_skips_storybook_static_dir() {
     assert!(got.contains("Button.tsx"), "{got:?}");
 }
 
-/// `test_detect_allows_github_dir` (#873): `.github` is walked, but Go has no YAML extractor.
+/// `test_detect_allows_github_dir` (#873): `.github` is walked and its workflow YAML is collected (D-173).
 #[test]
 fn detect_allows_github_dir() {
     let t = TempDir::new();
@@ -263,8 +263,8 @@ fn detect_allows_github_dir() {
     );
     must_write(&t.join("main.py"), "def run(): pass");
     let got = collected(t.path());
-    // pins Go v0.12.0 (ci.yml not collected: .yml is not a supported extension); upstream 0.9.107 emits .github/workflows/ci.yml -> P3 (B27)
-    assert!(!any_has(&got, ".github"), "{got:?}");
+    assert!(got.contains(".github/workflows/ci.yml"), "{got:?}");
+    assert!(got.contains("main.py"), "{got:?}");
 }
 
 /// `test_detect_skips_next_cache` (#873).

@@ -141,6 +141,8 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".tf",
     ".tfvars",
     ".json",
+    ".yaml",
+    ".yml",
     ".hcl",
     ".py",
     ".rs",

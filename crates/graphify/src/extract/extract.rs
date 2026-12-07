@@ -468,6 +468,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ".tf" | ".tfvars" | ".hcl" => super::terraform::extract_terraform(rel, src),
         ".json" => super::json::extract_json(rel, src),
+        ".yaml" | ".yml" => super::yaml::extract_yaml(rel, src),
         ".py" => super::python::extract_python(rel, src),
         ".rs" => super::rust::extract_rust(rel, src),
         ".h" if is_cpp_header(src) => super::cpp::extract_cpp(rel, src),

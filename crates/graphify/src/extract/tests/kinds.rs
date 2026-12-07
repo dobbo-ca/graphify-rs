@@ -50,6 +50,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("scala", include_str!("../scala.rs")),
     ("terraform", include_str!("../terraform.rs")),
     ("verilog", include_str!("../verilog.rs")),
+    ("yaml", include_str!("../yaml.rs")),
     ("zig", include_str!("../zig.rs")),
 ];
 

@@ -43,6 +43,7 @@ mod rust;
 mod scala;
 mod terraform;
 mod verilog;
+mod yaml;
 mod zig;
 
 pub use cargo::introspect_cargo;
