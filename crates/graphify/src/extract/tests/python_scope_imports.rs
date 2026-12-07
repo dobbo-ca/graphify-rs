@@ -290,3 +290,121 @@ fn test_py_parameterized_base_inherits() {
         "{calls:?}"
     );
 }
+
+// #5229: a dotted external module is not a local file that shares its last segment.
+#[test]
+fn test_py_external_dotted_from_import_does_not_bind_last_segment_file() {
+    for (decl, callee, file) in [
+        ("from os.path import join", "join", "util/path.py"),
+        (
+            "from celery.utils.log import get_logger",
+            "get_logger",
+            "app/log.py",
+        ),
+    ] {
+        let main = format!("{decl}\n\ndef g():\n    return {callee}()\n");
+        let def = format!("def {callee}(): pass\n");
+        let got = call_edges(&[("main.py", &main), (file, &def)]);
+        assert!(got.is_empty(), "{decl}: {got:?}");
+    }
+}
+
+// An internal from-import still binds to its declared module, not to a same-named decoy.
+#[test]
+fn test_py_internal_import_still_resolves_to_its_declared_module() {
+    for alias in ["text", "render"] {
+        let main = format!(
+            "from tools.convert import text as {alias}\ndef check():\n    return {alias}()\n"
+        );
+        let decoy = format!("def {alias}(): pass\n");
+        let got = call_edges(&[
+            ("app/migrate.py", &main),
+            ("tools/convert.py", "def text(): pass\n"),
+            ("other.py", &decoy),
+        ]);
+        assert_eq!(got, ["check() -> tools/convert.py:text()"], "{alias}");
+    }
+}
+
+#[test]
+fn test_py_internal_import_in_classmethod_is_preserved() {
+    let got = call_edges(&[
+        (
+            "app/migrate.py",
+            concat!(
+                "from tools.convert import text as render\n",
+                "class Runner:\n",
+                "    @classmethod\n",
+                "    def check(cls):\n",
+                "        return render()\n"
+            ),
+        ),
+        ("tools/convert.py", "def text(): pass\n"),
+    ]);
+    assert_eq!(got, ["Runner.check() -> tools/convert.py:text()"]);
+}
+
+#[test]
+fn test_py_function_local_import_shadows_module_alias() {
+    let got = call_edges(&[
+        (
+            "app/migrate.py",
+            concat!(
+                "from original import text as render\n",
+                "def check():\n",
+                "    from replacement import text as render\n",
+                "    return render()\n"
+            ),
+        ),
+        ("original.py", "def text(): pass\n"),
+        ("replacement.py", "def text(): pass\n"),
+    ]);
+    assert_eq!(got, ["check() -> replacement.py:text()"]);
+}
+
+// #5253: a package on the sys.path directory binds through its __init__.py.
+#[test]
+fn test_py_sys_path_package_import_binds_member_call() {
+    let got = call_edges(&[
+        ("bin/helpers/__init__.py", "def f():\n    return 1\n"),
+        (
+            "scripts/c.py",
+            concat!(
+                "import sys\n",
+                "sys.path.insert(0, '../bin')\n",
+                "import helpers as h\n",
+                "\n",
+                "def other():\n",
+                "    return h.f()\n"
+            ),
+        ),
+    ]);
+    assert_eq!(got, ["other() -> bin/helpers/__init__.py:f()"]);
+}
+
+// #5318: a parameterized base imported from another file keeps its inherited calls.
+#[test]
+fn test_py_parameterized_base_cross_file() {
+    let got = call_edges(&[
+        (
+            "base.py",
+            concat!(
+                "from typing import Generic, TypeVar\n",
+                "T = TypeVar('T')\n",
+                "class Base(Generic[T]):\n",
+                "    def m(self):\n",
+                "        return 1\n"
+            ),
+        ),
+        (
+            "use.py",
+            concat!(
+                "from .base import Base\n",
+                "class C(Base[int]):\n",
+                "    def run(self):\n",
+                "        return self.m()\n"
+            ),
+        ),
+    ]);
+    assert_eq!(got, ["C.run() -> base.py:Base.m()"]);
+}

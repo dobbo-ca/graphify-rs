@@ -1913,7 +1913,9 @@ impl Binder<'_, '_> {
                                 let f = text(id_file, id);
                                 text(owner, id).is_empty()
                                     && path::ext(f) == ".py"
-                                    && stem_name(f) == spec
+                                    && (stem_name(f) == spec
+                                        || stem_name(f) == "__init__"
+                                            && path::base(&path::dir(f)) == spec)
                             });
                         }
                     } else if self.py.symbol(&r.file, spec, name, &mut py_mod).is_empty() {
@@ -1963,6 +1965,9 @@ impl Binder<'_, '_> {
                                     && (stem_name(f) == stem
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == stem)
+                                    // D-101: a dotted module names its whole path, not its last
+                                    // segment (`os.path` is no `util/path.py`).
+                                    && (cm.ends_with(':') || py_file_is_module(f, spec))
                             });
                         }
                         if tgt.is_empty() {
@@ -3625,6 +3630,13 @@ fn resolve_import_guided(
             if langfamily::cross(&r.file, text(id_file, &found[0])) {
                 continue;
             }
+            // D-101: a dotted module names its whole path, not its last segment.
+            if a.spec.contains('.')
+                && !a.spec.starts_with('.')
+                && !py_file_is_module(text(id_file, &found[0]), &a.spec)
+            {
+                continue;
+            }
             resolved.insert((c.caller_id.clone(), c.callee.clone(), c.loc));
             out.push(Edge {
                 source: c.caller_id,
@@ -3639,6 +3651,15 @@ fn resolve_import_guided(
         }
     }
     (out, resolved)
+}
+
+/// `file` is the module `spec` names, by the whole dotted path: `a/b/c.py` or `a/b/c/__init__.py`
+/// for `a.b.c`, under any root.
+fn py_file_is_module(file: &str, spec: &str) -> bool {
+    let m = file.strip_suffix(".py").unwrap_or(file);
+    let m = m.strip_suffix("/__init__").unwrap_or(m);
+    let sp = spec.replace('.', "/");
+    m == sp || m.ends_with(&format!("/{sp}"))
 }
 
 /// Go `isLocalSource`: a Terraform module source that is a local path.
