@@ -678,23 +678,28 @@ pub fn resolve_parts(
             // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
             // path starts in; a crate outside the corpus makes it a stub. A scan with no
             // manifest knows no crate and keeps the binding by name.
+            // graphify-rs-02k (B05): a name with no use root defaults to the crate of its file.
             if tgt.is_empty()
                 && !stub_only
-                && !t.qual.is_empty()
                 && t.file.ends_with(".rs")
                 && rs_crates.known()
+                && (!t.qual.is_empty() || !rs_crates.of(&t.file).is_empty())
             {
-                let dirs = rs_crates.reach(&t.file, &t.qual, &corpus);
+                let root = if t.qual.is_empty() { "crate" } else { &t.qual };
+                let dirs = rs_crates.reach(&t.file, root, &corpus);
                 let all = cands(ids(&global, &name), &name);
                 let here = keep(&all, |id| dirs.contains(&rs_crates.of(text(&id_file, id))));
                 // A crate that only re-exports the name holds no definition of it.
-                let named = dirs
+                let from: Vec<&String> = dirs
                     .iter()
-                    .any(|d| rs_crates.imported.contains(&(d.clone(), name.clone())));
+                    .filter_map(|d| rs_crates.imported.get(&(d.clone(), name.clone())))
+                    .flatten()
+                    .collect();
+                let via = keep(&all, |id| from.contains(&&rs_crates.of(text(&id_file, id))));
                 tgt = if !here.is_empty() {
                     disambiguate(&here, &t.file, &id_file, &imported)
-                } else if named {
-                    disambiguate(&all, &t.file, &id_file, &imported)
+                } else if !via.is_empty() {
+                    disambiguate(&via, &t.file, &id_file, &imported)
                 } else {
                     String::new()
                 };
@@ -708,6 +713,7 @@ pub fn resolve_parts(
                     &imported,
                 );
             }
+            let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
                 || langfamily::cross(&t.file, text(&id_file, &tgt))
@@ -748,18 +754,29 @@ pub fn resolve_parts(
                         ..Node::default()
                     });
                 }
-            } else if t.relation == "inherits" {
-                supers
-                    .entry(t.from_id.clone())
-                    .or_default()
-                    .push(tgt.clone());
-            } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
-                php_traits
-                    .entry(t.from_id.clone())
-                    .or_default()
-                    .push(tgt.clone());
+            } else {
+                bound = true;
+                if t.relation == "inherits" {
+                    supers
+                        .entry(t.from_id.clone())
+                        .or_default()
+                        .push(tgt.clone());
+                } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
+                    php_traits
+                        .entry(t.from_id.clone())
+                        .or_default()
+                        .push(tgt.clone());
+                }
             }
-            let confidence = if js || is_ref || jvm_id.is_some() {
+            // graphify-rs-02k (B05): a Rust name bound with no `use` of this crate or of a corpus
+            // package behind it is a guess.
+            let by_name = bound
+                && t.file.ends_with(".rs")
+                && text(&id_file, &tgt) != t.file
+                && (t.qual.is_empty() || rs_crates.reach(&t.file, &t.qual, &corpus).is_empty());
+            let confidence = if by_name {
+                Confidence::INFERRED
+            } else if js || is_ref || jvm_id.is_some() {
                 Confidence::EXTRACTED
             } else {
                 Confidence::INFERRED
@@ -1398,8 +1415,9 @@ struct RsCrates {
     names: HashMap<String, Vec<String>>,
     /// A free function's id to the inline modules around it (`b::c`).
     mods: HashMap<String, String>,
-    /// (manifest directory, name): a name that a file of the crate takes from another package.
-    imported: HashSet<(String, String)>,
+    /// (manifest directory, name) to the directories of the packages a bare `pub use` of the
+    /// crate takes the name from.
+    imported: HashMap<(String, String), Vec<String>>,
 }
 
 impl RsCrates {
@@ -1453,17 +1471,31 @@ impl RsCrates {
             }
             // A name that the crate takes from another package of the corpus may be a re-export.
             let at = me.of(&r.file);
-            for im in &r.imps {
+            for im in r.imps.iter().filter(|im| im.export) {
                 let root = im.spec.split("::").next().unwrap_or("");
-                if me
+                let from: Vec<String> = me
                     .names
                     .get(root)
-                    .is_some_and(|ds| ds.iter().any(|d| *d != at))
-                {
-                    for n in &im.names {
-                        let leaf = n.rsplit("::").next().unwrap_or(n);
-                        me.imported.insert((at.clone(), leaf.to_string()));
-                    }
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter(|d| **d != at)
+                    .cloned()
+                    .collect();
+                if from.is_empty() {
+                    continue;
+                }
+                for n in &im.names {
+                    let leaf = n.rsplit("::").next().unwrap_or(n);
+                    let e = me
+                        .imported
+                        .entry((at.clone(), leaf.to_string()))
+                        .or_default();
+                    e.extend(
+                        from.iter()
+                            .filter(|d| !e.contains(d))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
                 }
             }
         }
