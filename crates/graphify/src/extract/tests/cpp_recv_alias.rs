@@ -261,6 +261,16 @@ fn member_and_local_aliases_bind_nothing() {
 }
 
 #[test]
+fn scoped_alias_poisons_a_namespace_alias_of_the_same_name() {
+    let e = edges(&[(
+        "a.cpp",
+        "struct Worker { void Work(); };\nstruct Other { void Work(); };\nusing A = Worker;\nvoid f() {\n    using A = Other;\n    A x;\n    x.Work();\n}\nstruct Bar {\n    using A = Other;\n    A self;\n    void Run() { self.Work(); }\n};\n",
+    )]);
+    assert!(!has(&e, "f()", "Worker.Work()"), "{e:?}");
+    assert!(!has(&e, "Bar.Run()", "Worker.Work()"), "{e:?}");
+}
+
+#[test]
 fn qualified_base_binds_inherited_method() {
     let e = edges(&[
         (

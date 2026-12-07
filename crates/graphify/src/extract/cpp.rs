@@ -413,19 +413,23 @@ impl Cpp {
             if !alias && n.kind() != "type_definition" {
                 return true;
             }
+            // A member, local or in-template alias is scoped: record it with no target, so a
+            // namespace-scope alias of the same name is poisoned (two targets bind nothing).
+            let mut scoped = false;
             let mut up = n.parent();
             while let Some(p) = up {
                 if matches!(
                     p.kind(),
                     "field_declaration_list" | "function_definition" | "compound_statement"
                 ) {
-                    return false;
+                    scoped = true;
+                    break;
                 }
                 up = p.parent();
             }
-            let templ = n
-                .parent()
-                .is_some_and(|p| p.kind() == "template_declaration");
+            let templ = scoped
+                || n.parent()
+                    .is_some_and(|p| p.kind() == "template_declaration");
             let mut t = n.child_by_field_name("type");
             if let Some(d) = t.filter(|d| d.kind() == "type_descriptor") {
                 t = d.child_by_field_name("type");
