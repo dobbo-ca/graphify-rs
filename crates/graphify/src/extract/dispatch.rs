@@ -3,7 +3,7 @@
 //! [`resolve_c_sharp_dispatch`] is shared API (graphify-rs-ihc.18): its signature is proposed
 //! here, Go-shaped; the resolve owner may change it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::resolve::contains;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
