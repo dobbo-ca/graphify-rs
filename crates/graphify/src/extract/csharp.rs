@@ -588,7 +588,7 @@ impl Ex<'_> {
             .expect("kinds::register_kinds not called before extract_csharp");
         let b = &mut self.b;
         let cs_nested = &self.nested;
-        let mut scope: Option<CsScope> = None;
+        let scope: std::cell::OnceCell<CsScope> = std::cell::OnceCell::new();
         let mut visit = |c: Node<'_>| {
             if c.kind() == "object_creation_expression" {
                 let (tail, _, prefix) = cs_read_type_name(c.child_by_field_name("type"), src);
@@ -642,10 +642,15 @@ impl Ex<'_> {
             }
             let mut type_at = |n: &str, at: u32| -> String {
                 scope
-                    .get_or_insert_with(|| cs_scope_of(fn_node, fields, tps, src))
+                    .get_or_init(|| cs_scope_of(fn_node, fields, tps, src))
                     .type_at(n, at)
             };
-            let code = cs_recv(recv, c.start_byte(), &mut type_at, src);
+            let mut declared = |n: &str| {
+                scope
+                    .get_or_init(|| cs_scope_of(fn_node, fields, tps, src))
+                    .declared(n)
+            };
+            let code = cs_recv(recv, c.start_byte(), &mut type_at, &mut declared, src);
             if !code.is_empty() {
                 // D-102: the argument count, for the extension arity check.
                 let argc = cs_argc(c);
@@ -891,6 +896,7 @@ fn cs_recv(
     recv: Node<'_>,
     at: u32,
     type_at: &mut dyn FnMut(&str, u32) -> String,
+    declared: &mut dyn FnMut(&str) -> bool,
     src: &[u8],
 ) -> String {
     match recv.kind() {
@@ -917,6 +923,12 @@ fn cs_recv(
                     }
                 }
                 _ => {}
+            }
+            // D-142: `T.P`, `N.T` or `N.M.T.P`: a type path for the index to read.
+            if let Some(segs) = cs_path(recv, src)
+                && !declared(&segs[0])
+            {
+                return format!("@{}", segs.join("."));
             }
         }
         "element_access_expression" => {
@@ -952,6 +964,22 @@ fn cs_recv(
         _ => {}
     }
     String::new()
+}
+
+/// D-142: the identifiers of `a.b.c`; `None` for anything else.
+fn cs_path(n: Node<'_>, src: &[u8]) -> Option<Vec<String>> {
+    if n.kind() == "identifier" {
+        return Some(vec![node_text(n, src).into_owned()]);
+    }
+    if n.kind() != "member_access_expression" {
+        return None;
+    }
+    let f = n
+        .child_by_field_name("name")
+        .filter(|f| f.kind() == "identifier")?;
+    let mut segs = cs_path(n.child_by_field_name("expression")?, src)?;
+    segs.push(node_text(f, src).into_owned());
+    Some(segs)
 }
 
 /// Go `csNamed`: the receiver code of a name: a Pascal-case one names a type in source unless
@@ -996,6 +1024,13 @@ struct CsScope<'f> {
 }
 
 impl CsScope<'_> {
+    /// D-142: whether `name` is a local, parameter or field: a value, never a namespace or type.
+    fn declared(&self, name: &str) -> bool {
+        self.binds.contains_key(name)
+            || self.poison.contains(name)
+            || self.fields.contains_key(name)
+    }
+
     /// Go `typeAt`: the type of `name` at byte `at`: the innermost declaration covering it, else
     /// the field. A tie or an untyped declaration gives "".
     fn type_at(&self, name: &str, at: u32) -> String {
@@ -1135,6 +1170,10 @@ fn cs_scope_of<'f>(
                                 typ = cs_recv_type(g.child_by_field_name("type"), src);
                             } else if g.kind() == "invocation_expression" {
                                 break;
+                            } else if let Some(segs) = cs_path(g, src).filter(|v| v.len() > 1) {
+                                // D-142: `var m = T.P;` is typed by the path, once its head is
+                                // known not to be a value.
+                                typ = format!("@{}", segs.join("."));
                             }
                         }
                         bind(&mut s, &cs_decl_name(d, src), &typ, scope, &elem);
@@ -1200,8 +1239,48 @@ fn cs_scope_of<'f>(
     for k in &s.poison {
         s.binds.remove(k);
     }
+    // D-142: a path-typed local whose head names a value is untyped.
+    let heads: HashSet<String> = s
+        .binds
+        .values()
+        .flatten()
+        .filter_map(|d| d.typ.strip_prefix('@'))
+        .map(|p| cut_before(p, ".").to_string())
+        .filter(|h| s.declared(h))
+        .collect();
+    for d in s.binds.values_mut().flatten() {
+        // `x.P` with a typed `x` is kept: it is read through the type of `x` below.
+        if d.typ
+            .strip_prefix('@')
+            .is_some_and(|p| heads.contains(cut_before(p, ".")) && p.matches('.').count() != 1)
+        {
+            d.typ.clear();
+        }
+    }
     for bs in s.binds.values_mut() {
         bs.sort_by_key(|d| d.lo);
+    }
+    // D-142: `var a = x.P;` with `x` a typed value is read as `x`'s type and its member `P`.
+    let mut typed: Vec<(String, usize, String)> = Vec::new();
+    for (k, bs) in &s.binds {
+        for (i, d) in bs.iter().enumerate() {
+            let Some((h, m)) = d.typ.strip_prefix('@').and_then(|p| p.split_once('.')) else {
+                continue;
+            };
+            if !heads.contains(h) || m.contains('.') {
+                continue;
+            }
+            let t = s.type_at(h, d.lo);
+            let t = if t.is_empty() || t.starts_with('@') || t.contains(' ') {
+                String::new()
+            } else {
+                format!("{t} {m}")
+            };
+            typed.push((k.clone(), i, t));
+        }
+    }
+    for (k, i, t) in typed {
+        s.binds.get_mut(&k).unwrap()[i].typ = t;
     }
     s
 }
@@ -2280,3 +2359,7 @@ mod csharp_ext_methods_tests;
 #[cfg(test)]
 #[path = "tests/csharp_overloads.rs"]
 mod csharp_overloads_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_qualified_recv.rs"]
+mod csharp_qualified_recv_tests;

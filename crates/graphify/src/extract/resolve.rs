@@ -762,7 +762,6 @@ pub fn resolve_parts(
 
     let cs = new_cs_index(
         results,
-        &inherit,
         &owner,
         &local,
         &id_file,
