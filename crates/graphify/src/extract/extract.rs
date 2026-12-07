@@ -481,8 +481,9 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// Go `cppHeaderMarkers`: tokens no plain C header contains.
-const CPP_HEADER_MARKERS: [&[u8]; 7] = [
+/// Go `cppHeaderMarkers`: tokens no plain C header contains. `extern "C"` is D-140 (upstream
+/// 0.9.126): the C grammar rejects the linkage block, so the header would extract no symbol.
+const CPP_HEADER_MARKERS: [&[u8]; 8] = [
     b"class ",
     b"namespace ",
     b"template",
@@ -490,6 +491,7 @@ const CPP_HEADER_MARKERS: [&[u8]; 7] = [
     b"public:",
     b"private:",
     b"protected:",
+    b"extern \"C\"",
 ];
 
 /// Go `isCppHeader`: a `.h` whose first 256 KiB hold a C++ token.
