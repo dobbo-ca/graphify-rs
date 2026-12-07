@@ -168,12 +168,15 @@ fn test_check_shrink() {
     assert!(r.is_ok(), "deletion shrink: {r:?}, want nil");
 
     // Upstream #5245: a skipped source that never produced a node (pkg/never.go) holds nothing
-    // to lose, so it does not arm the guard against a loss from a deleted file.
+    // to lose, even while it is still on disk, so it does not arm the guard against a loss
+    // from a deleted file.
+    let never_root = TempDir::new();
+    never_root.write("pkg/never.go", b"x");
     let r = check(
         &seed(&mut dirs, &[&n_a, &n_b]),
         &graph_with(&[&n_a]),
         &["pkg/never.go"],
-        &root,
+        &never_root,
         false,
     );
     assert!(r.is_ok(), "skipped source without nodes: {r:?}, want nil");
