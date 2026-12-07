@@ -29,6 +29,8 @@ mod upstream_ignore_file_encoding;
 mod upstream_msbuild_dir_evidence;
 #[cfg(unix)]
 mod upstream_non_regular_files;
+#[cfg(unix)]
+mod upstream_symlinked_root;
 mod walk;
 
 /// The walk's worker count (Go: `min(GOMAXPROCS, walkers)`, walkers = 4).
