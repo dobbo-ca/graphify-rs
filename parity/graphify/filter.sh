@@ -35,6 +35,10 @@ done
 f=upstream/worked/rsl-siege-manager/README.md
 if [ -f "$root/$f" ]; then echo "D-158: remove $root/$f"; rm -f "$root/$f"; fi
 
+# 2d. D-159: upstream tests/fixtures/sample.json holds dependency blocks (react, axios, typescript)
+f=tests/fixtures/sample.json
+if [ -f "$root/upstream/$f" ]; then echo "D-159: remove $root/upstream/$f"; rm -f "$root/upstream/$f"; fi
+
 # 3. group filter
 listed() { grep -v '^#' "$cfg/groups.txt" | grep -qx "$1"; }
 while read -r ext grp; do
