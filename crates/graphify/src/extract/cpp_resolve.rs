@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
-use crate::model::Loc;
+use crate::model::{Edge, Loc, Node, Relation};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
 /// parameter) and the lines it is visible in.
@@ -66,7 +66,16 @@ pub(crate) struct CppTypes {
     statics: HashSet<(String, String, String)>,
     /// A file to itself and the files it includes, however far.
     closure: HashMap<String, Vec<String>>,
+    /// `(class, member)` for each member node a class has: inline, declared or out of line.
+    members: HashSet<(String, String)>,
+    /// Out-of-line definitions that fold into their in-class declaration, as `(definition id,
+    /// declaration id, definition file)`: see `prove_folds`.
+    folds: Vec<(String, String, String)>,
 }
+
+/// `(file, id, class, name, sig)` of a method declaration, or `(file, id, qualifier, name, sig)`
+/// of an out-of-line definition of a class another file declares (the `Y` facts).
+type Fact<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 
 /// What a C++ definition is for a bare call.
 #[derive(PartialEq, Eq)]
@@ -140,6 +149,7 @@ fn line_of(loc: Loc) -> u32 {
 impl CppTypes {
     pub(crate) fn new(results: &[Result]) -> CppTypes {
         let mut x = CppTypes::default();
+        let (mut decls, mut defs): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
         for (file, e) in results
             .iter()
             .flat_map(|r| r.cpp_types.iter().map(move |e| (&r.file, e)))
@@ -238,6 +248,12 @@ impl CppTypes {
                         .entry(alias.to_string())
                         .or_insert_with(|| target.to_string());
                 }
+                ["Y", "d", id, class, name, sig] => {
+                    decls.push((file.as_str(), id, class, name, sig))
+                }
+                ["Y", "f", id, chain, name, sig] => {
+                    defs.push((file.as_str(), id, chain, name, sig))
+                }
                 ["X", id, line, recv] => {
                     if let Ok(line) = line.parse() {
                         x.untyped.insert((id.to_string(), line, recv.to_string()));
@@ -247,7 +263,119 @@ impl CppTypes {
             }
         }
         x.closure = include_closure(results);
+        if !x.class_of.is_empty() {
+            for n in results.iter().flat_map(|r| &r.nodes) {
+                if let Some(c) = x.class_of.get(&n.id)
+                    && let Some(m) = n
+                        .label
+                        .strip_prefix(c.as_str())
+                        .and_then(|l| l.strip_prefix('.'))
+                        .and_then(|l| l.strip_suffix("()"))
+                    && !c.is_empty()
+                {
+                    x.members.insert((c.clone(), m.to_string()));
+                }
+            }
+        }
+        x.folds = x.prove_folds(&decls, &defs);
         x
+    }
+
+    /// B12: the out-of-line definitions that are the one definition of the one declaration of a
+    /// zero-argument member. Upstream proves only these, and so does this: the definition is
+    /// written `ns::Class::name` with `ns` a namespace of the corpus, only one file defines
+    /// `Class` and it declares the member once (no overload), the signatures (return type,
+    /// cv/ref, `noexcept`) are equal, no other definition has the same qualifier and name, and
+    /// the definition's file includes the declaration's.
+    fn prove_folds(&self, decls: &[Fact], defs: &[Fact]) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for &(file, id, chain, name, sig) in defs {
+            let parts: Vec<&str> = chain.split("::").collect();
+            let Some((&class, outer)) = parts.split_last() else {
+                continue;
+            };
+            let mut hit = decls.iter().filter(|c| c.2 == class && c.3 == name);
+            let (Some(&(dfile, did, _, _, dsig)), None) = (hit.next(), hit.next()) else {
+                continue;
+            };
+            let proven = !sig.is_empty()
+                && sig == dsig
+                && !did.is_empty()
+                && !outer.is_empty()
+                && outer.iter().all(|o| self.namespaces.contains(*o))
+                && dfile != file
+                && defs.iter().filter(|c| c.2 == chain && c.3 == name).count() == 1
+                && self.classes.get(class).is_some_and(|at| at.len() == 1)
+                && self.class_in(class, &[dfile.to_string()])
+                && self
+                    .closure
+                    .get(file)
+                    .is_some_and(|f| f.iter().any(|g| g == dfile));
+            if proven {
+                out.push((id.to_string(), did.to_string(), file.to_string()));
+            }
+        }
+        out
+    }
+
+    /// B12: each folded definition becomes its declaration. The definition's node and its
+    /// `contains` edges go; the edges it had (its calls, its signature, the calls to it) move to
+    /// the declaration's node, which records where the definition is.
+    pub(crate) fn fold_members(&self, nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
+        if self.folds.is_empty() {
+            return;
+        }
+        // Definition id to (declaration id, definition file).
+        let to: HashMap<&str, (&str, &str)> = self
+            .folds
+            .iter()
+            .map(|(d, x, f)| (d.as_str(), (x.as_str(), f.as_str())))
+            .collect();
+        let mut at: HashMap<&str, (&str, String)> = HashMap::new();
+        for part in nodes.iter_mut() {
+            part.retain(|n| {
+                let Some(&(x, file)) = to.get(n.id.as_str()) else {
+                    return true;
+                };
+                at.insert(x, (file, n.source_location.clone()));
+                false
+            });
+        }
+        for n in nodes.iter_mut().flatten() {
+            if let Some((file, loc)) = at.get(n.id.as_str()) {
+                n.attributes
+                    .insert("definition_file".to_string(), file.to_string());
+                n.attributes
+                    .insert("definition_location".to_string(), loc.clone());
+            }
+        }
+        for part in edges.iter_mut() {
+            part.retain(|e| {
+                !(e.relation == Relation::CONTAINS && to.contains_key(e.target.as_str()))
+            });
+            for e in part.iter_mut() {
+                if let Some(&(x, _)) = to.get(e.source.as_str()) {
+                    e.source = x.to_string();
+                }
+                if let Some(&(x, _)) = to.get(e.target.as_str()) {
+                    e.target = x.to_string();
+                }
+            }
+        }
+    }
+
+    /// The class of the C++ method `id` ("" when it has none, or two).
+    pub(crate) fn class_of(&self, id: &str) -> &str {
+        self.class_of.get(id).map_or("", String::as_str)
+    }
+
+    /// Whether `caller` is a member of a class that has a member `name`.
+    pub(crate) fn owns_member(&self, caller: &str, name: &str) -> bool {
+        let class = self.class_of(caller);
+        !class.is_empty()
+            && self
+                .members
+                .contains(&(class.to_string(), name.to_string()))
     }
 
     /// Whether the class `name` is defined in one of `files`.

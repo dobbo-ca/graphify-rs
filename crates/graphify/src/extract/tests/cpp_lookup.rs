@@ -1115,7 +1115,7 @@ fn namespace_qualified_out_of_line_functions_stay_free_functions() {
             .any(|(s, r, t)| s == from && r == "calls" && t.ends_with("parse()"))
     };
     assert!(to_parse("main()"), "{edges:?}");
-    assert!(to_parse("net.load()"), "{edges:?}");
+    assert!(to_parse("io.load()"), "{edges:?}");
 }
 
 // Review of #211: the class of `db::Store::sync` is `Store`, the qualifier before the name.
@@ -1132,9 +1132,9 @@ fn a_fully_qualified_method_of_a_namespaced_class_keeps_its_member_calls() {
         ),
     ]);
     for (c, t) in [
-        ("db.sync()", "Store.fetchRows()"),
-        ("db.sync()", "Store.flush()"),
-        ("ns.run()", "Svc.cap()"),
+        ("Store.sync()", "Store.fetchRows()"),
+        ("Store.sync()", "Store.flush()"),
+        ("Svc.run()", "Svc.cap()"),
     ] {
         assert!(has(&edges, c, "calls", t), "{c} -> {t}: {edges:?}");
     }
@@ -1181,7 +1181,7 @@ fn a_bare_call_reaches_a_namespace_function_only_when_it_is_visible() {
         ),
     ]);
     assert!(!has(&edges, "free2()", "calls", "ns.run()"), "{edges:?}");
-    assert!(has(&edges, "Q.run()", "calls", "push()"), "{edges:?}");
+    assert!(has(&edges, "Q.run()", "calls", "Q.push()"), "{edges:?}");
     assert!(has(&edges, "free1()", "calls", "push()"), "{edges:?}");
     for c in ["ns.g()", "h()"] {
         assert!(has(&edges, c, "calls", "ns.run()"), "{c}: {edges:?}");
@@ -1291,7 +1291,7 @@ fn dropping_methods_does_not_leave_an_unseen_namespace_function() {
     assert!(has(&edges, "g()", "calls", "ns.run()"), "{edges:?}");
     assert!(has(&edges, "viaUsing()", "calls", "ns.run()"), "{edges:?}");
     assert!(has(&edges, "ns.h()", "calls", "ns.run()"), "{edges:?}");
-    assert!(has(&edges, "Q.run()", "calls", "push()"), "{edges:?}");
+    assert!(has(&edges, "Q.run()", "calls", "Q.push()"), "{edges:?}");
     assert!(has(&edges, "free1()", "calls", "push()"), "{edges:?}");
 }
 
@@ -1635,5 +1635,243 @@ fn a_static_function_defined_in_a_c_file_is_visible_only_in_that_file() {
             calls_from(&edges, "free2()").is_empty(),
             "{case}: {edges:?}"
         );
+    }
+}
+
+// graphify-rs-0gc.11 (B11, D-126): `api::Service::Stop` is a member of `Service`, the qualifier
+// just before the name, and a function returning a reference is a node.
+#[test]
+fn a_nested_qualified_definition_belongs_to_the_innermost_class() {
+    let (nodes, edges) = graph(&[(
+        "s.cpp",
+        "namespace api { class Service { public: void Run() {} void Stop(); }; }\nvoid api::Service::Stop() { }\nnamespace api { void Service::Halt() {} }\n",
+    )]);
+    assert!(
+        has(&edges, "Service", "contains", "Service.Stop()"),
+        "{edges:?}"
+    );
+    assert!(
+        has(&edges, "Service", "contains", "Service.Run()"),
+        "{edges:?}"
+    );
+    assert!(!nodes.contains("api.Stop()"), "{nodes:?}");
+    assert!(nodes.contains("Service.Halt()"), "{nodes:?}");
+}
+
+#[test]
+fn functions_returning_references_keep_their_nodes() {
+    let (nodes, edges) = graph(&[(
+        "r.cpp",
+        "struct Foo { int v; int& get(); };\nint& Foo::get() { return v; }\nint& freeRef(int& x) { return x; }\nint* freePtr(int* x) { return x; }\n",
+    )]);
+    for want in ["Foo.get()", "freeRef()", "freePtr()"] {
+        assert!(nodes.contains(want), "{want}: {nodes:?}");
+    }
+    assert!(has(&edges, "Foo", "contains", "Foo.get()"), "{edges:?}");
+}
+
+/// `(label, id, attributes)` of every node of the files, in the order given.
+type Attrs = Vec<(String, String, Vec<(String, String)>)>;
+
+fn node_attrs(files: &[(&str, &str)]) -> (Attrs, BTreeSet<(String, String, String)>) {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| n.label.clone())
+    };
+    let edges = ext
+        .edges
+        .iter()
+        .map(|e| (label(&e.source), e.relation.to_string(), label(&e.target)))
+        .collect();
+    let nodes = ext
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                n.label.clone(),
+                n.id.clone(),
+                n.attributes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    (nodes, edges)
+}
+
+// graphify-rs-0gc.12 (B12, D-126): the zero-argument definition folds into its declaration.
+#[test]
+fn a_zero_argument_definition_folds_into_its_declaration() {
+    let files = [
+        (
+            "api.hpp",
+            "namespace api { class Service { public: int Run() const & noexcept; }; }\n",
+        ),
+        (
+            "implementation.cpp",
+            "#include \"api.hpp\"\nint Assist() { return 1; }\nint api::Service::Run() const & noexcept { return Assist(); }\n",
+        ),
+        (
+            "use.cpp",
+            "#include \"api.hpp\"\nint Use(api::Service& s) { return s.Run(); }\n",
+        ),
+    ];
+    let mut rev = files;
+    rev.reverse();
+    for order in [files, rev] {
+        let (nodes, edges) = node_attrs(&order);
+        let runs: Vec<_> = nodes.iter().filter(|n| n.0 == "Service.Run()").collect();
+        assert_eq!(runs.len(), 1, "{nodes:?}");
+        let attrs: Vec<(&str, &str)> = runs[0]
+            .2
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            attrs,
+            [
+                ("definition_file", "implementation.cpp"),
+                ("definition_location", "L3")
+            ],
+            "{nodes:?}"
+        );
+        assert!(has(&edges, "Use()", "calls", "Service.Run()"), "{edges:?}");
+        assert!(
+            has(&edges, "Service.Run()", "calls", "Assist()"),
+            "{edges:?}"
+        );
+        assert!(
+            has(&edges, "Service", "contains", "Service.Run()"),
+            "{edges:?}"
+        );
+    }
+}
+
+#[test]
+fn a_definition_with_arguments_or_another_signature_stays_separate() {
+    let hdr = "namespace api { class Service { public: int Go(int n); int Run(); }; }\n";
+    let (nodes, _) = node_attrs(&[
+        ("api.hpp", hdr),
+        (
+            "impl.cpp",
+            "#include \"api.hpp\"\nint Assist() { return 1; }\nint api::Service::Go(int n) { return Assist(); }\nint api::Service::Run() { return Assist(); }\n",
+        ),
+    ]);
+    assert_eq!(count_of(&nodes, "Service.Go()"), 2, "{nodes:?}");
+    assert_eq!(count_of(&nodes, "Service.Run()"), 1, "{nodes:?}");
+    for (decl, def) in [
+        ("int Run();", "long api::Service::Run() {}"),
+        ("int Run() const;", "int api::Service::Run() {}"),
+        ("int Run(); int Run(int);", "int api::Service::Run() {}"),
+        ("int Run() = 0;", "int api::Service::Run() {}"),
+    ] {
+        let h = format!("namespace api {{ class Service {{ public:\n{decl}\n}}; }}\n");
+        let i = format!("#include \"api.hpp\"\n{def}\n");
+        let (nodes, _) = node_attrs(&[("api.hpp", h.as_str()), ("impl.cpp", i.as_str())]);
+        assert!(
+            nodes.iter().all(|n| n.2.is_empty()),
+            "{decl} / {def}: {nodes:?}"
+        );
+        assert_eq!(count_of(&nodes, "Service.Run()"), 2, "{decl}: {nodes:?}");
+    }
+}
+
+fn count_of(nodes: &Attrs, label: &str) -> usize {
+    nodes.iter().filter(|n| n.0 == label).count()
+}
+
+// A class named without a namespace is not proven: the qualifier could be a namespace.
+#[test]
+fn a_definition_without_a_namespace_qualifier_does_not_fold() {
+    let (nodes, _) = node_attrs(&[
+        (
+            "service.hpp",
+            "class Service { public: void Run() const; };\n",
+        ),
+        (
+            "service.cpp",
+            "#include \"service.hpp\"\nvoid Service::Run() const {}\n",
+        ),
+    ]);
+    assert_eq!(count_of(&nodes, "Service.Run()"), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n.2.is_empty()), "{nodes:?}");
+}
+
+// d99/cppsplit2: `Foo::run` calls `say()`, and Foo declares `say` (twice: two headers): the
+// unrelated free `say()` of other.cpp is no candidate.
+#[test]
+fn a_bare_call_in_a_method_does_not_bind_a_free_function_the_class_shadows() {
+    let (_, edges) = graph(&[
+        ("a.h", "class Foo {public: void run(); void say();};\n"),
+        ("b.h", "class Foo {public: void run(); void say();};\n"),
+        ("other.cpp", "void say(){}\n"),
+        (
+            "main.cpp",
+            "#include \"a.h\"\n#include \"b.h\"\nvoid Foo::run(){say();}\n",
+        ),
+    ]);
+    assert!(calls_from(&edges, "Foo.run()").is_empty(), "{edges:?}");
+}
+
+// d99/cppsplit3: `utility` is no member of Foo, so the free function stays a candidate; `say`
+// is a member and binds to it, not to the `say` of an anonymous namespace elsewhere.
+#[test]
+fn a_bare_call_in_a_method_keeps_a_free_function_the_class_does_not_declare() {
+    let (_, edges) = graph(&[
+        (
+            "include/foo.h",
+            "class Foo {public: void run(); void say();};\n",
+        ),
+        (
+            "src/foo.cpp",
+            "#include \"foo.h\"\nvoid Foo::say() {}\nvoid Foo::run() {say(); utility();}\n",
+        ),
+        (
+            "src/bar.cpp",
+            "namespace { void say() {} }\nvoid utility() {}\n",
+        ),
+    ]);
+    let calls = calls_from(&edges, "Foo.run()");
+    assert!(calls.contains(&"utility()".to_string()), "{edges:?}");
+    assert!(calls.contains(&"Foo.say()".to_string()), "{edges:?}");
+    assert!(!calls.contains(&"say()".to_string()), "{edges:?}");
+}
+
+// c105/cppthis: a bare `Next()` in `Box::Run` is the `Next` of Box, not that of Crate.
+#[test]
+fn a_bare_call_in_a_method_binds_a_member_of_its_own_class() {
+    let (_, edges) = graph(&[(
+        "box.cpp",
+        "struct Box { void Run(); void Next() {} };\nstruct Crate { void Run(); void Next() {} };\nvoid Box::Run() { Next(); }\nvoid Crate::Run() { this->Next(); }\n",
+    )]);
+    assert!(has(&edges, "Box.Run()", "calls", "Box.Next()"), "{edges:?}");
+    assert!(
+        !has(&edges, "Box.Run()", "calls", "Crate.Next()"),
+        "{edges:?}"
+    );
+}
+
+// Two classes of one name in different files each keep the edge to their own inline member.
+#[test]
+fn a_bare_call_in_an_inline_method_survives_a_same_named_class_elsewhere() {
+    let body = "struct Log {\n  void run() { flush(); }\n  void flush() {}\n};\n";
+    let (nodes, edges) = raw(&[("a/log.hpp", body), ("b/log.hpp", body)]);
+    let id = |dir: &str, label: &str| {
+        let hit = |n: &&(String, String)| n.1 == label && n.0.starts_with(dir);
+        nodes.iter().find(hit).unwrap().0.clone()
+    };
+    for dir in ["a_", "b_"] {
+        let edge = (id(dir, "Log.run()"), "calls".into(), id(dir, "Log.flush()"));
+        assert!(edges.contains(&edge), "{dir}: {edges:?}");
     }
 }
