@@ -141,6 +141,9 @@ impl Result {
             );
             b.extend_from_slice(br#","Loc":"#);
             m.loc.append_json(b);
+            if m.wiki {
+                b.extend_from_slice(br#","Wiki":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;

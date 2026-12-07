@@ -103,18 +103,18 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         let refs = &mut res.md_refs;
         for m in MD_LINK.find_all_string_submatch(line_text, -1) {
             let target = format!("{}{}", m[1].unwrap_or(""), m[2].unwrap_or(""));
-            add_ref(refs, &concept_id, rel, &target, loc);
+            add_ref(refs, &concept_id, rel, &target, loc, false);
         }
         for m in MD_WIKILINK.find_all_string_submatch(line_text, -1) {
-            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc);
+            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, true);
         }
         if let Some(m) = MD_REF_DEF.find_string_submatch(line_text) {
-            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc);
+            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, false);
         }
         for m in MD_CODE_SPAN.find_all_string_submatch(line_text, -1) {
             let sym = trim_space(m[1].unwrap_or(""));
             if !sym.is_empty() && !sym.contains([' ', '\t']) {
-                add_ref(refs, &concept_id, rel, sym, loc);
+                add_ref(refs, &concept_id, rel, sym, loc, false);
             }
         }
 
@@ -201,7 +201,7 @@ pub(crate) fn headings(s: &str) -> Vec<(usize, usize, String)> {
 }
 
 /// Go `addRef`: records `target`, trimmed, as an MDRef of the concept node unless it is empty.
-fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: Loc) {
+fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: Loc, wiki: bool) {
     let target = trim_space(target);
     if !target.is_empty() {
         refs.push(MdRef {
@@ -209,6 +209,7 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
             target: target.to_string(),
             file: rel.to_string(),
             loc,
+            wiki,
         });
     }
 }

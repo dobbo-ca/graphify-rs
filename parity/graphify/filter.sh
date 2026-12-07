@@ -31,6 +31,10 @@ for f in docs/CURLDOWN.md docs/libcurl/curl_mprintf.md docs/libcurl/opts/CURLOPT
   if [ -f "$root/curl/$f" ]; then echo "D-115: remove $root/curl/$f"; rm -f "$root/curl/$f"; fi
 done
 
+# 2c. D-158: a markdown link to a non-markdown file now targets that file's node (its README links manifest.json)
+f=upstream/worked/rsl-siege-manager/README.md
+if [ -f "$root/$f" ]; then echo "D-158: remove $root/$f"; rm -f "$root/$f"; fi
+
 # 3. group filter
 listed() { grep -v '^#' "$cfg/groups.txt" | grep -qx "$1"; }
 while read -r ext grp; do

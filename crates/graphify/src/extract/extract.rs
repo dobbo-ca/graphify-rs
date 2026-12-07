@@ -299,6 +299,8 @@ pub struct MdRef {
     pub target: String,
     pub file: String,
     pub loc: Loc,
+    /// D-158: the reference is a `[[wikilink]]`, which also resolves anywhere in the vault.
+    pub wiki: bool,
 }
 
 gostd::json_fields!(decode MdRef, "extract.MDRef", {
@@ -306,6 +308,7 @@ gostd::json_fields!(decode MdRef, "extract.MDRef", {
     target => "Target",
     file => "File",
     loc => "Loc",
+    wiki => "Wiki" omitempty,
 });
 
 /// Go `extract.Result`: one file's extraction plus the facts the resolver binds.

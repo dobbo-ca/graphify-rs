@@ -8,11 +8,11 @@
 //! - Go binds a span that is an identifier or a `.`/`::` chain of them
 //!   (`resolve.go:1057` `mdCodeSymbol`) to the one code definition of that name whose
 //!   qualifiers match, as EXTRACTED. Since D-044 (B08) a bare function or method span also needs
-//!   evidence, as upstream asks; upstream also reads a trailing `()`, `App\Ns\Type` and `path::Sym` spans
-//!   (B48), and links source files and vault-wide wikilinks (B47).
+//!   evidence, as upstream asks; since D-158 (B48, B47) a trailing `()` is evidence, `App\Ns\Type`
+//!   binds, and source files and vault-wide wikilinks are linked. `path::Sym` spans stay no
+//!   identifier chain.
 //! - A link resolves to any corpus file (`resolve.go:1373`), and its edge targets
-//!   `make_id(path without extension)`, which for a source file is not its file node
-//!   (`make_id(path)`, B47).
+//!   `make_id(path without extension)` for markdown and `make_id(path)` for any other file (D-158).
 //!
 //! Each case that asserts another value carries `pins Go v0.12.0 (...)` with its bead.
 //!
@@ -136,9 +136,9 @@ fn test_extract_markdown_heading_code_span_belongs_to_that_heading() {
     assert_eq!(refs, [("api", "Widget")]);
 }
 
-// pins Go v0.12.0 (only the bare `Widget` binds, from the document, EXTRACTED: `Widget.render()`
-// and `helper()` end in `()`, and `path::Sym` spans are no identifier chain); upstream 0.9.107
-// binds them per heading, INFERRED for bare names -> P3 (B48)
+// pins Go v0.12.0 (`Widget` and `Widget.render()` bind from the document, EXTRACTED; `helper()`
+// is defined twice and `path::Sym` spans are no identifier chain); upstream 0.9.107 binds them
+// per heading, INFERRED for bare names -> P3 (B48)
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_mentions_resolve_to_references_edges_end_to_end() {
@@ -149,7 +149,8 @@ fn test_mentions_resolve_to_references_edges_end_to_end() {
     ]);
     let guide = doc("docs/guide.md");
     let widget = r.def("src/widget.py", "Widget");
-    assert_eq!(r.refs(&guide), set(&[&widget]));
+    let render = r.def("src/widget.py", "render");
+    assert_eq!(r.refs(&guide), set(&[&widget, &render]));
     let e = r
         .ext
         .edges
@@ -204,8 +205,8 @@ fn test_dotted_mentions_need_qualifier_evidence() {
     );
 }
 
-// pins Go v0.12.0 (no edge: `App\Services\Mailer` and `Mailer::send()` are no identifier chain);
-// upstream 0.9.107 binds both -> P3 (B48)
+// D-158: `App\Services\Mailer` binds after dropping the namespace no file spells, and
+// `Mailer::send()` binds `send` owned by `Mailer`; `Foo::CONST` and `Foo::class` bind nothing
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_namespace_and_member_chains_resolve() {
@@ -225,6 +226,37 @@ fn test_namespace_and_member_chains_resolve() {
                 "See `App\\Services\\Mailer` and `Mailer::send()`.\n\n",
                 "## Constants\n\n",
                 "`Foo::CONST` and `Foo::class` land on nothing.\n"
+            ),
+        ),
+    ]);
+    assert_eq!(
+        r.refs(&doc("README.md")),
+        set(&[r.def("mailer.py", "Mailer"), r.def("mailer.py", "send")])
+    );
+}
+
+// D-158: a leading `\` and `Type::UPPER`, `Type::class` without `()` bind nothing; with `()` a
+// constant-looking name is a call
+#[test]
+fn test_leading_backslash_and_class_constants_bind_nothing() {
+    let r = run(&[
+        (
+            "src/Mailer.php",
+            concat!(
+                "<?php\n",
+                "namespace App\\Services;\n",
+                "class Mailer {\n",
+                "    const MAXV = 3;\n",
+                "    public function send() {}\n",
+                "}\n",
+                "function MAXV() {}\n"
+            ),
+        ),
+        (
+            "README.md",
+            concat!(
+                "# Docs\n\n",
+                "Use `\\App\\Services\\Mailer` and `Mailer::MAXV` and `Mailer::class`.\n"
             ),
         ),
     ]);
@@ -265,8 +297,7 @@ fn test_bare_method_mention_survives_when_the_document_cites_its_class() {
     assert!(r.refs(&doc("notes.md")).contains(&method));
 }
 
-// pins Go v0.12.0 (no edge: a span ending in `()` is no identifier); upstream 0.9.107 binds it
-// -> P3 (B48)
+// D-158: a span ending in `()` is the name, and the parentheses are evidence (upstream pass 1)
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_bare_method_with_parentheses_still_resolves() {
@@ -277,7 +308,7 @@ fn test_bare_method_with_parentheses_still_resolves() {
         ),
         ("notes.md", "# Notes\n\nCall `redis()` on the cache.\n"),
     ]);
-    assert!(r.refs(&doc("notes.md")).is_empty());
+    assert_eq!(r.refs(&doc("notes.md")), set(&[r.def("cache.py", "redis")]));
 }
 
 // D-044: a bare lowercase function span needs evidence (was Go: any unique name)
@@ -297,8 +328,7 @@ fn test_bare_lowercase_word_does_not_link_to_an_unrelated_function() {
     assert!(r.refs(&doc("docs/feed.md")).is_empty());
 }
 
-// pins Go v0.12.0 (no edge: `palette()` ends in `()`, so it is no span and gives no evidence for
-// `token`); upstream 0.9.107 binds both -> P3 (B48, D-044)
+// D-158 and D-044: `palette()` binds, and as a cited symbol of the file licenses `token`
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_bare_function_mention_survives_when_the_document_cites_another_symbol_from_its_file() {
@@ -315,10 +345,16 @@ fn test_bare_function_mention_survives_when_the_document_cites_another_symbol_fr
             "# Quote feed\n\nWalks through charts, mentions `palette()` and then `token`.\n",
         ),
     ]);
-    assert!(r.refs(&doc("docs/feed.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("docs/feed.md")),
+        set(&[
+            r.def("web/charts.js", "palette"),
+            r.def("web/charts.js", "token")
+        ])
+    );
 }
 
-// pins Go v0.12.0 (no edge: `deploy()` ends in `()`); upstream 0.9.107 binds it -> P3 (B48)
+// D-158: `deploy()` binds, the parentheses being evidence
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_bare_function_with_parentheses_still_resolves() {
@@ -326,7 +362,10 @@ fn test_bare_function_with_parentheses_still_resolves() {
         ("deploy.py", "def deploy():\n    pass\n"),
         ("notes.md", "# Notes\n\nRun `deploy()` after the tests.\n"),
     ]);
-    assert!(r.refs(&doc("notes.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("notes.md")),
+        set(&[r.def("deploy.py", "deploy")])
+    );
 }
 
 // nogrammar test (ihc.17): needs resolve
@@ -510,8 +549,7 @@ fn test_bare_function_with_snake_case_or_camel_case_resolves_without_file_citati
     assert!(refs.contains(&r.def("build.py", "buildFromJson")));
 }
 
-// pins Go v0.12.0 (no edge: `palette()` ends in `()`, so it is no span and is no evidence for the
-// bare `palette`); upstream 0.9.107 binds it -> P3 (B48, D-044)
+// D-158: `palette()` binds, and the bare `palette` in the next section is the same edge
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_bare_function_mention_survives_when_symbol_itself_cited_with_parentheses() {
@@ -530,11 +568,13 @@ fn test_bare_function_mention_survives_when_symbol_itself_cited_with_parentheses
             ),
         ),
     ]);
-    assert!(r.refs(&doc("docs/guide.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("docs/guide.md")),
+        set(&[r.def("web/charts.js", "palette")])
+    );
 }
 
-// pins Go v0.12.0 (the link edge targets make_id("web/charts"), not the file node
-// make_id("web/charts.js")); upstream 0.9.107 targets the file node -> P3 (B47)
+// D-158: the link edge targets the file node make_id("web/charts.js")
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions() {
@@ -551,7 +591,7 @@ fn test_link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions() 
     let guide = doc("docs/guide.md");
     let refs = r.refs(&guide);
     assert!(refs.contains(&r.def("web/charts.js", "token")));
-    let link = make_id(&["web/charts"]);
+    let link = make_id(&["web/charts.js"]);
     let e = r
         .ext
         .edges
@@ -559,7 +599,7 @@ fn test_link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions() 
         .find(|e| e.relation == Relation::REFERENCES && e.source == guide && e.target == link)
         .unwrap_or_else(|| panic!("no link edge; refs {refs:?}"));
     assert_eq!(e.confidence, Confidence::EXTRACTED);
-    assert!(!refs.contains(&make_id(&["web/charts.js"])));
+    assert!(!refs.contains(&make_id(&["web/charts"])));
 }
 
 // pins Go v0.12.0 (the link and the span are MDRefs of the document, targets as written);
@@ -597,8 +637,8 @@ fn test_link_to_unscanned_source_file_yields_no_edge_or_phantom() {
     );
 }
 
-// pins Go v0.12.0 (no edge: `[[setup.py]]` resolves against docs/, and `setup.py` names no
-// definition `py`); upstream 0.9.107 links the page to the file node -> P3 (B47)
+// D-158: `[[setup.py]]` misses docs/ and resolves anywhere in the vault: the page links the file
+// node
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_wikilink_to_scanned_source_file_yields_only_a_file_edge() {
@@ -606,7 +646,37 @@ fn test_wikilink_to_scanned_source_file_yields_only_a_file_edge() {
         ("setup.py", "def setup():\n    pass\n"),
         ("docs/guide.md", "# Guide\n\nSee [[setup.py]].\n"),
     ]);
-    assert!(r.refs(&doc("docs/guide.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("docs/guide.md")),
+        set(&[make_id(&["setup.py"])])
+    );
+}
+
+// D-158 (upstream a93/vault, vault2): a wikilink resolves vault-wide, the shallowest path first
+// then byte order; a path-qualified link whose path is missing links nothing (no scan-root retry)
+#[test]
+fn test_wikilinks_resolve_vault_wide() {
+    let r = run(&[
+        (
+            "notes/home.md",
+            "# Home\nSee [[notes/sub/Page]] and [[Other]] and [[sub/Page]].\n",
+        ),
+        ("notes/other/Other.md", "# Other\n"),
+        ("notes/sub/Page.md", "# Page\n"),
+        (
+            "sub/home.md",
+            "# Home\nSee [[Corp/wiki/Fox]] and [[Dup]].\n",
+        ),
+        ("wiki/Fox.md", "# Fox\n"),
+        ("a/b/Dup.md", "# Dup\n"),
+        ("a/Dup.md", "# Dup\n"),
+        ("z/Dup.md", "# Dup\n"),
+    ]);
+    assert_eq!(
+        r.refs(&doc("notes/home.md")),
+        set(&[doc("notes/sub/Page.md"), doc("notes/other/Other.md")])
+    );
+    assert_eq!(r.refs(&doc("sub/home.md")), set(&[doc("a/Dup.md")]));
 }
 
 // nogrammar test (ihc.17): needs resolve
@@ -633,8 +703,8 @@ fn test_single_word_lowercase_function_still_needs_evidence() {
     assert!(r.refs(&doc("docs/guide.md")).is_empty());
 }
 
-// D-044 and B48: `palette()` ends in `()`, so Go reads it as no span: it gives no evidence for
-// `token` or `palette` (upstream 0.9.107 binds palette() from the first section only)
+// D-044 and D-158: `palette()` binds; the document, not the section, holds the evidence, so the
+// bare `token` binds too (upstream 0.9.107 binds palette() from the first section only)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
@@ -654,9 +724,15 @@ fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
             ),
         ),
     ]);
-    assert!(r.refs(&doc("docs/guide.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("docs/guide.md")),
+        set(&[
+            r.def("web/charts.js", "palette"),
+            r.def("web/charts.js", "token")
+        ])
+    );
 
-    // ...and so does a bare `palette`.
+    // ...and the bare `palette` is the same edge.
     let r = run(&[
         ("web/charts.js", charts_js),
         (
@@ -669,7 +745,10 @@ fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
             ),
         ),
     ]);
-    assert!(r.refs(&doc("docs/guide.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("docs/guide.md")),
+        set(&[r.def("web/charts.js", "palette")])
+    );
 }
 
 // D-044: PascalCase is no evidence in a language that does not export by case (was Go: any unique
@@ -764,8 +843,7 @@ fn test_missing_source_link_does_not_reference_other_files() {
     assert!(!refs.contains(&make_id(&["web/charts"])), "{refs:?}");
 }
 
-// pins Go v0.12.0 (the definition's link edge targets make_id("web/charts"), not the file node
-// make_id("web/charts.js")); upstream 0.9.107 targets the file node -> P3 (B47)
+// D-158: the definition's link edge targets the file node make_id("web/charts.js")
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_reference_style_use_licenses_its_own_section() {
@@ -786,7 +864,7 @@ fn test_reference_style_use_licenses_its_own_section() {
     ]);
     let refs = r.refs(&doc("docs/guide.md"));
     assert!(refs.contains(&r.def("web/charts.js", "token")));
-    assert!(refs.contains(&make_id(&["web/charts"])), "{refs:?}");
+    assert!(refs.contains(&make_id(&["web/charts.js"])), "{refs:?}");
 }
 
 // pins Go v0.12.0 (the document binds token with no evidence); upstream 0.9.107 emits no edge
