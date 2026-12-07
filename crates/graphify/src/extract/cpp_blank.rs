@@ -376,3 +376,209 @@ pub(crate) fn blank_define_comments(src: &[u8]) -> Option<Vec<u8>> {
     }
     out
 }
+
+/// One `#if` .. `#endif` group: its branches as `(start, end)` byte ranges, its directive lines,
+/// and the `(group, branch)` it sits in.
+struct CondGroup {
+    start: usize,
+    branches: Vec<(usize, usize)>,
+    directives: Vec<(usize, usize)>,
+    parent: Option<(usize, usize)>,
+    has_else: bool,
+}
+
+const COND_GROUP_LIMIT: usize = 128;
+const COND_VIEW_LIMIT: usize = 32;
+
+fn blank_range(v: &mut [u8], a: usize, b: usize) {
+    for c in &mut v[a..b] {
+        if *c != b'\r' && *c != b'\n' {
+            *c = b' ';
+        }
+    }
+}
+
+/// Upstream `_cpp_conditional_groups`, plus `s` with comments, literals and directives blanked.
+/// `None` for unbalanced directives or too many groups.
+fn cond_groups(s: &[u8]) -> Option<(Vec<CondGroup>, Vec<u8>)> {
+    let mut code = s.to_vec();
+    let mut groups: Vec<CondGroup> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pos = 0;
+    while let Some((start, end, kind)) = next_tok(s, pos) {
+        pos = end;
+        let end = match &kind {
+            Kind::Raw(d) => {
+                pos = raw_close(s, end, &s[d.clone()]).unwrap_or(s.len());
+                pos
+            }
+            _ => end,
+        };
+        blank_range(&mut code, start, end);
+        let Kind::Directive(w) = kind else { continue };
+        if s[..start].ends_with(b"\\\n") || s[..start].ends_with(b"\\\r\n") {
+            continue;
+        }
+        let word = &s[w];
+        if !matches!(
+            word,
+            b"if" | b"ifdef" | b"ifndef" | b"elif" | b"else" | b"endif"
+        ) {
+            continue;
+        }
+        if matches!(word, b"if" | b"ifdef" | b"ifndef") {
+            if groups.len() >= COND_GROUP_LIMIT {
+                return None;
+            }
+            groups.push(CondGroup {
+                start,
+                branches: vec![(end, end)],
+                directives: vec![(start, end)],
+                parent: stack.last().map(|&g| (g, groups[g].branches.len() - 1)),
+                has_else: false,
+            });
+            stack.push(groups.len() - 1);
+            continue;
+        }
+        let g = &mut groups[*stack.last()?];
+        if g.has_else && word != b"endif" {
+            return None;
+        }
+        g.branches.last_mut()?.1 = start;
+        g.directives.push((start, end));
+        if word == b"endif" {
+            if !g.has_else {
+                g.branches.push((start, start));
+            }
+            stack.pop();
+        } else {
+            g.branches.push((end, end));
+            g.has_else = word == b"else";
+        }
+    }
+    stack.is_empty().then_some((groups, code))
+}
+
+/// Upstream `_cpp_expression_conditional_groups`: the groups whose `#if` sits inside parentheses,
+/// brackets or an initializer-like brace, read from the code with comments and directives blanked.
+fn cond_expression_groups(code: &[u8], groups: &[CondGroup]) -> Vec<bool> {
+    let mut selected = vec![false; groups.len()];
+    let mut stack: Vec<bool> = Vec::new();
+    let (mut i, mut statement) = (0, 0);
+    let mut previous: &[u8] = b"";
+    for (gi, g) in groups.iter().enumerate() {
+        while i < g.start {
+            let c = code[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let t = if is_word(c) && !c.is_ascii_digit() {
+                let n = code[i..].iter().take_while(|&&c| is_word(c)).count();
+                &code[i..i + n]
+            } else {
+                &code[i..i + 1]
+            };
+            match t {
+                b"(" | b"[" => stack.push(t == b"("),
+                b"{" => {
+                    let prefix = &code[statement..i];
+                    let ident = previous == b">"
+                        || previous == b"]"
+                        || previous
+                            .first()
+                            .is_some_and(|&p| is_word(p) && !p.is_ascii_digit());
+                    let expr = matches!(previous, b"=" | b"return" | b"co_return")
+                        || (matches!(previous, b"," | b"{") && stack.last() == Some(&true))
+                        || (ident
+                            && !matches!(previous, b"else" | b"try" | b"do")
+                            && !has_scope_keyword(prefix));
+                    statement = i + 1;
+                    stack.push(expr);
+                }
+                b")" | b"]" | b"}" => {
+                    stack.pop();
+                    if t == b"}" {
+                        statement = i + 1;
+                    }
+                }
+                b";" => statement = i + 1,
+                _ => {}
+            }
+            previous = t;
+            i += t.len();
+        }
+        selected[gi] = stack.last() == Some(&true) || g.parent.is_some_and(|(p, _)| selected[p]);
+    }
+    selected
+}
+
+/// `\b(?:namespace|class|struct|enum|union|extern)\b` in `s`.
+fn has_scope_keyword(s: &[u8]) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if is_word(s[i]) {
+            let n = s[i..].iter().take_while(|&&c| is_word(c)).count();
+            if matches!(
+                &s[i..i + n],
+                b"namespace" | b"class" | b"struct" | b"enum" | b"union" | b"extern"
+            ) {
+                return true;
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// graphify-rs-0gc.32 (upstream `_recover_cpp_conditional_initializers`): one copy of `s` per
+/// branch of each `#if` that splits an argument or initializer list, the directives and the
+/// other branches of that group blanked (offsets kept). Branch-wise syntax only: the first view
+/// takes every first branch, then each branch of each such group is taken once. `None` when no
+/// group is such a group, or the group or view limit is passed.
+pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (groups, code) = cond_groups(s)?;
+    let sel = cond_expression_groups(&code, &groups);
+    let mut choices: Vec<Vec<usize>> = vec![vec![0; groups.len()]];
+    for gi in (0..groups.len()).filter(|&i| sel[i]) {
+        for b in 0..groups[gi].branches.len() {
+            let mut c = choices[0].clone();
+            c[gi] = b;
+            let mut cur = &groups[gi];
+            while let Some((p, pb)) = cur.parent {
+                c[p] = pb;
+                cur = &groups[p];
+            }
+            if !choices.contains(&c) {
+                choices.push(c);
+            }
+            if choices.len() > COND_VIEW_LIMIT {
+                return None;
+            }
+        }
+    }
+    if !sel.contains(&true) {
+        return None;
+    }
+    Some(
+        choices
+            .iter()
+            .map(|c| {
+                let mut v = s.to_vec();
+                for gi in (0..groups.len()).filter(|&i| sel[i]) {
+                    for &(a, b) in &groups[gi].directives {
+                        blank_range(&mut v, a, b);
+                    }
+                    for (bi, &(a, b)) in groups[gi].branches.iter().enumerate() {
+                        if bi != c[gi] {
+                            blank_range(&mut v, a, b);
+                        }
+                    }
+                }
+                v
+            })
+            .collect(),
+    )
+}
