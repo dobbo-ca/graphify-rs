@@ -30,6 +30,7 @@ mod jvm_receivers;
 mod kinds;
 mod local_imports;
 mod nodeid;
+mod python_bare_samefile;
 mod python_builtins_aliases;
 mod python_import_guided;
 mod python_imports;
