@@ -245,9 +245,17 @@ impl Builder {
             .expect("kinds::register_kinds not called before extract_kotlin");
         let declared = kt_declared_types(fun, body, src);
         walk_kinds(body, mask, |c| {
-            let Some(callee) = c.child(0) else {
+            let Some(mut callee) = c.child(0) else {
                 return true;
             };
+            // D-135 (upstream #5312): `!isEmpty()` parses as `(!isEmpty)()`; the call is the
+            // operand's.
+            while callee.kind() == "unary_expression" {
+                let Some(a) = callee.child_by_field_name("argument") else {
+                    return true;
+                };
+                callee = a;
+            }
             match callee.kind() {
                 "identifier" if !bare => {}
                 "identifier" => self.call(caller_id, &node_text(callee, src), line(c)),
