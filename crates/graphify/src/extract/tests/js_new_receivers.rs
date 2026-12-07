@@ -606,3 +606,23 @@ fn ts_alias_of_a_non_function_declaration_binds_nothing() {
     );
     assert_eq!(ok, ["app_ts_target"]);
 }
+
+// graphify-rs-0gc.72: a plain class annotation types a parameter or a local (upstream #4598),
+// and an unannotated, `any` or generic one types nothing.
+#[test]
+fn annotated_parameters_and_locals_type_the_receiver() {
+    let get = |b: &str| ts_get_targets(b, "app_ts_f");
+    let p = "export function f(c: Cache) { return c.get(); }";
+    assert_eq!(get(p), ["lib_ts_cache_get"]);
+    let l = "export function f() { const c: Store = make(); return c.get(); }";
+    assert_eq!(get(l), ["lib_ts_store_get"]);
+    for b in [
+        "export function f(c) { return c.get(); }",
+        "export function f(c: any) { return c.get(); }",
+        "export function f(c: Cache | null) { return c.get(); }",
+        "export function f(c: Array<Cache>) { return c.get(); }",
+        "export function f(c: Cache, d: Store) { c = d; return c.get(); }",
+    ] {
+        assert!(get(b).is_empty(), "{b}");
+    }
+}
