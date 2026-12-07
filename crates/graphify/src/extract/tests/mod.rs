@@ -6,6 +6,7 @@ mod builder;
 mod c_include;
 mod cpp_blank;
 mod cpp_header_routing;
+mod cpp_lambda_std_fnptr;
 mod csharp_dispatch;
 mod degenerate;
 mod dispatch;

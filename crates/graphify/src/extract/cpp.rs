@@ -545,19 +545,31 @@ impl Cpp {
     /// template arguments. `ns::T` gives T, `struct S` and a primitive type give nothing, and a
     /// template parameter in scope names no type.
     fn cpp_type_refs(&mut self, id: &str, t: Option<Node<'_>>, src: &[u8], loc: Loc) {
+        self.cpp_type_refs_in(id, t, src, loc, false);
+    }
+
+    /// `cpp_type_refs`, `std` when the name is written `std::`-qualified: the reference then
+    /// carries the qualifier `std`, which the resolver gives a stub of its own (0gc.79).
+    fn cpp_type_refs_in(&mut self, id: &str, t: Option<Node<'_>>, src: &[u8], loc: Loc, std: bool) {
         let Some(t) = t else { return };
         match t.kind() {
             "type_identifier" => {
                 let name = node_text(t, src);
                 if !self.t_params.contains(&*name) {
-                    self.b.ref_(id, &name, "references", false, loc);
+                    if std {
+                        self.b.ref_q(id, &name, "references", "std", loc);
+                    } else {
+                        self.b.ref_(id, &name, "references", false, loc);
+                    }
                 }
             }
             "qualified_identifier" => {
-                self.cpp_type_refs(id, t.child_by_field_name("name"), src, loc);
+                let text = node_text(t, src);
+                let std = std || text.trim_start_matches("::").starts_with("std::");
+                self.cpp_type_refs_in(id, t.child_by_field_name("name"), src, loc, std);
             }
             "template_type" => {
-                self.cpp_type_refs(id, t.child_by_field_name("name"), src, loc);
+                self.cpp_type_refs_in(id, t.child_by_field_name("name"), src, loc, std);
                 self.cpp_template_args(id, t, src, loc);
             }
             _ => {}
@@ -1315,6 +1327,75 @@ impl Cpp {
         }
     }
 
+    /// The locals and parameters of the function whose body is `body`, as `(name, from, to)` byte
+    /// ranges in which the name is bound: a local from the end of its declaration to the end of
+    /// its block, a parameter in the whole function (graphify-rs-0gc.60).
+    fn cpp_shadows(&self, body: Option<Node<'_>>, src: &[u8]) -> Vec<(String, u32, u32)> {
+        let mut out = Vec::new();
+        let Some(body) = body else { return out };
+        let whole = (body.start_byte(), body.end_byte());
+        let mut decl = body
+            .parent()
+            .filter(|f| f.kind() == "function_definition")
+            .and_then(|f| f.child_by_field_name("declarator"));
+        while let Some(d) = decl
+            && d.kind() != "function_declarator"
+        {
+            decl = d
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(d));
+        }
+        if let Some(params) = decl.and_then(|d| d.child_by_field_name("parameters")) {
+            for i in 0..params.named_child_count() {
+                if let Some(p) = params.named_child(i)
+                    && p.kind() == "parameter_declaration"
+                    && let Some(d) = p.child_by_field_name("declarator")
+                {
+                    out.push((cpp_field_name(d, src), whole.0, whole.1));
+                }
+            }
+        }
+        walk(Some(body), |n| {
+            match n.kind() {
+                "declaration" => {
+                    let (_, to) = cpp_block_bytes(n, &CPP_BLOCKS, whole);
+                    for i in 0..n.child_count() {
+                        // A local prototype (`int box(int);`) names the function, not a value.
+                        if let Some(d) = n.child(i)
+                            && n.field_name_for_child(i) == Some("declarator")
+                            && d.kind() != "function_declarator"
+                        {
+                            for (name, _) in cpp_bound_names(d, src) {
+                                out.push((name, n.end_byte(), to));
+                            }
+                        }
+                    }
+                }
+                "parameter_declaration"
+                    if n.parent().and_then(|l| l.parent()).is_some_and(|o| {
+                        matches!(o.kind(), "lambda_declarator" | "lambda_expression")
+                    }) =>
+                {
+                    let (from, to) = cpp_block_bytes(n, &["lambda_expression"], whole);
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        out.push((cpp_field_name(d, src), from, to));
+                    }
+                }
+                "for_range_loop" => {
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        for (name, _) in cpp_bound_names(d, src) {
+                            out.push((name, n.start_byte(), n.end_byte()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        out.retain(|(n, _, _)| !n.is_empty());
+        out
+    }
+
     /// Go `cppCalls`: walks a function body and records each call site. Direct calls (`f()`),
     /// member calls (`x.f()` / `p->f()`), and scoped calls (`N::f()`) all record the trailing
     /// called name.
@@ -1342,6 +1423,7 @@ impl Cpp {
             }
             true
         });
+        let shadows = self.cpp_shadows(body, src);
         let mask = *CPP_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
@@ -1375,7 +1457,18 @@ impl Cpp {
                 up = p.parent();
             }
             match func.kind() {
-                "identifier" => self.b.call(caller_id, &node_text(func, src), line(c)),
+                "identifier" => {
+                    // graphify-rs-0gc.60: a local or parameter hides the name from its
+                    // declaration to the end of its block.
+                    let name = node_text(func, src);
+                    let at = func.start_byte();
+                    if !shadows
+                        .iter()
+                        .any(|(n, from, to)| *n == name && *from <= at && at < *to)
+                    {
+                        self.b.call(caller_id, &name, line(c));
+                    }
+                }
                 "field_expression" => {
                     if let Some(f) = func.child_by_field_name("field") {
                         let recv = recv_text(Some(func), Some(f), src);
@@ -1418,6 +1511,18 @@ impl Cpp {
             true
         });
     }
+}
+
+/// `cpp_scope` in bytes: the span of the nearest ancestor of `n` that is one of `kinds`.
+fn cpp_block_bytes(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if kinds.contains(&x.kind()) {
+            return (x.start_byte(), x.end_byte());
+        }
+        p = x.parent();
+    }
+    whole
 }
 
 /// The class, struct, union or enum specifier that spans bytes `start..end` under `n`.
