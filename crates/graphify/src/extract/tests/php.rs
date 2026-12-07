@@ -2191,8 +2191,18 @@ fn test_php_two_traits_declaring_a_name_tie_for_explicit_scope() {
             "<?php\nclass Caller {\n    public function viaScope() { return Child::helper(); }\n}\n",
         ),
     ]);
-    assert!(!has_edge(&ext, "Caller.viaScope()", "calls", "Mixin.helper()"));
-    assert!(!has_edge(&ext, "Caller.viaScope()", "calls", "Other.helper()"));
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Mixin.helper()"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Caller.viaScope()",
+        "calls",
+        "Other.helper()"
+    ));
 }
 
 #[test]
