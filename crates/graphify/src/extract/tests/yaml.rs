@@ -228,6 +228,26 @@ fn documents_with_one_label_keep_distinct_keys() {
     );
     let metadata: Vec<_> = res.nodes.iter().filter(|n| n.label == "metadata").collect();
     assert_eq!(metadata.len(), 2, "{:?}", labels(&res));
+    let name: Vec<_> = res.nodes.iter().filter(|n| n.label == "name").collect();
+    assert_eq!(name.len(), 2, "{:?}", labels(&res));
+}
+
+#[test]
+fn nested_keys_are_keyed_by_full_path() {
+    // bead 0gc.27: Service web / Deployment web, each with its own metadata.name.
+    let res = run(
+        "k8s.yaml",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n",
+    );
+    let doc_labels = labels(&res);
+    assert!(doc_labels.contains(&"Service web") && doc_labels.contains(&"Deployment web"));
+    assert_eq!(res.nodes.iter().filter(|n| n.label == "name").count(), 2);
+    // inside one document: same leaf key under two parents
+    let res = run(
+        "compose.yaml",
+        "services:\n  web:\n    healthcheck:\n      test: a\n  db:\n    healthcheck:\n      test: b\n",
+    );
+    assert_eq!(res.nodes.iter().filter(|n| n.label == "test").count(), 2);
 }
 
 #[test]
@@ -281,7 +301,7 @@ fn merge_key_sequence_earlier_map_wins() {
     let n = res
         .nodes
         .iter()
-        .find(|n| n.id == "docker_compose_web_common")
+        .find(|n| n.id == "docker_compose_services_web_common")
         .expect("web common");
     assert_eq!(n.source_location, "L2");
 }

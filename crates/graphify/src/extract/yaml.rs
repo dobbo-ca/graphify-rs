@@ -244,7 +244,12 @@ impl Out {
                 self.add_node(&key_id, &key, loc);
                 self.add_edge(parent_id, &key_id, loc);
                 if val.is_mapping() || val.is_sequence() {
-                    self.walk(&val, &key_id, Some(&key), depth + 1);
+                    // Full key path, so equal keys under different parents keep their own ids.
+                    let path = match parent_key {
+                        Some(p) => format!("{p} {key}"),
+                        None => key.clone(),
+                    };
+                    self.walk(&val, &key_id, Some(&path), depth + 1);
                 }
             }
         } else if let Some(items) = node.items() {
