@@ -1452,12 +1452,7 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
 /// counterpart: it takes arguments, is a template, a constructor, destructor or operator, is
 /// pure (`= 0`), defaulted or deleted, or lies under a preprocessor conditional.
 fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
-    let norm = |n: Node<'_>| {
-        node_text(n, src)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let norm = |n: Node<'_>| gostd::strings::fields(&node_text(n, src)).join(" ");
     let Some(ty) = m.child_by_field_name("type") else {
         return String::new();
     };
@@ -1538,7 +1533,7 @@ fn cpp_conditional(n: Node<'_>, src: &[u8]) -> bool {
 fn cpp_include_guard(a: Node<'_>, src: &[u8]) -> bool {
     if a.kind() != "preproc_ifdef"
         || a.parent().is_none_or(|p| p.kind() != "translation_unit")
-        || !node_text(a, src).trim_start().starts_with("#ifndef")
+        || a.child(0).is_none_or(|c| c.kind() != "#ifndef")
     {
         return false;
     }

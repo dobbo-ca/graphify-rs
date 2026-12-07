@@ -1860,3 +1860,14 @@ fn a_bare_call_in_a_method_binds_a_member_of_its_own_class() {
         "{edges:?}"
     );
 }
+
+// Two classes of one name in different files each keep the edge to their own inline member.
+#[test]
+fn a_bare_call_in_an_inline_method_survives_a_same_named_class_elsewhere() {
+    let body = "struct Log {\n  void run() { flush(); }\n  void flush() {}\n};\n";
+    let (_, edges) = graph(&[("a/log.h", body), ("b/log.h", body)]);
+    assert!(
+        has(&edges, "Log.run()", "calls", "Log.flush()"),
+        "{edges:?}"
+    );
+}

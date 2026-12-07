@@ -1763,19 +1763,15 @@ impl Binder<'_, '_> {
                         // B12: a bare call in a method (`Next()` in `Box::Run`) names a member
                         // of the method's own class when the class has one of that name: a free
                         // function of that name is not a candidate. A definition is preferred to
-                        // a declaration, and a class defined twice has no one member. Otherwise
-                        // the set stands.
+                        // a declaration. Otherwise the set stands.
                         let class = self.cpp.class_of(&c.caller_id);
                         let own = |id: &str| self.cpp.class_of(id) == class;
                         let pick = |concrete: &[String], full: &[String]| -> Vec<String> {
-                            if !self.cpp.single_class(class) {
-                                return Vec::new();
-                            }
                             let m = keep(concrete, own);
                             if m.is_empty() { keep(full, own) } else { m }
                         };
-                        let h = pick(&*here, ids2(self.local, &r.file, &c.callee));
-                        let a = pick(&*all, ids(self.global, &c.callee));
+                        let h = pick(&here, ids2(self.local, &r.file, &c.callee));
+                        let a = pick(&all, ids(self.global, &c.callee));
                         here = Cow::Owned(h);
                         all = Cow::Owned(a);
                     }

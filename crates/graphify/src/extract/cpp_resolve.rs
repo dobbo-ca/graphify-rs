@@ -369,11 +369,6 @@ impl CppTypes {
         self.class_of.get(id).map_or("", String::as_str)
     }
 
-    /// Whether `class` is defined at most once in the corpus.
-    pub(crate) fn single_class(&self, class: &str) -> bool {
-        self.classes.get(class).is_none_or(|at| at.len() == 1)
-    }
-
     /// Whether `caller` is a member of a class that has a member `name`.
     pub(crate) fn owns_member(&self, caller: &str, name: &str) -> bool {
         let class = self.class_of(caller);
