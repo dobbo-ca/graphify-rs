@@ -3989,3 +3989,100 @@ fn test_module_path_call_into_an_inline_module_binds_in_the_file_d125() {
         assert!(conf("src/lib.rs:run()", t).is_empty(), "{t}");
     }
 }
+
+/// The `implements` / `inherits` / `references` edges of one file, as (source, relation, target).
+fn trait_edges(src: &str) -> BTreeSet<(String, String, String)> {
+    let ext = run(&[("lib.rs", src)]);
+    let mut out = BTreeSet::new();
+    for r in ["implements", "inherits", "references"] {
+        for (s, t) in pairs(&ext, r) {
+            out.insert((s, r.to_string(), t));
+        }
+    }
+    out
+}
+
+fn edge_set(v: &[(&str, &str, &str)]) -> BTreeSet<(String, String, String)> {
+    v.iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect()
+}
+
+const TEMPS: &str = "pub struct Celsius(pub f64);\npub struct Fahrenheit(pub f64);\n";
+const JOBS: &str = "pub struct Job;\npub struct Report;\n";
+
+#[test]
+fn test_rust_prelude_trait_argument_is_not_implemented_d141() {
+    // Upstream #5332: `impl From<Celsius> for Fahrenheit` made `Fahrenheit implements Celsius`.
+    let got = trait_edges(&format!(
+        "{TEMPS}impl From<Celsius> for Fahrenheit {{\n    fn from(c: Celsius) -> Self {{\n        Fahrenheit(c.0)\n    }}\n}}\n"
+    ));
+    assert!(!got.iter().any(|e| e.1 == "implements"), "{got:?}");
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "references", "Celsius")])
+                .into_iter()
+                .next()
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn test_rust_prelude_supertrait_argument_is_not_inherited_d141() {
+    let got = trait_edges(&format!("{TEMPS}pub trait Reading: Into<Celsius> {{}}\n"));
+    assert!(!got.iter().any(|e| e.1 == "inherits"), "{got:?}");
+}
+
+#[test]
+fn test_rust_fn_sugar_supertrait_is_not_inherited_d141() {
+    for sup in ["Fn(Job) -> Report", "for<'a> Fn(&'a Job) -> Report"] {
+        let got = trait_edges(&format!("{JOBS}pub trait Handler: {sup} {{}}\n"));
+        assert!(!got.iter().any(|e| e.1 == "inherits"), "{sup}: {got:?}");
+    }
+}
+
+#[test]
+fn test_rust_user_trait_argument_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait Convert<T> {{}}\nimpl Convert<Celsius> for Fahrenheit {{}}\npub trait Reading: Convert<Celsius> {{}}\n"
+    ));
+    for e in [
+        ("Fahrenheit", "implements", "Convert"),
+        ("Reading", "inherits", "Convert"),
+    ] {
+        assert!(
+            got.contains(&edge_set(&[e]).into_iter().next().unwrap()),
+            "{e:?} {got:?}"
+        );
+    }
+    assert!(
+        !got.iter().any(|e| e.2 == "Celsius" && e.1 != "references"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_local_prelude_name_trait_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait From<T> {{}}\nimpl From<Celsius> for Fahrenheit {{}}\n"
+    ));
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "implements", "From")])
+                .into_iter()
+                .next()
+                .unwrap()
+        ),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_generic_type_parameter_is_not_a_reference_d141() {
+    // Upstream #5680: `T` is a parameter, but a real type of the same name outside it resolves.
+    let got = trait_edges(
+        "pub trait Tr {}\npub struct Box<T: Tr> {\n    inner: T,\n}\nimpl<T: Tr> Box<T> {\n    pub fn get(&self) -> &T {\n        &self.inner\n    }\n}\n",
+    );
+    assert!(!got.iter().any(|e| e.2 == "T"), "{got:?}");
+}
