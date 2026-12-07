@@ -301,6 +301,42 @@ fn test_enrich_continues_after_note_failure() {
     assert_eq!(*be.calls.borrow(), ["f0", "f1", "f2", "f3"]);
 }
 
+// Upstream #5099 (a slice that fails must not leave its parent cached as complete): Go extracts a
+// note whole, so the analogue is that a failed note is never cached and is retried next run.
+#[test]
+fn test_enrich_failed_note_is_retried_not_cached() {
+    let fail = FakeBackend {
+        fail_on: BTreeSet::from(["f1".to_string()]),
+        ..FakeBackend::default()
+    };
+    let ns: Vec<Note> = (0..2)
+        .map(|i| Note {
+            id: format!("f{i}"),
+            file: format!("learnings/f{i}.md"),
+            content: "x".to_string(),
+        })
+        .collect();
+    let (_, cache) = enrich(
+        &Config {
+            backend: Some(&fail),
+        },
+        base_extraction(),
+        &ns,
+        Cache::new(),
+    )
+    .expect("Enrich");
+    assert!(!cache.contains_key("f1"));
+    let ok = FakeBackend::default();
+    enrich(
+        &Config { backend: Some(&ok) },
+        base_extraction(),
+        &ns,
+        cache,
+    )
+    .expect("Enrich");
+    assert_eq!(*ok.calls.borrow(), ["f1"]);
+}
+
 /// Added (R6): Go `Enrich` with a nil backend returns `semantic: no backend configured`
 /// (`semantic.go:101`); no Go test pins the text.
 #[test]
