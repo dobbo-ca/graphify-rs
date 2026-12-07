@@ -948,6 +948,28 @@ fn test_nested_token_trees_are_scanned() {
 }
 
 #[test]
+fn test_parsed_call_keeps_the_edge_over_an_earlier_macro_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn compute(x: u8) -> u8 { x }\n\
+         fn run() {\n    assert_eq!(compute(2), 2);\n    let _ = compute(2);\n}\n",
+    )]);
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let at: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls"
+                && by_id[e.source.as_str()].label == "run()"
+                && by_id[e.target.as_str()].label == "compute()"
+        })
+        .map(|e| e.source_location.to_string())
+        .collect();
+    // Graph::add_edge keeps the first edge: the parsed call (L4) precedes the macro one (L3).
+    assert_eq!(at.first().map(String::as_str), Some("L4"));
+}
+
+#[test]
 fn test_call_inside_macro_reaches_a_function_imported_from_another_file() {
     let ext = run(&[
         (

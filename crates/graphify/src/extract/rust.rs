@@ -1440,6 +1440,8 @@ impl Ex<'_> {
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_rust");
+        // B44: macro-argument calls come after every parsed call, so a parsed call wins the dedupe.
+        let mut deferred = Vec::new();
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -1491,17 +1493,20 @@ impl Ex<'_> {
                     // A macro is no free function: the resolver skips the preference.
                     self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
                     if macro_args_are_exprs(&name) {
+                        let at = self.b.res.calls.len();
                         for i in 0..c.child_count() {
                             if let Some(t) = c.child(i).filter(|t| t.kind() == "token_tree") {
                                 self.token_tree_calls(t, caller_id);
                             }
                         }
+                        deferred.extend(self.b.res.calls.drain(at..));
                     }
                 }
                 _ => {}
             }
             true
         });
+        self.b.res.calls.extend(deferred);
     }
 }
 
