@@ -345,4 +345,10 @@ fn inherited_field_fails_closed() {
         "struct A1 { void Work(); };\nstruct A2 { void Work(); };\nstruct L { A1 actions; };\nstruct R { A2 actions; };\nstruct Two : L, R {};\nstruct Dia1 : L {};\nstruct Dia2 : L {};\nstruct Dia : Dia1, Dia2 {};\nstruct Ext : L, Missing {};\nstruct Mid : L { int actions(); };\nstruct Low : Mid {};\nvoid A(Two& x) { x.actions.Work(); }\nvoid B(Dia& x) { x.actions.Work(); }\nvoid C(Ext& x) { x.actions.Work(); }\nvoid D(Low& x) { x.actions.Work(); }\n",
     )]);
     assert!(e.is_empty(), "{e:?}");
+    // a member of an anonymous union in the derived class hides the base field
+    let e = edges(&[(
+        "a.cpp",
+        "struct First { void Work(); };\nstruct Second { void Work(); };\nstruct Base { First actions; };\nstruct Derived : Base {\n  union { Second actions; int k; };\n};\nvoid Run(Derived& x) { x.actions.Work(); }\n",
+    )]);
+    assert!(e.is_empty(), "{e:?}");
 }

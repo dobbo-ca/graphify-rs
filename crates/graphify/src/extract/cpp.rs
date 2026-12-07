@@ -874,6 +874,7 @@ impl Cpp {
             if m.kind() == "field_declaration" {
                 self.cpp_nested_type(m, type_id, src);
                 self.cpp_fields(m, type_id, name, src);
+                self.cpp_anon_fields(m, name, src);
             }
             // `template <class T> static T v;` is a variable template member.
             if m.kind() == "template_declaration" {
@@ -1285,6 +1286,42 @@ impl Cpp {
                 is_abstract: true,
                 ..Def::default()
             });
+        }
+    }
+
+    /// The fields of an anonymous union or struct member belong to the enclosing class: each is
+    /// recorded as a field fact only (no node), so a field of that name hides a base field.
+    fn cpp_anon_fields(&mut self, m: Node<'_>, owner: &str, src: &[u8]) {
+        let Some(spec) = m.child_by_field_name("type") else {
+            return;
+        };
+        if !matches!(spec.kind(), "union_specifier" | "struct_specifier")
+            || spec.child_by_field_name("name").is_some()
+            || m.child_by_field_name("declarator").is_some()
+        {
+            return;
+        }
+        let Some(body) = spec.child_by_field_name("body") else {
+            return;
+        };
+        for i in 0..body.named_child_count() {
+            let Some(f) = body.named_child(i) else {
+                continue;
+            };
+            if f.kind() != "field_declaration" {
+                continue;
+            }
+            for j in 0..f.child_count() {
+                let Some(d) = f.child(j) else { continue };
+                if f.field_name_for_child(j) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+                    continue;
+                }
+                let fname = cpp_field_name(d, src);
+                if !fname.is_empty() {
+                    self.b.res.cpp_types.push(format!("F\t{owner}\t{fname}\t"));
+                }
+            }
+            self.cpp_anon_fields(f, owner, src);
         }
     }
 
