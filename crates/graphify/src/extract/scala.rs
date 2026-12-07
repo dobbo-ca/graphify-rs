@@ -157,7 +157,7 @@ impl Builder {
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
             ) {
-                self.scala_nested_type(m, &type_id, src);
+                self.scala_nested_type(m, &type_id, &skip, src);
                 continue;
             }
             self.scala_member(&type_id, &name, m, &skip, false, src);
@@ -166,8 +166,14 @@ impl Builder {
 
     /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
     /// `contains` edge from it, and a node for each method. Like a method of a nested type in the
-    /// other languages it has no def, so nothing binds to it by name; its calls are recorded.
-    fn scala_nested_type(&mut self, n: Node<'_>, outer_id: &str, src: &[u8]) {
+    /// other languages it has no def, so nothing binds to it by name; its calls are not recorded.
+    fn scala_nested_type(
+        &mut self,
+        n: Node<'_>,
+        outer_id: &str,
+        outer: &HashSet<String>,
+        src: &[u8],
+    ) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
@@ -184,7 +190,11 @@ impl Builder {
             ..Edge::default()
         });
         let body = n.child_by_field_name("body");
-        let skip = scala_type_params(n, &scala_nested(body, src), src);
+        // The owner's type parameters and nested types, and this type's own name, are not refs.
+        let mut known = scala_nested(body, src);
+        known.extend(outer.iter().cloned());
+        known.insert(name.clone());
+        let skip = scala_type_params(n, &known, src);
         let Some(body) = body else { return };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
@@ -192,7 +202,7 @@ impl Builder {
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
             ) {
-                self.scala_nested_type(m, &type_id, src);
+                self.scala_nested_type(m, &type_id, &skip, src);
             } else {
                 self.scala_member(&type_id, &name, m, &skip, true, src);
             }
@@ -243,7 +253,10 @@ impl Builder {
             });
         }
         self.scala_signature(&mid, m, skip, src);
-        self.scala_calls(m.child_by_field_name("body"), &mid, src);
+        // A nested method has no def, so a call from it could not bind to its siblings.
+        if !nested {
+            self.scala_calls(m.child_by_field_name("body"), &mid, src);
+        }
     }
 
     /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else

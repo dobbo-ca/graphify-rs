@@ -705,7 +705,7 @@ impl Ex<'_> {
     /// D-162: a type nested in the type `outer_id`: a node keyed under the outer id, with a
     /// `contains` edge from it, and a node for each method and constructor, so same-named nested
     /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
-    /// nothing binds to it by name; its calls are recorded.
+    /// nothing binds to it by name; its calls are not recorded, as they could not bind to its siblings.
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
     fn cs_nested(&mut self, n: Node<'_>, outer_id: &str, tps: &HashSet<String>) {
@@ -737,8 +737,6 @@ impl Ex<'_> {
             let mid = self.b.child_id(&type_id, &mname);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
             self.cs_contains(&type_id, &mid, m);
-            let mtps = cs_type_params(m, &tps, src);
-            self.cs_calls(m, &mid, &HashMap::new(), &mtps);
         }
     }
 

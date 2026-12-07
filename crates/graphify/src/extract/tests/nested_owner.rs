@@ -218,3 +218,75 @@ fn test_scala_same_named_nested_types_preserve_both_owners() {
         true,
     );
 }
+
+/// The labels of `rel` edges leaving a node labelled `from`.
+fn out_of(nodes: &[Node], edges: &[Edge], from: &str, rel: &str) -> Vec<String> {
+    let label = |id: &str| nodes.iter().find(|n| n.id == id).map(|n| n.label.clone());
+    edges
+        .iter()
+        .filter(|e| e.relation.as_str() == rel && label(&e.source).as_deref() == Some(from))
+        .filter_map(|e| label(&e.target))
+        .collect()
+}
+
+#[test]
+fn test_java_nested_own_types_and_owner_params_are_not_refs() {
+    let (nodes, edges) = run(&[
+        ("Builder.java", "class Builder {\n}\n"),
+        ("A.java", "class A {\n}\n"),
+        ("T.java", "class T {\n}\n"),
+        (
+            "Foo.java",
+            "class Foo<T> {\n static class Builder {\n  Builder size(int n) { return this; }\n }\n static class A {\n  B make() { return null; }\n }\n static class B {\n  A back() { return null; }\n  T get() { return null; }\n }\n}\n",
+        ),
+    ]);
+    for m in ["Builder.size()", "B.make()", "B.back()", "B.get()"] {
+        assert_eq!(
+            out_of(&nodes, &edges, m, "references"),
+            [] as [&str; 0],
+            "{m}"
+        );
+    }
+}
+
+#[test]
+fn test_java_lone_nested_type_binds_only_with_its_owner_or_file() {
+    let item = "class Item {\n static class Builder {\n  Builder setEnabled(boolean x) { return this; }\n }\n}\n";
+    for expr in [
+        "new Other.Builder().setEnabled(true);",
+        "new Builder().setEnabled(true);",
+    ] {
+        let loader = format!("class Loader {{\n void run() {{ {expr} }}\n}}\n");
+        let (nodes, edges) = run(&[("Item.java", item), ("Loader.java", &loader)]);
+        assert!(run_targets(&nodes, &edges).is_empty(), "{expr}");
+    }
+}
+
+#[test]
+fn test_java_nested_type_as_static_call_receiver() {
+    let item = "class Item {\n static class Builder {\n  static Builder create() { return null; }\n }\n}\n";
+    let loader = "class Loader {\n void run() { Item.Builder.create(); }\n}\n";
+    let (nodes, edges) = run(&[("Item.java", item), ("Loader.java", loader)]);
+    assert_eq!(
+        out_of(&nodes, &edges, "Loader.run()", "calls"),
+        ["Builder.create()"]
+    );
+}
+
+#[test]
+fn test_csharp_scala_nested_sibling_call_does_not_bind_to_namesake() {
+    let (nodes, edges) = run(&[
+        ("Util.cs", "class Util {\n static void Check() {}\n}\n"),
+        (
+            "Outer.cs",
+            "class Outer {\n class Builder {\n  void Build() { Check(); }\n  void Check() {}\n }\n}\n",
+        ),
+        ("Util.scala", "object Util {\n  def check(): Unit = {}\n}\n"),
+        (
+            "Outer.scala",
+            "object Outer {\n  class Builder {\n    def build(): Unit = { check() }\n    def check(): Unit = {}\n  }\n}\n",
+        ),
+    ]);
+    assert!(out_of(&nodes, &edges, "Builder.Build()", "calls").is_empty());
+    assert!(out_of(&nodes, &edges, "Builder.build()", "calls").is_empty());
+}

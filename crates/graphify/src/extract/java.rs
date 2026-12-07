@@ -105,14 +105,14 @@ fn java_type(
     b: &mut Builder,
     rets: &mut HashMap<String, String>,
     n: Node<'_>,
-    outer: Option<(&str, &str)>,
+    outer: Option<(&str, &str, &HashSet<String>)>,
     src: &[u8],
 ) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
     }
-    let type_id = if let Some((oid, _)) = outer {
+    let type_id = if let Some((oid, _, _)) = outer {
         let id = b.child_id(oid, &name);
         b.add_node(&id, &name, line(n));
         b.res.edges.push(Edge {
@@ -132,6 +132,11 @@ fn java_type(
     };
     let mut nested = HashSet::new();
     java_nested_types(n, src, &mut nested);
+    // A nested type sees its owner's type parameters, its own name and its siblings.
+    if let Some((_, _, o)) = outer {
+        nested.extend(o.iter().cloned());
+        nested.insert(name.clone());
+    }
     let skip = java_type_params(n, src, &nested);
     java_supertypes(b, &type_id, n, &skip, src);
     java_annotations(b, &type_id, n, &skip, src);
@@ -167,7 +172,9 @@ fn java_type(
             | "interface_declaration"
             | "enum_declaration"
             | "record_declaration"
-            | "annotation_type_declaration" => java_type(b, rets, m, Some((&type_id, &name)), src),
+            | "annotation_type_declaration" => {
+                java_type(b, rets, m, Some((&type_id, &name, &skip)), src)
+            }
             "enum_constant" => java_enum_constant(b, rets, &type_id, m, src),
             "enum_body_declarations" => {
                 // Enum methods have no node here, only the fields count.
@@ -187,7 +194,7 @@ fn java_type(
                         | "enum_declaration"
                         | "record_declaration"
                         | "annotation_type_declaration" => {
-                            java_type(b, rets, f, Some((&type_id, &name)), src)
+                            java_type(b, rets, f, Some((&type_id, &name, &skip)), src)
                         }
                         _ => {}
                     }
@@ -1416,7 +1423,7 @@ pub(crate) fn resolve_java_chains(
         // D-162: `Item/Builder` keeps the `Builder` nested in an `Item`, and, with none, the
         // namesakes it could not tell apart.
         let quals: Vec<&str> = name.split('/').rev().skip(1).collect();
-        if !quals.is_empty() && defs.len() > 1 {
+        if !quals.is_empty() {
             let depth = |id: &String| -> Option<usize> {
                 let (mut cur, mut hit) = (id.as_str(), 0);
                 for q in &quals {
@@ -1439,14 +1446,20 @@ pub(crate) fn resolve_java_chains(
                 .map(|f| f.0)
                 .collect();
         }
+        let near_file = id_file.get(near).map_or("", String::as_str);
         if defs.len() > 1 {
-            let near_file = id_file.get(near).map_or("", String::as_str);
             defs = keep(&defs, |id| {
                 node_file.get(id).map_or("", String::as_str) == near_file
             });
         }
         // A "#" def has no node to bind.
-        if defs.len() == 1 && !defs[0].starts_with('#') {
+        // ponytail: an unqualified nested type binds only in its own file, not through an import.
+        if defs.len() == 1
+            && !defs[0].starts_with('#')
+            && (!quals.is_empty()
+                || !parent.contains_key(defs[0].as_str())
+                || node_file.get(&defs[0]).map_or("", String::as_str) == near_file)
+        {
             return defs.swap_remove(0);
         }
         String::new()
@@ -1492,6 +1505,13 @@ pub(crate) fn resolve_java_chains(
         }
         String::new()
     };
+    let nested_in = |t: &str, name: &str| -> Option<String> {
+        let mut hit = parent
+            .iter()
+            .filter(|(id, p)| **p == t && node_label.get(**id) == Some(&name));
+        let first = hit.next()?.0;
+        hit.next().is_none().then(|| first.to_string())
+    };
     let chain_type = |enc: &str, caller: &str| -> String {
         let links: Vec<&str> = enc.split('.').collect();
         let mut t = owner.get(caller).cloned().unwrap_or_default();
@@ -1513,6 +1533,13 @@ pub(crate) fn resolve_java_chains(
                 return String::new();
             }
             let m = method_on(&t, call);
+            // `Outer.Inner.m()`: a link naming a type nested in `t`.
+            if m.is_empty()
+                && let Some(nt) = nested_in(&t, call)
+            {
+                t = nt;
+                continue;
+            }
             // No method of that name: a field of the type.
             let (key, near) = if m.is_empty() {
                 (format!("{t}.{call}"), t.clone())
