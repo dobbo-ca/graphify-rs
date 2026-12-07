@@ -2199,9 +2199,15 @@ impl Js {
                     if f.child_by_field_name("object")
                         .is_some_and(|o| o.kind() == "identifier")
                         && let Some(t) = self.js_news.type_of(c, &recv)
-                        && !JS_NEW_BUILTINS.contains(t)
+                        && (t.starts_with(TS_TYPED_RECV) || !JS_NEW_BUILTINS.contains(t))
                     {
-                        recv = t.to_string();
+                        // An annotation keeps the typed encoding: the resolver then needs the
+                        // type declared or imported by this file.
+                        recv = if t.starts_with(TS_TYPED_RECV) {
+                            format!("{t}\x00{recv}")
+                        } else {
+                            t.to_string()
+                        };
                     } else if f
                         .child_by_field_name("object")
                         .is_some_and(|o| o.kind() == "identifier")

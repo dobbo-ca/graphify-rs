@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use gositter::Node;
 
 use super::builder::{bind_type, node_text};
+use super::javascript::TS_TYPED_RECV;
 
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
@@ -59,6 +60,17 @@ fn is_block(kind: &str) -> bool {
 
 fn span(n: Node<'_>) -> Span {
     (n.start_byte(), n.end_byte())
+}
+
+/// The class a parameter or declarator `n` is annotated with (`r: Repo`), when its `field` is a
+/// plain identifier and the annotation is a bare type name (no generic, union or `any`).
+fn annotated_class(n: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
+    if n.child_by_field_name(field)?.kind() != "identifier" {
+        return None;
+    }
+    let t = n.child_by_field_name("type")?;
+    let t = t.named_child(0).filter(|t| t.kind() == "type_identifier")?;
+    Some(format!("{TS_TYPED_RECV}{}", node_text(t, src)))
 }
 
 /// Every name a binding or assignment pattern holds. A property or element target
@@ -145,6 +157,19 @@ impl JsNews {
             }
             for nm in names {
                 self.clear(scope, &nm);
+            }
+            // `(r: Repo)`: a plain parameter with a simple class annotation is that class.
+            if let Some(ps) = n.child_by_field_name("parameters") {
+                for i in 0..ps.named_child_count() {
+                    if let Some(p) = ps.named_child(i)
+                        && let Some(t) = annotated_class(p, "pattern", src)
+                        && let Some(id) = p.child_by_field_name("pattern")
+                    {
+                        let id = node_text(id, src).into_owned();
+                        // Overwrite the cleared slot: `bind_type` would keep a differing second binding empty.
+                        self.scopes.entry(scope).or_default().insert(id, t);
+                    }
+                }
             }
         } else if is_block(kind) {
             scope = span(n);
@@ -313,7 +338,8 @@ impl JsNews {
                 None => format!("={}@{}", v, n.end_byte()),
             }
         } else {
-            String::new()
+            // Last resort, after the alias and function-value forms: `const r: Repo = make()`.
+            annotated_class(n, "name", src).unwrap_or_default()
         };
         let nm = node_text(nm, src).into_owned();
         bind_type(self.scopes.entry(at).or_default(), &nm, &typ);

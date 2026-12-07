@@ -606,3 +606,63 @@ fn ts_alias_of_a_non_function_declaration_binds_nothing() {
     );
     assert_eq!(ok, ["app_ts_target"]);
 }
+
+// graphify-rs-0gc.72: a plain class annotation types a parameter or a local (upstream #4598),
+// and an unannotated, `any` or generic one types nothing.
+#[test]
+fn annotated_parameters_and_locals_type_the_receiver() {
+    let get = |b: &str| ts_get_targets(b, "app_ts_f");
+    let p = "export function f(c: Cache) { return c.get(); }";
+    assert_eq!(get(p), ["lib_ts_cache_get"]);
+    let l = "export function f() { const c: Store = make(); return c.get(); }";
+    assert_eq!(get(l), ["lib_ts_store_get"]);
+    for b in [
+        "export function f(c) { return c.get(); }",
+        "export function f(c: any) { return c.get(); }",
+        "export function f(c: Cache | null) { return c.get(); }",
+        "export function f(c: Array<Cache>) { return c.get(); }",
+        "export function f(c: Cache, d: Store) { c = d; return c.get(); }",
+    ] {
+        assert!(get(b).is_empty(), "{b}");
+    }
+}
+
+fn ts_calls(files: &[(&str, &str)], caller: &str) -> Vec<String> {
+    let results: Vec<_> = files
+        .iter()
+        .map(|(r, s)| crate::extract::file_from_bytes(r, s.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+    crate::extract::resolve(&results, &names, 1)
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(caller))
+        .map(|e| e.target.clone())
+        .collect()
+}
+
+// Review of #287: an annotation is the last resort, so an annotated alias or function value keeps
+// its alias / `!fn` binding.
+#[test]
+fn annotated_alias_and_function_value_still_bind() {
+    let a = "function helper() {}\nconst h: Handler = helper;\nexport function f() { h(); }\n";
+    assert_eq!(ts_calls(&[("app.ts", a)], "app_ts_f"), ["app_ts_helper"]);
+    let b =
+        "export const helper: Fn = () => {};\nconst h = helper;\nexport function f() { h(); }\n";
+    assert_eq!(ts_calls(&[("app.ts", b)], "app_ts_f"), ["app_ts_helper"]);
+}
+
+// Review of #287: an annotation naming an imported external type does not bind to an unrelated
+// class of the same name that the file neither declares nor imports.
+#[test]
+fn annotation_needs_the_type_declared_or_imported() {
+    let other = ("other.ts", "export class Logger { log() {} }\n");
+    let ext =
+        "import { Logger } from '@nestjs/common';\nexport function f(l: Logger) { l.log(); }\n";
+    assert!(ts_calls(&[other, ("app.ts", ext)], "app_ts_f").is_empty());
+    let own = "import { Logger } from './other';\nexport function f(l: Logger) { l.log(); }\n";
+    assert_eq!(
+        ts_calls(&[other, ("app.ts", own)], "app_ts_f"),
+        ["other_ts_logger_log"]
+    );
+}
