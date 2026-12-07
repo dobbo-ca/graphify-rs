@@ -21,7 +21,7 @@ gositter-grammars = { git = "https://github.com/dobbo-ca/gositter-rs", rev = "12
 deflate = { git = "https://github.com/dobbo-ca/deflate-rs", rev = "ae5a0e743fd7169be12892710270860deb457d00" }
 
 # yaml-rs (pure-Rust YAML loader with PyYAML safe_load semantics and node marks), pinned by rev.
-yaml-rs = { git = "https://github.com/dobbo-ca/yaml-rs", rev = "d6e284e768cafcc36308384eca174c8cdca1e654" }
+yaml-rs = { git = "https://github.com/dobbo-ca/yaml-rs", rev = "eed72080c914eb2b978778904bbc1c8555853e5d" }
 
 [lints]
 workspace = true
