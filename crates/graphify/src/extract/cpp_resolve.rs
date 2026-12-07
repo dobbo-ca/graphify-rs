@@ -826,6 +826,7 @@ impl CppTypes {
         if t.is_empty() {
             return None;
         }
-        self.declaring(&t, callee)
+        // No unique declaring class: keep the class so the binder finds no candidate.
+        Some(self.declaring(&t, callee).unwrap_or(t))
     }
 }

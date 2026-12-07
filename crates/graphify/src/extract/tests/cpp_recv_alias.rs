@@ -229,3 +229,16 @@ fn derived_declaration_or_unknown_base_blocks_the_base_method() {
     )]);
     assert!(e.is_empty(), "{e:?}");
 }
+
+#[test]
+fn undefined_base_does_not_fall_back_to_a_receiver_named_like_a_file() {
+    let e = edges(&[
+        ("widget.hpp", "struct Widget : QWidget {};\n"),
+        ("logger.hpp", "struct Logger { void show(); };\n"),
+        (
+            "use.cpp",
+            "void Run(Widget& logger) {\n    logger.show();\n}\n",
+        ),
+    ]);
+    assert!(e.is_empty(), "{e:?}");
+}
