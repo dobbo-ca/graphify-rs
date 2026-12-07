@@ -1900,6 +1900,22 @@ impl Binder<'_, '_> {
                     } else if c.recv.is_empty() {
                     } else if !from {
                         tgt = self.py.symbol(&r.file, spec, &c.callee, &mut py_mod);
+                        // D-101 (#5253): `import b [as h]` of a module off the import path (a
+                        // `sys.path.insert` directory) binds `h.f()` to the one `f` of the one
+                        // `b.py`, as the receiver `b` did by its stem. A stdlib name never does.
+                        // ponytail: any unique stem, not only one a sys.path call names.
+                        if tgt.is_empty()
+                            && !spec.contains('.')
+                            && !PY_STDLIB.contains(&spec)
+                            && resolve_py_module(&r.file, spec, corpus).is_empty()
+                        {
+                            tgt = unique(ids(self.global, &c.callee), |id| {
+                                let f = text(id_file, id);
+                                text(owner, id).is_empty()
+                                    && path::ext(f) == ".py"
+                                    && stem_name(f) == spec
+                            });
+                        }
                     } else if self.py.symbol(&r.file, spec, name, &mut py_mod).is_empty() {
                         // The name is the submodule unless the package binds it to anything
                         // but that submodule.
@@ -1927,9 +1943,17 @@ impl Binder<'_, '_> {
                     } else if ind {
                         // D-152: a table value binds only to what the imported module defines.
                         continue;
-                    } else if c.recv.is_empty() && cm.ends_with(':') {
+                    } else if c.recv.is_empty()
+                        && (cm.ends_with(':')
+                            || from
+                                && !spec.starts_with('.')
+                                && resolve_py_module(&r.file, spec, corpus).is_empty())
+                    {
                         // An import in the function binds the callee to nothing else. A module
-                        // off the import path binds by its stem, as the name alone did.
+                        // off the import path binds by its stem, as the name alone did. D-101
+                        // (#5229): so does a from-import of a module the corpus does not hold,
+                        // so an external `from sqlalchemy import text` is no call of a local
+                        // `text`.
                         let stem = &spec[spec.rfind('.').map_or(0, |i| i + 1)..];
                         if from && !stem.is_empty() {
                             tgt = unique(ids(self.global, name), |id| {

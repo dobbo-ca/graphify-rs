@@ -128,3 +128,152 @@ fn test_py_aliased_import_call_in_method_and_decorated_bodies() {
     ];
     assert_eq!(got, want, "edges:\n got {got:?}\nwant {want:?}");
 }
+
+// #5229: a from-import of a module no scanned file provides is the call's evidence; a same-named
+// symbol elsewhere in the corpus must not capture it.
+#[test]
+fn test_py_external_from_import_does_not_bind_same_named_local() {
+    for (decl, callee, def) in [
+        (
+            "from sqlalchemy import text",
+            "text",
+            "def text(*args): pass\n",
+        ),
+        (
+            "from sqlalchemy import text as render",
+            "render",
+            "def render(*args): pass\n",
+        ),
+        ("from rdflib import Graph", "Graph", "class Graph: pass\n"),
+    ] {
+        let main = format!("{decl}\n\ndef check():\n    return {callee}()\n");
+        let got = call_edges(&[("app/migrate.py", &main), ("tools/convert.py", def)]);
+        assert!(got.is_empty(), "{decl}: {got:?}");
+    }
+}
+
+// Importing another symbol from a decoy module is not evidence for the external name.
+#[test]
+fn test_py_other_symbol_from_decoy_is_not_call_evidence() {
+    let got = call_edges(&[
+        (
+            "app/migrate.py",
+            concat!(
+                "from sqlalchemy import text\n",
+                "from tools.convert import helper\n",
+                "\n",
+                "def check():\n",
+                "    return text()\n"
+            ),
+        ),
+        ("tools/convert.py", "def text(): pass\ndef helper(): pass\n"),
+    ]);
+    assert!(got.is_empty(), "{got:?}");
+}
+
+// A local def still shadows the external import.
+#[test]
+fn test_py_local_def_shadows_external_import() {
+    let got = call_edges(&[
+        (
+            "app/migrate.py",
+            concat!(
+                "from sqlalchemy import text\n",
+                "def check():\n",
+                "    def text(): return 1\n",
+                "    return text()\n"
+            ),
+        ),
+        ("other.py", "def text(): pass\n"),
+    ]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("app/migrate.py:text()"), "{got:?}");
+}
+
+// #5253: `import b` after sys.path.insert of a non-package directory binds b.f() to the function.
+#[test]
+fn test_py_sys_path_insert_import_binds_member_call() {
+    for (ins, imp, recv) in [
+        ("sys.path.insert(0, '../../bin')", "import b", "b"),
+        (
+            "sys.path.append('../../bin')",
+            "import b as helper",
+            "helper",
+        ),
+    ] {
+        let main = format!("import sys\n{ins}\n{imp}\n\ndef other():\n    return {recv}.f()\n");
+        let got = call_edges(&[
+            ("bin/b.py", "def f():\n    return 1\n"),
+            ("skills/s/scripts/c.py", &main),
+        ]);
+        assert_eq!(got, ["other() -> bin/b.py:f()"], "{ins} {imp}");
+    }
+}
+
+// Two sys.path directories each holding b.py: the module name is ambiguous, nothing binds.
+#[test]
+fn test_py_sys_path_ambiguous_stem_does_not_bind() {
+    let got = call_edges(&[
+        ("bin/b.py", "def f():\n    return 1\n"),
+        ("tools/b.py", "def f():\n    return 2\n"),
+        (
+            "scripts/c.py",
+            concat!(
+                "import sys\n",
+                "sys.path.insert(0, '../bin')\n",
+                "sys.path.insert(0, '../tools')\n",
+                "import b\n",
+                "\n",
+                "def other():\n",
+                "    return b.f()\n"
+            ),
+        ),
+    ]);
+    assert!(got.iter().all(|e| !e.ends_with(":f()")), "{got:?}");
+}
+
+/// The "source -> target" labels of the inherits edges.
+fn inherits(srcs: &[(&str, &str)]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(f, _)| (*f).to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+    let lab: HashMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let mut out: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::INHERITS)
+        .map(|e| format!("{} -> {}", lab[e.source.as_str()], lab[e.target.as_str()]))
+        .collect();
+    out.sort();
+    out
+}
+
+// #5318: a parameterized base keeps its inherits edge and inherited calls.
+#[test]
+fn test_py_parameterized_base_inherits() {
+    let src = concat!(
+        "from typing import Generic, TypeVar\n",
+        "T = TypeVar('T')\n",
+        "class Base(Generic[T]):\n",
+        "    def ping(self):\n",
+        "        return 1\n",
+        "class C(Base[int]):\n",
+        "    def run(self):\n",
+        "        return self.ping()\n"
+    );
+    let got = inherits(&[("m.py", src)]);
+    assert!(got.contains(&"C -> Base".to_string()), "{got:?}");
+    let calls = call_edges(&[("m.py", src)]);
+    assert!(
+        calls.contains(&"C.run() -> m.py:Base.ping()".to_string()),
+        "{calls:?}"
+    );
+}
