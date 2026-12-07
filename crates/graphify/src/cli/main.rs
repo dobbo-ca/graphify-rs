@@ -1185,18 +1185,93 @@ fn ask_budget(s: &str) -> Result<i64, Error> {
     Ok(n)
 }
 
-/// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--context REL] [--seed X]... [--graph
-/// path]`. Any other flag is ignored, as Go and upstream do.
+/// `ask` defaults from the graph root's `.graphifyrc` (upstream `rcfile.load_graphifyrc`):
+/// `query_budget`, `query_depth` (1-6) and `demote_docs` (alias `query_demote_docs`). A bad
+/// line drops the whole file with a warning, as upstream; other keys are ignored.
+#[derive(Default)]
+struct AskRc {
+    budget: Option<i64>,
+    depth: Option<i64>,
+    demote_docs: Option<bool>,
+}
+
+fn ask_rc(path: &str) -> Result<AskRc, String> {
+    let mut rc = AskRc::default();
+    let Ok(b) = fs::read(path) else {
+        return Ok(rc);
+    };
+    let (mut demote, mut alias) = (None, None);
+    for (n, raw) in go_lossy(&b)
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .enumerate()
+    {
+        let line = trim_space(raw);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            return Err(format!(
+                "Invalid line {} in {path}: {raw:?} (expected key=value)",
+                n + 1
+            ));
+        };
+        let (key, val) = (trim_space(key), trim_space(val));
+        let bad = |want: &str| {
+            format!(
+                "Invalid {key} in {path} at line {}: {val:?}. Must be {want}.",
+                n + 1
+            )
+        };
+        match key {
+            "query_budget" => match val.parse::<i64>() {
+                Ok(v) if v > 0 => rc.budget = Some(v),
+                _ => return Err(bad("a positive integer")),
+            },
+            "query_depth" => match val.parse::<i64>() {
+                Ok(v) if (1..=6).contains(&v) => rc.depth = Some(v),
+                _ => return Err(bad("an integer from 1 to 6")),
+            },
+            "demote_docs" | "query_demote_docs" => {
+                let v = match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => return Err(bad("true or false")),
+                };
+                if key == "demote_docs" {
+                    demote = Some(v);
+                } else {
+                    alias = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    rc.demote_docs = demote.or(alias);
+    Ok(rc)
+}
+
+fn ask_depth(s: &str) -> Result<i64, Error> {
+    match atoi(s) {
+        Ok(n) if (1..=6).contains(&n) => Ok(n),
+        _ => Err(Error::Msg(
+            "--depth must be an integer from 1 to 6".to_string(),
+        )),
+    }
+}
+
+/// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]...
+/// [--graph path]`. Any other flag is ignored, as Go and upstream do.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let Some(question) = args.first() else {
         return Err(Error::Msg(
-            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--context REL] [--seed X]... [--graph path]"#
+            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--graph path]"#
                 .to_string(),
         ));
     };
-    let (mut dfs, mut budget, mut relations, mut seeds) = (false, 2000, Vec::new(), Vec::new());
-    let mut demote_docs = true;
+    let (mut dfs, mut budget, mut relations, mut seeds) = (false, None, Vec::new(), Vec::new());
+    let (mut depth, mut demote_docs) = (None, None);
     let mut graph_path = default_graph_path();
     let rest = &args[1..];
     let mut i = 0;
@@ -1209,8 +1284,13 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         if a == "--dfs" {
             dfs = true;
         } else if a == "--no-doc-demotion" {
-            demote_docs = false;
-        } else if matches!(flag, "--budget" | "--context" | "--seed" | "--graph") {
+            demote_docs = Some(false);
+        } else if matches!(a, "--demote-docs" | "--doc-demotion") {
+            demote_docs = Some(true);
+        } else if matches!(
+            flag,
+            "--budget" | "--depth" | "--context" | "--seed" | "--graph"
+        ) {
             let v = match inline {
                 Some(v) => Some(v.to_string()),
                 None if i + 1 < rest.len() => {
@@ -1227,7 +1307,8 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
                 }
                 // as Go and upstream: a flag with no value, and any other flag, is ignored
                 (_, None) => {}
-                ("--budget", Some(v)) => budget = ask_budget(&v)?,
+                ("--budget", Some(v)) => budget = Some(ask_budget(&v)?),
+                ("--depth", Some(v)) => depth = Some(ask_depth(&v)?),
                 ("--context", Some(v)) => relations.push(v),
                 ("--seed", Some(v)) => seeds.push(v),
                 (_, Some(v)) => graph_path = v,
@@ -1239,15 +1320,24 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         graph_path = safe_graph_path(&graph_path)?;
     }
     let g = query_load(&graph_path)?;
+    let root = gostd::filepath::dir(&gostd::filepath::dir(&graph_path));
+    let rc_path = join(&[&root, ".graphifyrc"]);
+    let rc = ask_rc(&rc_path).unwrap_or_else(|e| {
+        let _ = w!(
+            stderr,
+            "warning: ignoring project settings in {rc_path}: {e}\n"
+        );
+        AskRc::default()
+    });
     let out = query::ask_cli(
         &g,
         question,
         dfs,
-        2,
-        budget,
+        depth.or(rc.depth).unwrap_or(2),
+        budget.or(rc.budget).unwrap_or(2000),
         &relations,
         &seeds,
-        demote_docs,
+        demote_docs.or(rc.demote_docs).unwrap_or(true),
     )
     .map_err(|e| lookup_err(e, stderr))?;
     w!(stdout, "{out}\n")?;

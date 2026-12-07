@@ -463,3 +463,85 @@ fn ask_qualified_name_seeds_one_node() {
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(r.stdout.contains("Start: [A.nonce()] |"), "{}", r.stdout);
 }
+
+/// A chain `alpha - bravo - charlie - delta`: `--depth` and `.graphifyrc` `query_depth` decide
+/// how far the traversal from `alpha` reaches (graphify-rs-0gc.64).
+fn chain_fixture() -> TempDir {
+    let d = TempDir::new();
+    graph(
+        &d,
+        &[
+            ("n_alpha", "alpha()", "src/a.ts", "L1"),
+            ("n_bravo", "bravo()", "src/b.ts", "L1"),
+            ("n_charlie", "charlie()", "src/c.ts", "L1"),
+            ("n_delta", "delta()", "src/d.ts", "L1"),
+        ],
+        &[
+            ("n_alpha", "n_bravo", "calls"),
+            ("n_bravo", "n_charlie", "calls"),
+            ("n_charlie", "n_delta", "calls"),
+        ],
+    );
+    d
+}
+
+#[test]
+fn ask_depth_flag_widens_and_narrows() {
+    let d = chain_fixture();
+    let deep = go(&d, &["ask", "alpha", "--depth", "3"]);
+    assert!(deep.stdout.contains("delta()"), "{}", deep.stdout);
+    let eq = go(&d, &["ask", "alpha", "--depth=3"]);
+    assert_eq!(eq.stdout, deep.stdout);
+    let shallow = go(&d, &["ask", "alpha", "--depth", "1"]);
+    assert!(!shallow.stdout.contains("charlie()"), "{}", shallow.stdout);
+    let default = go(&d, &["ask", "alpha"]);
+    assert!(default.stdout.contains("charlie()"), "{}", default.stdout);
+    assert!(!default.stdout.contains("delta()"), "{}", default.stdout);
+}
+
+#[test]
+fn ask_depth_out_of_range_errors() {
+    let d = chain_fixture();
+    for v in ["7", "0", "x"] {
+        let r = go(&d, &["ask", "alpha", "--depth", v]);
+        assert_eq!(r.code, Some(1), "{v}: {}", r.stdout);
+        assert!(
+            r.stderr.contains("--depth must be an integer from 1 to 6"),
+            "{}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn ask_graphifyrc_defaults_and_flag_wins() {
+    let d = chain_fixture();
+    d.write(".graphifyrc", "\u{feff}# ask defaults\nquery_depth = 3\n");
+    let rc = go(&d, &["ask", "alpha"]);
+    assert!(rc.stdout.contains("delta()"), "{}", rc.stdout);
+    let flag = go(&d, &["ask", "alpha", "--depth", "1"]);
+    assert!(!flag.stdout.contains("charlie()"), "{}", flag.stdout);
+    d.write(".graphifyrc", "query_budget = 1\n");
+    let budget = go(&d, &["ask", "alpha"]);
+    assert!(
+        budget.stdout.contains("the budget is ~1."),
+        "{}",
+        budget.stdout
+    );
+    let over = go(&d, &["ask", "alpha", "--budget", "2000"]);
+    assert!(!over.stdout.contains("the budget is"), "{}", over.stdout);
+}
+
+#[test]
+fn ask_graphifyrc_bad_value_warns_and_is_ignored() {
+    let d = chain_fixture();
+    d.write(".graphifyrc", "query_depth = 9\n");
+    let r = go(&d, &["ask", "alpha"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning: ignoring project settings"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stdout.contains("delta()"), "{}", r.stdout);
+}
