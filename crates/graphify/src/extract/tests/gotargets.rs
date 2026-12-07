@@ -55,7 +55,7 @@ fn test_go_import_targets_match_per_import_filter() {
                     want.push(f.clone());
                 }
             }
-            let got = import_targets(&im, &Corpus::new(), &go_pkgs, &go_mods, &mut shared);
+            let got = import_targets(&im, &Corpus::default(), &go_pkgs, &go_mods, &mut shared);
             assert_eq!(
                 got, want,
                 "round {round}: {} imports {}: got {got:?}, want {want:?}",

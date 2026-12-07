@@ -25,6 +25,15 @@ fn label(ext: &Extraction, id: &str) -> String {
         .map_or(id.to_string(), |n| n.label.clone())
 }
 
+fn node_id(ext: &Extraction, label: &str, file: &str) -> String {
+    ext.nodes
+        .iter()
+        .find(|n| n.label == label && n.source_file == file)
+        .unwrap_or_else(|| panic!("no node {label} in {file}"))
+        .id
+        .clone()
+}
+
 // (source label, target label, confidence) of every calls edge.
 fn calls(ext: &Extraction) -> Vec<(String, String, String)> {
     ext.edges
@@ -54,18 +63,28 @@ fn test_namespace_distributions_under_src_resolve_across_each_other() {
     // The inherited self-call is INFERRED here, as in a layout with no `src/` (Go).
     assert!(has("DbApiHook.strip_sql_string()", "INFERRED"), "{c:?}");
     assert!(has("free_fn()", "EXTRACTED"), "{c:?}");
-    assert!(
-        ext.edges.iter().any(|e| e.relation == Relation::INHERITS),
-        "{:?}",
-        ext.edges
+    let sql = "pkgsql/src/airflow/sql/hooks/sql.py";
+    let hook = node_id(&ext, "DbApiHook", sql);
+    let sub = node_id(
+        &ext,
+        "PrestoHook",
+        "pkgpresto/src/airflow/presto/hooks/presto.py",
     );
-    assert!(
-        ext.edges
-            .iter()
-            .any(|e| e.relation == Relation::IMPORTS_FROM
-                && e.source.contains("presto")
-                && e.target.contains("sql"))
-    );
+    let inh: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::INHERITS)
+        .map(|e| (e.source.clone(), e.target.clone(), e.confidence.as_str()))
+        .collect();
+    assert_eq!(inh, [(sub, hook, "INFERRED")]);
+    let file = node_id(&ext, "sql.py", sql);
+    let imp: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::IMPORTS_FROM)
+        .map(|e| e.target.clone())
+        .collect();
+    assert_eq!(imp, [file]);
 }
 
 #[test]
@@ -88,9 +107,14 @@ fn test_namespace_module_under_two_src_roots_stays_unresolved() {
     );
 }
 
+fn imports_from(ext: &Extraction, target: &str) -> bool {
+    ext.edges
+        .iter()
+        .any(|e| e.relation == Relation::IMPORTS_FROM && e.target.contains(target))
+}
+
 #[test]
-fn test_loose_or_stdlib_named_src_module_is_not_bound() {
-    // `src/logging/handlers.py` is stdlib-named; `src/helpers.py` has no namespace dir.
+fn test_stdlib_named_src_module_is_not_bound() {
     let ext = resolve_py(&[
         ("pkg/src/logging/handlers.py", "def h():\n    return 1\n"),
         (
@@ -98,10 +122,36 @@ fn test_loose_or_stdlib_named_src_module_is_not_bound() {
             "from logging.handlers import h\n\n\ndef run():\n    return h()\n",
         ),
     ]);
+    assert!(!imports_from(&ext, "handlers"), "{:?}", ext.edges);
+}
+
+#[test]
+fn test_loose_src_module_is_not_bound() {
+    // `src/helpers.py` has no namespace directory, so a bare `import helpers` is not it.
+    let ext = resolve_py(&[
+        ("pkg/src/helpers.py", "def h():\n    return 1\n"),
+        ("app.py", "import helpers\n\n\ndef run():\n    return 1\n"),
+    ]);
+    assert!(!imports_from(&ext, "helpers"), "{:?}", ext.edges);
+}
+
+#[test]
+fn test_regular_package_copy_makes_namespace_module_ambiguous() {
+    // `other/airflow/sql/hooks/sql.py` spells the same dotted module through `__init__.py`s.
+    let ext = resolve_py(&[
+        ("pkgsql/src/airflow/sql/hooks/sql.py", BASE),
+        ("other/airflow/__init__.py", ""),
+        ("other/airflow/sql/__init__.py", ""),
+        ("other/airflow/sql/hooks/__init__.py", ""),
+        ("other/airflow/sql/hooks/sql.py", BASE),
+        ("pkgpresto/src/airflow/presto/hooks/presto.py", SUB),
+    ]);
     assert!(
         !ext.edges
             .iter()
-            .any(|e| e.relation == Relation::IMPORTS_FROM && e.target.contains("handlers")),
+            .any(|e| e.relation == Relation::IMPORTS_FROM
+                && e.source.contains("presto")
+                && e.target.contains("sql")),
         "{:?}",
         ext.edges
     );
