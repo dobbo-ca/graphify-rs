@@ -1,0 +1,179 @@
+//! graphify-rs-0gc.76 (D-128): each Java overload is its own node, keyed by arity and erased
+//! signature, and a call binds to the overload its argument count fits (upstream #5251).
+
+use crate::extract::{file_from_bytes, resolve};
+
+/// The node ids of `label` in order of declaration, and every `calls` edge as (source, target).
+struct G {
+    nodes: Vec<(String, String)>,
+    calls: Vec<(String, String)>,
+}
+
+impl G {
+    fn new(srcs: &[(&str, &str)]) -> G {
+        crate::extract::kinds::register_kinds();
+        let results: Vec<_> = srcs
+            .iter()
+            .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+            .collect();
+        let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+        let ext = resolve(&results, &files, 1);
+        G {
+            nodes: ext
+                .nodes
+                .iter()
+                .map(|n| (n.label.clone(), n.id.clone()))
+                .collect(),
+            calls: ext
+                .edges
+                .iter()
+                .filter(|e| e.relation.as_str() == "calls")
+                .map(|e| (e.source.clone(), e.target.clone()))
+                .collect(),
+        }
+    }
+
+    fn ids(&self, label: &str) -> Vec<&str> {
+        self.nodes
+            .iter()
+            .filter(|n| n.0 == label)
+            .map(|n| n.1.as_str())
+            .collect()
+    }
+
+    fn called(&self, id: &str) -> Vec<&str> {
+        self.calls
+            .iter()
+            .filter(|c| c.0 == id)
+            .map(|c| c.1.as_str())
+            .collect()
+    }
+}
+
+const MESSAGES: &str = "package demo;
+public class Messages {
+    public static String banner(int code) {
+        return fmt(code);
+    }
+    public static String banner(int code, String format) {
+        return pad(format);
+    }
+    static String fmt(int c) { return \"\"; }
+    static String pad(String t) { return t; }
+}
+";
+
+const CALLER: &str = "package demo;
+public class Caller {
+    public String one() { return Messages.banner(1); }
+    public String two() { return Messages.banner(1, \"x\"); }
+}
+";
+
+#[test]
+fn test_each_overload_keeps_its_node_callers_and_callees() {
+    let g = G::new(&[("Messages.java", MESSAGES), ("Caller.java", CALLER)]);
+    let banner = g.ids("Messages.banner()");
+    assert_eq!(banner.len(), 2, "{:?}", g.nodes);
+    // The first overload keeps the plain id.
+    assert_eq!(banner[0], "messages_java_messages_banner");
+    assert_ne!(banner[0], banner[1]);
+    assert_eq!(g.called(banner[0]), g.ids("Messages.fmt()"));
+    assert_eq!(g.called(banner[1]), g.ids("Messages.pad()"));
+    // Each caller reaches the overload its argument count fits.
+    assert_eq!(g.called(g.ids("Caller.one()")[0]), [banner[0]]);
+    assert_eq!(g.called(g.ids("Caller.two()")[0]), [banner[1]]);
+}
+
+#[test]
+fn test_a_method_without_overloads_keeps_its_plain_id() {
+    let g = G::new(&[("Messages.java", MESSAGES)]);
+    assert_eq!(g.ids("Messages.fmt()"), ["messages_java_messages_fmt"]);
+}
+
+#[test]
+fn test_a_bare_call_picks_by_argument_count() {
+    let g = G::new(&[(
+        "Svc.java",
+        "public class Svc {
+    public void run() { a(); }
+    public void run(int x) { b(); }
+    public void twice() { run(1); }
+    public void once() { run(); }
+    static void a() { }
+    static void b() { }
+}
+",
+    )]);
+    let run = g.ids("Svc.run()");
+    assert_eq!(run.len(), 2, "{:?}", g.nodes);
+    assert_eq!(g.called(run[0]), g.ids("Svc.a()"));
+    assert_eq!(g.called(run[1]), g.ids("Svc.b()"));
+    assert_eq!(g.called(g.ids("Svc.twice()")[0]), [run[1]]);
+    assert_eq!(g.called(g.ids("Svc.once()")[0]), [run[0]]);
+}
+
+#[test]
+fn test_same_count_overloads_bind_to_the_first() {
+    let g = G::new(&[(
+        "S.java",
+        "public class S {
+    static void put(int x) { }
+    static void put(String x) { }
+    static void call() { put(1); }
+}
+",
+    )]);
+    let put = g.ids("S.put()");
+    assert_eq!(put.len(), 2, "{:?}", g.nodes);
+    assert_eq!(put[0], "s_java_s_put");
+    assert_eq!(g.called(g.ids("S.call()")[0]), [put[0]]);
+}
+
+#[test]
+fn test_a_count_that_fits_several_overloads_binds_to_the_first() {
+    let g = G::new(&[(
+        "T.java",
+        "public class T {
+    static void f() { }
+    static void f(int x) { }
+    static void f(String x) { }
+    static void call() { f(1); }
+}
+",
+    )]);
+    let f = g.ids("T.f()");
+    assert_eq!(f.len(), 3, "{:?}", g.nodes);
+    assert_eq!(g.called(g.ids("T.call()")[0]), [f[0]]);
+}
+
+#[test]
+fn test_an_overloaded_implementer_keeps_its_dispatch_edge() {
+    crate::extract::kinds::register_kinds();
+    let srcs = [
+        (
+            "G.java",
+            "public interface G {\n    void greet(String s);\n}\n",
+        ),
+        (
+            "H.java",
+            "public class H implements G {
+    public void greet(String s) { }
+    public void greet() { }
+}
+",
+        ),
+    ];
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+    let n = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "dispatches_to")
+        .count();
+    assert_eq!(n, 1, "{:?}", ext.edges);
+}

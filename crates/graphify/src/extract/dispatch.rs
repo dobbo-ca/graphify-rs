@@ -3,7 +3,7 @@
 //! [`resolve_c_sharp_dispatch`] is shared API (graphify-rs-ihc.18): its signature is proposed
 //! here, Go-shaped; the resolve owner may change it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::resolve::contains;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
@@ -28,19 +28,29 @@ use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    resolve_dispatch(nodes, edges, &[".cs"])
+    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new())
 }
 
 /// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
 /// each language on its own: an `implements` edge is resolved by name, so a Java type and a
 /// Kotlin namesake are a collision.
-pub(crate) fn resolve_jvm_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    let mut made = resolve_dispatch(nodes, edges, &[".java"]);
-    made.extend(resolve_dispatch(nodes, edges, &[".kt", ".kts"]));
+/// `later` holds the ids of the later Java overloads (D-128), which are no candidates.
+pub(crate) fn resolve_jvm_dispatch(
+    nodes: &[Vec<Node>],
+    edges: &[Vec<Edge>],
+    later: &HashSet<String>,
+) -> Vec<Edge> {
+    let mut made = resolve_dispatch(nodes, edges, &[".java"], later);
+    made.extend(resolve_dispatch(nodes, edges, &[".kt", ".kts"], later));
     made
 }
 
-fn resolve_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>], sfx: &[&str]) -> Vec<Edge> {
+fn resolve_dispatch(
+    nodes: &[Vec<Node>],
+    edges: &[Vec<Edge>],
+    sfx: &[&str],
+    later: &HashSet<String>,
+) -> Vec<Edge> {
     let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
     // Both ends of every edge made here are nodes of one language.
     if !nodes.iter().flatten().any(|n| in_lang(Some(n))) {
@@ -63,7 +73,7 @@ fn resolve_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>], sfx: &[&str]) -> V
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
             implementers.entry(&e.target).or_default().insert(&e.source);
-        } else if e.relation == Relation::CONTAINS {
+        } else if e.relation == Relation::CONTAINS && !later.contains(&e.target) {
             let Some(m) = node.get(e.target.as_str()) else {
                 continue;
             };
