@@ -909,13 +909,17 @@ pub fn resolve_parts(
     let cpp = CppTypes::new(results);
     // Go struct field types by package directory, struct and field.
     let mut go_fields: HashMap<String, String> = HashMap::new();
+    let clauses = go_clauses(results);
     for r in results {
         for f in &r.go_fields {
             let mut p = f.splitn(3, ' ');
             if let (Some(o), Some(n), Some(t)) = (p.next(), p.next(), p.next()) {
                 // A second declaration of the owner (a build-tag file pair) leaves it unknown.
                 let e = go_fields
-                    .entry(format!("{}\0{o}\0{n}", go_owner_dir(&r.file, &r.go_pkg)))
+                    .entry(format!(
+                        "{}\0{o}\0{n}",
+                        go_owner_dir(&r.file, &r.go_pkg, &clauses)
+                    ))
                     .or_insert_with(|| t.to_string());
                 if e != t {
                     e.clear();
@@ -2858,7 +2862,7 @@ fn md_evidence(
         return defs.values().any(|t| {
             t.name == ty
                 && t.owner.is_empty()
-                && path::dir(&t.file) == dir
+                && path::dir(&t.file) == dir.trim_end_matches('\x02')
                 && cited_ids.contains(&t.id)
         });
     }
@@ -3130,16 +3134,27 @@ pub(crate) fn recv_tail(s: &str) -> &str {
     &s[i..]
 }
 
+/// D-165: the `dir\0clause` of every Go file, to tell an external test package from a package
+/// that is itself named `p_test`.
+fn go_clauses(results: &[Result]) -> HashSet<String> {
+    results
+        .iter()
+        .filter(|r| !r.go_pkg.is_empty())
+        .map(|r| format!("{}\0{}", path::dir(&r.file), r.go_pkg))
+        .collect()
+}
+
 /// D-165: the directory that keys the types of a file's Go package. An external test package
-/// (`package p_test` in a `_test.go` file) shares the directory of `p` but declares types of its
-/// own, so its key carries a `\x02` mark; every other file keys by its directory.
-fn go_owner_dir(file: &str, pkg: &str) -> String {
+/// (`package p_test` in a `_test.go` file, beside files of `package p`) shares the directory of
+/// `p` but declares types of its own, so its key carries a `\x02` mark; every other file keys by
+/// its directory.
+fn go_owner_dir(file: &str, pkg: &str, clauses: &HashSet<String>) -> String {
     let dir = path::dir(file);
-    if file.ends_with("_test.go") && pkg.ends_with("_test") {
-        dir + "\x02"
-    } else {
-        dir
-    }
+    let external = file.ends_with("_test.go")
+        && pkg
+            .strip_suffix("_test")
+            .is_some_and(|p| clauses.contains(&format!("{dir}\0{p}")));
+    if external { dir + "\x02" } else { dir }
 }
 
 /// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
@@ -3170,6 +3185,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
         .map(|r| (r.file.as_str(), r.go_pkg.as_str()))
         .collect();
     let pkg_of = |f: &str| pkg_of.get(f).copied().unwrap_or("");
+    let clauses = go_clauses(results);
     for r in results {
         for e in &r.edges {
             if e.relation == Relation::CONTAINS {
@@ -3180,7 +3196,11 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
             if !d.owner.is_empty() {
                 owner.insert(
                     d.id.clone(),
-                    format!("{}\x00{}", go_owner_dir(&d.file, pkg_of(&d.file)), d.owner),
+                    format!(
+                        "{}\x00{}",
+                        go_owner_dir(&d.file, pkg_of(&d.file), &clauses),
+                        d.owner
+                    ),
                 );
                 let fam = langfamily::of(&d.file);
                 let mut found: Vec<String> = Vec::new();

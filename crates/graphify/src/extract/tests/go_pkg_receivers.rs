@@ -247,3 +247,60 @@ fn local_shadowing_an_import_is_a_local_receiver() {
         "{edges:?}"
     );
 }
+
+// D-165: a bare method span of an external test package type is cited through its owner.
+#[test]
+fn markdown_bare_method_span_of_external_test_type() {
+    let edges = resolved(&[
+        ("svc/a.go", "package svc\ntype Other struct{}\n"),
+        (
+            "svc/a_test.go",
+            "package svc_test\ntype Fixture struct{}\nfunc (f *Fixture) Reset() {}\n",
+        ),
+        ("README.md", "# Doc\n\nUse `Fixture`, then `Reset`.\n"),
+    ]);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e[1] == "references" && e[2].ends_with("a_test.go:Fixture.Reset()")),
+        "{edges:?}"
+    );
+}
+
+// D-165: a package that is itself named `e2e_test` has no external test package: its internal
+// test file shares the types of the directory.
+#[test]
+fn package_named_like_an_external_test_package_stays_whole() {
+    let edges = resolved(&[
+        (
+            "e2e/helpers.go",
+            "package e2e_test\ntype Env struct{}\nfunc (e *Env) setup() {}\n",
+        ),
+        (
+            "e2e/suite_test.go",
+            "package e2e_test\nfunc (e *Env) Run() { e.setup() }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, "suite_test.go:Env.Run()"),
+        ["e2e/helpers.go:Env.setup()"],
+        "{edges:?}"
+    );
+}
+
+// D-165: a field call inside an external test package uses the field types of that package.
+#[test]
+fn external_test_package_field_call_uses_its_own_field_types() {
+    let edges = resolved(&[
+        ("p/x.go", "package p\ntype H struct{ q int }\n"),
+        (
+            "p/x_test.go",
+            "package p_test\ntype H struct{ q *Q }\ntype Q struct{}\nfunc (q *Q) Get() {}\nfunc (h *H) Run() { h.q.Get() }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, "x_test.go:H.Run()"),
+        ["p/x_test.go:Q.Get()"],
+        "{edges:?}"
+    );
+}
