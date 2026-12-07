@@ -534,7 +534,7 @@ pub struct Explanation {
 /// Whether `n` is a Markdown heading, the only node `section` can read.
 pub fn is_section_node(n: &Node) -> bool {
     let ext = gostd::filepath::ext(&n.source_file).to_ascii_lowercase();
-    n.file_type == "heading" && matches!(ext.as_str(), ".md" | ".mdx" | ".qmd" | ".skill")
+    n.file_type == "heading" && matches!(ext.as_str(), ".md" | ".mdx" | ".markdown" | ".skill")
 }
 
 /// The node a `section` query names: [`Graph::resolve`], retried over the heading nodes alone so a

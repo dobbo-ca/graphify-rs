@@ -38,11 +38,9 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
     }
     let g = load_graph_at(graph_path.clone())?;
     let n = query::resolve_section(&g, label).map_err(|e| lookup_err(e, stderr))?;
-    // Reads stay inside the project the graph sits in: the parent of its graphify-out directory.
-    let root = Path::new(&graph_path)
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    // Reads stay inside the project root of the graph (its `.graphify_root` marker, else the
+    // parent of graphify-out), as `explain` and `lookup` resolve it.
+    let root = PathBuf::from(super::lookup::source_root(&graph_path));
     let text = read_section(n, &root, max_chars).map_err(Error::Msg)?;
     w!(stdout, "{text}\n")
 }
@@ -195,7 +193,25 @@ fn cycles_report(g: &query::Graph, max_len: i64, top: i64, as_json: bool) -> Res
     let cycles = if top < 1 {
         Vec::new()
     } else {
-        let mut cycles = analyze::import_cycles(&model_of(g), max_len, top);
+        let m = model_of(g);
+        // Two-file cycles first, as upstream: the capped analysis could otherwise fill with
+        // longer cycles before it reaches one.
+        let mut cycles = if max_len >= 2 {
+            analyze::import_cycles(&m, 2, top)
+        } else {
+            Vec::new()
+        };
+        if max_len > 2 {
+            cycles.extend(
+                analyze::import_cycles(&m, max_len, top)
+                    .into_iter()
+                    .filter(|c| c.files.len() > 2),
+            );
+        }
+        if max_len < 2 {
+            cycles = analyze::import_cycles(&m, max_len, top);
+        }
+        cycles.truncate(top as usize);
         // Upstream shows each cycle from its smallest filename; the analysis starts at the largest.
         for c in &mut cycles {
             if let Some(at) = (0..c.files.len()).min_by_key(|&i| &c.files[i]) {

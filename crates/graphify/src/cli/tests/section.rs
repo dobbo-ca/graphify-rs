@@ -358,3 +358,69 @@ fn test_cycles_cli_rejects_invalid_bounds() {
     assert!(run(&["--max-length", "0"]).contains("--max-length must be >= 1"));
     assert!(run(&["--max-length=x"]).contains("--max-length must be an integer"));
 }
+
+#[test]
+fn test_relative_graph_path_roots_at_the_project() {
+    assert_eq!(
+        super::super::lookup::source_root("graphify-out/graph.json"),
+        "."
+    );
+}
+
+#[test]
+fn test_markdown_extension_headings_are_sections() {
+    // Every extension the extractor sends to the Markdown extractor is readable.
+    for f in ["a.md", "a.mdx", "a.markdown", "a.skill"] {
+        assert!(query::is_section_node(&heading(f, "x", 1)), "{f}");
+    }
+}
+
+#[test]
+fn test_two_file_cycle_listed_first_among_many_longer_cycles() {
+    // Upstream test_import_cycles_shortest_first: a dense 4x4 ring (256 four-file cycles) plus a
+    // two-file cycle whose files sort after it.
+    let mut nodes = Vec::new();
+    let mut links = Vec::new();
+    let mut add = |n: &str| {
+        nodes.push(format!(
+            "{{\"id\":\"{n}\",\"label\":\"{n}\",\"file_type\":\"code\",\"source_file\":\"{n}\"}}"
+        ))
+    };
+    let mut edge = |s: &str, t: &str| {
+        links.push(format!(
+            "{{\"source\":\"{s}\",\"target\":\"{t}\",\"relation\":\"imports_from\",\"confidence\":\"EXTRACTED\"}}"
+        ))
+    };
+    for l in 0..4 {
+        for i in 0..4 {
+            add(&format!("pkg/l{l}_{i}.py"));
+            for j in 0..4 {
+                edge(
+                    &format!("pkg/l{l}_{i}.py"),
+                    &format!("pkg/l{}_{j}.py", (l + 1) % 4),
+                );
+            }
+        }
+    }
+    for n in ["zz/a.py", "zz/b.py"] {
+        add(n);
+    }
+    edge("zz/a.py", "zz/b.py");
+    edge("zz/b.py", "zz/a.py");
+    let d = TempDir::new();
+    write(
+        &d,
+        "graph.json",
+        &format!(
+            "{{\"nodes\":[{}],\"links\":[{}]}}",
+            nodes.join(","),
+            links.join(",")
+        ),
+    );
+    let g = query::load(&d.join("graph.json")).unwrap();
+    let out = cycles_report(&g, 5, 20, false).unwrap();
+    assert!(
+        out.contains("1. zz/a.py -> zz/b.py -> zz/a.py (length 2)"),
+        "{out}"
+    );
+}
