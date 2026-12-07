@@ -101,13 +101,13 @@ pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
         src = b;
     }
     let src = &src[..];
-    let (mut res, err) = extract_cpp_src(rel, src)?;
+    let (mut res, err) = extract_cpp_src(rel, src, &[])?;
     if err && let Some(views) = cond_views(src) {
         // graphify-rs-0gc.32: a `#if` inside an argument or initializer list made the parse
         // fail. Keep the union of the calls of one view per branch, if every view parses.
         let mut merged: Option<Result> = None;
-        for v in &views {
-            match extract_cpp_src(rel, v) {
+        for (v, starts) in &views {
+            match extract_cpp_src(rel, v, starts) {
                 Some((r, false)) => match merged.as_mut() {
                     None => merged = Some(r),
                     Some(m) => merge_view_calls(m, r),
@@ -166,8 +166,9 @@ fn merge_view_calls(m: &mut Result, v: Result) {
     }
 }
 
-/// The parse and walk of one source; the flag is whether the tree has an error.
-fn extract_cpp_src(rel: &str, src: &[u8]) -> Option<(Result, bool)> {
+/// The parse and walk of one source; the flag is whether the tree has an error, or a group at
+/// `starts` (upstream's recovery check) does not sit in an initializer or argument list.
+fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, bool)> {
     parse_root(src, gositter_grammars::cpp::language(), |root| {
         let mut c = Cpp {
             b: Builder::new(rel),
@@ -192,8 +193,32 @@ fn extract_cpp_src(rel: &str, src: &[u8]) -> Option<(Result, bool)> {
         c.cpp_flush_enums();
         c.cpp_flush_fields();
         c.cpp_flush_globals();
-        (c.b.res, root.has_error())
+        (
+            c.b.res,
+            root.has_error() || !starts.iter().all(|&b| in_list(root, b)),
+        )
     })
+}
+
+/// Upstream's check on a recovered group: the first `initializer_list`, `argument_list` or
+/// `compound_statement` around byte `b` is not a `compound_statement`, and there is one.
+fn in_list(root: Node<'_>, b: usize) -> bool {
+    let mut n = root;
+    while let Some(c) = (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .find(|c| c.start_byte() as usize <= b && b < c.end_byte() as usize)
+    {
+        n = c;
+    }
+    let mut n = Some(n);
+    while let Some(x) = n {
+        match x.kind() {
+            "initializer_list" | "argument_list" => return true,
+            "compound_statement" => return false,
+            _ => n = x.parent(),
+        }
+    }
+    false
 }
 
 /// Go `cppExportMacroRe` (`cpp.go:28`). Anchored: it runs only where a keyword starts, not over

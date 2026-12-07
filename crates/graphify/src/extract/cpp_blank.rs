@@ -537,8 +537,9 @@ fn has_scope_keyword(s: &[u8]) -> bool {
 /// branch of each `#if` that splits an argument or initializer list, the directives and the
 /// other branches of that group blanked (offsets kept). Branch-wise syntax only: the first view
 /// takes every first branch, then each branch of each such group is taken once. `None` when no
-/// group is such a group, or the group or view limit is passed.
-pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// group is such a group, or the group or view limit is passed. Each view comes with the start
+/// byte of every selected group active in it, for the parse-tree check upstream makes.
+pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<(Vec<u8>, Vec<usize>)>> {
     let (groups, code) = cond_groups(s)?;
     let sel = cond_expression_groups(&code, &groups);
     let mut choices: Vec<Vec<usize>> = vec![vec![0; groups.len()]];
@@ -577,7 +578,20 @@ pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<Vec<u8>>> {
                         }
                     }
                 }
-                v
+                let active = (0..groups.len())
+                    .filter(|&gi| {
+                        let mut cur = &groups[gi];
+                        while let Some((p, pb)) = cur.parent {
+                            if sel[p] && c[p] != pb {
+                                return false;
+                            }
+                            cur = &groups[p];
+                        }
+                        sel[gi]
+                    })
+                    .map(|gi| groups[gi].start)
+                    .collect();
+                (v, active)
             })
             .collect(),
     )

@@ -42,3 +42,14 @@ fn test_if_in_statement_position_is_left_alone() {
     let c = calls("s.cpp", src);
     assert!(c.iter().any(|(_, b)| b == "A") && c.iter().any(|(_, b)| b == "B"));
 }
+
+#[test]
+fn test_file_scope_if_is_not_recovered() {
+    let src = "void Use(int a, int b) {}\nvoid A(int) {}\nvoid B(int) {}\nvoid C(int) {}\n\
+void Run(){ Use(1,\n#if ONE\n A(1,\n#elif TWO\n B(2,\n#else\n C(3,\n#endif\n 4)); }\n\
+#ifdef _WIN32\nvoid WinOnly() { A(5); }\n#else\nvoid PosixOnly() { B(6); }\n#endif\n";
+    let r = file_from_bytes("t.cpp", src.as_bytes());
+    let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert!(labels.contains(&"WinOnly()"), "{labels:?}");
+    assert!(labels.contains(&"PosixOnly()"), "{labels:?}");
+}
