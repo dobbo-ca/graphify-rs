@@ -112,6 +112,15 @@ fn parameter_shadowing_keeps_nested_argument_calls() {
     assert_eq!(got, ["helper()"]);
 }
 
+#[test]
+fn lambda_parameter_shadows_global_function() {
+    let ext = run(&[(
+        "a.cpp",
+        "int box(int x) {\n  return x;\n}\nvoid run() {\n  auto f = [](std::function<int(int)> box) {\n    return box(1);\n  };\n}\n",
+    )]);
+    assert!(out(&ext, "run()", "calls").is_empty(), "{:?}", ext.edges);
+}
+
 // ---- 0gc.79: a std::-qualified type gets its own stub ----
 
 fn refs(ext: &Extraction, from: &str) -> Vec<String> {

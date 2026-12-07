@@ -1372,9 +1372,11 @@ impl Cpp {
                     }
                 }
                 "parameter_declaration"
-                    if n.parent().and_then(|l| l.parent()).is_some_and(|o| {
-                        matches!(o.kind(), "lambda_declarator" | "lambda_expression")
-                    }) =>
+                    if n.parent()
+                        .and_then(|l| l.parent())
+                        .filter(|o| o.kind() == "abstract_function_declarator")
+                        .and_then(|o| o.parent())
+                        .is_some_and(|o| o.kind() == "lambda_expression") =>
                 {
                     let (from, to) = cpp_block_bytes(n, &["lambda_expression"], whole);
                     if let Some(d) = n.child_by_field_name("declarator") {
