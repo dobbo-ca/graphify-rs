@@ -293,8 +293,63 @@ fn test_csharp_scala_nested_sibling_call_does_not_bind_to_namesake() {
             "object Outer {\n  class Builder {\n    def build(): Unit = { check() }\n    def check(): Unit = {}\n  }\n}\n",
         ),
     ]);
-    assert!(out_of(&nodes, &edges, "Builder.Build()", "calls").is_empty());
-    assert!(out_of(&nodes, &edges, "Builder.build()", "calls").is_empty());
+    // D-168: the call binds to the sibling, not to the namesake of another file.
+    assert_eq!(
+        out_of(&nodes, &edges, "Builder.Build()", "calls"),
+        ["Builder.Check()"]
+    );
+    assert_eq!(
+        out_of(&nodes, &edges, "Builder.build()", "calls"),
+        ["Builder.check()"]
+    );
+}
+
+/// D-168: `Outer.Inner.m()` binds to the `m` of the nested type of that owner, and a sibling call
+/// in each of two same-named nested types binds to its own.
+#[test]
+fn test_csharp_scala_nested_calls_through_the_owner_chain() {
+    let (nodes, edges) = run(&[
+        (
+            "Types.cs",
+            "class Left {\n public class Builder {\n  public void Run() { Make(); }\n  public void Make() {}\n }\n}\nclass Right {\n public class Builder {\n  public void Run() { this.Make(); }\n  public void Make() {}\n }\n}\nclass App {\n void Go() { Left.Builder.Make(); }\n}\n",
+        ),
+        (
+            "Types.scala",
+            "object Left {\n  class Builder {\n    def run(): Unit = { make() }\n    def make(): Unit = {}\n  }\n}\nobject Right {\n  class Builder {\n    def run(): Unit = { make() }\n    def make(): Unit = {}\n  }\n}\nobject App {\n  def go(): Unit = { Left.Builder.make() }\n}\n",
+        ),
+    ]);
+    for (run_label, make_label, go, ext) in [
+        ("Builder.Run()", "Builder.Make()", "App.Go()", "cs"),
+        ("Builder.run()", "Builder.make()", "App.go()", "scala"),
+    ] {
+        let mut runs = ids(&nodes, run_label);
+        runs.retain(|id| {
+            nodes
+                .iter()
+                .any(|n| &n.id == id && n.source_file.ends_with(ext))
+        });
+        assert_eq!(runs.len(), 2, "{ext}");
+        let mut targets = Vec::new();
+        for r in &runs {
+            let t: Vec<_> = edges
+                .iter()
+                .filter(|e| &e.source == r && e.relation.as_str() == "calls")
+                .map(|e| e.target.clone())
+                .collect();
+            assert_eq!(t.len(), 1, "{ext}");
+            assert!(ids(&nodes, make_label).contains(&t[0]));
+            targets.push(t[0].clone());
+        }
+        assert_ne!(targets[0], targets[1], "{ext}");
+        // `Left.Builder.Make()` reaches the Make of Left's Builder only.
+        let go_id = ids(&nodes, go).remove(0);
+        let from_go: Vec<_> = edges
+            .iter()
+            .filter(|e| e.source == go_id && e.relation.as_str() == "calls")
+            .map(|e| e.target.clone())
+            .collect();
+        assert_eq!(from_go, [targets[0].clone()], "{ext}");
+    }
 }
 
 /// A file of `jtype` made public in `pkg`.
