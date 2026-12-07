@@ -3527,6 +3527,10 @@ pub(crate) fn import_targets(
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
                 spec = format!("./{spec}");
             }
+            // D-099: `./m.js?v=1` / `./m.js#x` name `m.js`; a C `#include "C#/api.h"` keeps its `#`.
+            if let Some(i) = spec.find(['?', '#']).filter(|_| js_like(&im.file)) {
+                spec.truncate(i);
+            }
             if path::ext(from) == ".rb" && path::ext(&spec) != ".rb" {
                 spec.push_str(".rb");
             }
