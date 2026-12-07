@@ -1791,7 +1791,7 @@ impl Binder<'_, '_> {
                 if argc.is_some() {
                     c.recv.truncate(c.recv.rfind('\u{1}').unwrap_or(0));
                 }
-                if let Some(t) = self.cpp.recv(&c.caller_id, &c.recv, c.loc) {
+                if let Some(t) = self.cpp.recv(&c.caller_id, &c.recv, &c.callee, c.loc) {
                     c.recv = t;
                 }
                 if !self.resolved.is_empty()
