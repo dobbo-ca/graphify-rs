@@ -18,7 +18,7 @@ use gostd::strings::{equal_fold, to_lower};
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch};
-use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
+use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result};
 use super::java::{
     Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
     resolve_java_chains,
@@ -932,7 +932,8 @@ pub fn resolve_parts(
         .collect();
     let rs_not_fn: HashSet<String> = results
         .iter()
-        .filter(|r| r.file.ends_with(".rs"))
+        // D-152: Python too, for a class listed as a value.
+        .filter(|r| r.file.ends_with(".rs") || r.file.ends_with(".py"))
         .flat_map(|r| &r.defs)
         .filter(|d| node(&d.id) == Some(false))
         .map(|d| d.id.clone())
@@ -1764,6 +1765,11 @@ impl Binder<'_, '_> {
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
+                // D-152: a function passed or listed as a value.
+                let ind = c.recv.starts_with(INDIRECT_RECV);
+                if ind {
+                    c.recv.drain(..INDIRECT_RECV.len());
+                }
                 // D-137: an attribute read of a Python property.
                 let prop = c.recv.starts_with(PY_PROP_RECV);
                 if prop {
@@ -2551,11 +2557,15 @@ impl Binder<'_, '_> {
                 if tgt.is_empty()
                     || tgt == c.caller_id
                     || (prop && !py_props.contains(tgt.as_str()))
+                    // a class used as a value is no function
+                    || (ind && self.rs_not_fn.contains(tgt.as_str()))
                 {
                     continue;
                 }
                 let relation = if prop {
                     Relation::REFERENCES
+                } else if ind {
+                    Relation::INDIRECT_CALL
                 } else {
                     Relation::CALLS
                 };

@@ -1,0 +1,97 @@
+//! graphify-rs-0gc.35 (D-152): upstream 0.9.126 `test_go_method_value_indirect_calls.py` and the
+//! d99/gomv and d99/pydisp fixtures. A method value passed as an argument, and a `mod.func` in a
+//! module-level dispatch table, are `indirect_call` edges.
+
+use crate::extract::kinds;
+use crate::extract::tests::util::extract_all;
+
+type E = (String, String, String);
+
+fn edge(s: &str, r: &str, t: &str) -> E {
+    (s.into(), r.into(), t.into())
+}
+
+fn indirect(edges: &[E]) -> Vec<&E> {
+    edges.iter().filter(|e| e.1 == "indirect_call").collect()
+}
+
+// d99/gomv: Wrap(s.Health) and Wrap(s.handler.Middleware).
+#[test]
+fn go_method_values_on_the_receiver_and_its_field() {
+    kinds::register_kinds();
+    let edges = extract_all(&[(
+        "m/svc.go",
+        "package m\n\ntype Handler struct{}\n\nfunc (h *Handler) Middleware() {}\n\ntype Server struct {\n\thandler *Handler\n}\n\nfunc Wrap(f func()) {}\n\nfunc (s *Server) Health() {}\n\nfunc (s *Server) Routes() {\n\tWrap(s.Health)\n\tWrap(s.handler.Middleware)\n}\n",
+    )]);
+    for want in [
+        edge("Server.Routes()", "indirect_call", "Server.Health()"),
+        edge("Server.Routes()", "indirect_call", "Handler.Middleware()"),
+        edge("Server.Routes()", "calls", "Wrap()"),
+    ] {
+        assert!(edges.contains(&want), "{want:?} in {edges:?}");
+    }
+    assert!(
+        !edges.contains(&edge("Server.Routes()", "calls", "Server.Health()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn go_method_value_on_a_typed_parameter() {
+    kinds::register_kinds();
+    let edges = extract_all(&[(
+        "m/r.go",
+        "package m\n\ntype Server struct{}\n\nfunc (s *Server) Health() {}\n\nfunc Wrap(f func()) {}\n\nfunc Register(s *Server) {\n\tWrap(s.Health)\n}\n",
+    )]);
+    assert!(
+        edges.contains(&edge("Register()", "indirect_call", "Server.Health()")),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn go_fields_untyped_receivers_and_package_values_link_nothing() {
+    kinds::register_kinds();
+    let edges = extract_all(&[(
+        "m/h.go",
+        "package m\n\ntype Server struct{}\n\nfunc (s *Server) Health() {}\n\ntype Holder struct {\n\tname string\n}\n\nfunc (h *Holder) Use(u *Unknown, x other) {\n\tprintln(h.name)\n\tkeep(u.Health)\n\tkeep(x.Health)\n\tkeep(routing.Wrap)\n}\n\nfunc keep(v any) {}\n",
+    )]);
+    assert!(indirect(&edges).is_empty(), "{edges:?}");
+}
+
+// d99/pydisp: `K` is a class, so only func_a and func_b link.
+#[test]
+fn python_dispatch_table_values_are_indirect_calls_of_functions_only() {
+    kinds::register_kinds();
+    let edges = extract_all(&[
+        (
+            "handlers.py",
+            "def func_a():\n    return 1\n\ndef func_b():\n    return 2\n\nclass K:\n    pass\n",
+        ),
+        (
+            "main.py",
+            "import handlers\n\nTABLE = {\"a\": handlers.func_a, \"b\": [handlers.func_b], \"k\": handlers.K}\n\ndef run(name):\n    return TABLE[name]()\n",
+        ),
+    ]);
+    assert_eq!(
+        indirect(&edges),
+        vec![
+            &edge("main.py", "indirect_call", "func_a()"),
+            &edge("main.py", "indirect_call", "func_b()"),
+        ],
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn python_table_value_of_an_unimported_or_rebound_module_links_nothing() {
+    kinds::register_kinds();
+    let handlers = ("handlers.py", "def func_a():\n    return 1\n");
+    for main in [
+        "TABLE = {\"a\": handlers.func_a}\n",
+        "import handlers\nhandlers = None\nTABLE = [handlers.func_a]\n",
+    ] {
+        let edges = extract_all(&[handlers, ("main.py", main)]);
+        assert!(indirect(&edges).is_empty(), "{main}\n{edges:?}");
+    }
+}

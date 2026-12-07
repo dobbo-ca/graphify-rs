@@ -8,7 +8,7 @@ use gositter::Node;
 use super::builder::{
     Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
 };
-use super::extract::{Def, Result};
+use super::extract::{Def, INDIRECT_RECV, Result};
 use super::lua::first_named;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
@@ -701,6 +701,8 @@ impl Builder {
             recv: String,
             loc: Loc,
             member: bool,
+            /// D-152: a method value passed as an argument, not a call.
+            value: bool,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut types: HashMap<String, String> = HashMap::new();
@@ -725,6 +727,7 @@ impl Builder {
                             recv: String::new(),
                             loc: line(c),
                             member: false,
+                            value: false,
                         }),
                         "selector_expression" => {
                             if let Some(name) = f.child_by_field_name("field") {
@@ -733,10 +736,28 @@ impl Builder {
                                     recv: recv_text(Some(f), Some(name), src),
                                     loc: line(c),
                                     member: true,
+                                    value: false,
                                 });
                             }
                         }
                         _ => {}
+                    }
+                    // D-152: `Wrap(s.Health)`; the resolver keeps it only for a typed receiver.
+                    if let Some(args) = c.child_by_field_name("arguments") {
+                        for i in 0..args.named_child_count() {
+                            if let Some(a) = args.named_child(i)
+                                && a.kind() == "selector_expression"
+                                && let Some(name) = a.child_by_field_name("field")
+                            {
+                                sites.push(Site {
+                                    callee: node_text(name, src).into_owned(),
+                                    recv: recv_text(Some(a), Some(name), src),
+                                    loc: line(c),
+                                    member: true,
+                                    value: true,
+                                });
+                            }
+                        }
                     }
                 }
                 "parameter_declaration" | "var_spec" => {
@@ -822,6 +843,8 @@ impl Builder {
             }
             let mut recv = c.recv;
             let mut typed = None;
+            // The receiver is the method's own, a field of it or a typed local.
+            let mut known = true;
             if recv == self_name {
                 recv = "self".to_string();
             } else if let Some(field) = recv
@@ -841,6 +864,14 @@ impl Builder {
             {
                 typed = Some(q.to_string());
                 recv = t.to_string();
+            } else {
+                known = false;
+            }
+            if c.value && !known {
+                continue;
+            }
+            if c.value {
+                recv.insert_str(0, INDIRECT_RECV);
             }
             // The resolver binds an interface method only to a receiver of known type, and
             // needs the package qualifier of that type.

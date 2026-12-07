@@ -15,7 +15,7 @@ use gostd::strings::{bytes_trim_space, trim_space};
 use super::builder::{
     Builder, base_type_name, bind_type, go_text, line, node_text, parse_root, recv_text, walk_kinds,
 };
-use super::extract::{Def, ImportAlias, Result};
+use super::extract::{Def, INDIRECT_RECV, ImportAlias, Result};
 use super::golang::field_text;
 use super::javascript::TS_TYPED_RECV;
 use crate::idutil::make_id;
@@ -31,6 +31,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
             py_singletons: py_singletons(root, src),
+            py_table_mods: py_table_mods(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
         };
@@ -105,6 +106,8 @@ struct Py<'t> {
     py_bodies: Vec<PyBody<'t>>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
+    /// D-152: the modules a module-level `import m` binds once and nothing else rebinds.
+    py_table_mods: HashSet<String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
     py_fields: HashMap<u32, HashMap<String, String>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
@@ -141,6 +144,7 @@ impl<'t> Py<'t> {
                 ) else {
                     return;
                 };
+                self.py_table(r, src);
                 if l.kind() != "identifier" {
                     return;
                 }
@@ -162,6 +166,41 @@ impl<'t> Py<'t> {
             | "for_statement"
             | "while_statement"
             | "match_statement" => self.py_nested_imports(n, src, false),
+            _ => {}
+        }
+    }
+
+    /// D-152: `mod.f` in a module-level dict, list, set or tuple (a dispatch table) is an
+    /// indirect call of the file. The resolver keeps a function the module defines, never a class.
+    // ponytail: only top-level assignments, not tables under `if` or `try`.
+    fn py_table(&mut self, n: Node<'t>, src: &[u8]) {
+        match n.kind() {
+            "attribute" => {
+                let (Some(o), Some(a)) = (
+                    n.child_by_field_name("object"),
+                    n.child_by_field_name("attribute"),
+                ) else {
+                    return;
+                };
+                let recv = node_text(o, src);
+                if o.kind() == "identifier" && self.py_table_mods.contains(recv.as_ref()) {
+                    let id = self.b.file_id.clone();
+                    let recv = format!("{INDIRECT_RECV}{recv}");
+                    self.b.call_recv(&id, &node_text(a, src), &recv, line(n));
+                }
+            }
+            "pair" => {
+                if let Some(v) = n.child_by_field_name("value") {
+                    self.py_table(v, src);
+                }
+            }
+            "dictionary" | "list" | "set" | "tuple" => {
+                for i in 0..n.named_child_count() {
+                    if let Some(c) = n.named_child(i) {
+                        self.py_table(c, src);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1391,6 +1430,27 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
         }
         _ => {}
     }
+}
+
+/// D-152: the names a module-level `import m` or `import m as n` binds, when no other statement
+/// of the module binds them.
+fn py_table_mods(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut count: HashMap<String, u32> = HashMap::new();
+    let mut other: HashSet<String> = HashSet::new();
+    for i in 0..root.child_count() {
+        let Some(st) = root.child(i) else { continue };
+        let named = py_import_names(st, src, &mut |local, val| {
+            *count.entry(local.to_string()).or_default() += if val.contains(':') { 2 } else { 1 };
+        });
+        if !named {
+            py_binds(st, src, false, &mut other);
+        }
+    }
+    count
+        .into_iter()
+        .filter(|(n, c)| *c == 1 && !other.contains(n))
+        .map(|(n, _)| n)
+        .collect()
 }
 
 /// Go `pyModules`: maps each local name bound by exactly one module-level import, and bound
