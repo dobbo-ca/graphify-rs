@@ -98,6 +98,22 @@ fn test_build_drops_cross_lang_imports_keeps_concept() {
     );
 }
 
+/// Upstream #2391/#5490: a type's `contains` edge and its member's usage edge back share a node
+/// pair. Upstream's undirected graph keeps one; this graph keeps both, so the membership edge
+/// always survives and no `also_seen` or score of one relation can land on another's edge.
+#[test]
+fn test_build_keeps_method_edge_beside_opposite_usage_edge() {
+    let ext = Extraction {
+        nodes: vec![node("a", "A", "", "x.php"), node("m", ".m()", "", "x.php")],
+        edges: vec![
+            edge("a", "m", Relation::CONTAINS, Confidence::EXTRACTED),
+            edge("m", "a", Relation::CALLS, Confidence::EXTRACTED),
+        ],
+    };
+    let g = build(ext);
+    assert_eq!(g.num_edges(), 2, "membership and usage both kept");
+}
+
 #[test]
 fn test_build_keeps_both_directions() {
     let ext = Extraction {
