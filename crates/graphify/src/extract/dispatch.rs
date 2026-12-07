@@ -5,6 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use gostd::path;
+
+use super::extract::Result;
 use super::resolve::contains;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
 
@@ -142,4 +145,139 @@ fn is_lang_node(n: Option<&Node>, sfx: &[&str]) -> bool {
 fn bare_method_name(label: &str) -> &str {
     let label = label.find('(').map_or(label, |i| &label[..i]);
     label.rfind('.').map_or(label, |i| &label[i + 1..])
+}
+
+/// Past this many implementers a Go interface is skipped, not truncated (upstream
+/// `_MAX_IMPLICIT_IMPLEMENTERS`).
+const GO_MAX_IMPLEMENTERS: usize = 10;
+
+/// D-136 (graphify-rs-0gc.37, upstream `go_dispatch.py`): a Go type implements an interface by
+/// owning a method of every name the interface requires, embedded interfaces included. Each
+/// interface method then gets a `dispatches_to` edge to the same-named method of every such
+/// type, INFERRED at 0.85, 0.75 or 0.65 for one, two or more implementers.
+///
+/// Types are `(directory, name)`. An interface with no methods, a type set, or an embedded
+/// type that is no interface of its directory is skipped (its method set is unknown), as is
+/// one with more than ten implementers. An unexported required name restricts the
+/// implementers to the interface's directory. A type with two methods of one name is skipped
+/// for that method. `nodes` gives each implementer's file and line.
+pub(crate) fn resolve_go_dispatch(results: &[Result], nodes: &[Vec<Node>]) -> Vec<Edge> {
+    type Key = (String, String);
+    struct Iface {
+        skip: bool,
+        embeds: Vec<String>,
+    }
+    let mut ifaces: BTreeMap<Key, Iface> = BTreeMap::new();
+    // owner -> method name -> ids; an interface's own methods are the abstract ones.
+    let mut own: BTreeMap<Key, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    let mut types: BTreeMap<Key, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for r in results.iter().filter(|r| r.file.ends_with(".go")) {
+        let dir = path::dir(&r.file);
+        for line in &r.go_ifaces {
+            let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let i = ifaces
+                .entry((dir.clone(), name.to_string()))
+                .or_insert(Iface {
+                    skip: false,
+                    embeds: Vec::new(),
+                });
+            match rest.strip_prefix('+') {
+                Some(e) => i.embeds.push(e.to_string()),
+                None => i.skip |= rest == "!",
+            }
+        }
+        for d in r.defs.iter().filter(|d| !d.owner.is_empty()) {
+            let m = if d.is_abstract { &mut own } else { &mut types };
+            m.entry((dir.clone(), d.owner.clone()))
+                .or_default()
+                .entry(&d.name)
+                .or_default()
+                .push(&d.id);
+        }
+    }
+    // The names an interface requires; `None` when they are not all known.
+    fn required<'a>(
+        k: &Key,
+        ifaces: &BTreeMap<Key, Iface>,
+        own: &'a BTreeMap<Key, BTreeMap<&'a str, Vec<&'a str>>>,
+        seen: &mut Vec<Key>,
+    ) -> Option<BTreeSet<&'a str>> {
+        let i = ifaces.get(k).filter(|i| !i.skip)?;
+        if seen.contains(k) {
+            return None;
+        }
+        seen.push(k.clone());
+        let mut names: BTreeSet<&str> = own
+            .get(k)
+            .map_or_else(BTreeSet::new, |m| m.keys().copied().collect());
+        for e in &i.embeds {
+            names.extend(required(&(k.0.clone(), e.clone()), ifaces, own, seen)?);
+        }
+        seen.pop();
+        Some(names)
+    }
+
+    let mut found: Vec<(&str, &str, f64)> = Vec::new();
+    for (k, methods) in &own {
+        let Some(needed) = required(k, &ifaces, &own, &mut Vec::new()).filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        let local = needed
+            .iter()
+            .any(|n| !n.starts_with(gostd::unicode::is_upper));
+        let impls: Vec<&Key> = types
+            .iter()
+            .filter(|(t, ms)| {
+                !ifaces.contains_key(*t)
+                    && (!local || t.0 == k.0)
+                    && needed.iter().all(|n| ms.contains_key(n))
+            })
+            .map(|(t, _)| t)
+            .collect();
+        if impls.is_empty() || impls.len() > GO_MAX_IMPLEMENTERS {
+            continue;
+        }
+        let score = match impls.len() {
+            1 => 0.85,
+            2 => 0.75,
+            _ => 0.65,
+        };
+        for t in impls {
+            for (name, declared) in methods {
+                if let ([src], Some([dst])) =
+                    (declared.as_slice(), types[t].get(name).map(Vec::as_slice))
+                    && src != dst
+                {
+                    found.push((src, dst, score));
+                }
+            }
+        }
+    }
+    let wanted: HashSet<&str> = found.iter().map(|f| f.1).collect();
+    let node: HashMap<&str, &Node> = nodes
+        .iter()
+        .flatten()
+        .filter(|n| wanted.contains(n.id.as_str()))
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut made = Vec::new();
+    for (src, dst, score) in found {
+        let Some(imp) = node.get(dst) else { continue };
+        if !seen.insert((src, dst)) {
+            continue;
+        }
+        made.push(Edge {
+            source: src.to_string(),
+            target: dst.to_string(),
+            relation: Relation::DISPATCHES_TO,
+            confidence: Confidence::INFERRED,
+            confidence_score: score,
+            source_file: file_of(&imp.source_file),
+            source_location: loc_of(&imp.source_location),
+            ..Edge::default()
+        });
+    }
+    made
 }

@@ -163,6 +163,7 @@ impl Result {
             (r#","CppTypes":"#, &self.cpp_types),
             (r#","GoFields":"#, &self.go_fields),
             (r#","PyProps":"#, &self.py_props),
+            (r#","GoIfaces":"#, &self.go_ifaces),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());
