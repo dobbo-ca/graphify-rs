@@ -911,10 +911,93 @@ fn test_bare_call_never_binds_to_a_method_and_member_call_never_to_a_free_fn() {
     assert!(calls_from(&ext, "lib.rs", "count()").is_empty());
 }
 
-// test_rust_macro_argument_calls.py: Go scans no macro argument (tokens only) and records the
-// macro name as the call. Only the negatives are ported: each holds because no argument is read.
+// test_rust_macro_argument_calls.py (B44, D-130): a call among the tokens of an allowlisted
+// expression macro's arguments is a bare call.
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B44
+#[test]
+fn test_call_inside_macro_arguments_links_in_file() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn width() -> usize { 3 }\n\
+         fn height() -> usize { 4 }\n\
+         fn report() { println!(\"{} {}\", width(), height()); }\n\
+         fn check() { assert_eq!(width(), 3); }\n\
+         fn many() -> Vec<usize> { vec![width(), 1] }\n",
+    )]);
+    for (src, tgt) in [
+        ("report()", "width()"),
+        ("report()", "height()"),
+        ("check()", "width()"),
+        ("many()", "width()"),
+    ] {
+        assert_eq!(
+            call_conf(&ext, &format!("lib.rs:{src}"), &format!("lib.rs:{tgt}")),
+            ["INFERRED"]
+        );
+    }
+}
+
+#[test]
+fn test_nested_token_trees_are_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn inner() -> u8 { 1 }\n\
+         fn outer() { println!(\"{:?}\", (Some(inner()), [inner()])); }\n",
+    )]);
+    assert!(has_edge(&ext, "outer()", "calls", "inner()"));
+}
+
+#[test]
+fn test_parsed_call_keeps_the_edge_over_an_earlier_macro_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn compute(x: u8) -> u8 { x }\n\
+         fn run() {\n    assert_eq!(compute(2), 2);\n    let _ = compute(2);\n}\n",
+    )]);
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let at: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls"
+                && by_id[e.source.as_str()].label == "run()"
+                && by_id[e.target.as_str()].label == "compute()"
+        })
+        .map(|e| e.source_location.to_string())
+        .collect();
+    // Graph::add_edge keeps the first edge: the parsed call (L4) precedes the macro one (L3).
+    assert_eq!(at.first().map(String::as_str), Some("L4"));
+}
+
+#[test]
+fn test_call_inside_macro_reaches_a_function_imported_from_another_file() {
+    let ext = run(&[
+        (
+            "src/formatter.rs",
+            "pub fn format_line() -> String { String::new() }\n",
+        ),
+        (
+            "src/main.rs",
+            "mod formatter;\n\
+             use crate::formatter::format_line;\n\
+             fn main() { println!(\"{}\", format_line()); }\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "main()", "calls", "format_line()"));
+}
+
+#[test]
+fn test_unlisted_macro_arguments_are_not_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn h() -> u8 { 3 }\n\
+         fn f(x: u8) -> u8 { x }\n\
+         fn run() {\n    println!(\"{}\", f(1));\n    my_dsl!(h());\n}\n",
+    )]);
+    assert!(has_edge(&ext, "run()", "calls", "f()"));
+    assert!(!has_edge(&ext, "run()", "calls", "h()"));
+}
+
 #[test]
 fn test_method_path_and_constructor_tokens_are_not_bare_calls() {
     let ext = run(&[(
@@ -927,7 +1010,6 @@ fn test_method_path_and_constructor_tokens_are_not_bare_calls() {
     assert!(calls_from(&ext, "lib.rs", "show()").is_empty());
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B44
 #[test]
 fn test_nested_macro_name_is_not_a_call() {
     let ext = run(&[(
@@ -938,7 +1020,6 @@ fn test_nested_macro_name_is_not_a_call() {
     assert!(!has_edge(&ext, "show()", "calls", "format()"));
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B44
 #[test]
 fn test_macro_rules_body_is_not_scanned() {
     let ext = run(&[(
@@ -950,7 +1031,6 @@ fn test_macro_rules_body_is_not_scanned() {
     assert!(pairs(&ext, "calls").iter().all(|p| p.1 != "helper()"));
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B44
 #[test]
 fn test_dsl_macros_are_not_scanned() {
     let ext = run(&[(
@@ -970,7 +1050,7 @@ fn test_dsl_macros_are_not_scanned() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (0td.32)
 #[test]
 fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
-    // The call inside `println!` is not read; `compute(2)` is the one call edge.
+    // The call inside `println!` is read too (L2, first); both calls are the one deduped edge.
     let ext = run(&[(
         "lib.rs",
         "fn compute(x: u8) -> u8 { x }\n\
@@ -991,6 +1071,26 @@ fn test_scoped_macro_invocation_stays_unresolved() {
     // Holds because no `info` is defined: the macro name is a call to `info`, with nothing to bind.
     let ext = run(&[("lib.rs", "fn run() {\n    log::info!(\"hi\");\n}\n")]);
     assert!(pairs(&ext, "calls").is_empty());
+}
+
+#[test]
+fn test_blocklisted_name_in_macro_arguments_is_no_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn run() -> u8 { 1 }\n\
+         fn go() { println!(\"{}\", run()); }\n",
+    )]);
+    assert!(!has_edge(&ext, "go()", "calls", "run()"));
+}
+
+#[test]
+fn test_a_path_qualified_log_macro_is_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn state() -> u8 { 0 }\n\
+         fn tick() {\n    log::info!(\"{}\", state());\n}\n",
+    )]);
+    assert!(has_edge(&ext, "tick()", "calls", "state()"));
 }
 
 // test_rust_scoped_call_resolution.py: Go binds `module::f()` by the receiver's last segment

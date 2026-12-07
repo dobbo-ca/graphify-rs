@@ -1387,6 +1387,50 @@ impl Ex<'_> {
         }
     }
 
+    /// A bare call `name(..)` whose callee identifier is `f`, at the call node `c`.
+    fn bare_call(&mut self, f: Node<'_>, c: Node<'_>, caller_id: &str) {
+        let src = self.src;
+        let name = node_text(f, src);
+        // A local names no free function. A name that a `use` binds
+        // is the item of the module that the path names, or no item.
+        // A `use` of the file does not reach into an inline module.
+        let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
+        if rust_bound(c, &name, src)
+            || use_in_scope(c, &name, src)
+            || imp.is_some_and(String::is_empty)
+        {
+            self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+        } else if let Some(path) = imp {
+            let recv = format!("{RS_USED_RECV}{path}");
+            self.b.call_recv(caller_id, &name, &recv, line(c));
+        } else {
+            self.b.call(caller_id, &name, line(c));
+        }
+    }
+
+    /// B44: a call `name(..)` among the tokens of an expression macro's arguments is a bare call.
+    /// A name after `.`, `::` or `#`, before `!`, or starting uppercase is no call.
+    fn token_tree_calls(&mut self, t: Node<'_>, caller_id: &str) {
+        for i in 0..t.child_count() {
+            let Some(n) = t.child(i) else { continue };
+            if n.kind() == "token_tree" {
+                self.token_tree_calls(n, caller_id);
+            } else if n.kind() == "identifier"
+                && t.child(i + 1).is_some_and(|x| {
+                    x.kind() == "token_tree" && self.src.get(x.start_byte() as usize) == Some(&b'(')
+                })
+                && !(i > 0
+                    && t.child(i - 1)
+                        .is_some_and(|p| matches!(p.kind(), "." | "::" | "#")))
+                && !node_text(n, self.src).starts_with(gostd::unicode::is_upper)
+                && !RUST_TRAIT_METHOD_BLOCKLIST
+                    .contains(&gostd::strings::to_lower(&node_text(n, self.src)).as_str())
+            {
+                self.bare_call(n, n, caller_id);
+            }
+        }
+    }
+
     /// Go `rustCalls`: walks a function body and records each call site. Direct calls (`f()`),
     /// path calls (`mod::f()`), and method calls (`x.f()`) all record the trailing name; macro
     /// invocations (`f!()`) record the macro name.
@@ -1398,6 +1442,8 @@ impl Ex<'_> {
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_rust");
+        // B44: macro-argument calls come after every parsed call, so a parsed call wins the dedupe.
+        let mut deferred = Vec::new();
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -1405,24 +1451,7 @@ impl Ex<'_> {
                         return true;
                     };
                     match f.kind() {
-                        "identifier" => {
-                            let name = node_text(f, src);
-                            // A local names no free function. A name that a `use` binds
-                            // is the item of the module that the path names, or no item.
-                            // A `use` of the file does not reach into an inline module.
-                            let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
-                            if rust_bound(c, &name, src)
-                                || use_in_scope(c, &name, src)
-                                || imp.is_some_and(String::is_empty)
-                            {
-                                self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
-                            } else if let Some(path) = imp {
-                                let recv = format!("{RS_USED_RECV}{path}");
-                                self.b.call_recv(caller_id, &name, &recv, line(c));
-                            } else {
-                                self.b.call(caller_id, &name, line(c));
-                            }
-                        }
+                        "identifier" => self.bare_call(f, c, caller_id),
                         "scoped_identifier" => {
                             if let Some(name) = f.child_by_field_name("name") {
                                 let mut recv = recv_text(Some(f), Some(name), src);
@@ -1462,15 +1491,99 @@ impl Ex<'_> {
                             None => return true,
                         }
                     }
+                    let name = node_text(m, src);
                     // A macro is no free function: the resolver skips the preference.
-                    self.b
-                        .call_recv(caller_id, &node_text(m, src), RS_LOCAL_RECV, line(c));
+                    self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                    if macro_args_are_exprs(&name) {
+                        let at = self.b.res.calls.len();
+                        for i in 0..c.child_count() {
+                            if let Some(t) = c.child(i).filter(|t| t.kind() == "token_tree") {
+                                self.token_tree_calls(t, caller_id);
+                            }
+                        }
+                        deferred.extend(self.b.res.calls.drain(at..));
+                    }
                 }
                 _ => {}
             }
             true
         });
+        self.b.res.calls.extend(deferred);
     }
+}
+
+/// Upstream `_RUST_TRAIT_METHOD_BLOCKLIST`: a macro-argument callee with one of these names is dropped.
+const RUST_TRAIT_METHOD_BLOCKLIST: [&str; 40] = [
+    "new",
+    "default",
+    "parse",
+    "from_str",
+    "now",
+    "clone",
+    "into",
+    "from",
+    "to_string",
+    "to_owned",
+    "len",
+    "is_empty",
+    "iter",
+    "next",
+    "build",
+    "start",
+    "run",
+    "init",
+    "app",
+    "get",
+    "set",
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "contains",
+    "collect",
+    "map",
+    "filter",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "some",
+    "none",
+    "send",
+    "recv",
+    "lock",
+    "read",
+    "write",
+];
+
+/// B44: macros whose arguments are expressions (the allowlist), not a DSL.
+fn macro_args_are_exprs(name: &str) -> bool {
+    name.starts_with("debug_assert")
+        || matches!(
+            name,
+            "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "dbg"
+                | "eprint"
+                | "eprintln"
+                | "format"
+                | "format_args"
+                | "panic"
+                | "print"
+                | "println"
+                | "todo"
+                | "unimplemented"
+                | "unreachable"
+                | "vec"
+                | "write"
+                | "writeln"
+                | "error"
+                | "warn"
+                | "info"
+                | "debug"
+                | "trace"
+        )
 }
 
 #[cfg(test)]
