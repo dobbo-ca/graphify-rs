@@ -437,7 +437,8 @@ impl Builder {
                 | "projected_type"
                 | "match_type"
                 | "type_case_clause"
-                | "repeated_parameter_type" => {
+                | "repeated_parameter_type"
+                | "lazy_parameter_type" => {
                     push_named_rev(&mut stack, t);
                 }
                 _ => {}

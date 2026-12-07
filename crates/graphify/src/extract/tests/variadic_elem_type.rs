@@ -57,6 +57,18 @@ fn scala_repeated() {
 }
 
 #[test]
+fn scala_by_name() {
+    let s = [
+        ("Item.scala", "class Item\n"),
+        (
+            "F.scala",
+            "object F {\n  def lazyp(o: => Item): Unit = {\n  }\n}\n",
+        ),
+    ];
+    assert!(refs(&s, "lazyp()", "Item"), "{:?}", resolve_src(&s).1);
+}
+
+#[test]
 fn php_variadic() {
     let s = [
         ("Item.php", "<?php\nclass Item {\n}\n"),
