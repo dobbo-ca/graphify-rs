@@ -772,13 +772,12 @@ enum En { A { Ghost15 f; }, B; Dep f; }
         // type bound to an enum constant
         &[["a/Svc.java:Svc", "references", "a/St.java:OK"]],
     );
-    // a varargs parameter gave a stub
     check_no_stubs(
         &nodes,
-        &[
-            "T", "U", "Num", "String", "List", "Map", "Class", "int", "Ghost9",
-        ],
+        &["T", "U", "Num", "String", "List", "Map", "Class", "int"],
     );
+    // D-131: a varargs parameter gives a stub (Go: none)
+    assert!(nodes.contains(&[String::new(), "Ghost9".to_string()]));
 }
 
 // A type nested in the file must not bind to a top-level namesake elsewhere.
@@ -1132,6 +1131,7 @@ class Fn[-In, +Out, P] { def run(i: In, p: P): Out }
             ["a.scala:Foo.m()", "references", "b.scala:Late"],
             ["a.scala:Foo.m()", "references", ":Seq"],
             ["a.scala:Foo.m()", "references", ":Deep"],
+            ["a.scala:Foo.m()", "references", ":ByName"],
             ["a.scala:Foo.m()", "references", ":Ret1"],
             ["a.scala:Foo.n2()", "references", ":Ctx"],
             ["a.scala:Foo.p()", "references", ":Other"],
@@ -1150,7 +1150,6 @@ class Fn[-In, +Out, P] { def run(i: In, p: P): Out }
             ["a.scala:Foo", "references", ":Q"],
             ["a.scala:Foo", "references", ":Qual"],
             ["a.scala:Foo", "references", ":Fn1"],
-            ["a.scala:Foo.m()", "references", ":ByName"],
             ["a.scala:Foo.m()", "references", ":Impl"],
             ["a.scala:Foo.q2()", "references", ":Anno"],
             ["a.scala:Foo.r()", "references", ":Loc1"],

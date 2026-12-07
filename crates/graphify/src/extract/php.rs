@@ -486,7 +486,7 @@ fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node
                 continue;
             };
             match p.kind() {
-                "simple_parameter" => {}
+                "simple_parameter" | "variadic_parameter" => {}
                 "property_promotion_parameter" => {
                     php_type_refs(b, owner_id, p.child_by_field_name("type"), src)
                 }

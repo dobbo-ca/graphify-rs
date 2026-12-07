@@ -1818,6 +1818,11 @@ fn cs_params(b: &mut Builder, id: &str, ps: Node<'_>, skip: &HashSet<String>, sr
             cs_type_refs(b, id, p.child_by_field_name("type"), skip, src);
         }
     }
+    // The grammar gives the type of `params T[] xs` to the list itself, beside its parameter.
+    let mut cur = ps.walk();
+    for t in ps.children_by_field_name("type", &mut cur) {
+        cs_type_refs(b, id, Some(t), skip, src);
+    }
 }
 
 /// Go `csSignature`: the parameter and return types and the attributes of method `m`. Upstream
