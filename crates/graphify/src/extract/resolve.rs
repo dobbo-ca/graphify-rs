@@ -1919,7 +1919,14 @@ impl Binder<'_, '_> {
                         }
                     }
                     if !tgt.is_empty() {
-                        conf = Confidence::EXTRACTED;
+                        conf = if ind {
+                            Confidence::INFERRED
+                        } else {
+                            Confidence::EXTRACTED
+                        };
+                    } else if ind {
+                        // D-152: a table value binds only to what the imported module defines.
+                        continue;
                     } else if c.recv.is_empty() && cm.ends_with(':') {
                         // An import in the function binds the callee to nothing else. A module
                         // off the import path binds by its stem, as the name alone did.

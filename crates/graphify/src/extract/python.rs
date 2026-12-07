@@ -31,7 +31,6 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
             py_singletons: py_singletons(root, src),
-            py_table_mods: py_table_mods(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
         };
@@ -106,8 +105,6 @@ struct Py<'t> {
     py_bodies: Vec<PyBody<'t>>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
-    /// D-152: the modules a module-level `import m` binds once and nothing else rebinds.
-    py_table_mods: HashSet<String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
     py_fields: HashMap<u32, HashMap<String, String>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
@@ -117,6 +114,18 @@ struct Py<'t> {
 impl<'t> Py<'t> {
     /// Go `pyStatement`: handles one module-level statement, unwrapping decorators first.
     fn py_statement(&mut self, n: Node<'t>, src: &[u8]) {
+        if matches!(
+            n.kind(),
+            "expression_statement"
+                | "if_statement"
+                | "try_statement"
+                | "with_statement"
+                | "for_statement"
+                | "while_statement"
+                | "match_statement"
+        ) {
+            self.py_table_scan(n, src);
+        }
         match n.kind() {
             "decorated_definition" => match n.child_by_field_name("definition") {
                 Some(d) if d.kind() == "function_definition" => self.py_func(d, Some(n), src),
@@ -144,7 +153,6 @@ impl<'t> Py<'t> {
                 ) else {
                     return;
                 };
-                self.py_table(r, src);
                 if l.kind() != "identifier" {
                     return;
                 }
@@ -170,38 +178,66 @@ impl<'t> Py<'t> {
         }
     }
 
-    /// D-152: `mod.f` in a module-level dict, list, set or tuple (a dispatch table) is an
-    /// indirect call of the file. The resolver keeps a function the module defines, never a class.
-    // ponytail: only top-level assignments, not tables under `if` or `try`.
-    fn py_table(&mut self, n: Node<'t>, src: &[u8]) {
+    /// D-152: `mod.f` as an element or dict value of a dict, list, set or tuple anywhere in a
+    /// module-level statement (an assignment of any form, a call argument, an `if`/`try` body) is
+    /// an indirect call of the file. Defs, classes and lambdas are not entered.
+    // ponytail: tables in function bodies are not scanned; that needs local-shadow tracking.
+    fn py_table_scan(&mut self, n: Node<'t>, src: &[u8]) {
         match n.kind() {
-            "attribute" => {
-                let (Some(o), Some(a)) = (
-                    n.child_by_field_name("object"),
-                    n.child_by_field_name("attribute"),
-                ) else {
-                    return;
-                };
-                let recv = node_text(o, src);
-                if o.kind() == "identifier" && self.py_table_mods.contains(recv.as_ref()) {
-                    let id = self.b.file_id.clone();
-                    let recv = format!("{INDIRECT_RECV}{recv}");
-                    self.b.call_recv(&id, &node_text(a, src), &recv, line(n));
-                }
-            }
-            "pair" => {
-                if let Some(v) = n.child_by_field_name("value") {
-                    self.py_table(v, src);
-                }
-            }
+            "function_definition" | "class_definition" | "lambda" => return,
             "dictionary" | "list" | "set" | "tuple" => {
                 for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        self.py_table(c, src);
+                    let Some(c) = n.named_child(i) else { continue };
+                    let v = if c.kind() == "pair" {
+                        c.child_by_field_name("value")
+                    } else {
+                        Some(c)
+                    };
+                    if let Some(v) = v.filter(|v| v.kind() == "attribute") {
+                        self.py_table_attr(v, src);
                     }
                 }
             }
             _ => {}
+        }
+        for i in 0..n.named_child_count() {
+            if let Some(c) = n.named_child(i) {
+                self.py_table_scan(c, src);
+            }
+        }
+    }
+
+    /// D-152: records `mod.f` of an imported module `mod` for the resolver, which binds it through
+    /// the import to a function the module itself defines.
+    fn py_table_attr(&mut self, n: Node<'t>, src: &[u8]) {
+        let (Some(o), Some(a)) = (
+            n.child_by_field_name("object"),
+            n.child_by_field_name("attribute"),
+        ) else {
+            return;
+        };
+        if o.kind() != "identifier" {
+            return;
+        }
+        let recv = node_text(o, src);
+        let Some(val) = self
+            .py_mods
+            .as_ref()
+            .and_then(|m| m.get(recv.as_ref()))
+            .filter(|v| !v.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        let id = self.b.file_id.clone();
+        let recv = format!("{INDIRECT_RECV}{recv}");
+        let k = self.b.res.calls.len();
+        self.b.call_recv(&id, &node_text(a, src), &recv, line(n));
+        if self.b.res.calls.len() > k {
+            while self.b.res.call_mods.len() < k {
+                self.b.res.call_mods.push(String::new());
+            }
+            self.b.res.call_mods.push(val);
         }
     }
 
@@ -1430,27 +1466,6 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
         }
         _ => {}
     }
-}
-
-/// D-152: the names a module-level `import m` or `import m as n` binds, when no other statement
-/// of the module binds them.
-fn py_table_mods(root: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut count: HashMap<String, u32> = HashMap::new();
-    let mut other: HashSet<String> = HashSet::new();
-    for i in 0..root.child_count() {
-        let Some(st) = root.child(i) else { continue };
-        let named = py_import_names(st, src, &mut |local, val| {
-            *count.entry(local.to_string()).or_default() += if val.contains(':') { 2 } else { 1 };
-        });
-        if !named {
-            py_binds(st, src, false, &mut other);
-        }
-    }
-    count
-        .into_iter()
-        .filter(|(n, c)| *c == 1 && !other.contains(n))
-        .map(|(n, _)| n)
-        .collect()
 }
 
 /// Go `pyModules`: maps each local name bound by exactly one module-level import, and bound

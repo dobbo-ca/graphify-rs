@@ -95,3 +95,82 @@ fn python_table_value_of_an_unimported_or_rebound_module_links_nothing() {
         assert!(indirect(&edges).is_empty(), "{main}\n{edges:?}");
     }
 }
+
+// Upstream test_module_level_registry_links_from_the_file: from-imports of modules.
+#[test]
+fn python_table_through_from_imports_and_aliases() {
+    kinds::register_kinds();
+    let edges = extract_all(&[
+        ("payments/__init__.py", ""),
+        ("payments/card.py", "def card_charge():\n    return 1\n"),
+        ("payments/cash.py", "def cash_charge():\n    return 2\n"),
+        ("handlers.py", "def func_a():\n    return 1\n"),
+        (
+            "main.py",
+            "from payments import card, cash\nimport handlers as h\n\nPROVIDERS = [card.card_charge, cash.cash_charge]\nT = {\"a\": h.func_a}\n",
+        ),
+    ]);
+    let mut got: Vec<_> = indirect(&edges).iter().map(|e| e.2.clone()).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        ["card_charge()", "cash_charge()", "func_a()"],
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn python_table_only_for_collections_never_a_bare_attribute() {
+    kinds::register_kinds();
+    let edges = extract_all(&[
+        ("handlers.py", "def func_a():\n    return 1\n"),
+        (
+            "main.py",
+            "import handlers\n\nX = handlers.func_a\nREG = {}\nREG[\"k\"] = handlers.func_a\n",
+        ),
+    ]);
+    assert!(indirect(&edges).is_empty(), "{edges:?}");
+}
+
+#[test]
+fn python_table_binds_the_module_function_not_a_method() {
+    kinds::register_kinds();
+    let both = extract_all(&[
+        (
+            "handlers.py",
+            "def run():\n    return 1\n\nclass W:\n    def run(self):\n        return 2\n",
+        ),
+        ("main.py", "import handlers\n\nT = [handlers.run]\n"),
+    ]);
+    assert_eq!(
+        indirect(&both),
+        vec![&edge("main.py", "indirect_call", "run()")],
+        "{both:?}"
+    );
+    let method_only = extract_all(&[
+        (
+            "handlers.py",
+            "class W:\n    def run(self):\n        return 2\n",
+        ),
+        ("main.py", "import handlers\n\nT = [handlers.run]\n"),
+    ]);
+    assert!(indirect(&method_only).is_empty(), "{method_only:?}");
+}
+
+#[test]
+fn python_table_under_if_augmented_and_call_argument() {
+    kinds::register_kinds();
+    let edges = extract_all(&[
+        (
+            "handlers.py",
+            "def func_a():\n    return 1\n\ndef func_b():\n    return 2\n\ndef func_c():\n    return 3\n",
+        ),
+        (
+            "main.py",
+            "import handlers\n\nT = []\nif True:\n    T += [handlers.func_a]\nregister((handlers.func_b,))\nA = B = {\"c\": handlers.func_c}\n",
+        ),
+    ]);
+    let mut got: Vec<_> = indirect(&edges).iter().map(|e| e.2.clone()).collect();
+    got.sort();
+    assert_eq!(got, ["func_a()", "func_b()", "func_c()"], "{edges:?}");
+}
