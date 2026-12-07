@@ -1,0 +1,220 @@
+//! D-162 (graphify-rs-0gc.75): nested types get owner-qualified ids, so `Left.Builder` and
+//! `Right.Builder` no longer collide, and `Item.Builder` receivers resolve through the owner.
+//! Upstream 0.9.126 `test_nested_type_owners.py`, `test_java_nested_type_identity.py` (#5185).
+
+use std::collections::BTreeSet;
+
+use crate::extract::{file_from_bytes, resolve};
+use crate::model::{Edge, Node};
+
+/// The resolved nodes and edges of the in-memory files, given in this order.
+pub(crate) fn run(srcs: &[(&str, &str)]) -> (Vec<Node>, Vec<Edge>) {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+    (ext.nodes, ext.edges)
+}
+
+fn ids(nodes: &[Node], label: &str) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| !n.source_file.is_empty() && n.label == label)
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+fn locs(nodes: &[Node], label: &str) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter(|n| !n.source_file.is_empty() && n.label == label)
+        .map(|n| n.source_location.clone())
+        .collect()
+}
+
+/// `test_same_named_nested_types_preserve_both_owners`: both owners keep their own `Builder` and
+/// member, in either declaration order.
+pub(crate) fn same_named_nested(
+    file: &str,
+    template: &str,
+    builder: &str,
+    method: &str,
+    outer_edge: bool,
+) {
+    for owners in [["Left", "Right"], ["Right", "Left"]] {
+        let src: String = owners
+            .iter()
+            .map(|o| template.replace("OWNER", o))
+            .collect();
+        let (nodes, edges) = run(&[(file, &src)]);
+        let builders = ids(&nodes, builder);
+        let methods = ids(&nodes, method);
+        assert_eq!(builders.len(), 2, "{file} builders: {nodes:?}");
+        assert_eq!(methods.len(), 2, "{file} methods");
+        assert_eq!(locs(&nodes, builder).len(), 2);
+        assert_eq!(locs(&nodes, method).len(), 2);
+        let member: BTreeSet<_> = edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "contains" && methods.contains(&e.target))
+            .map(|e| (e.source.clone(), e.target.clone()))
+            .collect();
+        assert_eq!(member.len(), 2, "{file} member edges");
+        assert!(member.iter().all(|(s, _)| builders.contains(s)));
+        if outer_edge {
+            let outer: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.label == "Left" || n.label == "Right")
+                .map(|n| n.id.clone())
+                .collect();
+            let own: BTreeSet<_> = edges
+                .iter()
+                .filter(|e| {
+                    e.relation.as_str() == "contains"
+                        && outer.contains(&e.source)
+                        && builders.contains(&e.target)
+                })
+                .map(|e| (e.source.clone(), e.target.clone()))
+                .collect();
+            assert_eq!(own.len(), 2, "{file} owner edges");
+        }
+    }
+}
+
+const JAVA: &str =
+    "class OWNER {\n static class Builder {\n void setEnabled(boolean v) {}\n }\n}\n";
+
+#[test]
+fn test_java_same_named_nested_types_preserve_both_owners() {
+    same_named_nested("Types.java", JAVA, "Builder", "Builder.setEnabled()", true);
+}
+
+fn jtype(name: &str) -> String {
+    format!(
+        "class {name} {{\n public static class Builder {{\n public Builder size(int n) {{ return this; }}\n public Builder setEnabled(boolean x) {{ return this; }}\n }}\n}}\n"
+    )
+}
+
+/// The `setEnabled` locations `Loader.run()` calls.
+fn run_targets(nodes: &[Node], edges: &[Edge]) -> Vec<(String, String)> {
+    let label = |id: &str| nodes.iter().find(|n| n.id == id);
+    edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter_map(|e| {
+            let (s, t) = (label(&e.source)?, label(&e.target)?);
+            (s.label == "Loader.run()" && t.label == "Builder.setEnabled()")
+                .then(|| (t.source_file.clone(), t.source_location.clone()))
+        })
+        .collect()
+}
+
+#[test]
+fn test_java_nested_declarations_keep_owners_in_one_file() {
+    for reverse in [false, true] {
+        let mut d = [jtype("Other"), jtype("Item")];
+        if reverse {
+            d.reverse();
+        }
+        let src = format!(
+            "{}{}class Loader {{ void run() {{ new Item.Builder().setEnabled(true); }} }}\n",
+            d[0], d[1]
+        );
+        let (nodes, edges) = run(&[("Types.java", &src)]);
+        assert_eq!(ids(&nodes, "Builder.setEnabled()").len(), 2);
+        // Each class takes six lines; `setEnabled` is the fourth line of Item's.
+        let want = if reverse { "L4" } else { "L10" };
+        let got = run_targets(&nodes, &edges);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1, want, "reverse={reverse}");
+    }
+}
+
+#[test]
+fn test_java_qualified_nested_receiver_with_competing_type() {
+    for expr in [
+        // Upstream's `Item.Builder b = new Item.Builder(); b.setEnabled(true);` is left out: Go
+        // has no table of local types for Java, so a call on a local binds to nothing.
+        "new Item.Builder().size(1).setEnabled(true);",
+        "((Item.Builder)new Item.Builder()).setEnabled(true);",
+        "Factory.create().size(1).setEnabled(true);",
+    ] {
+        let loader = format!("class Loader {{ void run() {{ {expr} }} }}\n");
+        let (item, other) = (jtype("Item"), jtype("Other"));
+        let factory =
+            "class Factory { static Item.Builder create() { return new Item.Builder(); } }\n";
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let all = [
+                ("Item.java", item.as_str()),
+                ("Other.java", other.as_str()),
+                ("Factory.java", factory),
+                ("Loader.java", loader.as_str()),
+            ];
+            let srcs: Vec<_> = order.iter().map(|i| all[*i]).collect();
+            let (nodes, edges) = run(&srcs);
+            let got: Vec<_> = run_targets(&nodes, &edges)
+                .into_iter()
+                .map(|t| t.0)
+                .collect();
+            assert_eq!(got, ["Item.java"], "{expr} {order:?}");
+        }
+    }
+}
+
+#[test]
+fn test_csharp_same_named_nested_types_preserve_both_owners() {
+    same_named_nested(
+        "Types.cs",
+        "class OWNER {\n public class Builder {\n public void setEnabled(bool v) {}\n }\n}\n",
+        "Builder",
+        "Builder.setEnabled()",
+        true,
+    );
+}
+
+#[test]
+fn test_csharp_nested_case_and_underscore_members_remain_distinct() {
+    let (nodes, _) = run(&[(
+        "Types.cs",
+        "class Outer { class Builder { void Put() {} void _Put() {} } }\n",
+    )]);
+    let put = ids(&nodes, "Builder.Put()");
+    let under = ids(&nodes, "Builder._Put()");
+    assert_eq!((put.len(), under.len()), (1, 1), "{nodes:?}");
+    assert_ne!(put, under);
+}
+
+#[test]
+fn test_ts_same_named_nested_types_preserve_both_owners() {
+    same_named_nested(
+        "Types.ts",
+        "namespace OWNER {\n export class Builder {\n setEnabled(v: boolean): void {}\n }\n}\n",
+        "Builder",
+        "Builder.setEnabled()",
+        false,
+    );
+}
+
+#[test]
+fn test_cpp_same_named_nested_types_preserve_both_owners() {
+    same_named_nested(
+        "Types.cpp",
+        "struct OWNER {\n struct Builder {\n void setEnabled(bool v) {}\n };\n};\n",
+        "Builder",
+        "Builder.setEnabled()",
+        true,
+    );
+}
+
+#[test]
+fn test_scala_same_named_nested_types_preserve_both_owners() {
+    same_named_nested(
+        "Types.scala",
+        "class OWNER {\n class Builder {\n def setEnabled(v: Boolean): Unit = {}\n }\n}\n",
+        "Builder",
+        "Builder.setEnabled()",
+        true,
+    );
+}
