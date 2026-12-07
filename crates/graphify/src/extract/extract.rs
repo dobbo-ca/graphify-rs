@@ -135,6 +135,7 @@ pub struct Imp {
     pub export: bool,
     /// Go `Dyn`: JS/TS `import(Spec)` ([`DYN_IMPORT`], [`DYN_DEFERRED`]).
     pub dynamic: u8,
+    pub names: Vec<String>,
     /// Rust only: the names a `use` binds that `names` leaves out, a `self` item of a list and an
     /// `as` alias (D-125).
     pub binds: Vec<String>,
