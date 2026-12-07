@@ -451,3 +451,38 @@ fn test_java_on_demand_import_does_not_name_the_type() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, "app/Item.java");
 }
+
+/// D-168: a Scala 3 indented nested type must not leave its scope behind for a later top-level
+/// extension method, whose `make()` would bind to `Outer.Inner.make`.
+#[test]
+fn test_scala_extension_does_not_inherit_stale_nested_scope() {
+    let (nodes, edges) = run(&[(
+        "A.scala",
+        "object Outer:\n  class Inner:\n    def make(): Unit = ()\nclass Foo\nextension (f: Foo) def run(): Unit = make()\n",
+    )]);
+    assert!(out_of(&nodes, &edges, "Foo.run()", "calls").is_empty());
+}
+
+/// D-168: a call in a C# property's expression body or accessor, and a bare generic call
+/// `Make<int>()`, bind like a call in a method body.
+#[test]
+fn test_csharp_nested_calls_from_property_bodies_and_generic_bare_calls() {
+    let (nodes, edges) = run(&[(
+        "P.cs",
+        "class Left {\n public class Builder {\n  public void Run() { Make<int>(); }\n  public void Make<T>() {}\n  public static void Mk() {}\n }\n}\nclass App {\n int X => Left.Builder.Mk();\n int Y { get { return Left.Builder.Mk(); } }\n}\n",
+    )]);
+    assert_eq!(
+        out_of(&nodes, &edges, "Builder.Run()", "calls"),
+        ["Builder.Make()"]
+    );
+    let to_mk = edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter(|e| {
+            nodes
+                .iter()
+                .any(|n| n.id == e.target && n.label == "Builder.Mk()")
+        })
+        .count();
+    assert_eq!(to_mk, 2);
+}

@@ -89,7 +89,10 @@ impl Builder {
         while let Some(n) = stack.pop() {
             match n.kind() {
                 "function_definition" => self.scala_func(n, &HashSet::new(), src),
-                "extension_definition" => self.scala_extension(n, local, &HashSet::new(), src),
+                "extension_definition" => {
+                    self.nested.scope.clear();
+                    self.scala_extension(n, local, &HashSet::new(), src)
+                }
                 "class_definition" | "object_definition" | "trait_definition"
                 | "enum_definition" | "package_object" => self.scala_type(n, local, src),
                 "import_declaration" => self.scala_import(n, src),

@@ -611,13 +611,7 @@ impl Ex<'_> {
     ) {
         let scope = self.b.nested.scope.clone();
         self.cs_nested_calls(fn_node, caller_id, &scope);
-        // A property or indexer has accessor lists and expression bodies, not a `body` field.
-        let bodies: Vec<Node<'_>> = match fn_node.child_by_field_name("body") {
-            Some(body) => vec![body],
-            None => kids(fn_node)
-                .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
-                .collect(),
-        };
+        let bodies = cs_bodies(fn_node);
         let src = self.src;
         let mut skip = tps.clone();
         skip.extend(self.own_nested.iter().cloned());
@@ -704,18 +698,15 @@ impl Ex<'_> {
     /// D-168: offers the calls of the method `fn_node` made in the type path `scope` to
     /// `nested_calls`: a bare or `this.` call and a `Path.To.Type.M()` one.
     fn cs_nested_calls(&mut self, fn_node: Node<'_>, caller_id: &str, scope: &str) {
-        let Some(body) = fn_node.child_by_field_name("body") else {
-            return;
-        };
         let src = self.src;
         let mask = *CALL_KINDS.get().expect("kinds::register_kinds not called");
         let nested = &mut self.b.nested;
-        walk_kinds(Some(body), mask, |c| {
+        let mut visit = |c: Node<'_>| {
             let Some(f) = c.child_by_field_name("function") else {
                 return true;
             };
             let (segs, name) = match f.kind() {
-                "identifier" => (Some(Vec::new()), Some(f)),
+                "identifier" | "generic_name" => (Some(Vec::new()), Some(f)),
                 "member_access_expression" => {
                     let recv = f.child_by_field_name("expression");
                     let segs = match recv {
@@ -740,7 +731,10 @@ impl Ex<'_> {
                 }
             }
             true
-        });
+        };
+        for body in cs_bodies(fn_node) {
+            walk_kinds(Some(body), mask, &mut visit);
+        }
     }
 
     /// D-127: the id of the member `mname` of `tname` with the parameter list `sig`: the first
@@ -2503,3 +2497,14 @@ mod csharp_overloads_tests;
 #[cfg(test)]
 #[path = "tests/csharp_qualified_recv.rs"]
 mod csharp_qualified_recv_tests;
+
+/// The nodes holding the calls of a method, property or indexer: its `body`, or else its accessor
+/// lists and expression bodies.
+fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
+    match fn_node.child_by_field_name("body") {
+        Some(body) => vec![body],
+        None => kids(fn_node)
+            .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
+            .collect(),
+    }
+}
