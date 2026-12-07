@@ -1050,7 +1050,7 @@ fn test_dsl_macros_are_not_scanned() {
 // pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (0td.32)
 #[test]
 fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
-    // The call inside `println!` is not read; `compute(2)` is the one call edge.
+    // The call inside `println!` is read too (L2, first); both calls are the one deduped edge.
     let ext = run(&[(
         "lib.rs",
         "fn compute(x: u8) -> u8 { x }\n\
@@ -1064,6 +1064,24 @@ fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
 
 // test_rust_macro_rules.py: Go has no `macro_definition` node and no macro-name binding. Only the
 // negative is ported.
+
+// pins Go v0.12.0; upstream 0.9.107 differs -> P3
+#[test]
+fn test_scoped_macro_invocation_stays_unresolved() {
+    // Holds because no `info` is defined: the macro name is a call to `info`, with nothing to bind.
+    let ext = run(&[("lib.rs", "fn run() {\n    log::info!(\"hi\");\n}\n")]);
+    assert!(pairs(&ext, "calls").is_empty());
+}
+
+#[test]
+fn test_blocklisted_name_in_macro_arguments_is_no_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn run() -> u8 { 1 }\n\
+         fn go() { println!(\"{}\", run()); }\n",
+    )]);
+    assert!(!has_edge(&ext, "go()", "calls", "run()"));
+}
 
 #[test]
 fn test_a_path_qualified_log_macro_is_scanned() {

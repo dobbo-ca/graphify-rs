@@ -1423,6 +1423,8 @@ impl Ex<'_> {
                     && t.child(i - 1)
                         .is_some_and(|p| matches!(p.kind(), "." | "::" | "#")))
                 && !node_text(n, self.src).starts_with(gostd::unicode::is_upper)
+                && !RUST_TRAIT_METHOD_BLOCKLIST
+                    .contains(&gostd::strings::to_lower(&node_text(n, self.src)).as_str())
             {
                 self.bare_call(n, n, caller_id);
             }
@@ -1509,6 +1511,50 @@ impl Ex<'_> {
         self.b.res.calls.extend(deferred);
     }
 }
+
+/// Upstream `_RUST_TRAIT_METHOD_BLOCKLIST`: a macro-argument callee with one of these names is dropped.
+const RUST_TRAIT_METHOD_BLOCKLIST: [&str; 40] = [
+    "new",
+    "default",
+    "parse",
+    "from_str",
+    "now",
+    "clone",
+    "into",
+    "from",
+    "to_string",
+    "to_owned",
+    "len",
+    "is_empty",
+    "iter",
+    "next",
+    "build",
+    "start",
+    "run",
+    "init",
+    "app",
+    "get",
+    "set",
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "contains",
+    "collect",
+    "map",
+    "filter",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "some",
+    "none",
+    "send",
+    "recv",
+    "lock",
+    "read",
+    "write",
+];
 
 /// B44: macros whose arguments are expressions (the allowlist), not a DSL.
 fn macro_args_are_exprs(name: &str) -> bool {
