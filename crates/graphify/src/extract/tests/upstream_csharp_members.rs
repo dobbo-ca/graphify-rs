@@ -154,7 +154,8 @@ fn test_receiver_qualified_calls_are_not_rebound_to_the_own_type() {
 }
 
 // ---------------------------------------------------------------------------
-// upstream `test_csharp_overloads.py` (13 tests): none ported.
+// upstream `test_csharp_overloads.py` (13 tests): none ported here; D-127 ports the call-binding
+// ones in `csharp_overloads.rs`.
 // Go gives overloads one node (the id is the type and method name), so every test that needs a
 // node per overload, a call bound by argument count, `arity`/`signature` metadata or a salted id
 // has nothing to assert on. `test_identical_signature_behind_preprocessor_stays_one_node` is

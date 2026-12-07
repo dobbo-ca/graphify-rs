@@ -1954,6 +1954,18 @@ impl Binder<'_, '_> {
                             );
                         }
                     }
+                    // D-127: a bare C# call picks among overloads by its argument count.
+                    if c.recv.is_empty()
+                        && let Some(n) = argc
+                        && equal_fold(path::ext(&r.file), ".cs")
+                    {
+                        if let Some(k) = self.cs.by_arity(&here, n) {
+                            here = Cow::Owned(k);
+                        }
+                        if let Some(k) = self.cs.by_arity(&all, n) {
+                            all = Cow::Owned(k);
+                        }
+                    }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.
                     if c.recv.is_empty() && (!is_new || all.len() <= 1) {
@@ -2056,6 +2068,29 @@ impl Binder<'_, '_> {
                 } else {
                     0.0
                 };
+                // D-127: `new X(args)` also calls the constructor of X the arguments fit.
+                let ctor = argc
+                    .filter(|_| {
+                        equal_fold(path::ext(&r.file), ".cs")
+                            && (c.recv == "new" || c.recv.starts_with("new "))
+                    })
+                    .map(|n| self.cs.ctor(&tgt, n))
+                    .filter(|id| !id.is_empty());
+                if let Some(id) = ctor {
+                    add(
+                        &mut edges,
+                        Edge {
+                            source: c.caller_id.clone(),
+                            target: id,
+                            relation: Relation::CALLS,
+                            confidence: conf,
+                            source_file: rf,
+                            source_location: c.loc,
+                            confidence_score: score,
+                            ..Edge::default()
+                        },
+                    );
+                }
                 add(
                     &mut edges,
                     Edge {
