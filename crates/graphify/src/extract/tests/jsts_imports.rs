@@ -793,3 +793,47 @@ fn test_js_dynamic_import_no_location() {
     }
     assert_eq!(n, 1, "got {n} dynamic_import edges, want 1");
 }
+
+// D-133 (upstream #5472): an extensionless import prefers an implementation, then a directory
+// index, and only then a sibling declaration file.
+#[test]
+fn test_js_import_declaration_after_directory_index() {
+    crate::extract::kinds::register_kinds();
+    let got = edge_set(
+        &[
+            ("src/entry.ts", "import type { Api } from './api';\n"),
+            ("src/api.d.ts", "export interface Api {}\n"),
+            ("src/api/index.ts", "export const x = 1;\n"),
+        ],
+        &["imports_from"],
+    );
+    check_edges(
+        &got,
+        &["src/entry.ts:entry.ts imports_from src/api/index.ts:index.ts"],
+        &["src/entry.ts:entry.ts imports_from src/api.d.ts:api.d.ts"],
+    );
+}
+
+#[test]
+fn test_js_import_declaration_when_alone() {
+    crate::extract::kinds::register_kinds();
+    let got = edge_set(
+        &[
+            (
+                "src/entry.ts",
+                "import type { Api } from './api';\nimport './dir';\n",
+            ),
+            ("src/api.d.ts", "export interface Api {}\n"),
+            ("src/dir/index.d.ts", "export {};\n"),
+        ],
+        &["imports_from"],
+    );
+    check_edges(
+        &got,
+        &[
+            "src/entry.ts:entry.ts imports_from src/api.d.ts:api.d.ts",
+            "src/entry.ts:entry.ts imports_from src/dir/index.d.ts:index.d.ts",
+        ],
+        &[],
+    );
+}
