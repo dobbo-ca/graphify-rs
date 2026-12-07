@@ -168,6 +168,7 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<
         if e.relation == Relation::IMPORTS
             || e.relation == Relation::IMPORTS_FROM
             || e.relation == Relation::CONTAINS
+            || e.relation == Relation::METHOD
         {
             continue;
         }

@@ -371,7 +371,7 @@ fn java_lombok_getters(
         b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: gid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
             source_location: line(f),
@@ -430,7 +430,7 @@ fn java_member(
     b.res.edges.push(Edge {
         source: owner_id.to_string(),
         target: mid.clone(),
-        relation: Relation::CONTAINS,
+        relation: Relation::METHOD,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
         source_location: line(m),

@@ -716,7 +716,7 @@ impl Ex<'_> {
         }
         let type_id = self.b.child_id(outer_id, &name);
         self.b.add_node(&type_id, &name, line(n));
-        self.cs_contains(outer_id, &type_id, n);
+        self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
@@ -736,16 +736,16 @@ impl Ex<'_> {
             }
             let mid = self.b.child_id(&type_id, &mname);
             self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-            self.cs_contains(&type_id, &mid, m);
+            self.cs_contains(&type_id, &mid, m, Relation::METHOD);
         }
     }
 
-    /// A `contains` edge from `from` to `to`, declared at `at`.
-    fn cs_contains(&mut self, from: &str, to: &str, at: Node<'_>) {
+    /// A `contains` (a type) or `method` (D-167: a member) edge from `from` to `to`, declared at `at`.
+    fn cs_contains(&mut self, from: &str, to: &str, at: Node<'_>, relation: Relation) {
         self.b.res.edges.push(Edge {
             source: from.to_string(),
             target: to.to_string(),
-            relation: Relation::CONTAINS,
+            relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(at),
@@ -753,7 +753,7 @@ impl Ex<'_> {
         });
     }
 
-    /// A type member's node and its `contains` edge from the type.
+    /// A type member's node and its `method` edge from the type (D-167).
     fn cs_member(
         &mut self,
         type_id: &str,
@@ -779,7 +779,7 @@ impl Ex<'_> {
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(m),

@@ -205,7 +205,11 @@ pub fn resolve_parts(
             .iter()
             .map(|n| (n.id.as_str(), n.label.as_str()))
             .collect();
-        for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
+        for e in r
+            .edges
+            .iter()
+            .filter(|e| e.relation == Relation::CONTAINS || e.relation == Relation::METHOD)
+        {
             if let (Some(ls), Some(lt)) =
                 (label.get(e.source.as_str()), label.get(e.target.as_str()))
                 && let Some(name) = lt
@@ -3091,7 +3095,7 @@ fn def_qualifiers(results: &[Result]) -> HashMap<String, QualSet> {
             label.insert(&n.id, &n.label);
         }
         for e in &r.edges {
-            if e.relation == Relation::CONTAINS {
+            if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
                 parent.insert(&e.target, &e.source);
             }
         }
@@ -3222,7 +3226,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
     let clauses = go_clauses(results);
     for r in results {
         for e in &r.edges {
-            if e.relation == Relation::CONTAINS {
+            if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
                 owner.insert(e.target.clone(), e.source.clone());
             }
         }

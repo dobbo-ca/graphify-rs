@@ -77,8 +77,8 @@ fn test_extract_c_sharp() {
 
     // Method scoped under its type, with a contains edge.
     assert!(
-        has_edge(&ext, "Server", "contains", "Server.Start()"),
-        "expected Server --contains--> Server.Start"
+        has_edge(&ext, "Server", "method", "Server.Start()"),
+        "expected Server --method--> Server.Start"
     );
     // Same-file call: Server.Start -> Boot.
     assert!(

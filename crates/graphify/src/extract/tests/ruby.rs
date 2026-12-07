@@ -55,8 +55,8 @@ fn test_extract_ruby() {
     };
     // Method scoped under its class, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot.
     assert!(
@@ -264,7 +264,7 @@ fn test_typed_member_call_stays_unresolved_when_any_ruby_file_is_unsafe() {
             "module R\n  refine Parent do\n    def other; :refined; end\n  end\nend\n",
         ),
     ]);
-    assert!(has_edge(&ext, "Parent", "contains", "Parent.run()"));
+    assert!(has_edge(&ext, "Parent", "method", "Parent.run()"));
     assert!(!has_edge(&ext, "process_all()", "calls", "Parent.run()"));
 }
 
@@ -281,7 +281,7 @@ fn test_typed_member_call_stays_unresolved_with_external_owner_alias() {
             "AliasChild ||= Child\nAliasChild.class_eval { attr_reader :run }\n",
         ),
     ]);
-    assert!(has_edge(&ext, "Parent", "contains", "Parent.run()"));
+    assert!(has_edge(&ext, "Parent", "method", "Parent.run()"));
     assert!(
         !pairs(&ext, "calls")
             .iter()
@@ -320,14 +320,14 @@ fn test_plain_module_gets_a_node_with_methods() {
     );
     let labels: BTreeSet<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
     assert!(labels.contains("TaxCalculator"));
-    // The method attaches to the module (a contains edge), not the file.
+    // The method attaches to the module (a method edge), not the file.
     let id2label: BTreeMap<&str, &str> = r
         .nodes
         .iter()
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
     assert!(r.edges.iter().any(|e| {
-        e.relation.as_str() == "contains"
+        e.relation.as_str() == "method"
             && id2label.get(e.source.as_str()) == Some(&"TaxCalculator")
             && id2label.get(e.target.as_str()) == Some(&"TaxCalculator.rate_for()")
     }));

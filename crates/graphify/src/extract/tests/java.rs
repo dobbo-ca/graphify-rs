@@ -50,8 +50,8 @@ fn test_extract_java() {
     };
     // Method scoped under its type, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start"
     );
     // Same-file call: Server.start -> boot.
     assert!(
@@ -117,8 +117,8 @@ fn test_extract_java_enum() {
     );
     // Anonymous-body method attaches to the constant, not the enum type.
     assert!(
-        has("GREEN", "contains", "GREEN.greet()"),
-        "expected GREEN --contains--> GREEN.greet"
+        has("GREEN", "method", "GREEN.greet()"),
+        "expected GREEN --method--> GREEN.greet"
     );
 }
 

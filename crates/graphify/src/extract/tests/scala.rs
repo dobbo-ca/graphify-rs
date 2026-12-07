@@ -57,12 +57,12 @@ fn test_extract_scala() {
 
     // Type method scoped under its type, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start()"
+        has("Server", "method", "Server.start()"),
+        "expected Server --method--> Server.start()"
     );
     assert!(
-        has("MathUtils", "contains", "MathUtils.double()"),
-        "expected MathUtils --contains--> MathUtils.double()"
+        has("MathUtils", "method", "MathUtils.double()"),
+        "expected MathUtils --method--> MathUtils.double()"
     );
     // Same-file call: Server.start -> boot.
     assert!(
@@ -147,24 +147,24 @@ fn sourceless_labels(ext: &Extraction) -> BTreeSet<&str> {
 
 // ---- test_scala_abstract_methods.py ----
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_deferred_method_without_parens_is_a_node() {
     let ext = run(&[("s.scala", "trait Shape {\n  def area: Double\n}\n")]);
-    assert!(has_edge(&ext, "Shape", "contains", "Shape.area()"));
+    assert!(has_edge(&ext, "Shape", "method", "Shape.area()"));
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_deferred_method_with_params_is_a_node() {
     let ext = run(&[(
         "s.scala",
         "trait Shape {\n  def scale(f: Double): Shape\n}\n",
     )]);
-    assert!(has_edge(&ext, "Shape", "contains", "Shape.scale()"));
+    assert!(has_edge(&ext, "Shape", "method", "Shape.scale()"));
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_pure_interface_trait_keeps_every_contract_method() {
     let ext = run(&[(
@@ -172,20 +172,20 @@ fn test_pure_interface_trait_keeps_every_contract_method() {
         "trait Shape {\n  def area: Double\n  def name(): String\n  def describe: String = name()\n}\n",
     )]);
     for m in ["Shape.area()", "Shape.name()", "Shape.describe()"] {
-        assert!(has_edge(&ext, "Shape", "contains", m), "{m}");
+        assert!(has_edge(&ext, "Shape", "method", m), "{m}");
     }
     // The concrete method's call has a target to resolve to.
     assert!(has_edge(&ext, "Shape.describe()", "calls", "Shape.name()"));
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_abstract_class_deferred_method_is_a_node() {
     let ext = run(&[(
         "s.scala",
         "abstract class Base {\n  def compute(x: Int): Int\n  def run(): Int = compute(1)\n}\n",
     )]);
-    assert!(has_edge(&ext, "Base", "contains", "Base.compute()"));
+    assert!(has_edge(&ext, "Base", "method", "Base.compute()"));
     assert!(has_edge(&ext, "Base.run()", "calls", "Base.compute()"));
 }
 
@@ -395,7 +395,7 @@ fn test_given_members_do_not_leak_to_file_scope() {
     );
 }
 
-// pins Go v0.12.0 (contains); upstream 0.9.107 emits method -> P3 (B28)
+// D-167: upstream emits method; Go wrote contains
 #[test]
 fn test_trait_method_is_untouched_by_the_given() {
     // Go reads no `given_definition`, so the given steals nothing; the trait keeps its method.
@@ -404,7 +404,7 @@ fn test_trait_method_is_untouched_by_the_given() {
         "trait Show[A]:\n  def show(a: A): String\n\ngiven intShow: Show[Int] with\n  def show(a: Int): String = helper(a)\n  def helper(a: Int): String = a.toString\n\ngiven Show[String] with\n  def show(a: String): String = a\n",
     )]);
     assert!(
-        has_edge(&ext, "Show", "contains", "Show.show()"),
+        has_edge(&ext, "Show", "method", "Show.show()"),
         "trait lost its own method"
     );
     assert!(targets_from(&ext, "Show", "calls").is_empty());
@@ -691,8 +691,8 @@ fn test_scala_extension_methods_scoped_to_receiver() {
          extension (s: String)\n\
          \x20 def shout: String = s.toUpperCase\n",
     )]);
-    assert!(has_edge(&ext, "Circle", "contains", "Circle.area()"));
-    assert!(has_edge(&ext, "Circle", "contains", "Circle.grow()"));
+    assert!(has_edge(&ext, "Circle", "method", "Circle.area()"));
+    assert!(has_edge(&ext, "Circle", "method", "Circle.grow()"));
     assert!(has_edge(&ext, "scext.scala", "contains", "shout()"));
 }
 

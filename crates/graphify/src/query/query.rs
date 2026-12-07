@@ -412,7 +412,7 @@ impl Graph {
                 if !undirected && self.edge_of(cur, nb).is_none() {
                     // contains is walkable upward so symbols reach their file
                     match self.edge_of(nb, cur) {
-                        Some(l) if l.relation == "contains" => {}
+                        Some(l) if l.relation == "contains" || l.relation == "method" => {}
                         _ => continue,
                     }
                 }

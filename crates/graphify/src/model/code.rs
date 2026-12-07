@@ -65,6 +65,8 @@ static REL_TABLE: LazyLock<CodeTable> = LazyLock::new(|| {
         "dynamic_import",
         // D-152: not in Go.
         "indirect_call",
+        // D-167: not in Go.
+        "method",
     ])
 });
 static CONF_TABLE: LazyLock<CodeTable> =
@@ -95,6 +97,8 @@ impl Relation {
     pub const DYNAMIC_IMPORT: Relation = Relation(15);
     /// D-152: a function passed or listed as a value (a Go method value, a Python dispatch table).
     pub const INDIRECT_CALL: Relation = Relation(16);
+    /// D-167: a type to each of its methods (Go writes `contains`; upstream writes `method`).
+    pub const METHOD: Relation = Relation(17);
 
     /// Go `Relation.String`.
     pub fn as_str(self) -> &'static str {

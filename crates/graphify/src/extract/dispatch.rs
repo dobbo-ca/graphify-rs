@@ -76,7 +76,9 @@ fn resolve_dispatch(
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
             implementers.entry(&e.target).or_default().insert(&e.source);
-        } else if e.relation == Relation::CONTAINS && !later.contains(&e.target) {
+        } else if (e.relation == Relation::CONTAINS || e.relation == Relation::METHOD)
+            && !later.contains(&e.target)
+        {
             let Some(m) = node.get(e.target.as_str()) else {
                 continue;
             };
