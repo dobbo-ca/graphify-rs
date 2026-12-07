@@ -410,9 +410,10 @@ impl Graph {
             // BTreeSet: already in sort.Strings order.
             for nb in self.adj.get(cur).into_iter().flatten() {
                 if !undirected && self.edge_of(cur, nb).is_none() {
-                    // contains is walkable upward so symbols reach their file
+                    // contains is walkable upward so symbols reach their file (D-167: not method,
+                    // as upstream)
                     match self.edge_of(nb, cur) {
-                        Some(l) if l.relation == "contains" || l.relation == "method" => {}
+                        Some(l) if l.relation == "contains" => {}
                         _ => continue,
                     }
                 }

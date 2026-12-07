@@ -1100,7 +1100,7 @@ fn test_js_class_member_collisions() {
         &edges,
         &[],
         &[("c.ts:Foo", "method", "c.ts:Foo.bar()")],
-        &[("c.ts:Foo", "contains", "c.ts:foo_bar()")],
+        &[("c.ts:Foo", "method", "c.ts:foo_bar()")],
     );
 }
 
