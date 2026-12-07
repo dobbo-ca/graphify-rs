@@ -55,3 +55,252 @@ fn qualified_receiver_binds_only_to_the_imported_path() {
         "{edges:?}"
     );
 }
+
+fn nodes_labelled(srcs: &[(&str, &str)], label: &str) -> Vec<String> {
+    crate::extract::tests::util::resolve_src(srcs)
+        .0
+        .into_iter()
+        .filter(|n| n[1] == label)
+        .map(|n| n[0].clone())
+        .collect()
+}
+
+fn edges_of(edges: &[[String; 3]], rel: &str) -> Vec<String> {
+    edges
+        .iter()
+        .filter(|e| e[1] == rel)
+        .map(|e| format!("{} -> {}", e[0], e[2]))
+        .collect()
+}
+
+// #5209: an internal test file (same package clause) adds a method to a package type; the type
+// stays one node and the methods of the other files keep their calls.
+#[test]
+fn internal_test_file_method_folds_into_the_package_type() {
+    let srcs = [
+        ("go.mod", "module example.com/app"),
+        (
+            "exec/sim.go",
+            "package exec\ntype Sim struct{}\nfunc (s Sim) Place(x int) int { return x }\n",
+        ),
+        (
+            "seq/seq.go",
+            "package seq\nimport \"example.com/app/exec\"\ntype Seq struct {\n\tsim exec.Sim\n}\nfunc (s *Seq) helper() int { return 1 }\nfunc (s *Seq) Run() int { return s.sim.Place(s.helper()) }\n",
+        ),
+        (
+            "seq/extra_test.go",
+            "// Test-only helpers.\npackage seq\nfunc (s *Seq) extra() int { return 2 }\n",
+        ),
+    ];
+    assert_eq!(nodes_labelled(&srcs, "Seq"), ["seq/seq.go"]);
+    let edges = resolved(&srcs);
+    let contains = edges_of(&edges, "contains");
+    assert!(
+        contains.contains(
+            &"seq/extra_test.go:extra_test.go -> seq/extra_test.go:Seq.extra()".to_string()
+        ),
+        "{contains:?}"
+    );
+    assert_eq!(
+        calls_from(&edges, ":Seq.Run()"),
+        ["seq/seq.go:Seq.helper()"],
+        "{edges:?}"
+    );
+    // the test file's own method reaches the package's other methods, and they reach it
+    let src2 = [
+        (
+            "seq/a.go",
+            "package seq\ntype Seq struct{}\nfunc (s *Seq) helper() int { return 1 }\nfunc (s *Seq) Run() int { return s.extra() }\n",
+        ),
+        (
+            "seq/extra_test.go",
+            "package seq\nfunc (s *Seq) extra() int { return s.helper() }\n",
+        ),
+    ];
+    let e2 = resolved(&src2);
+    assert_eq!(
+        calls_from(&e2, "extra_test.go:Seq.extra()"),
+        ["seq/a.go:Seq.helper()"],
+        "{e2:?}"
+    );
+    assert_eq!(
+        calls_from(&e2, "a.go:Seq.Run()"),
+        ["seq/extra_test.go:Seq.extra()"],
+        "{e2:?}"
+    );
+}
+
+// An external test package shares the directory but is another package: it stays split.
+#[test]
+fn external_test_package_stays_split() {
+    let srcs = [
+        (
+            "svc/a.go",
+            "package svc\ntype Fixture struct{}\nfunc (f *Fixture) Save() {}\n",
+        ),
+        (
+            "svc/a_test.go",
+            "package svc_test\ntype Fixture struct{}\nfunc (f *Fixture) Reset() {}\n",
+        ),
+    ];
+    assert_eq!(nodes_labelled(&srcs, "Fixture").len(), 2);
+}
+
+// D-165: both packages declare `Seq.helper`; each caller keeps the helper of its own package.
+#[test]
+fn external_test_package_calls_stay_in_their_package() {
+    let srcs = [
+        ("go.mod", "module example.com/app"),
+        (
+            "seq/seq.go",
+            "package seq\ntype Seq struct{}\nfunc (s *Seq) helper() int { return 1 }\nfunc (s *Seq) Run() int { return s.helper() }\n",
+        ),
+        (
+            "seq/ext_test.go",
+            "package seq_test\ntype Seq struct{}\nfunc (s *Seq) helper() int { return 1 }\nfunc (s *Seq) Go() int { return s.helper() }\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        calls_from(&edges, "seq/seq.go:Seq.Run()"),
+        ["seq/seq.go:Seq.helper()"],
+        "{edges:?}"
+    );
+    assert_eq!(
+        calls_from(&edges, "seq/ext_test.go:Seq.Go()"),
+        ["seq/ext_test.go:Seq.helper()"],
+        "{edges:?}"
+    );
+}
+
+// #5242: two packages declare `Service`; a bare receiver is a same-package reference.
+#[test]
+fn bare_receiver_is_scoped_to_the_callers_package() {
+    let body = |p: &str| {
+        format!(
+            "package {p}\ntype Service struct{{}}\nfunc (s *Service) helper() int {{ return 1 }}\nfunc (s *Service) Run() int {{ return s.helper() }}\n"
+        )
+    };
+    let (a, b) = (body("alpha"), body("beta"));
+    let edges = resolved(&[
+        ("go.mod", "module example.com/app"),
+        ("alpha/impl.go", &a),
+        ("beta/impl.go", &b),
+    ]);
+    assert_eq!(
+        calls_from(&edges, "alpha/impl.go:Service.Run()"),
+        ["alpha/impl.go:Service.helper()"],
+        "{edges:?}"
+    );
+    assert_eq!(
+        calls_from(&edges, "beta/impl.go:Service.Run()"),
+        ["beta/impl.go:Service.helper()"],
+        "{edges:?}"
+    );
+}
+
+// #5304: the type sits in a sibling file and another package also names it.
+#[test]
+fn sibling_file_receiver_keeps_its_call_beside_same_named_types() {
+    let impl_go = "package alpha\nfunc (s *Service) helper() int { return 1 }\nfunc (s *Service) Run() int { return s.helper() }\n";
+    for other in [
+        (
+            "cmd/main.go",
+            "package main\nimport \"example.com/app/alpha\"\ntype deps struct{ svc *alpha.Service }\n",
+        ),
+        (
+            "other/alpha/types.go",
+            "package alpha\ntype Service struct{}\nfunc (s *Service) Other() int { return 2 }\n",
+        ),
+    ] {
+        let srcs = [
+            ("go.mod", "module example.com/app"),
+            ("alpha/types.go", "package alpha\ntype Service struct{}\n"),
+            ("alpha/impl.go", impl_go),
+            other,
+        ];
+        let edges = resolved(&srcs);
+        assert_eq!(
+            calls_from(&edges, "alpha/impl.go:Service.Run()"),
+            ["alpha/impl.go:Service.helper()"],
+            "{edges:?}"
+        );
+        assert_eq!(
+            nodes_labelled(&srcs, "Service").len(),
+            if other.0 == "cmd/main.go" { 1 } else { 2 }
+        );
+    }
+}
+
+// #5409: a local that shadows an imported package name is a local receiver, not the package.
+#[test]
+fn local_shadowing_an_import_is_a_local_receiver() {
+    let mut srcs = CORPUS.to_vec();
+    srcs.push((
+        "app3/app3.go",
+        "package app3\nimport \"example.com/m/p1\"\nfunc Shadow() {\n\tp1 := &T{}\n\tp1.Run()\n}\ntype T struct{}\nfunc (*T) Run() {}\n",
+    ));
+    let edges = resolved(&srcs);
+    assert_eq!(
+        calls_from(&edges, ":Shadow()"),
+        ["app3/app3.go:T.Run()"],
+        "{edges:?}"
+    );
+}
+
+// D-165: a bare method span of an external test package type is cited through its owner.
+#[test]
+fn markdown_bare_method_span_of_external_test_type() {
+    let edges = resolved(&[
+        ("svc/a.go", "package svc\ntype Other struct{}\n"),
+        (
+            "svc/a_test.go",
+            "package svc_test\ntype Fixture struct{}\nfunc (f *Fixture) Reset() {}\n",
+        ),
+        ("README.md", "# Doc\n\nUse `Fixture`, then `Reset`.\n"),
+    ]);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e[1] == "references" && e[2].ends_with("a_test.go:Fixture.Reset()")),
+        "{edges:?}"
+    );
+}
+
+// D-165: a package that is itself named `e2e_test` has no external test package: its internal
+// test file shares the types of the directory.
+#[test]
+fn package_named_like_an_external_test_package_stays_whole() {
+    let edges = resolved(&[
+        (
+            "e2e/helpers.go",
+            "package e2e_test\ntype Env struct{}\nfunc (e *Env) setup() {}\n",
+        ),
+        (
+            "e2e/suite_test.go",
+            "package e2e_test\nfunc (e *Env) Run() { e.setup() }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, "suite_test.go:Env.Run()"),
+        ["e2e/helpers.go:Env.setup()"],
+        "{edges:?}"
+    );
+}
+
+// D-165: a field call inside an external test package uses the field types of that package.
+#[test]
+fn external_test_package_field_call_uses_its_own_field_types() {
+    let edges = resolved(&[
+        ("p/x.go", "package p\ntype H struct{ q int }\n"),
+        (
+            "p/x_test.go",
+            "package p_test\ntype H struct{ q *Q }\ntype Q struct{}\nfunc (q *Q) Get() {}\nfunc (h *H) Run() { h.q.Get() }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, "x_test.go:H.Run()"),
+        ["p/x_test.go:Q.Get()"],
+        "{edges:?}"
+    );
+}
