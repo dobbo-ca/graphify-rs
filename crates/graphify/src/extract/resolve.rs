@@ -2236,7 +2236,10 @@ impl Binder<'_, '_> {
                         let first = c.recv.split("::").next().unwrap_or("");
                         let outside = !matches!(first, "crate" | "self" | "super")
                             && r.imps.iter().any(|im| {
-                                im.names.iter().any(|n| n.as_str() == first)
+                                im.names
+                                    .iter()
+                                    .chain(&im.binds)
+                                    .any(|n| n.as_str() == first)
                                     && self
                                         .rs_crates
                                         .reach(

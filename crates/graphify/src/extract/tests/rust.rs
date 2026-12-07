@@ -1191,6 +1191,35 @@ fn test_use_bound_qualifier_from_std_is_skipped() {
     assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
 }
 
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read()); `self` in a list binds `fs`
+#[test]
+fn test_use_self_in_list_qualifier_from_std_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use std::fs::{self, File};\npub fn run() { let _ = fs::read(\"x\"); }\n",
+        ),
+        (
+            "src/fs.rs",
+            "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+        ),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the local json.rs from_str()); an `as` alias binds `json`
+#[test]
+fn test_use_as_alias_qualifier_from_outside_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use serde_json as json;\npub fn run() { json::from_str(\"x\"); }\n",
+        ),
+        ("src/json.rs", "pub fn from_str(s: &str) {}\n"),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/json.rs:from_str()").is_empty());
+}
+
 // D-125: EXTRACTED (Go: INFERRED)
 #[test]
 fn test_use_bound_qualifier_from_crate_still_resolves() {

@@ -135,7 +135,9 @@ pub struct Imp {
     pub export: bool,
     /// Go `Dyn`: JS/TS `import(Spec)` ([`DYN_IMPORT`], [`DYN_DEFERRED`]).
     pub dynamic: u8,
-    pub names: Vec<String>,
+    /// Rust only: the names a `use` binds that `names` leaves out, a `self` item of a list and an
+    /// `as` alias (D-125).
+    pub binds: Vec<String>,
 }
 
 /// Go's struct encoding of `Imp` (`Dyn` as a number, omitempty).
@@ -157,6 +159,7 @@ impl Marshal for Imp {
             self.dynamic == 0,
         )?;
         write_field(e, &mut first, "Names", &self.names, false)?;
+        write_field(e, &mut first, "Binds", &self.binds, self.binds.is_empty())?;
         e.write_raw(b"}");
         Ok(())
     }
@@ -167,8 +170,8 @@ impl Unmarshal for Imp {
     const GO_TYPE: &'static str = "extract.Imp";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> std::result::Result<(), JsonError> {
-        const KEYS: [&str; 9] = [
-            "FileID", "File", "Spec", "Loc", "TypeOnly", "Rel", "Export", "Dyn", "Names",
+        const KEYS: [&str; 10] = [
+            "FileID", "File", "Spec", "Loc", "TypeOnly", "Rel", "Export", "Dyn", "Names", "Binds",
         ];
         d.read_struct(&KEYS, |d, key| match key {
             "FileID" => d.value(&mut self.file_id),
@@ -184,6 +187,7 @@ impl Unmarshal for Imp {
                 self.dynamic = v as u8;
                 Ok(())
             }
+            "Binds" => d.value(&mut self.binds),
             _ => d.value(&mut self.names),
         })
     }

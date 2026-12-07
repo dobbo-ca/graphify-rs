@@ -1352,13 +1352,33 @@ impl Ex<'_> {
         };
         match arg.kind() {
             "scoped_identifier" => imp.names = vec![field_text(arg, "name", src).into_owned()],
+            "use_as_clause" => {
+                if let Some(a) = arg.child_by_field_name("alias") {
+                    imp.binds.push(node_text(a, src).into_owned());
+                }
+            }
             "scoped_use_list" => {
                 if let Some(list) = arg.child_by_field_name("list") {
                     for i in 0..list.child_count() {
-                        if let Some(c) = list.child(i)
-                            && matches!(c.kind(), "identifier" | "scoped_identifier")
-                        {
-                            imp.names.push(node_text(c, src).into_owned());
+                        let Some(c) = list.child(i) else { continue };
+                        match c.kind() {
+                            "identifier" | "scoped_identifier" => {
+                                imp.names.push(node_text(c, src).into_owned());
+                            }
+                            // `use a::b::{self}` binds `b`; `use a::{b as c}` binds `c`.
+                            "self" => {
+                                if let Some(p) = arg.child_by_field_name("path") {
+                                    let p = node_text(p, src);
+                                    imp.binds
+                                        .push(p.rsplit("::").next().unwrap_or("").to_string());
+                                }
+                            }
+                            "use_as_clause" => {
+                                if let Some(a) = c.child_by_field_name("alias") {
+                                    imp.binds.push(node_text(a, src).into_owned());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

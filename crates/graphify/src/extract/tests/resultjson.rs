@@ -114,6 +114,7 @@ fn full() -> Result {
                 export: true,
                 dynamic: 2,
                 names: vec![s(5), s(6)],
+                ..Imp::default()
             },
             Imp {
                 spec: s(7),
