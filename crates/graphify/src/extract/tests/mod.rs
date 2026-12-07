@@ -3,6 +3,7 @@
 mod alias_type_nodes;
 mod budget;
 mod builder;
+mod c_include;
 mod cpp_header_routing;
 mod csharp_dispatch;
 mod degenerate;

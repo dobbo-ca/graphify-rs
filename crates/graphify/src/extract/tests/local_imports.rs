@@ -154,8 +154,8 @@ const CASES: &[Case] = &[
         &[],
         &[
             "src_main_c imports gone_h",
+            "src_main_c imports src_h_h",
             "src_main_c imports stdio_h",
-            "src_main_c imports_from src_h_h",
         ],
     ),
     (
@@ -165,10 +165,7 @@ const CASES: &[Case] = &[
             ("src/w.hpp", ""),
         ],
         &[],
-        &[
-            "src_w_cpp imports vector",
-            "src_w_cpp imports_from src_w_hpp",
-        ],
+        &["src_w_cpp imports src_w_hpp", "src_w_cpp imports vector"],
     ),
     (
         "rust mod and crate paths",
