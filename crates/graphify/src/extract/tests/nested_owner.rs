@@ -360,3 +360,15 @@ fn test_java_unknown_qualified_type_does_not_bind_same_named_local() {
     let (nodes, edges) = run(&[("Item.java", &item), ("Loader.java", loader)]);
     assert!(run_targets(&nodes, &edges).is_empty());
 }
+
+/// D-166: `import lib.Item.*;` imports the members of `lib.Item`, not `Item`, so `Item` stays the
+/// same-package `app.Item`.
+#[test]
+fn test_java_on_demand_import_does_not_name_the_type() {
+    let app = ptype("app", "Item");
+    let loader = "package app;\nimport lib.Item.*;\nclass Loader {\n void run() { new Item.Builder().setEnabled(true); }\n}\n";
+    let (nodes, edges) = run(&[("app/Item.java", &app), ("app/Loader.java", loader)]);
+    let got = run_targets(&nodes, &edges);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "app/Item.java");
+}

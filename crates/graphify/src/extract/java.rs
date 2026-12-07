@@ -586,7 +586,12 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
         let Some(c) = n.child(i) else { continue };
         if c.kind() == "scoped_identifier" || c.kind() == "identifier" {
             let text = node_text(c, src);
-            b.imp(text.strip_suffix(".*").unwrap_or(&text), line(n));
+            let spec = text.strip_suffix(".*").unwrap_or(&text);
+            b.imp(spec, line(n));
+            // D-166: `w spec` marks an on-demand import (an `asterisk` child), which names no type.
+            if (0..n.child_count()).any(|k| n.child(k).is_some_and(|c| c.kind() == "asterisk")) {
+                b.res.java_ovl.push(format!("w {spec}"));
+            }
             return;
         }
     }
@@ -1425,10 +1430,14 @@ pub(crate) fn resolve_java_chains(
     let file_imps: HashMap<&str, Vec<&str>> = results
         .iter()
         .map(|r| {
-            (
-                r.file.as_str(),
-                r.imps.iter().map(|i| i.spec.as_str()).collect(),
-            )
+            let mut specs: Vec<&str> = r.imps.iter().map(|i| i.spec.as_str()).collect();
+            // An on-demand import (`w spec`) is not a single-type import of `spec`.
+            for w in r.java_ovl.iter().filter_map(|s| s.strip_prefix("w ")) {
+                if let Some(at) = specs.iter().position(|s| *s == w) {
+                    specs.remove(at);
+                }
+            }
+            (r.file.as_str(), specs)
         })
         .collect();
     // The labels of a type node and its owners, outermost first.
