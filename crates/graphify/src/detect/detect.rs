@@ -520,6 +520,18 @@ pub(super) fn resolve_root(root: &Path, env: &Env) -> PathBuf {
     }
 }
 
+/// D-163 (upstream #4624): a scan root that is itself a symlink to a directory is walked at its
+/// target. Go's `WalkDir` lstats the root, sees a symlink, and never descends.
+fn walk_root(root: &Path, env: &Env) -> PathBuf {
+    let io = env.io(root);
+    if fs::symlink_metadata(&io).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::metadata(&io).is_ok_and(|m| m.is_dir())
+    {
+        return resolve_root(root, env);
+    }
+    root.to_path_buf()
+}
+
 /// Go `absPhys`: a relative path anchored at the physical cwd, uncleaned (Getwd returns the
 /// logical `$PWD` and Clean would fold `..` lexically).
 fn abs_phys(p: &Path, env: &Env) -> PathBuf {
@@ -777,6 +789,7 @@ pub(super) fn collect_files_report_in(
     env: &Env,
 ) -> Result<WalkReport, Error> {
     let env = &env.physical();
+    let root = &walk_root(root, env);
     let ign = new_ignorer(root, env);
     let real_root = resolve_root(root, env);
     let croot = clean_bytes(bytes(root));
@@ -1124,6 +1137,7 @@ pub fn collect_files(root: &Path) -> Result<Vec<String>, Error> {
 /// `pom.xml`) under `root`, with the skip and ignore rules of `collect_files`.
 pub fn collect_manifests(root: &Path) -> Result<Vec<String>, Error> {
     let env = &Env::process().physical();
+    let root = &walk_root(root, env);
     let mut files = Vec::new();
     let ign = new_ignorer(root, env);
     let real_root = resolve_root(root, env);
