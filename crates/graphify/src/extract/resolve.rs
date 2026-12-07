@@ -3956,9 +3956,11 @@ fn resolve_py_src_namespace(rel: &str, corpus: &Corpus) -> String {
         return String::new();
     }
     let tail = format!("src/{rel}.py");
-    // ponytail: scans the corpus on each miss, an index if this shows in profiles.
+    // ponytail: scans the corpus on each miss (no allocation per file); a prebuilt index needs
+    // Corpus to stop being a bare HashSet, do that if this shows in profiles.
     let mut hits = corpus.iter().filter(|f| {
-        (f.as_str() == tail || f.ends_with(&format!("/{tail}")))
+        f.strip_suffix(tail.as_str())
+            .is_some_and(|pre| pre.is_empty() || pre.ends_with('/'))
             && !corpus.contains(&path::join(&[&path::dir(f), "__init__.py"]))
     });
     match (hits.next(), hits.next()) {
