@@ -258,9 +258,17 @@ pub fn to_json(
 }
 
 /// D-172: graph.json is written compact (upstream 0.9.126, separators `,` and `:`); the Go
-/// indented form stays behind `GRAPHIFY_PRETTY_JSON=1`.
+/// indented form stays behind `GRAPHIFY_PRETTY_JSON=1` (1, true or yes, any case, spaces trimmed,
+/// like `GRAPHIFY_FORCE`).
 pub fn pretty_json() -> bool {
-    std::env::var_os("GRAPHIFY_PRETTY_JSON").is_some_and(|v| !v.is_empty())
+    std::env::var_os("GRAPHIFY_PRETTY_JSON").is_some_and(|v| v.to_str().is_some_and(pretty_flag))
+}
+
+pub(crate) fn pretty_flag(v: &str) -> bool {
+    matches!(
+        to_lower(gostd::strings::trim_space(v)).as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 /// Drops the whitespace outside strings from indented JSON written through it.

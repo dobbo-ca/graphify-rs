@@ -31,9 +31,9 @@ with `tool.poetry`); every file whose extension belongs to a group not in `group
 
 - `commands.txt`: `<n> <corpus> <args...> [< <stdin file>]`, run in order. A `# TODO(P2 args)` comment marks a draft value.
 - `run.sh <out> [allow-file]`: runs the lines (all, or only those whose first argument is in the allow-file) with `env -i`
-  (`PATH`, `HOME=/home/gate`, `TZ=UTC`, `LC_ALL=C`), writes `<out>/t/<n>.{stdout,stderr,exit}`, then copies
+  (`PATH`, `HOME=/home/gate`, `TZ=UTC`, `LC_ALL=C`, `GRAPHIFY_PRETTY_JSON=1`), writes `<out>/t/<n>.{stdout,stderr,exit}`, then copies
   `graphify-out` of each corpus to `<out>/corpus/<name>/`, `/work` (damaged and cross-corpus inputs) to `<out>/work/`,
-  and the hook files to `<out>/hook/`. Prints seconds per corpus (`<out>/times.txt`).
+  and the hook files to `<out>/hook/`. `GRAPHIFY_PRETTY_JSON=1` (D-172) is there because graph.json is compact by default and the gate compares Go's indented bytes; Go ignores it. Prints seconds per corpus (`<out>/times.txt`).
 - `compare.sh <go-out> <rs-out>`: the diff, see below. `filter.sh`, `groups.txt`, `groups.map`, `stdin/`.
 
 ## The switch

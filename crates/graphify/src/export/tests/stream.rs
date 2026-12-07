@@ -191,3 +191,15 @@ fn test_write_json_compact_is_whitespace_stripped_pretty() {
         assert!(got == want, "split {split}: compact output differs");
     }
 }
+
+// D-172: GRAPHIFY_PRETTY_JSON parses like GRAPHIFY_FORCE (1, true, yes; trimmed, any case).
+#[test]
+fn test_pretty_flag_parses_like_env_force() {
+    use crate::export::export::pretty_flag;
+    for v in ["1", "true", "YES", " Yes "] {
+        assert!(pretty_flag(v), "{v:?} should enable");
+    }
+    for v in ["", "0", "false", "no", "2", "on"] {
+        assert!(!pretty_flag(v), "{v:?} should not enable");
+    }
+}
