@@ -678,13 +678,15 @@ pub fn resolve_parts(
             // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
             // path starts in; a crate outside the corpus makes it a stub. A scan with no
             // manifest knows no crate and keeps the binding by name.
+            // graphify-rs-02k (B05): a name with no use root defaults to the crate of its file.
             if tgt.is_empty()
                 && !stub_only
-                && !t.qual.is_empty()
                 && t.file.ends_with(".rs")
                 && rs_crates.known()
+                && (!t.qual.is_empty() || !rs_crates.of(&t.file).is_empty())
             {
-                let dirs = rs_crates.reach(&t.file, &t.qual, &corpus);
+                let root = if t.qual.is_empty() { "crate" } else { &t.qual };
+                let dirs = rs_crates.reach(&t.file, root, &corpus);
                 let all = cands(ids(&global, &name), &name);
                 let here = keep(&all, |id| dirs.contains(&rs_crates.of(text(&id_file, id))));
                 // A crate that only re-exports the name holds no definition of it.
@@ -708,6 +710,7 @@ pub fn resolve_parts(
                     &imported,
                 );
             }
+            let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
                 || langfamily::cross(&t.file, text(&id_file, &tgt))
@@ -748,18 +751,29 @@ pub fn resolve_parts(
                         ..Node::default()
                     });
                 }
-            } else if t.relation == "inherits" {
-                supers
-                    .entry(t.from_id.clone())
-                    .or_default()
-                    .push(tgt.clone());
-            } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
-                php_traits
-                    .entry(t.from_id.clone())
-                    .or_default()
-                    .push(tgt.clone());
+            } else {
+                bound = true;
+                if t.relation == "inherits" {
+                    supers
+                        .entry(t.from_id.clone())
+                        .or_default()
+                        .push(tgt.clone());
+                } else if t.relation == "mixes_in" && path::ext(&t.file) == ".php" {
+                    php_traits
+                        .entry(t.from_id.clone())
+                        .or_default()
+                        .push(tgt.clone());
+                }
             }
-            let confidence = if js || is_ref || jvm_id.is_some() {
+            // graphify-rs-02k (B05): a Rust name bound with no `use` of this crate or of a corpus
+            // package behind it is a guess.
+            let by_name = bound
+                && t.file.ends_with(".rs")
+                && text(&id_file, &tgt) != t.file
+                && (t.qual.is_empty() || rs_crates.reach(&t.file, &t.qual, &corpus).is_empty());
+            let confidence = if by_name {
+                Confidence::INFERRED
+            } else if js || is_ref || jvm_id.is_some() {
                 Confidence::EXTRACTED
             } else {
                 Confidence::INFERRED

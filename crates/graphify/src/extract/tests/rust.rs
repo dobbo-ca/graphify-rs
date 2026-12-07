@@ -672,13 +672,16 @@ fn test_a_super_use_of_a_reexported_type_reaches_the_defining_crate() {
 
 #[test]
 fn test_a_use_of_a_scanned_crate_keeps_the_binding_extracted() {
-    let ext = run(&[
-        ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
-        (
-            "plugin/src/lib.rs",
-            "use corelib::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
-        ),
-    ]);
+    let ext = run_crates(
+        &[
+            ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use corelib::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+            ),
+        ],
+        &[("corelib", "corelib", &[]), ("plugin", "plugin", &[])],
+    );
     let edges = edges_between(&ext, "plugin", "corelib");
     assert!(!edges.is_empty());
     let confidence: BTreeSet<&str> = edges.iter().map(|e| e.confidence.as_str()).collect();
@@ -700,8 +703,7 @@ fn test_external_crate_use_and_annotation_do_not_reach_a_local_crate_struct() {
     assert!(has_edge(&ext, "get()", "references", "Value"));
 }
 
-// pins Go v0.12.0 (b's get() references a's Value, EXTRACTED; Go binds `Map` the same way); upstream
-// 0.9.107 emits no edge -> P3 (B05)
+// graphify-rs-02k (B05): with no manifest a name bound by name only is INFERRED, as upstream does.
 #[test]
 fn test_grouped_external_use_does_not_reach_a_local_crate() {
     let ext = run(&[
@@ -716,7 +718,7 @@ fn test_grouped_external_use_does_not_reach_a_local_crate() {
     ]);
     assert_eq!(
         confidences(&edges_between(&ext, "b", "a")),
-        BTreeSet::from(["EXTRACTED"])
+        BTreeSet::from(["INFERRED"])
     );
 }
 
@@ -737,23 +739,25 @@ fn test_workspace_crate_use_reaches_the_named_crate_not_a_namesake() {
     assert!(has_edge(&ext, "get()", "references", "Value"));
 }
 
-// pins Go v0.12.0 (plugin's f() references server's Config, EXTRACTED); upstream 0.9.107 emits no
-// edge -> P3 (B05)
 #[test]
 fn test_workspace_crate_use_does_not_reach_another_crates_namesake() {
     // `osiris_types` (package `osiris-types`) has no `Config`; `server` has one.
-    let ext = run(&[
-        ("osiris-types/src/lib.rs", "pub struct Other;\n"),
-        ("server/src/lib.rs", "pub struct Config;\n"),
-        (
-            "plugin/src/lib.rs",
-            "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
-        ),
-    ]);
-    assert_eq!(
-        confidences(&edges_between(&ext, "plugin", "server")),
-        BTreeSet::from(["EXTRACTED"])
+    let ext = run_crates(
+        &[
+            ("osiris-types/src/lib.rs", "pub struct Other;\n"),
+            ("server/src/lib.rs", "pub struct Config;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+            ),
+        ],
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
     );
+    assert!(edges_between(&ext, "plugin", "server").is_empty());
 }
 
 // pins Go v0.12.0 (no edge to either crate: two `Config` and no scope, so f() keeps a stub);
@@ -773,10 +777,10 @@ fn test_workspace_crate_use_reaches_its_own_crate_when_two_crates_share_a_name()
     assert!(has_edge(&ext, "f()", "references", "Config"));
 }
 
-// pins Go v0.12.0 (EXTRACTED); upstream 0.9.107 emits INFERRED -> P3 (B05)
+// graphify-rs-02k (B05)
 #[test]
 fn test_a_crate_less_binding_is_flagged_inferred_not_extracted() {
-    // No Cargo.toml is read: Go binds by name, and a `references` edge is EXTRACTED.
+    // No Cargo.toml is read: the binding is by name only, so INFERRED (Go: EXTRACTED).
     let ext = run(&[
         ("a/src/lib.rs", STRUCT_VALUE),
         (
@@ -786,7 +790,7 @@ fn test_a_crate_less_binding_is_flagged_inferred_not_extracted() {
     ]);
     assert_eq!(
         confidences(&edges_between(&ext, "b", "a")),
-        BTreeSet::from(["EXTRACTED"])
+        BTreeSet::from(["INFERRED"])
     );
 }
 
@@ -807,8 +811,7 @@ fn test_a_reexport_does_not_reach_an_unrelated_namesake() {
     assert!(edges_between(&ext, "plugin", "other").is_empty());
 }
 
-// pins Go v0.12.0 (plugin's f() references corelib's type, EXTRACTED); upstream 0.9.107 emits no
-// edge -> P3 (B05)
+// graphify-rs-02k (B05): no manifest, so the name binds by name only, INFERRED.
 #[test]
 fn test_a_crate_restricted_reexport_does_not_leak_out_of_its_crate() {
     let ext = run(&[
@@ -824,7 +827,7 @@ fn test_a_crate_restricted_reexport_does_not_leak_out_of_its_crate() {
     ]);
     assert_eq!(
         confidences(&edges_between(&ext, "plugin", "corelib")),
-        BTreeSet::from(["EXTRACTED"])
+        BTreeSet::from(["INFERRED"])
     );
 }
 
@@ -4138,4 +4141,28 @@ fn test_rust_type_parameters_emit_no_references_d141() {
             "{s} {t} {refs:?}"
         );
     }
+}
+
+// graphify-rs-02k (B05): a name with no `use` defaults to the crate of its file, and a binding made
+// by name alone is INFERRED.
+#[test]
+fn test_a_name_with_no_use_binds_in_its_own_crate_only_b05() {
+    let pkgs: &[(&str, &str, &[&str])] = &[("a", "a", &[]), ("b", "b", &[])];
+    let ext = run_crates(
+        &[("a/src/lib.rs", STRUCT_VALUE), ("b/src/lib.rs", USE_VALUE)],
+        pkgs,
+    );
+    assert!(edges_between(&ext, "b", "a").is_empty());
+    assert!(has_edge(&ext, "get()", "references", "Value"));
+    let ext = run_crates(
+        &[
+            ("b/src/model.rs", STRUCT_VALUE),
+            ("b/src/lib.rs", USE_VALUE),
+        ],
+        pkgs,
+    );
+    assert_eq!(
+        confidences(&edges_between(&ext, "b", "b")),
+        BTreeSet::from(["INFERRED"])
+    );
 }

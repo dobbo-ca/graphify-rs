@@ -1,0 +1,4170 @@
+//! graphify-go `internal/extract/rust_test.go`, and the cases of the upstream graphify v0.9.107
+//! `test_rust_*.py` files whose assertion holds for graphify-go v0.12.0 (see the `extract-rust`
+//! block of `parity/README.md`). A case that asserts another value for something Go also
+//! produces is ported asserting Go's value, under a `// pins Go v0.12.0 (...)` line. The upstream
+//! sources are written inline, so no fixture is copied.
+//! Upstream names the nodes of an impl method `.name()`; Go labels them `Type.name()`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::extract::{Result as Extracted, file, file_from_bytes, kinds, resolve};
+use crate::idutil::make_id;
+use crate::model::{Confidence, Edge, Extraction, Node, Relation};
+use crate::testutil::testdata;
+
+/// Go `File` on each file of `testdata/extract/<proj>`, then `Resolve` (GOMAXPROCS workers).
+fn extract_proj(proj: &str, files: &[&str]) -> Extraction {
+    kinds::register_kinds();
+    let root = testdata().join("extract").join(proj);
+    let results: Vec<_> = files
+        .iter()
+        .map(|f| file(&root, f).unwrap_or_else(|e| panic!("File({f}): {e}")))
+        .collect();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    resolve(&results, &files, workers)
+}
+
+#[test]
+fn test_extract_rust() {
+    let ext = extract_proj("rsproj", &["util/math.rs", "web/server.rs"]);
+
+    let labels: BTreeSet<&str> = ext.nodes.iter().map(|n| n.label.as_str()).collect();
+    let id2label: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    for want in [
+        "math.rs",
+        "server.rs",
+        "add()",
+        "Server",
+        "Server.start()",
+        "boot()",
+    ] {
+        assert!(labels.contains(want), "missing node label {want:?}");
+    }
+
+    let has = |src: &str, rel: &str, tgt: &str| {
+        ext.edges.iter().any(|e| {
+            e.relation.as_str() == rel
+                && id2label.get(e.source.as_str()) == Some(&src)
+                && id2label.get(e.target.as_str()) == Some(&tgt)
+        })
+    };
+    // Inherent impl method scoped under its type, with a contains edge.
+    assert!(
+        has("Server", "contains", "Server.start()"),
+        "expected Server --contains--> Server.start"
+    );
+    // Same-file call: Server.start -> boot.
+    assert!(
+        has("Server.start()", "calls", "boot()"),
+        "expected Server.start --calls--> boot"
+    );
+    // Cross-file call: boot -> add (unique global definition).
+    assert!(
+        has("boot()", "calls", "add()"),
+        "expected cross-file boot --calls--> add"
+    );
+}
+
+// ---- upstream graphify v0.9.107 `test_rust_*.py` ----
+
+/// A call edge as (source label, target label, target `source_location`).
+type CallAt = (String, String, String);
+
+/// Go `FileFromBytes` on each `(rel, src)`, then `Resolve` (GOMAXPROCS workers).
+fn run(srcs: &[(&str, &str)]) -> Extraction {
+    kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    resolve(&results, &files, workers)
+}
+
+/// `run` and the manifest pass: a package node for each `(directory, package name, dependencies)`,
+/// with a stub node and a `depends_on` edge for each dependency, as `introspect_manifests` makes
+/// them. An empty directory is the root manifest.
+fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extraction {
+    kinds::register_kinds();
+    let mut results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let pkg = |name: &str, rel: &str| Node {
+        id: make_id(&["pkg", name]),
+        label: name.to_string(),
+        file_type: "package".to_string(),
+        source_file: rel.to_string(),
+        source_location: "L1".to_string(),
+        ..Node::default()
+    };
+    let mut manifest = Extracted::default();
+    for (dir, name, _) in pkgs {
+        let rel = if dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        manifest.nodes.push(pkg(name, &rel));
+    }
+    for (dir, name, deps) in pkgs {
+        let rel = if dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        for dep in *deps {
+            manifest.nodes.push(pkg(dep, &rel));
+            manifest.edges.push(Edge {
+                source: make_id(&["pkg", *name]),
+                target: make_id(&["pkg", *dep]),
+                relation: Relation::DEPENDS_ON,
+                confidence: Confidence::EXTRACTED,
+                ..Edge::default()
+            });
+        }
+    }
+    results.push(manifest);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    resolve(&results, &files, workers)
+}
+
+fn label_set(ext: &Extraction) -> BTreeSet<&str> {
+    ext.nodes.iter().map(|n| n.label.as_str()).collect()
+}
+
+fn id2label(ext: &Extraction) -> BTreeMap<&str, &str> {
+    ext.nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect()
+}
+
+/// (source label, target label) of every edge of `relation`; a missing node is "".
+fn pairs(ext: &Extraction, relation: &str) -> BTreeSet<(String, String)> {
+    let label = id2label(ext);
+    let of = |id: &str| label.get(id).copied().unwrap_or("").to_string();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == relation)
+        .map(|e| (of(&e.source), of(&e.target)))
+        .collect()
+}
+
+fn has_edge(ext: &Extraction, src: &str, relation: &str, tgt: &str) -> bool {
+    pairs(ext, relation).contains(&(src.to_string(), tgt.to_string()))
+}
+
+/// Every `calls` edge as (source label, target label, target location).
+fn calls_at(ext: &Extraction) -> BTreeSet<CallAt> {
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter_map(|e| {
+            let s = by_id.get(e.source.as_str())?;
+            let t = by_id.get(e.target.as_str())?;
+            Some((s.label.clone(), t.label.clone(), t.source_location.clone()))
+        })
+        .collect()
+}
+
+fn has_call(calls: &BTreeSet<CallAt>, src: &str, tgt: &str, loc: &str) -> bool {
+    calls.contains(&(src.to_string(), tgt.to_string(), loc.to_string()))
+}
+
+/// The labels the `calls` edges from the node `label` of `file` point at.
+fn calls_from(ext: &Extraction, file: &str, label: &str) -> Vec<String> {
+    let id = ext
+        .nodes
+        .iter()
+        .find(|n| n.source_file == file && n.label == label)
+        .map(|n| n.id.as_str())
+        .unwrap_or_else(|| panic!("no node {label:?} in {file}"));
+    let name = id2label(ext);
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && e.source == id)
+        .map(|e| {
+            name.get(e.target.as_str())
+                .copied()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The first path segment of a node's source file: the crate of `crate_use_scope`.
+fn crate_of<'a>(file: &BTreeMap<&str, &'a str>, id: &str) -> Option<&'a str> {
+    file.get(id)
+        .copied()
+        .and_then(|f| f.split('/').next())
+        .filter(|c| !c.is_empty())
+}
+
+/// Edges other than contains, case_of and method from a node of crate `src` to one of `dst`.
+fn edges_between<'a>(ext: &'a Extraction, src: &str, dst: &str) -> Vec<&'a Edge> {
+    let file: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    ext.edges
+        .iter()
+        .filter(|e| {
+            !matches!(e.relation.as_str(), "contains" | "case_of" | "method")
+                && crate_of(&file, &e.source) == Some(src)
+                && crate_of(&file, &e.target) == Some(dst)
+        })
+        .collect()
+}
+
+/// The confidences of the `calls` edges from `src` to `tgt`, both as `source_file:label`.
+fn call_conf(ext: &Extraction, src: &str, tgt: &str) -> Vec<String> {
+    let at: BTreeMap<&str, String> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), format!("{}:{}", n.source_file, n.label)))
+        .collect();
+    ext.edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls"
+                && at.get(e.source.as_str()).is_some_and(|s| s == src)
+                && at.get(e.target.as_str()).is_some_and(|t| t == tgt)
+        })
+        .map(|e| e.confidence.as_str().to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The distinct confidences of `edges`.
+fn confidences<'a>(edges: &[&'a Edge]) -> BTreeSet<&'a str> {
+    edges.iter().map(|e| e.confidence.as_str()).collect()
+}
+
+// test_rust_anonymous_const.py: Go extracts no `const` or `static` item, so the WIDTH and READY
+// labels are not asserted.
+
+#[test]
+fn test_anonymous_constants_preserve_file_identity() {
+    let ext = run(&[(
+        "codec.rs",
+        "pub const WIDTH: usize = 8;\n\
+         const _: () = assert!(WIDTH == 8);\n\
+         const _: () = ();\n\
+         static READY: bool = true;\n\
+         pub fn encode() {}\n",
+    )]);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    let labels = label_set(&ext);
+    for want in ["codec.rs", "encode()"] {
+        assert!(labels.contains(want), "missing node label {want:?}");
+    }
+    assert!(!labels.contains("_"));
+    assert!(ext.edges.iter().all(|e| e.source != e.target));
+}
+
+// test_rust_builtin_type_hubs.py
+
+#[test]
+fn test_rust_prelude_types_produce_no_nodes() {
+    let ext = run(&[
+        (
+            "a.rs",
+            "pub fn parse(items: Vec<String>, name: Option<String>) -> Result<u32, String> {\n    \
+             let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();\n    \
+             let _ = &mut seen;\n    \
+             Ok(name.map(|_| 1u32).unwrap_or(0))\n\
+             }\n",
+        ),
+        (
+            "b.rs",
+            "pub struct Widget {\n    pub name: String,\n    pub parts: Vec<u32>,\n}\n\
+             pub fn widget() -> Widget {\n    \
+             Widget { name: String::new(), parts: Vec::new() }\n\
+             }\n",
+        ),
+    ]);
+    let labels = label_set(&ext);
+    for builtin in ["Option", "Vec", "String", "Result", "HashMap"] {
+        assert!(
+            !labels.contains(builtin),
+            "prelude type {builtin} must not become a node"
+        );
+    }
+    assert!(
+        labels.contains("Widget"),
+        "a user-defined type must still become a node"
+    );
+}
+
+#[test]
+fn test_rust_locally_defined_prelude_name_is_kept() {
+    // A crate may shadow a prelude name (its own `struct Result<T>`). The filter must not erase
+    // references to a type the file actually defines.
+    let ext = run(&[(
+        "shadow.rs",
+        "pub struct Result<T>(pub T);\npub struct Holder {\n    pub value: Result<u32>,\n}\n",
+    )]);
+    assert!(
+        label_set(&ext).contains("Result"),
+        "a locally defined Result must still become a node"
+    );
+    assert!(
+        has_edge(&ext, "Holder", "references", "Result"),
+        "references to the locally defined Result must survive"
+    );
+}
+
+#[test]
+fn test_rust_function_call_still_emits_calls() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub fn helper() -> u32 { 1 }\npub fn run() -> u32 { helper() }\n",
+    )]);
+    assert!(
+        has_edge(&ext, "run()", "calls", "helper()"),
+        "a real function call must stay `calls`"
+    );
+}
+
+// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge, INFERRED, and no `references`);
+// upstream 0.9.107 emits `references` with context constructor -> P3
+#[test]
+fn test_rust_newtype_construction_is_reference_not_call() {
+    let ext = run(&[
+        ("ids.rs", "pub struct ClientId(pub u32);\n"),
+        (
+            "use_ids.rs",
+            "use crate::ids::ClientId;\n\
+             pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "use_ids.rs:wrap()", "ids.rs:ClientId"),
+        ["INFERRED"]
+    );
+    assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
+}
+
+// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge, INFERRED, and no `references`);
+// upstream 0.9.107 emits `references` with context constructor -> P3
+#[test]
+fn test_rust_same_file_construction_is_reference_not_call() {
+    let ext = run(&[(
+        "ids.rs",
+        "pub struct ClientId(pub u32);\n\
+         pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
+    )]);
+    assert_eq!(
+        call_conf(&ext, "ids.rs:wrap()", "ids.rs:ClientId"),
+        ["INFERRED"]
+    );
+    assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
+}
+
+// test_rust_case_collisions.py: names that fold to one id are two nodes (D-040; Go kept the first
+// declared).
+
+const IGNORE_RS: &str = "pub struct Ignore {\n    parent: u32,\n}\n\n\
+     impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+     pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+     fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n";
+
+// D-040: both are nodes, the first declared keeps the plain id and the other is salted (Go: one
+// node `Ignore` at L1, no `ignore()`; upstream emits both).
+#[test]
+fn test_function_and_struct_differing_by_case_are_both_extracted() {
+    let ext = run(&[("dir.rs", IGNORE_RS)]);
+    let at = |label: &str| -> Vec<&str> {
+        ext.nodes
+            .iter()
+            .filter(|n| n.label == label && !n.source_file.is_empty())
+            .map(|n| n.source_location.as_str())
+            .collect()
+    };
+    assert_eq!(at("Ignore"), ["L1"]);
+    assert_eq!(at("ignore()"), ["L11"]);
+}
+
+// pins Go v0.12.0 (the type keeps its id and Go labels the method `Ignore.matched()`, with a
+// `contains` edge); upstream 0.9.107 emits `.matched()` with a `method` edge -> P3 (B28)
+#[test]
+fn test_struct_keeps_its_id_and_methods_when_a_function_shares_it() {
+    let ids = |ext: &Extraction| -> BTreeSet<String> {
+        ext.nodes
+            .iter()
+            .filter(|n| n.label == "Ignore" || n.label == "Ignore.matched()")
+            .map(|n| n.id.clone())
+            .collect()
+    };
+    let solo = run(&[(
+        "dir.rs",
+        IGNORE_RS
+            .replace("pub fn ignore() -> Ignore {\n    build()\n}\n\n", "")
+            .as_str(),
+    )]);
+    let solo_ids = ids(&solo);
+    assert_eq!(solo_ids.len(), 2);
+    let ext = run(&[("dir.rs", IGNORE_RS)]);
+    assert_eq!(ids(&ext), solo_ids);
+    assert!(has_edge(&ext, "Ignore", "contains", "Ignore.matched()"));
+}
+
+// D-040: the call inside `ignore()` is `ignore()`'s own (Go credited it to the node `Ignore`).
+#[test]
+fn test_salted_function_owns_its_own_body() {
+    let ext = run(&[("dir.rs", IGNORE_RS)]);
+    assert!(has_edge(&ext, "ignore()", "calls", "build()"));
+    assert!(!has_edge(&ext, "Ignore", "calls", "build()"));
+}
+
+// D-040: the same two nodes in both orders (Go: the first declared kept the node).
+#[test]
+fn test_type_keeps_the_plain_id_whatever_the_declaration_order() {
+    let forward = run(&[("dir.rs", IGNORE_RS)]);
+    let reordered = run(&[(
+        "dir.rs",
+        "pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         pub struct Ignore {\n    parent: u32,\n}\n",
+    )]);
+    for ext in [&forward, &reordered] {
+        assert!(label_set(ext).contains("Ignore"));
+        assert!(label_set(ext).contains("ignore()"));
+        assert!(has_edge(ext, "Ignore", "contains", "Ignore.matched()"));
+    }
+}
+
+// D-040: `e()` keeps the plain id, `E()` is salted (Go: one node `e()`, no `E()`).
+#[test]
+fn test_case_only_functions_are_both_salted() {
+    let ext = run(&[(
+        "literal.rs",
+        "fn e(s: &str) -> u32 {\n    1\n}\n\nfn E(s: &str) -> u32 {\n    2\n}\n",
+    )]);
+    let labels = label_set(&ext);
+    assert!(labels.contains("e()"));
+    assert!(labels.contains("E()"));
+}
+
+// D-040: the cfg twins (one spelling) are one node at L2, and the case-only `Device_Num` struct
+// is a node of its own (Go folded it into the twins).
+#[test]
+fn test_cfg_twins_still_share_one_node() {
+    let twins = "#[cfg(unix)]\nfn device_num(p: &str) -> u64 {\n    1\n}\n\n\
+                 #[cfg(windows)]\nfn device_num(p: &str) -> u64 {\n    2\n}\n";
+    let at = |ext: &Extraction, label: &str| -> Vec<String> {
+        ext.nodes
+            .iter()
+            .filter(|n| n.label == label && !n.source_file.is_empty())
+            .map(|n| n.source_location.clone())
+            .collect()
+    };
+    let solo = run(&[("walk.rs", twins)]);
+    assert_eq!(at(&solo, "device_num()"), ["L2"]);
+
+    let ext = run(&[("walk.rs", format!("{twins}\nstruct Device_Num;\n").as_str())]);
+    assert_eq!(at(&ext, "device_num()"), ["L2"]);
+    assert_eq!(at(&ext, "Device_Num"), ["L11"]);
+}
+
+// D-040: `caller()` calls `ignore()`, `e()` and `E()`, each its own node (Go: `Ignore` and `e()`).
+#[test]
+fn test_calls_to_salted_functions_keep_their_in_file_edges() {
+    let ext = run(&[(
+        "dir.rs",
+        format!(
+            "{IGNORE_RS}\nfn e(s: &str) -> u32 {{\n    1\n}}\n\
+             \nfn E(s: &str) -> u32 {{\n    2\n}}\n\
+             \nfn caller() -> u32 {{\n    let _ = ignore();\n    e(\"a\") + E(\"b\")\n}}\n"
+        )
+        .as_str(),
+    )]);
+    let targets: BTreeSet<String> = calls_from(&ext, "dir.rs", "caller()").into_iter().collect();
+    for want in ["ignore()", "e()", "E()"] {
+        assert!(
+            targets.contains(want),
+            "caller() does not call {want}: {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn test_forward_reference_to_the_retained_type_lands_on_it() {
+    // A reference above `struct Ignore` in a file that also has `fn ignore` resolves to the struct
+    // even when another file declares an `Ignore` too.
+    let ext = run(&[
+        (
+            "dir.rs",
+            "fn before() -> Ignore {\n    ignore()\n}\n\n\
+             pub struct Ignore {\n    parent: u32,\n}\n\n\
+             impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+             pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+             fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n",
+        ),
+        ("other.rs", "pub struct Ignore;\n"),
+    ]);
+    let before = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "before()")
+        .map(|n| n.id.as_str())
+        .expect("node before()");
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let targets: Vec<(&str, &str)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "references" && e.source == before)
+        .map(|e| {
+            let n = by_id[e.target.as_str()];
+            (n.label.as_str(), n.source_file.as_str())
+        })
+        .collect();
+    assert_eq!(targets, [("Ignore", "dir.rs")]);
+}
+
+// test_rust_crate_use_scope.py: Go binds a type name by its one definition in the corpus, with no
+// crate scope. The Cargo.toml files of the upstream fixtures play no part in `extract` and are not
+// written; the `.rs` files sit under the same crate directories.
+
+const STRUCT_VALUE: &str = "pub struct Value;\n";
+const USE_VALUE: &str = "pub fn get(v: &Value) -> Option<&Value> {\n    v.get(\"x\")\n}\n";
+
+#[test]
+fn test_external_crate_use_and_annotation_do_not_reach_a_local_crate() {
+    // The `variant` row: Go has no node for an enum variant, so `Value` stays a stub.
+    let ext = run(&[
+        ("a/src/lib.rs", "pub enum Field {\n    Value(String),\n}\n"),
+        (
+            "b/src/lib.rs",
+            format!("use serde_json::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+    ]);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}
+
+// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B05
+#[test]
+fn test_external_crate_use_alone_does_not_reach_a_local_crate() {
+    // Holds because nothing is referenced: the `use` is an import of an external node.
+    let ext = run(&[
+        ("a/src/lib.rs", "pub enum Field {\n    Value(String),\n}\n"),
+        ("b/src/lib.rs", "use serde_json::Value;\n\npub fn f() {}\n"),
+    ]);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}
+
+#[test]
+fn test_annotation_without_any_use_does_not_reach_a_local_crate() {
+    let ext = run(&[
+        ("a/src/lib.rs", "pub enum Field {\n    Value(String),\n}\n"),
+        ("b/src/lib.rs", USE_VALUE),
+    ]);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}
+
+#[test]
+fn test_std_use_does_not_reach_a_same_named_local_struct() {
+    let ext = run(&[
+        ("a/src/lib.rs", "pub struct HashMap;\n"),
+        (
+            "b/src/lib.rs",
+            "use std::collections::HashMap;\n\npub fn f(m: &HashMap<u8, u8>) {}\n",
+        ),
+    ]);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}
+
+#[test]
+fn test_workspace_crate_use_reaches_that_crate() {
+    let ext = run(&[
+        ("a/src/lib.rs", STRUCT_VALUE),
+        (
+            "b/src/lib.rs",
+            format!("use a::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+    ]);
+    assert!(!edges_between(&ext, "b", "a").is_empty());
+}
+
+#[test]
+fn test_crate_relative_use_reaches_its_own_module() {
+    let ext = run(&[
+        (
+            "b/src/lib.rs",
+            format!("mod model;\nuse crate::model::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+        ("b/src/model.rs", STRUCT_VALUE),
+    ]);
+    assert!(!edges_between(&ext, "b", "b").is_empty());
+}
+
+// pins Go v0.12.0; upstream 0.9.107 differs -> P3 B05
+#[test]
+fn test_same_named_types_in_two_crates_have_no_edge_without_a_use() {
+    // Holds because nothing references either type.
+    let ext = run(&[
+        ("a/src/lib.rs", STRUCT_VALUE),
+        ("b/src/lib.rs", STRUCT_VALUE),
+    ]);
+    assert!(edges_between(&ext, "a", "b").is_empty());
+    assert!(edges_between(&ext, "b", "a").is_empty());
+}
+
+#[test]
+fn test_a_use_of_this_crate_keeps_the_binding_extracted() {
+    let ext = run(&[
+        (
+            "b/src/lib.rs",
+            format!("mod model;\nuse crate::model::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+        ("b/src/model.rs", STRUCT_VALUE),
+    ]);
+    let edges = edges_between(&ext, "b", "b");
+    assert!(!edges.is_empty());
+    let confidence: BTreeSet<&str> = edges.iter().map(|e| e.confidence.as_str()).collect();
+    assert_eq!(confidence, BTreeSet::from(["EXTRACTED"]));
+}
+
+#[test]
+fn test_a_use_of_a_reexporting_crate_reaches_the_defining_crate() {
+    // `api` re-exports `corelib`'s type, as axum re-exports axum-core's.
+    let ext = run(&[
+        ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+        ("api/src/lib.rs", "pub use corelib::FromRequestParts;\n"),
+        (
+            "plugin/src/lib.rs",
+            "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+        ),
+    ]);
+    assert!(!edges_between(&ext, "plugin", "corelib").is_empty());
+}
+
+#[test]
+fn test_a_super_use_of_a_reexported_type_reaches_the_defining_crate() {
+    // axum/src/extract/connect_info.rs: `use super::{.., FromRequestParts}` where the parent
+    // module re-exports an axum-core type.
+    let ext = run(&[
+        ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+        (
+            "api/src/lib.rs",
+            "pub mod sub;\npub use corelib::FromRequestParts;\n",
+        ),
+        (
+            "api/src/sub.rs",
+            "use super::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+        ),
+    ]);
+    assert!(!edges_between(&ext, "api", "corelib").is_empty());
+}
+
+#[test]
+fn test_a_use_of_a_scanned_crate_keeps_the_binding_extracted() {
+    let ext = run_crates(
+        &[
+            ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use corelib::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+            ),
+        ],
+        &[("corelib", "corelib", &[]), ("plugin", "plugin", &[])],
+    );
+    let edges = edges_between(&ext, "plugin", "corelib");
+    assert!(!edges.is_empty());
+    let confidence: BTreeSet<&str> = edges.iter().map(|e| e.confidence.as_str()).collect();
+    assert_eq!(confidence, BTreeSet::from(["EXTRACTED"]));
+}
+
+// pins Go v0.12.0 (b's get() references a's Value); upstream 0.9.107 emits no edge -> P3 (B05)
+#[test]
+fn test_external_crate_use_and_annotation_do_not_reach_a_local_crate_struct() {
+    // The `struct` row of the parametrized upstream test.
+    let ext = run(&[
+        ("a/src/lib.rs", STRUCT_VALUE),
+        (
+            "b/src/lib.rs",
+            format!("use serde_json::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+    ]);
+    assert!(!edges_between(&ext, "b", "a").is_empty());
+    assert!(has_edge(&ext, "get()", "references", "Value"));
+}
+
+// graphify-rs-02k (B05): with no manifest a name bound by name only is INFERRED, as upstream does.
+#[test]
+fn test_grouped_external_use_does_not_reach_a_local_crate() {
+    let ext = run(&[
+        (
+            "a/src/lib.rs",
+            "pub enum Field {\n    Value(String),\n}\npub struct Map;\n",
+        ),
+        (
+            "b/src/lib.rs",
+            "use serde_json::{Map, Value};\n\npub fn f(m: &Map<String, Value>) {}\n",
+        ),
+    ]);
+    assert_eq!(
+        confidences(&edges_between(&ext, "b", "a")),
+        BTreeSet::from(["INFERRED"])
+    );
+}
+
+// pins Go v0.12.0 (no edge to a or c: two `Value` and no scope, so b's get() keeps a stub);
+// upstream 0.9.107 emits an edge to a -> P3 (B05)
+#[test]
+fn test_workspace_crate_use_reaches_the_named_crate_not_a_namesake() {
+    let ext = run(&[
+        ("a/src/lib.rs", STRUCT_VALUE),
+        ("c/src/lib.rs", STRUCT_VALUE),
+        (
+            "b/src/lib.rs",
+            format!("use a::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+    ]);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+    assert!(edges_between(&ext, "b", "c").is_empty());
+    assert!(has_edge(&ext, "get()", "references", "Value"));
+}
+
+#[test]
+fn test_workspace_crate_use_does_not_reach_another_crates_namesake() {
+    // `osiris_types` (package `osiris-types`) has no `Config`; `server` has one.
+    let ext = run_crates(
+        &[
+            ("osiris-types/src/lib.rs", "pub struct Other;\n"),
+            ("server/src/lib.rs", "pub struct Config;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+            ),
+        ],
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert!(edges_between(&ext, "plugin", "server").is_empty());
+}
+
+// pins Go v0.12.0 (no edge to either crate: two `Config` and no scope, so f() keeps a stub);
+// upstream 0.9.107 emits an edge to osiris-types -> P3 (B05)
+#[test]
+fn test_workspace_crate_use_reaches_its_own_crate_when_two_crates_share_a_name() {
+    let ext = run(&[
+        ("osiris-types/src/lib.rs", "pub struct Config;\n"),
+        ("server/src/lib.rs", "pub struct Config;\n"),
+        (
+            "plugin/src/lib.rs",
+            "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+        ),
+    ]);
+    assert!(edges_between(&ext, "plugin", "osiris-types").is_empty());
+    assert!(edges_between(&ext, "plugin", "server").is_empty());
+    assert!(has_edge(&ext, "f()", "references", "Config"));
+}
+
+// graphify-rs-02k (B05)
+#[test]
+fn test_a_crate_less_binding_is_flagged_inferred_not_extracted() {
+    // No Cargo.toml is read: the binding is by name only, so INFERRED (Go: EXTRACTED).
+    let ext = run(&[
+        ("a/src/lib.rs", STRUCT_VALUE),
+        (
+            "b/src/lib.rs",
+            format!("use serde_json::Value;\n\n{USE_VALUE}").as_str(),
+        ),
+    ]);
+    assert_eq!(
+        confidences(&edges_between(&ext, "b", "a")),
+        BTreeSet::from(["INFERRED"])
+    );
+}
+
+// pins Go v0.12.0 (no edge to corelib or other: two `FromRequestParts`, so f() keeps a stub);
+// upstream 0.9.107 emits an edge to corelib -> P3 (B05)
+#[test]
+fn test_a_reexport_does_not_reach_an_unrelated_namesake() {
+    let ext = run(&[
+        ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+        ("other/src/lib.rs", "pub struct FromRequestParts;\n"),
+        ("api/src/lib.rs", "pub use corelib::FromRequestParts;\n"),
+        (
+            "plugin/src/lib.rs",
+            "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+        ),
+    ]);
+    assert!(edges_between(&ext, "plugin", "corelib").is_empty());
+    assert!(edges_between(&ext, "plugin", "other").is_empty());
+}
+
+// graphify-rs-02k (B05): no manifest, so the name binds by name only, INFERRED.
+#[test]
+fn test_a_crate_restricted_reexport_does_not_leak_out_of_its_crate() {
+    let ext = run(&[
+        ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+        (
+            "api/src/lib.rs",
+            "pub(crate) use corelib::FromRequestParts;\n",
+        ),
+        (
+            "plugin/src/lib.rs",
+            "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+        ),
+    ]);
+    assert_eq!(
+        confidences(&edges_between(&ext, "plugin", "corelib")),
+        BTreeSet::from(["INFERRED"])
+    );
+}
+
+// test_rust_in_file_call_binding.py
+
+#[test]
+fn test_type_qualified_call_binds_to_that_types_method() {
+    let ext = run(&[(
+        "lib.rs",
+        "struct A;\n\
+         struct B;\n\
+         impl A { fn new() -> A { A } }\n\
+         impl B { fn new() -> B { B } }\n\
+         fn make_a() -> A { A::new() }\n\
+         fn make_b() -> B { crate::B::new() }\n\
+         impl A { fn again() -> A { Self::new() } }\n",
+    )]);
+    let calls = calls_at(&ext);
+    assert!(has_call(&calls, "make_a()", "A.new()", "L3"), "{calls:?}");
+    assert!(has_call(&calls, "make_b()", "B.new()", "L4"), "{calls:?}");
+    assert!(has_call(&calls, "A.again()", "A.new()", "L3"), "{calls:?}");
+    assert!(!has_call(&calls, "make_a()", "B.new()", "L4"), "{calls:?}");
+    assert!(!has_call(&calls, "make_b()", "A.new()", "L3"), "{calls:?}");
+}
+
+#[test]
+fn test_call_on_a_type_the_file_does_not_implement_gets_no_edge() {
+    let ext = run(&[(
+        "lib.rs",
+        "use std::sync::Arc;\n\
+         struct Builder;\n\
+         impl Builder { fn new() -> Builder { Builder } fn default() -> Builder { Builder } }\n\
+         fn shared() -> Arc<u8> { Arc::new(1) }\n\
+         fn options() -> Vec<u8> { Vec::default() }\n",
+    )]);
+    let calls = calls_at(&ext);
+    let bad: Vec<_> = calls
+        .iter()
+        .filter(|c| c.0 == "shared()" || c.0 == "options()")
+        .collect();
+    assert!(bad.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn test_self_call_binds_to_the_callers_own_type() {
+    let ext = run(&[(
+        "lib.rs",
+        "struct A;\n\
+         struct B;\n\
+         impl A {\n\
+         \x20   fn run(&self) { self.go(); self.stop(); }\n\
+         \x20   fn go(&self) {}\n\
+         }\n\
+         impl B {\n\
+         \x20   fn go(&self) {}\n\
+         \x20   fn stop(&self) {}\n\
+         }\n",
+    )]);
+    let calls = calls_at(&ext);
+    assert!(has_call(&calls, "A.run()", "A.go()", "L5"), "{calls:?}");
+    assert!(!has_call(&calls, "A.run()", "B.go()", "L8"), "{calls:?}");
+    // A has no `stop`: B's is never the target.
+    assert!(!has_call(&calls, "A.run()", "B.stop()", "L9"), "{calls:?}");
+}
+
+// pins Go v0.12.0 (INFERRED edge close() -> Child.drop(), no edge from count()); upstream 0.9.107
+// emits no edge from either -> P3
+#[test]
+fn test_bare_call_never_binds_to_a_method_and_member_call_never_to_a_free_fn() {
+    // Go binds a bare `drop(c)` to the one same-file method named `drop`; `v.total()` has no
+    // receiver qualifier that matches the free `total()`.
+    let ext = run(&[(
+        "lib.rs",
+        "struct Child;\n\
+         impl Drop for Child { fn drop(&mut self) {} }\n\
+         fn total() -> usize { 0 }\n\
+         fn close(c: Child) { drop(c); }\n\
+         fn count(v: &Stats) -> usize { v.total() }\n",
+    )]);
+    assert_eq!(
+        call_conf(&ext, "lib.rs:close()", "lib.rs:Child.drop()"),
+        ["INFERRED"]
+    );
+    assert!(calls_from(&ext, "lib.rs", "count()").is_empty());
+}
+
+// test_rust_macro_argument_calls.py (B44, D-130): a call among the tokens of an allowlisted
+// expression macro's arguments is a bare call.
+
+#[test]
+fn test_call_inside_macro_arguments_links_in_file() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn width() -> usize { 3 }\n\
+         fn height() -> usize { 4 }\n\
+         fn report() { println!(\"{} {}\", width(), height()); }\n\
+         fn check() { assert_eq!(width(), 3); }\n\
+         fn many() -> Vec<usize> { vec![width(), 1] }\n",
+    )]);
+    for (src, tgt) in [
+        ("report()", "width()"),
+        ("report()", "height()"),
+        ("check()", "width()"),
+        ("many()", "width()"),
+    ] {
+        assert_eq!(
+            call_conf(&ext, &format!("lib.rs:{src}"), &format!("lib.rs:{tgt}")),
+            ["INFERRED"]
+        );
+    }
+}
+
+#[test]
+fn test_nested_token_trees_are_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn inner() -> u8 { 1 }\n\
+         fn outer() { println!(\"{:?}\", (Some(inner()), [inner()])); }\n",
+    )]);
+    assert!(has_edge(&ext, "outer()", "calls", "inner()"));
+}
+
+#[test]
+fn test_parsed_call_keeps_the_edge_over_an_earlier_macro_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn compute(x: u8) -> u8 { x }\n\
+         fn run() {\n    assert_eq!(compute(2), 2);\n    let _ = compute(2);\n}\n",
+    )]);
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let at: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls"
+                && by_id[e.source.as_str()].label == "run()"
+                && by_id[e.target.as_str()].label == "compute()"
+        })
+        .map(|e| e.source_location.to_string())
+        .collect();
+    // Graph::add_edge keeps the first edge: the parsed call (L4) precedes the macro one (L3).
+    assert_eq!(at.first().map(String::as_str), Some("L4"));
+}
+
+#[test]
+fn test_call_inside_macro_reaches_a_function_imported_from_another_file() {
+    let ext = run(&[
+        (
+            "src/formatter.rs",
+            "pub fn format_line() -> String { String::new() }\n",
+        ),
+        (
+            "src/main.rs",
+            "mod formatter;\n\
+             use crate::formatter::format_line;\n\
+             fn main() { println!(\"{}\", format_line()); }\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "main()", "calls", "format_line()"));
+}
+
+#[test]
+fn test_unlisted_macro_arguments_are_not_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn h() -> u8 { 3 }\n\
+         fn f(x: u8) -> u8 { x }\n\
+         fn run() {\n    println!(\"{}\", f(1));\n    my_dsl!(h());\n}\n",
+    )]);
+    assert!(has_edge(&ext, "run()", "calls", "f()"));
+    assert!(!has_edge(&ext, "run()", "calls", "h()"));
+}
+
+#[test]
+fn test_method_path_and_constructor_tokens_are_not_bare_calls() {
+    let ext = run(&[(
+        "lib.rs",
+        "struct Wrap(u8);\n\
+         fn len() -> usize { 0 }\n\
+         fn new() -> u8 { 0 }\n\
+         fn show(v: Vec<u8>) { println!(\"{} {} {:?}\", v.len(), Vec::<u8>::new().len(), Wrap(1).0); }\n",
+    )]);
+    assert!(calls_from(&ext, "lib.rs", "show()").is_empty());
+}
+
+#[test]
+fn test_nested_macro_name_is_not_a_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn format() -> String { String::new() }\n\
+         fn show() { println!(\"{}\", format!(\"x\")); }\n",
+    )]);
+    assert!(!has_edge(&ext, "show()", "calls", "format()"));
+}
+
+#[test]
+fn test_macro_rules_body_is_not_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn helper() {}\n\
+         macro_rules! twice { ($e:expr) => { helper(); helper(); }; }\n\
+         fn idle() {}\n",
+    )]);
+    assert!(pairs(&ext, "calls").iter().all(|p| p.1 != "helper()"));
+}
+
+#[test]
+fn test_dsl_macros_are_not_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn users() {}\n\
+         fn name() {}\n\
+         table! { users (id) { id -> Int4, } }\n\
+         fn gen() { quote! { #name(1) }; html! { <div>{ users() }</div> }; }\n",
+    )]);
+    assert!(
+        pairs(&ext, "calls")
+            .iter()
+            .all(|p| p.1 != "users()" && p.1 != "name()")
+    );
+}
+
+// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (0td.32)
+#[test]
+fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
+    // The call inside `println!` is read too (L2, first); both calls are the one deduped edge.
+    let ext = run(&[(
+        "lib.rs",
+        "fn compute(x: u8) -> u8 { x }\n\
+         fn run() { println!(\"{}\", compute(1)); let _y = compute(2); }\n",
+    )]);
+    assert_eq!(
+        call_conf(&ext, "lib.rs:run()", "lib.rs:compute()"),
+        ["INFERRED"]
+    );
+}
+
+// test_rust_macro_rules.py: Go has no `macro_definition` node and no macro-name binding. Only the
+// negative is ported.
+
+// pins Go v0.12.0; upstream 0.9.107 differs -> P3
+#[test]
+fn test_scoped_macro_invocation_stays_unresolved() {
+    // Holds because no `info` is defined: the macro name is a call to `info`, with nothing to bind.
+    let ext = run(&[("lib.rs", "fn run() {\n    log::info!(\"hi\");\n}\n")]);
+    assert!(pairs(&ext, "calls").is_empty());
+}
+
+#[test]
+fn test_blocklisted_name_in_macro_arguments_is_no_call() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn run() -> u8 { 1 }\n\
+         fn go() { println!(\"{}\", run()); }\n",
+    )]);
+    assert!(!has_edge(&ext, "go()", "calls", "run()"));
+}
+
+#[test]
+fn test_a_path_qualified_log_macro_is_scanned() {
+    let ext = run(&[(
+        "lib.rs",
+        "fn state() -> u8 { 0 }\n\
+         fn tick() {\n    log::info!(\"{}\", state());\n}\n",
+    )]);
+    assert!(has_edge(&ext, "tick()", "calls", "state()"));
+}
+
+// test_rust_scoped_call_resolution.py: Go binds `module::f()` by the receiver's last segment
+// against the path tokens of the defining file, and marks the edge INFERRED.
+
+#[test]
+fn test_bare_super_and_self_are_skipped() {
+    // Bare `super::`/`self::` names no module file: the call has no type to start from.
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "pub fn run() { super::helper(); self::helper2(); }\n",
+        ),
+        ("src/b.rs", "pub fn helper() {}\npub fn helper2() {}\n"),
+    ]);
+    assert!(calls_from(&ext, "src/a.rs", "run()").is_empty());
+}
+
+#[test]
+fn test_rust_scoped_call_cannot_bind_across_languages() {
+    // Rust `b::helper()` with a Python b.py defining helper: no cross-language edge.
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { b::helper(); }\n"),
+        ("src/b.py", "def helper():\n    pass\n"),
+    ]);
+    assert!(calls_from(&ext, "src/a.rs", "run()").is_empty());
+}
+
+#[test]
+fn test_bare_name_calls_keep_their_existing_resolution() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { helper(); }\n"),
+        ("src/b.rs", "pub fn helper() {}\n"),
+    ]);
+    assert!(has_edge(&ext, "run()", "calls", "helper()"));
+}
+
+#[test]
+fn test_underscore_module_resolves() {
+    let ext = run(&[
+        ("src/_internal.rs", "pub fn helper() {}\n"),
+        (
+            "src/main.rs",
+            "mod _internal;\nfn run() { crate::_internal::helper(); }\n",
+        ),
+    ]);
+    let pairs: BTreeSet<(String, String)> = {
+        let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let where_ = |id: &str| {
+            by_id
+                .get(id)
+                .map(|n| format!("{}:{}", n.source_file, n.label))
+                .unwrap_or_default()
+        };
+        ext.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .map(|e| (where_(&e.source), where_(&e.target)))
+            .collect()
+    };
+    assert!(
+        pairs.contains(&(
+            "src/main.rs:run()".to_string(),
+            "src/_internal.rs:helper()".to_string()
+        )),
+        "{pairs:?}"
+    );
+}
+
+#[test]
+fn test_path_call_does_not_bind_to_a_same_named_local_function() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "fn helper() {}\nfn run() { crate::b::helper(); }\n",
+        ),
+        ("src/b.rs", "pub fn helper() {}\n"),
+    ]);
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let where_ = |id: &str| {
+        by_id
+            .get(id)
+            .map(|n| format!("{}:{}", n.source_file, n.label))
+            .unwrap_or_default()
+    };
+    let pairs: BTreeSet<(String, String)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| (where_(&e.source), where_(&e.target)))
+        .collect();
+    let call = |s: &str, t: &str| pairs.contains(&(s.to_string(), t.to_string()));
+    assert!(call("src/a.rs:run()", "src/b.rs:helper()"), "{pairs:?}");
+    assert!(!call("src/a.rs:run()", "src/a.rs:helper()"), "{pairs:?}");
+}
+
+// D-125: the one survivor of the qualifier is EXTRACTED (Go: INFERRED)
+#[test]
+fn test_module_qualified_call_resolves_to_the_named_module() {
+    // c.rs defines a same-named helper: the qualifier, not the name, decides.
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { b::helper(); }\n"),
+        ("src/b.rs", "pub fn helper() {}\n"),
+        ("src/c.rs", "pub fn helper() {}\n"),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "src/a.rs:run()", "src/b.rs:helper()"),
+        ["EXTRACTED"]
+    );
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/c.rs:helper()").is_empty());
+}
+
+// D-125: EXTRACTED (Go: INFERRED)
+#[test]
+fn test_mod_rs_form_resolves() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { util::helper(); }\n"),
+        ("src/util/mod.rs", "pub fn helper() {}\n"),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "src/a.rs:run()", "src/util/mod.rs:helper()"),
+        ["EXTRACTED"]
+    );
+}
+
+// D-125: two survivors make no edge (Go: INFERRED edge to src/b.rs, the file in the caller's
+// directory)
+#[test]
+fn test_two_matching_module_files_emit_nothing() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { b::helper(); }\n"),
+        ("src/b.rs", "pub fn helper() {}\n"),
+        ("src/b/mod.rs", "pub fn helper() {}\n"),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/b.rs:helper()").is_empty());
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/b/mod.rs:helper()").is_empty());
+}
+
+// pins Go v0.12.0 (INFERRED edge to the impl method Helper.helper()); upstream 0.9.107 emits no
+// edge -> P3 (B26)
+#[test]
+fn test_uppercase_qualifier_is_a_type_not_a_module() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { Helper::helper(); }\n"),
+        (
+            "src/helper.rs",
+            "pub struct Helper;\nimpl Helper { pub fn helper() {} }\npub fn helper() {}\n",
+        ),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "src/a.rs:run()", "src/helper.rs:Helper.helper()"),
+        ["INFERRED"]
+    );
+}
+
+// D-125: EXTRACTED (Go: INFERRED)
+#[test]
+fn test_crate_qualified_path_verifies_against_directories() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn run() { crate::util::helper(); }\n"),
+        ("src/util.rs", "pub fn helper() {}\n"),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "src/a.rs:run()", "src/util.rs:helper()"),
+        ["EXTRACTED"]
+    );
+}
+
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read())
+#[test]
+fn test_std_qualified_call_does_not_bind_to_local_shadow() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "pub fn run() { let _ = std::fs::read(\"x\"); }\n",
+        ),
+        (
+            "src/fs.rs",
+            "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+        ),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read())
+#[test]
+fn test_use_bound_qualifier_from_std_is_skipped() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use std::fs;\npub fn run() { let _ = fs::read(\"x\"); }\n",
+        ),
+        (
+            "src/fs.rs",
+            "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+        ),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read()); `self` in a list binds `fs`
+#[test]
+fn test_use_self_in_list_qualifier_from_std_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use std::fs::{self, File};\npub fn run() { let _ = fs::read(\"x\"); }\n",
+        ),
+        (
+            "src/fs.rs",
+            "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+        ),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the local json.rs from_str()); an `as` alias binds `json`
+#[test]
+fn test_use_as_alias_qualifier_from_outside_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use serde_json as json;\npub fn run() { json::from_str(\"x\"); }\n",
+        ),
+        ("src/json.rs", "pub fn from_str(s: &str) {}\n"),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/json.rs:from_str()").is_empty());
+}
+
+// D-125: EXTRACTED (Go: INFERRED)
+#[test]
+fn test_use_bound_qualifier_from_crate_still_resolves() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use crate::util;\npub fn run() { util::helper(); }\n",
+        ),
+        ("src/util.rs", "pub fn helper() {}\n"),
+    ]);
+    assert_eq!(
+        call_conf(&ext, "src/a.rs:run()", "src/util.rs:helper()"),
+        ["EXTRACTED"]
+    );
+}
+
+// D-125: no edge, with the manifests of the two packages (Go: INFERRED edge into
+// crate_b/src/util.rs f())
+#[test]
+fn test_crate_path_does_not_cross_into_another_workspace_crate() {
+    let ext = run_crates(
+        &[
+            (
+                "crate_a/src/main.rs",
+                "mod util;\nfn run() { crate::util::f(); }\n",
+            ),
+            ("crate_a/src/util.rs", "pub fn g() {}\n"),
+            ("crate_b/src/util.rs", "pub fn f() {}\n"),
+        ],
+        &[("crate_a", "a", &[]), ("crate_b", "b", &[])],
+    );
+    assert!(call_conf(&ext, "crate_a/src/main.rs:run()", "crate_b/src/util.rs:f()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the impl method Db.open())
+#[test]
+fn test_module_path_never_names_an_impl_method() {
+    let ext = run(&[
+        (
+            "src/store.rs",
+            "pub struct Db;\nimpl Db { pub fn open(&self) {} }\n",
+        ),
+        ("src/main.rs", "mod store;\nfn run() { store::open(); }\n"),
+    ]);
+    assert!(call_conf(&ext, "src/main.rs:run()", "src/store.rs:Db.open()").is_empty());
+}
+
+// test_rust_self_member_calls.py: Go binds `self.m()` to a method of the caller's own type node,
+// which is per file: it never resolves a self call to an impl block of another file.
+
+#[test]
+fn test_self_call_same_file_control_is_unaffected() {
+    let ext = run(&[(
+        "lib.rs",
+        "struct Widget { n: u32 }\n\
+         impl Widget {\n\
+         \x20   fn get(&self) -> u32 { self.n }\n\
+         \x20   fn show(&self) -> u32 { self.get() }\n\
+         }\n",
+    )]);
+    assert!(has_edge(&ext, "Widget.show()", "calls", "Widget.get()"));
+}
+
+#[test]
+fn test_generic_self_call_does_not_cross_unrelated_same_named_families() {
+    let ext = run(&[
+        ("a/state.rs", "pub struct Bucket<T> { value: T }\n"),
+        (
+            "a/read.rs",
+            "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+        ),
+        ("b/state.rs", "pub struct Bucket<T> { value: T }\n"),
+        (
+            "b/run.rs",
+            "impl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "b/run.rs", "Bucket.run()").is_empty());
+}
+
+#[test]
+fn test_generic_self_call_without_a_declaration_fails_closed() {
+    // Impl blocks alone do not prove that same-named owners are one family.
+    let ext = run(&[
+        (
+            "method.rs",
+            "impl<T> Bucket<T> { pub fn fetch_value(&self) {} }\n",
+        ),
+        (
+            "caller.rs",
+            "impl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "caller.rs", "Bucket.run()").is_empty());
+}
+
+// pins Go v0.12.0; upstream 0.9.107 differs -> P3
+#[test]
+fn test_generic_self_call_counts_collapsed_same_file_declarations() {
+    // Holds because Go never resolves a self call across files.
+    let ext = run(&[
+        (
+            "state.rs",
+            "pub mod a { pub struct Bucket<T>(pub T); }\npub mod b { pub struct Bucket<T>(pub T); }\n",
+        ),
+        (
+            "a_impl.rs",
+            "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+        ),
+        (
+            "fallback.rs",
+            "pub trait Fallback { fn fetch_value(&self) {} }\n",
+        ),
+        (
+            "b_impl.rs",
+            "impl<T> Fallback for Bucket<T> {}\nimpl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "b_impl.rs", "Bucket.run()").is_empty());
+}
+
+#[test]
+fn test_scoped_self_call_remains_deferred_across_impl_files() {
+    // `Self::method()` is a scoped-call form, outside this resolver slice.
+    let ext = run(&[
+        ("state.rs", "pub struct Bucket<T> { value: T }\n"),
+        (
+            "method.rs",
+            "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+        ),
+        (
+            "caller.rs",
+            "impl<U> Bucket<U> {\n    pub fn run(&self) { Self::fetch_value(self); }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "caller.rs", "Bucket.run()").is_empty());
+}
+
+#[test]
+fn test_self_call_to_ambiguous_type_name_yields_no_edge() {
+    // Two different structs share the bare name `Config`, and both define a same-named method.
+    let ext = run(&[
+        (
+            "a.rs",
+            "struct Config { x: i32 }\nimpl Config {\n    fn load(&self) -> i32 { self.x }\n}\n",
+        ),
+        (
+            "b.rs",
+            "struct Config { y: i32 }\nimpl Config {\n    fn load(&self) -> i32 { self.y }\n}\n",
+        ),
+        (
+            "c.rs",
+            "struct Config { z: i32 }\nimpl Config {\n    fn start(&self) -> i32 { self.load() }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "c.rs", "Config.start()").is_empty());
+}
+
+#[test]
+fn test_self_call_to_undefined_method_yields_no_edge() {
+    let ext = run(&[(
+        "lib.rs",
+        "struct Widget { n: u32 }\nimpl Widget {\n    fn show(&self) -> u32 { self.missing() }\n}\n",
+    )]);
+    assert!(calls_from(&ext, "lib.rs", "Widget.show()").is_empty());
+}
+
+#[test]
+fn test_self_call_does_not_link_across_two_unrelated_types_sharing_a_name() {
+    // Two unrelated structs share the bare name `Config`; each defines a different method. A
+    // caller in one type's impl must not link to a method that only exists on the other.
+    let ext = run(&[
+        (
+            "a.rs",
+            "struct Config { x: i32 }\nimpl Config {\n    fn foo(&self) -> i32 { self.x }\n}\n",
+        ),
+        (
+            "b.rs",
+            "struct Config { y: i32 }\nimpl Config {\n    fn bar(&self) -> i32 { self.y }\n    fn start(&self) -> i32 { self.foo() }\n}\n",
+        ),
+    ]);
+    assert!(calls_from(&ext, "b.rs", "Config.start()").is_empty());
+}
+
+// test_rust_type_alias_union.py
+
+const ALIAS_SRC: &str = "pub type Callback = fn(i32) -> i32;\n\
+     pub type Res<T> = Result<T, Error>;\n\
+     pub struct Error;\n\
+     pub union Bits {\n    i: u32,\n    e: Error,\n}\n\
+     pub struct Button {\n    cb: Callback,\n    bits: Bits,\n}\n\
+     pub fn run(cb: Callback, b: Bits) -> Res<Callback> {\n    Ok(cb)\n}\n";
+
+#[test]
+fn test_alias_and_union_are_sourced_nodes_in_their_file() {
+    let ext = run(&[("lib.rs", ALIAS_SRC)]);
+    for (label, line) in [("Callback", "L1"), ("Res", "L2"), ("Bits", "L4")] {
+        let nodes: Vec<&Node> = ext.nodes.iter().filter(|n| n.label == label).collect();
+        assert_eq!(nodes.len(), 1, "{label}");
+        assert_eq!(nodes[0].source_file, "lib.rs", "{label}");
+        assert_eq!(nodes[0].source_location, line, "{label}");
+    }
+    let sourceless: Vec<&str> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.source_file.is_empty())
+        .map(|n| n.label.as_str())
+        .collect();
+    assert!(sourceless.is_empty(), "{sourceless:?}");
+}
+
+#[test]
+fn test_alias_and_union_are_contained_by_the_file() {
+    let ext = run(&[("lib.rs", ALIAS_SRC)]);
+    let contained: BTreeSet<String> = pairs(&ext, "contains").into_iter().map(|p| p.1).collect();
+    for want in ["Callback", "Res", "Bits"] {
+        assert!(contained.contains(want), "{want}: {contained:?}");
+    }
+}
+
+#[test]
+fn test_references_bind_to_the_local_declarations() {
+    let ext = run(&[("lib.rs", ALIAS_SRC)]);
+    let refs = pairs(&ext, "references");
+    for (s, t) in [
+        ("Button", "Callback"),
+        ("Button", "Bits"),
+        ("run()", "Callback"),
+        ("run()", "Bits"),
+        ("run()", "Res"),
+    ] {
+        assert!(
+            refs.contains(&(s.to_string(), t.to_string())),
+            "{s} -> {t}: {refs:?}"
+        );
+    }
+}
+
+#[test]
+fn test_an_impl_associated_type_is_not_a_file_level_node() {
+    let ext = run(&[(
+        "lib.rs",
+        "use std::ops::Add;\npub struct Meters(pub f64);\n\
+         impl Add for Meters {\n    type Output = Meters;\n    \
+         fn add(self, o: Meters) -> Meters { Meters(self.0 + o.0) }\n}\n",
+    )]);
+    assert!(!label_set(&ext).contains("Output"));
+}
+
+#[test]
+fn test_a_cross_file_reference_lands_on_the_alias() {
+    // The reference from another file binds to the alias instead of a stub.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod types;\npub mod user;\n"),
+        ("src/types.rs", "pub type Callback = fn(i32) -> i32;\n"),
+        (
+            "src/user.rs",
+            "use crate::types::Callback;\npub struct Button {\n    cb: Callback,\n}\n",
+        ),
+    ]);
+    let aliases: Vec<&Node> = ext.nodes.iter().filter(|n| n.label == "Callback").collect();
+    assert_eq!(aliases.len(), 1, "{aliases:?}");
+    assert_eq!(aliases[0].source_file, "src/types.rs");
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let targets: BTreeSet<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "references"
+                && by_id.get(e.source.as_str()).map(|n| n.label.as_str()) == Some("Button")
+        })
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(targets, BTreeSet::from([aliases[0].id.as_str()]));
+}
+
+// ---- smoke ----
+
+/// Every distinct `(rel, src)` of the inline `run(&[...])` sources above, copied verbatim (the
+/// `STRUCT_VALUE`, `USE_VALUE` and `ALIAS_SRC` consts expanded), identical pairs once.
+const SMOKE_SRCS: &[(&str, &str)] = &[
+    (
+        "codec.rs",
+        "pub const WIDTH: usize = 8;\n\
+         const _: () = assert!(WIDTH == 8);\n\
+         const _: () = ();\n\
+         static READY: bool = true;\n\
+         pub fn encode() {}\n",
+    ),
+    (
+        "a.rs",
+        "pub fn parse(items: Vec<String>, name: Option<String>) -> Result<u32, String> {\n    \
+         let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();\n    \
+         let _ = &mut seen;\n    \
+         Ok(name.map(|_| 1u32).unwrap_or(0))\n\
+         }\n",
+    ),
+    (
+        "b.rs",
+        "pub struct Widget {\n    pub name: String,\n    pub parts: Vec<u32>,\n}\n\
+         pub fn widget() -> Widget {\n    \
+         Widget { name: String::new(), parts: Vec::new() }\n\
+         }\n",
+    ),
+    (
+        "shadow.rs",
+        "pub struct Result<T>(pub T);\npub struct Holder {\n    pub value: Result<u32>,\n}\n",
+    ),
+    (
+        "lib.rs",
+        "pub fn helper() -> u32 { 1 }\npub fn run() -> u32 { helper() }\n",
+    ),
+    (
+        "dir.rs",
+        "fn before() -> Ignore {\n    ignore()\n}\n\n\
+         pub struct Ignore {\n    parent: u32,\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n",
+    ),
+    ("other.rs", "pub struct Ignore;\n"),
+    ("a/src/lib.rs", "pub enum Field {\n    Value(String),\n}\n"),
+    (
+        "b/src/lib.rs",
+        "use serde_json::Value;\n\npub fn get(v: &Value) -> Option<&Value> {\n    v.get(\"x\")\n}\n",
+    ),
+    ("b/src/lib.rs", "use serde_json::Value;\n\npub fn f() {}\n"),
+    (
+        "b/src/lib.rs",
+        "pub fn get(v: &Value) -> Option<&Value> {\n    v.get(\"x\")\n}\n",
+    ),
+    ("a/src/lib.rs", "pub struct HashMap;\n"),
+    (
+        "b/src/lib.rs",
+        "use std::collections::HashMap;\n\npub fn f(m: &HashMap<u8, u8>) {}\n",
+    ),
+    ("a/src/lib.rs", "pub struct Value;\n"),
+    (
+        "b/src/lib.rs",
+        "use a::Value;\n\npub fn get(v: &Value) -> Option<&Value> {\n    v.get(\"x\")\n}\n",
+    ),
+    (
+        "b/src/lib.rs",
+        "mod model;\nuse crate::model::Value;\n\npub fn get(v: &Value) -> Option<&Value> {\n    v.get(\"x\")\n}\n",
+    ),
+    ("b/src/model.rs", "pub struct Value;\n"),
+    ("b/src/lib.rs", "pub struct Value;\n"),
+    ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+    ("api/src/lib.rs", "pub use corelib::FromRequestParts;\n"),
+    (
+        "plugin/src/lib.rs",
+        "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+    ),
+    (
+        "api/src/lib.rs",
+        "pub mod sub;\npub use corelib::FromRequestParts;\n",
+    ),
+    (
+        "api/src/sub.rs",
+        "use super::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+    ),
+    (
+        "plugin/src/lib.rs",
+        "use corelib::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+    ),
+    (
+        "lib.rs",
+        "struct A;\n\
+         struct B;\n\
+         impl A { fn new() -> A { A } }\n\
+         impl B { fn new() -> B { B } }\n\
+         fn make_a() -> A { A::new() }\n\
+         fn make_b() -> B { crate::B::new() }\n\
+         impl A { fn again() -> A { Self::new() } }\n",
+    ),
+    (
+        "lib.rs",
+        "use std::sync::Arc;\n\
+         struct Builder;\n\
+         impl Builder { fn new() -> Builder { Builder } fn default() -> Builder { Builder } }\n\
+         fn shared() -> Arc<u8> { Arc::new(1) }\n\
+         fn options() -> Vec<u8> { Vec::default() }\n",
+    ),
+    (
+        "lib.rs",
+        "struct A;\n\
+         struct B;\n\
+         impl A {\n\
+         \x20   fn run(&self) { self.go(); self.stop(); }\n\
+         \x20   fn go(&self) {}\n\
+         }\n\
+         impl B {\n\
+         \x20   fn go(&self) {}\n\
+         \x20   fn stop(&self) {}\n\
+         }\n",
+    ),
+    (
+        "lib.rs",
+        "struct Wrap(u8);\n\
+         fn len() -> usize { 0 }\n\
+         fn new() -> u8 { 0 }\n\
+         fn show(v: Vec<u8>) { println!(\"{} {} {:?}\", v.len(), Vec::<u8>::new().len(), Wrap(1).0); }\n",
+    ),
+    (
+        "lib.rs",
+        "fn format() -> String { String::new() }\n\
+         fn show() { println!(\"{}\", format!(\"x\")); }\n",
+    ),
+    (
+        "lib.rs",
+        "fn helper() {}\n\
+         macro_rules! twice { ($e:expr) => { helper(); helper(); }; }\n\
+         fn idle() {}\n",
+    ),
+    (
+        "lib.rs",
+        "fn users() {}\n\
+         fn name() {}\n\
+         table! { users (id) { id -> Int4, } }\n\
+         fn gen() { quote! { #name(1) }; html! { <div>{ users() }</div> }; }\n",
+    ),
+    ("lib.rs", "fn run() {\n    log::info!(\"hi\");\n}\n"),
+    (
+        "src/a.rs",
+        "pub fn run() { super::helper(); self::helper2(); }\n",
+    ),
+    ("src/b.rs", "pub fn helper() {}\npub fn helper2() {}\n"),
+    ("src/a.rs", "pub fn run() { b::helper(); }\n"),
+    ("src/a.rs", "pub fn run() { helper(); }\n"),
+    ("src/b.rs", "pub fn helper() {}\n"),
+    ("src/_internal.rs", "pub fn helper() {}\n"),
+    (
+        "src/main.rs",
+        "mod _internal;\nfn run() { crate::_internal::helper(); }\n",
+    ),
+    (
+        "src/a.rs",
+        "fn helper() {}\nfn run() { crate::b::helper(); }\n",
+    ),
+    (
+        "lib.rs",
+        "struct Widget { n: u32 }\n\
+         impl Widget {\n\
+         \x20   fn get(&self) -> u32 { self.n }\n\
+         \x20   fn show(&self) -> u32 { self.get() }\n\
+         }\n",
+    ),
+    ("a/state.rs", "pub struct Bucket<T> { value: T }\n"),
+    (
+        "a/read.rs",
+        "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+    ),
+    ("b/state.rs", "pub struct Bucket<T> { value: T }\n"),
+    (
+        "b/run.rs",
+        "impl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+    ),
+    (
+        "method.rs",
+        "impl<T> Bucket<T> { pub fn fetch_value(&self) {} }\n",
+    ),
+    (
+        "caller.rs",
+        "impl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+    ),
+    (
+        "state.rs",
+        "pub mod a { pub struct Bucket<T>(pub T); }\npub mod b { pub struct Bucket<T>(pub T); }\n",
+    ),
+    (
+        "a_impl.rs",
+        "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+    ),
+    (
+        "fallback.rs",
+        "pub trait Fallback { fn fetch_value(&self) {} }\n",
+    ),
+    (
+        "b_impl.rs",
+        "impl<T> Fallback for Bucket<T> {}\nimpl<U> Bucket<U> {\n    pub fn run(&self) { self.fetch_value(); }\n}\n",
+    ),
+    ("state.rs", "pub struct Bucket<T> { value: T }\n"),
+    (
+        "method.rs",
+        "impl<T> Bucket<T> {\n    pub fn fetch_value(&self) {}\n}\n",
+    ),
+    (
+        "caller.rs",
+        "impl<U> Bucket<U> {\n    pub fn run(&self) { Self::fetch_value(self); }\n}\n",
+    ),
+    (
+        "a.rs",
+        "struct Config { x: i32 }\nimpl Config {\n    fn load(&self) -> i32 { self.x }\n}\n",
+    ),
+    (
+        "b.rs",
+        "struct Config { y: i32 }\nimpl Config {\n    fn load(&self) -> i32 { self.y }\n}\n",
+    ),
+    (
+        "c.rs",
+        "struct Config { z: i32 }\nimpl Config {\n    fn start(&self) -> i32 { self.load() }\n}\n",
+    ),
+    (
+        "lib.rs",
+        "struct Widget { n: u32 }\nimpl Widget {\n    fn show(&self) -> u32 { self.missing() }\n}\n",
+    ),
+    (
+        "a.rs",
+        "struct Config { x: i32 }\nimpl Config {\n    fn foo(&self) -> i32 { self.x }\n}\n",
+    ),
+    (
+        "b.rs",
+        "struct Config { y: i32 }\nimpl Config {\n    fn bar(&self) -> i32 { self.y }\n    fn start(&self) -> i32 { self.foo() }\n}\n",
+    ),
+    (
+        "lib.rs",
+        "pub type Callback = fn(i32) -> i32;\n\
+         pub type Res<T> = Result<T, Error>;\n\
+         pub struct Error;\n\
+         pub union Bits {\n    i: u32,\n    e: Error,\n}\n\
+         pub struct Button {\n    cb: Callback,\n    bits: Bits,\n}\n\
+         pub fn run(cb: Callback, b: Bits) -> Res<Callback> {\n    Ok(cb)\n}\n",
+    ),
+    (
+        "lib.rs",
+        "use std::ops::Add;\npub struct Meters(pub f64);\n\
+         impl Add for Meters {\n    type Output = Meters;\n    \
+         fn add(self, o: Meters) -> Meters { Meters(self.0 + o.0) }\n}\n",
+    ),
+    ("src/lib.rs", "pub mod types;\npub mod user;\n"),
+    ("src/types.rs", "pub type Callback = fn(i32) -> i32;\n"),
+    (
+        "src/user.rs",
+        "use crate::types::Callback;\npub struct Button {\n    cb: Callback,\n}\n",
+    ),
+    ("ids.rs", "pub struct ClientId(pub u32);\n"),
+    (
+        "use_ids.rs",
+        "use crate::ids::ClientId;\n\
+         pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
+    ),
+    (
+        "ids.rs",
+        "pub struct ClientId(pub u32);\n\
+         pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
+    ),
+    (
+        "dir.rs",
+        "pub struct Ignore {\n    parent: u32,\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n",
+    ),
+    (
+        "dir.rs",
+        "pub struct Ignore {\n    parent: u32,\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n",
+    ),
+    (
+        "dir.rs",
+        "pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         pub struct Ignore {\n    parent: u32,\n}\n",
+    ),
+    (
+        "literal.rs",
+        "fn e(s: &str) -> u32 {\n    1\n}\n\nfn E(s: &str) -> u32 {\n    2\n}\n",
+    ),
+    (
+        "walk.rs",
+        "#[cfg(unix)]\nfn device_num(p: &str) -> u64 {\n    1\n}\n\n\
+         #[cfg(windows)]\nfn device_num(p: &str) -> u64 {\n    2\n}\n",
+    ),
+    (
+        "walk.rs",
+        "#[cfg(unix)]\nfn device_num(p: &str) -> u64 {\n    1\n}\n\n\
+         #[cfg(windows)]\nfn device_num(p: &str) -> u64 {\n    2\n}\n\nstruct Device_Num;\n",
+    ),
+    (
+        "dir.rs",
+        "pub struct Ignore {\n    parent: u32,\n}\n\n\
+         impl Ignore {\n    pub fn matched(&self) -> bool {\n        true\n    }\n}\n\n\
+         pub fn ignore() -> Ignore {\n    build()\n}\n\n\
+         fn build() -> Ignore {\n    Ignore { parent: 0 }\n}\n\
+         \nfn e(s: &str) -> u32 {\n    1\n}\n\
+         \nfn E(s: &str) -> u32 {\n    2\n}\n\
+         \nfn caller() -> u32 {\n    let _ = ignore();\n    e(\"a\") + E(\"b\")\n}\n",
+    ),
+    (
+        "a/src/lib.rs",
+        "pub enum Field {\n    Value(String),\n}\npub struct Map;\n",
+    ),
+    (
+        "b/src/lib.rs",
+        "use serde_json::{Map, Value};\n\npub fn f(m: &Map<String, Value>) {}\n",
+    ),
+    ("c/src/lib.rs", "pub struct Value;\n"),
+    ("osiris-types/src/lib.rs", "pub struct Other;\n"),
+    ("server/src/lib.rs", "pub struct Config;\n"),
+    (
+        "plugin/src/lib.rs",
+        "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+    ),
+    ("osiris-types/src/lib.rs", "pub struct Config;\n"),
+    ("other/src/lib.rs", "pub struct FromRequestParts;\n"),
+    (
+        "api/src/lib.rs",
+        "pub(crate) use corelib::FromRequestParts;\n",
+    ),
+    (
+        "lib.rs",
+        "struct Child;\n\
+         impl Drop for Child { fn drop(&mut self) {} }\n\
+         fn total() -> usize { 0 }\n\
+         fn close(c: Child) { drop(c); }\n\
+         fn count(v: &Stats) -> usize { v.total() }\n",
+    ),
+    (
+        "lib.rs",
+        "fn compute(x: u8) -> u8 { x }\n\
+         fn run() { println!(\"{}\", compute(1)); let _y = compute(2); }\n",
+    ),
+    ("src/c.rs", "pub fn helper() {}\n"),
+    ("src/a.rs", "pub fn run() { util::helper(); }\n"),
+    ("src/util/mod.rs", "pub fn helper() {}\n"),
+    ("src/b/mod.rs", "pub fn helper() {}\n"),
+    ("src/a.rs", "pub fn run() { Helper::helper(); }\n"),
+    (
+        "src/helper.rs",
+        "pub struct Helper;\nimpl Helper { pub fn helper() {} }\npub fn helper() {}\n",
+    ),
+    ("src/a.rs", "pub fn run() { crate::util::helper(); }\n"),
+    ("src/util.rs", "pub fn helper() {}\n"),
+    (
+        "src/a.rs",
+        "pub fn run() { let _ = std::fs::read(\"x\"); }\n",
+    ),
+    (
+        "src/fs.rs",
+        "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+    ),
+    (
+        "src/a.rs",
+        "use std::fs;\npub fn run() { let _ = fs::read(\"x\"); }\n",
+    ),
+    (
+        "src/a.rs",
+        "use crate::util;\npub fn run() { util::helper(); }\n",
+    ),
+    (
+        "crate_a/src/main.rs",
+        "mod util;\nfn run() { crate::util::f(); }\n",
+    ),
+    ("crate_a/src/util.rs", "pub fn g() {}\n"),
+    ("crate_b/src/util.rs", "pub fn f() {}\n"),
+    (
+        "src/store.rs",
+        "pub struct Db;\nimpl Db { pub fn open(&self) {} }\n",
+    ),
+    ("src/main.rs", "mod store;\nfn run() { store::open(); }\n"),
+];
+
+/// smoke; the real checks are the ihc.18-ignored tests
+///
+/// Runs the extractor, without `resolve`, on the `rsproj` files and every inline source above.
+/// Go's `TestExtractRust` asserts no node count, so none is asserted here.
+#[test]
+fn smoke_extract_rust_sources() {
+    kinds::register_kinds();
+    let root = testdata().join("extract").join("rsproj");
+    // extract_rust directly: file/file_from_bytes first run the MCP-config check, a stub until
+    // graphify-rs-ihc.17. `None` is Go's parse-budget recover.
+    for f in ["util/math.rs", "web/server.rs"] {
+        let src = std::fs::read(root.join(f)).unwrap_or_else(|e| panic!("read {f}: {e}"));
+        assert!(
+            crate::extract::rust::extract_rust(f, &src).is_some(),
+            "rsproj/{f}: parse over budget"
+        );
+    }
+    for (i, (rel, src)) in SMOKE_SRCS.iter().enumerate() {
+        assert!(
+            crate::extract::rust::extract_rust(rel, src.as_bytes()).is_some(),
+            "inline source #{i} ({rel}): parse over budget"
+        );
+    }
+}
+
+// ---- graphify-rs-0td.48: const and static items ----
+// Upstream 0.9.127 `extractors/rust.py:880-910` (`static_item` / `const_item`). Upstream labels an
+// impl member `.NAME`; here an impl member is `Type.NAME`, as the methods are.
+
+const CONSTS_SRC: &str = "const MAX_TILES_CONST: usize = 4;\n\
+    static GLOBAL_CACHE_VAR: Option<u8> = None;\n\
+    pub static GREETING_STATIC: &str = \"hi\";\n\
+    const _: () = ();\n\
+    pub struct Cache;\n\
+    static SHARED: Cache = Cache;\n\
+    pub trait Store {\n    const KIND: &'static str;\n    fn id(&self) -> u32;\n}\n\
+    pub struct Mem;\n\
+    impl Mem {\n    pub const LIMIT: usize = 10;\n}\n\
+    impl Store for Mem {\n    const KIND: &'static str = \"mem\";\n    fn id(&self) -> u32 { 1 }\n}\n\
+    mod inner {\n    pub const DEEP: u8 = 1;\n}\n";
+
+#[test]
+fn test_rust_const_and_static_items_are_nodes() {
+    let ext = run(&[("lib.rs", CONSTS_SRC)]);
+    for (owner, name) in [
+        ("lib.rs", "MAX_TILES_CONST"),
+        ("lib.rs", "GLOBAL_CACHE_VAR"),
+        ("lib.rs", "GREETING_STATIC"),
+        ("lib.rs", "SHARED"),
+        ("lib.rs", "DEEP"),
+        ("Mem", "Mem.LIMIT"),
+        ("Mem", "Mem.KIND"),
+        ("Store", "Store.KIND"),
+    ] {
+        assert!(
+            has_edge(&ext, owner, "contains", name),
+            "missing {owner} contains {name}"
+        );
+    }
+    assert!(!label_set(&ext).contains("_"), "const _ is anonymous");
+    // pins upstream: the type of a const or static is referenced.
+    assert!(has_edge(&ext, "SHARED", "references", "Cache"));
+}
+
+#[test]
+fn test_rust_const_is_not_a_call_target() {
+    let ext = run(&[(
+        "lib.rs",
+        "const LIMIT: usize = 1;\npub fn go() -> usize { limit() + LIMIT }\nfn limit() -> usize { 2 }\n",
+    )]);
+    assert!(has_edge(&ext, "go()", "calls", "limit()"));
+    assert!(!has_edge(&ext, "go()", "calls", "LIMIT"));
+}
+
+#[test]
+fn test_rust_const_and_fn_that_fold_to_one_id_stay_two_nodes() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub const SIZE: usize = 1;\npub fn size() -> usize { SIZE }\n\
+         pub struct Mem;\nimpl Mem {\n    pub const MAX: usize = 1;\n    pub fn max(&self) -> usize { Self::MAX }\n}\n",
+    )]);
+    let labels = label_set(&ext);
+    for want in ["SIZE", "size()", "Mem.MAX", "Mem.max()"] {
+        assert!(labels.contains(want), "missing {want}");
+    }
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    assert!(has_edge(&ext, "lib.rs", "contains", "SIZE"));
+    assert!(has_edge(&ext, "lib.rs", "contains", "size()"));
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.MAX"));
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.max()"));
+}
+
+// Round 2 of the review of #185: a Rust const must not join the type counts of the Java chained
+// call index and the C# unique-name fallback (a `DB` const hid `DB.close()` and `DB.Close()`).
+
+#[test]
+fn test_rust_const_does_not_hide_a_java_type_from_a_chained_call() {
+    let ext = run(&[
+        (
+            "p/DB.java",
+            "package p; public class DB { public void close() {} }\n",
+        ),
+        (
+            "p/U.java",
+            "package p; public class U { public DB open() { return new DB(); } public void m() { open().close(); } }\n",
+        ),
+        ("config.rs", "pub const DB: &str = \"postgres://\";\n"),
+    ]);
+    assert!(has_edge(&ext, "U.m()", "calls", "DB.close()"));
+}
+
+#[test]
+fn test_rust_const_does_not_hide_a_csharp_type_from_the_name_fallback() {
+    let ext = run(&[
+        (
+            "A.cs",
+            "namespace A { public class DB { public void Close() {} } }\n",
+        ),
+        (
+            "V.cs",
+            "namespace C { public class V { void M(A.DB s) { s.Close(); } } }\n",
+        ),
+        ("config.rs", "pub const DB: &str = \"postgres://\";\n"),
+    ]);
+    assert!(has_edge(&ext, "V.M()", "calls", "DB.Close()"));
+}
+
+// Review of #185: a const named after the external type it holds must not take the type stub's id,
+// a const is never dropped for a taken id, and an extern static is a const.
+
+#[test]
+fn test_rust_const_named_after_an_external_type_keeps_the_type_stub() {
+    let src = "use regex::Regex;\nuse std::sync::Mutex;\n\
+        pub static REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(\"x\").unwrap());\n\
+        pub static MUTEX: Mutex<u8> = Mutex::new(0);\n\
+        pub struct Holder { pub r: Regex }\n\
+        pub fn get() -> &'static Regex { &REGEX }\n";
+    let ext = run(&[("re.rs", src)]);
+    // The stub keeps its label and both references.
+    assert!(has_edge(&ext, "Holder", "references", "Regex"));
+    assert!(has_edge(&ext, "get()", "references", "Regex"));
+    assert!(label_set(&ext).contains("Regex"));
+    // The const is its own node, and it references the types it holds.
+    assert!(has_edge(&ext, "re.rs", "contains", "REGEX"));
+    assert!(has_edge(&ext, "re.rs", "contains", "MUTEX"));
+    assert!(has_edge(&ext, "MUTEX", "references", "Mutex"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_const_is_never_dropped_for_a_taken_id() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub fn size() {}\npub const SIZE: u8 = 1;\npub fn size_const() {}\n\
+         pub const FOO: u8 = 1;\npub mod a {\n    pub const FOO: u8 = 2;\n    pub mod b {\n        pub const FOO: u8 = 3;\n    }\n}\n",
+    )]);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "SIZE").count(), 1);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "FOO").count(), 3);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_extern_static_is_a_node() {
+    let ext = run(&[(
+        "lib.rs",
+        "extern \"C\" {\n    static ERRNO: i32;\n    fn abs(x: i32) -> i32;\n}\n",
+    )]);
+    assert!(has_edge(&ext, "lib.rs", "contains", "ERRNO"));
+}
+
+// ---- graphify-rs-a9n.7: enum variants ----
+// Upstream 0.9.127 `extractors/rust.py:833-856`: a node per `enum_variant` (label = variant name)
+// and a `case_of` edge from the enum.
+
+#[test]
+fn test_rust_enum_variants_are_case_of_nodes() {
+    let ext = run(&[(
+        "shape.rs",
+        "pub enum Shape {\n    Circle(f64),\n    Square { side: f64 },\n    Empty,\n}\n\
+         pub struct Mem;\nimpl Mem {\n    pub fn empty() -> Self { Mem }\n}\n\
+         pub enum Kind {\n    Empty,\n}\n\
+         pub fn make() -> Shape { Shape::Circle(1.0) }\n",
+    )]);
+    for v in ["Circle", "Square", "Empty"] {
+        assert!(
+            has_edge(&ext, "Shape", "case_of", v),
+            "missing Shape case_of {v}"
+        );
+    }
+    // The same variant name under two enums is two nodes.
+    let empties = ext.nodes.iter().filter(|n| n.label == "Empty").count();
+    assert_eq!(empties, 2);
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    // A variant is no call target: `Shape::Circle(1.0)` stays a constructor, not a call.
+    assert!(!has_edge(&ext, "Mem.empty()", "calls", "Empty"));
+    assert!(!has_edge(&ext, "make()", "calls", "Circle"));
+}
+
+#[test]
+fn test_rust_enum_variant_and_method_that_fold_to_one_id_stay_two_nodes() {
+    let ext = run(&[(
+        "state.rs",
+        "pub enum State {\n    Idle,\n}\nimpl State {\n    pub fn idle() -> State { State::Idle }\n}\n",
+    )]);
+    assert!(has_edge(&ext, "State", "case_of", "Idle"));
+    assert!(has_edge(&ext, "State", "contains", "State.idle()"));
+}
+
+fn node_id<'a>(ext: &'a Extraction, label: &str) -> &'a str {
+    ext.nodes
+        .iter()
+        .find(|n| n.label == label)
+        .map(|n| n.id.as_str())
+        .unwrap_or_else(|| panic!("no node {label}"))
+}
+
+fn assert_unique_ids(ext: &Extraction) {
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_variant_never_renames_a_const_declared_after_its_enum() {
+    // Review of #190: the const keeps its plain id in either declaration order.
+    let a = run(&[(
+        "mix.rs",
+        "pub enum Color { Red, Green }\npub const COLOR_GREEN: u8 = 3;\n",
+    )]);
+    let b = run(&[(
+        "mix.rs",
+        "pub const COLOR_GREEN: u8 = 3;\npub enum Color { Red, Green }\n",
+    )]);
+    for ext in [&a, &b] {
+        assert!(node_id(ext, "COLOR_GREEN").ends_with("color_green"));
+        assert!(node_id(ext, "Green").ends_with("color_green_case"));
+        assert_unique_ids(ext);
+    }
+    assert_eq!(node_id(&a, "COLOR_GREEN"), node_id(&b, "COLOR_GREEN"));
+}
+
+#[test]
+fn test_rust_variants_with_two_taken_ids_are_never_dropped() {
+    // `Mode.Fast` and `Mode.FAST` fold to one id; the method `fast()` takes it first.
+    let ext = run(&[(
+        "mode.rs",
+        "pub enum Mode { Fast, FAST }\nimpl Mode {\n    pub fn fast() {}\n}\n",
+    )]);
+    assert!(has_edge(&ext, "Mode", "case_of", "Fast"));
+    assert!(has_edge(&ext, "Mode", "case_of", "FAST"));
+    assert!(has_edge(&ext, "Mode", "contains", "Mode.fast()"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_variant_does_not_take_a_type_stub_id() {
+    // `Error::Io` folds to the id of the stub of the type `Error_Io`.
+    let ext = run(&[(
+        "err.rs",
+        "pub enum Error { Io }\npub struct W { pub e: Error_Io }\n",
+    )]);
+    assert!(has_edge(&ext, "W", "references", "Error_Io"));
+    assert!(has_edge(&ext, "Error", "case_of", "Io"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_variants_of_same_named_enums_in_sibling_mods_are_never_dropped() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub mod a { pub enum Kind { X } }\npub mod b { pub enum Kind { X } }\n\
+         pub mod c { pub enum Kind { X } }\n",
+    )]);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == "X").count(), 3);
+    assert_unique_ids(&ext);
+}
+
+// ---- graphify-rs-a9n.9: struct field nodes ----
+// Beyond upstream 0.9.127, which only references the field types from the struct. Shape follows
+// the C++ field nodes (`defines`, label = the field name, id `make_id(stem, type, field)`).
+
+#[test]
+fn test_rust_struct_fields_are_defines_nodes() {
+    let ext = run(&[(
+        "mem.rs",
+        "pub struct Mem {\n    rows: Vec<u8>,\n    pub name: String,\n    pub(crate) inner: Inner,\n}\n\
+         pub struct Inner;\n\
+         pub struct Pair(u8, u8);\n\
+         pub union Bits {\n    pub raw: u32,\n}\n\
+         impl Mem {\n    pub fn name(&self) -> &str { &self.name }\n}\n",
+    )]);
+    for f in ["rows", "name", "inner"] {
+        assert!(
+            has_edge(&ext, "Mem", "defines", f),
+            "missing Mem defines {f}"
+        );
+    }
+    assert!(has_edge(&ext, "Bits", "defines", "raw"));
+    // A tuple field has no name: no node.
+    assert!(!ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+        && id2label(&ext).get(e.source.as_str()) == Some(&"Pair")));
+    // The getter and the field fold to one id and stay two nodes.
+    assert!(has_edge(&ext, "Mem", "contains", "Mem.name()"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_field_is_never_dropped_for_a_taken_id() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub struct S { pub x: u8 }\nimpl S {\n    pub fn x(&self) {}\n    pub fn x_field(&self) {}\n}\n",
+    )]);
+    assert!(has_edge(&ext, "S", "defines", "x"));
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+}
+
+#[test]
+fn test_rust_field_never_renames_a_const_or_variant_declared_after_its_type() {
+    // Review of #202: a field steps aside whatever the declaration order.
+    let cases = [
+        // (source, node label that keeps the plain id, id suffix)
+        (
+            "pub struct Config { pub port: u16 }\npub const CONFIG_PORT: u16 = 8080;\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub const CONFIG_PORT: u16 = 8080;\npub struct Config { pub port: u16 }\n",
+            "CONFIG_PORT",
+            "config_port",
+        ),
+        (
+            "pub struct Pool { max: u8 }\nimpl Pool { pub const MAX: u8 = 8; }\n",
+            "Pool.MAX",
+            "pool_max",
+        ),
+        (
+            "pub struct Mode { pub fast: bool }\npub enum Mode2 { Fast }\n",
+            "Fast",
+            "mode2_fast",
+        ),
+    ];
+    for (src, label, suffix) in cases {
+        let ext = run(&[("e.rs", src)]);
+        let id = node_id(&ext, label);
+        assert!(id.ends_with(suffix), "{label} got {id} in {src}");
+        assert_unique_ids(&ext);
+    }
+    // A field of a type that folds with a variant of the same type.
+    let ext = run(&[(
+        "g.rs",
+        "pub struct Mode { pub fast: bool }\npub mod m { pub enum Mode { Fast } }\n",
+    )]);
+    assert!(node_id(&ext, "Fast").ends_with("mode_fast"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_raw_identifier_field_label_drops_the_prefix() {
+    let ext = run(&[("w.rs", "pub struct Wrapper { pub r#type: u8 }\n")]);
+    assert!(has_edge(&ext, "Wrapper", "defines", "type"));
+    assert_unique_ids(&ext);
+}
+
+#[test]
+fn test_rust_fields_of_a_struct_whose_id_a_function_holds_hang_on_no_function() {
+    // `config()` and `Config` fold to one id; the function node holds it.
+    let ext = run(&[(
+        "a.rs",
+        "pub fn config() -> u8 { 1 }\npub struct Config {\n    pub port: u16,\n}\n\
+         impl Config {\n    pub fn new() -> Self { Config { port: 1 } }\n}\n",
+    )]);
+    let labels = id2label(&ext);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "defines"
+            && labels
+                .get(e.source.as_str())
+                .is_some_and(|l| l.ends_with(')'))),
+        "a function defines a field"
+    );
+    assert_unique_ids(&ext);
+}
+
+// ---- graphify-rs-a9n.8: trait method nodes ----
+// Upstream 0.9.127 `extractors/rust.py:687-704` (`function_signature_item`) and the
+// `trait_item` descent: a node per trait method, a signature or a default body.
+
+const TRAIT_SRC: &str = "pub struct Row;\n\
+    pub trait Store {\n    fn fetch_rows(&self) -> Vec<Row>;\n    fn count(&self) -> usize {\n        self.fetch_rows().len() + helper()\n    }\n}\n\
+    fn helper() -> usize { 1 }\n";
+
+#[test]
+fn test_rust_trait_methods_are_nodes() {
+    let ext = run(&[("store.rs", TRAIT_SRC)]);
+    assert!(has_edge(&ext, "Store", "contains", "Store.fetch_rows()"));
+    assert!(has_edge(&ext, "Store", "contains", "Store.count()"));
+    // The signature references the types it names.
+    assert!(has_edge(&ext, "Store.fetch_rows()", "references", "Row"));
+    // A default method body is walked for calls.
+    assert!(has_edge(&ext, "Store.count()", "calls", "helper()"));
+}
+
+#[test]
+fn test_rust_trait_method_calls_bind_by_the_qualifying_type() {
+    let ext = run(&[(
+        "lib.rs",
+        "pub trait Store {\n    fn fetch_rows(&self) -> u8;\n    fn count(&self) -> u8 { self.fetch_rows() }\n}\n\
+         pub struct Mem;\nimpl Store for Mem {\n    fn fetch_rows(&self) -> u8 { 1 }\n}\n\
+         pub fn by_type(m: &Mem) -> u8 { Mem::fetch_rows(m) }\n\
+         pub fn by_trait(s: &dyn Store) -> u8 { Store::fetch_rows(s) }\n",
+    )]);
+    assert!(has_edge(&ext, "by_type()", "calls", "Mem.fetch_rows()"));
+    assert!(has_edge(&ext, "by_trait()", "calls", "Store.fetch_rows()"));
+    // `self.fetch_rows()` in a default method reaches the trait's own declaration.
+    assert!(has_edge(
+        &ext,
+        "Store.count()",
+        "calls",
+        "Store.fetch_rows()"
+    ));
+}
+
+#[test]
+fn test_rust_bare_call_prefers_the_free_function_over_a_same_named_method() {
+    // A method is called through a receiver or a path, never as `name()`: a trait method of the
+    // same name must not make the call to the free function ambiguous (tokio `yield_now`).
+    let ext = run(&[
+        ("src/task/yield_now.rs", "pub async fn yield_now() {}\n"),
+        (
+            "src/task/mod.rs",
+            "pub trait Schedule {\n    fn yield_now(&self) {}\n}\n",
+        ),
+        ("src/t.rs", "pub fn smoke() { yield_now() }\n"),
+    ]);
+    assert!(has_edge(&ext, "smoke()", "calls", "yield_now()"));
+    assert!(!has_edge(&ext, "smoke()", "calls", "Schedule.yield_now()"));
+}
+
+// ---- graphify-rs-a9n.10: calls through typed struct fields ----
+// Beyond upstream 0.9.127 (its Rust extractor only types `self.m()` through `rust_self_type`).
+// `self.field.m()` in an impl binds to `m` of the type the struct declares for `field`.
+
+const FIELD_CALLS_SRC: &str = "pub trait Store {\n    fn fetch_rows(&self) -> u8;\n}\n\
+    pub struct Mem;\nimpl Mem {\n    pub fn fetch_rows(&self) -> u8 { 1 }\n    pub fn flush(&self) {}\n}\n\
+    pub struct Disk;\nimpl Disk {\n    pub fn flush(&self) {}\n}\n\
+    pub struct Svc<S: Store> {\n    dynamic: Box<dyn Store>,\n    direct: Mem,\n    shared: std::sync::Arc<Mem>,\n    borrowed: &'static Mem,\n    generic: S,\n    items: Vec<Mem>,\n    maybe: Option<Disk>,\n    disk: Disk,\n}\n\
+    impl<S: Store> Svc<S> {\n\
+    pub fn by_dyn(&self) -> u8 { self.dynamic.fetch_rows() }\n\
+    pub fn by_direct(&self) -> u8 { self.direct.fetch_rows() }\n\
+    pub fn by_arc(&self) { self.shared.flush() }\n\
+    pub fn by_ref(&self) { self.borrowed.flush() }\n\
+    pub fn by_generic(&self) -> u8 { self.generic.fetch_rows() }\n\
+    pub fn by_vec(&self) { self.items.flush() }\n\
+    pub fn by_option(&self) { self.maybe.flush() }\n\
+    pub fn by_disk(&self) { self.disk.flush() }\n\
+    }\n";
+
+#[test]
+fn test_rust_typed_field_calls_bind_to_the_field_type() {
+    let ext = run(&[("lib.rs", FIELD_CALLS_SRC)]);
+    let has = |s: &str, t: &str| has_edge(&ext, s, "calls", t);
+    // Box<dyn Trait> binds to the trait method.
+    assert!(has("Svc.by_dyn()", "Store.fetch_rows()"));
+    assert!(!has("Svc.by_dyn()", "Mem.fetch_rows()"));
+    // A plain type, an Arc and a reference bind to that type's method, not a namesake's.
+    assert!(has("Svc.by_direct()", "Mem.fetch_rows()"));
+    assert!(has("Svc.by_arc()", "Mem.flush()"));
+    assert!(!has("Svc.by_arc()", "Disk.flush()"));
+    assert!(has("Svc.by_ref()", "Mem.flush()"));
+    assert!(has("Svc.by_disk()", "Disk.flush()"));
+    assert!(!has("Svc.by_disk()", "Mem.flush()"));
+}
+
+#[test]
+fn test_rust_typed_field_calls_skip_generics_and_containers() {
+    let ext = run(&[("lib.rs", FIELD_CALLS_SRC)]);
+    // A type parameter is no type of the corpus, a Vec or an Option owns the method itself.
+    for caller in ["Svc.by_generic()", "Svc.by_vec()", "Svc.by_option()"] {
+        let out: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .filter(|e| id2label(&ext).get(e.source.as_str()) == Some(&caller))
+            .collect();
+        assert!(out.is_empty(), "{caller} must bind nothing: {out:?}");
+    }
+}
+
+#[test]
+fn test_rust_typed_field_call_keeps_the_receiver_heuristic_for_an_undeclared_type() {
+    // tokio shape: `Registration` is declared inside a macro, so no type node or `Def` of that
+    // name exists. The call keeps binding by the receiver text, as before.
+    let ext = run(&[
+        (
+            "io/registration.rs",
+            "cfg_io! {\n    pub(crate) struct Registration;\n}\n\
+             impl Registration {\n    pub(crate) fn deregister(&self) {}\n}\n",
+        ),
+        (
+            "io/async_fd.rs",
+            "pub struct AsyncFd {\n    registration: Registration,\n}\n\
+             impl AsyncFd {\n    pub fn close(&self) { self.registration.deregister() }\n}\n",
+        ),
+    ]);
+    assert!(has_edge(
+        &ext,
+        "AsyncFd.close()",
+        "calls",
+        "Registration.deregister()"
+    ));
+}
+
+// Review of #195.
+
+#[test]
+fn test_rust_bare_call_does_not_bind_to_a_free_function_of_another_crate() {
+    // A closure `next` is no function; the only free `next` is in `bench`, another crate.
+    let ext = run(&[
+        (
+            "app/src/rng.rs",
+            "pub fn shuffle() -> u64 {\n    let mut next = || 1u64;\n    next() + next()\n}\n",
+        ),
+        ("bench/src/main.rs", "fn next(x: &mut u64) -> u64 { *x }\n"),
+        (
+            "lib2/src/iter.rs",
+            "pub struct Iter;\nimpl Iter {\n    pub fn next(&mut self) -> u8 { 0 }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "shuffle()", "calls", "next()"));
+    assert!(!has_edge(&ext, "shuffle()", "calls", "Iter.next()"));
+}
+
+#[test]
+fn test_rust_module_path_call_prefers_the_free_function_over_a_same_named_method() {
+    // tokio shape: `crate::task::yield_now()` and a trait method `yield_now` under `task/`.
+    let ext = run(&[
+        ("src/task/yield_now.rs", "pub async fn yield_now() {}\n"),
+        (
+            "src/task/mod.rs",
+            "pub trait Schedule {\n    fn yield_now(&self) {}\n}\n",
+        ),
+        (
+            "src/t.rs",
+            "pub fn scoped() { crate::task::yield_now() }\npub fn short() { task::yield_now() }\n",
+        ),
+    ]);
+    for caller in ["scoped()", "short()"] {
+        assert!(has_edge(&ext, caller, "calls", "yield_now()"), "{caller}");
+        assert!(!has_edge(&ext, caller, "calls", "Schedule.yield_now()"));
+    }
+}
+
+#[test]
+fn test_rust_free_function_that_shares_an_id_with_a_type_is_not_preferred() {
+    // `fn marshal` and `trait Marshal` fold to one id, and the trait node holds it.
+    let ext = run(&[
+        (
+            "enc.rs",
+            "pub trait Marshal {\n    fn size(&self) -> u8;\n}\npub fn marshal() {}\n",
+        ),
+        ("call.rs", "pub fn go() { marshal(); }\n"),
+        (
+            "other.rs",
+            "pub struct W;\nimpl W {\n    pub fn marshal(&self) {}\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "go()", "calls", "Marshal"));
+}
+
+#[test]
+fn test_rust_trait_method_never_takes_the_id_of_an_impl_method() {
+    let ext = run(&[(
+        "collide.rs",
+        "pub trait Shape {\n    fn area(&self) -> f64;\n}\n\
+         pub mod a {\n    pub struct Shape;\n    impl Shape {\n        pub fn area(&self) -> f64 { 0.0 }\n    }\n}\n",
+    )]);
+    assert_eq!(
+        ext.nodes
+            .iter()
+            .filter(|n| n.label == "Shape.area()")
+            .count(),
+        2
+    );
+    let ids: BTreeSet<&str> = ext.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), ext.nodes.len(), "duplicate node ids");
+    // The impl method keeps the id it has on main.
+    let n = ext
+        .nodes
+        .iter()
+        .find(|n| n.id.ends_with("shape_area"))
+        .unwrap();
+    assert!(n.source_location.contains("L7"), "{}", n.source_location);
+}
+
+// Second review of #195.
+
+#[test]
+fn test_rust_free_function_list_of_one_crate_does_not_leak_to_a_later_crate() {
+    // `bench` binds `next()` to its free function first; `zapp` (a later file of the same run)
+    // must not reuse that list.
+    let big = format!("pub fn big() {{ {} }}\n", "foo(); ".repeat(200));
+    let ext = run(&[
+        (
+            "bench/src/main.rs",
+            "fn next(x: &mut u64) -> u64 { *x }\npub fn bench() { let mut s = 0; next(&mut s); }\n",
+        ),
+        (
+            "lib2/src/iter.rs",
+            "pub struct Iter;\nimpl Iter {\n    pub fn next(&mut self) -> u8 { 0 }\n}\n",
+        ),
+        ("zapp/src/rng.rs", "pub fn shuffle() -> u64 { next() }\n"),
+        // Enough calls to keep the files above in one binding run.
+        ("zz/src/big.rs", big.as_str()),
+    ]);
+    assert!(has_edge(&ext, "bench()", "calls", "next()"));
+    assert!(!has_edge(&ext, "shuffle()", "calls", "next()"));
+}
+
+#[test]
+fn test_rust_free_function_of_an_example_is_no_candidate_for_a_test_or_another_crate() {
+    let ext = run(&[
+        (
+            "crates/a/examples/bench.rs",
+            "fn parse(x: u8) -> u8 { x }\npub fn main() { parse(1); }\n",
+        ),
+        (
+            "crates/a/src/lib.rs",
+            "pub struct P;\nimpl P {\n    pub fn parse(&self) {}\n}\n",
+        ),
+        ("crates/a/tests/t.rs", "fn t() { parse(1); }\n"),
+        ("crates/b/tests/u.rs", "fn u() { parse(1); }\n"),
+    ]);
+    // The example calls its own function; no other file reaches it.
+    assert!(has_edge(&ext, "main()", "calls", "parse()"));
+    assert!(!has_edge(&ext, "t()", "calls", "parse()"));
+    assert!(!has_edge(&ext, "u()", "calls", "parse()"));
+}
+
+#[test]
+fn test_rust_call_of_a_local_variable_does_not_bind_to_a_free_function() {
+    let ext = run(&[
+        ("src/a.rs", "pub fn resolve() {}\n"),
+        (
+            "src/b.rs",
+            "pub struct R;\nimpl R {\n    pub fn resolve(&self) {}\n}\n\
+             pub fn other() {}\n",
+        ),
+        (
+            "src/d.rs",
+            "pub fn parse() { let resolve = || 1; resolve(); }\n",
+        ),
+        ("src/c.rs", "pub fn run() { resolve(); }\n"),
+    ]);
+    let labels = id2label(&ext);
+    assert!(!ext.edges.iter().any(
+        |e| e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"parse()")
+    ));
+    // No `use` and no file of its own: the old candidates (the free `resolve` and `R.resolve`)
+    // leave the call ambiguous, as on main.
+    assert_eq!(out_calls(&ext, "run()"), 0);
+}
+
+// Third review of #195.
+
+#[test]
+fn test_rust_test_file_sees_the_helper_modules_of_its_own_tests_tree() {
+    let ext = run(&[
+        (
+            "p/tests/common/mod.rs",
+            "pub fn read(p: &str) -> String { p.into() }\n",
+        ),
+        (
+            "p/tests/it.rs",
+            "mod common;\nuse common::read;\nfn t() { let s = read(\"x\"); }\n",
+        ),
+        (
+            "p/src/cli/mod.rs",
+            "#[cfg(test)]\nmod tests {\n    fn read(p: &str) {}\n    fn u() { read(\"y\"); }\n}\n",
+        ),
+    ]);
+    let files: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let labels = id2label(&ext);
+    let targets: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"t()"))
+        .map(|e| files[e.target.as_str()])
+        .collect();
+    assert!(
+        targets.iter().all(|f| f.ends_with("tests/common/mod.rs")),
+        "{targets:?}"
+    );
+    assert!(!targets.is_empty());
+}
+
+#[test]
+fn test_rust_trait_method_never_takes_the_id_of_a_trait_const() {
+    let ext = run(&[(
+        "src/lib.rs",
+        "pub trait Unmarshal {\n    const GO_TYPE: &'static str;\n    fn go_type() -> String { Self::GO_TYPE.to_string() }\n}\n",
+    )]);
+    assert!(node_id(&ext, "Unmarshal.GO_TYPE").ends_with("unmarshal_go_type"));
+    // The twin spelled another way takes the D-040 salt; one spelled alike takes `_decl`.
+    assert_ne!(
+        node_id(&ext, "Unmarshal.go_type()"),
+        node_id(&ext, "Unmarshal.GO_TYPE")
+    );
+    assert_unique_ids(&ext);
+}
+
+// Fourth review of #195.
+
+fn out_calls(ext: &Extraction, caller: &str) -> usize {
+    let labels = id2label(ext);
+    ext.edges
+        .iter()
+        .filter(|e| {
+            e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&caller)
+        })
+        .count()
+}
+
+#[test]
+fn test_rust_macro_call_does_not_bind_to_a_free_function() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "macro_rules! row { () => {} }\n\
+             pub fn testdata() -> String { env!(\"CARGO_MANIFEST_DIR\").to_string() }\n\
+             pub fn table() { row!(); }\n",
+        ),
+        ("src/a.rs", "fn env() -> u8 { 0 }\nfn row() -> u8 { 0 }\n"),
+        (
+            "src/b.rs",
+            "pub struct Cmd;\nimpl Cmd {\n    pub fn env(&self) {}\n    pub fn row(&self) {}\n}\n",
+        ),
+    ]);
+    assert_eq!(out_calls(&ext, "testdata()"), 0);
+    assert_eq!(out_calls(&ext, "table()"), 0);
+}
+
+#[test]
+fn test_rust_call_of_a_parameter_or_pattern_binding_does_not_bind_to_a_free_function() {
+    let names = ["next", "handler", "cb", "op", "item"];
+    let mut util = String::new();
+    let mut iter = String::from("pub struct Iter;\nimpl Iter {\n");
+    for n in names {
+        util += &format!("pub fn {n}() {{}}\n");
+        iter += &format!("    pub fn {n}(&self) {{}}\n");
+    }
+    iter += "}\n";
+    let ext = run(&[
+        ("src/util.rs", util.as_str()),
+        ("src/iter.rs", iter.as_str()),
+        (
+            "src/lib.rs",
+            "fn run_param<F: Fn()>(op: F) { op(); }\n\
+             fn run_iflet(x: Option<u8>) { if let Some(cb) = x { cb(); } }\n\
+             fn run_match(x: Option<u8>) { match x { Some(handler) => handler(), None => {} } }\n\
+             fn run_for(v: Vec<u8>) { for next in v { next(); } }\n\
+             fn run_whilelet(mut v: Vec<u8>) { while let Some(item) = v.pop() { item(); } }\n",
+        ),
+    ]);
+    for caller in [
+        "run_param()",
+        "run_iflet()",
+        "run_match()",
+        "run_for()",
+        "run_whilelet()",
+    ] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+}
+
+#[test]
+fn test_rust_binding_shadows_a_free_function_only_inside_its_scope() {
+    let ext = run(&[
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/tr.rs", "pub trait Tr { fn helper(&self) {} }\n"),
+        (
+            "src/lib.rs",
+            "pub mod util; pub mod tr; use crate::util::helper;\n\
+             fn nested() { fn inner(helper: u8) -> u8 { helper } helper(); }\n\
+             fn closure(v: Vec<u8>) { let _ = v.iter().map(|helper| helper + 1); helper(); }\n\
+             fn arm(x: Option<u8>) { match x { Some(helper) => { let _ = helper; } None => {} } helper(); }\n\
+             fn forl(v: Vec<u8>) { for helper in v { let _ = helper; } helper(); }\n\
+             fn blocklet() { { let helper = 1; let _ = helper; } helper(); }\n\
+             fn iflet(x: Option<u8>) { if let Some(helper) = x { let _ = helper; } else { helper(); } }\n\
+             fn later() { helper(); let helper = 1; let _ = helper; }\n\
+             fn plain() { helper(); }\n",
+        ),
+    ]);
+    for caller in [
+        "nested()",
+        "closure()",
+        "arm()",
+        "forl()",
+        "plain()",
+        "blocklet()",
+        "iflet()",
+        "later()",
+    ] {
+        assert!(has_edge(&ext, caller, "calls", "helper()"), "{caller}");
+    }
+}
+
+#[test]
+fn test_rust_module_path_in_a_type_or_pattern_is_not_a_binding() {
+    let ext = run(&[
+        ("src/parse.rs", "pub struct Token;\npub fn parse() {}\n"),
+        ("src/tr.rs", "pub trait Parser { fn parse(&self) {} }\n"),
+        (
+            "src/lib.rs",
+            "pub mod parse; pub mod tr; use crate::parse::parse;\n\
+             fn ptype(t: parse::Token) { let _ = t; parse(); }\n\
+             fn pgeneric(t: Vec<parse::Token>) { let _ = t; parse(); }\n\
+             fn cltype() { let f = |t: parse::Token| { let _ = t; parse(); }; let _ = f; }\n\
+             fn mpath(x: u8) { match x { parse::K => { parse(); } _ => {} } }\n\
+             fn plain() { parse(); }\n",
+        ),
+    ]);
+    for caller in ["ptype()", "pgeneric()", "cltype()", "mpath()", "plain()"] {
+        assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
+    }
+}
+
+// Review of #216: a field type counts only when the file declares it or imports it from the crate.
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_std_type_that_shares_a_corpus_name() {
+    let ext = run(&[
+        (
+            "src/sync/mutex.rs",
+            "pub struct Mutex;\nimpl Mutex {\n    pub fn lock(&self) {}\n}\n",
+        ),
+        (
+            "src/svc.rs",
+            "use std::sync::Mutex;\npub struct Svc {\n    m: Mutex<u8>,\n}\n\
+             impl Svc {\n    pub fn by_mutex(&self) { self.m.lock() }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Svc.by_mutex()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_a_type_imported_from_the_crate() {
+    let ext = run(&[
+        (
+            "src/other.rs",
+            "pub struct Remote;\nimpl Remote {\n    pub fn run(&self) {}\n}\n\
+             pub struct Far;\nimpl Far {\n    pub fn run(&self) {}\n}\n",
+        ),
+        (
+            "src/svc.rs",
+            "use crate::other::Remote;\nuse super::other::{Far as Alias};\n\
+             pub struct Svc {\n    r: Remote,\n    a: Alias,\n}\n\
+             impl Svc {\n    pub fn by_remote(&self) { self.r.run() }\n    pub fn by_alias(&self) { self.a.run() }\n}\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "Svc.by_remote()", "calls", "Remote.run()"));
+    assert!(!has_edge(&ext, "Svc.by_remote()", "calls", "Far.run()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_in_a_nested_impl_is_untyped() {
+    // `self` of the nested impl is `Other`, not `Svc`: `Svc`'s field types do not apply.
+    let ext = run(&[(
+        "lib.rs",
+        "pub struct Mem;\nimpl Mem {\n    pub fn flush(&self) {}\n}\n\
+         pub struct Svc {\n    mem: Mem,\n}\n\
+         impl Svc {\n    pub fn outer(&self) {\n        struct Other { mem: u8 }\n\
+         \x20       impl Other {\n            fn nested(&self) { self.mem.flush() }\n        }\n    }\n}\n",
+    )]);
+    assert!(!has_edge(&ext, "Svc.outer()", "calls", "Mem.flush()"));
+}
+
+// Second review of #216.
+
+const MUTEX_RS: (&str, &str) = (
+    "src/sync/mutex.rs",
+    "pub struct Mutex;\nimpl Mutex {\n    pub fn lock(&self) {}\n}\n",
+);
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_std_type_reached_through_a_reexport() {
+    let ext = run(&[
+        MUTEX_RS,
+        ("src/reexp.rs", "pub use std::sync::Mutex;\n"),
+        (
+            "src/h4.rs",
+            "use crate::reexp::Mutex;\npub struct Locked {\n    m: Mutex<u8>,\n}\n\
+             impl Locked {\n    pub fn grab(&self) { self.m.lock(); }\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Locked.grab()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_use_of_a_nested_module() {
+    // `use crate::` inside `mod tests` names a type for that module only.
+    let ext = run(&[
+        MUTEX_RS,
+        ("src/lib.rs", "pub mod sync { pub mod mutex; }\nmod h2;\n"),
+        (
+            "src/h2.rs",
+            "use std::sync::Mutex;\npub struct Guarded {\n    m: Mutex<u8>,\n}\n\
+             impl Guarded {\n    pub fn take(&self) { self.m.lock(); }\n}\n\
+             #[cfg(test)]\nmod tests {\n    use crate::sync::mutex::Mutex;\n}\n",
+        ),
+    ]);
+    assert!(!has_edge(&ext, "Guarded.take()", "calls", "Mutex.lock()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_with_two_imported_namesakes_is_untyped() {
+    // `Foo` of a.rs has no `clone` (derived); the `Foo` of b.rs, also imported, has one.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod h5;\nmod h6;\n"),
+        (
+            "src/a.rs",
+            "#[derive(Clone)]\npub struct Foo;\nimpl Foo {\n    pub fn other(&self) {}\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Bar;\npub struct Foo;\nimpl Clone for Foo {\n    fn clone(&self) -> Self { Foo }\n}\n\
+             impl Bar {\n    pub fn bar(&self) {}\n}\n",
+        ),
+        (
+            "src/h5.rs",
+            "use crate::a::Foo;\nuse crate::b::Bar;\npub struct S5 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl S5 {\n    pub fn dup(&self) { self.f.clone(); self.b.bar(); }\n}\n",
+        ),
+        (
+            "src/h6.rs",
+            "use crate::a::Foo;\nuse crate::b;\npub struct S6 {\n    f: Foo,\n    b: b::Bar,\n}\n\
+             impl S6 {\n    pub fn dup(&self) { self.f.clone(); }\n}\n",
+        ),
+    ]);
+    for caller in ["S5.dup()", "S6.dup()"] {
+        assert!(!has_edge(&ext, caller, "calls", "Foo.clone()"), "{caller}");
+    }
+    // The one `Bar` still binds.
+    assert!(has_edge(&ext, "S5.dup()", "calls", "Bar.bar()"));
+}
+
+// Third review of #216.
+
+#[test]
+fn test_rust_typed_field_call_through_a_reexport_does_not_bind_a_namesake() {
+    // `crate::a::Foo` is `c::Foo` (re-exported by a.rs); b.rs declares another `Foo`.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\nmod h1;\n"),
+        (
+            "src/c.rs",
+            "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n",
+        ),
+        ("src/a.rs", "pub use crate::c::Foo;\n"),
+        (
+            "src/b.rs",
+            "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n\
+             pub struct Bar;\nimpl Bar {\n    pub fn bar(&self) {}\n}\n",
+        ),
+        (
+            "src/h1.rs",
+            "use crate::a::Foo;\nuse crate::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    let files: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let labels = id2label(&ext);
+    for e in ext.edges.iter().filter(|e| {
+        e.relation.as_str() == "calls" && labels.get(e.source.as_str()) == Some(&"H1.run()")
+    }) {
+        assert!(
+            !files[e.target.as_str()].ends_with("b.rs") || labels[e.target.as_str()] == "Bar.bar()",
+            "H1.run() bound to {}",
+            labels[e.target.as_str()]
+        );
+    }
+    assert!(has_edge(&ext, "H1.run()", "calls", "Bar.bar()"));
+}
+
+// Fourth review of #216: the `use` path names the file that must declare the type.
+
+const BAR_GO: &str = "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n";
+const FOO_GO: &str = "pub struct Foo;\nimpl Foo {\n    pub fn go(&self) {}\n}\n";
+
+fn assert_no_foo_go(ext: &Extraction, caller: &str) {
+    assert!(
+        !has_edge(ext, caller, "calls", "Foo.go()"),
+        "{caller} bound to a Foo.go()"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_through_a_crate_root_reexport_binds_nothing() {
+    // fx4: `crate::Foo` is `pub use crate::c::Foo` in lib.rs; b.rs declares another `Foo`.
+    let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod b;\nmod c;\nmod h1;\npub use crate::c::Foo;\n",
+        ),
+        ("src/c.rs", FOO_GO),
+        ("src/b.rs", b.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::Foo;\nuse crate::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+    assert!(has_edge(&ext, "H1.run()", "calls", "Bar.bar()"));
+}
+
+#[test]
+fn test_rust_typed_field_call_through_a_super_reexport_binds_nothing() {
+    // fx5: `super::Foo` is a re-export in m/mod.rs.
+    let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod c;\nmod m;\n"),
+        ("src/c.rs", FOO_GO),
+        ("src/m/mod.rs", "mod b;\nmod h1;\npub use crate::c::Foo;\n"),
+        ("src/m/b.rs", b.as_str()),
+        (
+            "src/m/h1.rs",
+            "use super::Foo;\nuse super::b::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_hint_is_not_matched_against_the_crate_directory() {
+    // fx6: the hint `server` also names the crate directory of `server/src/b.rs`.
+    let ext = run(&[
+        (
+            "server/src/lib.rs",
+            "mod b;\nmod c;\nmod server;\nmod h1;\n",
+        ),
+        ("server/src/c.rs", FOO_GO),
+        ("server/src/server.rs", "pub use crate::c::Foo;\n"),
+        ("server/src/b.rs", FOO_GO),
+        (
+            "server/src/h1.rs",
+            "use crate::server::Foo;\npub struct H1 {\n    f: Foo,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_hint_is_not_matched_against_a_sibling_module() {
+    // fx7: a/mod.rs re-exports `inner::Foo`; `a/other.rs` declares its own `Foo` and `Bar`.
+    let other = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod h1;\n"),
+        (
+            "src/a/mod.rs",
+            "mod inner;\npub mod other;\npub use self::inner::Foo;\n",
+        ),
+        ("src/a/inner.rs", FOO_GO),
+        ("src/a/other.rs", other.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::a::Foo;\nuse crate::a::other::Bar;\npub struct H1 {\n    f: Foo,\n    b: Bar,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H1.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_ignores_a_namesake_in_an_inline_module_of_the_resolved_file() {
+    // hM: `crate::b::Foo` is `pub use crate::c::Foo`; b.rs holds another `Foo` in `mod tests`.
+    let b = format!("pub use crate::c::Foo;\n#[cfg(test)]\nmod tests {{\n{FOO_GO}}}\n");
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod c;\nmod h1;\n"),
+        ("src/c.rs", FOO_GO),
+        ("src/b.rs", b.as_str()),
+        (
+            "src/h1.rs",
+            "use crate::b::Foo;\npub struct H1 {\n    f: Foo,\n}\n\
+             impl H1 {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert!(
+        !ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target.starts_with("src_b_rs_")),
+        "bound into the inline module of b.rs"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_only_to_a_type_of_its_own_scope() {
+    // n2b: `Foo` of `inner` is `crate::b::Foo`; the `Foo` that a.rs declares at file level
+    // belongs to another scope and never counts.
+    let a = format!(
+        "{FOO_GO}pub mod inner {{\n    use crate::b::Foo;\n    pub struct H {{\n        f: Foo,\n    }}\n\
+         impl H {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/a.rs", a.as_str()),
+    ]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("h_run")
+            && e.target.starts_with("src_a_rs_")),
+        "bound to the Foo of another scope"
+    );
+    // A struct at file level still binds to the type its own scope declares.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\n"),
+        (
+            "src/a.rs",
+            format!(
+                "{FOO_GO}pub struct G {{\n    f: Foo,\n}}\n\
+                 impl G {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n"
+            )
+            .as_str(),
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target == "src_a_rs_foo_go"),
+        "own-scope type lost"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_nothing_when_the_type_name_is_declared_twice() {
+    let bar = "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n";
+    let no_a_foo = |ext: &Extraction, who: &str| {
+        assert!(
+            !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+                && e.source.ends_with(who)
+                && e.target.starts_with("src_a_rs_foo")),
+            "{who} bound to a Foo of a.rs"
+        );
+    };
+    // a9: a file-level alias and a `Foo` of an inline module.
+    let a9 = format!(
+        "pub type Foo = crate::b::Bar;\npub struct G {{\n    f: Foo,\n}}\n\
+         impl G {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n\
+         pub mod tests {{\n{FOO_GO}}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", bar),
+        ("src/a.rs", a9.as_str()),
+    ]);
+    no_a_foo(&ext, "g_run");
+    // a7: a file-level `Foo` and an alias of an inline module.
+    let a7 = format!(
+        "{FOO_GO}pub mod inner {{\n    pub type Foo = crate::b::Bar;\n    pub struct H {{\n        f: Foo,\n    }}\n\
+         impl H {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+    );
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/b.rs", bar),
+        ("src/a.rs", a7.as_str()),
+    ]);
+    no_a_foo(&ext, "h_run");
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_nothing_through_a_type_alias() {
+    // The alias target is not resolved: `Foo` is `Bar`, not a type named `Foo`.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        (
+            "src/b.rs",
+            "pub struct Bar;\nimpl Bar {\n    pub fn go(&self) {}\n}\n",
+        ),
+        (
+            "src/a.rs",
+            "pub type Foo = crate::b::Bar;\npub struct G {\n    f: Foo,\n}\n\
+             impl G {\n    pub fn run(&self) { self.f.go(); }\n}\n",
+        ),
+    ]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("g_run")
+            && e.target.contains("foo")),
+        "bound through a type alias"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_only_for_an_impl_of_a_struct_of_its_own_scope() {
+    // x25, x22, x21, x24: the impl names a type that is not the struct of this file's table.
+    let bw = format!("{BAR_GO}pub struct W {{\n    pub f: Bar,\n}}\n");
+    let run_w = "impl W {\n        pub fn run(&self) { self.f.go(); }\n    }\n";
+    let head = format!("{FOO_GO}pub struct W {{\n    pub f: Foo,\n}}\n");
+    let cases = [
+        // x25: an imported name.
+        format!("{head}pub mod inner {{\n    use crate::b::W;\n    {run_w}}}\n"),
+        // x22: a scoped path.
+        format!(
+            "{head}pub mod inner {{\n    impl crate::b::W {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+        // x21: an alias.
+        format!(
+            "{FOO_GO}pub struct G {{\n    pub f: Foo,\n}}\npub mod inner {{\n    pub type G = crate::b::W;\n    \
+             impl G {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+        // x24: the struct of the inner scope comes from a macro.
+        format!(
+            "{FOO_GO}pub struct G {{\n    pub f: Foo,\n}}\nmacro_rules! mk {{ () => {{ pub struct G {{ f: crate::b::Bar }} }} }}\n\
+             pub mod inner {{\n    mk!();\n    impl G {{\n        pub fn run(&self) {{ self.f.go(); }}\n    }}\n}}\n"
+        ),
+    ];
+    for (i, a) in cases.iter().enumerate() {
+        let ext = run(&[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/b.rs", bw.as_str()),
+            ("src/a.rs", a.as_str()),
+        ]);
+        assert!(
+            !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+                && e.source.ends_with("_run")
+                && e.target.starts_with("src_a_rs_foo")),
+            "case {i}: bound to the Foo of a.rs"
+        );
+    }
+    // The impl of a struct of its own scope still binds.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod a;\n"),
+        (
+            "src/a.rs",
+            format!("{head}impl W {{\n    pub fn run(&self) {{ self.f.go(); }}\n}}\n").as_str(),
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.target == "src_a_rs_foo_go"),
+        "own-scope impl lost"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_binds_nothing_through_a_type_parameter_of_the_impl() {
+    // g1: `W` of the impl is a type parameter, not the struct `W` of the file.
+    let a = format!(
+        "{FOO_GO}pub struct W {{\n    pub f: Foo,\n}}\npub trait Tr {{\n    fn run(&self);\n}}\n\
+         impl<W: Tr> Tr for W {{\n    fn run(&self) {{ self.f.go(); }}\n}}\n"
+    );
+    let ext = run(&[("src/lib.rs", "pub mod a;\n"), ("src/a.rs", a.as_str())]);
+    assert!(
+        !ext.edges.iter().any(|e| e.relation.as_str() == "calls"
+            && e.source.ends_with("_run")
+            && e.target.starts_with("src_a_rs_foo")),
+        "bound through a type parameter"
+    );
+}
+
+#[test]
+fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
+    // hA: `src/bin/tool.rs` is its own crate root; `crate::helpers` is not `src/helpers.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod helpers;\n"),
+        ("src/helpers.rs", FOO_GO),
+        ("src/bin/helpers.rs", FOO_GO),
+        (
+            "src/bin/tool.rs",
+            "mod helpers;\nuse crate::helpers::Foo;\nstruct T {\n    f: Foo,\n}\n\
+             impl T {\n    fn run(&self) { self.f.go(); }\n}\nfn main() {}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "T.run()");
+}
+
+#[test]
+fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_nothing() {
+    // hI4: inside `mod tests` of a/mod.rs, `super::b` is `crate::a::b`, not `src/b.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/a/b.rs", FOO_GO),
+        (
+            "src/a/mod.rs",
+            "mod b;\n#[cfg(test)]\nmod tests {\n    use super::b::Foo;\n    struct Fx {\n        f: Foo,\n    }\n\
+             impl Fx {\n        fn run(&self) { self.f.go(); }\n    }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "Fx.run()");
+    // hI2: the same in an inline module of a plain file, with a decoy `src/b.rs`.
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod h1;\n"),
+        ("src/b.rs", FOO_GO),
+        ("src/h1/b.rs", FOO_GO),
+        (
+            "src/h1.rs",
+            "mod b;\npub mod inner {\n    use super::b::Foo;\n    pub struct H {\n        f: Foo,\n    }\n\
+             impl H {\n        pub fn run(&self) { self.f.go(); }\n    }\n}\n",
+        ),
+    ]);
+    assert_no_foo_go(&ext, "H.run()");
+}
+
+#[test]
+fn test_rust_bare_call_of_an_item_imported_from_another_crate_binds_nothing() {
+    // The caller imports `rel` from the crate `b`; `crates/a` has a free `rel` and a method `rel`.
+    let ext = run(&[
+        (
+            "crates/a/src/lib.rs",
+            "pub mod m;\npub mod n;\npub mod s;\n",
+        ),
+        ("crates/a/src/m.rs", "pub fn rel(x: u8) -> u8 { x }\n"),
+        (
+            "crates/a/src/s.rs",
+            "pub struct S;\nimpl S {\n    pub fn rel(&self) -> u8 { 0 }\n}\n",
+        ),
+        (
+            "crates/a/src/n.rs",
+            "use b::path::rel;\npub fn caller() -> u8 { rel(1) }\n",
+        ),
+        ("crates/b/src/lib.rs", "pub mod path;\n"),
+        (
+            "crates/b/src/path.rs",
+            "pub fn rel(x: u8) -> u8 { x + 1 }\n",
+        ),
+    ]);
+    assert!(
+        ext.edges
+            .iter()
+            .all(|e| e.relation.as_str() != "calls" || !e.target.starts_with("crates_a_")),
+        "caller() bound to an item of crates/a"
+    );
+}
+
+#[test]
+fn test_rust_guard_attribute_and_lifetime_are_not_bindings() {
+    let ext = run(&[
+        ("src/parse.rs", "pub fn parse(v: u8) -> bool { v > 0 }\n"),
+        (
+            "src/tr.rs",
+            "pub trait Parser { fn parse(&self) -> bool { true } }\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod parse; pub mod tr; use crate::parse::parse;\n\
+             fn check(_f: fn(u8) -> bool) -> bool { true }\n\
+             fn guard(x: Option<u8>) { match x { Some(_) if check(parse) => { parse(1); } _ => {} } }\n\
+             fn attr(#[cfg_attr(parse, allow(unused))] x: u8) { let _ = x; parse(1); }\n\
+             struct W;\n\
+             impl<'parse> W { fn selflife(&'parse self) { parse(1); } }\n\
+             fn tsp(x: Option<u8>) { match x { parse(_) => { parse(1); } _ => {} } }\n\
+             fn forit(v: Vec<u8>) { for parse in parse(1).then(|| v) { let _ = parse; } }\n\
+             fn plain() { parse(1); }\n",
+        ),
+    ]);
+    for caller in [
+        "guard()",
+        "attr()",
+        "W.selflife()",
+        "tsp()",
+        "forit()",
+        "plain()",
+    ] {
+        assert!(has_edge(&ext, caller, "calls", "parse()"), "{caller}");
+    }
+}
+
+#[test]
+fn test_rust_use_keeps_the_edge_when_its_path_does_not_name_the_file_of_the_target() {
+    let ext = run(&[
+        // (a) a re-export
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/prelude.rs", "pub use crate::util::helper;\n"),
+        (
+            "src/user.rs",
+            "use crate::prelude::helper;\npub fn via_reexport() { helper() }\n",
+        ),
+        // (b) a `#[path]` module
+        (
+            "src/cargo.rs",
+            "#[cfg(test)]\n#[path = \"tests/cargo.rs\"]\nmod cargo_tests;\n\
+             #[cfg(test)]\n#[path = \"tests/cargo_rename.rs\"]\nmod cargo_rename_tests;\n",
+        ),
+        ("src/tests/cargo.rs", "pub(super) fn write_manifest() {}\n"),
+        (
+            "src/tests/cargo_rename.rs",
+            "use super::cargo_tests::write_manifest;\n#[test]\nfn via_path_attr() { write_manifest() }\n",
+        ),
+        // (c) a glob import with two namesakes
+        ("src/lib.rs", "mod i;\nmod j;\nmod k;\n"),
+        ("src/i.rs", "pub fn glob_h() {}\n"),
+        ("src/j.rs", "pub fn glob_h() {}\n"),
+        (
+            "src/k.rs",
+            "use crate::j::*;\npub fn c_glob() { glob_h() }\n",
+        ),
+    ]);
+    let to = |from: &str, file: &str| {
+        let id = node_id(&ext, from).to_string();
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+    };
+    assert!(to("via_reexport()", "src_util_rs_"), "re-export");
+    assert!(to("via_path_attr()", "src_tests_cargo_rs_"), "#[path]");
+    assert!(to("c_glob()", "src_j_rs_"), "glob");
+}
+
+#[test]
+fn test_rust_use_in_an_inline_module_or_a_function_applies_to_its_own_scope_only() {
+    let ext = run(&[
+        (
+            "src/e.rs",
+            "pub fn leak() {}\npub fn c_leak() { leak() }\n\
+             #[cfg(test)]\nmod tests {\n    use crate::f::leak;\n    fn t_leak() { leak() }\n}\n",
+        ),
+        ("src/f.rs", "pub fn leak() {}\n"),
+        (
+            "src/g.rs",
+            "pub fn w() {}\npub fn c_w1() { use crate::h::w; w() }\npub fn c_w2() { w() }\n",
+        ),
+        ("src/h.rs", "pub fn w() {}\n"),
+    ]);
+    let to = |from: &str, file: &str| {
+        let id = node_id(&ext, from).to_string();
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+    };
+    assert!(to("c_leak()", "src_e_rs_"), "c_leak");
+    assert!(!to("c_leak()", "src_f_rs_"), "c_leak leaked");
+    assert!(to("c_w2()", "src_g_rs_"), "c_w2");
+    assert!(!to("c_w2()", "src_h_rs_"), "c_w2 leaked");
+}
+
+fn calls_to(ext: &Extraction, from: &str, file: &str) -> bool {
+    let id = node_id(ext, from).to_string();
+    ext.edges
+        .iter()
+        .any(|e| e.relation.as_str() == "calls" && e.source == id && e.target.starts_with(file))
+}
+
+#[test]
+fn test_rust_use_narrows_only_to_the_file_its_path_names() {
+    // (a) a re-export in the named file, and a namesake in another crate
+    let ext = run(&[
+        ("crates/a/src/lib.rs", "mod util;\nmod user;\nmod imp;\n"),
+        ("crates/a/src/util.rs", "pub use crate::imp::helper;\n"),
+        ("crates/a/src/imp.rs", "pub fn helper() {}\n"),
+        (
+            "crates/a/src/user.rs",
+            "use crate::util::helper;\npub fn c_cross() { helper() }\n",
+        ),
+        ("crates/b/src/lib.rs", "pub mod util;\n"),
+        ("crates/b/src/util.rs", "pub fn helper() {}\n"),
+    ]);
+    assert!(calls_to(&ext, "c_cross()", "crates_a_src_imp_rs_"), "(a)");
+    assert!(!calls_to(&ext, "c_cross()", "crates_b_"), "(a) other crate");
+    // (b) a re-export, and a namesake under the directory of the named module
+    let ext = run(&[
+        ("src/lib.rs", "mod util;\nmod user;\nmod a;\n"),
+        ("src/util.rs", "mod inner2;\npub use crate::a::helper;\n"),
+        ("src/util/inner2.rs", "pub fn helper() {}\n"),
+        ("src/a.rs", "pub fn helper() {}\n"),
+        (
+            "src/user.rs",
+            "use crate::util::helper;\npub fn c_reexp() { helper() }\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c_reexp()", "src_a_rs_"), "(b)");
+    // (c) an inline module, and a file module of the same name
+    let ext = run(&[
+        ("src/lib.rs", "mod selfm;\nmod m;\n"),
+        (
+            "src/selfm.rs",
+            "mod m {\n    pub fn leak2() {}\n}\nuse self::m::leak2;\npub fn c_selfm() { leak2() }\n",
+        ),
+        ("src/m.rs", "pub fn leak2() {}\n"),
+    ]);
+    assert!(calls_to(&ext, "c_selfm()", "src_selfm_rs_"), "(c)");
+}
+
+#[test]
+fn test_rust_use_does_not_apply_inside_an_inline_module() {
+    let ext = run(&[
+        ("src/lib.rs", "mod f;\nmod p;\nmod q;\n"),
+        ("src/f.rs", "pub fn leak() {}\n"),
+        (
+            "src/p.rs",
+            "use crate::f::leak;\nmod inner {\n    pub fn leak() {}\n    pub fn t_inner() { leak() }\n}\n",
+        ),
+        (
+            "src/q.rs",
+            "use crate::f::leak;\npub fn top_q() { leak() }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn leak() {}\n    fn t_glob() { leak() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "t_inner()", "src_p_rs_"), "t_inner");
+    assert!(!calls_to(&ext, "t_inner()", "src_f_rs_"), "t_inner leaked");
+    assert!(calls_to(&ext, "t_glob()", "src_q_rs_"), "t_glob");
+    assert!(!calls_to(&ext, "t_glob()", "src_f_rs_"), "t_glob leaked");
+    assert!(calls_to(&ext, "top_q()", "src_f_rs_"), "top_q");
+}
+
+#[test]
+fn test_rust_bare_call_never_binds_to_a_trait_method() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod util;\nmod prelude;\nmod user;\nmod tr;\nmod al;\nmod nomod;\n",
+        ),
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/prelude.rs", "pub use crate::util::helper;\n"),
+        (
+            "src/tr.rs",
+            "pub trait T {\n    fn helper(&self);\n    fn hh(&self);\n}\npub trait D {\n    fn deep(&self);\n}\n\
+             pub trait Exec {\n    fn spawn(&self);\n    fn max(&self) -> u8;\n}\n",
+        ),
+        (
+            "src/user.rs",
+            "use crate::prelude::helper;\nuse crate::nomod::deep;\nuse std::thread::spawn;\nuse std::cmp::max;\n\
+             pub fn x1_re() { helper() }\n\
+             pub fn x6_glob_re() { deep() }\n\
+             pub fn x7_std() { spawn(|| {}); let _ = max(1, 2); }\n",
+        ),
+        ("src/nomod.rs", "mod inner;\npub use inner::*;\n"),
+        ("src/nomod/inner.rs", "pub fn deep() {}\n"),
+        (
+            "src/al.rs",
+            "use crate::util::helper as hh;\npub fn x4_alias() { hh() }\n",
+        ),
+        ("crates/other/src/lib.rs", "pub fn run() {}\n"),
+        (
+            "crates/app/src/lib.rs",
+            "mod u;\npub trait R {\n    fn run(&self);\n}\n",
+        ),
+        (
+            "crates/app/src/u.rs",
+            "use other::run;\npub fn x2_ext() { run() }\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "x1_re()", "src_util_rs_"), "x1_re");
+    assert!(
+        calls_to(&ext, "x2_ext()", "crates_other_src_lib_rs_"),
+        "x2_ext"
+    );
+    assert!(
+        calls_to(&ext, "x6_glob_re()", "src_nomod_inner_rs_"),
+        "x6_glob_re"
+    );
+    assert_eq!(out_calls(&ext, "x7_std()"), 0, "x7_std");
+    assert_eq!(out_calls(&ext, "x4_alias()"), 0, "x4_alias");
+}
+
+#[test]
+fn test_rust_bare_call_binds_to_no_free_function_the_caller_cannot_name() {
+    let ext = run(&[
+        ("src/lib.rs", "mod rt;\nmod user;\nmod nest;\nmod g;\n"),
+        (
+            "src/rt.rs",
+            "pub struct Rt;\nimpl Rt {\n    pub fn block_on(&self) {}\n    pub fn run(&self) {}\n    pub fn spawn(&self) {}\n}\n\
+             pub(crate) fn block_on() {}\npub(crate) fn run() {}\nfn spawn() {}\n",
+        ),
+        (
+            "src/user.rs",
+            "mod loom_tests {\n    use loom::future::block_on;\n    fn t_inner_use() { block_on() }\n}\n\
+             use std::thread::spawn;\n\
+             mod group_a {\n    use super::*;\n    fn t_super_glob() { spawn(|| {}); }\n}\n",
+        ),
+        (
+            "src/nest.rs",
+            "pub fn t_nested() {\n    fn run() {}\n    run();\n}\n",
+        ),
+        (
+            "src/g.rs",
+            "use loom::future::*;\npub fn t_glob_ext() { block_on() }\n",
+        ),
+    ]);
+    for caller in ["t_inner_use()", "t_super_glob()", "t_glob_ext()"] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+    assert!(!calls_to(&ext, "t_nested()", "src_rt_rs_"), "t_nested");
+}
+
+#[test]
+fn test_rust_use_in_a_function_or_inline_module_keeps_the_candidates_of_main() {
+    let ext = run(&[
+        ("src/lib.rs", "mod g;\nmod h;\nmod sp;\nmod rtx;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/g.rs",
+            "pub struct K;\nimpl K {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn c_body_use() { use crate::h::w; w() }\n\
+             mod inner {\n    use crate::h::w;\n    pub fn c_mod_use() { w() }\n}\n",
+        ),
+        (
+            "src/sp.rs",
+            "pub struct Pool;\nimpl Pool {\n    pub fn spawn(&self) {}\n}\nfn spawn() {}\n\
+             mod group_a {\n    use std::thread::spawn;\n    fn c_std_in_mod() { spawn(|| {}); }\n}\n",
+        ),
+        (
+            "src/rtx.rs",
+            "pub struct Rt;\nimpl Rt {\n    pub fn block_on(&self) {}\n}\npub fn block_on() {}\n\
+             mod loom_tests {\n    use loom::future::block_on;\n    fn t_loom_own() { block_on() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c_body_use()", "src_h_rs_"), "c_body_use");
+    assert!(calls_to(&ext, "c_mod_use()", "src_h_rs_"), "c_mod_use");
+    assert_eq!(out_calls(&ext, "c_std_in_mod()"), 0, "c_std_in_mod");
+    assert_eq!(out_calls(&ext, "t_loom_own()"), 0, "t_loom_own");
+}
+
+#[test]
+fn test_rust_nested_fn_is_a_local_binding_of_its_block() {
+    let ext = run(&[(
+        "src/n.rs",
+        "pub fn tick() {}\npub struct S;\nimpl S {\n    fn tick(&self) {}\n}\n\
+         pub fn n_shadow_after() { fn tick() {} tick(); }\n\
+         pub fn n_shadow_before() { tick(); fn tick() {} }\n\
+         pub fn n_closure() { let c = || { fn tick() {} tick() }; c(); }\n\
+         pub fn n_inner_blk() { { fn tick() {} tick(); } tick(); }\n",
+    )]);
+    for caller in ["n_shadow_after()", "n_shadow_before()", "n_closure()"] {
+        assert_eq!(out_calls(&ext, caller), 0, "{caller}");
+    }
+    assert!(calls_to(&ext, "n_inner_blk()", "src_n_rs_"), "n_inner_blk");
+}
+
+#[test]
+fn test_rust_glob_use_in_a_block_or_inline_module_keeps_the_candidates_of_main() {
+    let ext = run(&[
+        ("src/lib.rs", "mod a1;\nmod d;\nmod h;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/a1.rs",
+            "pub struct K1;\nimpl K1 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn a_body_glob() { use crate::h::*; w() }\n\
+             mod m4 {\n    use crate::h::*;\n    pub fn a_mod_glob() { w() }\n}\n",
+        ),
+        (
+            "src/d.rs",
+            "pub struct K2;\nimpl K2 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             mod tests {\n    use super::*;\n    fn d_super_glob() { w() }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "a_body_glob()", "src_h_rs_"), "a_body_glob");
+    assert!(calls_to(&ext, "a_mod_glob()", "src_h_rs_"), "a_mod_glob");
+    assert!(
+        calls_to(&ext, "d_super_glob()", "src_d_rs_"),
+        "d_super_glob"
+    );
+    // Globs in a braced list: `h::*` after the prefix `crate`, and `*` after `crate::h`.
+    let ext = run(&[
+        ("src/lib.rs", "mod b;\nmod h;\nmod sp;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        ("src/sp.rs", "pub fn spawn() {}\n"),
+        (
+            "src/b.rs",
+            "pub struct K;\nimpl K {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn b5() { use crate::{h::*, sp}; let _ = sp::spawn; w() }\n\
+             pub mod m8 {\n    use crate::h::{self, *};\n    pub fn b6() { let _ = h::w; w() }\n}\n\
+             pub fn b7() { use crate::h::*; w() }\n",
+        ),
+    ]);
+    for caller in ["b5()", "b6()", "b7()"] {
+        assert!(calls_to(&ext, caller, "src_h_rs_"), "{caller}");
+    }
+    // `self::*` lands on the file module; `super::*` in a function body, or too many `super`s in
+    // nested inline modules, land above it.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod c;\npub mod h;\npub use h::w;\n"),
+        ("src/h.rs", "pub fn w() {}\n"),
+        (
+            "src/c.rs",
+            "pub struct K3;\nimpl K3 {\n    pub fn w(&self) {}\n}\npub fn w() {}\n\
+             pub fn c10() { use self::*; w() }\n\
+             pub fn c11() { use super::*; w() }\n\
+             pub mod m12 {\n    pub mod n {\n        use super::super::super::*;\n        pub fn c12() { w() }\n    }\n}\n",
+        ),
+    ]);
+    assert!(calls_to(&ext, "c10()", "src_c_rs_"), "c10");
+    assert!(!calls_to(&ext, "c11()", "src_c_rs_"), "c11");
+    assert!(!calls_to(&ext, "c12()", "src_c_rs_"), "c12");
+}
+
+// ---- graphify-rs-0gc.5, 0gc.26 (D-125): Rust `use` paths and module paths, by crate and module ----
+
+/// The `source_file` of each node labelled `tgt` that a `rel` edge from a node labelled `src`
+/// reaches; "" for a stub.
+fn reached_files(ext: &Extraction, src: &str, rel: &str, tgt: &str) -> BTreeSet<String> {
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == rel)
+        .filter_map(|e| {
+            let s = by_id.get(e.source.as_str())?;
+            let t = by_id.get(e.target.as_str())?;
+            (s.label == src && t.label == tgt).then(|| t.source_file.clone())
+        })
+        .collect()
+}
+
+fn files(of: &[&str]) -> BTreeSet<String> {
+    of.iter().map(|f| (*f).to_string()).collect()
+}
+
+#[test]
+fn test_use_of_an_outside_crate_binds_no_type_of_the_corpus_d125() {
+    // d96/rs: `serde_json` is a dependency stub of `a`, not a package of the corpus.
+    let ext = run_crates(
+        &[
+            (
+                "a/src/lib.rs",
+                "use serde_json::Value;\npub fn f(v: Value) {\n    let _ = v;\n}\n",
+            ),
+            ("b/src/lib.rs", "pub struct Value;\n"),
+        ],
+        &[("a", "a", &["serde_json"]), ("b", "b", &[])],
+    );
+    assert!(edges_between(&ext, "a", "b").is_empty());
+    assert!(has_edge(&ext, "f()", "references", "Value"));
+}
+
+#[test]
+fn test_crate_use_stays_inside_its_own_crate_d125() {
+    let a = ("a/src/lib.rs", "pub struct Value;\n");
+    let lib = (
+        "b/src/lib.rs",
+        "mod model;\nuse crate::model::Value;\npub fn get(v: &Value) {\n    let _ = v;\n}\n",
+    );
+    let pkgs: &[(&str, &str, &[&str])] = &[("a", "a", &[]), ("b", "b", &[])];
+    // b has no `Value`: the one of a is not what `crate::model::Value` names.
+    let ext = run_crates(&[a, lib, ("b/src/model.rs", "pub struct Other;\n")], pkgs);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+    // b has one: it binds, and not a's.
+    let ext = run_crates(&[a, lib, ("b/src/model.rs", "pub struct Value;\n")], pkgs);
+    assert_eq!(
+        reached_files(&ext, "get()", "references", "Value"),
+        files(&["b/src/model.rs"])
+    );
+}
+
+#[test]
+fn test_use_of_a_corpus_crate_binds_in_that_crate_only_d125() {
+    // The package `osiris-types` is the crate `osiris_types`; `server` has a namesake.
+    let srcs = [
+        ("osiris-types/src/lib.rs", "pub struct Config;\n"),
+        ("server/src/lib.rs", "pub struct Config;\n"),
+        (
+            "plugin/src/lib.rs",
+            "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+        ),
+    ];
+    let ext = run_crates(
+        &srcs,
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "Config"),
+        files(&["osiris-types/src/lib.rs"])
+    );
+    // The crate holds no `Config`: the one of `server` is not it.
+    let ext = run_crates(
+        &[
+            ("osiris-types/src/lib.rs", "pub struct Other;\n"),
+            srcs[1],
+            srcs[2],
+        ],
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert!(edges_between(&ext, "plugin", "server").is_empty());
+}
+
+#[test]
+fn test_use_of_a_crate_that_reexports_reaches_the_defining_crate_d125() {
+    let ext = run_crates(
+        &[
+            ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+            ("api/src/lib.rs", "pub use corelib::FromRequestParts;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+            ),
+        ],
+        &[
+            ("corelib", "corelib", &[]),
+            ("api", "api", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "FromRequestParts"),
+        files(&["corelib/src/lib.rs"])
+    );
+}
+
+#[test]
+fn test_use_of_a_module_item_imports_from_its_declaration_d125() {
+    // a93/rsuse: `pub use item::Thing` with `mod item;`.
+    let ext = run_crates(
+        &[
+            (
+                "src/lib.rs",
+                "mod item;\npub use item::Thing;\nuse serde::Serialize;\npub fn g(t: Thing) -> Thing {\n    t\n}\n",
+            ),
+            (
+                "src/item.rs",
+                "pub struct Thing;\nimpl Thing {\n    pub fn new() -> Thing {\n        Thing\n    }\n}\n",
+            ),
+        ],
+        &[("", "x", &["serde"])],
+    );
+    assert_eq!(
+        reached_files(&ext, "lib.rs", "imports_from", "Thing"),
+        files(&["src/item.rs"])
+    );
+    assert_eq!(
+        reached_files(&ext, "g()", "references", "Thing"),
+        files(&["src/item.rs"])
+    );
+    // The module is no external concept.
+    assert!(!label_set(&ext).contains("item"));
+}
+
+#[test]
+fn test_use_of_a_sibling_module_keeps_its_edge_d125() {
+    // v96adv/rsmod
+    let ext = run_crates(
+        &[
+            (
+                "src/lib.rs",
+                "mod item;\nuse item::Thing;\npub fn f(t: Thing) {\n    let _ = t;\n}\n",
+            ),
+            ("src/item.rs", "pub struct Thing;\n"),
+        ],
+        &[("", "c", &[])],
+    );
+    assert!(has_edge(&ext, "lib.rs", "imports_from", "item.rs"));
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "Thing"),
+        files(&["src/item.rs"])
+    );
+    assert!(!label_set(&ext).contains("item"));
+}
+
+#[test]
+fn test_grouped_use_imports_each_name_and_no_outside_name_d125() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod util;\nmod other;\nuse crate::util::{parse, render};\nuse std::fs::File;\nuse std::{process::Command};\n",
+        ),
+        ("src/util.rs", "pub fn parse() {}\npub fn render() {}\n"),
+        ("src/other.rs", "pub struct File;\npub struct Command;\n"),
+    ]);
+    for name in ["parse()", "render()"] {
+        assert_eq!(
+            reached_files(&ext, "lib.rs", "imports_from", name),
+            files(&["src/util.rs"]),
+            "{name}"
+        );
+    }
+    for name in ["File", "Command"] {
+        assert!(
+            reached_files(&ext, "lib.rs", "imports_from", name).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn test_crate_path_calls_bind_in_the_crate_of_the_caller_d125() {
+    // d99/rsw2: both crates have `util::tool`.
+    let ext = run_crates(
+        &[
+            ("ca/src/lib.rs", "mod a;\nmod util;\nmod deep;\n"),
+            (
+                "ca/src/a.rs",
+                "pub fn run() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("ca/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+            (
+                "ca/src/deep/mod.rs",
+                "pub fn d() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("cb/src/lib.rs", "mod util;\nmod x;\n"),
+            ("cb/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+            (
+                "cb/src/x/mod.rs",
+                "pub fn other() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+        ],
+        &[("ca", "ca", &[]), ("cb", "cb", &[])],
+    );
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    assert_eq!(
+        conf("ca/src/a.rs:run()", "ca/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert_eq!(
+        conf("ca/src/deep/mod.rs:d()", "ca/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert_eq!(
+        conf("cb/src/x/mod.rs:other()", "cb/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert!(conf("ca/src/a.rs:run()", "cb/src/util.rs:tool()").is_empty());
+    assert!(conf("cb/src/x/mod.rs:other()", "ca/src/util.rs:tool()").is_empty());
+}
+
+#[test]
+fn test_crate_path_call_without_the_module_in_its_crate_binds_nothing_d125() {
+    // d99/rsw: only `cb` has `util`.
+    let ext = run_crates(
+        &[
+            ("ca/src/lib.rs", "mod a;\n"),
+            (
+                "ca/src/a.rs",
+                "pub fn run() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("cb/src/lib.rs", "mod util;\n"),
+            ("cb/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+        ],
+        &[("ca", "ca", &[]), ("cb", "cb", &[])],
+    );
+    assert!(call_conf(&ext, "ca/src/a.rs:run()", "cb/src/util.rs:tool()").is_empty());
+}
+
+#[test]
+fn test_module_qualified_calls_by_path_survivors_d125() {
+    // d99/rsq: `a.rs` has a private `helper` of its own.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod util;\n"),
+        (
+            "src/a.rs",
+            "fn helper() -> i32 {\n    0\n}\npub fn run() -> i32 {\n    crate::b::helper() + crate::util::tool() + crate::b::m::f()\n}\n",
+        ),
+        ("src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+        (
+            "src/b/mod.rs",
+            "pub mod m;\npub fn helper() -> i32 {\n    2\n}\n",
+        ),
+        (
+            "src/b/m.rs",
+            "pub fn f() -> i32 {\n    super::helper()\n}\npub fn g() -> i32 {\n    crate::util::tool()\n}\n",
+        ),
+    ]);
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    for (s, t) in [
+        ("src/a.rs:run()", "src/b/mod.rs:helper()"),
+        ("src/a.rs:run()", "src/util.rs:tool()"),
+        ("src/a.rs:run()", "src/b/m.rs:f()"),
+        ("src/b/m.rs:g()", "src/util.rs:tool()"),
+    ] {
+        assert_eq!(conf(s, t), ["EXTRACTED"], "{s} -> {t}");
+    }
+    assert!(conf("src/a.rs:run()", "src/a.rs:helper()").is_empty());
+}
+
+#[test]
+fn test_module_path_call_into_an_inline_module_binds_in_the_file_d125() {
+    // v99adv/rsinl: `other.rs` has a `helper` and a `deep` of its own.
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod other;\nmod b {\n    pub fn helper() -> i32 {\n        2\n    }\n    pub mod c {\n        pub fn deep() -> i32 {\n            3\n        }\n    }\n}\npub fn run() -> i32 {\n    crate::b::helper() + b::c::deep() + self::b::helper()\n}\n",
+        ),
+        (
+            "src/other.rs",
+            "pub fn helper() -> i32 {\n    9\n}\npub fn deep() -> i32 {\n    9\n}\n",
+        ),
+    ]);
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    for t in ["src/lib.rs:helper()", "src/lib.rs:deep()"] {
+        assert_eq!(conf("src/lib.rs:run()", t), ["EXTRACTED"], "{t}");
+    }
+    for t in ["src/other.rs:helper()", "src/other.rs:deep()"] {
+        assert!(conf("src/lib.rs:run()", t).is_empty(), "{t}");
+    }
+}
+
+<<<<<<< HEAD
+/// The `implements` / `inherits` / `references` edges of one file, as (source, relation, target).
+fn trait_edges(src: &str) -> BTreeSet<(String, String, String)> {
+    let ext = run(&[("lib.rs", src)]);
+    let mut out = BTreeSet::new();
+    for r in ["implements", "inherits", "references"] {
+        for (s, t) in pairs(&ext, r) {
+            out.insert((s, r.to_string(), t));
+        }
+    }
+    out
+}
+
+fn edge_set(v: &[(&str, &str, &str)]) -> BTreeSet<(String, String, String)> {
+    v.iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect()
+}
+
+const TEMPS: &str = "pub struct Celsius(pub f64);\npub struct Fahrenheit(pub f64);\n";
+const JOBS: &str = "pub struct Job;\npub struct Report;\n";
+
+#[test]
+fn test_rust_prelude_trait_argument_is_not_implemented_d141() {
+    // Upstream #5332: `impl From<Celsius> for Fahrenheit` made `Fahrenheit implements Celsius`.
+    let got = trait_edges(&format!(
+        "{TEMPS}impl From<Celsius> for Fahrenheit {{\n    fn from(c: Celsius) -> Self {{\n        Fahrenheit(c.0)\n    }}\n}}\n"
+    ));
+    assert!(!got.iter().any(|e| e.1 == "implements"), "{got:?}");
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "references", "Celsius")])
+                .into_iter()
+                .next()
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn test_rust_prelude_supertrait_argument_is_not_inherited_d141() {
+    let got = trait_edges(&format!("{TEMPS}pub trait Reading: Into<Celsius> {{}}\n"));
+    assert!(!got.iter().any(|e| e.1 == "inherits"), "{got:?}");
+}
+
+#[test]
+fn test_rust_fn_sugar_supertrait_is_not_inherited_d141() {
+    for sup in ["Fn(Job) -> Report", "for<'a> Fn(&'a Job) -> Report"] {
+        let got = trait_edges(&format!("{JOBS}pub trait Handler: {sup} {{}}\n"));
+        assert!(!got.iter().any(|e| e.1 == "inherits"), "{sup}: {got:?}");
+    }
+}
+
+#[test]
+fn test_rust_user_trait_argument_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait Convert<T> {{}}\nimpl Convert<Celsius> for Fahrenheit {{}}\npub trait Reading: Convert<Celsius> {{}}\npub trait Borrowed: for<'a> Convert<&'a Celsius> {{}}\n"
+    ));
+    for e in [
+        ("Fahrenheit", "implements", "Convert"),
+        ("Reading", "inherits", "Convert"),
+        ("Borrowed", "inherits", "Convert"),
+        ("Borrowed", "references", "Celsius"),
+    ] {
+        assert!(
+            got.contains(&edge_set(&[e]).into_iter().next().unwrap()),
+            "{e:?} {got:?}"
+        );
+    }
+    assert!(
+        !got.iter().any(|e| e.2 == "Celsius" && e.1 != "references"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_local_prelude_name_trait_keeps_trait_edge_d141() {
+    let got = trait_edges(&format!(
+        "{TEMPS}pub trait From<T> {{}}\nimpl From<Celsius> for Fahrenheit {{}}\n"
+    ));
+    assert!(
+        got.contains(
+            &edge_set(&[("Fahrenheit", "implements", "From")])
+                .into_iter()
+                .next()
+                .unwrap()
+        ),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn test_rust_generic_type_parameter_is_not_a_reference_d141() {
+    // Upstream #5680: `T` is a parameter, but a real type of the same name outside it resolves.
+    let got = trait_edges(
+        "pub trait Tr {}\npub struct Box<T: Tr> {\n    inner: T,\n}\nimpl<T: Tr> Box<T> {\n    pub fn get(&self) -> &T {\n        &self.inner\n    }\n}\n",
+    );
+    assert!(!got.iter().any(|e| e.2 == "T"), "{got:?}");
+}
+
+#[test]
+fn test_rust_qualified_path_matching_a_type_parameter_is_kept_d141() {
+    // Upstream #5680: `tree::Node` cannot name a parameter, even beside `<Node>`.
+    let got = trait_edges(
+        "pub mod tree {\n    pub struct Node;\n    pub struct Error;\n}\npub fn convert<Node: Clone>(input: Node, real: tree::Node) -> tree::Node {\n    real\n}\npub struct Wrapper<Error> {\n    inner: Error,\n    cause: tree::Error,\n}\npub enum Msg<Node> {\n    Local(Node),\n    Remote(crate::tree::Node),\n}\n",
+    );
+    for e in [
+        ("convert()", "references", "Node"),
+        ("Wrapper", "references", "Error"),
+        ("Msg", "references", "Node"),
+    ] {
+        assert!(
+            got.contains(&edge_set(&[e]).into_iter().next().unwrap()),
+            "{e:?} {got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_type_parameters_emit_no_references_d141() {
+    // Upstream #5680: blanket impl, const generic, trait and impl scoped parameters.
+    let ext = run(&[
+        (
+            "lib.rs",
+            "pub trait Runtime {}\npub trait Named {\n    fn name(&self) -> String;\n}\npub struct App<R: Runtime> {\n    runtime: R,\n}\nimpl<R: Runtime> App<R> {\n    pub fn runtime(&self) -> &R {\n        &self.runtime\n    }\n}\npub fn spawn<R: Runtime, F: Fn() -> R>(make: F) -> App<R> {\n    App { runtime: make() }\n}\nimpl<T: Clone> Named for T {\n    fn name(&self) -> String {\n        String::new()\n    }\n}\npub fn first<T>(items: Vec<T>) -> Option<T> {\n    items.into_iter().next()\n}\npub struct Wrap<W>(W);\npub enum Either<A, B> {\n    Left(A),\n    Right { value: B },\n}\npub struct Buf<const N: usize> {\n    data: [u8; N],\n}\npub trait Store<K> {\n    fn get(&self, key: K) -> Option<App<K>>;\n}\npub trait Sub<Q>: Store<Q> {}\nimpl<V: Clone> Store<V> for Wrap<V> {\n    fn get(&self, key: V) -> Option<App<V>> {\n        None\n    }\n}\nimpl<C> Wrap<C> {\n    const EMPTY: Option<Wrap<C>> = None;\n}\n",
+        ),
+        (
+            "other.rs",
+            "pub struct R;\npub fn make_r() -> R {\n    R\n}\n",
+        ),
+    ]);
+    let refs = pairs(&ext, "references");
+    let params = ["R", "F", "T", "W", "A", "B", "N", "K", "Q", "V", "C"];
+    let leaked: Vec<_> = refs
+        .iter()
+        .filter(|(s, t)| params.contains(&t.as_str()) && s != "make_r()")
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+    for (s, t) in [
+        ("spawn()", "App"),
+        ("Wrap.get()", "App"),
+        ("Wrap.EMPTY", "Wrap"),
+        ("make_r()", "R"),
+    ] {
+        assert!(
+            refs.contains(&(s.to_string(), t.to_string())),
+            "{s} {t} {refs:?}"
+        );
+    }
+}
+=======
+// graphify-rs-02k (B05): a name with no `use` defaults to the crate of its file, and a binding made
+// by name alone is INFERRED.
+#[test]
+fn test_a_name_with_no_use_binds_in_its_own_crate_only_b05() {
+    let pkgs: &[(&str, &str, &[&str])] = &[("a", "a", &[]), ("b", "b", &[])];
+    let ext = run_crates(
+        &[("a/src/lib.rs", STRUCT_VALUE), ("b/src/lib.rs", USE_VALUE)],
+        pkgs,
+    );
+    assert!(edges_between(&ext, "b", "a").is_empty());
+    assert!(has_edge(&ext, "get()", "references", "Value"));
+    let ext = run_crates(
+        &[
+            ("b/src/model.rs", STRUCT_VALUE),
+            ("b/src/lib.rs", USE_VALUE),
+        ],
+        pkgs,
+    );
+    assert_eq!(
+        confidences(&edges_between(&ext, "b", "b")),
+        BTreeSet::from(["INFERRED"])
+    );
+}
+>>>>>>> c576d0a9 (Rust: default crate and INFERRED confidence for type bindings by name only (graphify-rs-02k, D-125))
