@@ -462,3 +462,45 @@ fn test_extract_skill_uses_markdown() {
         );
     }
 }
+
+// graphify-rs-0gc.49 (B49, D-115): CommonMark ATX headings and fenced code blocks.
+#[test]
+fn test_markdown_atx_headings_and_fences() {
+    let doc = concat!(
+        "# Title\n",
+        "## Setup ##\n",
+        "##\n",
+        "#hashtag\n",
+        "   ### Indented\n",
+        "    #### Code Block\n",
+        "## C#\n",
+        "~~~\n",
+        "```\n",
+        "# Inside\n",
+        "~~~\n",
+        "## After Tilde\n",
+        "````\n",
+        "```\n",
+        "## Still Inside\n",
+        "````\n",
+        "## After Long\n",
+    );
+    let r = extract_markdown("md.md", doc.as_bytes());
+    let labels: Vec<&str> = r
+        .nodes
+        .iter()
+        .filter(|n| n.file_type == "heading")
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Title",
+            "Setup",
+            "Indented",
+            "C#",
+            "After Tilde",
+            "After Long"
+        ]
+    );
+}
