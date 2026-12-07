@@ -709,6 +709,15 @@ impl CppTypes {
         format!("{}{n}", if smart { "~" } else { "" })
     }
 
+    /// D-171: the corpus class a base written `b` names: `b` itself, else its last `::` segment
+    /// (`app::Base` is `Base`).
+    fn base_class<'a>(&self, b: &'a str) -> &'a str {
+        match b.rsplit_once("::") {
+            Some((_, last)) if !self.classes.contains_key(b) => last,
+            _ => b,
+        }
+    }
+
     /// D-171: the class that declares the method `name` called on a `class`: itself, else the one
     /// base, however far up, that does. `None` when no base does, two paths reach one, a base
     /// is not defined in the corpus, or a data member of that name hides it.
@@ -735,7 +744,7 @@ impl CppTypes {
                     .get(c)
                     .into_iter()
                     .flatten()
-                    .map(|b| (b.as_str(), depth + 1)),
+                    .map(|b| (self.base_class(b), depth + 1)),
             );
         }
         match found[..] {

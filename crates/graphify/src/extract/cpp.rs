@@ -402,8 +402,9 @@ impl Cpp {
         }
     }
 
-    /// D-171: `N\tname\ttarget` for each `using name = T;` and `typedef T name;` anywhere (a
-    /// namespace, a class, a function body): `target` is the receiver type of `T` (`~T` through a
+    /// D-171: `N\tname\ttarget` for each `using name = T;` and `typedef T name;` at namespace or
+    /// file scope (not a class member or a function-local one, whose name is not corpus-wide):
+    /// `target` is the receiver type of `T` (`~T` through a
     /// smart pointer), empty when it is not one type (a template alias).
     fn cpp_alias_facts(&mut self, root: Node<'_>, src: &[u8]) {
         let mut facts: Vec<String> = Vec::new();
@@ -411,6 +412,16 @@ impl Cpp {
             let alias = n.kind() == "alias_declaration";
             if !alias && n.kind() != "type_definition" {
                 return true;
+            }
+            let mut up = n.parent();
+            while let Some(p) = up {
+                if matches!(
+                    p.kind(),
+                    "field_declaration_list" | "function_definition" | "compound_statement"
+                ) {
+                    return false;
+                }
+                up = p.parent();
             }
             let templ = n
                 .parent()

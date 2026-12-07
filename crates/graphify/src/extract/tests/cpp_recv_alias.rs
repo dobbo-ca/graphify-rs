@@ -242,3 +242,35 @@ fn undefined_base_does_not_fall_back_to_a_receiver_named_like_a_file() {
     ]);
     assert!(e.is_empty(), "{e:?}");
 }
+
+#[test]
+fn member_and_local_aliases_bind_nothing() {
+    let e = edges(&[
+        (
+            "a.cpp",
+            "struct Node { void Work(); };\nstruct MyList { using iterator = Node*; };\nvoid f(std::vector<int>::iterator it) { it->Work(); }\nvoid g() {\n    using Loc = Node;\n    Loc l;\n    l.Work();\n}\nvoid h(Loc& x) { x.Work(); }\n",
+        ),
+        (
+            "b.cpp",
+            "struct Node { void Work(); };\ntemplate <class T> struct Box { using type = T; };\nvoid k(type& x) { x.Work(); }\n",
+        ),
+    ]);
+    assert!(!has(&e, "f()", "Node.Work()"), "{e:?}");
+    assert!(!has(&e, "h()", "Node.Work()"), "{e:?}");
+    assert!(!has(&e, "k()", "Node.Work()"), "{e:?}");
+}
+
+#[test]
+fn qualified_base_binds_inherited_method() {
+    let e = edges(&[
+        (
+            "types.hpp",
+            "namespace app { struct Base { void Work(); }; }\nstruct Derived : app::Base { };\n",
+        ),
+        (
+            "use.cpp",
+            "#include \"types.hpp\"\nvoid Run(Derived& d) { d.Work(); }\n",
+        ),
+    ]);
+    assert!(has(&e, "Run()", "Base.Work()"), "{e:?}");
+}
