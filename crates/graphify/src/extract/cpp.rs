@@ -701,6 +701,25 @@ impl Cpp {
             None => {
                 let id = self.b.id(&[&name]);
                 self.b.def(&id, &name, &name, line(n));
+                // D-150: a plain class or struct at namespace scope, for `fold_forwards`.
+                let path = self.nsp.join("::");
+                if matches!(n.kind(), "class_specifier" | "struct_specifier")
+                    && !path.contains("@anon")
+                    && n.parent().is_some_and(|p| {
+                        !matches!(p.kind(), "template_declaration" | "type_definition")
+                    })
+                    && !cpp_conditional(n, src)
+                {
+                    let k = if n.child_by_field_name("body").is_some() {
+                        "H"
+                    } else {
+                        "W"
+                    };
+                    self.b
+                        .res
+                        .cpp_types
+                        .push(format!("{k}\t{path}\t{name}\t{id}"));
+                }
                 id
             }
             Some(key) => {
@@ -802,35 +821,57 @@ impl Cpp {
             if matches!(m.kind(), "field_declaration" | "declaration") {
                 self.cpp_method_decls(m, type_id, name, src);
             }
+            // D-150: `template<class T> void Inline() {}` in the body is a method too; its
+            // parameters name no type while it lasts.
+            let tmpl = (m.kind() == "template_declaration")
+                .then(|| {
+                    (0..m.named_child_count())
+                        .filter_map(|j| m.named_child(j))
+                        .find(|c| c.kind() == "function_definition")
+                })
+                .flatten();
+            let outer_params = tmpl.map(|_| {
+                let inner = cpp_template_params(m, &self.t_params, src);
+                std::mem::replace(&mut self.t_params, inner)
+            });
+            let m = tmpl.unwrap_or(m);
             if m.kind() != "function_definition" {
                 continue;
             }
-            let (_, mname) = cpp_declarator_name(m.child_by_field_name("declarator"), src);
-            if mname.is_empty() {
-                continue;
+            self.cpp_member_def(m, type_id, name, src);
+            if let Some(p) = outer_params {
+                self.t_params = p;
             }
-            let mid = self.b.id(&[&self.scope, &mname]);
-            self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-            self.b.res.edges.push(Edge {
-                source: type_id.to_string(),
-                target: mid.clone(),
-                relation: Relation::CONTAINS,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
-            // Register under the bare method name so `x.method()` sites resolve.
-            self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.b.file.clone(),
-                ..Def::default()
-            });
-            self.cpp_signature(&mid, m, src);
-            self.cpp_record_types(&mid, m, name, src);
-            self.cpp_calls(m.child_by_field_name("body"), &mid, src);
         }
+    }
+
+    /// One inline method `m` in the body of the type `name`.
+    fn cpp_member_def(&mut self, m: Node<'_>, type_id: &str, name: &str, src: &[u8]) {
+        let (_, mname) = cpp_declarator_name(m.child_by_field_name("declarator"), src);
+        if mname.is_empty() {
+            return;
+        }
+        let mid = self.b.id(&[&self.scope, &mname]);
+        self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        self.b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: mid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(m),
+            ..Edge::default()
+        });
+        // Register under the bare method name so `x.method()` sites resolve.
+        self.b.res.defs.push(Def {
+            id: mid.clone(),
+            name: mname,
+            file: self.b.file.clone(),
+            ..Def::default()
+        });
+        self.cpp_signature(&mid, m, src);
+        self.cpp_record_types(&mid, m, name, src);
+        self.cpp_calls(m.child_by_field_name("body"), &mid, src);
     }
 
     /// The class a declared type names, for the receiver of a member call: `T`, `T*`, `const T&`,
@@ -1312,6 +1353,13 @@ impl Cpp {
         let mut spec: &str = &text;
         match p.kind() {
             "string_literal" => {
+                if cpp_conditional(n, src) {
+                    // D-150: a conditional include proves no forward declaration.
+                    self.b
+                        .res
+                        .cpp_types
+                        .push(format!("Z\t{}", trim_delims(spec, b'"', b'"')));
+                }
                 self.b.imp_rel(trim_delims(spec, b'"', b'"'), line(n));
                 return;
             }
@@ -1963,6 +2011,8 @@ fn cpp_scope_chain(n: Option<Node<'_>>, src: &[u8]) -> String {
 fn cpp_name_text(n: Option<Node<'_>>, src: &[u8]) -> String {
     let Some(n) = n else { return String::new() };
     match n.kind() {
+        // D-150: `w.template Tick<int>()` names `Tick`.
+        "dependent_name" => cpp_name_text(n.named_child(0), src),
         "qualified_identifier" | "template_type" | "template_function" | "template_method" => {
             cpp_name_text(n.child_by_field_name("name"), src)
         }

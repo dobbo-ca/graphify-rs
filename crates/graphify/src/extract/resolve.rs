@@ -1151,6 +1151,8 @@ pub fn resolve_parts(
     edges.push(dispatch);
     // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
     cpp.fold_members(&mut nodes, &mut edges);
+    // D-150: a class forward declaration becomes the definition its file includes.
+    cpp.fold_forwards(&mut nodes, &mut edges);
     (nodes, edges)
 }
 

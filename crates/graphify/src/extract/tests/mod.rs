@@ -5,6 +5,7 @@ mod budget;
 mod builder;
 mod c_include;
 mod cpp_blank;
+mod cpp_fwd_tmpl;
 mod cpp_header_routing;
 mod cpp_ifargs;
 mod cpp_lambda_std_fnptr;

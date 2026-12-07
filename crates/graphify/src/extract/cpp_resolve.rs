@@ -71,6 +71,9 @@ pub(crate) struct CppTypes {
     /// Out-of-line definitions that fold into their in-class declaration, as `(definition id,
     /// declaration id, definition file)`: see `prove_folds`.
     folds: Vec<(String, String, String)>,
+    /// D-150: `(forward declaration id, definition id)` of each class forward declaration the
+    /// definition's file reaches through unconditional quoted includes: see `prove_forwards`.
+    forwards: Vec<(String, String)>,
 }
 
 /// `(file, id, class, name, sig)` of a method declaration, or `(file, id, qualifier, name, sig)`
@@ -91,7 +94,11 @@ fn anon(path: &str, file: &str) -> String {
 }
 
 /// Each file with the files its `#include "..."` lines name, however far.
-fn include_closure(results: &[Result]) -> HashMap<String, Vec<String>> {
+/// An include in `skip` (`(file, spec)`) is not followed.
+fn include_closure(
+    results: &[Result],
+    skip: &HashSet<(&str, &str)>,
+) -> HashMap<String, Vec<String>> {
     let files: HashSet<&str> = results.iter().map(|r| r.file.as_str()).collect();
     let norm = |dir: &str, spec: &str| -> String {
         let mut out: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
@@ -109,7 +116,11 @@ fn include_closure(results: &[Result]) -> HashMap<String, Vec<String>> {
     let mut direct: HashMap<&str, Vec<String>> = HashMap::new();
     for r in results {
         let dir = r.file.rsplit_once('/').map_or("", |(d, _)| d);
-        for i in r.imps.iter().filter(|i| i.rel) {
+        for i in r
+            .imps
+            .iter()
+            .filter(|i| i.rel && !skip.contains(&(r.file.as_str(), i.spec.as_str())))
+        {
             let p = norm(dir, &i.spec);
             let hit = if files.contains(p.as_str()) {
                 vec![p]
@@ -141,6 +152,32 @@ fn include_closure(results: &[Result]) -> HashMap<String, Vec<String>> {
     out
 }
 
+/// D-150 (upstream dd8a314, #5117): a forward declaration `class N;` of a namespace path folds
+/// into the one definition of that path and name when the definition's file includes the
+/// forward's file (quoted includes, none under a preprocessor conditional). No node folds when
+/// the definition is not alone in the corpus: the declaration then stays a node of its own.
+fn prove_forwards(
+    closure: &HashMap<String, Vec<String>>,
+    fwds: &[Fact],
+    heads: &[Fact],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &(file, id, path, name, _) in fwds {
+        let mut hit = heads.iter().filter(|h| h.2 == path && h.3 == name);
+        let (Some(&(dfile, did, ..)), None) = (hit.next(), hit.next()) else {
+            continue;
+        };
+        if dfile != file
+            && closure
+                .get(dfile)
+                .is_some_and(|f| f.iter().any(|g| g == file))
+        {
+            out.push((id.to_string(), did.to_string()));
+        }
+    }
+    out
+}
+
 /// The line number part of a `Loc`, as `cpp.rs` writes it.
 fn line_of(loc: Loc) -> u32 {
     loc.0 & ((1 << 29) - 1)
@@ -150,6 +187,10 @@ impl CppTypes {
     pub(crate) fn new(results: &[Result]) -> CppTypes {
         let mut x = CppTypes::default();
         let (mut decls, mut defs): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
+        // D-150: `(file, ns path, name, id)` of a plain class forward declaration (`W`) and of
+        // a class definition (`H`), and the `(file, spec)` includes under a conditional (`Z`).
+        let (mut fwds, mut heads): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
+        let mut cond: HashSet<(&str, &str)> = HashSet::new();
         for (file, e) in results
             .iter()
             .flat_map(|r| r.cpp_types.iter().map(move |e| (&r.file, e)))
@@ -254,6 +295,11 @@ impl CppTypes {
                 ["Y", "f", id, chain, name, sig] => {
                     defs.push((file.as_str(), id, chain, name, sig))
                 }
+                ["W", path, name, id] => fwds.push((file.as_str(), id, path, name, "")),
+                ["H", path, name, id] => heads.push((file.as_str(), id, path, name, "")),
+                ["Z", spec] => {
+                    cond.insert((file.as_str(), spec));
+                }
                 ["X", id, line, recv] => {
                     if let Ok(line) = line.parse() {
                         x.untyped.insert((id.to_string(), line, recv.to_string()));
@@ -262,7 +308,7 @@ impl CppTypes {
                 _ => {}
             }
         }
-        x.closure = include_closure(results);
+        x.closure = include_closure(results, &HashSet::new());
         if !x.class_of.is_empty() {
             for n in results.iter().flat_map(|r| &r.nodes) {
                 if let Some(c) = x.class_of.get(&n.id)
@@ -278,6 +324,9 @@ impl CppTypes {
             }
         }
         x.folds = x.prove_folds(&decls, &defs);
+        if !fwds.is_empty() {
+            x.forwards = prove_forwards(&include_closure(results, &cond), &fwds, &heads);
+        }
         x
     }
 
@@ -359,6 +408,35 @@ impl CppTypes {
                 }
                 if let Some(&(x, _)) = to.get(e.target.as_str()) {
                     e.target = x.to_string();
+                }
+            }
+        }
+    }
+
+    /// D-150: each proven forward declaration becomes its definition. The forward's node and
+    /// its `contains` edge go; the edges that named it name the definition.
+    pub(crate) fn fold_forwards(&self, nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
+        if self.forwards.is_empty() {
+            return;
+        }
+        let to: HashMap<&str, &str> = self
+            .forwards
+            .iter()
+            .map(|(f, d)| (f.as_str(), d.as_str()))
+            .collect();
+        for part in nodes.iter_mut() {
+            part.retain(|n| !to.contains_key(n.id.as_str()));
+        }
+        for part in edges.iter_mut() {
+            part.retain(|e| {
+                !(e.relation == Relation::CONTAINS && to.contains_key(e.target.as_str()))
+            });
+            for e in part.iter_mut() {
+                if let Some(&d) = to.get(e.source.as_str()) {
+                    e.source = d.to_string();
+                }
+                if let Some(&d) = to.get(e.target.as_str()) {
+                    e.target = d.to_string();
                 }
             }
         }
