@@ -1865,9 +1865,13 @@ fn a_bare_call_in_a_method_binds_a_member_of_its_own_class() {
 #[test]
 fn a_bare_call_in_an_inline_method_survives_a_same_named_class_elsewhere() {
     let body = "struct Log {\n  void run() { flush(); }\n  void flush() {}\n};\n";
-    let (_, edges) = graph(&[("a/log.h", body), ("b/log.h", body)]);
-    assert!(
-        has(&edges, "Log.run()", "calls", "Log.flush()"),
-        "{edges:?}"
-    );
+    let (nodes, edges) = raw(&[("a/log.hpp", body), ("b/log.hpp", body)]);
+    let id = |dir: &str, label: &str| {
+        let hit = |n: &&(String, String)| n.1 == label && n.0.starts_with(dir);
+        nodes.iter().find(hit).unwrap().0.clone()
+    };
+    for dir in ["a_", "b_"] {
+        let edge = (id(dir, "Log.run()"), "calls".into(), id(dir, "Log.flush()"));
+        assert!(edges.contains(&edge), "{dir}: {edges:?}");
+    }
 }
