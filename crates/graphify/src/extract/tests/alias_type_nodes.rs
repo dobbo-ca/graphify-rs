@@ -81,3 +81,105 @@ fn csharp_delegate_is_a_node_without_a_constructor() {
         &[["A.cs", "Handler.Handler()"]],
     );
 }
+
+// graphify-rs-0gc.14 (D-140, upstream 3bab267 #4580, b492c8f #4951, 3c17545 #4526): a C++
+// `using X = ...;` and each `typedef` declarator at namespace scope is a type node.
+#[test]
+fn cpp_alias_and_typedef_are_nodes() {
+    has(
+        &[
+            (
+                "a.hpp",
+                "namespace ns {\nstruct Real { int n; };\nusing Alias = Real;\ntypedef Real TD;\nclass C {\n  using Inner = Real;\n};\n}\n",
+            ),
+            (
+                "b.cpp",
+                "#include \"a.hpp\"\nnamespace ns {\nstruct Holder {\n  Alias a;\n  TD t;\n};\nvoid use(Alias a, TD t) {}\n}\n",
+            ),
+        ],
+        &[["a.hpp", "Alias"], ["a.hpp", "TD"]],
+        &[
+            ["b.cpp:Holder", "references", "a.hpp:Alias"],
+            ["b.cpp:Holder", "references", "a.hpp:TD"],
+            ["b.cpp:use()", "references", "a.hpp:Alias"],
+            ["b.cpp:use()", "references", "a.hpp:TD"],
+        ],
+        &[["a.hpp", "Inner"]],
+    );
+}
+
+#[test]
+fn cpp_alias_named_like_a_function_keeps_both() {
+    has(
+        &[(
+            "box.cpp",
+            "using Session = int;\nvoid session() {}\nstruct Holder { Session s; };\n",
+        )],
+        &[["box.cpp", "Session"], ["box.cpp", "session()"]],
+        &[["box.cpp:Holder", "references", "box.cpp:Session"]],
+        &[],
+    );
+}
+
+#[test]
+fn cpp_function_pointer_and_pointer_typedefs_and_template_alias() {
+    has(
+        &[(
+            "t.hpp",
+            "typedef void (*cb_t)(int);\ntypedef int *IntP, Arr[4];\ntemplate <typename T> using V = T;\n#ifdef X\ntypedef long L;\n#endif\n",
+        )],
+        &[
+            ["t.hpp", "cb_t"],
+            ["t.hpp", "IntP"],
+            ["t.hpp", "Arr"],
+            ["t.hpp", "V"],
+            ["t.hpp", "L"],
+        ],
+        &[],
+        &[],
+    );
+}
+
+#[test]
+fn cpp_same_name_reexport_and_tag_typedef_add_no_alias_node() {
+    // `using Bar = ns::Bar;` and `typedef struct Foo {..} Foo;` denote the original type.
+    let srcs = [(
+        "r.hpp",
+        "namespace ns { struct Bar {}; }\nusing Bar = ns::Bar;\ntypedef struct Foo { int a; } Foo;\ntypedef struct Named { int a; } NamedT;\n",
+    )];
+    has(
+        &srcs,
+        &[["r.hpp", "Foo"], ["r.hpp", "Named"], ["r.hpp", "NamedT"]],
+        &[],
+        &[],
+    );
+    let (n, _) = resolve_src(&srcs);
+    for label in ["Bar", "Foo"] {
+        let c = n
+            .iter()
+            .filter(|x| x[0] == "r.hpp" && x[1] == label)
+            .count();
+        assert_eq!(c, 1, "{label} in {n:?}");
+    }
+}
+
+// An `extern "C"` header is C++: the typedef and the body-less struct it names are nodes.
+#[test]
+fn extern_c_header_routes_to_cpp_and_typedef_is_a_node() {
+    has(
+        &[(
+            "d.h",
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef struct ctx ctx_t;\nint g(ctx_t *c);\n#ifdef __cplusplus\n}\n#endif\n",
+        )],
+        &[["d.h", "ctx"], ["d.h", "ctx_t"]],
+        &[],
+        &[],
+    );
+    // A plain C header stays on the C extractor.
+    has(
+        &[("c.h", "typedef struct ctx ctx_t;\nint f(ctx_t *c);\n")],
+        &[],
+        &[],
+        &[["c.h", "ctx"], ["c.h", "ctx_t"]],
+    );
+}

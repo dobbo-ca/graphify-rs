@@ -10,6 +10,7 @@ mod c;
 mod cargo;
 mod component;
 mod cpp;
+mod cpp_blank;
 mod cpp_resolve;
 mod csharp;
 mod csharp_resolve;

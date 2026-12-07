@@ -1,0 +1,167 @@
+//! graphify-rs-0gc.78 (D-140; upstream 0.9.126 #5550, #5551, #5581, `tests/test_cpp_nested_and_cli.py`):
+//! export macros are blanked in code only, a declaration's leading export macro is blanked, and a
+//! closed `/* */` inside a `#define` is blanked.
+
+use std::collections::BTreeSet;
+
+use crate::extract::cpp::blank_cpp_export_macros;
+use crate::extract::cpp_blank::{blank_decl_macros, blank_define_comments};
+use crate::extract::file_from_bytes;
+
+fn labels(rel: &str, src: &str) -> BTreeSet<String> {
+    crate::extract::kinds::register_kinds();
+    file_from_bytes(rel, src.as_bytes())
+        .nodes
+        .into_iter()
+        .map(|n| n.label)
+        .collect()
+}
+
+fn refs(rel: &str, src: &str) -> BTreeSet<(String, String)> {
+    crate::extract::kinds::register_kinds();
+    file_from_bytes(rel, src.as_bytes())
+        .type_refs
+        .into_iter()
+        .map(|r| (r.from_id, r.name))
+        .collect()
+}
+
+fn decl(src: &str) -> String {
+    let out = blank_decl_macros(src.as_bytes()).unwrap_or_else(|| src.as_bytes().to_vec());
+    assert_eq!(out.len(), src.len());
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn export_macro_in_a_comment_keeps_the_return_type_reference() {
+    let def = "DWORD Widget::run() { return 0; }\n";
+    let control = refs("control.cpp", def);
+    for comment in [
+        "// Implementation of the Widget class\n",
+        "// Implementation of the Widget struct\n",
+        "// Implementation of the Widget class\r\n",
+        "// see class\n// Implementation of the Widget class\n",
+        "/* the Widget class */\n",
+        "const char *s = \"the Widget class\";\n",
+    ] {
+        let src = format!("{comment}{def}");
+        let out = blank_cpp_export_macros(src.as_bytes());
+        assert_eq!(out, src.as_bytes(), "blanked in {comment:?}");
+        let want: BTreeSet<_> = control.iter().filter(|r| r.1 == "DWORD").collect();
+        assert!(!want.is_empty(), "control has no DWORD reference");
+        let got = refs("commented.cpp", &src);
+        assert!(got.iter().any(|r| r.1 == "DWORD"), "{comment:?}: {got:?}");
+    }
+}
+
+#[test]
+fn export_macro_after_a_directive_comment_keeps_the_return_type_reference() {
+    let src = "#include \"w.h\" // the Widget class\nDWORD Widget::run() { return 0; }\n";
+    assert_eq!(blank_cpp_export_macros(src.as_bytes()), src.as_bytes());
+    assert!(refs("directive.cpp", src).iter().any(|r| r.1 == "DWORD"));
+}
+
+#[test]
+fn export_macro_class_in_code_is_still_blanked() {
+    let src = "// c\nclass API\nWidget : public Base {};\n";
+    let out = blank_cpp_export_macros(src.as_bytes());
+    assert_eq!(
+        out,
+        "// c\nclass    \nWidget : public Base {};\n".as_bytes()
+    );
+}
+
+#[test]
+fn export_macro_on_a_declaration_is_blanked() {
+    assert_eq!(
+        decl("MYLIB_EXPORT uint64_t compute(int x);\n"),
+        "             uint64_t compute(int x);\n"
+    );
+    assert_eq!(
+        decl("extern MYLIB_API int counter;\n"),
+        "extern           int counter;\n"
+    );
+    assert_eq!(
+        decl("namespace n {\nMYLIB_EXPORT\nuint64_t\ncompute(int x);\n}\n"),
+        "namespace n {\n            \nuint64_t\ncompute(int x);\n}\n"
+    );
+}
+
+#[test]
+fn export_decl_macro_keeps_defines_lookalikes_literals_and_class_names() {
+    let src = "#define MYLIB_API __declspec(dllexport)\nMYLIB_API int f();\nDWORD WINAPI run(void*);\nEXPORT int g();\n";
+    let want = "#define MYLIB_API __declspec(dllexport)\n          int f();\nDWORD WINAPI run(void*);\nEXPORT int g();\n";
+    assert_eq!(decl(src), want);
+    for keep in [
+        "// MYLIB_API int f();\n",
+        "/* MYLIB_API int f(); */\n",
+        "const char *s = \"MYLIB_API int\";\n",
+        "const char *r = R\"x(MYLIB_API int)x\";\n",
+        "class MODULE_API var{1};\n",
+        "struct\n  MODULE_API v;\n",
+    ] {
+        assert_eq!(decl(keep), keep);
+    }
+}
+
+#[test]
+fn export_macro_on_a_definition_adds_no_phantom_node() {
+    let body = "uint64_t helper(int x)\n{\n    return x;\n}\n\nvoid plain() {}\n";
+    let with = labels("b.cpp", &format!("MYLIB_EXPORT {body}"));
+    assert!(!with.contains("MYLIB_EXPORT"), "{with:?}");
+    let control = labels("c.cpp", body);
+    assert_eq!(with.len(), control.len(), "{with:?} vs {control:?}");
+}
+
+fn define(src: &str) -> Option<String> {
+    blank_define_comments(src.as_bytes()).map(|b| String::from_utf8(b).unwrap())
+}
+
+#[test]
+fn define_comment_is_blanked_keeping_newlines_and_splices() {
+    assert_eq!(
+        define("#define V 1 /* c */ + 2\ninline void f() {}\n").unwrap(),
+        "#define V 1         + 2\ninline void f() {}\n"
+    );
+    assert_eq!(
+        define("#define FOO(x) \\\n  /* long \\\n  comment */ \\\n  body(x)\nvoid f() {}\n")
+            .unwrap(),
+        "#define FOO(x) \\\n          \\\n             \\\n  body(x)\nvoid f() {}\n"
+    );
+    assert_eq!(
+        define("#define V 1 /* c */ + 2\r\ninline void f() {}\r\n").unwrap(),
+        "#define V 1         + 2\r\ninline void f() {}\r\n"
+    );
+    assert!(define("#define V 1'000 /* c */ + 2'000\n").is_some());
+    assert!(define("\t  #  define V 1 /* c */ + 2\n").is_some());
+    assert!(
+        define("#define A 1 /* a */ + /* b */ 2\n")
+            .unwrap()
+            .matches("/*")
+            .count()
+            == 0
+    );
+}
+
+#[test]
+fn define_comment_markers_in_strings_comments_and_other_directives_stay() {
+    for keep in [
+        "#define S \"/* not */\"\ninline void f() {}\n",
+        "const char *s = \"#define V 1 /* not */\";\n/*\n#define V 1 /* still not a directive\n*/\n",
+        "const char *raw = R\"tag(\n#define V 1 /* not */\n)tag\";\n",
+        "#define LINE 1 // c\n",
+        "#define X 1 // /* not block */\n",
+        "#if FLAG /* c */ && \\\n  OTHER\nint value;\n#endif\n",
+        "#include <a/*b*/c.h>\n",
+        "#define OPEN 1 /* never closed\nint x;\n",
+        "int x = 1 \\\n# define X 2 /* c */\n",
+    ] {
+        assert_eq!(define(keep), None, "{keep:?}");
+    }
+}
+
+#[test]
+fn a_define_comment_does_not_hide_the_function_after_it() {
+    let src = "#define RUN(x) \\\n  do { \\\n    run(x); /* c */ \\\n  } while(0)\ninline void real_function() {}\n";
+    assert!(labels("c.hpp", src).contains("real_function()"));
+}

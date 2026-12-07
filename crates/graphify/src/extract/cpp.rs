@@ -11,6 +11,7 @@ use gositter::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::sig_types;
+use super::cpp_blank::{Excluded, blank_decl_macros, blank_define_comments};
 use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::idutil::make_id;
@@ -92,7 +93,13 @@ struct LateField {
 
 /// Go `extractCpp`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
-    let src = blank_cpp_export_macros(src);
+    let mut src = blank_cpp_export_macros(src);
+    if let Some(b) = blank_decl_macros(&src) {
+        src = b;
+    }
+    if let Some(b) = blank_define_comments(&src) {
+        src = b;
+    }
     let src = &src[..];
     parse_root(src, gositter_grammars::cpp::language(), |root| {
         let mut c = Cpp {
@@ -136,6 +143,7 @@ static CPP_EXPORT_MACRO_RE: LazyLock<gostd::regexp::Regexp> = LazyLock::new(|| {
 /// numbers hold.
 pub(crate) fn blank_cpp_export_macros(src: &[u8]) -> Vec<u8> {
     let mut out: Option<Vec<u8>> = None;
+    let mut excluded = Excluded::new(src);
     let next = |kw: &[u8], from: usize| -> usize {
         match src[from..].windows(kw.len()).position(|w| w == kw) {
             Some(i) => from + i,
@@ -169,6 +177,10 @@ pub(crate) fn blank_cpp_export_macros(src: &[u8]) -> Vec<u8> {
         let (m4, m5) = (g(2).0 + p, g(2).1 + p);
         let (m6, m7) = (g(3).0 + p, g(3).1 + p);
         pos = m1;
+        // D-140: a keyword in a comment or literal starts no type.
+        if excluded.has(p) {
+            continue;
+        }
         // `for (class API v : items)` is a variable, not a type.
         if gostd::strings::bytes_trim_space(&src[..m0]).ends_with(b"(") {
             continue;
@@ -289,8 +301,100 @@ impl Cpp {
                                 .push(format!("{} {}", node_text(d, src), tag));
                         }
                     }
+                    self.cpp_alias_nodes(c, src);
                 }
+                "alias_declaration" => self.cpp_alias_nodes(c, src),
                 _ => {}
+            }
+        }
+    }
+
+    /// D-140 (upstream 3bab267, b492c8f, 3c17545): a node, contained by the file, for each type
+    /// name a namespace or file scope `using X = ...;` or `typedef` declares, so a reference to it
+    /// lands on a declaration, not a stub. A member alias (`using value_type = T;`) is none, nor a
+    /// same-name re-export (`using Bar = ns::Bar;`, `typedef struct Foo {..} Foo;`). A body-less
+    /// `struct S` a typedef names is defined too (`typedef struct ctx ctx_t;`).
+    fn cpp_alias_nodes(&mut self, n: Node<'_>, src: &[u8]) {
+        // A conditional wrapper and a template are no scope; a class body or function is.
+        let mut scope = n.parent();
+        while let Some(p) = scope
+            && (p.kind() == "template_declaration" || p.kind().starts_with("preproc_"))
+        {
+            scope = p.parent();
+        }
+        if !scope.is_some_and(|s| matches!(s.kind(), "translation_unit" | "declaration_list")) {
+            return;
+        }
+        let mut target = n.child_by_field_name("type");
+        // The tag a body-less typedef'd struct names, and the name the target ends in.
+        let mut own: Vec<String> = Vec::new();
+        if let Some(t) = target {
+            if matches!(
+                t.kind(),
+                "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier"
+            ) {
+                let tag = cpp_name_text(t.child_by_field_name("name"), src);
+                if !tag.is_empty() {
+                    if t.child_by_field_name("body").is_none()
+                        && n.kind() == "type_definition"
+                        && !self.b.seen.contains(&self.b.id(&[&tag]))
+                    {
+                        self.cpp_type(t, src);
+                    }
+                    own.push(tag);
+                }
+            }
+            if t.kind() == "type_descriptor" {
+                target = t.child_by_field_name("type");
+            }
+        }
+        if let Some(mut t) = target
+            && t.kind() == "qualified_identifier"
+        {
+            while t.kind() == "qualified_identifier" {
+                match t.child_by_field_name("name") {
+                    Some(x) => t = x,
+                    None => break,
+                }
+            }
+            if t.kind() == "template_type"
+                && let Some(x) = t.child_by_field_name("name")
+            {
+                t = x;
+            }
+            own.push(node_text(t, src).into_owned());
+        }
+        let mut names: Vec<String> = Vec::new();
+        if n.kind() == "alias_declaration" {
+            names.push(cpp_name_text(n.child_by_field_name("name"), src));
+        } else {
+            for j in 0..n.child_count() {
+                if n.field_name_for_child(j) != Some("declarator") {
+                    continue;
+                }
+                let mut cur = n.child(j);
+                while let Some(d) = cur
+                    && d.kind() != "type_identifier"
+                {
+                    cur = d.child_by_field_name("declarator").or_else(|| {
+                        (d.kind() == "parenthesized_declarator")
+                            .then(|| d.named_child(0))
+                            .flatten()
+                    });
+                }
+                if let Some(d) = cur {
+                    names.push(node_text(d, src).into_owned());
+                }
+            }
+        }
+        for name in names {
+            if name.is_empty() || own.contains(&name) {
+                continue;
+            }
+            own.push(name.clone());
+            let id = self.b.id(&[&name]);
+            if !self.b.seen.contains(&id) {
+                self.b.def(&id, &name, &name, line(n));
             }
         }
     }
