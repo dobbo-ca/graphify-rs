@@ -102,6 +102,7 @@ fn java_type(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
             }
             "field_declaration" => {
                 java_field_types(b, &type_id, m, src);
+                java_lombok_getters(b, rets, &type_id, &name, n, m, src);
                 java_type_refs(
                     b,
                     &type_id,
@@ -153,6 +154,169 @@ fn java_field_types(b: &mut Builder, owner_id: &str, f: Node<'_>, src: &[u8]) {
                 b.res.java_rets.push(format!("{owner_id}.{name} {t}"));
             }
         }
+    }
+}
+
+/// Upstream's `^\s*import\s+lombok\s*\.\s*(?:Getter|\*)\s*;` (MULTILINE): whitespace, newlines
+/// included, may sit between the tokens.
+fn lombok_imported(src: &[u8]) -> bool {
+    fn ws(s: &[u8]) -> &[u8] {
+        let n = s
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace() || **b == 0x0b)
+            .count();
+        &s[n..]
+    }
+    fn matches(s: &[u8]) -> Option<()> {
+        let s = ws(s).strip_prefix(b"import")?;
+        let t = ws(s);
+        if t.len() == s.len() {
+            return None;
+        }
+        let s = ws(t.strip_prefix(b"lombok")?).strip_prefix(b".")?;
+        let s = ws(s);
+        let s = s.strip_prefix(b"Getter").or_else(|| s.strip_prefix(b"*"))?;
+        ws(s).starts_with(b";").then_some(())
+    }
+    std::iter::once(0)
+        .chain(
+            src.iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .map(|(i, _)| i + 1),
+        )
+        .any(|i| matches(&src[i..]).is_some())
+}
+
+/// The `@Getter` annotation on `decl` when it is Lombok's: `@lombok.Getter`, or a bare `@Getter`
+/// when the file imports `lombok.Getter` or `lombok.*`. `Some(true)` for `@Getter(AccessLevel.NONE)`.
+fn lombok_getter(decl: Node<'_>, src: &[u8]) -> Option<bool> {
+    let imported = || lombok_imported(src);
+    for i in 0..decl.named_child_count() {
+        let Some(mods) = decl.named_child(i).filter(|m| m.kind() == "modifiers") else {
+            continue;
+        };
+        for j in 0..mods.named_child_count() {
+            let Some(a) = mods.named_child(j) else {
+                continue;
+            };
+            if a.kind() != "marker_annotation" && a.kind() != "annotation" {
+                continue;
+            }
+            let raw = a.child_by_field_name("name").map(|n| node_text(n, src));
+            match raw.as_deref() {
+                Some("lombok.Getter") => {}
+                Some("Getter") if imported() => {}
+                _ => continue,
+            }
+            let none = a
+                .child_by_field_name("arguments")
+                .is_some_and(|x| node_text(x, src).contains("NONE"));
+            return Some(none);
+        }
+    }
+    None
+}
+
+/// Upstream #5148 (D-135): Lombok `@Getter` writes `getX()` / `isX()` at compile time, so the
+/// field gets the getter node a hand-written one would have, typed by the field. A field
+/// annotation covers a static field, a class annotation instance fields only; a zero-argument
+/// method of the same name (any case) in the class body suppresses it.
+fn java_lombok_getters(
+    b: &mut Builder,
+    rets: &mut HashMap<String, String>,
+    type_id: &str,
+    type_name: &str,
+    owner: Node<'_>,
+    f: Node<'_>,
+    src: &[u8],
+) {
+    let on = match lombok_getter(f, src) {
+        Some(none) => !none,
+        None => {
+            let is_static = (0..f.named_child_count())
+                .filter_map(|i| f.named_child(i))
+                .filter(|m| m.kind() == "modifiers")
+                .any(|m| {
+                    (0..m.child_count())
+                        .filter_map(|i| m.child(i))
+                        .any(|c| c.kind() == "static")
+                });
+            !is_static && lombok_getter(owner, src) == Some(false)
+        }
+    };
+    let Some(body) = f.parent().filter(|_| on) else {
+        return;
+    };
+    let ty = f.child_by_field_name("type");
+    let t = java_recv_type(ty, src);
+    let boolean = ty.is_some_and(|t| node_text(t, src) == "boolean");
+    let declared: HashSet<String> = (0..body.child_count())
+        .filter_map(|i| body.child(i))
+        .filter(|c| c.kind() == "method_declaration")
+        .filter(|c| {
+            c.child_by_field_name("parameters").is_some_and(|ps| {
+                !(0..ps.child_count())
+                    .filter_map(|i| ps.child(i))
+                    .any(|p| p.kind() == "formal_parameter" || p.kind() == "spread_parameter")
+            })
+        })
+        .map(|c| gostd::strings::to_lower(&field_text(c, "name", src)))
+        .collect();
+    for i in 0..f.named_child_count() {
+        let Some(d) = f
+            .named_child(i)
+            .filter(|d| d.kind() == "variable_declarator")
+        else {
+            continue;
+        };
+        let field = field_text(d, "name", src);
+        if field.is_empty() {
+            continue;
+        }
+        let getter = if boolean
+            && field.starts_with("is")
+            && field[2..].starts_with(gostd::unicode::is_upper)
+        {
+            field
+        } else {
+            let mut cs = field.chars();
+            let head: String = cs
+                .next()
+                .map(gostd::unicode::to_upper)
+                .into_iter()
+                .collect();
+            format!(
+                "{}{head}{}",
+                if boolean { "is" } else { "get" },
+                cs.as_str()
+            )
+        };
+        if declared.contains(&gostd::strings::to_lower(&getter)) {
+            continue;
+        }
+        let gid = b.child_id(type_id, &getter);
+        if b.res.defs.iter().any(|d| d.id == gid) {
+            continue;
+        }
+        rets.insert(format!("{gid}\0"), "0".to_string());
+        b.add_node(&gid, &format!("{type_name}.{getter}()"), line(f));
+        b.res.edges.push(Edge {
+            source: type_id.to_string(),
+            target: gid.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: b.src,
+            source_location: line(f),
+            ..Edge::default()
+        });
+        b.res.defs.push(Def {
+            id: gid.clone(),
+            name: getter,
+            file: b.file.clone(),
+            ..Def::default()
+        });
+        bind_type(rets, &gid, &t);
     }
 }
 
