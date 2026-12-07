@@ -186,6 +186,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
         };
 
         c.cpp_items(root, src);
+        c.cpp_alias_facts(root, src);
         c.cpp_usings(root, src);
         c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
@@ -397,6 +398,74 @@ impl Cpp {
                 }
                 "alias_declaration" => self.cpp_alias_nodes(c, src),
                 _ => {}
+            }
+        }
+    }
+
+    /// D-171: `N\tname\ttarget` for each `using name = T;` and `typedef T name;` at namespace or
+    /// file scope (not a class member or a function-local one, whose name is not corpus-wide):
+    /// `target` is the receiver type of `T` (`~T` through a
+    /// smart pointer), empty when it is not one type (a template alias).
+    fn cpp_alias_facts(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut facts: Vec<String> = Vec::new();
+        walk(Some(root), |n| {
+            let alias = n.kind() == "alias_declaration";
+            if !alias && n.kind() != "type_definition" {
+                return true;
+            }
+            // A member, local or in-template alias is scoped: record it with no target, so a
+            // namespace-scope alias of the same name is poisoned (two targets bind nothing).
+            let mut scoped = false;
+            let mut up = n.parent();
+            while let Some(p) = up {
+                if matches!(
+                    p.kind(),
+                    "field_declaration_list" | "function_definition" | "compound_statement"
+                ) {
+                    scoped = true;
+                    break;
+                }
+                up = p.parent();
+            }
+            let templ = scoped
+                || n.parent()
+                    .is_some_and(|p| p.kind() == "template_declaration");
+            let mut t = n.child_by_field_name("type");
+            if let Some(d) = t.filter(|d| d.kind() == "type_descriptor") {
+                t = d.child_by_field_name("type");
+            }
+            let target = if templ {
+                String::new()
+            } else {
+                self.cpp_decl_type(t, src)
+            };
+            let mut names: Vec<String> = Vec::new();
+            if alias {
+                names.push(cpp_name_text(n.child_by_field_name("name"), src));
+            } else {
+                for j in 0..n.child_count() {
+                    if n.field_name_for_child(j) != Some("declarator") {
+                        continue;
+                    }
+                    let mut cur = n.child(j);
+                    while let Some(d) = cur
+                        && d.kind() != "type_identifier"
+                    {
+                        cur = d.child_by_field_name("declarator");
+                    }
+                    if let Some(d) = cur {
+                        names.push(node_text(d, src).into_owned());
+                    }
+                }
+            }
+            for name in names.into_iter().filter(|x| !x.is_empty()) {
+                facts.push(format!("N\t{name}\t{target}"));
+            }
+            true
+        });
+        for f in facts {
+            if !self.b.res.cpp_types.contains(&f) {
+                self.b.res.cpp_types.push(f);
             }
         }
     }
@@ -2054,6 +2123,10 @@ mod cpp_tests;
 #[cfg(test)]
 #[path = "tests/cpp_lookup.rs"]
 mod cpp_lookup_tests;
+
+#[cfg(test)]
+#[path = "tests/cpp_recv_alias.rs"]
+mod cpp_recv_alias_tests;
 
 #[cfg(test)]
 #[path = "tests/preproc.rs"]

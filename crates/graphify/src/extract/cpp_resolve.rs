@@ -32,6 +32,9 @@ pub(crate) struct CppTypes {
     fields: HashMap<(String, String), String>,
     /// (function id, name) to its parameters and locals.
     locals: HashMap<(String, String), Vec<Local>>,
+    /// D-171: alias (`using A = T;`, `typedef T A;`) to its target type; "" once two targets
+    /// were declared or the target is not one type.
+    alias: HashMap<String, String>,
     /// Class name to the names of its base classes.
     bases: HashMap<String, Vec<String>>,
     /// The names of all fields, of any class, and of all namespace-scope variables.
@@ -228,6 +231,13 @@ impl CppTypes {
                             from,
                             to,
                         });
+                }
+                ["N", name, target] => {
+                    let t = match x.alias.get(name) {
+                        Some(old) if old != target => "",
+                        _ => target,
+                    };
+                    x.alias.insert(name.to_string(), t.to_string());
                 }
                 ["B", class, base] => {
                     x.bases
@@ -660,7 +670,11 @@ impl CppTypes {
         };
         // A parameter (declared on 0) is in scope on the whole function; any other local only
         // inside its block and below its declaration.
-        let in_scope = l.decl == 0 || (l.decl < line && l.from < line && line < l.to);
+        // A block on one line (`void f() { Base b; b.draw(); }`) holds the declaration and the
+        // call on that line.
+        let in_scope = l.decl == 0
+            || (l.decl < line && l.from < line && line < l.to)
+            || (l.from == l.to && l.decl == line && line == l.from);
         if !in_scope
             || !fields_known
             || self.field_names.contains(name)
@@ -671,9 +685,78 @@ impl CppTypes {
         Some((!l.ty.is_empty()).then_some(l.ty.as_str()))
     }
 
-    /// The class named by the receiver `recv` of a call in `caller` on `loc`: `x`, `this->f`,
-    /// `a.b->c`. `None` when the receiver is not such a chain or a step has no unique type.
-    pub(crate) fn recv(&self, caller: &str, recv: &str, loc: Loc) -> Option<String> {
+    /// D-171: `t` with its aliases followed (`~T` through a smart pointer); "" when an alias is
+    /// ambiguous, cyclic, too deep, or a smart pointer to a smart pointer.
+    fn expand(&self, t: &str) -> String {
+        let mut smart = t.starts_with('~');
+        let mut n = t.strip_prefix('~').unwrap_or(t);
+        for _ in 0..64 {
+            if self.classes.contains_key(n) {
+                break;
+            }
+            let Some(a) = self.alias.get(n) else { break };
+            let inner = a.strip_prefix('~');
+            if a.is_empty() || (smart && inner.is_some()) {
+                return String::new();
+            }
+            smart |= inner.is_some();
+            n = inner.unwrap_or(a);
+        }
+        // Still an alias: a cycle, or a chain too deep.
+        if self.alias.contains_key(n) && !self.classes.contains_key(n) {
+            return String::new();
+        }
+        format!("{}{n}", if smart { "~" } else { "" })
+    }
+
+    /// D-171: the corpus class a base written `b` names: `b` itself, else its last `::` segment
+    /// (`app::Base` is `Base`).
+    fn base_class<'a>(&self, b: &'a str) -> &'a str {
+        match b.rsplit_once("::") {
+            Some((_, last)) if !self.classes.contains_key(b) => last,
+            _ => b,
+        }
+    }
+
+    /// D-171: the class that declares the method `name` called on a `class`: itself, else the one
+    /// base, however far up, that does. `None` when no base does, two paths reach one, a base
+    /// is not defined in the corpus, or a data member of that name hides it.
+    fn declaring(&self, class: &str, name: &str) -> Option<String> {
+        if !self.classes.contains_key(class) || self.members.contains(&(class.into(), name.into()))
+        {
+            return Some(class.to_string());
+        }
+        let mut found: Vec<&str> = Vec::new();
+        let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
+        while let Some((c, depth)) = todo.pop() {
+            if depth > 64 || !self.classes.contains_key(c) {
+                return None;
+            }
+            if depth > 0 && self.members.contains(&(c.into(), name.into())) {
+                found.push(c);
+                continue;
+            }
+            if self.fields.contains_key(&(c.to_string(), name.to_string())) {
+                return None;
+            }
+            todo.extend(
+                self.bases
+                    .get(c)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| (self.base_class(b), depth + 1)),
+            );
+        }
+        match found[..] {
+            [one] => Some(one.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The class named by the receiver `recv` of a call of `callee` in `caller` on `loc`: `x`,
+    /// `this->f`, `a.b->c`. `None` when the receiver is not such a chain or a step has no unique
+    /// type.
+    pub(crate) fn recv(&self, caller: &str, recv: &str, callee: &str, loc: Loc) -> Option<String> {
         if (self.fields.is_empty() && self.locals.is_empty()) || recv == "this" {
             return None;
         }
@@ -723,6 +806,7 @@ impl CppTypes {
                 None => self.field(class, first).to_string(),
             }
         };
+        t = self.expand(&t);
         let mut op = parts[0].1;
         for (f, next) in &parts[1..] {
             // Only `->` reaches through a smart pointer.
@@ -735,7 +819,7 @@ impl CppTypes {
             if t.is_empty() {
                 return None;
             }
-            t = self.field(&t, f).to_string();
+            t = self.expand(self.field(&t, f));
             op = next;
         }
         // The last operator is the call's own, which `recv` does not hold.
@@ -748,6 +832,10 @@ impl CppTypes {
             }
             t = inner.to_string();
         }
-        (!t.is_empty()).then_some(t)
+        if t.is_empty() {
+            return None;
+        }
+        // No unique declaring class: keep the class so the binder finds no candidate.
+        Some(self.declaring(&t, callee).unwrap_or(t))
     }
 }
