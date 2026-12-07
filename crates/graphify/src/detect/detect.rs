@@ -141,6 +141,8 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".tf",
     ".tfvars",
     ".json",
+    ".yaml",
+    ".yml",
     ".hcl",
     ".py",
     ".rs",
@@ -645,7 +647,15 @@ pub(super) fn shebang_ext_of_file(path: &Path) -> &'static str {
 }
 
 /// Go `packageManifestFiles`.
-const PACKAGE_MANIFEST_FILES: &[&str] = &["pyproject.toml", "Cargo.toml", "go.mod", "pom.xml"];
+const PACKAGE_MANIFEST_FILES: &[&str] = &[
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    // D-173: upstream's `apm.yml`, not in Go.
+    "apm.yml",
+    "apm.yaml",
+];
 
 /// Go `sensitiveDirs`: any file under one is skipped.
 const SENSITIVE_DIRS: &[&str] = &[

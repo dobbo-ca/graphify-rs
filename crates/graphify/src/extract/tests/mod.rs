@@ -86,3 +86,4 @@ mod upstream_sourceless_call_targets;
 mod upstream_symbol_resolution;
 pub(crate) mod util;
 mod variadic_elem_type;
+mod yaml;

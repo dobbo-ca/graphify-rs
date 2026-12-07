@@ -2,6 +2,8 @@
 # Extension = Go filepath.Ext: from the last '.' of the basename. A file is deleted when any
 # group of its extension is not in groups.txt (.h needs both c and cpp).
 .json json
+.yaml yaml
+.yml yaml
 .md nogrammar
 .mdx nogrammar
 .markdown nogrammar

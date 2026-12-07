@@ -11,7 +11,7 @@
 //! Not ported (5): `test_manifests_classify_as_code_not_document` and
 //! `test_cargo_classifies_as_code_manifest` (`classify_file` and `is_package_manifest_path`:
 //! Go has no such function; detect's `CollectManifests` is tested in detect, ihc.14, and Go has
-//! no `apm.yml`); `test_apm_parses_name_and_deps`, `test_apm_dependency_collapses_to_single_
+//! no `apm.yml`: see D-173); `test_apm_parses_name_and_deps`, `test_apm_dependency_collapses_to_single_
 //! canonical_node`, `test_external_dependency_edge_pruned_not_orphaned` (`apm.yml`: Go has no
 //! apm ecosystem, `manifest.go:17`).
 

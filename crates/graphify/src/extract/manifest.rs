@@ -1,5 +1,5 @@
 //! Port of `manifest.go`: the package-manifest pass (`pyproject.toml`, `Cargo.toml`, `go.mod`,
-//! `pom.xml`). Owner: the extractors-and-CLI stream; filled by graphify-rs-ihc.17.
+//! `pom.xml`, plus D-173 `apm.yml`). Owner: the extractors-and-CLI stream; filled by graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -29,6 +29,8 @@ fn manifest_ecosystem(base: &str) -> Option<&'static str> {
         "Cargo.toml" => "cargo",
         "go.mod" => "go",
         "pom.xml" => "maven",
+        // D-173: not in Go (no YAML parser there); upstream's `apm.yml` manifest.
+        "apm.yml" | "apm.yaml" => "apm",
         _ => return None,
     })
 }
@@ -136,8 +138,40 @@ fn parse_manifest(eco: &str, path: &Path) -> (String, Vec<String>) {
             Ok(data) => parse_cargo(&data),
             Err(_) => (String::new(), Vec::new()),
         },
+        "apm" => parse_apm(&src),
         _ => parse_pom(&src),
     }
+}
+
+/// Upstream `_parse_apm`: `name` and the `dependencies` list or map (`_coerce_deps`); a file that
+/// is not a YAML map gives an empty name.
+fn parse_apm(src: &[u8]) -> (String, Vec<String>) {
+    let Ok(text) = std::str::from_utf8(src) else {
+        return (String::new(), Vec::new());
+    };
+    let Ok(yaml_rs::Value::Map(map)) = yaml_rs::load(text) else {
+        return (String::new(), Vec::new());
+    };
+    let get = |key: &str| {
+        map.iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, v)| v)
+    };
+    let name = get("name").and_then(yaml_rs::Value::as_str).unwrap_or("");
+    let key_of = |v: &yaml_rs::Value| v.as_str().unwrap_or("").to_string();
+    let deps = match get("dependencies") {
+        Some(yaml_rs::Value::Map(m)) => m.iter().map(|(k, _)| key_of(k)).collect(),
+        Some(yaml_rs::Value::Seq(items)) => items
+            .iter()
+            .filter_map(|it| match it {
+                yaml_rs::Value::Str(s) => Some(s.clone()),
+                yaml_rs::Value::Map(m) => m.first().map(|(k, _)| key_of(k)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    (name.to_string(), deps)
 }
 
 static GO_MODULE_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^module\s+(\S+)"));

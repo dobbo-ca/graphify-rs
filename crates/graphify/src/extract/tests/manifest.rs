@@ -331,3 +331,32 @@ fn pom_skips_foreign_namespace_elements_d042() {
         &["com.acme:core", "com.acme:profile"],
     );
 }
+
+/// Upstream `test_apm_parses_name_and_deps` (D-173: `apm.yml` is a package manifest).
+#[test]
+fn apm_list_deps() {
+    for name in ["apm.yml", "apm.yaml"] {
+        let root = TempDir::new();
+        write_manifest_file(
+            &root,
+            name,
+            "name: my-pkg\nversion: 1.2.3\ndependencies:\n  - dep-a\n  - dep-b\n",
+        );
+        assert_package_graph(root.path(), &[name], "my-pkg", &["dep-a", "dep-b"]);
+    }
+}
+
+/// `dependencies` as a name map, and a list of one-key maps (upstream `_coerce_deps`).
+#[test]
+fn apm_map_and_nested_deps() {
+    let root = TempDir::new();
+    write_manifest_file(&root, "apm.yml", "name: m\ndependencies:\n  x: 1\n  y: 2\n");
+    assert_package_graph(root.path(), &["apm.yml"], "m", &["x", "y"]);
+    let root = TempDir::new();
+    write_manifest_file(
+        &root,
+        "apm.yml",
+        "name: m\ndependencies:\n  - x: 1\n  - y\n",
+    );
+    assert_package_graph(root.path(), &["apm.yml"], "m", &["x", "y"]);
+}
