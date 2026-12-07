@@ -312,13 +312,21 @@ impl McpServer {
             return "Error: question is required.".to_string();
         }
         let dfs = arg_string(args, "mode") == "dfs";
-        let depth = arg_int(args, "depth", 3).clamp(1, 6);
+        let depth = match safe_int_arg(args, "depth", 3) {
+            Ok(d) => d.clamp(1, 6),
+            Err(e) => return e,
+        };
+        let budget = match safe_int_arg(args, "token_budget", 2000) {
+            Ok(b) if b >= 1 => b,
+            Ok(_) => 2000,
+            Err(e) => return e,
+        };
         query::ask(
             &self.ctx.g,
             question,
             dfs,
             depth,
-            arg_token_budget(args),
+            budget,
             &arg_strings(args, "context_filter"),
         )
     }
@@ -403,9 +411,13 @@ impl McpServer {
 
     /// Go `toolGodNodes`.
     fn tool_god_nodes(&self, args: &Args) -> String {
+        let top_n = match safe_int_arg(args, "top_n", 10) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
         let nodes = analyze::god_nodes(
             &self.ctx.god,
-            arg_int(args, "top_n", 10),
+            top_n,
             arg_int(args, "exclude_hubs_percentile", 0),
         );
         let mut lines = vec!["God nodes (most connected):".to_string()];
@@ -720,6 +732,19 @@ fn arg_int(args: &Args, key: &str, def: i64) -> i64 {
     match args.get(key) {
         Some(Value::Number(v)) => go_int(*v),
         _ => def,
+    }
+}
+
+/// Upstream `_safe_int_arg` (D-155): like `arg_int`, but a bool or non-numeric value is the error
+/// text `error: <key> must be an integer` instead of the default. Numeric strings parse as ints (no trimming).
+fn safe_int_arg(args: &Args, key: &str, def: i64) -> Result<i64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(def),
+        Some(Value::Number(v)) => Ok(go_int(*v)),
+        Some(Value::String(v)) => v
+            .parse()
+            .map_err(|_| format!("error: {key} must be an integer")),
+        Some(_) => Err(format!("error: {key} must be an integer")),
     }
 }
 

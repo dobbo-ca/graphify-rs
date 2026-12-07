@@ -137,6 +137,32 @@ fn test_tool_get_node() {
     }
 }
 
+/// Upstream 0.9.126 `test_node_arg_accepts_label_node_id_and_id_aliases` and `_safe_int_arg`
+/// (D-155): a bool or non-numeric integer argument is `error: <key> must be an integer`.
+#[test]
+fn test_tool_arguments_are_robust() {
+    let srv = new_server();
+    for key in ["node_id", "id"] {
+        let out = srv.tool_get_node(&args(&[(key, s("authValidate"))]));
+        assert!(out.contains("ID: auth_validate"), "{key}:\n{out}");
+    }
+    let out = srv.tool_get_node(&args(&[("label", s("")), ("node_id", s("authValidate"))]));
+    assert!(out.contains("ID: auth_validate"), "empty label:\n{out}");
+    let q =
+        |k: &str, v: Value| srv.tool_query_graph(&args(&[("question", s("authValidate")), (k, v)]));
+    assert_eq!(
+        q("depth", Value::Bool(true)),
+        "error: depth must be an integer"
+    );
+    assert_eq!(
+        q("token_budget", s("bad")),
+        "error: token_budget must be an integer"
+    );
+    assert!(q("depth", s("2")).contains("Traversal: BFS depth=2"));
+    let out = srv.tool_god_nodes(&args(&[("top_n", Value::Bool(true))]));
+    assert_eq!(out, "error: top_n must be an integer");
+}
+
 #[test]
 fn test_tool_get_node_not_found() {
     let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));
@@ -840,4 +866,17 @@ fn test_tool_graph_stats_reports_unclassified() {
         out.contains("Unclassified: 40 file(s) no extractor handles (.swift 40)"),
         "graph_stats missing the coverage line:\n{out}"
     );
+}
+
+#[test]
+fn test_tool_query_graph_token_budget_numeric_string() {
+    let srv = big_server(500);
+    let q = |v: Option<Value>| {
+        let mut a = vec![("question", s("hub"))];
+        a.extend(v.map(|v| ("token_budget", v)));
+        srv.tool_query_graph(&args(&a))
+    };
+    let num = q(Some(n(50.0)));
+    assert_eq!(q(Some(s("50"))), num);
+    assert_ne!(q(None), num);
 }
