@@ -19,7 +19,10 @@ use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{resolve_c_sharp_dispatch, resolve_jvm_dispatch};
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
-use super::java::resolve_java_chains;
+use super::java::{
+    Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
+    resolve_java_chains,
+};
 use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
@@ -105,6 +108,12 @@ pub fn resolve_parts(
     if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
         return resolve_parts(&fixed, files, workers);
     }
+    // D-128: only the first overload of a Java method is a def; calls move to theirs below.
+    let jovl = java_overloads(results);
+    let jlater = java_later(&jovl);
+    if let Some(fixed) = java_without_later(results, &jlater) {
+        return resolve_parts(&fixed, files, workers);
+    }
     let corpus: Corpus = files.iter().cloned().collect();
 
     let quals = def_qualifiers(results);
@@ -143,7 +152,7 @@ pub fn resolve_parts(
                 let ms = typed_methods
                     .entry(format!("{}\x00{name}", e.source))
                     .or_default();
-                if !contains(ms, &e.target) {
+                if !contains(ms, &e.target) && !jlater.contains(&e.target) {
                     ms.push(e.target.clone());
                 }
             }
@@ -781,6 +790,7 @@ pub fn resolve_parts(
         new_pos: &new_pos,
         refd: &refd,
         jvm_imp: &jvm_imp,
+        jovl: &jovl,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
         jm: &jm_lock,
@@ -968,6 +978,7 @@ pub fn resolve_parts(
         &supers,
         &edged_super,
         &edges,
+        &jovl,
     );
     edges.push(chains);
 
@@ -1298,6 +1309,8 @@ struct Binder<'a, 'j> {
     refd: &'a HashSet<Key2>,
     /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
     jvm_imp: &'a HashMap<Key2, String>,
+    /// D-128: the Java overload groups, by the id of the first overload.
+    jovl: &'a Overloads,
     /// Rust `Def`s whose node is not a function: a type that took the id of a function.
     rs_not_fn: &'a HashSet<String>,
     rs_trait_method: &'a HashSet<String>,
@@ -1346,6 +1359,11 @@ impl Binder<'_, '_> {
                         jm.bound(r).into_values().collect()
                     })
                     .contains(id)
+            };
+            let jargc = if self.jovl.is_empty() {
+                HashMap::new()
+            } else {
+                java_argc(r)
             };
             let typed_recv: HashMap<usize, &str> = r
                 .go_typed
@@ -2026,6 +2044,9 @@ impl Binder<'_, '_> {
                         },
                     );
                     continue;
+                }
+                if !tgt.is_empty() {
+                    tgt = java_pick(self.jovl, &tgt, jargc.get(&i).copied());
                 }
                 if tgt.is_empty() || tgt == c.caller_id {
                     continue;

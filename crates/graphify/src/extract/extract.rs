@@ -324,6 +324,8 @@ pub struct Result {
     pub exports: Vec<String>,
     pub type_aliases: Vec<String>,
     pub java_rets: Vec<String>,
+    /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
+    pub java_ovl: Vec<String>,
     pub cs_types: Vec<String>,
     /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
     /// import path of the package of the receiver's type: empty for a type of the file's own
@@ -362,6 +364,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     exports => "Exports" omitempty,
     type_aliases => "TypeAliases" omitempty,
     java_rets => "JavaRets" omitempty,
+    java_ovl => "JavaOvl" omitempty,
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
     go_fields => "GoFields" omitempty,

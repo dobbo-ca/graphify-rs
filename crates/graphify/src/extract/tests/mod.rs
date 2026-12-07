@@ -19,6 +19,7 @@ mod gotargets;
 mod handoff_js_resolve;
 mod idsalt;
 mod inherits;
+mod java_overloads;
 mod js_default_object;
 mod js_dynamic_import;
 mod js_module_binding;

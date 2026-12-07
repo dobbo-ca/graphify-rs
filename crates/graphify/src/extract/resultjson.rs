@@ -154,6 +154,7 @@ impl Result {
             (r#","Exports":"#, &self.exports),
             (r#","TypeAliases":"#, &self.type_aliases),
             (r#","JavaRets":"#, &self.java_rets),
+            (r#","JavaOvl":"#, &self.java_ovl),
             (r#","CsTypes":"#, &self.cs_types),
             (r#","GoTyped":"#, &self.go_typed),
             (r#","CppTypes":"#, &self.cpp_types),

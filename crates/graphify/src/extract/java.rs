@@ -172,7 +172,27 @@ fn java_member(
     if mname.is_empty() {
         return;
     }
-    let mid = b.child_id(owner_id, &mname);
+    let mut mid = b.child_id(owner_id, &mname);
+    // D-128: the first overload keeps the plain id; a later one is keyed by arity and erased
+    // signature. `java_ovl` lists each overloaded name's group (`m first id arity`).
+    let (arity, sig) = java_signature(m, src);
+    // ponytail: a scan of the file's defs per method; an index if a file with thousands of methods shows up
+    if let Some(first) = b
+        .res
+        .defs
+        .iter()
+        .find(|d| d.id == mid)
+        .map(|d| d.id.clone())
+    {
+        let key = format!("m {first} {first} ");
+        if !b.res.java_ovl.iter().any(|s| s.starts_with(&key)) {
+            let a = rets.get(&format!("{first}\0")).cloned().unwrap_or_default();
+            b.res.java_ovl.push(format!("{key}{a}"));
+        }
+        mid = b.child_id(owner_id, &format!("{mname}({sig})"));
+        b.res.java_ovl.push(format!("m {first} {mid} {arity}"));
+    }
+    rets.insert(format!("{mid}\0"), arity);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
     b.res.edges.push(Edge {
         source: owner_id.to_string(),
@@ -212,6 +232,44 @@ fn java_member(
     }
     java_type_refs(b, &mid, m.child_by_field_name("type"), &skip, false, src);
     java_annotations(b, &mid, m, &skip, src);
+}
+
+/// D-128: a method's arity (`2`, or `2+` with a varargs last parameter) and its erased signature
+/// (`2:int,String[]`): each parameter type without type arguments or spaces.
+fn java_signature(m: Node<'_>, src: &[u8]) -> (String, String) {
+    let mut types: Vec<String> = Vec::new();
+    let mut varargs = false;
+    if let Some(ps) = m.child_by_field_name("parameters") {
+        for i in 0..ps.named_child_count() {
+            let Some(p) = ps.named_child(i) else { continue };
+            let spread = p.kind() == "spread_parameter";
+            if p.kind() != "formal_parameter" && !spread {
+                continue;
+            }
+            let t = p.child_by_field_name("type").or_else(|| {
+                (0..p.named_child_count())
+                    .filter_map(|j| p.named_child(j))
+                    .find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
+            });
+            let mut depth = 0;
+            let mut ty = String::new();
+            for ch in t.map(|t| node_text(t, src)).unwrap_or_default().chars() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ if depth == 0 && !ch.is_whitespace() => ty.push(ch),
+                    _ => {}
+                }
+            }
+            if spread {
+                varargs = true;
+                ty.push_str("[]");
+            }
+            types.push(ty);
+        }
+    }
+    let arity = format!("{}{}", types.len(), if varargs { "+" } else { "" });
+    (arity, format!("{}:{}", types.len(), types.join(",")))
 }
 
 /// Go `javaEnumConstant`: records an enum constant as a `case_of` the enum type. A constant with
@@ -310,10 +368,100 @@ fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u
                     recv = format!("#{chain}");
                 }
             }
+            let n = b.res.calls.len();
             b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
+            // D-128: the argument count picks the overload.
+            if b.res.calls.len() > n {
+                let argc = c
+                    .child_by_field_name("arguments")
+                    .map_or(0, |a| a.named_child_count());
+                b.res.java_ovl.push(format!("c {n} {argc}"));
+            }
         }
         true
     });
+}
+
+/// D-128: the overload groups of `results` (first id -> `(id, parameters, varargs)` in order of
+/// declaration) and the call index -> argument count of one file.
+pub(crate) type Overloads = HashMap<String, Vec<(String, usize, bool)>>;
+
+pub(crate) fn java_overloads(results: &[Result]) -> Overloads {
+    let mut out = Overloads::new();
+    for r in results {
+        for s in &r.java_ovl {
+            let mut p = s.split(' ');
+            if let (Some("m"), Some(first), Some(id), Some(a)) =
+                (p.next(), p.next(), p.next(), p.next())
+            {
+                let n = a.trim_end_matches('+').parse().unwrap_or(0);
+                out.entry(first.to_string()).or_default().push((
+                    id.to_string(),
+                    n,
+                    a.ends_with('+'),
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn java_argc(r: &Result) -> HashMap<usize, usize> {
+    r.java_ovl
+        .iter()
+        .filter_map(|s| {
+            let mut p = s.split(' ');
+            let (Some("c"), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
+                return None;
+            };
+            Some((i.parse().ok()?, n.parse().ok()?))
+        })
+        .collect()
+}
+
+/// D-128: the overload of the group of `tgt` that `argc` arguments fit: the exact count first,
+/// then a varargs one; else `tgt` stays.
+pub(crate) fn java_pick(ovl: &Overloads, tgt: &str, argc: Option<usize>) -> String {
+    let (Some(group), Some(n)) = (ovl.get(tgt), argc) else {
+        return tgt.to_string();
+    };
+    group
+        .iter()
+        .find(|(_, k, v)| !v && *k == n)
+        .or_else(|| group.iter().find(|(_, k, v)| *v && n + 1 >= *k))
+        .map_or_else(|| tgt.to_string(), |(id, _, _)| id.clone())
+}
+
+/// D-128: the ids of the later overloads of each group.
+pub(crate) fn java_later(ovl: &Overloads) -> HashSet<String> {
+    ovl.iter()
+        .flat_map(|(first, g)| g.iter().map(|(id, _, _)| id).filter(move |id| *id != first))
+        .cloned()
+        .collect()
+}
+
+/// D-128: `results` without the defs of the later overloads, which no call binds by name (the
+/// first overload stands for the group and [`java_pick`] moves the edge). `None` when none.
+pub(crate) fn java_without_later(
+    results: &[Result],
+    later: &HashSet<String>,
+) -> Option<Vec<Result>> {
+    if !results
+        .iter()
+        .any(|r| r.defs.iter().any(|d| later.contains(&d.id)))
+    {
+        return None;
+    }
+    Some(
+        results
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r.defs.retain(|d| !later.contains(&d.id));
+                r
+            })
+            .collect(),
+    )
 }
 
 /// Go `javaInNestedType`: upstream's caller there is the inner method.
@@ -915,21 +1063,29 @@ pub(crate) fn resolve_java_chains(
     supers: &HashMap<String, Vec<String>>,
     edged_super: &HashSet<String>,
     edges: &[Vec<Edge>],
+    ovl: &Overloads,
 ) -> Vec<Edge> {
     struct ChainCall {
         c: CallText,
         file: File,
+        argc: Option<usize>,
     }
     let mut chains: Vec<ChainCall> = Vec::new();
     for r in results {
         if !r.file.ends_with(".java") {
             continue;
         }
-        for n in &r.calls {
+        let argc = if ovl.is_empty() {
+            HashMap::new()
+        } else {
+            java_argc(r)
+        };
+        for (i, n) in r.calls.iter().enumerate() {
             if r.call_text[n.recv as usize].starts_with('#') {
                 chains.push(ChainCall {
                     c: r.call(n),
                     file: file_of(&r.file),
+                    argc: argc.get(&i).copied(),
                 });
             }
         }
@@ -1094,7 +1250,10 @@ pub(crate) fn resolve_java_chains(
         if t.is_empty() {
             continue;
         }
-        let m = method_on(&t, &ch.c.callee);
+        let mut m = method_on(&t, &ch.c.callee);
+        if !m.is_empty() {
+            m = java_pick(ovl, &m, ch.argc);
+        }
         if !m.is_empty() && m != ch.c.caller_id {
             pairs.insert((ch.c.caller_id.clone(), m.clone()), false);
             hits.push((i, m));
