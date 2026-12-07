@@ -116,6 +116,26 @@ fn test_field_bound_twice_is_untyped() {
     assert!(!has(&got, "Svc.go() -calls-> Repo.save()"), "{got:?}");
 }
 
+#[test]
+fn test_rebound_parameter_does_not_type_field() {
+    let src = INJ.replace(
+        "        self.repo = repo\n",
+        "        repo = Other(repo)\n        self.repo = repo\n",
+    ) + "\nclass Other:\n    def __init__(self, r):\n        pass\n";
+    let got = edges(&[("a.py", &src)]);
+    assert!(!has(&got, "Svc.go() -calls-> Repo.save()"), "{got:?}");
+}
+
+#[test]
+fn test_local_carry_types_field() {
+    let src = INJ.replace(
+        "    def __init__(self, repo: Repo):\n        self.repo = repo\n",
+        "    def __init__(self):\n        r = Repo()\n        self.repo = r\n",
+    );
+    let got = edges(&[("a.py", &src)]);
+    assert!(has(&got, "Svc.go() -calls-> Repo.save()"), "{got:?}");
+}
+
 const RESPONSE: &str = concat!(
     "class Response:\n",
     "    def __init__(self):\n",

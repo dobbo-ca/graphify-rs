@@ -1309,19 +1309,20 @@ impl Py<'_> {
             if m.kind() != "function_definition" {
                 continue;
             }
+            // The method's locals as py_local_typer types them: a name bound twice is "".
             let mut params: HashMap<String, String> = HashMap::new();
-            if let Some(ps) = m.child_by_field_name("parameters") {
-                for j in 0..ps.named_child_count() {
-                    let Some(q) = ps.named_child(j) else { continue };
-                    let nm = match q.kind() {
-                        "typed_parameter" => q.named_child(0),
-                        "typed_default_parameter" => q.child_by_field_name("name"),
-                        _ => continue,
-                    };
-                    if let Some(nm) = nm {
-                        params.insert(node_text(nm, src).into_owned(), field_text(q, "type", src));
+            let ret = |f: Node<'_>| py_call_ret(m, f, src);
+            for part in ["parameters", "body"] {
+                super::builder::walk(m.child_by_field_name(part), |c| {
+                    if matches!(
+                        c.kind(),
+                        "function_definition" | "class_definition" | "lambda"
+                    ) {
+                        return false;
                     }
-                }
+                    py_local_typer(c, &mut params, src, &ret);
+                    true
+                });
             }
             super::builder::walk(m.child_by_field_name("body"), |c| {
                 if matches!(
