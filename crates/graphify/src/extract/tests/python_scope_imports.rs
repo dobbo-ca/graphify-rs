@@ -152,6 +152,19 @@ fn test_py_external_from_import_does_not_bind_same_named_local() {
     }
 }
 
+// A package the corpus holds, imported from a non-ancestor directory, still binds.
+#[test]
+fn test_py_from_import_of_package_init_binds() {
+    let got = call_edges(&[
+        ("src/mypkg/__init__.py", "def f():\n    pass\n"),
+        (
+            "tests/test_a.py",
+            "from mypkg import f\n\ndef t():\n    f()\n",
+        ),
+    ]);
+    assert_eq!(got, vec!["t() -> src/mypkg/__init__.py:f()".to_string()]);
+}
+
 // Importing another symbol from a decoy module is not evidence for the external name.
 #[test]
 fn test_py_other_symbol_from_decoy_is_not_call_evidence() {

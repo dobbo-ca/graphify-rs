@@ -1957,7 +1957,12 @@ impl Binder<'_, '_> {
                         let stem = &spec[spec.rfind('.').map_or(0, |i| i + 1)..];
                         if from && !stem.is_empty() {
                             tgt = unique(ids(self.global, name), |id| {
-                                text(owner, id).is_empty() && stem_name(text(id_file, id)) == stem
+                                let f = text(id_file, id);
+                                // A package's `__init__.py` is the module its directory names.
+                                text(owner, id).is_empty()
+                                    && (stem_name(f) == stem
+                                        || stem_name(f) == "__init__"
+                                            && path::base(&path::dir(f)) == stem)
                             });
                         }
                         if tgt.is_empty() {
