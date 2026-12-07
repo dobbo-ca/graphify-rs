@@ -978,7 +978,6 @@ pub fn resolve_parts(
         &supers,
         &edged_super,
         &edges,
-        &jovl,
     );
     edges.push(chains);
 
@@ -986,7 +985,7 @@ pub fn resolve_parts(
     // method so directed walks do not stop at the interface.
     let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
-    dispatch.extend(resolve_jvm_dispatch(&nodes, &edges));
+    dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
     edges.push(dispatch);
     (nodes, edges)
 }

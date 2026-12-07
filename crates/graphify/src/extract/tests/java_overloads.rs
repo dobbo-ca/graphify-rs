@@ -129,3 +129,51 @@ fn test_same_count_overloads_bind_to_the_first() {
     assert_eq!(put[0], "s_java_s_put");
     assert_eq!(g.called(g.ids("S.call()")[0]), [put[0]]);
 }
+
+#[test]
+fn test_a_count_that_fits_several_overloads_binds_to_the_first() {
+    let g = G::new(&[(
+        "T.java",
+        "public class T {
+    static void f() { }
+    static void f(int x) { }
+    static void f(String x) { }
+    static void call() { f(1); }
+}
+",
+    )]);
+    let f = g.ids("T.f()");
+    assert_eq!(f.len(), 3, "{:?}", g.nodes);
+    assert_eq!(g.called(g.ids("T.call()")[0]), [f[0]]);
+}
+
+#[test]
+fn test_an_overloaded_implementer_keeps_its_dispatch_edge() {
+    crate::extract::kinds::register_kinds();
+    let srcs = [
+        (
+            "G.java",
+            "public interface G {\n    void greet(String s);\n}\n",
+        ),
+        (
+            "H.java",
+            "public class H implements G {
+    public void greet(String s) { }
+    public void greet() { }
+}
+",
+        ),
+    ];
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+    let n = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "dispatches_to")
+        .count();
+    assert_eq!(n, 1, "{:?}", ext.edges);
+}

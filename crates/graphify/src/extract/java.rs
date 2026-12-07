@@ -176,6 +176,7 @@ fn java_member(
     // D-128: the first overload keeps the plain id; a later one is keyed by arity and erased
     // signature. `java_ovl` lists each overloaded name's group (`m first id arity`).
     let (arity, sig) = java_signature(m, src);
+    let mut first_id = None;
     // ponytail: a scan of the file's defs per method; an index if a file with thousands of methods shows up
     if let Some(first) = b
         .res
@@ -190,6 +191,7 @@ fn java_member(
             b.res.java_ovl.push(format!("{key}{a}"));
         }
         mid = b.child_id(owner_id, &format!("{mname}({sig})"));
+        first_id = Some(first);
         b.res.java_ovl.push(format!("m {first} {mid} {arity}"));
     }
     rets.insert(format!("{mid}\0"), arity);
@@ -211,12 +213,12 @@ fn java_member(
     });
     java_calls(b, m.child_by_field_name("body"), &mid, src);
     if m.kind() == "method_declaration" {
-        // Overloads share a node: keep agreement.
-        bind_type(
-            rets,
-            &mid,
-            &java_recv_type(m.child_by_field_name("type"), src),
-        );
+        // Chain links type the first overload: it keeps agreement or clears.
+        let ret = java_recv_type(m.child_by_field_name("type"), src);
+        bind_type(rets, &mid, &ret);
+        if let Some(first) = &first_id {
+            bind_type(rets, first, &ret);
+        }
     }
 
     let skip = java_type_params(m, src, skip);
@@ -257,7 +259,7 @@ fn java_signature(m: Node<'_>, src: &[u8]) -> (String, String) {
                 match ch {
                     '<' => depth += 1,
                     '>' => depth -= 1,
-                    _ if depth == 0 && !ch.is_whitespace() => ty.push(ch),
+                    _ if depth == 0 && !gostd::unicode::is_space(ch) => ty.push(ch),
                     _ => {}
                 }
             }
@@ -419,17 +421,22 @@ pub(crate) fn java_argc(r: &Result) -> HashMap<usize, usize> {
         .collect()
 }
 
-/// D-128: the overload of the group of `tgt` that `argc` arguments fit: the exact count first,
-/// then a varargs one; else `tgt` stays.
+/// D-128: the overload of the group of `tgt` that `argc` arguments fit: the only exact count, else
+/// the only varargs one; with none or several `tgt` stays.
 pub(crate) fn java_pick(ovl: &Overloads, tgt: &str, argc: Option<usize>) -> String {
     let (Some(group), Some(n)) = (ovl.get(tgt), argc) else {
         return tgt.to_string();
     };
-    group
-        .iter()
-        .find(|(_, k, v)| !v && *k == n)
-        .or_else(|| group.iter().find(|(_, k, v)| *v && n + 1 >= *k))
-        .map_or_else(|| tgt.to_string(), |(id, _, _)| id.clone())
+    let exact: Vec<_> = group.iter().filter(|(_, k, v)| !v && *k == n).collect();
+    let fits = if exact.is_empty() {
+        group.iter().filter(|(_, k, v)| *v && n + 1 >= *k).collect()
+    } else {
+        exact
+    };
+    match fits[..] {
+        [(id, _, _)] => id.clone(),
+        _ => tgt.to_string(),
+    }
 }
 
 /// D-128: the ids of the later overloads of each group.
@@ -1063,8 +1070,8 @@ pub(crate) fn resolve_java_chains(
     supers: &HashMap<String, Vec<String>>,
     edged_super: &HashSet<String>,
     edges: &[Vec<Edge>],
-    ovl: &Overloads,
 ) -> Vec<Edge> {
+    let ovl = &java_overloads(results);
     struct ChainCall {
         c: CallText,
         file: File,
