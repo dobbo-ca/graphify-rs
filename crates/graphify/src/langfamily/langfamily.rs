@@ -16,18 +16,29 @@ fn by_ext(e: &str) -> &'static str {
         | ".svelte" | ".astro" | ".ejs" => "jsts",
         ".py" => "py",
         // JVM interop (Java/Kotlin/Scala)
-        ".java" | ".kt" | ".kts" | ".scala" | ".sc" => "jvm",
+        ".java" | ".kt" | ".kts" | ".scala" | ".sc" | ".groovy" | ".gradle" => "jvm",
         // C-family: shared headers, C/C++ mix
-        ".c" | ".h" | ".cc" | ".cpp" | ".cxx" | ".hpp" | ".hh" | ".hxx" => "native",
-        ".cs" => "dotnet",
+        ".c" | ".h" | ".cc" | ".cpp" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh"
+        | ".metal" | ".m" | ".mm" | ".swift" => "native",
+        ".cs" | ".vb" | ".razor" | ".cshtml" | ".xaml" => "dotnet",
         // Ruby (.rake tasks are plain Ruby, #1784)
         ".rb" | ".rake" => "ruby",
-        ".php" | ".phtml" => "php",
-        ".lua" => "lua",
+        ".php" | ".phtml" | ".php3" | ".php4" | ".php5" | ".php7" | ".phps" => "php",
+        ".lua" | ".luau" => "lua",
         ".jl" => "julia",
         ".zig" => "zig",
         ".v" | ".sv" | ".svh" | ".vh" => "verilog",
         ".sh" | ".bash" => "shell",
+        // D-160: the single-language families of upstream `_LANG_FAMILY_BY_EXT` (#5247)
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => "cobol",
+        ".liquid" => "liquid",
+        ".r" => "r",
+        ".sol" => "solidity",
+        ".erl" | ".hrl" | ".escript" => "erlang",
+        ".ex" | ".exs" => "elixir",
+        ".dart" => "dart",
+        ".sql" => "sql",
+        ".ps1" | ".psm1" | ".psd1" => "powershell",
         _ => "",
     }
 }
