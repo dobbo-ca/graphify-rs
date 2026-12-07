@@ -283,6 +283,19 @@ fn import_query_and_fragment_are_stripped_d099() {
         "{:?}",
         o.1
     );
+    // A non-relative specifier is not cut.
+    let a = resolve_src(&[
+        ("x.js", "export function f() {}\n"),
+        (
+            "b.js",
+            "import { f } from '@/x.js?v=1';\nexport function m() { f(); }\n",
+        ),
+    ]);
+    assert!(
+        !has(&a, "b.js:b.js", "imports_from", "x.js:x.js"),
+        "{:?}",
+        a.1
+    );
     let c = resolve_src(&[
         ("C#/api.h", "int api(void);\n"),
         (
