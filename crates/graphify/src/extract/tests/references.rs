@@ -772,13 +772,12 @@ enum En { A { Ghost15 f; }, B; Dep f; }
         // type bound to an enum constant
         &[["a/Svc.java:Svc", "references", "a/St.java:OK"]],
     );
-    // a varargs parameter gave a stub
     check_no_stubs(
         &nodes,
-        &[
-            "T", "U", "Num", "String", "List", "Map", "Class", "int", "Ghost9",
-        ],
+        &["T", "U", "Num", "String", "List", "Map", "Class", "int"],
     );
+    // D-131: a varargs parameter gives a stub (Go: none)
+    assert!(nodes.contains(&[String::new(), "Ghost9".to_string()]));
 }
 
 // A type nested in the file must not bind to a top-level namesake elsewhere.

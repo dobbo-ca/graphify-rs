@@ -429,8 +429,15 @@ impl Builder {
                     }
                     stack.extend(next.into_iter().rev());
                 }
-                "compound_type" | "infix_type" | "function_type" | "tuple_type"
-                | "annotated_type" | "projected_type" | "match_type" | "type_case_clause" => {
+                "compound_type"
+                | "infix_type"
+                | "function_type"
+                | "tuple_type"
+                | "annotated_type"
+                | "projected_type"
+                | "match_type"
+                | "type_case_clause"
+                | "repeated_parameter_type" => {
                     push_named_rev(&mut stack, t);
                 }
                 _ => {}

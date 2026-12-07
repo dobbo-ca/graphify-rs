@@ -224,16 +224,29 @@ fn java_member(
     let skip = java_type_params(m, src, skip);
     if let Some(ps) = m.child_by_field_name("parameters") {
         for i in 0..ps.named_child_count() {
-            // A varargs parameter gives nothing upstream.
-            if let Some(p) = ps.named_child(i)
-                && p.kind() == "formal_parameter"
-            {
-                java_type_refs(b, &mid, p.child_by_field_name("type"), &skip, false, src);
+            // D-131: a varargs parameter references its element type.
+            if let Some(p) = ps.named_child(i) {
+                match p.kind() {
+                    "formal_parameter" => {
+                        java_type_refs(b, &mid, p.child_by_field_name("type"), &skip, false, src)
+                    }
+                    "spread_parameter" => {
+                        java_type_refs(b, &mid, java_spread_type(p), &skip, false, src)
+                    }
+                    _ => {}
+                }
             }
         }
     }
     java_type_refs(b, &mid, m.child_by_field_name("type"), &skip, false, src);
     java_annotations(b, &mid, m, &skip, src);
+}
+
+/// The type node of a `spread_parameter`: its first child that is not modifiers or the name.
+fn java_spread_type(p: Node<'_>) -> Option<Node<'_>> {
+    (0..p.named_child_count())
+        .filter_map(|j| p.named_child(j))
+        .find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
 }
 
 /// D-128: a method's arity (`2`, or `2+` with a varargs last parameter) and its erased signature
@@ -981,17 +994,7 @@ fn java_record_components(
             "formal_parameter" => {
                 java_type_refs(b, type_id, p.child_by_field_name("type"), skip, false, src)
             }
-            "spread_parameter" => {
-                for j in 0..p.named_child_count() {
-                    if let Some(c) = p.named_child(j)
-                        && c.kind() != "modifiers"
-                        && c.kind() != "variable_declarator"
-                    {
-                        java_type_refs(b, type_id, Some(c), skip, false, src);
-                        break;
-                    }
-                }
-            }
+            "spread_parameter" => java_type_refs(b, type_id, java_spread_type(p), skip, false, src),
             _ => {}
         }
     }

@@ -1816,6 +1816,9 @@ fn cs_params(b: &mut Builder, id: &str, ps: Node<'_>, skip: &HashSet<String>, sr
     for p in named(ps) {
         if p.kind() == "parameter" {
             cs_type_refs(b, id, p.child_by_field_name("type"), skip, src);
+        } else if matches!(p.kind(), "array_type" | "generic_name" | "qualified_name") {
+            // The grammar leaves the type of `params T[] xs` beside its parameter node.
+            cs_type_refs(b, id, Some(p), skip, src);
         }
     }
 }
