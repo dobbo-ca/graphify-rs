@@ -7,8 +7,8 @@ mod okf;
 mod oldnodes;
 
 pub use export::{
-    ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, read_shrink_guard,
-    to_json,
+    ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, pretty_json,
+    read_shrink_guard, to_json,
 };
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
 pub use okf::okf_from_json;

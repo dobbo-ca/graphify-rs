@@ -50,6 +50,27 @@ fn test_merge_unions_nodes_and_edges() {
     assert_eq!(g.links.len(), 2, "links, want 2");
 }
 
+/// D-172: merge writes compact JSON unless `GRAPHIFY_PRETTY_JSON` is set.
+#[test]
+fn test_merge_driver_compact_output() {
+    let doc = r#"{"directed":true,"multigraph":false,"graph":{},
+"nodes":[
+ {"id":"a","label":"a b()"}
+],
+"links":[]}"#;
+    let (_c, current) = write_file(doc);
+    let (_o, other) = write_file(doc);
+    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    let out = fs::read_to_string(&current).expect("read");
+    assert!(
+        out.starts_with(
+            r#"{"directed":true,"multigraph":false,"graph":{},"nodes":[{"id":"a","label":"a b()"#
+        ),
+        "{out}"
+    );
+    assert!(!out.contains('\n'), "{out}");
+}
+
 #[test]
 fn test_merge_keeps_both_directions_and_relations() {
     // a->b calls and b->a calls are distinct edges; a->b calls and a->b imports are also
@@ -90,7 +111,7 @@ fn test_merge_preserves_node_attributes() {
         write_file(r#"{"directed":true,"multigraph":false,"graph":{},"nodes":[],"links":[]}"#);
     merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
-    for want in [r#""community": 2"#, r#""confidence_score": 0.5"#] {
+    for want in [r#""community":2"#, r#""confidence_score":0.5"#] {
         assert!(
             data.contains(want),
             "merged output lost attribute {want:?}:\n{data}"
@@ -115,9 +136,9 @@ fn test_merge_preserves_provenance_and_hyperedges() {
     merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
     for want in [
-        r#""hyperedges": ["#,
-        r#""id": "h1""#,
-        r#""built_at_commit": "abc123""#,
+        r#""hyperedges":["#,
+        r#""id":"h1""#,
+        r#""built_at_commit":"abc123""#,
     ] {
         assert!(
             data.contains(want),

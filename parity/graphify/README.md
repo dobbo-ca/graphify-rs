@@ -34,6 +34,7 @@ with `tool.poetry`); every file whose extension belongs to a group not in `group
   (`PATH`, `HOME=/home/gate`, `TZ=UTC`, `LC_ALL=C`), writes `<out>/t/<n>.{stdout,stderr,exit}`, then copies
   `graphify-out` of each corpus to `<out>/corpus/<name>/`, `/work` (damaged and cross-corpus inputs) to `<out>/work/`,
   and the hook files to `<out>/hook/`. Prints seconds per corpus (`<out>/times.txt`).
+- `run.sh` also sets `GRAPHIFY_PRETTY_JSON=1` inside `env -i` (D-172): graph.json is compact by default, and the gate compares Go's indented bytes; Go ignores the variable.
 - `compare.sh <go-out> <rs-out>`: the diff, see below. `filter.sh`, `groups.txt`, `groups.map`, `stdin/`.
 
 ## The switch

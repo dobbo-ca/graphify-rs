@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::cluster::node_community;
 use crate::export::export::{
-    JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
+    CompactWriter, JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
 };
 use crate::model::{Edge, Graph, Node, conf, file_of, line, rel};
 
@@ -169,5 +169,37 @@ fn test_write_json_matches_marshal_indent() {
                 }
             }
         }
+    }
+}
+
+/// D-172: the compact writer equals `Compact` of the indented document, for any write split.
+#[test]
+fn test_write_json_compact_is_whitespace_stripped_pretty() {
+    let (mut g, communities) = stream_graph(20, 30);
+    g.unclassified = BTreeMap::from([(".a \"b\\\" c".to_string(), 2)]);
+    let mut pretty = Vec::new();
+    write_json(&mut pretty, &g, &communities, "abc 123", 2, 8).expect("writeJSON");
+    let mut want = Vec::new();
+    gostd::json::compact(&mut want, &pretty, false).expect("compact");
+    assert!(want.len() < pretty.len() && !want.contains(&b'\n'));
+    for split in [1, 7, 4096] {
+        let mut got = Vec::new();
+        let mut c = CompactWriter::new(&mut got);
+        for part in pretty.chunks(split) {
+            std::io::Write::write_all(&mut c, part).expect("write");
+        }
+        assert!(got == want, "split {split}: compact output differs");
+    }
+}
+
+// D-172: GRAPHIFY_PRETTY_JSON parses like GRAPHIFY_FORCE (1, true, yes; trimmed, any case).
+#[test]
+fn test_pretty_flag_parses_like_env_force() {
+    use crate::export::export::pretty_flag;
+    for v in ["1", "true", "YES", " Yes "] {
+        assert!(pretty_flag(v), "{v:?} should enable");
+    }
+    for v in ["", "0", "false", "no", "2", "on"] {
+        assert!(!pretty_flag(v), "{v:?} should not enable");
     }
 }

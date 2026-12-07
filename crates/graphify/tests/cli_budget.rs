@@ -41,11 +41,7 @@ fn test_parse_budget_end_to_end() {
         report.contains("communities\n- ") && report.contains(BUDGET_LINE),
         "build: report lacks {BUDGET_LINE:?}:\n{report}"
     );
-    for want in [
-        r#""label": "A()""#,
-        r#""label": "B()""#,
-        r#""label": "s.jl""#,
-    ] {
+    for want in [r#""label":"A()""#, r#""label":"B()""#, r#""label":"s.jl""#] {
         assert!(graph.contains(want), "build: graph.json lacks {want}");
     }
 
@@ -78,7 +74,7 @@ fn test_parse_budget_end_to_end() {
         "fixed file: stdout = {stdout:?}, stderr = {stderr:?}, want one reparse and no warning"
     );
     assert!(
-        !report2.contains("skipped") && graph2.contains(r#""label": "f()""#),
+        !report2.contains("skipped") && graph2.contains(r#""label":"f()""#),
         "fixed file: report still has the line or the graph lacks f():\n{report2}"
     );
 

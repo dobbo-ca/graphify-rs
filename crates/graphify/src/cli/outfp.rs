@@ -54,12 +54,31 @@ pub(crate) fn out_flags(
     no_cluster: bool,
     results: &[ExtractResult],
 ) -> String {
+    out_flags_in(
+        crate::export::pretty_json(),
+        no_manifests,
+        cargo,
+        no_cluster,
+        results,
+    )
+}
+
+/// [`out_flags`] with the JSON form (D-172) given: a toggle of `GRAPHIFY_PRETTY_JSON` must
+/// rewrite graph.json, so the form is part of the fingerprint.
+fn out_flags_in(
+    pretty: bool,
+    no_manifests: bool,
+    cargo: bool,
+    no_cluster: bool,
+    results: &[ExtractResult],
+) -> String {
+    let form = if pretty { " pretty" } else { "" };
     if no_manifests {
-        return format!("nomanifests cargo={cargo} nocluster={no_cluster}");
+        return format!("nomanifests cargo={cargo} nocluster={no_cluster}{form}");
     }
     let b = gostd::json::marshal(&results[results.len() - 1]).unwrap_or_default();
     format!(
-        "cargo={cargo} nocluster={no_cluster} {}",
+        "cargo={cargo} nocluster={no_cluster} {}{form}",
         cache::hash_bytes(&b)
     )
 }

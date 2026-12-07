@@ -33,3 +33,16 @@ fn test_sig_of_sees_replaced_file() {
         "sig did not change"
     );
 }
+
+// D-172: switching GRAPHIFY_PRETTY_JSON must change the fingerprint so `update` rewrites graph.json.
+#[test]
+fn test_out_flags_include_json_form() {
+    for no_manifests in [true, false] {
+        let r = [crate::extract::Result::default()];
+        assert!(
+            super::out_flags_in(true, no_manifests, false, false, &r)
+                != super::out_flags_in(false, no_manifests, false, false, &r),
+            "json form missing from out_flags (no_manifests={no_manifests})"
+        );
+    }
+}

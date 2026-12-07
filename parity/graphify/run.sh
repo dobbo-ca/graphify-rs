@@ -59,7 +59,7 @@ while IFS= read -r line; do
   t0=$(date +%s)
   ( cd "$dir" || exit 127
     eval "set -- $rest"
-    exec env -i PATH="$PATH" HOME=/home/gate TZ=UTC LC_ALL=C /usr/local/bin/graphify "$@"
+    exec env -i PATH="$PATH" HOME=/home/gate TZ=UTC LC_ALL=C GRAPHIFY_PRETTY_JSON=1 /usr/local/bin/graphify "$@"
   ) < "$stdin" > "$out/t/$n.stdout" 2> "$out/t/$n.stderr"
   echo $? > "$out/t/$n.exit"
   echo "$corpus $(( $(date +%s) - t0 ))" >> "$out/times.raw"
