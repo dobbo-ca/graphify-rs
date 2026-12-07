@@ -733,6 +733,10 @@ impl Ex<'_> {
                     }
                 }
             }
+            // `for<'a> Tr<&'a X>`: the bound is the trait, so the outer relation stays.
+            "higher_ranked_trait_bound" => {
+                self.rust_type_refs(id, t.child_by_field_name("type"), rel)
+            }
             "generic_type" => {
                 self.rust_type_refs(id, t.child_by_field_name("type"), rel);
                 self.rust_type_refs(id, t.child_by_field_name("type_arguments"), "references");
@@ -766,7 +770,10 @@ impl Ex<'_> {
 
     /// `plain`: the name is written bare, so a `use` of the file may bring it in.
     fn rust_ref(&mut self, id: &str, name: &str, rel: &str, loc: Loc, plain: bool) {
-        if !self.tparams.contains(name) && (!rust_builtin(name) || self.local.contains(name)) {
+        // A type parameter is a bare name: `tree::Node` is a real type even beside `<Node>`.
+        if !(plain && self.tparams.contains(name))
+            && (!rust_builtin(name) || self.local.contains(name))
+        {
             let n = self.b.res.type_refs.len();
             self.b.ref_(id, name, rel, false, loc);
             // graphify-rs-0gc.5: the resolver binds it by the crate the path of the `use` starts
