@@ -341,6 +341,10 @@ pub struct Result {
     pub go_typed: Vec<String>,
     /// A Go struct's named field and its type, as `Owner field Type`.
     pub go_fields: Vec<String>,
+    /// A Go interface declared in the file, as `Iface` (its own methods are `Def`s owned by
+    /// it), `Iface +Embedded` for an embedded type name and `Iface !` for a type-set or other
+    /// element that leaves its method set unknown.
+    pub go_ifaces: Vec<String>,
     /// The name in the `package` clause of a Go file.
     pub go_pkg: String,
     /// C++ declared types of fields (`F\tClass\tfield\tType`), parameters and locals
@@ -378,6 +382,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
     go_fields => "GoFields" omitempty,
+    go_ifaces => "GoIfaces" omitempty,
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,

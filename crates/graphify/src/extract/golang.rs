@@ -112,6 +112,15 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 b.go_values(n, src, &pkgs, &local_types);
             }
         }
+        // D-136: the initialiser of a package-level var runs at package init, with no
+        // enclosing function: its calls and types are the file's.
+        for i in 0..root.child_count() {
+            if let Some(n) = root.child(i)
+                && n.kind() == "var_declaration"
+            {
+                b.go_var_init(n, src, &rets, &pkgs);
+            }
+        }
         // Member nodes come after every function, method and type of the file, so that
         // they step aside for a node that owns their id.
         for i in 0..root.child_count() {
@@ -356,6 +365,48 @@ impl Builder {
         });
     }
 
+    /// D-136 (upstream #4867, #4932): the calls of a package-level `var` declaration, closure
+    /// bodies included, are calls of the file, and the file references the types its
+    /// declared types, composite literals and `new`/`make` arguments name. A closure body is
+    /// function code: its types are left alone.
+    fn go_var_init(
+        &mut self,
+        n: Node<'_>,
+        src: &[u8],
+        rets: &HashMap<String, String>,
+        pkgs: &HashMap<String, String>,
+    ) {
+        let file_id = self.file_id.clone();
+        self.go_calls(n, &file_id, "", src, rets);
+        let no_skip = HashSet::new();
+        walk(Some(n), |c| {
+            match c.kind() {
+                "func_literal" => return false,
+                "var_spec" | "composite_literal" => {
+                    self.go_refs(
+                        &file_id,
+                        c.child_by_field_name("type"),
+                        &no_skip,
+                        src,
+                        line(c),
+                        pkgs,
+                    );
+                }
+                "argument_list" | "special_argument_list" => {
+                    for k in 0..c.named_child_count() {
+                        if let Some(a) = c.named_child(k)
+                            && (a.kind().ends_with("_type") || a.kind() == "type_identifier")
+                        {
+                            self.go_refs(&file_id, Some(a), &no_skip, src, line(c), pkgs);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+
     /// The field nodes of each struct type declared under the `type_declaration` n.
     fn go_struct_members(&mut self, n: Node<'_>, src: &[u8]) {
         for i in 0..n.child_count() {
@@ -436,10 +487,21 @@ impl Builder {
             }
             let id = self.id(&[&name]);
             let skip = go_type_params(c.child_by_field_name("type_parameters"), "identifier", src);
+            self.res.go_ifaces.push(name.clone());
             for j in 0..t.named_child_count() {
                 let Some(m) = t.named_child(j) else { continue };
                 if m.kind() == "method_elem" || m.kind() == "method_spec" {
                     self.go_iface_method(&id, &name, m, &skip, src, pkgs);
+                } else if m.kind() == "type_elem" {
+                    // D-136: a lone type name embeds; a union, `~T`, a qualified or a generic
+                    // type leaves the method set unknown.
+                    let e = m.named_child(0).filter(|e| e.kind() == "type_identifier");
+                    self.res.go_ifaces.push(match e {
+                        Some(e) if m.named_child_count() == 1 => {
+                            format!("{name} +{}", node_text(e, src))
+                        }
+                        _ => format!("{name} !"),
+                    });
                 }
             }
         }
@@ -617,8 +679,13 @@ impl Builder {
         src: &[u8],
         rets: &HashMap<String, String>,
     ) {
-        // Calls count only inside the body, which is the last child of fn.
-        let body_start = func.child_by_field_name("body").map(|b| b.start_byte());
+        // Calls count only inside the body, which is the last child of fn; a package-level
+        // `var` declaration (D-136) is all body.
+        let body_start = if func.kind() == "var_declaration" {
+            Some(0)
+        } else {
+            func.child_by_field_name("body").map(|b| b.start_byte())
+        };
         // The scope is flat, so a receiver is typed only once every local is seen.
         struct Site {
             callee: String,

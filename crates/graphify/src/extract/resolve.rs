@@ -17,7 +17,7 @@ use gostd::strings::{equal_fold, to_lower};
 
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
-use super::dispatch::{resolve_c_sharp_dispatch, resolve_jvm_dispatch};
+use super::dispatch::{resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch};
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, Imp, ImportAlias, Result};
 use super::java::{
     Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
@@ -1111,6 +1111,8 @@ pub fn resolve_parts(
     let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
+    // D-136: Go interfaces are implemented implicitly, by method set.
+    dispatch.extend(resolve_go_dispatch(results, &nodes));
     edges.push(dispatch);
     // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
     cpp.fold_members(&mut nodes, &mut edges);
