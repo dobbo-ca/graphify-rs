@@ -3527,6 +3527,8 @@ pub(crate) fn import_targets(
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
                 spec = format!("./{spec}");
             }
+            // D-099: `./m.js?v=1` / `./m.js#x` name `m.js`; a C `#include "C#/api.h"` keeps its `#`.
+            spec.truncate(js_spec_path(&im.file, &spec).len());
             if path::ext(from) == ".rb" && path::ext(&spec) != ".rb" {
                 spec.push_str(".rb");
             }
@@ -3560,10 +3562,19 @@ fn is_jvm(file: &str) -> bool {
     matches!(path::ext(file), ".java" | ".kt" | ".kts")
 }
 
+/// A JS/TS relative specifier without its `?query` / `#fragment` (upstream cuts only when it
+/// starts with '.'; an alias like '@/x.js?v=1' is left whole).
+fn js_spec_path<'a>(file: &str, spec: &'a str) -> &'a str {
+    match spec.find(['?', '#']) {
+        Some(i) if spec.starts_with('.') && js_like(file) => &spec[..i],
+        _ => spec,
+    }
+}
+
 /// Go `jsSelfFallback`: a './x.js' that fell back to the importing file itself, which upstream
 /// drops.
 fn js_self_fallback(im: &Imp, targets: &[String]) -> bool {
-    let ext = path::ext(&im.spec);
+    let ext = path::ext(js_spec_path(&im.file, &im.spec));
     targets.len() == 1
         && targets[0] == im.file
         && (ext == ".js" || ext == ".jsx")

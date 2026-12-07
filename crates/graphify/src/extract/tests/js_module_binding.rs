@@ -254,3 +254,58 @@ fn class_named_like_its_file_still_binds() {
     assert!(c.iter().any(|t| t.ends_with("Widget.make()")), "{o:?}");
     assert!(c.iter().any(|t| t.ends_with("Widget.draw()")), "{o:?}");
 }
+
+// d96/jsq (graphify-rs-0gc.42, D-099): a `?query` or `#fragment` on a JS/TS relative specifier
+// is no part of the file name; a C include keeps its `#`.
+#[test]
+fn import_query_and_fragment_are_stripped_d099() {
+    let o = resolve_src(&[
+        (
+            "a.js",
+            "import { f } from './mod.js?v=1';\nimport { g } from './mod2.js#frag';\nexport function main() {\n  f();\n  g();\n}\n",
+        ),
+        ("mod.js", "export function f() {}\n"),
+        ("mod2.js", "export function g() {}\n"),
+    ]);
+    assert!(
+        has(&o, "a.js:a.js", "imports_from", "mod.js:mod.js"),
+        "{:?}",
+        o.1
+    );
+    assert!(
+        has(&o, "a.js:a.js", "imports_from", "mod2.js:mod2.js"),
+        "{:?}",
+        o.1
+    );
+    assert!(has(&o, "a.js:main()", "calls", "mod.js:f()"), "{:?}", o.1);
+    assert!(
+        !o.1.iter().any(|e| e[2].contains('?') || e[2].contains('#')),
+        "{:?}",
+        o.1
+    );
+    // A non-relative specifier is not cut.
+    let a = resolve_src(&[
+        ("x.js", "export function f() {}\n"),
+        (
+            "b.js",
+            "import { f } from '@/x.js?v=1';\nexport function m() { f(); }\n",
+        ),
+    ]);
+    assert!(
+        !has(&a, "b.js:b.js", "imports_from", "x.js:x.js"),
+        "{:?}",
+        a.1
+    );
+    let c = resolve_src(&[
+        ("C#/api.h", "int api(void);\n"),
+        (
+            "m.c",
+            "#include \"C#/api.h\"\nint m(void) {\n  return api();\n}\n",
+        ),
+    ]);
+    assert!(
+        has(&c, "m.c:m.c", "imports_from", "C#/api.h:api.h"),
+        "{:?}",
+        c.1
+    );
+}

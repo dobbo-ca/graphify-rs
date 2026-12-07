@@ -261,6 +261,17 @@ fn test_js_import_js_self_skip() {
     );
 }
 
+// The './self.js?v=1' form acts like './self.js': no self-loop.
+#[test]
+fn test_js_import_js_self_skip_query() {
+    crate::extract::kinds::register_kinds();
+    let got = edge_set(
+        &[("self.ts", "import './self.js?v=1';\nexport class X {}\n")],
+        &["imports_from"],
+    );
+    check_edges(&got, &[], &["self.ts:self.ts imports_from self.ts:self.ts"]);
+}
+
 // './x.js' is x.ts before x.js.ts or x.js/index.ts, as upstream tries it.
 #[test]
 fn test_js_import_js_swap_first() {
