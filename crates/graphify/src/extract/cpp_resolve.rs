@@ -625,14 +625,53 @@ impl CppTypes {
         self.classes.contains_key(name)
     }
 
-    /// The type of a field of `class`, unless the class is defined more than once.
-    fn field(&self, class: &str, name: &str) -> &str {
-        if self.classes.get(class).is_some_and(|d| d.len() > 1) {
+    /// The type of a field of `class`, unless the class is defined more than once. D-174: a field
+    /// the class does not declare is the one a base, however far up, declares; "" when two paths
+    /// reach one, a base is not defined in the corpus, or a method of that name lies in between.
+    /// Without `inherit` only the class's own field counts.
+    fn field(&self, class: &str, name: &str, inherit: bool) -> &str {
+        let own = |c: &str| {
+            self.fields
+                .get(&(c.to_string(), name.to_string()))
+                .map(String::as_str)
+        };
+        let once = |c: &str| !self.classes.get(c).is_some_and(|d| d.len() > 1);
+        if !once(class) {
             return "";
         }
-        self.fields
-            .get(&(class.to_string(), name.to_string()))
-            .map_or("", String::as_str)
+        if let Some(t) = own(class) {
+            return t;
+        }
+        if !inherit {
+            return "";
+        }
+        let mut found: Vec<&str> = Vec::new();
+        let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
+        while let Some((c, depth)) = todo.pop() {
+            if depth > 64 || !self.classes.contains_key(c) || !once(c) {
+                return "";
+            }
+            if depth > 0
+                && let Some(t) = own(c)
+            {
+                found.push(t);
+                continue;
+            }
+            if self.members.contains(&(c.to_string(), name.to_string())) {
+                return "";
+            }
+            todo.extend(
+                self.bases
+                    .get(c)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| (self.base_class(b), depth + 1)),
+            );
+        }
+        match found[..] {
+            [one] => one,
+            _ => "",
+        }
     }
 
     /// Whether the fields of `class` are all known: it and every base, however far up, are
@@ -803,11 +842,13 @@ impl CppTypes {
                 // The one local of that name: its type, which is not known or not certain.
                 Some(local) => local?.to_string(),
                 None if class.is_empty() || self.globals.contains(first) => return None,
-                None => self.field(class, first).to_string(),
+                None => self.field(class, first, class_known).to_string(),
             }
         };
         t = self.expand(&t);
         let mut op = parts[0].1;
+        // `this->f` in a method whose bases are not all known (#209 review): own fields only.
+        let mut inherit = first != "this" || class_known;
         for (f, next) in &parts[1..] {
             // Only `->` reaches through a smart pointer.
             if let Some(inner) = t.strip_prefix('~') {
@@ -819,7 +860,8 @@ impl CppTypes {
             if t.is_empty() {
                 return None;
             }
-            t = self.expand(self.field(&t, f));
+            t = self.expand(self.field(&t, f, inherit));
+            inherit = true;
             op = next;
         }
         // The last operator is the call's own, which `recv` does not hold.
