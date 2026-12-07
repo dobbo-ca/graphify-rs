@@ -347,6 +347,8 @@ pub struct Result {
     /// (`V\tcaller\tvar\tType`) and a method's class (`M\tcaller\tClass`), for the receivers
     /// of member calls.
     pub cpp_types: Vec<String>,
+    /// graphify-rs-0gc.59 (D-137): the ids of the Python methods that are a `@property`.
+    pub py_props: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
 }
@@ -378,6 +380,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     go_fields => "GoFields" omitempty,
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
+    py_props => "PyProps" omitempty,
     over_budget => "OverBudget" omitempty,
 });
 

@@ -26,7 +26,7 @@ use super::java::{
 use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
-use super::python::py_spec_stem;
+use super::python::{PY_PROP_RECV, py_spec_stem};
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::make_id;
 use crate::langfamily;
@@ -1653,6 +1653,10 @@ impl Binder<'_, '_> {
         let mut bare_rs: HashMap<String, Vec<String>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<String>>> = HashMap::new();
         let mut csm = CsMemo::default();
+        let py_props: HashSet<&str> = results
+            .iter()
+            .flat_map(|r| r.py_props.iter().map(String::as_str))
+            .collect();
         for r in results {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
@@ -1687,6 +1691,11 @@ impl Binder<'_, '_> {
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
+                // D-137: an attribute read of a Python property.
+                let prop = c.recv.starts_with(PY_PROP_RECV);
+                if prop {
+                    c.recv.drain(..PY_PROP_RECV.len());
+                }
                 // D-102: a C# member call's receiver code carries its argument count after \u{1}.
                 let argc = c
                     .recv
@@ -2466,9 +2475,17 @@ impl Binder<'_, '_> {
                 if !tgt.is_empty() {
                     tgt = java_pick(self.jovl, &tgt, jargc.get(&i).copied());
                 }
-                if tgt.is_empty() || tgt == c.caller_id {
+                if tgt.is_empty()
+                    || tgt == c.caller_id
+                    || (prop && !py_props.contains(tgt.as_str()))
+                {
                     continue;
                 }
+                let relation = if prop {
+                    Relation::REFERENCES
+                } else {
+                    Relation::CALLS
+                };
                 let score = if conf == Confidence::INFERRED && equal_fold(path::ext(&r.file), ".cs")
                 {
                     0.85
@@ -2503,7 +2520,7 @@ impl Binder<'_, '_> {
                     Edge {
                         source: c.caller_id,
                         target: tgt,
-                        relation: Relation::CALLS,
+                        relation,
                         confidence: conf,
                         source_file: rf,
                         source_location: c.loc,
