@@ -36,6 +36,7 @@ mod python_bare_samefile;
 mod python_builtins_aliases;
 mod python_import_guided;
 mod python_imports;
+mod python_pep420_src;
 mod rationale_scan;
 mod recvtail;
 mod references;
