@@ -119,6 +119,9 @@ pub(super) const CASES: &[Case] = &[
             "Use.CallResult()[Use.cs] -> Agent.Next()[Model.cs] INFERRED 0.85",
             "Use.FieldChain()[Use.cs] -> Look.Animate()[Model.cs] INFERRED 0.85",
             "Use.One()[Use.cs] -> Look.Animate()[Model.cs] INFERRED 0.85",
+            // D-142: Go binds neither the static member chain nor the qualified type.
+            "Use.Qualified()[Use.cs] -> Util.Help()[Model.cs] EXTRACTED 1",
+            "Use.Static()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
         ],
     },
     Case {
@@ -185,6 +188,9 @@ pub(super) const CASES: &[Case] = &[
             "M.Order()[M.cs] -> M.Helper()[M.cs] INFERRED 0.85",
             "M.Same()[M.cs] -> Local[M.cs] EXTRACTED 1",
             "M.Twice()[M.cs] -> Piece.Use()[K.cs] INFERRED 0.85",
+            // D-142: Go lets the references edge of the signature stand for the `new`.
+            "M.WithParam()[M.cs] -> Piece[K.cs] INFERRED 0.85",
+            "M.WithReturn()[M.cs] -> Piece[K.cs] INFERRED 0.85",
         ],
     },
     Case {
@@ -792,6 +798,8 @@ public interface IM{ T Map<S,T>(S s); T Map<T>(object s); }
         want: &[
             // D-127 leaves the two same-count `Map` overloads unbound (upstream binds the first),
             // so neither call gets an IM.Map edge.
+            // D-142: the type argument's references edge no longer stands for the `new Src()`.
+            "U.A()[Use.cs] -> Src[Lib.cs] INFERRED 0.85",
             "U.B()[Use.cs] -> Src[Lib.cs] INFERRED 0.85",
         ],
     },
@@ -847,6 +855,8 @@ public class U { public void M(){ new Box<int>(); } }
         ],
         want: &[
             // Later Desc<T> refs hide Desc.
+            // D-142: the return type's references edge no longer stands for the `new Desc<T>`.
+            "Conv.Convert()[P.cs] -> Desc[P.cs] INFERRED 0.85",
             "Conv2.M()[P.cs] -> Desc[P.cs] INFERRED 0.85",
             "U.M()[Q.cs] -> Box[Q.cs] EXTRACTED 1",
         ],
@@ -934,8 +944,9 @@ namespace App { public class Shop { public void A() { new Piece(); } public void
             ),
         ],
         want: &[
-            // B's references edge holds the pair.
+            // D-142: B's references edge no longer holds the pair.
             "Shop.A()[Use.cs] -> Piece[P1.cs] INFERRED 0.85",
+            "Shop.B()[Use.cs] -> Piece[P1.cs] INFERRED 0.85",
         ],
     },
     Case {

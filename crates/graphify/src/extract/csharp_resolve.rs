@@ -18,7 +18,7 @@ use gostd::unicode::{is_letter, is_number};
 
 use super::extract::Result;
 use super::resolve::{contains, keep};
-use crate::model::{Confidence, Edge, Relation};
+use crate::model::{Confidence, Relation};
 
 /// Go `csTwin`: one of the generic twins upstream keeps apart, its own methods and base names,
 /// kept for the one a type name stands for.
@@ -39,6 +39,8 @@ type Twin = Option<usize>;
 pub(crate) struct CsIndex<'a> {
     /// top-level type id -> namespace
     ns: HashMap<String, String>,
+    /// D-142: every namespace some type is declared in, and each of its parents
+    namespaces: HashSet<String>,
     /// type name -> type ids, by file, once per upstream node
     by_name: HashMap<String, Vec<String>>,
     /// name\0namespace -> first such id of by_name
@@ -65,10 +67,6 @@ pub(crate) struct CsIndex<'a> {
     shadow: HashSet<String>,
     /// file, a name its type refs make a stub of
     stubs: HashSet<[String; 2]>,
-    /// source\0name of a C# type ref
-    named: HashSet<String>,
-    /// source\0target of a C# type ref edge
-    refs: HashSet<String>,
     /// method -> its type
     owner: &'a HashMap<String, String>,
     local: &'a HashMap<[String; 2], Vec<String>>,
@@ -132,7 +130,6 @@ fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_cs_index<'a>(
     results: &'a [Result],
-    inherit: &[Edge],
     owner: &'a HashMap<String, String>,
     local: &'a HashMap<[String; 2], Vec<String>>,
     id_file: &'a HashMap<String, String>,
@@ -142,6 +139,7 @@ pub(crate) fn new_cs_index<'a>(
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
         ns: HashMap::new(),
+        namespaces: HashSet::new(),
         by_name: HashMap::new(),
         by_ns: HashMap::new(),
         by_key: HashMap::new(),
@@ -155,8 +153,6 @@ pub(crate) fn new_cs_index<'a>(
         nested_in: HashMap::new(),
         shadow: HashSet::new(),
         stubs: HashSet::new(),
-        named: HashSet::new(),
-        refs: HashSet::new(),
         owner,
         local,
         id_file,
@@ -195,6 +191,11 @@ pub(crate) fn new_cs_index<'a>(
             // Go indexes parts[1]; every entry holds "id ns".
             let ns = parts.get(1).copied().unwrap_or("");
             x.ns.insert(id.to_string(), ns.to_string());
+            let mut n = ns;
+            while !n.is_empty() {
+                x.namespaces.insert(n.to_string());
+                n = n.rfind('.').map_or("", |i| &n[..i]);
+            }
             x.upper.insert(id.to_string(), upper);
             let mut arity = "";
             let mut tw: Twin = None;
@@ -344,7 +345,6 @@ pub(crate) fn new_cs_index<'a>(
             if !t.arg {
                 x.stubs.insert([r.file.clone(), t.name.clone()]);
             }
-            x.named.insert(format!("{}\0{}", t.from_id, t.name));
         }
     }
     for (name, ids) in &mut x.by_name {
@@ -355,11 +355,6 @@ pub(crate) fn new_cs_index<'a>(
             if !x.upper.get(id).copied().unwrap_or(false) && !x.by_ns.contains_key(&k) {
                 x.by_ns.insert(k, id.clone());
             }
-        }
-    }
-    for e in inherit {
-        if equal_fold(path::ext(e.source_file.as_str()), ".cs") {
-            x.refs.insert(format!("{}\0{}", e.source, e.target));
         }
     }
     for (class, m, name, low, max) in exts {
@@ -532,7 +527,7 @@ impl CsIndex<'_> {
         if recv == "new" || recv.starts_with("new ") {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
-            let (t, conf) = self.bind_new(m, file, caller, callee, prefix, enc);
+            let (t, conf) = self.bind_new(m, file, callee, prefix, enc);
             if t == enc {
                 // Upstream's contains edge wins.
                 return (String::new(), conf);
@@ -570,12 +565,20 @@ impl CsIndex<'_> {
                 t = self.resolve(typ, enc, true);
             }
             conf = Confidence::EXTRACTED;
+        } else if let Some(p) = recv.strip_prefix('@') {
+            // D-142: a type path, or a static member chain of one.
+            (t, conf) = self.path(p, enc);
         } else if let Some(r) = recv.strip_prefix('?') {
             let (u, f, chain) = match r.split_once(' ') {
                 Some((u, f)) => (u, f, true),
                 None => (r, "", false),
             };
-            t = self.resolve(u, enc, true);
+            if let Some(p) = u.strip_prefix('@') {
+                // D-142: a local typed by a path.
+                (t, conf) = self.path(p, enc);
+            } else {
+                t = self.resolve(u, enc, true);
+            }
             if !t.is_empty() && t != "^" && chain {
                 let hit = self.lookup(&t, None, f, &self.fields, None);
                 let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
@@ -594,6 +597,117 @@ impl CsIndex<'_> {
             }
         }
         (hit, conf)
+    }
+
+    /// D-142: whether `enc` or a base of it in the corpus has a field or property `name` (a value)
+    /// or a nested type of that name (which comes before any namespace).
+    fn member_named(&self, enc: &str, name: &str, value: bool) -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut q = vec![enc];
+        while let Some(id) = q.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.nested.contains(&format!("{id}\0{name}"))
+                || value && !list(&self.fields, &format!("{id}\0{name}")).is_empty()
+            {
+                return true;
+            }
+            q.extend(list(self.supers, id).iter().map(String::as_str));
+        }
+        false
+    }
+
+    /// D-142: the type the dotted path `p` seen from type `enc` ends on, with the confidence of the
+    /// read: EXTRACTED for a type named in source, INFERRED through a static member's declared
+    /// type. The head is read as a type in scope or a namespace looked up outwards from `enc`'s
+    /// (the innermost that declares it binds), never both, and never when `enc` has a value or
+    /// nested type of that name. An alias head stands for its target. Nothing is guessed: no
+    /// match, an ambiguous one or a nested type gives "".
+    // ponytail: no `using static`; an inherited member of an out-of-corpus base is not seen.
+    fn path(&self, p: &str, enc: &str) -> (String, Confidence) {
+        let none = (String::new(), Confidence::INFERRED);
+        let join = |a: &str, b: &str| {
+            if a.is_empty() {
+                b.to_string()
+            } else {
+                format!("{a}.{b}")
+            }
+        };
+        let mut segs: Vec<&str> = p.split('.').collect();
+        let head = segs[0];
+        if self.member_named(enc, head, true) {
+            return none;
+        }
+        let aliased: String;
+        let aliases = list(&self.alias, &format!("{enc}\0{head}"));
+        let mut roots: Vec<String> = Vec::new();
+        let mut t = String::new();
+        if !aliases.is_empty() {
+            let [a] = aliases else { return none };
+            aliased = format!("{a}.{}", segs[1..].join("."));
+            segs = aliased.split('.').collect();
+            roots.push(String::new());
+        } else {
+            t = self.resolve(head, enc, true);
+            if t == "^" {
+                return none;
+            }
+            let mut ns = text(&self.ns, enc);
+            loop {
+                roots.push(ns.to_string());
+                if ns.is_empty() {
+                    break;
+                }
+                ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+            }
+        }
+        let mut i = 1;
+        if t.is_empty() {
+            // The innermost namespace that declares the head binds.
+            let Some(mut cur) = roots
+                .iter()
+                .map(|r| join(r, segs[0]))
+                .find(|n| self.namespaces.contains(n))
+            else {
+                return none;
+            };
+            loop {
+                let Some(s) = segs.get(i) else { return none };
+                let ty = text(&self.by_ns, &format!("{s}\0{cur}")).to_string();
+                let sub = join(&cur, s);
+                let deeper = self.namespaces.contains(&sub);
+                i += 1;
+                match (ty.is_empty(), deeper) {
+                    (false, false) => {
+                        t = ty;
+                        break;
+                    }
+                    (true, true) => cur = sub,
+                    _ => return none,
+                }
+            }
+        } else if roots
+            .iter()
+            .any(|r| self.namespaces.contains(&join(r, head)))
+        {
+            // Both a type and a namespace answer to the head.
+            return none;
+        }
+        let mut conf = Confidence::EXTRACTED;
+        for s in &segs[i..] {
+            if self.member_named(&t, s, false) {
+                return none;
+            }
+            let hit = self.lookup(&t, None, s, &self.fields, None);
+            let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
+            t = self.resolve(typ, o, true);
+            if t.is_empty() || t == "^" {
+                return none;
+            }
+            conf = Confidence::INFERRED;
+        }
+        (t, conf)
     }
 
     /// D-102: the one extension method `key` of type `t` or a base of it that a caller in type
@@ -777,7 +891,6 @@ impl CsIndex<'_> {
         &self,
         m: &mut CsMemo,
         file: &str,
-        caller: &str,
         name: &str,
         prefix: &str,
         enc: &str,
@@ -867,11 +980,8 @@ impl CsIndex<'_> {
         if !tgt.is_empty() && evidence(&tgt) {
             conf = Confidence::EXTRACTED;
         }
-        if via && !scoped && conf != Confidence::EXTRACTED
-            || self.refs.contains(&format!("{caller}\0{tgt}"))
-            || via && self.named.contains(&format!("{caller}\0{name}"))
-        {
-            // Unscoped stub, or references hold pair.
+        if via && !scoped && conf != Confidence::EXTRACTED {
+            // Unscoped stub. D-142: a references edge no longer stands for the call.
             return (String::new(), Confidence::INFERRED);
         }
         (tgt, conf)
