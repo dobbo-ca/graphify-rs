@@ -203,11 +203,31 @@ impl Out {
                         if !ref_id.is_empty() {
                             self.add_edge(parent_id, &ref_id, "references", loc);
                         }
-                    } else if DEP_KEYS.contains(&parent_key) {
-                        let dep_id = make_id(&[&key]);
+                    } else if DEP_KEYS.contains(&parent_key)
+                        && !gostd::strings::trim_space(&v).is_empty()
+                    {
+                        // D-159 (B53, upstream #4569, #4572): the manifest imports the namespaced
+                        // concept, the entry declares it and is relabelled `name@range`.
+                        let dep_id = make_id(&["ref", &key]);
                         if !dep_id.is_empty() {
                             self.add_node(&dep_id, &key, loc, "concept");
-                            self.add_edge(&key_id, &dep_id, "imports", loc);
+                            self.add_edge(&file_id, &dep_id, "imports", loc);
+                            self.add_edge(&key_id, &dep_id, "declares", loc);
+                            let mut range = gostd::strings::fields(&v).join(" ");
+                            if range.chars().count() > 40 {
+                                range = range.chars().take(37).collect::<String>() + "...";
+                            }
+                            // add_node kept the first node under this id (the same key under two
+                            // sibling blocks shares it): relabel only the one on this line.
+                            let loc_s = loc.to_string();
+                            if let Some(n) = self
+                                .res
+                                .nodes
+                                .iter_mut()
+                                .find(|n| n.id == key_id && n.source_location == loc_s)
+                            {
+                                n.label = sanitize_label(&format!("{key}@{range}"));
+                            }
                         }
                     }
                 }

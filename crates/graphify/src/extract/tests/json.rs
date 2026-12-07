@@ -88,11 +88,21 @@ fn test_extract_json_package_manifest() {
         json_has_edge(
             &res,
             &id2label,
-            "left-pad",
-            "imports",
-            &make_id(&["left-pad"])
+            "left-pad@^1.0.0",
+            "declares",
+            &make_id(&["ref", "left-pad"])
         ),
-        "expected dep key --imports--> dep node"
+        "expected dep key --declares--> ref node (D-159)"
+    );
+    assert!(
+        json_has_edge(
+            &res,
+            &id2label,
+            "package.json",
+            "imports",
+            &make_id(&["ref", "left-pad"])
+        ),
+        "expected package.json --imports--> ref node (D-159)"
     );
 }
 
@@ -321,5 +331,39 @@ fn deep_json_nesting() {
         "deep nesting: {} nodes, {} edges; want none (or only the file node of a stopped parse)",
         res.nodes.len(),
         res.edges.len()
+    );
+}
+
+/// D-159 (B53, upstream #4569, #4572): the dependency entry is relabelled `name@range` (the range
+/// on one line, capped at 40 characters), a blank range links nothing, and the same key under two
+/// blocks relabels each entry on its own line.
+#[test]
+fn test_package_json_declares_relabel() {
+    let long = "x".repeat(50);
+    let src = format!(
+        "{{\n  \"dependencies\": {{\n    \"react\": \"^18.2.0\",\n    \"blank\": \"  \",\n    \"long\": \"{long}\"\n  }},\n  \"devDependencies\": {{\n    \"react\": \"~17\"\n  }}\n}}"
+    );
+    let res = extract_bytes("package.json", src.as_bytes());
+    let labels: Vec<(&str, &str)> = res
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let want = format!("long@{}...", "x".repeat(37));
+    assert!(labels.contains(&("package_json_dependencies_long", want.as_str())));
+    assert!(labels.contains(&("package_json_dependencies_react", "react@^18.2.0")));
+    assert!(labels.contains(&("package_json_devdependencies_react", "react@~17")));
+    assert!(labels.contains(&("package_json_dependencies_blank", "blank")));
+    assert!(!labels.iter().any(|(id, _)| *id == "ref_blank"));
+    assert!(labels.contains(&("ref_react", "react")));
+    assert!(res.edges.iter().any(|e| e.source == "package_json"
+        && e.target == "ref_react"
+        && e.relation.as_str() == "imports"));
+    assert!(
+        res.edges
+            .iter()
+            .any(|e| e.source == "package_json_dependencies_react"
+                && e.target == "ref_react"
+                && e.relation.as_str() == "declares")
     );
 }
