@@ -71,6 +71,46 @@ fn forward_declaration_folds_into_included_definition() {
 }
 
 #[test]
+fn forward_declaration_folds_when_it_includes_the_definition() {
+    let (nodes, _) = run(&[
+        (
+            "service.hpp",
+            "namespace api {\nclass Service {\npublic:\n  void Run() {}\n};\n}\n",
+        ),
+        (
+            "fwd.hpp",
+            "#include \"service.hpp\"\nnamespace api {\nclass Service;\n}\n",
+        ),
+    ]);
+    assert_eq!(count(&nodes, "Service"), 1, "{nodes:?}");
+}
+
+#[test]
+fn one_class_id_under_two_namespaces_never_folds() {
+    for fwd in [
+        "class Service;\nnamespace api {\nclass Service {\npublic:\n  void Run() {}\n};\n}\n",
+        "namespace a {\nclass Service;\n}\nnamespace b {\nclass Service;\n}\n",
+    ] {
+        let (nodes, edges) = run(&[
+            ("forward.hpp", fwd),
+            (
+                "service.hpp",
+                "#include \"forward.hpp\"\nnamespace a {\nclass Service {};\n}\nclass Service {};\n",
+            ),
+        ]);
+        let before = count(&nodes, "Service");
+        assert!(before >= 2, "{fwd}: {nodes:?} {edges:?}");
+        assert!(
+            edges
+                .iter()
+                .any(|(s, r, t)| s == "Service" && r == "contains" && t == "Service.Run()")
+                || !fwd.contains("Run"),
+            "{fwd}: {edges:?}"
+        );
+    }
+}
+
+#[test]
 fn unproven_forward_declarations_stay_separate() {
     let cases: Vec<(Vec<(&str, &str)>, usize)> = vec![
         // No include between the two files.
@@ -218,5 +258,27 @@ fn unknown_template_receiver_never_binds_by_member_name() {
         );
         let (_, edges) = run(&[("use.cpp", &src)]);
         assert!(calls(&edges, "Run()").is_empty(), "{tail}: {edges:?}");
+    }
+}
+
+#[test]
+fn dependent_receivers_never_bind() {
+    for tail in [
+        "template<class T> void Run() { T::template Tick<int>(); }",
+        "template<class T> void Run(T& x) { x.template Tick<int>(); }",
+        "template<class T> void Run(T* x) { x->template Tick<int>(); }",
+        "template<class T> struct Holder { T item; void Run() { item.template Tick<int>(); } };",
+        "void Run() { auto w = GetWorker(); w.Tick<int>(); }",
+    ] {
+        let src = format!(
+            "struct T {{\n  template<class U> void Tick() {{}}\n}};\nstruct Worker {{\n  template<class U> void Tick() {{}}\n}};\nWorker GetWorker();\n{tail}\n"
+        );
+        let (_, edges) = run(&[("use.cpp", &src)]);
+        assert!(
+            edges
+                .iter()
+                .all(|(_, r, t)| r != "calls" || !t.ends_with(".Tick()")),
+            "{tail}: {edges:?}"
+        );
     }
 }

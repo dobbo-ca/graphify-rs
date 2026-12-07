@@ -1635,12 +1635,16 @@ impl Cpp {
                         nm = x.child_by_field_name("name");
                     }
                     if let Some(nm) = nm {
-                        self.b.call_recv(
-                            caller_id,
-                            &cpp_name_text(Some(nm), src),
-                            &recv_text(Some(func), Some(nm), src),
-                            line(c),
-                        );
+                        let recv = recv_text(Some(func), Some(nm), src);
+                        // A template parameter is no class: `T::template Tick<int>()` binds nothing.
+                        if !self.t_params.contains(&recv) {
+                            self.b.call_recv(
+                                caller_id,
+                                &cpp_name_text(Some(nm), src),
+                                &recv,
+                                line(c),
+                            );
+                        }
                     }
                 }
                 "template_function" => self.b.call(

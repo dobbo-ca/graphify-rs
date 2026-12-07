@@ -161,17 +161,25 @@ fn prove_forwards(
     fwds: &[Fact],
     heads: &[Fact],
 ) -> Vec<(String, String)> {
+    // A class id ignores the namespace: an id seen under two paths is not one class.
+    let mut paths: HashMap<&str, &str> = HashMap::new();
+    let mut mixed: HashSet<&str> = HashSet::new();
+    for &(_, id, path, ..) in fwds.iter().chain(heads) {
+        if *paths.entry(id).or_insert(path) != path {
+            mixed.insert(id);
+        }
+    }
+    let reach = |from: &str, to: &str| closure.get(from).is_some_and(|f| f.iter().any(|g| g == to));
     let mut out = Vec::new();
     for &(file, id, path, name, _) in fwds {
         let mut hit = heads.iter().filter(|h| h.2 == path && h.3 == name);
         let (Some(&(dfile, did, ..)), None) = (hit.next(), hit.next()) else {
             continue;
         };
-        if dfile != file
-            && closure
-                .get(dfile)
-                .is_some_and(|f| f.iter().any(|g| g == file))
-        {
+        if mixed.contains(id) || mixed.contains(did) {
+            continue;
+        }
+        if dfile != file && (reach(dfile, file) || reach(file, dfile)) {
             out.push((id.to_string(), did.to_string()));
         }
     }
