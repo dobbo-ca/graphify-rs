@@ -115,6 +115,7 @@ pub fn resolve_parts(
         return resolve_parts(&fixed, files, workers);
     }
     let corpus: Corpus = files.iter().cloned().collect();
+    let rs_crates = RsCrates::new(results, &corpus);
 
     let quals = def_qualifiers(results);
     let owner = def_owners(results);
@@ -605,6 +606,31 @@ pub fn resolve_parts(
                     path::dir(text(&id_file, id)) == dir
                 });
             }
+            // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
+            // path starts in; a crate outside the corpus makes it a stub. A scan with no
+            // manifest knows no crate and keeps the binding by name.
+            if tgt.is_empty()
+                && !stub_only
+                && !t.qual.is_empty()
+                && t.file.ends_with(".rs")
+                && rs_crates.known()
+            {
+                let dirs = rs_crates.reach(&t.file, &t.qual, &corpus);
+                let all = cands(ids(&global, &name), &name);
+                let here = keep(&all, |id| dirs.contains(&rs_crates.of(text(&id_file, id))));
+                // A crate that only re-exports the name holds no definition of it.
+                let named = dirs
+                    .iter()
+                    .any(|d| rs_crates.imported.contains(&(d.clone(), name.clone())));
+                tgt = if !here.is_empty() {
+                    disambiguate(&here, &t.file, &id_file, &imported)
+                } else if named {
+                    disambiguate(&all, &t.file, &id_file, &imported)
+                } else {
+                    String::new()
+                };
+                stub_only = true;
+            }
             if tgt.is_empty() && !js && !stub_only {
                 tgt = disambiguate(
                     &cands(ids(&global, &name), &name),
@@ -707,6 +733,41 @@ pub fn resolve_parts(
         }
     }
 
+    // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
+    // declaration, as upstream. A name declared twice there stays unresolved.
+    let mut rs_syms: Vec<Edge> = Vec::new();
+    for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for im in &r.imps {
+            let spec = rs_spec(&r.file, &im.spec, &corpus);
+            for name in &im.names {
+                let f = resolve_rust_path(&r.file, &format!("{spec}::{name}"), &corpus);
+                if f.is_empty() || f == r.file {
+                    continue;
+                }
+                let leaf = name.rsplit("::").next().unwrap_or(name);
+                let decl = keep(ids2(&local, &f, leaf), |id| {
+                    let o = text(&owner, id);
+                    (o.is_empty() || o == make_id(&[&f]))
+                        && !nested.contains(id)
+                        && !rs_crates.mods.contains_key(id)
+                });
+                if decl.len() != 1 || !seen.insert(decl[0].clone()) {
+                    continue;
+                }
+                rs_syms.push(Edge {
+                    source: make_id(&[&r.file]),
+                    target: decl[0].clone(),
+                    relation: Relation::IMPORTS_FROM,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&r.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+
     // Go `refd`: the signature already links these.
     let mut refd: HashSet<Key2> = HashSet::new();
     for e in &inherit {
@@ -793,6 +854,7 @@ pub fn resolve_parts(
         jovl: &jovl,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
+        rs_crates: &rs_crates,
         jm: &jm_lock,
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
@@ -829,6 +891,7 @@ pub fn resolve_parts(
     edges.push(jvm_edges);
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
+    edges.push(rs_syms);
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
@@ -1224,6 +1287,170 @@ fn rs_visible(caller: &str, callee: &str) -> bool {
     caller == callee || rs_scope(caller).is_some_and(|c| rs_scope(callee) == Some(c))
 }
 
+/// The Cargo packages of the corpus (graphify-rs-0gc.5, 0gc.26).
+#[derive(Default)]
+struct RsCrates {
+    /// The directory of each manifest.
+    dirs: HashSet<String>,
+    /// Package name, `-` read as `_`, to the directories of its manifests.
+    names: HashMap<String, Vec<String>>,
+    /// A free function's id to the inline modules around it (`b::c`).
+    mods: HashMap<String, String>,
+    /// (manifest directory, name): a name that a file of the crate takes from another package.
+    imported: HashSet<(String, String)>,
+}
+
+impl RsCrates {
+    fn new(results: &[Result], corpus: &Corpus) -> Self {
+        let mut dirs: HashSet<String> = corpus
+            .iter()
+            .filter(|f| path::base(f) == "Cargo.toml")
+            .map(|f| path::dir(f))
+            .collect();
+        let pkgs: Vec<&Node> = results
+            .iter()
+            .flat_map(|r| &r.nodes)
+            .filter(|n| n.file_type == "package" && path::base(&n.source_file) == "Cargo.toml")
+            .collect();
+        for n in &pkgs {
+            dirs.insert(path::dir(&n.source_file));
+        }
+        // A dependency stub carries the manifest of the package that needs it.
+        let pkg_file: HashMap<&str, &str> = pkgs
+            .iter()
+            .map(|n| (n.id.as_str(), n.source_file.as_str()))
+            .collect();
+        let stubs: HashSet<(&str, &str)> = results
+            .iter()
+            .flat_map(|r| &r.edges)
+            .filter(|e| e.relation == Relation::DEPENDS_ON)
+            .filter_map(|e| {
+                pkg_file
+                    .get(e.source.as_str())
+                    .map(|f| (*f, e.target.as_str()))
+            })
+            .collect();
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        for n in &pkgs {
+            if !stubs.contains(&(n.source_file.as_str(), n.id.as_str())) {
+                let ds = names.entry(n.label.replace('-', "_")).or_default();
+                let d = path::dir(&n.source_file);
+                if !contains(ds, &d) {
+                    ds.push(d);
+                }
+            }
+        }
+        let mut me = RsCrates {
+            dirs,
+            names,
+            ..RsCrates::default()
+        };
+        for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+            for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {
+                me.mods.insert(d.id.clone(), d.mods.clone());
+            }
+            // A name that the crate takes from another package of the corpus may be a re-export.
+            let at = me.of(&r.file);
+            for im in &r.imps {
+                let root = im.spec.split("::").next().unwrap_or("");
+                if me
+                    .names
+                    .get(root)
+                    .is_some_and(|ds| ds.iter().any(|d| *d != at))
+                {
+                    for n in &im.names {
+                        let leaf = n.rsplit("::").next().unwrap_or(n);
+                        me.imported.insert((at.clone(), leaf.to_string()));
+                    }
+                }
+            }
+        }
+        me
+    }
+
+    /// Whether the corpus has a manifest.
+    fn known(&self) -> bool {
+        !self.dirs.is_empty()
+    }
+
+    /// The directory of the manifest nearest above `file`; "" with none.
+    fn of(&self, file: &str) -> String {
+        let mut d = path::dir(file);
+        loop {
+            if self.dirs.contains(&d) {
+                return d;
+            }
+            if d == "." || d == "/" || d.is_empty() {
+                return String::new();
+            }
+            d = path::dir(&d);
+        }
+    }
+
+    /// The manifest directories that a `use` path starting with `root` names in `file`: the
+    /// crate of `file` for `crate`, `self`, `super` and a module beside the file, the packages of
+    /// that name, or none (a crate outside the corpus).
+    fn reach(&self, file: &str, root: &str, corpus: &Corpus) -> Vec<String> {
+        if matches!(root, "crate" | "self" | "super")
+            || (!root.is_empty()
+                && !resolve_rust_path(file, &format!("self::{root}"), corpus).is_empty())
+        {
+            return vec![self.of(file)];
+        }
+        self.names.get(root).cloned().unwrap_or_default()
+    }
+
+    /// Whether the module path `recv` (`crate::b::m`, `b::c`) ends where the definition `id` of
+    /// `file` sits: its segments right to left against the inline modules, the file and its
+    /// directories; `crate`, `self` and `super` end the match. `strict`: the last segment names
+    /// the file or the inline module itself, not a module above it that re-exports.
+    fn on_path(&self, id: &str, file: &str, recv: &str, strict: bool) -> bool {
+        let mut parts: Vec<&str> = file.split('/').collect();
+        let base = parts.pop().unwrap_or("");
+        let stem = base.strip_suffix(".rs").unwrap_or(base);
+        if !matches!(stem, "mod" | "lib" | "main") {
+            parts.push(stem);
+        }
+        if let Some(m) = self.mods.get(id) {
+            parts.extend(m.split("::"));
+        }
+        let mut segs = recv.rsplit("::");
+        let Some(last) = segs.next() else {
+            return false;
+        };
+        let at = if strict {
+            parts.len().checked_sub(1).filter(|&i| parts[i] == last)
+        } else {
+            parts.iter().rposition(|p| *p == last)
+        };
+        let Some(mut at) = at else {
+            return false;
+        };
+        for s in segs {
+            if matches!(s, "crate" | "self" | "super") {
+                return true;
+            }
+            if at == 0 || parts[at - 1] != s {
+                return false;
+            }
+            at -= 1;
+        }
+        true
+    }
+}
+
+/// graphify-rs-0gc.5: a `use` path whose first segment is a module beside `from` (`use item::Thing`
+/// next to `mod item;`) is read as `self::item::Thing`; any other path stays.
+fn rs_spec(from: &str, spec: &str, corpus: &Corpus) -> String {
+    let root = spec.split("::").next().unwrap_or("");
+    if !matches!(root, "crate" | "self" | "super" | "")
+        && !resolve_rust_path(from, &format!("self::{root}"), corpus).is_empty()
+    {
+        return format!("self::{spec}");
+    }
+    spec.to_string()
+}
+
 /// The files that can declare the items of the module that a `use` path of `from` names
 /// (`crate::a`, `self::b`, `super`): `<mod>.rs` or `<mod>/mod.rs` under the `src/` of `from`, or
 /// `lib.rs` and `main.rs` for the crate root. Empty when the path leaves the file tree (an inline
@@ -1315,6 +1542,7 @@ struct Binder<'a, 'j> {
     /// Rust `Def`s whose node is not a function: a type that took the id of a function.
     rs_not_fn: &'a HashSet<String>,
     rs_trait_method: &'a HashSet<String>,
+    rs_crates: &'a RsCrates,
     jm: &'a Mutex<JsMods<'j>>,
 }
 
@@ -1675,6 +1903,13 @@ impl Binder<'_, '_> {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
+                    // The candidates of a Rust `module::f()`, before any narrowing.
+                    let rs_cands: Vec<String> = if module_path && langfamily::of(&r.file) == "rust"
+                    {
+                        all.to_vec()
+                    } else {
+                        Vec::new()
+                    };
                     if c.recv.is_empty() && langfamily::of(&r.file) == "jsts" {
                         // A bare JS/TS call names no class method; a member of an exported
                         // object is a module export.
@@ -1990,6 +2225,59 @@ impl Binder<'_, '_> {
                             all = Cow::Owned(k);
                         }
                     }
+                    // graphify-rs-0gc.26 (D-125): `crate::util::tool()`, `b::c::deep()`: the free
+                    // functions of the caller's crate that sit on the qualifier, right to left up
+                    // to `crate`, `self` or `super`; a method never. One survivor binds, EXTRACTED;
+                    // none or two make no edge. A qualifier that a `use` brings in from outside the
+                    // crate (`use std::fs; fs::read()`) names nothing here.
+                    let mut rs_surv = false;
+                    if module_path && langfamily::of(&r.file) == "rust" {
+                        rs_surv = true;
+                        let first = c.recv.split("::").next().unwrap_or("");
+                        let outside = !matches!(first, "crate" | "self" | "super")
+                            && r.imps.iter().any(|im| {
+                                im.names
+                                    .iter()
+                                    .chain(&im.binds)
+                                    .any(|n| n.as_str() == first)
+                                    && self
+                                        .rs_crates
+                                        .reach(
+                                            &r.file,
+                                            im.spec.split("::").next().unwrap_or(""),
+                                            corpus,
+                                        )
+                                        .is_empty()
+                            });
+                        let mine = self.rs_crates.of(&r.file);
+                        let free = |id: &str| {
+                            let o = text(owner, id);
+                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                                && !self.rs_not_fn.contains(id)
+                                && !self.rs_trait_method.contains(id)
+                                && self.rs_crates.of(text(id_file, id)) == mine
+                        };
+                        let on = |strict: bool| {
+                            keep(&rs_cands, |id| {
+                                free(id)
+                                    && self.rs_crates.on_path(
+                                        id,
+                                        text(id_file, id),
+                                        &c.recv,
+                                        strict,
+                                    )
+                            })
+                        };
+                        let mut surv = if outside { Vec::new() } else { on(true) };
+                        if surv.is_empty() && !outside {
+                            surv = on(false);
+                        }
+                        if surv.len() != 1 {
+                            surv.clear();
+                        }
+                        here = Cow::Owned(keep(&surv, |id| text(id_file, id) == r.file));
+                        all = Cow::Owned(surv);
+                    }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.
                     if c.recv.is_empty() && (!is_new || all.len() <= 1) {
@@ -2012,6 +2300,9 @@ impl Binder<'_, '_> {
                         }
                     } else if tgt.is_empty() {
                         tgt = disambiguate(&all, &r.file, id_file, &imported);
+                    }
+                    if rs_surv && !tgt.is_empty() {
+                        conf = Confidence::EXTRACTED;
                     }
                 }
                 // Through a module, not to a value and not to another file's definition.
@@ -3191,13 +3482,14 @@ pub(crate) fn import_targets(
             }
         }
         ".rs" => {
+            let spec = rs_spec(from, &im.spec, corpus);
             if im.names.is_empty() {
-                add(&mut out, resolve_rust_path(from, &im.spec, corpus));
+                add(&mut out, resolve_rust_path(from, &spec, corpus));
             }
             for name in &im.names {
                 add(
                     &mut out,
-                    resolve_rust_path(from, &format!("{}::{name}", im.spec), corpus),
+                    resolve_rust_path(from, &format!("{spec}::{name}"), corpus),
                 );
             }
         }

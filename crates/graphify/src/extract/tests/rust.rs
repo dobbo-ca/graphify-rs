@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::extract::{file, file_from_bytes, kinds, resolve};
-use crate::model::{Edge, Extraction, Node};
+use crate::extract::{Result as Extracted, file, file_from_bytes, kinds, resolve};
+use crate::idutil::make_id;
+use crate::model::{Confidence, Edge, Extraction, Node, Relation};
 use crate::testutil::testdata;
 
 /// Go `File` on each file of `testdata/extract/<proj>`, then `Resolve` (GOMAXPROCS workers).
@@ -82,6 +83,55 @@ fn run(srcs: &[(&str, &str)]) -> Extraction {
         .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
         .collect();
     let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    resolve(&results, &files, workers)
+}
+
+/// `run` and the manifest pass: a package node for each `(directory, package name, dependencies)`,
+/// with a stub node and a `depends_on` edge for each dependency, as `introspect_manifests` makes
+/// them. An empty directory is the root manifest.
+fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extraction {
+    kinds::register_kinds();
+    let mut results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let pkg = |name: &str, rel: &str| Node {
+        id: make_id(&["pkg", name]),
+        label: name.to_string(),
+        file_type: "package".to_string(),
+        source_file: rel.to_string(),
+        source_location: "L1".to_string(),
+        ..Node::default()
+    };
+    let mut manifest = Extracted::default();
+    for (dir, name, _) in pkgs {
+        let rel = if dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        manifest.nodes.push(pkg(name, &rel));
+    }
+    for (dir, name, deps) in pkgs {
+        let rel = if dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        for dep in *deps {
+            manifest.nodes.push(pkg(dep, &rel));
+            manifest.edges.push(Edge {
+                source: make_id(&["pkg", *name]),
+                target: make_id(&["pkg", *dep]),
+                relation: Relation::DEPENDS_ON,
+                confidence: Confidence::EXTRACTED,
+                ..Edge::default()
+            });
+        }
+    }
+    results.push(manifest);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     resolve(&results, &files, workers)
 }
@@ -1037,7 +1087,7 @@ fn test_path_call_does_not_bind_to_a_same_named_local_function() {
     assert!(!call("src/a.rs:run()", "src/a.rs:helper()"), "{pairs:?}");
 }
 
-// pins Go v0.12.0 (INFERRED, to b.rs only); upstream 0.9.107 emits EXTRACTED -> P3 (B26)
+// D-125: the one survivor of the qualifier is EXTRACTED (Go: INFERRED)
 #[test]
 fn test_module_qualified_call_resolves_to_the_named_module() {
     // c.rs defines a same-named helper: the qualifier, not the name, decides.
@@ -1048,12 +1098,12 @@ fn test_module_qualified_call_resolves_to_the_named_module() {
     ]);
     assert_eq!(
         call_conf(&ext, "src/a.rs:run()", "src/b.rs:helper()"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
     assert!(call_conf(&ext, "src/a.rs:run()", "src/c.rs:helper()").is_empty());
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B26)
+// D-125: EXTRACTED (Go: INFERRED)
 #[test]
 fn test_mod_rs_form_resolves() {
     let ext = run(&[
@@ -1062,12 +1112,12 @@ fn test_mod_rs_form_resolves() {
     ]);
     assert_eq!(
         call_conf(&ext, "src/a.rs:run()", "src/util/mod.rs:helper()"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
 }
 
-// pins Go v0.12.0 (INFERRED edge to src/b.rs, the file in the caller's directory); upstream
-// 0.9.107 emits no edge (two survivors) -> P3 (B26)
+// D-125: two survivors make no edge (Go: INFERRED edge to src/b.rs, the file in the caller's
+// directory)
 #[test]
 fn test_two_matching_module_files_emit_nothing() {
     let ext = run(&[
@@ -1075,10 +1125,7 @@ fn test_two_matching_module_files_emit_nothing() {
         ("src/b.rs", "pub fn helper() {}\n"),
         ("src/b/mod.rs", "pub fn helper() {}\n"),
     ]);
-    assert_eq!(
-        call_conf(&ext, "src/a.rs:run()", "src/b.rs:helper()"),
-        ["INFERRED"]
-    );
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/b.rs:helper()").is_empty());
     assert!(call_conf(&ext, "src/a.rs:run()", "src/b/mod.rs:helper()").is_empty());
 }
 
@@ -1099,7 +1146,7 @@ fn test_uppercase_qualifier_is_a_type_not_a_module() {
     );
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B26)
+// D-125: EXTRACTED (Go: INFERRED)
 #[test]
 fn test_crate_qualified_path_verifies_against_directories() {
     let ext = run(&[
@@ -1108,12 +1155,11 @@ fn test_crate_qualified_path_verifies_against_directories() {
     ]);
     assert_eq!(
         call_conf(&ext, "src/a.rs:run()", "src/util.rs:helper()"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
 }
 
-// pins Go v0.12.0 (INFERRED edge to the local fs.rs read()); upstream 0.9.107 emits no edge
-// -> P3 (B26)
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read())
 #[test]
 fn test_std_qualified_call_does_not_bind_to_local_shadow() {
     let ext = run(&[
@@ -1126,14 +1172,10 @@ fn test_std_qualified_call_does_not_bind_to_local_shadow() {
             "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
         ),
     ]);
-    assert_eq!(
-        call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()"),
-        ["INFERRED"]
-    );
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
 }
 
-// pins Go v0.12.0 (INFERRED edge to the local fs.rs read()); upstream 0.9.107 emits no edge
-// -> P3 (B26)
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read())
 #[test]
 fn test_use_bound_qualifier_from_std_is_skipped() {
     let ext = run(&[
@@ -1146,13 +1188,39 @@ fn test_use_bound_qualifier_from_std_is_skipped() {
             "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
         ),
     ]);
-    assert_eq!(
-        call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()"),
-        ["INFERRED"]
-    );
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (B26)
+// D-125: no edge (Go: INFERRED edge to the local fs.rs read()); `self` in a list binds `fs`
+#[test]
+fn test_use_self_in_list_qualifier_from_std_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use std::fs::{self, File};\npub fn run() { let _ = fs::read(\"x\"); }\n",
+        ),
+        (
+            "src/fs.rs",
+            "pub fn read(p: &str) -> Vec<u8> { Vec::new() }\n",
+        ),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/fs.rs:read()").is_empty());
+}
+
+// D-125: no edge (Go: INFERRED edge to the local json.rs from_str()); an `as` alias binds `json`
+#[test]
+fn test_use_as_alias_qualifier_from_outside_is_skipped_d125() {
+    let ext = run(&[
+        (
+            "src/a.rs",
+            "use serde_json as json;\npub fn run() { json::from_str(\"x\"); }\n",
+        ),
+        ("src/json.rs", "pub fn from_str(s: &str) {}\n"),
+    ]);
+    assert!(call_conf(&ext, "src/a.rs:run()", "src/json.rs:from_str()").is_empty());
+}
+
+// D-125: EXTRACTED (Go: INFERRED)
 #[test]
 fn test_use_bound_qualifier_from_crate_still_resolves() {
     let ext = run(&[
@@ -1164,30 +1232,29 @@ fn test_use_bound_qualifier_from_crate_still_resolves() {
     ]);
     assert_eq!(
         call_conf(&ext, "src/a.rs:run()", "src/util.rs:helper()"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
 }
 
-// pins Go v0.12.0 (INFERRED edge into crate_b/src/util.rs f()); upstream 0.9.107 emits no edge
-// -> P3 (B26)
+// D-125: no edge, with the manifests of the two packages (Go: INFERRED edge into
+// crate_b/src/util.rs f())
 #[test]
 fn test_crate_path_does_not_cross_into_another_workspace_crate() {
-    let ext = run(&[
-        (
-            "crate_a/src/main.rs",
-            "mod util;\nfn run() { crate::util::f(); }\n",
-        ),
-        ("crate_a/src/util.rs", "pub fn g() {}\n"),
-        ("crate_b/src/util.rs", "pub fn f() {}\n"),
-    ]);
-    assert_eq!(
-        call_conf(&ext, "crate_a/src/main.rs:run()", "crate_b/src/util.rs:f()"),
-        ["INFERRED"]
+    let ext = run_crates(
+        &[
+            (
+                "crate_a/src/main.rs",
+                "mod util;\nfn run() { crate::util::f(); }\n",
+            ),
+            ("crate_a/src/util.rs", "pub fn g() {}\n"),
+            ("crate_b/src/util.rs", "pub fn f() {}\n"),
+        ],
+        &[("crate_a", "a", &[]), ("crate_b", "b", &[])],
     );
+    assert!(call_conf(&ext, "crate_a/src/main.rs:run()", "crate_b/src/util.rs:f()").is_empty());
 }
 
-// pins Go v0.12.0 (INFERRED edge to the impl method Db.open()); upstream 0.9.107 emits no edge
-// -> P3 (B26)
+// D-125: no edge (Go: INFERRED edge to the impl method Db.open())
 #[test]
 fn test_module_path_never_names_an_impl_method() {
     let ext = run(&[
@@ -1197,10 +1264,7 @@ fn test_module_path_never_names_an_impl_method() {
         ),
         ("src/main.rs", "mod store;\nfn run() { store::open(); }\n"),
     ]);
-    assert_eq!(
-        call_conf(&ext, "src/main.rs:run()", "src/store.rs:Db.open()"),
-        ["INFERRED"]
-    );
+    assert!(call_conf(&ext, "src/main.rs:run()", "src/store.rs:Db.open()").is_empty());
 }
 
 // test_rust_self_member_calls.py: Go binds `self.m()` to a method of the caller's own type node,
@@ -3519,4 +3583,309 @@ fn test_rust_glob_use_in_a_block_or_inline_module_keeps_the_candidates_of_main()
     assert!(calls_to(&ext, "c10()", "src_c_rs_"), "c10");
     assert!(!calls_to(&ext, "c11()", "src_c_rs_"), "c11");
     assert!(!calls_to(&ext, "c12()", "src_c_rs_"), "c12");
+}
+
+// ---- graphify-rs-0gc.5, 0gc.26 (D-125): Rust `use` paths and module paths, by crate and module ----
+
+/// The `source_file` of each node labelled `tgt` that a `rel` edge from a node labelled `src`
+/// reaches; "" for a stub.
+fn reached_files(ext: &Extraction, src: &str, rel: &str, tgt: &str) -> BTreeSet<String> {
+    let by_id: BTreeMap<&str, &Node> = ext.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == rel)
+        .filter_map(|e| {
+            let s = by_id.get(e.source.as_str())?;
+            let t = by_id.get(e.target.as_str())?;
+            (s.label == src && t.label == tgt).then(|| t.source_file.clone())
+        })
+        .collect()
+}
+
+fn files(of: &[&str]) -> BTreeSet<String> {
+    of.iter().map(|f| (*f).to_string()).collect()
+}
+
+#[test]
+fn test_use_of_an_outside_crate_binds_no_type_of_the_corpus_d125() {
+    // d96/rs: `serde_json` is a dependency stub of `a`, not a package of the corpus.
+    let ext = run_crates(
+        &[
+            (
+                "a/src/lib.rs",
+                "use serde_json::Value;\npub fn f(v: Value) {\n    let _ = v;\n}\n",
+            ),
+            ("b/src/lib.rs", "pub struct Value;\n"),
+        ],
+        &[("a", "a", &["serde_json"]), ("b", "b", &[])],
+    );
+    assert!(edges_between(&ext, "a", "b").is_empty());
+    assert!(has_edge(&ext, "f()", "references", "Value"));
+}
+
+#[test]
+fn test_crate_use_stays_inside_its_own_crate_d125() {
+    let a = ("a/src/lib.rs", "pub struct Value;\n");
+    let lib = (
+        "b/src/lib.rs",
+        "mod model;\nuse crate::model::Value;\npub fn get(v: &Value) {\n    let _ = v;\n}\n",
+    );
+    let pkgs: &[(&str, &str, &[&str])] = &[("a", "a", &[]), ("b", "b", &[])];
+    // b has no `Value`: the one of a is not what `crate::model::Value` names.
+    let ext = run_crates(&[a, lib, ("b/src/model.rs", "pub struct Other;\n")], pkgs);
+    assert!(edges_between(&ext, "b", "a").is_empty());
+    // b has one: it binds, and not a's.
+    let ext = run_crates(&[a, lib, ("b/src/model.rs", "pub struct Value;\n")], pkgs);
+    assert_eq!(
+        reached_files(&ext, "get()", "references", "Value"),
+        files(&["b/src/model.rs"])
+    );
+}
+
+#[test]
+fn test_use_of_a_corpus_crate_binds_in_that_crate_only_d125() {
+    // The package `osiris-types` is the crate `osiris_types`; `server` has a namesake.
+    let srcs = [
+        ("osiris-types/src/lib.rs", "pub struct Config;\n"),
+        ("server/src/lib.rs", "pub struct Config;\n"),
+        (
+            "plugin/src/lib.rs",
+            "use osiris_types::Config;\n\npub fn f(c: &Config) {}\n",
+        ),
+    ];
+    let ext = run_crates(
+        &srcs,
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "Config"),
+        files(&["osiris-types/src/lib.rs"])
+    );
+    // The crate holds no `Config`: the one of `server` is not it.
+    let ext = run_crates(
+        &[
+            ("osiris-types/src/lib.rs", "pub struct Other;\n"),
+            srcs[1],
+            srcs[2],
+        ],
+        &[
+            ("osiris-types", "osiris-types", &[]),
+            ("server", "server", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert!(edges_between(&ext, "plugin", "server").is_empty());
+}
+
+#[test]
+fn test_use_of_a_crate_that_reexports_reaches_the_defining_crate_d125() {
+    let ext = run_crates(
+        &[
+            ("corelib/src/lib.rs", "pub struct FromRequestParts;\n"),
+            ("api/src/lib.rs", "pub use corelib::FromRequestParts;\n"),
+            (
+                "plugin/src/lib.rs",
+                "use api::FromRequestParts;\n\npub fn f(x: &FromRequestParts) {}\n",
+            ),
+        ],
+        &[
+            ("corelib", "corelib", &[]),
+            ("api", "api", &[]),
+            ("plugin", "plugin", &[]),
+        ],
+    );
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "FromRequestParts"),
+        files(&["corelib/src/lib.rs"])
+    );
+}
+
+#[test]
+fn test_use_of_a_module_item_imports_from_its_declaration_d125() {
+    // a93/rsuse: `pub use item::Thing` with `mod item;`.
+    let ext = run_crates(
+        &[
+            (
+                "src/lib.rs",
+                "mod item;\npub use item::Thing;\nuse serde::Serialize;\npub fn g(t: Thing) -> Thing {\n    t\n}\n",
+            ),
+            (
+                "src/item.rs",
+                "pub struct Thing;\nimpl Thing {\n    pub fn new() -> Thing {\n        Thing\n    }\n}\n",
+            ),
+        ],
+        &[("", "x", &["serde"])],
+    );
+    assert_eq!(
+        reached_files(&ext, "lib.rs", "imports_from", "Thing"),
+        files(&["src/item.rs"])
+    );
+    assert_eq!(
+        reached_files(&ext, "g()", "references", "Thing"),
+        files(&["src/item.rs"])
+    );
+    // The module is no external concept.
+    assert!(!label_set(&ext).contains("item"));
+}
+
+#[test]
+fn test_use_of_a_sibling_module_keeps_its_edge_d125() {
+    // v96adv/rsmod
+    let ext = run_crates(
+        &[
+            (
+                "src/lib.rs",
+                "mod item;\nuse item::Thing;\npub fn f(t: Thing) {\n    let _ = t;\n}\n",
+            ),
+            ("src/item.rs", "pub struct Thing;\n"),
+        ],
+        &[("", "c", &[])],
+    );
+    assert!(has_edge(&ext, "lib.rs", "imports_from", "item.rs"));
+    assert_eq!(
+        reached_files(&ext, "f()", "references", "Thing"),
+        files(&["src/item.rs"])
+    );
+    assert!(!label_set(&ext).contains("item"));
+}
+
+#[test]
+fn test_grouped_use_imports_each_name_and_no_outside_name_d125() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod util;\nmod other;\nuse crate::util::{parse, render};\nuse std::fs::File;\nuse std::{process::Command};\n",
+        ),
+        ("src/util.rs", "pub fn parse() {}\npub fn render() {}\n"),
+        ("src/other.rs", "pub struct File;\npub struct Command;\n"),
+    ]);
+    for name in ["parse()", "render()"] {
+        assert_eq!(
+            reached_files(&ext, "lib.rs", "imports_from", name),
+            files(&["src/util.rs"]),
+            "{name}"
+        );
+    }
+    for name in ["File", "Command"] {
+        assert!(
+            reached_files(&ext, "lib.rs", "imports_from", name).is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn test_crate_path_calls_bind_in_the_crate_of_the_caller_d125() {
+    // d99/rsw2: both crates have `util::tool`.
+    let ext = run_crates(
+        &[
+            ("ca/src/lib.rs", "mod a;\nmod util;\nmod deep;\n"),
+            (
+                "ca/src/a.rs",
+                "pub fn run() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("ca/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+            (
+                "ca/src/deep/mod.rs",
+                "pub fn d() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("cb/src/lib.rs", "mod util;\nmod x;\n"),
+            ("cb/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+            (
+                "cb/src/x/mod.rs",
+                "pub fn other() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+        ],
+        &[("ca", "ca", &[]), ("cb", "cb", &[])],
+    );
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    assert_eq!(
+        conf("ca/src/a.rs:run()", "ca/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert_eq!(
+        conf("ca/src/deep/mod.rs:d()", "ca/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert_eq!(
+        conf("cb/src/x/mod.rs:other()", "cb/src/util.rs:tool()"),
+        ["EXTRACTED"]
+    );
+    assert!(conf("ca/src/a.rs:run()", "cb/src/util.rs:tool()").is_empty());
+    assert!(conf("cb/src/x/mod.rs:other()", "ca/src/util.rs:tool()").is_empty());
+}
+
+#[test]
+fn test_crate_path_call_without_the_module_in_its_crate_binds_nothing_d125() {
+    // d99/rsw: only `cb` has `util`.
+    let ext = run_crates(
+        &[
+            ("ca/src/lib.rs", "mod a;\n"),
+            (
+                "ca/src/a.rs",
+                "pub fn run() -> i32 {\n    crate::util::tool()\n}\n",
+            ),
+            ("cb/src/lib.rs", "mod util;\n"),
+            ("cb/src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+        ],
+        &[("ca", "ca", &[]), ("cb", "cb", &[])],
+    );
+    assert!(call_conf(&ext, "ca/src/a.rs:run()", "cb/src/util.rs:tool()").is_empty());
+}
+
+#[test]
+fn test_module_qualified_calls_by_path_survivors_d125() {
+    // d99/rsq: `a.rs` has a private `helper` of its own.
+    let ext = run(&[
+        ("src/lib.rs", "mod a;\nmod b;\nmod util;\n"),
+        (
+            "src/a.rs",
+            "fn helper() -> i32 {\n    0\n}\npub fn run() -> i32 {\n    crate::b::helper() + crate::util::tool() + crate::b::m::f()\n}\n",
+        ),
+        ("src/util.rs", "pub fn tool() -> i32 {\n    1\n}\n"),
+        (
+            "src/b/mod.rs",
+            "pub mod m;\npub fn helper() -> i32 {\n    2\n}\n",
+        ),
+        (
+            "src/b/m.rs",
+            "pub fn f() -> i32 {\n    super::helper()\n}\npub fn g() -> i32 {\n    crate::util::tool()\n}\n",
+        ),
+    ]);
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    for (s, t) in [
+        ("src/a.rs:run()", "src/b/mod.rs:helper()"),
+        ("src/a.rs:run()", "src/util.rs:tool()"),
+        ("src/a.rs:run()", "src/b/m.rs:f()"),
+        ("src/b/m.rs:g()", "src/util.rs:tool()"),
+    ] {
+        assert_eq!(conf(s, t), ["EXTRACTED"], "{s} -> {t}");
+    }
+    assert!(conf("src/a.rs:run()", "src/a.rs:helper()").is_empty());
+}
+
+#[test]
+fn test_module_path_call_into_an_inline_module_binds_in_the_file_d125() {
+    // v99adv/rsinl: `other.rs` has a `helper` and a `deep` of its own.
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "mod other;\nmod b {\n    pub fn helper() -> i32 {\n        2\n    }\n    pub mod c {\n        pub fn deep() -> i32 {\n            3\n        }\n    }\n}\npub fn run() -> i32 {\n    crate::b::helper() + b::c::deep() + self::b::helper()\n}\n",
+        ),
+        (
+            "src/other.rs",
+            "pub fn helper() -> i32 {\n    9\n}\npub fn deep() -> i32 {\n    9\n}\n",
+        ),
+    ]);
+    let conf = |s: &str, t: &str| call_conf(&ext, s, t);
+    for t in ["src/lib.rs:helper()", "src/lib.rs:deep()"] {
+        assert_eq!(conf("src/lib.rs:run()", t), ["EXTRACTED"], "{t}");
+    }
+    for t in ["src/other.rs:helper()", "src/other.rs:deep()"] {
+        assert!(conf("src/lib.rs:run()", t).is_empty(), "{t}");
+    }
 }
