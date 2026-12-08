@@ -316,13 +316,31 @@ fn json_key_text(pair: Node<'_>, src: &[u8]) -> String {
     }
 }
 
-/// Go `jsonStringContent`: the `string_content` child's text, else the text with surrounding
-/// quotes trimmed.
+/// Go `jsonStringContent`, now upstream's: the raw source text with the surrounding quotes
+/// stripped, escapes left undecoded. Upstream asks for a `string_content` field the grammar does
+/// not have (a node alias, not a field), so every string takes its `.strip('"\'')` fallback
+/// (`extractors/json_config.py:176-180`, `:240`); `\\` stays two characters.
 fn json_string_content(s: Node<'_>, src: &[u8]) -> String {
-    for i in 0..s.child_count() {
-        if let Some(c) = s.child(i).filter(|c| c.kind() == "string_content") {
-            return node_text(c, src).into_owned();
-        }
-    }
     node_text(s, src).trim_matches(['"', '\'']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_keep_raw_escapes() {
+        let src = br#"{"dependencies": {"I:\\games\\x": "1", "a\"b": "2", "\u0041z": "3"}}"#;
+        let r = extract_json("package.json", src).unwrap();
+        let labels: Vec<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("I:\\\\games\\\\x")),
+            "{labels:?}"
+        );
+        assert!(labels.iter().any(|l| l.starts_with("a\\\"b")), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l.starts_with("\\u0041z")),
+            "{labels:?}"
+        );
+    }
 }
