@@ -303,10 +303,12 @@ pub fn resolve_parts(
         .filter(|r| !r.go_pkg.is_empty())
         .map(|r| (r.file.clone(), r.go_pkg.clone()))
         .collect();
+    // `go_pkgs` is what a receiver type is looked up in, so it has no test files; `go_imp` is
+    // what an import reaches, D-175: test files too (upstream extract.py:14985-15009).
     let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_imp: HashMap<String, Vec<String>> = HashMap::new();
     for f in files {
-        // Importers never see a package's test files.
-        if go_mods.is_empty() || !f.ends_with(".go") || f.ends_with("_test.go") {
+        if go_mods.is_empty() || !f.ends_with(".go") {
             continue;
         }
         let pkg = path::dir(f);
@@ -318,7 +320,10 @@ pub fn resolve_parts(
                 pkg.as_str()
             };
             let ip = path::join(&[&go_mods[&dir], rel]);
-            go_pkgs.entry(ip).or_default().push(f.clone());
+            if !f.ends_with("_test.go") {
+                go_pkgs.entry(ip.clone()).or_default().push(f.clone());
+            }
+            go_imp.entry(ip).or_default().push(f.clone());
         }
     }
 
@@ -386,7 +391,7 @@ pub fn resolve_parts(
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
         for im in &r.imps {
-            let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+            let t = import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets);
             external.insert(k2(&im.file, &im.spec), t.is_empty());
             // function import() runs late
             if !t.is_empty()
