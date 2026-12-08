@@ -1,4 +1,4 @@
-//! The plan's Task 15 added tests for hazard "KindMask registration order": a gositter tree
+//! The plan's Task 15 added tests for hazard "KindMask registration order": a arborist tree
 //! carries mask bits only for kinds named before it was parsed, and bits go in first-registration
 //! order, so every kind is named once at startup, in Go's order, and nowhere else. Both tests read
 //! the extract sources; while no extractor is ported they hold trivially (every

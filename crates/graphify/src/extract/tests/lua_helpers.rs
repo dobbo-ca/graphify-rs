@@ -6,7 +6,7 @@ use super::{child_by_kind, first_named};
 /// child is the number, and `child_by_kind` finds a kind past it or nothing.
 #[test]
 fn child_by_kind_and_first_named() {
-    let got = crate::ts::parse(b"[1, \"a\"]", gositter_grammars::json::language(), |root| {
+    let got = crate::ts::parse(b"[1, \"a\"]", arborist_grammars::json::language(), |root| {
         let array = root.child(0).expect("array");
         (
             first_named(array).map(|n| n.kind()),

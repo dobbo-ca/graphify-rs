@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::Node;
-use gositter_grammars::hcl;
+use arborist::Node;
+use arborist_grammars::hcl;
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 

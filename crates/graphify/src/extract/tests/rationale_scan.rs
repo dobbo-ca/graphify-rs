@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use gositter::Node;
+use arborist::Node;
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
@@ -142,7 +142,7 @@ fn test_rationale_scan_matches_split() {
         b"= 1;",
     ];
     // pyRationale reads docstrings off the tree first; an empty one has none.
-    parse_root(&[], gositter_grammars::python::language(), |root| {
+    parse_root(&[], arborist_grammars::python::language(), |root| {
         let mut rng = Rng::new(1);
         let mut found = 0;
         for _ in 0..50000 {

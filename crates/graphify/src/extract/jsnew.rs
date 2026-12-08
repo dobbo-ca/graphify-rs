@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{bind_type, node_text};
 use super::javascript::TS_TYPED_RECV;

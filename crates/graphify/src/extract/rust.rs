@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{
     Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
@@ -40,13 +40,13 @@ static CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     CALL_KINDS.get_or_init(|| {
-        gositter_grammars::rust::language().kind_mask(&["call_expression", "macro_invocation"])
+        arborist_grammars::rust::language().kind_mask(&["call_expression", "macro_invocation"])
     });
 }
 
 /// Go `extractRust`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::rust::language(), |root| {
+    parse_root(src, arborist_grammars::rust::language(), |root| {
         let mut ex = Ex {
             b: Builder::new(rel),
             src,

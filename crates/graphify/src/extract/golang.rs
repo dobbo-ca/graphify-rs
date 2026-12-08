@@ -1,9 +1,9 @@
-//! Port of `golang.go`. Owner: the gositter-rs runtime stream; filled by graphify-rs-ihc.24.
+//! Port of `golang.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.24.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{
     Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
@@ -52,7 +52,7 @@ static GO_PREDECLARED: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// Go `extractGo` pulls functions, methods, type declarations, imports, and call
 /// edges out of a .go file. `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::golang::language(), |root| {
+    parse_root(src, arborist_grammars::golang::language(), |root| {
         let mut b = Builder::new(rel);
 
         // Single named return type of each function in this file.
@@ -1071,7 +1071,7 @@ pub(crate) fn unquote(s: &str) -> String {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let lang = gositter_grammars::golang::language();
+    let lang = arborist_grammars::golang::language();
     let _ = GO_TYPE_KINDS.set(lang.kind_mask(&["type_identifier", "qualified_type"]));
     let _ = GO_CALL_KINDS.set(lang.kind_mask(&[
         "call_expression",

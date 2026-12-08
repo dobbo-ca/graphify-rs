@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 use gostd::unicode::is_upper;
 
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
@@ -25,7 +25,7 @@ static INTERFACE_KINDS: OnceLock<u32> = OnceLock::new();
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`):
 /// `csCallKinds` (`csharp.go:433`), then `csInterfaceKinds` (`csharp.go:956`).
 pub(super) fn register_kinds() {
-    let lang = gositter_grammars::csharp::language();
+    let lang = arborist_grammars::csharp::language();
     let _ =
         CALL_KINDS.set(lang.kind_mask(&["invocation_expression", "object_creation_expression"]));
     let _ = INTERFACE_KINDS.set(lang.kind_mask(&["interface_declaration"]));
@@ -36,7 +36,7 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
     // D-095: parse a copy with the derailing preprocessor lines blanked.
     let blanked = cs_blank_directives(src);
     let src = blanked.as_deref().unwrap_or(src);
-    parse_root(src, gositter_grammars::csharp::language(), |root| {
+    parse_root(src, arborist_grammars::csharp::language(), |root| {
         let mut ex = Ex {
             b: Builder::new(rel),
             src,

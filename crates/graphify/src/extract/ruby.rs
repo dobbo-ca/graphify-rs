@@ -8,8 +8,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use gositter::Node;
-use gositter_grammars::ruby;
+use arborist::Node;
+use arborist_grammars::ruby;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};

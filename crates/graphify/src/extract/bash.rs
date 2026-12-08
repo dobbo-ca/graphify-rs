@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use gositter::Node;
-use gositter_grammars::bash;
+use arborist::Node;
+use arborist_grammars::bash;
 
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::Result;

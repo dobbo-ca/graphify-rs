@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{
     Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk_kinds,
@@ -20,7 +20,7 @@ use crate::model::{Confidence, Edge, File, Relation, file_of};
 
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::java::language(), |root| {
+    parse_root(src, arborist_grammars::java::language(), |root| {
         let mut b = Builder::new(rel);
         // Go `javaRets` (a map on the builder): method id -> declared return type.
         let mut rets: HashMap<String, String> = HashMap::new();
@@ -1682,7 +1682,7 @@ fn type_tail(t: &str) -> &str {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let l = gositter_grammars::java::language();
+    let l = arborist_grammars::java::language();
     let _ = JAVA_SHADOW_KINDS.set(l.kind_mask(&[
         "class_declaration",
         "interface_declaration",

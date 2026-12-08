@@ -10,7 +10,7 @@
 
 use std::sync::LazyLock;
 
-use gositter::Language;
+use arborist::Language;
 use gostd::regexp::Regexp;
 use gostd::strings::to_lower;
 
@@ -112,9 +112,9 @@ fn mask_component_script(src: &[u8], is_astro: bool) -> (Vec<u8>, String) {
 /// script that declares no lang.
 fn component_lang_ptr(lang: &str) -> &'static Language {
     match lang {
-        "ts" => gositter_grammars::typescript::language(),
-        "tsx" => gositter_grammars::tsx::language(),
-        _ => gositter_grammars::javascript::language(),
+        "ts" => arborist_grammars::typescript::language(),
+        "tsx" => arborist_grammars::tsx::language(),
+        _ => arborist_grammars::javascript::language(),
     }
 }
 

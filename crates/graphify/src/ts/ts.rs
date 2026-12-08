@@ -1,9 +1,9 @@
-//! Port of `ts.go`. Extractors use `gositter::Node` directly: the Go adapter's methods map 1:1.
+//! Port of `ts.go`. Extractors use `arborist::Node` directly: the Go adapter's methods map 1:1.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
-use gositter::{Language, Node, Parser};
+use arborist::{Language, Node, Parser};
 
 /// Go `ts.Budget`: the most parser steps in a row without progress for a source of up to 4 KB;
 /// 0 is no limit. `GRAPHIFY_PARSE_BUDGET` (Go `strconv.ParseUint(s, 10, 32)`), default 65,536,

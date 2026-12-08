@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-use gositter::Node;
-use gositter_grammars::json::language;
+use arborist::Node;
+use arborist_grammars::json::language;
 
 use super::builder::{line, node_text, parse_root};
 use super::extract::Result;

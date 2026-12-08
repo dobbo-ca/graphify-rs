@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::Node;
+use arborist::Node;
 use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, trim_space};
 
@@ -23,7 +23,7 @@ use crate::model::{Confidence, Edge, Loc, Relation};
 
 /// Go `extractPython`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::python::language(), |root| {
+    parse_root(src, arborist_grammars::python::language(), |root| {
         let mut p = Py {
             b: Builder::new(rel),
             py_mods: py_modules(root, src),
@@ -1921,7 +1921,7 @@ fn py_type_var_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let lang = gositter_grammars::python::language();
+    let lang = arborist_grammars::python::language();
     let _ = PY_GLOBAL_KINDS.set(lang.kind_mask(&["global_statement"]));
     let bind = lang.kind_mask(&[
         "function_definition",
