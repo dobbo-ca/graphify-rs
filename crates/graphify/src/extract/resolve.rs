@@ -387,12 +387,20 @@ pub fn resolve_parts(
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
+    // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
+    let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
         for im in &r.imps {
-            let t = import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets);
-            external.insert(k2(&im.file, &im.spec), t.is_empty());
+            let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+            // Only the Go import edge reaches test files (D-175); the call evidence does not.
+            let te = if im.file.ends_with(".go") {
+                import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
+            } else {
+                t.clone()
+            };
+            external.insert(k2(&im.file, &im.spec), te.is_empty());
             // function import() runs late
             if !t.is_empty()
                 && (im.dynamic == 0
@@ -403,7 +411,7 @@ pub fn resolve_parts(
                     .or_default()
                     .push(t.clone());
             }
-            per.push(t);
+            per.push(te);
         }
         targets.push(per);
     }
@@ -1036,14 +1044,14 @@ pub fn resolve_parts(
         if r.file.ends_with(".go") {
             let have: HashSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
             let mut minted: HashSet<String> = HashSet::new();
-            for e in es
-                .iter_mut()
-                .filter(|e| e.relation == Relation::METHOD && !have.contains(e.source.as_str()))
-            {
+            for e in es.iter_mut().filter(|e| e.relation == Relation::METHOD) {
                 let o = text(&owner, &e.target);
+                // The plain receiver id can be a var's too (casefolding), so the type's own
+                // node is always looked up.
                 if let Some(t) = go_types.get(o) {
                     e.source = (*t).to_string();
-                } else if let Some((_, ty)) = o.split_once('\x00')
+                } else if !have.contains(e.source.as_str())
+                    && let Some((_, ty)) = o.split_once('\x00')
                     && minted.insert(e.source.clone())
                 {
                     ns.push(Node {

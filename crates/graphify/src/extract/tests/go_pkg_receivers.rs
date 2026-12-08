@@ -331,3 +331,63 @@ fn receiver_method_hangs_off_the_type_of_a_sibling_file() {
     assert_eq!(nodes_labelled(&srcs, "T"), ["p/a.go"]);
     assert_eq!(nodes_labelled(&srcs, "U"), ["p/b.go"]);
 }
+
+// D-175 reaches test files only with the import edge: calls and `pkg.T` references keep the
+// test-free package (an external test package declaring the same names must not hide them).
+#[test]
+fn import_edge_test_files_do_not_leak_into_calls_or_type_refs() {
+    let srcs = [
+        ("go.mod", "example.com/m"),
+        ("p/p.go", "package p\ntype T struct{}\nfunc F() {}\n"),
+        (
+            "p/p_x_test.go",
+            "package p_test\ntype T struct{}\nfunc F() {}\n",
+        ),
+        ("q/q.go", "package q\nfunc Helper() {}\n"),
+        ("q/h_test.go", "package q_test\nfunc Helper() {}\n"),
+        (
+            "app/app.go",
+            "package app\nimport (\n\t\"example.com/m/p\"\n\t\"example.com/m/q\"\n)\nfunc Use(x p.T) { p.F(); q.Helper() }\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        calls_from(&edges, "app.go:Use()"),
+        ["p/p.go:F()", "q/q.go:Helper()"],
+        "{edges:?}"
+    );
+    assert!(
+        edges_of(&edges, "references").contains(&"app/app.go:Use() -> p/p.go:T".to_string()),
+        "{edges:?}"
+    );
+}
+
+// D-177: the method hangs off the type, not off a var of the file whose name casefolds to it,
+// and the receiver spelling does not take the plain id of a function `server` (go.py:697-704).
+#[test]
+fn method_of_sibling_type_ignores_a_casefolded_var_and_function() {
+    let srcs = [
+        ("p/a.go", "package p\ntype Server struct{}\n"),
+        (
+            "p/b.go",
+            "package p\nvar server = 1\nfunc (s *Server) Run() {}\nfunc server2() {}\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        edges_of(&edges, "method"),
+        ["p/a.go:Server -> p/b.go:Server.Run()"],
+        "{edges:?}"
+    );
+    let r = crate::extract::tests::util::extract_bytes(
+        "p/b.go",
+        b"package p\nfunc (s *Server) Run() {}\nfunc server() {}\n",
+    );
+    let ids: Vec<&str> = r
+        .nodes
+        .iter()
+        .filter(|n| n.label == "server()")
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(ids, ["p_b_go_server"], "{ids:?}");
+}

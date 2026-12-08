@@ -183,7 +183,8 @@ impl Builder {
             // the edge to that node.
             self.add_node(&id, &label, line(n));
             self.res.edges.push(Edge {
-                source: self.id(&[&recv]),
+                // plain, not claimed: a receiver spelling must not take an id from a function
+                source: self.plain_id(&[&recv]),
                 target: id.clone(),
                 relation: Relation::METHOD,
                 confidence: Confidence::EXTRACTED,
