@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
@@ -16,7 +16,7 @@ use crate::model::{Confidence, Edge, Relation};
 
 /// Go `extractC`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_c(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::c::language(), |root| {
+    parse_root(src, arborist_grammars::c::language(), |root| {
         let mut b = Builder::new(rel);
 
         c_items(&mut b, root, src);
@@ -308,7 +308,7 @@ fn c_string_content(p: Node<'_>, src: &[u8]) -> String {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let _ = C_CALL_KINDS.set(gositter_grammars::c::language().kind_mask(&["call_expression"]));
+    let _ = C_CALL_KINDS.set(arborist_grammars::c::language().kind_mask(&["call_expression"]));
 }
 
 #[cfg(test)]

@@ -28,4 +28,4 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/dobbo-ca/gositter-rs", "https://github.com/dobbo-ca/deflate-rs", "https://github.com/dobbo-ca/yaml-rs"]
+allow-git = ["https://github.com/dobbo-ca/arborist-rs", "https://github.com/dobbo-ca/deflate-rs", "https://github.com/dobbo-ca/yaml-rs"]

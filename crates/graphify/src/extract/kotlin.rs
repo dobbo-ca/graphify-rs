@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
@@ -19,12 +19,12 @@ static KT_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     KT_CALL_KINDS
-        .get_or_init(|| gositter_grammars::kotlin::language().kind_mask(&["call_expression"]));
+        .get_or_init(|| arborist_grammars::kotlin::language().kind_mask(&["call_expression"]));
 }
 
 /// Go `extractKotlin`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::kotlin::language(), |root| {
+    parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
         for i in 0..root.child_count() {
             let Some(n) = root.child(i) else { continue };

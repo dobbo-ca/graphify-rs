@@ -456,7 +456,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     if ext.is_empty() {
         ext = crate::detect::shebang_ext(src).to_string();
     }
-    use gositter_grammars::{javascript, tsx, typescript};
+    use arborist_grammars::{javascript, tsx, typescript};
     super::idsalt::two_pass(rel, || match ext.as_str() {
         ".go" => super::golang::extract_go(rel, src),
         ".js" | ".jsx" | ".mjs" | ".cjs" => {

@@ -44,7 +44,7 @@ fn limit_scaling() {
 
 #[test]
 fn parse_json_root_kind() {
-    let kind = parse(b"{}", gositter_grammars::json::language(), |root| {
+    let kind = parse(b"{}", arborist_grammars::json::language(), |root| {
         root.kind()
     });
     assert_eq!(kind, Some("document"));
@@ -54,8 +54,8 @@ fn parse_json_root_kind() {
 /// (`ts.go:113`), so the second language's tree is its own.
 #[test]
 fn parse_reuses_the_parser_across_languages() {
-    let json = gositter_grammars::json::language();
-    let golang = gositter_grammars::golang::language();
+    let json = arborist_grammars::json::language();
+    let golang = arborist_grammars::golang::language();
     assert_eq!(parse(b"[1]", json, |r| r.kind()), Some("document"));
     assert_eq!(
         parse(b"package p\n", golang, |r| r.kind()),

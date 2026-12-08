@@ -185,11 +185,11 @@ fn test_extract_js_smoke() {
     ];
     for &(rel, src) in SRCS {
         let lang = if rel.ends_with(".js") {
-            gositter_grammars::javascript::language()
+            arborist_grammars::javascript::language()
         } else if rel.ends_with(".tsx") {
-            gositter_grammars::tsx::language()
+            arborist_grammars::tsx::language()
         } else {
-            gositter_grammars::typescript::language()
+            arborist_grammars::typescript::language()
         };
         let res = crate::extract::javascript::extract_js_file(rel, src.as_bytes(), lang);
         assert!(res.is_some(), "{rel}: extract_js_file is None");

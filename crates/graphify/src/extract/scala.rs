@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
@@ -21,7 +21,7 @@ static SCALA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// methods, imports, and call edges out of a .scala/.sc file. `None` when the parse budget stops
 /// the parse (see `builder`).
 pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::scala::language(), |root| {
+    parse_root(src, arborist_grammars::scala::language(), |root| {
         let mut b = Builder::new(rel);
         let local = scala_local_types(root, src);
         for i in 0..root.child_count() {
@@ -624,7 +624,7 @@ fn scala_type_params(n: Node<'_>, skip: &HashSet<String>, src: &[u8]) -> HashSet
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     SCALA_CALL_KINDS
-        .get_or_init(|| gositter_grammars::scala::language().kind_mask(&["call_expression"]));
+        .get_or_init(|| arborist_grammars::scala::language().kind_mask(&["call_expression"]));
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
-//! Port of `verilog.go`. Owner: the gositter-rs runtime stream; filled by graphify-rs-ihc.41.
+//! Port of `verilog.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.41.
 
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
 use super::extract::{Def, Result};
@@ -18,7 +18,7 @@ static VERILOG_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// declaration; calls are recorded by the called name and resolved by Resolve.
 /// `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_verilog(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::verilog::language(), |root| {
+    parse_root(src, arborist_grammars::verilog::language(), |root| {
         let mut b = Builder::new(rel);
 
         b.verilog_items(root, src);
@@ -293,7 +293,7 @@ fn child_of_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let mask = gositter_grammars::verilog::language().kind_mask(&["tf_call", "method_call"]);
+    let mask = arborist_grammars::verilog::language().kind_mask(&["tf_call", "method_call"]);
     let _ = VERILOG_CALL_KINDS.set(mask);
 }
 

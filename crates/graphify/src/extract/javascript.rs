@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::{Language, Node};
+use arborist::{Language, Node};
 use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, fields, to_upper};
 
@@ -30,9 +30,9 @@ static JS_MASKS: OnceLock<[[u32; 4]; 3]> = OnceLock::new();
 /// call, new, method, export.
 fn js_masks(lang: &'static Language) -> [u32; 4] {
     let m = JS_MASKS.get().expect("register_kinds");
-    if std::ptr::eq(lang, gositter_grammars::typescript::language()) {
+    if std::ptr::eq(lang, arborist_grammars::typescript::language()) {
         m[1]
-    } else if std::ptr::eq(lang, gositter_grammars::tsx::language()) {
+    } else if std::ptr::eq(lang, arborist_grammars::tsx::language()) {
         m[2]
     } else {
         m[0]
@@ -2947,9 +2947,9 @@ pub(super) fn register_kinds() {
         "export_statement",
     ];
     let masks = [
-        gositter_grammars::javascript::language(),
-        gositter_grammars::typescript::language(),
-        gositter_grammars::tsx::language(),
+        arborist_grammars::javascript::language(),
+        arborist_grammars::typescript::language(),
+        arborist_grammars::tsx::language(),
     ]
     .map(|l| names.map(|k| l.kind_mask(&[k])));
     let _ = JS_MASKS.set(masks);

@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "arborist"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=d783cb795630decd1b346ff13948c72de8364ed0#d783cb795630decd1b346ff13948c72de8364ed0"
+
+[[package]]
+name = "arborist-grammars"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=d783cb795630decd1b346ff13948c72de8364ed0#d783cb795630decd1b346ff13948c72de8364ed0"
+dependencies = [
+ "arborist",
+]
+
+[[package]]
 name = "bedrock"
 version = "0.1.0"
 dependencies = [
@@ -62,19 +75,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gositter"
-version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/gositter-rs?rev=12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4#12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4"
-
-[[package]]
-name = "gositter-grammars"
-version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/gositter-rs?rev=12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4#12ce60d34d936669ca43e6067b7a4b4dd5ff0ed4"
-dependencies = [
- "gositter",
-]
-
-[[package]]
 name = "gostd"
 version = "0.1.0"
 dependencies = [
@@ -96,10 +96,10 @@ dependencies = [
 name = "graphify"
 version = "0.1.0"
 dependencies = [
+ "arborist",
+ "arborist-grammars",
  "bedrock",
  "deflate",
- "gositter",
- "gositter-grammars",
  "gostd",
  "yaml-rs",
 ]

@@ -7,7 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{LazyLock, OnceLock};
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::sig_types;
@@ -169,7 +169,7 @@ fn merge_view_calls(m: &mut Result, v: Result) {
 /// The parse and walk of one source; the flag is whether the tree has an error, or a group at
 /// `starts` (upstream's recovery check) does not sit in an initializer or argument list.
 fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, bool)> {
-    parse_root(src, gositter_grammars::cpp::language(), |root| {
+    parse_root(src, arborist_grammars::cpp::language(), |root| {
         let mut c = Cpp {
             b: Builder::new(rel),
             t_params: HashSet::new(),
@@ -2153,9 +2153,9 @@ fn trim_delims(s: &str, open: u8, close: u8) -> &str {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let _ = CPP_CALL_KINDS.set(gositter_grammars::cpp::language().kind_mask(&["call_expression"]));
+    let _ = CPP_CALL_KINDS.set(arborist_grammars::cpp::language().kind_mask(&["call_expression"]));
     let _ = CPP_USING_KINDS.set(
-        gositter_grammars::cpp::language()
+        arborist_grammars::cpp::language()
             .kind_mask(&["using_declaration", "namespace_alias_definition"]),
     );
 }

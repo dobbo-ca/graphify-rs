@@ -5,8 +5,8 @@
 
 use std::sync::OnceLock;
 
-use gositter::Node;
-use gositter_grammars::julia;
+use arborist::Node;
+use arborist_grammars::julia;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
 use super::extract::{Def, Result};

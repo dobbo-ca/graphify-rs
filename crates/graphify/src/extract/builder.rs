@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use gositter::{Language, Node};
+use arborist::{Language, Node};
 use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
@@ -384,7 +384,7 @@ pub(crate) fn parse_root<R>(
     crate::ts::parse(src, lang, f)
 }
 
-/// Go `n.Utf8Text(src)` as text. gositter-rs returns the bytes; `src` went through `to_utf8`
+/// Go `n.Utf8Text(src)` as text. arborist-rs returns the bytes; `src` went through `to_utf8`
 /// and the lexer advances by whole runes, so a node's range ends on a rune boundary and the text
 /// is borrowed. If it ever is not (a bug, or an odd ERROR/MISSING range), a debug build fails
 /// naming the range; a release build keeps going with [`go_text`], as Go keeps going with a

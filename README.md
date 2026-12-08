@@ -28,7 +28,7 @@ No `cc`, `bindgen`, `-sys` crate or FFI to C. `deny.toml` bans `cc`, `cmake`, `b
 
 | Crate | Reason |
 |---|---|
-| [gositter-rs](https://github.com/dobbo-ca/gositter-rs) | Own port; git dependency pinned by rev (from P2) |
+| [arborist-rs](https://github.com/dobbo-ca/arborist-rs) | Own port; git dependency pinned by rev (from P2) |
 | `rustls`, `rustls-graviola` | TLS for the Bedrock client with no C (from P1') |
 | `webpki-roots` | TLS root store for the Bedrock client (from P1'); root certificates under CDLA-Permissive-2.0 (deny.toml exception) |
 
@@ -40,7 +40,7 @@ No `cc`, `bindgen`, `-sys` crate or FFI to C. `deny.toml` bans `cc`, `cmake`, `b
 | Tracked in the rust-ports checklist | Tracked in this repo's beads | Owner decision: rust-ports is for image libraries only. |
 | CI on ARC only | GitHub-hosted runners: Linux (BuildKit), plus macOS for darwin test and release jobs (from P2) | Owner decision, 2026-11-24; darwin binaries ship. |
 | Limits / cancel / max_alloc / max_threads | Library crates: yes. CLI: no allocation cap | The CLI reproduces graphify-go, which has neither. |
-| Fuzz targets in the library workspace | `fuzz/` is a separate cargo workspace with its own `Cargo.lock`, outside the root lock and `cargo deny`; it uses `libfuzzer-sys` (as gositter-rs and deflate-rs) | Only `fuzz/` may depend on `libfuzzer-sys`, which builds C++ (the root workspace has no C). |
+| Fuzz targets in the library workspace | `fuzz/` is a separate cargo workspace with its own `Cargo.lock`, outside the root lock and `cargo deny`; it uses `libfuzzer-sys` (as arborist-rs and deflate-rs) | Only `fuzz/` may depend on `libfuzzer-sys`, which builds C++ (the root workspace has no C). |
 
 ## Building
 

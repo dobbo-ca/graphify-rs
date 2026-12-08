@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use gositter::Node;
+use arborist::Node;
 use gostd::strings::{to_lower, to_upper};
 
 use super::builder::node_text;

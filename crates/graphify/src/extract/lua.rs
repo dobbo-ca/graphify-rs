@@ -8,8 +8,8 @@
 
 use std::sync::OnceLock;
 
-use gositter::Node;
-use gositter_grammars::lua;
+use arborist::Node;
+use arborist_grammars::lua;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
 use super::extract::{Def, Result};
@@ -245,14 +245,14 @@ fn lua_require_spec(c: Node<'_>, src: &[u8]) -> String {
 // Shared tree helpers, used by c/golang/java/js/cpp; filled by the runtime stream.
 
 /// Go `childByKind` (`lua.go:223`): the first direct child of `n` with the given kind.
-pub(crate) fn child_by_kind<'t>(n: gositter::Node<'t>, kind: &str) -> Option<gositter::Node<'t>> {
+pub(crate) fn child_by_kind<'t>(n: arborist::Node<'t>, kind: &str) -> Option<arborist::Node<'t>> {
     (0..n.child_count())
         .filter_map(|i| n.child(i))
         .find(|c| c.kind() == kind)
 }
 
 /// Go `firstNamed` (`lua.go:233`): the first named child of `n`.
-pub(crate) fn first_named(n: gositter::Node<'_>) -> Option<gositter::Node<'_>> {
+pub(crate) fn first_named(n: arborist::Node<'_>) -> Option<arborist::Node<'_>> {
     (0..n.child_count())
         .filter_map(|i| n.child(i))
         .find(|c| c.is_named())

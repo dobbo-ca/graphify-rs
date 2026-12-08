@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 use gostd::strings::to_lower;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
@@ -26,7 +26,7 @@ struct Cx {
 
 /// Go `extractPHP`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_php(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::php::language(), |root| {
+    parse_root(src, arborist_grammars::php::language(), |root| {
         let mut b = Builder::new(rel);
         let mut cx = Cx::default();
         php_items(&mut b, &mut cx, root, src);
@@ -549,7 +549,7 @@ fn php_last(n: Node<'_>, src: &[u8]) -> String {
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let _ = PHP_CALL_KINDS.set(gositter_grammars::php::language().kind_mask(&[
+    let _ = PHP_CALL_KINDS.set(arborist_grammars::php::language().kind_mask(&[
         "function_call_expression",
         "member_call_expression",
         "nullsafe_member_call_expression",
@@ -559,7 +559,7 @@ pub(super) fn register_kinds() {
         "arrow_function",
     ]));
     let _ = PHP_CLOSURE_KINDS.set(
-        gositter_grammars::php::language().kind_mask(&["anonymous_function", "arrow_function"]),
+        arborist_grammars::php::language().kind_mask(&["anonymous_function", "arrow_function"]),
     );
 }
 

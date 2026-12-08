@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use gositter::Node;
+use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
@@ -17,7 +17,7 @@ use crate::model::{Confidence, Edge, Relation};
 
 /// Go `extractZig`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_zig(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, gositter_grammars::zig::language(), |root| {
+    parse_root(src, arborist_grammars::zig::language(), |root| {
         let mut b = Builder::new(rel);
 
         for i in 0..root.child_count() {
@@ -217,7 +217,7 @@ fn zig_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u8
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    let _ = ZIG_CALL_KINDS.set(gositter_grammars::zig::language().kind_mask(&["call_expression"]));
+    let _ = ZIG_CALL_KINDS.set(arborist_grammars::zig::language().kind_mask(&["call_expression"]));
 }
 
 #[cfg(test)]
