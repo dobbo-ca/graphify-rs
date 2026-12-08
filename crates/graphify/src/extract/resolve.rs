@@ -1346,7 +1346,15 @@ fn import_edges<'r>(
                     },
                 );
             }
-            let dep = make_id(&[&im.spec]);
+            // D-175: a Go import outside the corpus is the sink `go_pkg_<path>`, labelled by its
+            // id and reached by `imports_from` (upstream go.py:854-868); Go made a concept node
+            // labelled with the path and the relation `imports`.
+            let go_ext = im.file.ends_with(".go");
+            let dep = if go_ext {
+                make_id(&["go", "pkg", &im.spec])
+            } else {
+                make_id(&[&im.spec])
+            };
             // A bare `from . import x` has no module name to mint a node from.
             if !targets.is_empty() || dep.is_empty() || jvm_hit.contains(&k2(&im.file, &im.spec)) {
                 continue;
@@ -1362,7 +1370,9 @@ fn import_edges<'r>(
             if ext_seen.insert(dep.clone()) {
                 // D-134: a C include is labelled by its normalised module stem
                 // (`make_id(stem)`: `my-lib.h` -> `my_lib`), as upstream.
-                let label = if c_fam {
+                let label = if go_ext {
+                    dep.clone()
+                } else if c_fam {
                     let base = im.spec.rsplit('/').next().unwrap_or_default();
                     make_id(&[base.split('.').next().unwrap_or_default()])
                 } else {
@@ -1379,7 +1389,11 @@ fn import_edges<'r>(
                 ImpRec {
                     imp: im,
                     tgt: dep,
-                    rel: Relation::default(),
+                    rel: if go_ext {
+                        Relation::IMPORTS_FROM
+                    } else {
+                        Relation::default()
+                    },
                     type_only: false,
                     external: true,
                     deferred: false,

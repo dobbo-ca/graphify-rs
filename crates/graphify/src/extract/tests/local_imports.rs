@@ -44,8 +44,8 @@ const ROOT: &[(&str, &str)] = &[(".", "example.com/m")];
 
 const CASES: &[Case] = &[
     (
-        // D-175: upstream links the test files too (extract.py:14985-15009);
-        // Go skipped test files.
+        // D-175: upstream links the test files too (extract.py:14985-15009) and names the
+        // external import `go_pkg_<path>` (go.py:854-868); Go skipped test files.
         "go package links every file, test files included",
         &[
             (
@@ -57,7 +57,7 @@ const CASES: &[Case] = &[
         ],
         ROOT,
         &[
-            "main_go imports fmt",
+            "main_go imports_from go_pkg_fmt",
             "main_go imports_from util_a_go",
             "main_go imports_from util_b_test_go",
         ],
@@ -92,7 +92,7 @@ const CASES: &[Case] = &[
         ],
         &[(".", "example.com/m"), ("sub", "example.com/sub")],
         &[
-            "main_go imports example_com_m_sub_util",
+            "main_go imports_from go_pkg_example_com_m_sub_util",
             "main_go imports_from sub_util_a_go",
         ],
     ),
@@ -147,7 +147,7 @@ const CASES: &[Case] = &[
             ("util/a.go", "package util\n"),
         ],
         &[],
-        &["main_go imports example_com_m_util"],
+        &["main_go imports_from go_pkg_example_com_m_util"],
     ),
     (
         "c include beside the file",
