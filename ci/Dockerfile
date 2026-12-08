@@ -284,6 +284,22 @@ COPY --from=corpus-nonutf8 /corpus /corpus/nonutf8
 COPY parity/graphify/filter.sh parity/graphify/groups.txt parity/graphify/groups.map /filter/
 RUN sh /filter/filter.sh /filter /corpus
 
+# The same corpora with every group of groups.map enabled: code stays. Only committed graphify-out
+# and the D-001/D-002 inputs (and the other filter.sh removals) go. For the upstream comparison, not
+# the byte gate.
+FROM debian:bookworm-slim AS graphify-corpus-full
+RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
+COPY --from=corpus-ggo /corpus /corpus/ggo
+COPY --from=corpus-ggo-testdata /corpus /corpus/ggo-testdata
+COPY --from=corpus-gositter /corpus /corpus/gositter
+COPY --from=corpus-upstream /corpus /corpus/upstream
+COPY --from=corpus-curl /corpus /corpus/curl
+COPY --from=corpus-redis /corpus /corpus/redis
+COPY --from=corpus-nonutf8 /corpus /corpus/nonutf8
+COPY parity/graphify/filter.sh parity/graphify/groups.map /filter/
+RUN grep -v '^#' /filter/groups.map | awk '{print $2}' | sort -u > /filter/groups.txt \
+    && sh /filter/filter.sh /filter /corpus
+
 # One side of the gate: the binary at /usr/local/bin/graphify (os.Executable() is in hook scripts
 # and outfp), the corpus at /corpus, then run.sh writes the transcripts to /out.
 FROM debian:bookworm-slim AS gate-base
@@ -334,30 +350,47 @@ RUN set -e; args=; for d in /go/corpus/*/; do c=$(basename "$d"); \
     echo "graphdiff /allow.toml$args"; graphdiff /allow.toml $args
 
 # Upstream Python graphify 0.9.126, AST only (`graphify update <dir>` needs no LLM; it writes
-# <dir>/graphify-out/graph.json), on the filtered corpora. A corpus it fails on is logged and skipped.
-# nonutf8 is skipped: Python cannot walk those file names.
+# <dir>/graphify-out/graph.json), on the unfiltered-by-group corpora (graphify-corpus-full). A corpus
+# it fails on is logged and skipped. nonutf8 is skipped: Python cannot walk those file names.
 FROM python:3.12-slim-bookworm AS upstream-run
 RUN pip install --no-cache-dir graphifyy==0.9.126
-COPY --from=graphify-corpus /corpus /corpus
+COPY --from=graphify-corpus-full /corpus /corpus
 ENV GRAPHIFY_NO_TIPS=1
 RUN mkdir /up; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \
       ( cd "$d" && timeout 1500 graphify update . ) > "/up/$c.log" 2>&1 \
         && cp "$d/graphify-out/graph.json" "/up/$c.json" \
         || echo "upstream failed on $c: $(tail -3 "/up/$c.log")"; done
 
-# Upstream against graphify-rs by (label, source_file): counts only, no gate.
+# The same command with graphify-rs on the same corpora (indented graph.json, as upstream writes it).
+FROM gate-base AS upstream-rs
+COPY --from=graphify-rs-bin /out/graphify /usr/local/bin/graphify
+COPY --from=graphify-corpus-full /corpus /corpus
+ENV GRAPHIFY_PRETTY_JSON=1
+RUN mkdir /rsup; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \
+      ( cd "$d" && timeout 1500 graphify update . ) > "/rsup/$c.log" 2>&1 \
+        && cp "$d/graphify-out/graph.json" "/rsup/$c.json" \
+        || echo "rs failed on $c: $(tail -3 "/rsup/$c.log")"; done
+
+# Upstream against graphify-rs by (label, source_file). With parity/upstream-baseline.txt (the
+# summary of an earlier run) it fails when a number grew; without it, it only records. README.md is
+# a second source so the COPY still has one match while the baseline is absent.
 FROM debian:bookworm-slim AS upstream-compare
 COPY --from=graphdiff-bin /out/graphdiff /usr/local/bin/graphdiff
 COPY --from=upstream-run /up /up
-COPY --from=gate-rs /out /rs
-RUN set -e; args=; for d in /rs/corpus/*/; do c=$(basename "$d"); \
-      if [ -f "/up/$c.json" ]; then args="$args $c /up/$c.json /rs/corpus/$c/graph.json"; \
-      else echo "== $c: upstream produced no graph (see the build log)" >> /summary.txt; fi; done; \
-    graphdiff --upstream $args >> /summary.txt; cat /summary.txt
+COPY --from=upstream-rs /rsup /rsup
+COPY parity/README.md parity/upstream-baseline.tx[t] /baseline/
+RUN set -e; args=; rc=0; miss=; for l in /up/*.log; do c=$(basename "$l" .log); \
+      if [ -f "/up/$c.json" ] && [ -f "/rsup/$c.json" ]; then args="$args $c /up/$c.json /rsup/$c.json"; \
+      else echo "== $c: no graph from upstream or rs (see the build log)" >> /summary.txt; \
+        [ -f "/rsup/$c.json" ] || miss=1; fi; done; \
+    b=; if [ -f /baseline/upstream-baseline.txt ]; then b="--baseline /baseline/upstream-baseline.txt"; \
+      [ -z "$miss" ] || { echo "rs produced no graph for a corpus: fails against the baseline"; rc=1; }; \
+      else echo "no parity/upstream-baseline.txt: recording, not gating"; fi; \
+    graphdiff --upstream $b $args >> /summary.txt || rc=1; cat /summary.txt; exit $rc
 
 # What the `upstream` job uploads as the artifact upstream-summary: the summary, and both graphs
 # per corpus (up/<corpus>.json, rs/<corpus>.json) so a gap can be listed node by node.
 FROM scratch AS upstream-export
 COPY --from=upstream-compare /summary.txt /
 COPY --from=upstream-run /up/*.json /up/
-COPY --from=gate-rs /out/corpus /rs-corpus
+COPY --from=upstream-rs /rsup/*.json /rs/

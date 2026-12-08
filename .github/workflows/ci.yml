@@ -182,7 +182,9 @@ jobs:
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
   # by label and source_file: counts of nodes and edges only on one side, per relation. A
   # separate job on workflow_dispatch only (Python on 7 corpora is slow) and continue-on-error, so
-  # it never gates. Artifact: upstream-summary (summary.txt, also in the job summary).
+  # it never gates yet. It runs on the corpora with code kept (graphify-corpus-full), and fails
+  # when a number grew against parity/upstream-baseline.txt (absent: it only records). Artifact:
+  # upstream-summary (summary.txt, also in the job summary).
   upstream:
     if: github.event_name == 'workflow_dispatch'
     continue-on-error: true
