@@ -1,4 +1,4 @@
-//! KindMask registration at startup (plan hazard "KindMask registration order"). A arborist tree
+//! KindMask registration at startup (plan hazard "KindMask registration order"). An arborist tree
 //! carries mask bits only for kinds named before it was parsed, and bits go in first-registration
 //! order, so every kind graphify uses is named once here, before the worker pool starts and in
 //! every test that parses, in Go's init order. No `kind_mask` call anywhere else.
