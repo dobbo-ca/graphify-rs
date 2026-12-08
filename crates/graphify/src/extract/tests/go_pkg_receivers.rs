@@ -362,6 +362,22 @@ fn import_edge_test_files_do_not_leak_into_calls_or_type_refs() {
     );
 }
 
+// D-177: a receiver type no corpus file declares must not take the id of a function `server`.
+#[test]
+fn method_of_unknown_type_does_not_hang_off_a_casefolded_function() {
+    for decl in ["func server() {}", "var server = 1"] {
+        let src = format!("package p\n{decl}\nfunc (s *Server) Run() {{}}\n");
+        let srcs = [("p/b.go", src.as_str())];
+        let edges = resolved(&srcs);
+        assert_eq!(
+            edges_of(&edges, "method"),
+            ["p/b.go:Server -> p/b.go:Server.Run()"],
+            "{edges:?}"
+        );
+        assert_eq!(nodes_labelled(&srcs, "Server"), ["p/b.go"]);
+    }
+}
+
 // D-177: the method hangs off the type, not off a var of the file whose name casefolds to it,
 // and the receiver spelling does not take the plain id of a function `server` (go.py:697-704).
 #[test]

@@ -1042,26 +1042,34 @@ pub fn resolve_parts(
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
         if r.file.ends_with(".go") {
-            let have: HashSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
+            let have: HashMap<&str, &str> = r
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
             let mut minted: HashSet<String> = HashSet::new();
             for e in es.iter_mut().filter(|e| e.relation == Relation::METHOD) {
                 let o = text(&owner, &e.target);
-                // The plain receiver id can be a var's too (casefolding), so the type's own
-                // node is always looked up.
+                // The plain receiver id can be a var's or a function's too (casefolding), so
+                // the type's own node is always looked up.
                 if let Some(t) = go_types.get(o) {
                     e.source = (*t).to_string();
-                } else if !have.contains(e.source.as_str())
-                    && let Some((_, ty)) = o.split_once('\x00')
-                    && minted.insert(e.source.clone())
-                {
-                    ns.push(Node {
-                        id: e.source.clone(),
-                        label: ty.to_string(),
-                        file_type: "code".to_string(),
-                        source_file: e.source_file.to_string(),
-                        source_location: e.source_location.to_string(),
-                        ..Node::default()
-                    });
+                } else if let Some((_, ty)) = o.split_once('\x00') {
+                    // An id held by a node that is not this type is no type node: mint a
+                    // separate one beside it (ponytail: `_type` suffix, not collision-proofed).
+                    if have.get(e.source.as_str()).is_some_and(|l| *l != ty) {
+                        e.source = format!("{}_type", e.source);
+                    }
+                    if !have.contains_key(e.source.as_str()) && minted.insert(e.source.clone()) {
+                        ns.push(Node {
+                            id: e.source.clone(),
+                            label: ty.to_string(),
+                            file_type: "code".to_string(),
+                            source_file: e.source_file.to_string(),
+                            source_location: e.source_location.to_string(),
+                            ..Node::default()
+                        });
+                    }
                 }
             }
         }
