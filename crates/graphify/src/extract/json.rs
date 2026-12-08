@@ -319,7 +319,7 @@ fn json_key_text(pair: Node<'_>, src: &[u8]) -> String {
 /// Go `jsonStringContent`, now upstream's: the raw source text with the surrounding quotes
 /// stripped, escapes left undecoded. Upstream asks for a `string_content` field the grammar does
 /// not have (a node alias, not a field), so every string takes its `.strip('"\'')` fallback
-/// (`extractors/json_config.py:176-180`, `:240`); `\\` stays two characters.
+/// (`extractors/json_config.py`: `_key_text` `:217-229`, values `:310-311`, extends items `:279-280`, root keys `:129-131`); `\\` stays two characters.
 fn json_string_content(s: Node<'_>, src: &[u8]) -> String {
     node_text(s, src).trim_matches(['"', '\'']).to_string()
 }
