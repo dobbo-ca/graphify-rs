@@ -1010,9 +1010,55 @@ pub fn resolve_parts(
 
     let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(results.len() + 1);
     let mut edges: Vec<Vec<Edge>> = Vec::with_capacity(results.len() + imp_edges.len() + 8);
+    // D-177: a Go method edge comes from the node of its receiver type in its own file. A type
+    // declared in a sibling file of the package is that file's node (upstream folds same-id
+    // nodes, resolution.py); a type of no corpus file gets a node here, as upstream mints one
+    // (go.py:699-700).
+    let mut go_types: HashMap<String, &str> = HashMap::new();
+    for r in results.iter().filter(|r| r.file.ends_with(".go")) {
+        let label: HashMap<&str, &str> = r
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
+            if label.get(d.id.as_str()) == Some(&d.name.as_str()) {
+                let dir = go_owner_dir(&r.file, &r.go_pkg, &clauses);
+                go_types
+                    .entry(format!("{dir}\x00{}", d.name))
+                    .or_insert(&d.id);
+            }
+        }
+    }
     for r in results {
-        nodes.push(r.nodes.clone());
-        edges.push(r.edges.clone());
+        let mut ns = r.nodes.clone();
+        let mut es = r.edges.clone();
+        if r.file.ends_with(".go") {
+            let have: HashSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
+            let mut minted: HashSet<String> = HashSet::new();
+            for e in es
+                .iter_mut()
+                .filter(|e| e.relation == Relation::METHOD && !have.contains(e.source.as_str()))
+            {
+                let o = text(&owner, &e.target);
+                if let Some(t) = go_types.get(o) {
+                    e.source = (*t).to_string();
+                } else if let Some((_, ty)) = o.split_once('\x00')
+                    && minted.insert(e.source.clone())
+                {
+                    ns.push(Node {
+                        id: e.source.clone(),
+                        label: ty.to_string(),
+                        file_type: "code".to_string(),
+                        source_file: e.source_file.to_string(),
+                        source_location: e.source_location.to_string(),
+                        ..Node::default()
+                    });
+                }
+            }
+        }
+        nodes.push(ns);
+        edges.push(es);
     }
     edges.push(guided); // import-guided
     for parts in call_edges {

@@ -175,9 +175,29 @@ impl Builder {
             format!("{recv}.{name}()")
         };
         // Register under the bare method name so `x.Method()` call sites resolve.
-        self.def(&id, &name, &label, line(n));
-        if let Some(d) = self.res.defs.last_mut() {
-            d.owner = recv;
+        if recv.is_empty() {
+            self.def(&id, &name, &label, line(n));
+        } else {
+            // D-177: the type owns the method (`method`, no file `contains`), as upstream
+            // go.py:697-704. The type may be declared in a sibling file: resolution then moves
+            // the edge to that node.
+            self.add_node(&id, &label, line(n));
+            self.res.edges.push(Edge {
+                source: self.id(&[&recv]),
+                target: id.clone(),
+                relation: Relation::METHOD,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.src,
+                source_location: line(n),
+                ..Edge::default()
+            });
+            self.res.defs.push(Def {
+                id: id.clone(),
+                name: name.clone(),
+                file: self.file.clone(),
+                owner: recv,
+                ..Def::default()
+            });
         }
         let receiver = n.child_by_field_name("receiver");
         let self_name = match receiver.and_then(first_named) {

@@ -94,12 +94,12 @@ fn internal_test_file_method_folds_into_the_package_type() {
     ];
     assert_eq!(nodes_labelled(&srcs, "Seq"), ["seq/seq.go"]);
     let edges = resolved(&srcs);
-    let contains = edges_of(&edges, "contains");
+    // D-177 (upstream go.py:697-704): the type owns the method (`method`, no file `contains`),
+    // and a type of a sibling file is that file's node.
+    let methods = edges_of(&edges, "method");
     assert!(
-        contains.contains(
-            &"seq/extra_test.go:extra_test.go -> seq/extra_test.go:Seq.extra()".to_string()
-        ),
-        "{contains:?}"
+        methods.contains(&"seq/seq.go:Seq -> seq/extra_test.go:Seq.extra()".to_string()),
+        "{methods:?}"
     );
     assert_eq!(
         calls_from(&edges, ":Seq.Run()"),
@@ -303,4 +303,31 @@ fn external_test_package_field_call_uses_its_own_field_types() {
         ["p/x_test.go:Q.Get()"],
         "{edges:?}"
     );
+}
+
+// D-177 (upstream go.py:697-704, :699-700): a method hangs off its type with `method` and has no
+// file `contains`; the type of a sibling file is that file's node, and a type no corpus file
+// declares gets one node in the method's file.
+#[test]
+fn receiver_method_hangs_off_the_type_of_a_sibling_file() {
+    let srcs = [
+        ("p/a.go", "package p\ntype T struct{}\n"),
+        (
+            "p/b.go",
+            "package p\nfunc (t T) M() {}\nfunc (u U) N() {}\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        edges_of(&edges, "method"),
+        ["p/a.go:T -> p/b.go:T.M()", "p/b.go:U -> p/b.go:U.N()"],
+        "{edges:?}"
+    );
+    assert_eq!(
+        edges_of(&edges, "contains"),
+        ["p/a.go:a.go -> p/a.go:T"],
+        "{edges:?}"
+    );
+    assert_eq!(nodes_labelled(&srcs, "T"), ["p/a.go"]);
+    assert_eq!(nodes_labelled(&srcs, "U"), ["p/b.go"]);
 }
