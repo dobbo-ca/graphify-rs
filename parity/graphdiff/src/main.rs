@@ -1,6 +1,6 @@
 //! graphdiff: node and edge sets of two graph.json files against an allowlist (README.md).
 //! usage: graphdiff <allow.toml> <corpus> <go graph.json> <rs graph.json> [<corpus> <go> <rs>]...
-//!        graphdiff --upstream <corpus> <upstream graph.json> <rs graph.json> [<corpus> <up> <rs>]...
+//!        graphdiff --upstream [--baseline <file>] <corpus> <upstream graph.json> <rs graph.json> [<corpus> <up> <rs>]...
 //! Exit 0: every difference is allowed and every rule was used. 1: not. 2: bad input.
 
 use gostd::json::{self, Value};
@@ -466,9 +466,57 @@ fn only<K: Ord + Clone>(a: &BTreeMap<K, usize>, b: &BTreeMap<K, usize>) -> Vec<(
     a.iter().filter_map(diff).collect()
 }
 
+/// Indices of the nodes of `g` with no exact (label, source_file) match in `other`, in node order.
+fn unmatched(g: &Graph, other: &Graph) -> Vec<usize> {
+    let mut budget = count(other.nodes.iter().map(|n| (&n.label, &n.source_file)));
+    let mut out = Vec::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        match budget.get_mut(&(&n.label, &n.source_file)) {
+            Some(b) if *b > 0 => *b -= 1,
+            _ => out.push(i),
+        }
+    }
+    out
+}
+
+/// Pairs each upstream node lacking an exact match with an unmatched Rust node at the same
+/// (source_file, source_location, file_type), candidates in (label, id) order, and gives the Rust
+/// node the upstream label. Returns the relabelled Rust graph and the pair count.
+fn pair_relabelled(up: &Graph, rs: &Graph) -> (Graph, usize) {
+    let key = |g: &Graph, i: usize| {
+        let n: &Node = &g.nodes[i];
+        (n.label.clone(), n.id.clone())
+    };
+    let mut ui = unmatched(up, rs);
+    let mut ri = unmatched(rs, up);
+    ui.sort_by_key(|&i| key(up, i));
+    ri.sort_by_key(|&i| key(rs, i));
+    let mut out = rs.clone();
+    let mut paired = 0;
+    for u in ui {
+        let un = &up.nodes[u];
+        if un.source_location.is_empty() {
+            continue;
+        }
+        let same = |r: &usize| {
+            let n = &rs.nodes[*r];
+            (&n.source_file, &n.source_location, &n.file_type)
+                == (&un.source_file, &un.source_location, &un.file_type)
+        };
+        if let Some(p) = ri.iter().position(same) {
+            out.nodes[ri.remove(p)].label = un.label.clone();
+            paired += 1;
+        }
+    }
+    (out, paired)
+}
+
 /// Upstream against Rust by (label, source_file): ids differ by design. An edge is its relation and
-/// the (label, source_file) of its ends. Counts per relation of what only one side has.
+/// the (label, source_file) of its ends. Counts per relation of what only one side has. Nodes that
+/// differ only by label are paired first and counted as `labels differ`.
 fn upstream_summary(corpus: &str, up: &Graph, rs: &Graph) -> String {
+    let (rs, differ) = pair_relabelled(up, rs);
+    let rs = &rs;
     let ident = |g: &Graph| {
         let ids: BTreeMap<_, _> = g
             .nodes
@@ -489,7 +537,7 @@ fn upstream_summary(corpus: &str, up: &Graph, rs: &Graph) -> String {
     };
     let ((un, ue), (rn, re)) = (ident(up), ident(rs));
     let mut out = format!(
-        "== {corpus}: upstream {} nodes {} edges, rs {} nodes {} edges\nnodes only in upstream: {}, only in rs: {}\nedges per relation (only in upstream / only in rs):\n",
+        "== {corpus}: upstream {} nodes {} edges, rs {} nodes {} edges\nnodes only in upstream: {}, only in rs: {}\nlabels differ: {differ}\nedges per relation (only in upstream / only in rs):\n",
         total(&un),
         total(&ue),
         total(&rn),
@@ -510,19 +558,117 @@ fn upstream_summary(corpus: &str, up: &Graph, rs: &Graph) -> String {
     out
 }
 
-/// `--upstream <corpus> <upstream graph.json> <rs graph.json> [...]`: prints the summaries; never fails on a difference.
-fn run_upstream(args: &[String]) -> Result<bool, String> {
-    if args.is_empty() || !args.len().is_multiple_of(3) {
-        return Err("usage: graphdiff --upstream <corpus> <upstream graph.json> <rs graph.json> [<corpus> <up> <rs>]...".into());
+/// Per corpus: nodes only in upstream, nodes only in rs, per relation (only in upstream, only in rs),
+/// and the `labels differ` count (None when the text has no such line).
+type Stats = (
+    usize,
+    usize,
+    BTreeMap<String, (usize, usize)>,
+    Option<usize>,
+);
+
+/// Reads the text `upstream_summary` prints. A corpus upstream produced no graph for has no entry.
+fn parse_summary(text: &str) -> BTreeMap<String, Stats> {
+    let mut m: BTreeMap<String, Stats> = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    let pair = |s: &str, sep: &str| {
+        let (a, b) = s.split_once(sep)?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("== ") {
+            cur = rest
+                .split_once(": upstream ")
+                .filter(|(_, r)| !r.starts_with("produced no graph"))
+                .map(|(c, _)| c.to_string());
+            if let Some(c) = &cur {
+                m.entry(c.clone()).or_default();
+            }
+        } else if let (Some(c), Some(r)) = (&cur, line.strip_prefix("nodes only in upstream: "))
+            && let Some((u, s)) = pair(r, ", only in rs: ")
+        {
+            let e = m.entry(c.clone()).or_default();
+            (e.0, e.1) = (u, s);
+        } else if let (Some(c), Some(r)) = (&cur, line.strip_prefix("labels differ: "))
+            && let Ok(k) = r.trim().parse()
+        {
+            m.entry(c.clone()).or_default().3 = Some(k);
+        } else if let (Some(c), Some(r)) = (&cur, line.strip_prefix("  "))
+            && let Some((rel, n)) = r.rsplit_once(": ")
+            && let Some(p) = pair(n, " / ")
+        {
+            m.entry(c.clone()).or_default().2.insert(rel.to_string(), p);
+        }
     }
+    m
+}
+
+/// What grew against the baseline, one `<corpus> <what>: <baseline> -> <now>` line each, and whether
+/// any number shrank. A relation or corpus the baseline lacks counts as 0 / missing.
+fn baseline_growth(
+    base: &BTreeMap<String, Stats>,
+    now: &BTreeMap<String, Stats>,
+) -> (Vec<String>, bool) {
+    let (mut grew, mut shrank) = (Vec::new(), false);
+    for (c, (nu, nr, rels, nl)) in now {
+        let Some((bu, br, brels, bl)) = base.get(c) else {
+            grew.push(format!("{c} missing from the baseline"));
+            continue;
+        };
+        let mut chk = |what: String, b: usize, n: usize| {
+            if n > b {
+                grew.push(format!("{c} {what}: {b} -> {n}"));
+            }
+            shrank |= n < b;
+        };
+        chk("nodes only in upstream".into(), *bu, *nu);
+        chk("nodes only in rs".into(), *br, *nr);
+        // an old baseline without the line does not gate it
+        if let Some(b) = bl {
+            chk("labels differ".into(), *b, nl.unwrap_or(0));
+        }
+        let keys: BTreeSet<_> = rels.keys().chain(brels.keys()).collect();
+        for r in keys {
+            let (b, n) = (
+                brels.get(r).copied().unwrap_or_default(),
+                rels.get(r).copied().unwrap_or_default(),
+            );
+            chk(format!("{r} only in upstream"), b.0, n.0);
+            chk(format!("{r} only in rs"), b.1, n.1);
+        }
+    }
+    (grew, shrank)
+}
+
+/// `--upstream [--baseline <file>] <corpus> <upstream graph.json> <rs graph.json> [...]`: prints the summaries.
+/// Without a baseline it never fails on a difference; with one it fails when a number grew.
+fn run_upstream(args: &[String]) -> Result<bool, String> {
+    let (baseline, args) = match args {
+        [f, p, rest @ ..] if f == "--baseline" => (Some(p), rest),
+        _ => (None, args),
+    };
+    if args.is_empty() || !args.len().is_multiple_of(3) {
+        return Err("usage: graphdiff --upstream [--baseline <file>] <corpus> <upstream graph.json> <rs graph.json> [<corpus> <up> <rs>]...".into());
+    }
+    let mut text = String::new();
     for c in args.chunks(3) {
         let load = |p: &str| {
             parse_graph(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?)
                 .map_err(|e| format!("{p}: {e}"))
         };
-        print!("{}", upstream_summary(&c[0], &load(&c[1])?, &load(&c[2])?));
+        text += &upstream_summary(&c[0], &load(&c[1])?, &load(&c[2])?);
     }
-    Ok(true)
+    print!("{text}");
+    let Some(p) = baseline else { return Ok(true) };
+    let base = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+    let (grew, shrank) = baseline_growth(&parse_summary(&base), &parse_summary(&text));
+    for l in &grew {
+        eprintln!("{l}");
+    }
+    if shrank && grew.is_empty() {
+        eprintln!("numbers shrank against {p}: lower the baseline (copy summary.txt over it)");
+    }
+    Ok(grew.is_empty())
 }
 
 const SHOWN: usize = 200;
@@ -835,5 +981,114 @@ source_file = "src/*.py"
         );
         assert!(s.contains("  imports: 1 / 0\n"), "{s}");
         assert!(!s.contains("calls"), "{s}");
+    }
+
+    fn stats(text: &str) -> BTreeMap<String, Stats> {
+        parse_summary(text)
+    }
+
+    const BASE: &str = "== c: upstream 5 nodes 4 edges, rs 5 nodes 4 edges\nnodes only in upstream: 2, only in rs: 1\nedges per relation (only in upstream / only in rs):\n  calls: 3 / 1\n== d: upstream produced no graph (see the build log)\n";
+
+    fn growth(now: &str) -> (Vec<String>, bool) {
+        baseline_growth(&stats(BASE), &stats(now))
+    }
+
+    fn at(mut n: Node, loc: &str) -> Node {
+        n.source_location = loc.into();
+        n
+    }
+
+    #[test]
+    fn relabelled_node_pairs_and_keeps_its_edge() {
+        let up = graph(
+            vec![node("U1", "A", "x"), at(node("U2", ".Write()", "x"), "L5")],
+            vec![edge("U1", "U2", "calls", "x")],
+        );
+        let rs = graph(
+            vec![
+                node("r1", "A", "x"),
+                at(node("r2", "failWriter.Write()", "x"), "L5"),
+            ],
+            vec![edge("r1", "r2", "calls", "x")],
+        );
+        let s = upstream_summary("c", &up, &rs);
+        assert!(
+            s.contains("nodes only in upstream: 0, only in rs: 0\nlabels differ: 1\n"),
+            "{s}"
+        );
+        assert!(!s.contains("calls"), "{s}");
+    }
+
+    #[test]
+    fn same_position_candidates_pair_by_label_then_id() {
+        let up = graph(
+            vec![at(node("U", "W", "x"), "L5")],
+            vec![edge("U", "U", "calls", "x")],
+        );
+        let rs = graph(
+            vec![
+                at(node("r1", "b.W", "x"), "L5"),
+                at(node("r2", "a.W", "x"), "L5"),
+            ],
+            vec![edge("r2", "r2", "calls", "x")],
+        );
+        // a.W sorts first, so it takes the upstream identity and its edge matches
+        let s = upstream_summary("c", &up, &rs);
+        assert!(
+            s.contains("nodes only in upstream: 0, only in rs: 1\nlabels differ: 1\n"),
+            "{s}"
+        );
+        assert!(!s.contains("calls"), "{s}");
+    }
+
+    #[test]
+    fn labels_differ_is_gated_only_when_the_baseline_has_it() {
+        let with = BASE.replace("only in rs: 1\n", "only in rs: 1\nlabels differ: 2\n");
+        assert_eq!(
+            baseline_growth(&stats(&with), &stats(&with)),
+            (vec![], false)
+        );
+        let more = with.replace("differ: 2", "differ: 3");
+        assert_eq!(
+            baseline_growth(&stats(&with), &stats(&more)).0,
+            ["c labels differ: 2 -> 3"]
+        );
+        assert_eq!(growth(&more), (vec![], false));
+    }
+
+    #[test]
+    fn baseline_grows_fails() {
+        let (g, _) = growth(
+            &BASE
+                .replace("calls: 3 / 1", "calls: 3 / 2")
+                .replace("upstream: 2", "upstream: 3"),
+        );
+        assert_eq!(
+            g,
+            [
+                "c nodes only in upstream: 2 -> 3",
+                "c calls only in rs: 1 -> 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn baseline_equal_passes_and_shrink_passes() {
+        assert_eq!(growth(BASE), (vec![], false));
+        assert_eq!(
+            growth(&BASE.replace("calls: 3 / 1", "calls: 2 / 1")),
+            (vec![], true)
+        );
+    }
+
+    #[test]
+    fn baseline_new_relation_and_missing_corpus_fail() {
+        let (g, _) =
+            growth(&BASE.replace("  calls: 3 / 1\n", "  calls: 3 / 1\n  imports: 1 / 0\n"));
+        assert_eq!(g, ["c imports only in upstream: 0 -> 1"]);
+        let (g, _) = growth(&format!(
+            "{BASE}== e: upstream 1 nodes 0 edges, rs 1 nodes 0 edges\nnodes only in upstream: 0, only in rs: 0\n"
+        ));
+        assert_eq!(g, ["e missing from the baseline"]);
     }
 }

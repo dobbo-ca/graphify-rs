@@ -1,0 +1,103 @@
+== curl: upstream 16052 nodes 33842 edges, rs 16966 nodes 34378 edges
+nodes only in upstream: 134, only in rs: 1048
+labels differ: 627
+edges per relation (only in upstream / only in rs):
+  calls: 120 / 294
+  contains: 94 / 690
+  defines: 36 / 0
+  imports: 1393 / 1522
+  imports_from: 46 / 9
+  indirect_call: 9 / 0
+  method: 1 / 0
+  re_exports: 8 / 0
+  references: 582 / 328
+  uses: 18 / 0
+== ggo-testdata: upstream 132 nodes 138 edges, rs 149 nodes 155 edges
+nodes only in upstream: 17, only in rs: 34
+labels differ: 19
+edges per relation (only in upstream / only in rs):
+  calls: 10 / 4
+  contains: 9 / 35
+  defines: 12 / 2
+  depends_on: 0 / 1
+  imports: 6 / 14
+  imports_from: 5 / 0
+  method: 2 / 0
+  references: 3 / 8
+== ggo: upstream 2657 nodes 9642 edges, rs 3613 nodes 9938 edges
+nodes only in upstream: 114, only in rs: 1070
+labels differ: 389
+edges per relation (only in upstream / only in rs):
+  calls: 24 / 239
+  case_of: 0 / 21
+  contains: 18 / 652
+  defines: 19 / 519
+  depends_on: 0 / 31
+  embeds: 3 / 0
+  imports: 6 / 782
+  imports_from: 1536 / 0
+  indirect_call: 1 / 0
+  invokes: 2 / 0
+  method: 348 / 0
+  references: 113 / 122
+== gositter: upstream 5858 nodes 11100 edges, rs 15531 nodes 19803 edges
+nodes only in upstream: 846, only in rs: 10519
+labels differ: 1050
+edges per relation (only in upstream / only in rs):
+  calls: 158 / 263
+  case_of: 100 / 6
+  contains: 302 / 10291
+  defines: 123 / 504
+  depends_on: 0 / 64
+  dynamic_import: 2 / 2
+  embeds: 2 / 0
+  implements: 3 / 1
+  imports: 278 / 849
+  imports_from: 1754 / 127
+  indirect_call: 9 / 0
+  inherits: 29 / 6
+  instantiates: 13 / 0
+  method: 646 / 14
+  mixes_in: 5 / 0
+  re_exports: 3 / 0
+  references: 203 / 207
+  references_constant: 0 / 1
+  uses_config: 2 / 0
+== redis: upstream 14262 nodes 50128 edges, rs 14641 nodes 50539 edges
+nodes only in upstream: 854, only in rs: 1233
+labels differ: 200
+edges per relation (only in upstream / only in rs):
+  calls: 263 / 146
+  contains: 106 / 757
+  defines: 29 / 25
+  imports: 737 / 786
+  imports_from: 14 / 0
+  invokes: 1 / 0
+  method: 14 / 0
+  references: 6387 / 6248
+== upstream: upstream 1862 nodes 2368 edges, rs 1007 nodes 1401 edges
+nodes only in upstream: 896, only in rs: 41
+labels differ: 227
+edges per relation (only in upstream / only in rs):
+  bound_to: 2 / 0
+  calls: 29 / 7
+  case_of: 9 / 0
+  contains: 635 / 42
+  defines: 44 / 8
+  dispatches_to: 2 / 0
+  dynamic_import: 3 / 3
+  embeds: 3 / 0
+  extends: 0 / 1
+  implements: 6 / 0
+  imports: 46 / 30
+  imports_from: 30 / 6
+  indirect_call: 1 / 0
+  inherits: 19 / 0
+  instantiates: 1 / 0
+  listened_by: 3 / 0
+  method: 86 / 0
+  references: 176 / 72
+  references_constant: 0 / 5
+  uses: 42 / 0
+  uses_config: 2 / 0
+  uses_static_prop: 2 / 0

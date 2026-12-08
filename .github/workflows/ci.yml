@@ -180,12 +180,12 @@ jobs:
           cache-to: type=gha,mode=min,scope=graphify-rs-graphdiff
 
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
-  # by label and source_file: counts of nodes and edges only on one side, per relation. A
-  # separate job on workflow_dispatch only (Python on 7 corpora is slow) and continue-on-error, so
-  # it never gates. Artifact: upstream-summary (summary.txt, also in the job summary).
+  # by label and source_file: counts of nodes and edges only on one side, per relation. It runs
+  # on the corpora with code kept (graphify-corpus-full), about 6 minutes cached, and gates every
+  # run: no number may grow against parity/upstream-baseline.txt. A PR that shrinks one lowers the
+  # baseline in the same PR (copy the run's summary.txt). Artifact: upstream-summary (summary.txt,
+  # gate.txt, status and both graphs per corpus).
   upstream:
-    if: github.event_name == 'workflow_dispatch'
-    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -204,6 +204,8 @@ jobs:
       - run: cat upstream-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: upstream-summary, path: upstream-out, if-no-files-found: error }
+      # The gate: no count in the summary may grow against parity/upstream-baseline.txt.
+      - run: cat upstream-out/gate.txt; test "$(cat upstream-out/status)" = 0
 
   # The graphify tests on GitHub-hosted macOS (spec section 7, P2 on). Main and workflow_dispatch
   # only. gostd's tests need the Linux-only /gotest and /ucd inputs, so only graphify runs here.

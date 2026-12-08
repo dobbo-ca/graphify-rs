@@ -639,3 +639,14 @@ Nothing is disabled yet.
   of both sides, nodes only in upstream and only in graphify-rs, and per relation `only in upstream / only in rs`
   edge counts. The text goes to the job summary and to the artifact `upstream-summary` (`summary.txt`).
 - It is a map for choosing P3 work, not a check: differences are expected.
+
+#### Upstream ratchet
+
+`upstream-run` and `upstream-rs` run `graphify update .` (Python 0.9.126 and graphify-rs with
+`GRAPHIFY_PRETTY_JSON=1`) on `graphify-corpus-full`: the same corpora as the byte gate, with committed
+`graphify-out` and the D-001/D-002 inputs removed but code kept (every group of `groups.map`), so code is
+compared too. `graphdiff --upstream --baseline parity/upstream-baseline.txt` fails when any number of the
+summary grows against the baseline (nodes only in upstream, nodes only in rs, each relation's pair; a new
+relation counts from 0/0, a corpus missing from the baseline fails). Without the file the stage only
+records. To record: copy `summary.txt` of an `upstream` run to `parity/upstream-baseline.txt` and commit it.
+To lower it after a fix: the log says "lower the baseline"; copy the new `summary.txt` over the file.
