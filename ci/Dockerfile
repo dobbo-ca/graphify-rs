@@ -355,6 +355,9 @@ RUN set -e; args=; for d in /rs/corpus/*/; do c=$(basename "$d"); \
       else echo "== $c: upstream produced no graph (see the build log)" >> /summary.txt; fi; done; \
     graphdiff --upstream $args >> /summary.txt; cat /summary.txt
 
-# What the `upstream` job uploads as the artifact upstream-summary.
+# What the `upstream` job uploads as the artifact upstream-summary: the summary, and both graphs
+# per corpus (up/<corpus>.json, rs/<corpus>.json) so a gap can be listed node by node.
 FROM scratch AS upstream-export
 COPY --from=upstream-compare /summary.txt /
+COPY --from=upstream-run /up/*.json /up/
+COPY --from=gate-rs /out/corpus /rs-corpus
