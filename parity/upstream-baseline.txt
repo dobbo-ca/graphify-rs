@@ -75,14 +75,14 @@ edges per relation (only in upstream / only in rs):
   invokes: 1 / 0
   method: 14 / 0
   references: 6387 / 6248
-== upstream: upstream 1862 nodes 2368 edges, rs 1008 nodes 1401 edges
-nodes only in upstream: 894, only in rs: 40
-labels differ: 227
+== upstream: upstream 1862 nodes 2368 edges, rs 1505 nodes 1898 edges
+nodes only in upstream: 397, only in rs: 40
+labels differ: 226
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
   calls: 29 / 7
   case_of: 9 / 0
-  contains: 635 / 39
+  contains: 138 / 39
   defines: 44 / 8
   dispatches_to: 2 / 0
   dynamic_import: 3 / 3
