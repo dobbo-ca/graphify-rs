@@ -94,12 +94,12 @@ fn internal_test_file_method_folds_into_the_package_type() {
     ];
     assert_eq!(nodes_labelled(&srcs, "Seq"), ["seq/seq.go"]);
     let edges = resolved(&srcs);
-    let contains = edges_of(&edges, "contains");
+    // D-177 (upstream go.py:697-704): the type owns the method (`method`, no file `contains`),
+    // and a type of a sibling file is that file's node.
+    let methods = edges_of(&edges, "method");
     assert!(
-        contains.contains(
-            &"seq/extra_test.go:extra_test.go -> seq/extra_test.go:Seq.extra()".to_string()
-        ),
-        "{contains:?}"
+        methods.contains(&"seq/seq.go:Seq -> seq/extra_test.go:Seq.extra()".to_string()),
+        "{methods:?}"
     );
     assert_eq!(
         calls_from(&edges, ":Seq.Run()"),
@@ -303,4 +303,107 @@ fn external_test_package_field_call_uses_its_own_field_types() {
         ["p/x_test.go:Q.Get()"],
         "{edges:?}"
     );
+}
+
+// D-177 (upstream go.py:697-704, :699-700): a method hangs off its type with `method` and has no
+// file `contains`; the type of a sibling file is that file's node, and a type no corpus file
+// declares gets one node in the method's file.
+#[test]
+fn receiver_method_hangs_off_the_type_of_a_sibling_file() {
+    let srcs = [
+        ("p/a.go", "package p\ntype T struct{}\n"),
+        (
+            "p/b.go",
+            "package p\nfunc (t T) M() {}\nfunc (u U) N() {}\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        edges_of(&edges, "method"),
+        ["p/a.go:T -> p/b.go:T.M()", "p/b.go:U -> p/b.go:U.N()"],
+        "{edges:?}"
+    );
+    assert_eq!(
+        edges_of(&edges, "contains"),
+        ["p/a.go:a.go -> p/a.go:T"],
+        "{edges:?}"
+    );
+    assert_eq!(nodes_labelled(&srcs, "T"), ["p/a.go"]);
+    assert_eq!(nodes_labelled(&srcs, "U"), ["p/b.go"]);
+}
+
+// D-175 reaches test files only with the import edge: calls and `pkg.T` references keep the
+// test-free package (an external test package declaring the same names must not hide them).
+#[test]
+fn import_edge_test_files_do_not_leak_into_calls_or_type_refs() {
+    let srcs = [
+        ("go.mod", "example.com/m"),
+        ("p/p.go", "package p\ntype T struct{}\nfunc F() {}\n"),
+        (
+            "p/p_x_test.go",
+            "package p_test\ntype T struct{}\nfunc F() {}\n",
+        ),
+        ("q/q.go", "package q\nfunc Helper() {}\n"),
+        ("q/h_test.go", "package q_test\nfunc Helper() {}\n"),
+        (
+            "app/app.go",
+            "package app\nimport (\n\t\"example.com/m/p\"\n\t\"example.com/m/q\"\n)\nfunc Use(x p.T) { p.F(); q.Helper() }\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        calls_from(&edges, "app.go:Use()"),
+        ["p/p.go:F()", "q/q.go:Helper()"],
+        "{edges:?}"
+    );
+    assert!(
+        edges_of(&edges, "references").contains(&"app/app.go:Use() -> p/p.go:T".to_string()),
+        "{edges:?}"
+    );
+}
+
+// D-177: a receiver type no corpus file declares must not take the id of a function `server`.
+#[test]
+fn method_of_unknown_type_does_not_hang_off_a_casefolded_function() {
+    for decl in ["func server() {}", "var server = 1"] {
+        let src = format!("package p\n{decl}\nfunc (s *Server) Run() {{}}\n");
+        let srcs = [("p/b.go", src.as_str())];
+        let edges = resolved(&srcs);
+        assert_eq!(
+            edges_of(&edges, "method"),
+            ["p/b.go:Server -> p/b.go:Server.Run()"],
+            "{edges:?}"
+        );
+        assert_eq!(nodes_labelled(&srcs, "Server"), ["p/b.go"]);
+    }
+}
+
+// D-177: the method hangs off the type, not off a var of the file whose name casefolds to it,
+// and the receiver spelling does not take the plain id of a function `server` (go.py:697-704).
+#[test]
+fn method_of_sibling_type_ignores_a_casefolded_var_and_function() {
+    let srcs = [
+        ("p/a.go", "package p\ntype Server struct{}\n"),
+        (
+            "p/b.go",
+            "package p\nvar server = 1\nfunc (s *Server) Run() {}\nfunc server2() {}\n",
+        ),
+    ];
+    let edges = resolved(&srcs);
+    assert_eq!(
+        edges_of(&edges, "method"),
+        ["p/a.go:Server -> p/b.go:Server.Run()"],
+        "{edges:?}"
+    );
+    let r = crate::extract::tests::util::extract_bytes(
+        "p/b.go",
+        b"package p\nfunc (s *Server) Run() {}\nfunc server() {}\n",
+    );
+    let ids: Vec<&str> = r
+        .nodes
+        .iter()
+        .filter(|n| n.label == "server()")
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(ids, ["p_b_go_server"], "{ids:?}");
 }

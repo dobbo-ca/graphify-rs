@@ -303,10 +303,12 @@ pub fn resolve_parts(
         .filter(|r| !r.go_pkg.is_empty())
         .map(|r| (r.file.clone(), r.go_pkg.clone()))
         .collect();
+    // `go_pkgs` is what a receiver type is looked up in, so it has no test files; `go_imp` is
+    // what an import reaches, D-175: test files too (upstream extract.py:14985-15009).
     let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_imp: HashMap<String, Vec<String>> = HashMap::new();
     for f in files {
-        // Importers never see a package's test files.
-        if go_mods.is_empty() || !f.ends_with(".go") || f.ends_with("_test.go") {
+        if go_mods.is_empty() || !f.ends_with(".go") {
             continue;
         }
         let pkg = path::dir(f);
@@ -318,7 +320,10 @@ pub fn resolve_parts(
                 pkg.as_str()
             };
             let ip = path::join(&[&go_mods[&dir], rel]);
-            go_pkgs.entry(ip).or_default().push(f.clone());
+            if !f.ends_with("_test.go") {
+                go_pkgs.entry(ip.clone()).or_default().push(f.clone());
+            }
+            go_imp.entry(ip).or_default().push(f.clone());
         }
     }
 
@@ -382,12 +387,20 @@ pub fn resolve_parts(
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
+    // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
+    let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
         for im in &r.imps {
             let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
-            external.insert(k2(&im.file, &im.spec), t.is_empty());
+            // Only the Go import edge reaches test files (D-175); the call evidence does not.
+            let te = if im.file.ends_with(".go") {
+                import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
+            } else {
+                t.clone()
+            };
+            external.insert(k2(&im.file, &im.spec), te.is_empty());
             // function import() runs late
             if !t.is_empty()
                 && (im.dynamic == 0
@@ -398,7 +411,7 @@ pub fn resolve_parts(
                     .or_default()
                     .push(t.clone());
             }
-            per.push(t);
+            per.push(te);
         }
         targets.push(per);
     }
@@ -1005,9 +1018,63 @@ pub fn resolve_parts(
 
     let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(results.len() + 1);
     let mut edges: Vec<Vec<Edge>> = Vec::with_capacity(results.len() + imp_edges.len() + 8);
+    // D-177: a Go method edge comes from the node of its receiver type in its own file. A type
+    // declared in a sibling file of the package is that file's node (upstream folds same-id
+    // nodes, resolution.py); a type of no corpus file gets a node here, as upstream mints one
+    // (go.py:699-700).
+    let mut go_types: HashMap<String, &str> = HashMap::new();
+    for r in results.iter().filter(|r| r.file.ends_with(".go")) {
+        let label: HashMap<&str, &str> = r
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
+            if label.get(d.id.as_str()) == Some(&d.name.as_str()) {
+                let dir = go_owner_dir(&r.file, &r.go_pkg, &clauses);
+                go_types
+                    .entry(format!("{dir}\x00{}", d.name))
+                    .or_insert(&d.id);
+            }
+        }
+    }
     for r in results {
-        nodes.push(r.nodes.clone());
-        edges.push(r.edges.clone());
+        let mut ns = r.nodes.clone();
+        let mut es = r.edges.clone();
+        if r.file.ends_with(".go") {
+            let have: HashMap<&str, &str> = r
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
+            let mut minted: HashSet<String> = HashSet::new();
+            for e in es.iter_mut().filter(|e| e.relation == Relation::METHOD) {
+                let o = text(&owner, &e.target);
+                // The plain receiver id can be a var's or a function's too (casefolding), so
+                // the type's own node is always looked up.
+                if let Some(t) = go_types.get(o) {
+                    e.source = (*t).to_string();
+                } else if let Some((_, ty)) = o.split_once('\x00') {
+                    // An id held by a node that is not this type is no type node: mint a
+                    // separate one beside it (ponytail: `_type` suffix, not collision-proofed).
+                    if have.get(e.source.as_str()).is_some_and(|l| *l != ty) {
+                        e.source = format!("{}_type", e.source);
+                    }
+                    if !have.contains_key(e.source.as_str()) && minted.insert(e.source.clone()) {
+                        ns.push(Node {
+                            id: e.source.clone(),
+                            label: ty.to_string(),
+                            file_type: "code".to_string(),
+                            source_file: e.source_file.to_string(),
+                            source_location: e.source_location.to_string(),
+                            ..Node::default()
+                        });
+                    }
+                }
+            }
+        }
+        nodes.push(ns);
+        edges.push(es);
     }
     edges.push(guided); // import-guided
     for parts in call_edges {
@@ -1341,7 +1408,15 @@ fn import_edges<'r>(
                     },
                 );
             }
-            let dep = make_id(&[&im.spec]);
+            // D-175: a Go import outside the corpus is the sink `go_pkg_<path>`, labelled by its
+            // id and reached by `imports_from` (upstream go.py:854-868); Go made a concept node
+            // labelled with the path and the relation `imports`.
+            let go_ext = im.file.ends_with(".go");
+            let dep = if go_ext {
+                make_id(&["go", "pkg", &im.spec])
+            } else {
+                make_id(&[&im.spec])
+            };
             // A bare `from . import x` has no module name to mint a node from.
             if !targets.is_empty() || dep.is_empty() || jvm_hit.contains(&k2(&im.file, &im.spec)) {
                 continue;
@@ -1357,7 +1432,9 @@ fn import_edges<'r>(
             if ext_seen.insert(dep.clone()) {
                 // D-134: a C include is labelled by its normalised module stem
                 // (`make_id(stem)`: `my-lib.h` -> `my_lib`), as upstream.
-                let label = if c_fam {
+                let label = if go_ext {
+                    dep.clone()
+                } else if c_fam {
                     let base = im.spec.rsplit('/').next().unwrap_or_default();
                     make_id(&[base.split('.').next().unwrap_or_default()])
                 } else {
@@ -1374,7 +1451,11 @@ fn import_edges<'r>(
                 ImpRec {
                     imp: im,
                     tgt: dep,
-                    rel: Relation::default(),
+                    rel: if go_ext {
+                        Relation::IMPORTS_FROM
+                    } else {
+                        Relation::default()
+                    },
                     type_only: false,
                     external: true,
                     deferred: false,

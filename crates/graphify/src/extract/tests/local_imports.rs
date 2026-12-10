@@ -44,7 +44,9 @@ const ROOT: &[(&str, &str)] = &[(".", "example.com/m")];
 
 const CASES: &[Case] = &[
     (
-        "go package links every non-test file",
+        // D-175: upstream links the test files too (extract.py:14985-15009) and names the
+        // external import `go_pkg_<path>` (go.py:854-868); Go skipped test files.
+        "go package links every file, test files included",
         &[
             (
                 "main.go",
@@ -54,9 +56,14 @@ const CASES: &[Case] = &[
             ("util/b_test.go", "package util\n"),
         ],
         ROOT,
-        &["main_go imports fmt", "main_go imports_from util_a_go"],
+        &[
+            "main_go imports_from go_pkg_fmt",
+            "main_go imports_from util_a_go",
+            "main_go imports_from util_b_test_go",
+        ],
     ),
-    // No edge into a_test.go, so no cycle with b.
+    // D-175: b reaches a_test.go too, as upstream (extract.py:14985-15009), so b and a_test.go
+    // import each other.
     (
         "go external test importing its importer",
         &[
@@ -71,6 +78,7 @@ const CASES: &[Case] = &[
         &[
             "a_a_test_go imports_from b_b_go",
             "b_b_go imports_from a_a_go",
+            "b_b_go imports_from a_a_test_go",
         ],
     ),
     (
@@ -84,7 +92,7 @@ const CASES: &[Case] = &[
         ],
         &[(".", "example.com/m"), ("sub", "example.com/sub")],
         &[
-            "main_go imports example_com_m_sub_util",
+            "main_go imports_from go_pkg_example_com_m_sub_util",
             "main_go imports_from sub_util_a_go",
         ],
     ),
@@ -139,7 +147,7 @@ const CASES: &[Case] = &[
             ("util/a.go", "package util\n"),
         ],
         &[],
-        &["main_go imports example_com_m_util"],
+        &["main_go imports_from go_pkg_example_com_m_util"],
     ),
     (
         "c include beside the file",
