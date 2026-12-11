@@ -146,26 +146,28 @@ corpus = "rust"
 id = "D-178"
 op = "add"
 kind = "node"
-source_file = "*rsl-siege-manager/manifest.json"
+source_file = "worked/rsl-siege-manager/manifest.json"
 corpus = "upstream"
 
 [[rule]]
 id = "D-178"
 op = "add"
 kind = "edge"
-source_file = "*rsl-siege-manager/manifest.json"
+relation = "contains"
+source_file = "worked/rsl-siege-manager/manifest.json"
 corpus = "upstream"
 
 [[rule]]
 id = "D-178"
 op = "remove"
 kind = "node"
-source_file = "*rsl-siege-manager/manifest.json"
+source_file = "worked/rsl-siege-manager/manifest.json"
 corpus = "upstream"
 
 [[rule]]
 id = "D-178"
 op = "remove"
 kind = "edge"
-source_file = "*rsl-siege-manager/manifest.json"
+relation = "contains"
+source_file = "worked/rsl-siege-manager/manifest.json"
 corpus = "upstream"

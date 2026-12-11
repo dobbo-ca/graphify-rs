@@ -124,7 +124,7 @@ jobs:
   # uploaded as the artifact graphify-gate-go; the Rust side and the diff run only once
   # parity/graphify/rs-commands.txt lists a subcommand.
   # P3: this byte gate stays the proof for the go-parity-v0.12.0 tag. As D-entries land and a corpus
-  # can no longer be byte-equal, it will be pinned or disabled for that corpus (not now); the step
+  # can no longer be byte-equal, it is disabled for that corpus (corpus upstream since D-178); the step
   # `graphdiff` below, with its allowlist, is then the gate for it (parity/README.md).
   graphify-parity:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

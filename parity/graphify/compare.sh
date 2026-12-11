@@ -77,12 +77,9 @@ if has build; then
   has export || ex="$ex --exclude=graph.graphml --exclude=graph.dot --exclude=graph.nodes.csv --exclude=graph.edges.csv --exclude=okf"
   # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
   mg='^  "multigraph": '
-  [ "$(ls "$go/corpus")" = "$(ls "$rs/corpus")" ] || bad "corpus list"
-  for d in "$go"/corpus/*; do
-    [ "${d##*/}" = upstream ] && continue
-    # shellcheck disable=SC2086
-    diff -r -I "$mg" $ex "$d" "$rs/corpus/${d##*/}" || bad "corpus/${d##*/}"
-  done
+  # D-178: corpus upstream is not compared (see skip above)
+  # shellcheck disable=SC2086
+  diff -r -I "$mg" $ex --exclude=upstream "$go/corpus" "$rs/corpus" || bad corpus
   # D-008: graph.json only
   g=corpus/nonutf8/graph.json
   diff -a -I "$mg" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
