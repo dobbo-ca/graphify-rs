@@ -58,9 +58,16 @@ same() {
   cmp "$1" "$2"
 }
 
+# D-178: corpus `upstream` is out of the byte gate (its manifest.json holds keys with escapes, which
+# Go cuts at the first one); graphdiff with its allow.toml rules is the gate for it (README.md,
+# "graphdiff"). Its transcripts (commands.txt column 2) and corpus/upstream are not compared here.
+skip=$(awk '$2 == "upstream" { printf "%s ", $1 }' /parity/graphify/commands.txt)
+
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
   [ -e "$f" ] || continue
+  n=${f##*/}; n=${n%%.*}
+  case " $skip" in *" $n "*) continue ;; esac
   same "$go/t/${f##*/}" "$f" || { bad "t/${f##*/}"; show "$go/t/${f##*/}" "$f"; }
 done
 
@@ -70,8 +77,12 @@ if has build; then
   has export || ex="$ex --exclude=graph.graphml --exclude=graph.dot --exclude=graph.nodes.csv --exclude=graph.edges.csv --exclude=okf"
   # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
   mg='^  "multigraph": '
-  # shellcheck disable=SC2086
-  diff -r -I "$mg" $ex "$go/corpus" "$rs/corpus" || bad corpus
+  [ "$(ls "$go/corpus")" = "$(ls "$rs/corpus")" ] || bad "corpus list"
+  for d in "$go"/corpus/*; do
+    [ "${d##*/}" = upstream ] && continue
+    # shellcheck disable=SC2086
+    diff -r -I "$mg" $ex "$d" "$rs/corpus/${d##*/}" || bad "corpus/${d##*/}"
+  done
   # D-008: graph.json only
   g=corpus/nonutf8/graph.json
   diff -a -I "$mg" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
