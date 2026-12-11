@@ -135,3 +135,39 @@ kind = "edge"
 relation = "calls"
 source_file = "*.rs"
 corpus = "rust"
+
+# D-178: JSON object keys keep their raw source text (graphify-rs-0td.101). Corpus upstream is out of the
+# byte gate for it. Only worked/rsl-siege-manager/manifest.json is affected: its 293 root keys are paths
+# with `\\` escapes, which Go cut to `I:` (one key node, `mtime` and `hash` under it, 3 contains edges),
+# where Rust keeps each key whole (the 500-pair cap, JSON_MAX_PAIRS, stops it at 500 key nodes and 500
+# contains edges). So 500 nodes and 500 edges only in Rust, 3 and 3 only in Go.
+
+[[rule]]
+id = "D-178"
+op = "add"
+kind = "node"
+source_file = "worked/rsl-siege-manager/manifest.json"
+corpus = "upstream"
+
+[[rule]]
+id = "D-178"
+op = "add"
+kind = "edge"
+relation = "contains"
+source_file = "worked/rsl-siege-manager/manifest.json"
+corpus = "upstream"
+
+[[rule]]
+id = "D-178"
+op = "remove"
+kind = "node"
+source_file = "worked/rsl-siege-manager/manifest.json"
+corpus = "upstream"
+
+[[rule]]
+id = "D-178"
+op = "remove"
+kind = "edge"
+relation = "contains"
+source_file = "worked/rsl-siege-manager/manifest.json"
+corpus = "upstream"

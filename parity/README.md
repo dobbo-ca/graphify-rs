@@ -613,7 +613,8 @@ Both run only in CI (`ci.yml`), never on a developer machine. Stages are in `ci/
 The byte gate (`graphify-parity`, above) stays as it is: it is the proof for the `go-parity-v0.12.0` tag.
 Once a P3 divergence (a D-entry in `DIVERGENCES.md`) changes a corpus's output, that corpus can no longer
 be byte-equal; the byte gate is then pinned or disabled for that corpus, and `graphdiff` is the gate for it.
-Nothing is disabled yet.
+Corpus `upstream` has been out of the byte gate since D-178 (`compare.sh` skips its transcripts and `corpus/upstream`);
+`graphdiff` with its D-178 rules in `allow.toml` is the gate for it.
 
 - Where: the step `graphdiff` of the `graphify-parity` job (schedule and `workflow_dispatch`), after the byte
   diff. It runs even if the byte diff failed, so the log shows whether each difference is recorded. It runs
