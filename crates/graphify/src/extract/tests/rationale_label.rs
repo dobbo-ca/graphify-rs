@@ -57,3 +57,18 @@ fn secret_is_redacted_before_shortening() {
         "tokens [redacted] and more padding words to exceed the width limit"
     );
 }
+
+#[test]
+fn hyphen_break_after_underscore_and_non_decimal_numbers() {
+    // Python `[^\d\W]` keeps `_`, `²` (No) and `Ⅻ` (Nl); only Nd digits are excluded.
+    for w in ["foo_-bar", "x²-yz", "ⅫⅫ-ab"] {
+        let head = w.split_once('-').unwrap().0;
+        // pad so `head-` plus `…` ends exactly at 80, while the whole word would not fit
+        let pad = "a".repeat(80 - 3 - head.chars().count());
+        let t = format!("{pad} {w} tail");
+        assert_eq!(rationale_label(&t), format!("{pad} {head}-…"), "{w}");
+    }
+    // decimal digits still block the break
+    let t = format!("{} x1-yz tail", "a".repeat(75));
+    assert_eq!(rationale_label(&t), format!("{}…", "a".repeat(75)));
+}

@@ -534,9 +534,10 @@ fn py_word(c: char) -> bool {
     gostd::unicode::is_letter(c) || gostd::unicode::is_number(c) || c == '_'
 }
 
-/// `textwrap`'s `[^\d\W]`: a letter (digits and `_` excluded).
+/// `textwrap`'s `[^\d\W]`: `\w` minus decimal digits (Nd), so letters, `_` and non-decimal
+/// numbers such as `²` and `Ⅻ` count.
 fn py_letter(c: char) -> bool {
-    gostd::unicode::is_letter(c)
+    py_word(c) && !gostd::unicode::category("Nd").is_some_and(|nd| gostd::unicode::is(nd, c))
 }
 
 /// `textwrap.TextWrapper.wordsep_re` split of one space-free word (Python 3.15
