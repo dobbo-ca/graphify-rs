@@ -11,7 +11,7 @@ use arborist_grammars::julia;
 
 use super::builder::{Builder, line, node_text, parse_root};
 use super::extract::{Def, Result};
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// Go `juliaCallKinds` (`julia.go:237`), named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -81,11 +81,12 @@ impl<'t> Julia<'_, 't> {
     }
 
     /// A definition of `name` inside `scope`: node once per id (`add_node`, `julia.py:34`), a
-    /// contains edge from `scope` each time, and a [`Def`] for call resolution on first sight.
+    /// `defines` edge from `scope` each time, and a [`Def`] for call resolution on first sight.
     fn define(&mut self, scope: &str, id: &str, name: &str, label: &str, loc: Loc) {
         let new = !self.b.seen.contains(id);
         self.b.add_node(id, label, loc);
-        self.edge(scope, id, Relation::CONTAINS, loc);
+        // `julia.py:285-441`: every definition edge is `defines`.
+        self.edge(scope, id, rel("defines"), loc);
         if new {
             self.b.res.defs.push(Def {
                 id: id.to_string(),

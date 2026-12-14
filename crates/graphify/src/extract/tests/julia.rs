@@ -53,10 +53,10 @@ fn test_extract_julia() {
         })
     };
 
-    // Module function scoped under its module, labelled by its own name (D-186).
+    // Module function scoped under its module (`defines`, julia.py:351), labelled by its own name (D-186).
     assert!(
-        has("Shapes", "contains", "area()"),
-        "expected Shapes --contains--> area()"
+        has("Shapes", "defines", "area()"),
+        "expected Shapes --defines--> area()"
     );
     // Same-file call: area -> scale.
     assert!(
@@ -183,7 +183,7 @@ fn test_julia_qualified_method_label() {
 fn test_julia_module_function_unqualified() {
     let (labels, edges) = one("module Geo\nfunction area(c) 1 end\nend\n");
     assert!(labels.iter().any(|x| x == "area()"), "{labels:?}");
-    assert!(has_edge(&edges, "Geo contains area()"), "{edges:?}");
+    assert!(has_edge(&edges, "Geo defines area()"), "{edges:?}");
 }
 
 // julia.py:175-224: a functor `(c::Circle)(x)` is `(Circle)()`.

@@ -9,7 +9,7 @@ use arborist_grammars::bash;
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::Result;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Relation, line as model_line};
+use crate::model::{Confidence, Edge, Relation, line as model_line, rel};
 
 /// Go `bashFuncKinds` (`bash.go:43`): the mask of `function_definition`.
 static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
@@ -96,7 +96,17 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
                 if !name.is_empty() {
                     let id = b.plain_id(&[name]);
                     b.add_node(&id, name, line(*a));
-                    b.contains(&id, line(*a));
+                    // `bash.py:958`: the file `defines` the variable.
+                    let loc = line(*a);
+                    b.res.edges.push(Edge {
+                        source: b.file_id.clone(),
+                        target: id,
+                        relation: rel("defines"),
+                        confidence: Confidence::EXTRACTED,
+                        source_file: b.src,
+                        source_location: loc,
+                        ..Edge::default()
+                    });
                 }
             }
         }
