@@ -522,7 +522,7 @@ mod julia_tests;
 /// its single identifier, and by nothing when dotted further or quoting an operator; a
 /// `Mod: a, b` selection names only `Mod`.
 fn op_import_names(line: &str) -> Vec<String> {
-    let body = line.trim_start();
+    let body = gostd::strings::trim_space(line);
     let body = ["import", "using"]
         .iter()
         .find_map(|k| body.strip_prefix(k))
@@ -555,7 +555,7 @@ fn op_import_names(line: &str) -> Vec<String> {
 fn named(items: impl Iterator<Item = String>) -> Vec<String> {
     items
         .filter_map(|it| {
-            let it = it.trim();
+            let it = gostd::strings::trim_space(&it);
             if it.is_empty() {
                 return None;
             }
