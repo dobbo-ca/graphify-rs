@@ -76,6 +76,111 @@ fn zig_bare_union_and_struct_fields_are_not_cases() {
     assert!(c.is_empty(), "{c:?}");
 }
 
+// zig.py:173-199: an error set is a type whose identifiers are cases.
+#[test]
+fn zig_error_set_members() {
+    let c = cases("a.zig", "const Error = error{ Foo, Bar };\n");
+    assert_eq!(pairs(&c), [("Error", "Foo"), ("Error", "Bar")]);
+    assert_eq!(c[0].2, "L1");
+}
+
+// zig.py:150-155: the generic walk recurses into a top-level ERROR node.
+#[test]
+fn zig_enum_inside_error_node() {
+    // A mutated gositter example (`m00_0004_dup.zig`): a function cut off mid-call, then a repeat
+    // of earlier source; tree-sitter wraps the first 38 lines in a top-level ERROR node.
+    let c = cases(
+        "a.zig",
+        concat!(
+            "const std = @import(\"std\");\n",
+            "const mem = @import(\"std\").mem;\n",
+            "\n",
+            "const Point = struct {\n",
+            "    x: f64,\n",
+            "    y: f64,\n",
+            "\n",
+            "    pub fn distance(self: Point, other: Point) f64 {\n",
+            "        const dx = self.x - other.x;\n",
+            "        const dy = self.y - other.dy;\n",
+            "        return std.math.sqrt(dx * dx + dy * dy);\n",
+            "    }\n",
+            "};\n",
+            "\n",
+            "const Color = enum {\n",
+            "    red,\n",
+            "    green,\n",
+            "    blue,\n",
+            "};\n",
+            "\n",
+            "const Shape = union(enum) {\n",
+            "    circle: f64,\n",
+            "    rect: Point,\n",
+            "};\n",
+            "\n",
+            "pub fn add(a: i32, b: i32) i32 {\n",
+            "    return a + b;\n",
+            "}\n",
+            "\n",
+            "pub fn multiply(a: i32, b: i32) i32 {\n",
+            "    return a * b;\n",
+            "}\n",
+            "\n",
+            "pub fn main() void {\n",
+            "    const result = add(1, 2);\n",
+            "    _ = multiply(n std.math.sqrt(dx * dx + dy * dy);\n",
+            "    }\n",
+            "};\n",
+            "\n",
+            "const Color = enum {\n",
+            "    red,\n",
+            "    green,\n",
+            "    blue,\n",
+            "};\n",
+            "\n",
+            "const Shape = union(enum) {\n",
+            "    circle: f64,\n",
+            "    rect: Point,\n",
+            "};\n",
+            "\n",
+            "pub fn add(a: i32, b: i32) i32 {\n",
+            "    return a + b;\n",
+            "}\n",
+            "\n",
+            "pub fn multiply(a: i32, b: i32) i32 {\n",
+            "    return a * b;\n",
+            "}\n",
+            "\n",
+            "pub fn main() void {\n",
+            "    const result = add(1, 2);\n",
+            "    _ = multiply(result, 3);\n",
+            "}\n",
+            "\n",
+        ),
+    );
+    // Both copies: the one inside the ERROR node (L16-23) and the one after it (L41-48).
+    assert_eq!(c.len(), 10);
+    assert_eq!(c[0], ("Color".into(), "red".into(), "L16".into()));
+    assert_eq!(c[4], ("Shape".into(), "rect".into(), "L23".into()));
+}
+
+// zig.py:90-117 via the generic recursion: an anonymous enum in a struct field is cases of the
+// struct.
+#[test]
+fn zig_anonymous_enum_field_in_struct() {
+    let c = cases("a.zig", "const S = struct { kind: enum { lo, hi } };\n");
+    assert_eq!(pairs(&c), [("S", "lo"), ("S", "hi")]);
+}
+
+// An enum nested in a struct body is its own type with its members.
+#[test]
+fn zig_enum_nested_in_struct() {
+    let c = cases(
+        "a.zig",
+        "const S = struct { const Inner = enum { p, q }; };\n",
+    );
+    assert_eq!(pairs(&c), [("Inner", "p"), ("Inner", "q")]);
+}
+
 // zig.py:111-113 has no seen-id guard: the second spelling reuses the node.
 #[test]
 fn zig_case_variants_share_one_node() {

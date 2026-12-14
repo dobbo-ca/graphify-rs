@@ -184,7 +184,7 @@ impl Builder {
     }
 
     /// A node per enum member and a `case_of` edge from the enum node `enum_id`, upstream's shared
-    /// shape (`engine.py:7790` Kotlin, `:7952` Scala, `:8115` PHP, `:7787` C#, `zig.py:110`). The
+    /// shape (`engine.py:8144` Kotlin, `:7952` Scala, `:8115` PHP, `:7787` C#, `zig.py:110`). The
     /// id is `make_id(enum_id, name)`. `claim` (C#, whose pre-scan salts case-only twins apart,
     /// D-040) routes it through [`Builder::child_id`]; without it (Zig, Scala, PHP) twins fold to
     /// one id. `guard` (Scala, PHP, C#) leaves a member whose id another node already holds with

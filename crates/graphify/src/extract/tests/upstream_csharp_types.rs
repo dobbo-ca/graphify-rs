@@ -40,11 +40,17 @@ fn targets_from<'a>(ext: &'a Extraction, relation: &str, src: &str) -> Vec<&'a N
         .collect()
 }
 
-/// The nodes labelled `label` that have a source file (a real definition, not a stub).
+/// The nodes labelled `label` that have a source file (a real definition, not a stub), enum
+/// members (`case_of` targets, D-182) excluded.
 fn defs<'a>(ext: &'a Extraction, label: &str) -> Vec<&'a Node> {
     ext.nodes
         .iter()
         .filter(|n| n.label == label && !n.source_file.is_empty())
+        .filter(|n| {
+            !ext.edges
+                .iter()
+                .any(|e| e.relation.as_str() == "case_of" && e.target == n.id)
+        })
         .collect()
 }
 
@@ -616,8 +622,7 @@ fn test_csharp_using_flows_into_nested_block() {
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_csharp_same_file_enum_member_does_not_preempt_class_inheritance() {
-    // Upstream also finds the enum member node `EffectKind.Follow` and asserts FollowFloat does
-    // not inherit it; Go has no enum member nodes, so only the edge to the class is asserted.
+    // The enum member node `EffectKind.Follow` exists (D-182) and FollowFloat must not inherit it.
     let ext = run(&[(
         "effects.cs",
         concat!(
@@ -633,13 +638,25 @@ fn test_csharp_same_file_enum_member_does_not_preempt_class_inheritance() {
         has_edge(&ext, "FollowFloat", "inherits", "Follow"),
         "FollowFloat must inherit from class Follow"
     );
+    let member = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "case_of")
+        .map(|e| e.target.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(member.len(), 2, "Tween and Follow are enum members");
+    assert!(
+        targets_from(&ext, "inherits", "FollowFloat")
+            .iter()
+            .all(|n| !member.contains(&n.id.as_str())),
+        "FollowFloat must not inherit the enum member"
+    );
 }
 
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_csharp_enum_member_cannot_steal_external_parameter_type() {
-    // Upstream also finds the member node `Channel.Vector2` and asserts the reference does not
-    // end on it; Go has no enum member nodes, so only the stub is asserted.
+    // The member node `Channel.Vector2` exists (D-182); the reference must not end on it.
     let ext = run(&[
         (
             "Kinds.cs",
@@ -708,8 +725,7 @@ fn test_csharp_property_cannot_steal_external_parameter_type() {
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_csharp_cross_file_collision_resolved_by_kind_not_filename_order() {
-    // Upstream also finds the enum member node `Follow` in A_Enum.cs and asserts FollowFloat
-    // does not inherit it; Go has no enum member nodes, so only the edge to the class is asserted.
+    // The enum member node `Follow` in A_Enum.cs exists (D-182); FollowFloat must not inherit it.
     let ext = run(&[
         (
             "A_Enum.cs",
