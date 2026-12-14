@@ -555,3 +555,16 @@ fn smoke_extract_lua_sources() {
         );
     }
 }
+
+#[test]
+fn test_lua_declarations_in_blocks_and_call_arguments() {
+    kinds::register_kinds();
+    let src = b"describe('A', function()\n  before_each(function()\n    function Mixin1:included() end\n  end)\nend)\nif x then\n  function B.f() end\nend\nfunction Animal:outer()\n  function Animal:nested() end\n  local function inner() end\nend\n";
+    let r = extract_lua("a.lua", src).unwrap();
+    let labels: BTreeSet<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert!(labels.contains("Mixin1:included()"), "{labels:?}");
+    assert!(labels.contains("B.f()"), "{labels:?}");
+    assert!(labels.contains("Animal:outer()"), "{labels:?}");
+    assert!(!labels.contains("Animal:nested()"), "{labels:?}");
+    assert!(!labels.contains("inner()"), "{labels:?}");
+}

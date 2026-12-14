@@ -26,17 +26,31 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, lua::language(), |root| {
         let mut b = Builder::new(rel);
         // engine.py:12705 `label_to_nid`: the labels a `self:m()` call may name, whole file.
-        let labels: HashSet<String> = (0..root.child_count())
-            .filter_map(|i| root.child(i))
-            .filter(|n| n.kind() == "function_declaration")
-            .filter_map(|n| n.child_by_field_name("name"))
-            .map(|name| node_text(name, src).into_owned())
-            .collect();
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i) {
-                lua_statement(&mut b, n, src, &labels);
+        // Upstream emits every `function_declaration` not inside another one (D-183), so the walk
+        // recurses through blocks and call arguments but stops at a declaration.
+        let mut labels = HashSet::new();
+        walk(Some(root), |n| {
+            if n.kind() != "function_declaration" {
+                return true;
             }
-        }
+            if let Some(name) = n.child_by_field_name("name") {
+                labels.insert(node_text(name, src).into_owned());
+            }
+            false
+        });
+        let file_id = b.file_id.clone();
+        walk(Some(root), |n| match n.kind() {
+            "function_declaration" => {
+                lua_func(&mut b, n, src, &labels);
+                false
+            }
+            // `local x = require "m"` and other file-level calls belong to the file node.
+            "function_call" => {
+                lua_call(&mut b, n, &file_id, None, &HashSet::new(), src);
+                true
+            }
+            _ => true,
+        });
         b.res
     })
 }
@@ -44,15 +58,6 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     LUA_CALL_KINDS.get_or_init(|| lua::language().kind_mask(&["function_call"]));
-}
-
-/// Go `luaStatement`: one chunk-level statement.
-fn lua_statement(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) {
-    match n.kind() {
-        "function_declaration" => lua_func(b, n, src, labels),
-        // `local M = {}` makes no node upstream (variable_declaration is only an import type).
-        _ => lua_top_calls(b, n, src),
-    }
 }
 
 /// Go `luaFunc`: a `function ...() ... end` declaration. engine.py:11785-11830: the node is
@@ -143,15 +148,7 @@ fn lua_simple_name(mut n: Option<Node<'_>>, src: &[u8]) -> String {
     String::new()
 }
 
-/// Go `luaTopCalls`: records require()/other call sites that sit directly in a statement at
-/// chunk level (e.g. `local x = require "m"`), attributing them to the file node so module-level
-/// requires are captured even outside a function.
-fn lua_top_calls(b: &mut Builder, n: Node<'_>, src: &[u8]) {
-    let file_id = b.file_id.clone();
-    lua_calls(b, Some(n), &file_id, None, &HashSet::new(), src);
-}
-
-/// Go `luaCalls` (and the walk of `luaTopCalls`): records each call site under `body`,
+/// Go `luaCalls`: records each call site under `body`,
 /// attributing them to `caller_id`.
 fn lua_calls(
     b: &mut Builder,
