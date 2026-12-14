@@ -102,6 +102,14 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         if matches!(m.kind(), "const_declaration" | "property_declaration") {
             php_consts(cx, &type_id, Some(m), src);
         }
+        if m.kind() == "enum_case" {
+            // Upstream `_php_extra_walk` (`engine.py:8108-8116`): a node per PHP 8.1 enum case.
+            let cname = field_text(m, "name", src);
+            if !cname.is_empty() {
+                b.enum_member(&type_id, &cname, line(m), false, true);
+            }
+            continue;
+        }
         if m.kind() != "method_declaration" {
             continue;
         }

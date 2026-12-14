@@ -74,10 +74,30 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
     let type_id = b.id(&[name]);
     b.def(&type_id, name, name, line(container));
 
+    // Upstream `zig.py:90-117`: the `container_field` members of an enum or tagged union
+    // (`union(enum)`, `union(Tag)`: a `(` child) are cases; a bare union's or struct's are not.
+    let cases = container.kind() == "enum_declaration"
+        || (container.kind() == "union_declaration"
+            && (0..container.child_count())
+                .any(|i| container.child(i).is_some_and(|c| c.kind() == "(")));
     for i in 0..container.child_count() {
         let Some(m) = container.child(i) else {
             continue;
         };
+        if cases && m.kind() == "container_field" {
+            let mname = match m.child_by_field_name("name") {
+                Some(n) => node_text(n, src).into_owned(),
+                None => (0..m.child_count())
+                    .filter_map(|j| m.child(j))
+                    .find(|c| c.kind() == "identifier")
+                    .map(|c| node_text(c, src).into_owned())
+                    .unwrap_or_default(),
+            };
+            if !mname.is_empty() {
+                b.enum_member(&type_id, &mname, line(m), false, false);
+            }
+            continue;
+        }
         if m.kind() != "function_declaration" {
             continue;
         }

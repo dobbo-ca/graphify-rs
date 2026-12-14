@@ -183,6 +183,40 @@ impl Builder {
         self.claim(make_id(&[owner_id, name]), &format!("{owner_raw}\0{name}"))
     }
 
+    /// A node per enum member and a `case_of` edge from the enum node `enum_id`, upstream's shared
+    /// shape (`engine.py:7790` Kotlin, `:7952` Scala, `:8115` PHP, `:7787` C#, `zig.py:110`). The
+    /// id is `make_id(enum_id, name)`. `claim` (C#, whose pre-scan salts case-only twins apart,
+    /// D-040) routes it through [`Builder::child_id`]; without it (Zig, Scala, PHP) twins fold to
+    /// one id. `guard` (Scala, PHP, C#) leaves a member whose id another node already holds with
+    /// that node and no edge; Zig has no guard and makes the edge anyway.
+    pub(crate) fn enum_member(
+        &mut self,
+        enum_id: &str,
+        name: &str,
+        loc: Loc,
+        claim: bool,
+        guard: bool,
+    ) {
+        let id = if claim {
+            self.child_id(enum_id, name)
+        } else {
+            make_id(&[enum_id, name])
+        };
+        if guard && self.seen.contains(&id) {
+            return;
+        }
+        self.add_node(&id, name, loc);
+        self.res.edges.push(Edge {
+            source: enum_id.to_string(),
+            target: id,
+            relation: Relation::CASE_OF,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: loc,
+            ..Edge::default()
+        });
+    }
+
     /// Go `contains`: a `contains` edge from the file node.
     pub(crate) fn contains(&mut self, child_id: &str, loc: Loc) {
         self.res.edges.push(Edge {

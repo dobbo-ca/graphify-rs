@@ -539,6 +539,10 @@ impl Ex<'_> {
                     continue;
                 }
                 "method_declaration" => {}
+                "enum_member_declaration" => {
+                    self.cs_enum_member(&type_id, m);
+                    continue;
+                }
                 k if is_type_decl(k) => {
                     self.cs_nested(m, &type_id, &name, &tps);
                     continue;
@@ -807,6 +811,10 @@ impl Ex<'_> {
                 }
                 "constructor_declaration" => name.clone(),
                 "method_declaration" => field_text(m, "name", src),
+                "enum_member_declaration" => {
+                    self.cs_enum_member(&type_id, m);
+                    continue;
+                }
                 _ => continue,
             };
             if mname.is_empty() {
@@ -819,6 +827,15 @@ impl Ex<'_> {
                 self.b.nested.add_method(&path, &mname, &mid);
             }
             self.cs_nested_calls(m, &mid, &path);
+        }
+    }
+
+    /// Upstream `_csharp_extra_walk` (`engine.py:7773-7791`): a node per enum member with a
+    /// `case_of` edge from the enum.
+    fn cs_enum_member(&mut self, enum_id: &str, m: Node<'_>) {
+        let name = field_text(m, "name", self.src);
+        if !name.is_empty() {
+            self.b.enum_member(enum_id, &name, line(m), true, true);
         }
     }
 
