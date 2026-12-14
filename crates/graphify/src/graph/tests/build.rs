@@ -178,3 +178,78 @@ fn test_build_keeps_component_edges() {
         "component -> python import was dropped"
     );
 }
+
+fn labels_of(nodes: Vec<Node>) -> Vec<String> {
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let g = build(Extraction {
+        nodes,
+        edges: vec![],
+    });
+    ids.iter()
+        .map(|i| g.node(i).unwrap().label.clone())
+        .collect()
+}
+
+#[test]
+fn colliding_basename_takes_parent_folder_label() {
+    let l = labels_of(vec![
+        node("a", "language.go", "code", "bash/language.go"),
+        node("b", "language.go", "code", "c/language.go"),
+        node("c", "main.go", "code", "cmd/x/check/main.go"),
+        node("d", "main.go", "code", "main.go"),
+    ]);
+    assert_eq!(
+        l,
+        [
+            "bash/language.go",
+            "c/language.go",
+            "check/main.go",
+            "main.go"
+        ]
+    );
+}
+
+#[test]
+fn collision_grows_until_unique_and_leaves_unique_names_bare() {
+    let l = labels_of(vec![
+        node("a", "index.ts", "code", "a/b/index.ts"),
+        node("b", "index.ts", "code", "c/b/index.ts"),
+        node("c", "index.ts", "code", "x/index.ts"),
+        node("d", "only.ts", "code", "a/only.ts"),
+        node("e", "README.md", "document", "a/README.md"),
+        node("f", "README.md", "document", "b/README.md"),
+        node("g", "readme.md", "document", "c/readme.md"),
+    ]);
+    assert_eq!(
+        l,
+        [
+            "a/b/index.ts",
+            "c/b/index.ts",
+            "x/index.ts",
+            "only.ts",
+            "a/README.md",
+            "b/README.md",
+            "readme.md"
+        ]
+    );
+}
+
+#[test]
+fn same_source_file_twice_and_non_file_labels_do_not_collide() {
+    let l = labels_of(vec![
+        node("a", "x.go", "code", "p/x.go"),
+        node("b", "x.go", "code", "p/x.go"),
+        node("c", "run()", "code", "p/x.go"),
+        node("d", "run()", "code", "q/x.go"),
+    ]);
+    assert_eq!(l, ["x.go", "x.go", "run()", "run()"]);
+}
+
+#[test]
+fn already_qualified_label_is_recomputed_from_source_file() {
+    let l = labels_of(vec![
+        node("a", "bash/language.go", "code", "bash/language.go"),
+        node("b", "language.go", "code", "c/language.go"),
+    ]);
+    assert_eq!(l, ["bash/language.go", "c/language.go"]);
+}

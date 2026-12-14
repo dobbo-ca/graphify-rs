@@ -1,7 +1,7 @@
 //! Port of `build.go`: deterministic edge order, id-normalisation of edge endpoints, dangling
 //! and cross-language phantom edges dropped, provenance kept on an id collision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::idutil::normalize_id;
 use crate::langfamily;
@@ -66,7 +66,64 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
         tgt[i] = g.index(&t.id).expect("a found node has an index");
     }
     g.add_edges_at(edges, &order, &src, &tgt);
+    disambiguate_file_labels(&mut g);
     g
+}
+
+/// Upstream `build._is_file_node_label` (0.9.126 `build.py:1031-1043`): the label is the bare
+/// basename of `source_file`, or a slash-delimited suffix of it.
+fn is_file_node_label(label: &str, source_file: &str) -> bool {
+    if label.is_empty() || source_file.is_empty() {
+        return false;
+    }
+    let sf = source_file.replace('\\', "/");
+    sf.rsplit('/').next() == Some(label)
+        || (label.contains('/') && (sf == label || sf.ends_with(&format!("/{label}"))))
+}
+
+/// Upstream `_file_label_reassignments` / `_disambiguate_file_node_labels` (0.9.126
+/// `build.py:1093-1143`, run last in `build_from_json` `:2601`, #2032): file nodes whose
+/// basename is shared by two or more distinct source files take the shortest trailing path
+/// suffix no other file of that basename group shares. Labels only; ids never change.
+fn disambiguate_file_labels(g: &mut Graph) {
+    let mut groups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for id in g.node_ids() {
+        let Some(n) = g.node(id) else { continue };
+        if is_file_node_label(&n.label, &n.source_file) {
+            let sf = n.source_file.replace('\\', "/");
+            let base = sf.rsplit('/').next().unwrap_or_default().to_string();
+            groups.entry(base).or_default().push((id.clone(), sf));
+        }
+    }
+    for members in groups.into_values() {
+        let distinct: HashSet<&str> = members.iter().map(|(_, sf)| sf.as_str()).collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        let parts = |sf: &str| -> Vec<String> {
+            sf.split('/')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+        for sf in &distinct {
+            let p = parts(sf);
+            for k in 1..=p.len() {
+                *counts.entry(p[p.len() - k..].to_vec()).or_default() += 1;
+            }
+        }
+        for (id, sf) in &members {
+            let p = parts(sf);
+            let label = (1..=p.len())
+                .map(|k| &p[p.len() - k..])
+                .find(|s| counts[*s] == 1)
+                .map_or_else(|| p.join("/"), |s| s.join("/"));
+            if let Some(n) = g.node_mut(id) {
+                n.label = label;
+            }
+        }
+    }
 }
 
 /// Go `edgeOrder`: the indexes of `edges` in the order a stable sort by (source, target,
