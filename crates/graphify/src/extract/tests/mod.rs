@@ -12,6 +12,8 @@ mod cpp_lambda_std_fnptr;
 mod csharp_dispatch;
 mod degenerate;
 mod dispatch;
+mod enum_members;
+mod external_imports;
 mod extract;
 mod gaps;
 mod go_const_var;

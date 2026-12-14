@@ -101,6 +101,13 @@ impl Result {
             }
             b.extend_from_slice(br#","Names":"#);
             strings(b, &i.names);
+            if i.from_import {
+                b.extend_from_slice(br#","FromImport":true"#);
+            }
+            if !i.up.is_empty() {
+                b.extend_from_slice(br#","Up":"#);
+                strings(b, &i.up);
+            }
             b.push(b'}');
             Ok(())
         })?;

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
+use gostd::strings::trim_space;
 use gostd::unicode::is_upper;
 
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
@@ -538,6 +539,10 @@ impl Ex<'_> {
                     continue;
                 }
                 "method_declaration" => {}
+                "enum_member_declaration" => {
+                    self.cs_enum_member(&type_id, m);
+                    continue;
+                }
                 k if is_type_decl(k) => {
                     self.cs_nested(m, &type_id, &name, &tps);
                     continue;
@@ -584,6 +589,10 @@ impl Ex<'_> {
         for c in kids(n) {
             if matches!(c.kind(), "qualified_name" | "identifier") {
                 self.b.imp(&node_text(c, self.src), line(n));
+                // D-181: upstream `extract.py:1377-1405` reads the target from the directive's text.
+                if let Some(imp) = self.b.res.imps.last_mut() {
+                    imp.up = vec![cs_using_target(&node_text(n, self.src))];
+                }
                 return;
             }
         }
@@ -802,6 +811,10 @@ impl Ex<'_> {
                 }
                 "constructor_declaration" => name.clone(),
                 "method_declaration" => field_text(m, "name", src),
+                "enum_member_declaration" => {
+                    self.cs_enum_member(&type_id, m);
+                    continue;
+                }
                 _ => continue,
             };
             if mname.is_empty() {
@@ -814,6 +827,15 @@ impl Ex<'_> {
                 self.b.nested.add_method(&path, &mname, &mid);
             }
             self.cs_nested_calls(m, &mid, &path);
+        }
+    }
+
+    /// Upstream `_csharp_extra_walk` (`engine.py:7773-7791`): a node per enum member with a
+    /// `case_of` edge from the enum.
+    fn cs_enum_member(&mut self, enum_id: &str, m: Node<'_>) {
+        let name = field_text(m, "name", self.src);
+        if !name.is_empty() {
+            self.b.enum_member(enum_id, &name, line(m), true, true);
         }
     }
 
@@ -2506,5 +2528,25 @@ fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
         None => kids(fn_node)
             .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
             .collect(),
+    }
+}
+
+/// D-181 (upstream `extract.py:1377-1396`): the namespace of a `using` directive, read from its
+/// text: after `global`, `static`, or the `=` of an alias.
+fn cs_using_target(text: &str) -> String {
+    let mut text = trim_space(text).trim_end_matches(';');
+    if let Some(r) = text.strip_prefix("global ") {
+        text = trim_space(r);
+    }
+    let Some(body) = text.strip_prefix("using") else {
+        return String::new();
+    };
+    let body = trim_space(body);
+    if let Some(r) = body.strip_prefix("static ") {
+        return trim_space(r).to_string();
+    }
+    match body.split_once('=') {
+        Some((_, rhs)) => trim_space(rhs).to_string(),
+        None => body.to_string(),
     }
 }

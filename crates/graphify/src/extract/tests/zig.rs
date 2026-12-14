@@ -67,7 +67,7 @@ fn test_extract_zig() {
     let imports = ext
         .edges
         .iter()
-        .filter(|e| e.relation.as_str() == "imports")
+        .filter(|e| e.relation.as_str() == "imports_from")
         .count();
     assert!(imports > 0, "no external import edges (expected std)");
 }

@@ -20,16 +20,23 @@ pub(crate) fn extract_zig(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::zig::language(), |root| {
         let mut b = Builder::new(rel);
 
-        for i in 0..root.child_count() {
-            let Some(n) = root.child(i) else { continue };
-            match n.kind() {
-                "function_declaration" => zig_func(&mut b, n, src),
-                "variable_declaration" => zig_var_decl(&mut b, n, src),
-                _ => {}
-            }
-        }
+        zig_top(&mut b, root, src);
         b.res
     })
+}
+
+/// The top-level declarations under `parent`. Upstream's generic `walk` also recurses into a
+/// top-level `ERROR` node (`zig.py:150-155`), so its declarations are found too.
+fn zig_top(b: &mut Builder, parent: Node<'_>, src: &[u8]) {
+    for i in 0..parent.child_count() {
+        let Some(n) = parent.child(i) else { continue };
+        match n.kind() {
+            "function_declaration" => zig_func(b, n, src),
+            "variable_declaration" => zig_var_decl(b, n, src),
+            "ERROR" => zig_top(b, n, src),
+            _ => {}
+        }
+    }
 }
 
 /// Go `zigFunc`: records a top-level function definition and the calls in its body.
@@ -58,6 +65,20 @@ fn zig_var_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
         "struct_declaration" | "enum_declaration" | "union_declaration" | "opaque_declaration" => {
             zig_type(b, &name, val, src)
         }
+        "error_set_declaration" => {
+            // Upstream `zig.py:173-199`: the type plus a `case_of` member per identifier.
+            let type_id = b.id(&[&name]);
+            b.def(&type_id, &name, &name, line(n));
+            for i in 0..val.child_count() {
+                let Some(c) = val.child(i).filter(|c| c.kind() == "identifier") else {
+                    continue;
+                };
+                let mname = node_text(c, src);
+                if !mname.is_empty() {
+                    b.enum_member(&type_id, &mname, line(c), false, false);
+                }
+            }
+        }
         "builtin_function" => {
             let spec = zig_import_spec(val, src);
             if !spec.is_empty() {
@@ -74,10 +95,26 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
     let type_id = b.id(&[name]);
     b.def(&type_id, name, name, line(container));
 
+    // Upstream `zig.py:90-117`: the `container_field` members of an enum or tagged union
+    // (`union(enum)`, `union(Tag)`: a `(` child) are cases; a bare union's or struct's are not.
+    let cases = zig_has_cases(container);
     for i in 0..container.child_count() {
         let Some(m) = container.child(i) else {
             continue;
         };
+        if cases && m.kind() == "container_field" {
+            zig_case(b, &type_id, m, src);
+            continue;
+        }
+        if m.kind() == "container_field" {
+            zig_anon_cases(b, &type_id, m, src);
+            continue;
+        }
+        if m.kind() == "variable_declaration" {
+            // Upstream's recursion reaches a container nested in this one.
+            zig_var_decl(b, m, src);
+            continue;
+        }
         if m.kind() != "function_declaration" {
             continue;
         }
@@ -104,6 +141,49 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
             ..Def::default()
         });
         zig_calls(b, m.child_by_field_name("body"), &mid, src);
+    }
+}
+
+/// Whether `container`'s `container_field`s are cases: an enum, or a tagged union
+/// (`union(enum)`, `union(Tag)`: a `(` child). A bare union's or struct's are not.
+fn zig_has_cases(container: Node<'_>) -> bool {
+    container.kind() == "enum_declaration"
+        || (container.kind() == "union_declaration"
+            && (0..container.child_count())
+                .any(|i| container.child(i).is_some_and(|c| c.kind() == "(")))
+}
+
+/// A case member `m` of the enum `type_id`.
+fn zig_case(b: &mut Builder, type_id: &str, m: Node<'_>, src: &[u8]) {
+    let mname = match m.child_by_field_name("name") {
+        Some(n) => node_text(n, src).into_owned(),
+        None => (0..m.child_count())
+            .filter_map(|j| m.child(j))
+            .find(|c| c.kind() == "identifier")
+            .map(|c| node_text(c, src).into_owned())
+            .unwrap_or_default(),
+    };
+    if !mname.is_empty() {
+        b.enum_member(type_id, &mname, line(m), false, false);
+    }
+}
+
+/// An anonymous enum in a field's type (`kind: enum { lo, hi }`): upstream's recursion reaches
+/// its members with the enclosing container as parent, so they are cases of `type_id`.
+fn zig_anon_cases(b: &mut Builder, type_id: &str, n: Node<'_>, src: &[u8]) {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        if c.kind() == "enum_declaration" || c.kind() == "union_declaration" {
+            if zig_has_cases(c) {
+                for j in 0..c.child_count() {
+                    if let Some(m) = c.child(j).filter(|m| m.kind() == "container_field") {
+                        zig_case(b, type_id, m, src);
+                    }
+                }
+            }
+        } else {
+            zig_anon_cases(b, type_id, c, src);
+        }
     }
 }
 

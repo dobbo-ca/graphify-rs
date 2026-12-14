@@ -159,7 +159,9 @@ const CASES: &[Case] = &[
             "pkg/a.py",
             "from __future__ import annotations\nfrom . import missing\n",
         )],
-        &[],
+        // D-181: upstream names a relative import of a missing file by its module path
+        // under the root (`_missing_relative_module_name`); `__future__` makes none.
+        &["pkg_a_py imports_from pkg"],
     ),
 ];
 

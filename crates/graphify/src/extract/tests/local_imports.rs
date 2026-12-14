@@ -195,8 +195,8 @@ const CASES: &[Case] = &[
             "src_deep_leaf_rs imports_from src_helper_rs",
             "src_deep_mod_rs imports_from src_deep_leaf_rs",
             "src_deep_mod_rs imports_from src_helper_rs",
-            "src_main_rs imports self_gone",
-            "src_main_rs imports std",
+            // D-181: `mod gone;` makes no edge; `use std::fmt` is `imports_from fmt`.
+            "src_main_rs imports_from fmt",
             "src_main_rs imports_from src_deep_leaf_rs",
             "src_main_rs imports_from src_deep_mod_rs",
             // D-125: the file imports the declaration its `use` names

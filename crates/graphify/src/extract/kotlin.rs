@@ -214,6 +214,10 @@ impl Builder {
 
     /// Go `ktImport` records the dotted path of an `import` directive as an import spec.
     fn kt_import(&mut self, n: Node<'_>, src: &[u8]) {
+        // D-181: upstream `extract.py:1431-1433` makes no edge for a wildcard import.
+        if (0..n.child_count()).any(|i| n.child(i).is_some_and(|c| c.kind() == "*")) {
+            return;
+        }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             if c.kind() == "qualified_identifier" || c.kind() == "identifier" {

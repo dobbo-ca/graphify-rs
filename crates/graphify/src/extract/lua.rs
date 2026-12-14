@@ -1,19 +1,22 @@
 //! Port of `lua.go`. Owner: the gostd stream; filled by graphify-rs-ihc.39.
 //!
-//! Functions, module/class tables (+ their methods), requires, and call edges
-//! out of a .lua file. Top-level `function f()` declarations become definitions; `function
-//! M.f()` / `function M:f()` are scoped under the table M. `local M = {}` registers M as a type.
+//! Functions, table fields (`function M.f()` / `function M:f()`), requires, and call edges
+//! out of a .lua file. Upstream 0.9.126 (`extractors/engine.py`, `_LUA_CONFIG` in `extract.py`)
+//! treats every `function_declaration` alike: a node labelled `<name text>()` (`M:f()`, `M.f()`,
+//! `a.b.c()`), contained by the file, with no type node and no `method` edge (D-183).
 //! `require "m"` records an import. Calls are recorded by the called name and resolved by
 //! `resolve`.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use arborist::Node;
 use arborist_grammars::lua;
+use gostd::unicode::is_space;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
-use super::extract::{Def, Result};
-use crate::model::{Confidence, Edge, Loc, Relation};
+use super::extract::Result;
+use crate::idutil::normalize_id;
 
 /// Go `luaCallKinds` (`lua.go:137`): the mask of `function_call`.
 static LUA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -22,11 +25,32 @@ static LUA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, lua::language(), |root| {
         let mut b = Builder::new(rel);
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i) {
-                lua_statement(&mut b, n, src);
+        // engine.py:12705 `label_to_nid`: the labels a `self:m()` call may name, whole file.
+        // Upstream emits every `function_declaration` not inside another one (D-183), so the walk
+        // recurses through blocks and call arguments but stops at a declaration.
+        let mut labels = HashSet::new();
+        walk(Some(root), |n| {
+            if n.kind() != "function_declaration" {
+                return true;
             }
-        }
+            if let Some(name) = n.child_by_field_name("name") {
+                labels.insert(node_text(name, src).into_owned());
+            }
+            false
+        });
+        let file_id = b.file_id.clone();
+        walk(Some(root), |n| match n.kind() {
+            "function_declaration" => {
+                lua_func(&mut b, n, src, &labels);
+                false
+            }
+            // `local x = require "m"` and other file-level calls belong to the file node.
+            "function_call" => {
+                lua_call(&mut b, n, &file_id, None, &HashSet::new(), src);
+                true
+            }
+            _ => true,
+        });
         b.res
     })
 }
@@ -36,128 +60,79 @@ pub(super) fn register_kinds() {
     LUA_CALL_KINDS.get_or_init(|| lua::language().kind_mask(&["function_call"]));
 }
 
-/// Go `luaStatement`: one chunk-level statement.
-fn lua_statement(b: &mut Builder, n: Node<'_>, src: &[u8]) {
-    match n.kind() {
-        "function_declaration" => lua_func(b, n, src),
-        "variable_declaration" | "assignment_statement" => {
-            lua_assign(b, n, src);
-            lua_top_calls(b, n, src);
-        }
-        // Chunk-level expression statements may carry top-level require() calls.
-        _ => lua_top_calls(b, n, src),
-    }
-}
-
-/// Go `luaFunc`: a `function ...() ... end` declaration. A plain identifier name is a top-level
-/// function; a dotted (`M.f`) or method (`M:f`) name is a method scoped under the table M.
-fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+/// Go `luaFunc`: a `function ...() ... end` declaration. engine.py:11785-11830: the node is
+/// `make_id(stem, name text)` labelled `<name text>()` and contained by the file, whether the
+/// name is `f`, `M.f`, `M:f` or `a.b:c`.
+fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) {
     let Some(name) = n.child_by_field_name("name") else {
         return;
     };
     let body = n.child_by_field_name("body");
+    let text = node_text(name, src).into_owned();
 
-    match name.kind() {
-        "identifier" => {
-            let fn_ = node_text(name, src);
-            let id = b.id(&[&fn_]);
-            b.def(&id, &fn_, &format!("{fn_}()"), line(n));
-            lua_calls(b, body, &id, src);
+    let id = match name.kind() {
+        "identifier" => b.id(&[&text]),
+        "dot_index_expression" | "method_index_expression" => {
+            // engine.py:2499-2525: `M:f` and `M.f` name one field; the leaf decides
+            // public/underscore, so the id is keyed by (table, leaf).
+            let Some((table, leaf)) = text.rsplit_once(['.', ':']) else {
+                return;
+            };
+            b.id(&[table, leaf])
         }
-        "dot_index_expression" => lua_method(
-            b,
-            name.child_by_field_name("table"),
-            name.child_by_field_name("field"),
-            body,
-            n,
-            src,
-        ),
-        "method_index_expression" => lua_method(
-            b,
-            name.child_by_field_name("table"),
-            name.child_by_field_name("method"),
-            body,
-            n,
-            src,
-        ),
-        _ => {}
-    }
-}
-
-/// Go `luaMethod`: scopes a method under its receiver table, creating the type node on demand
-/// (Lua tables are usually declared as `local M = {}` but a method may be the first thing seen
-/// for M).
-fn lua_method(
-    b: &mut Builder,
-    table: Option<Node<'_>>,
-    field: Option<Node<'_>>,
-    body: Option<Node<'_>>,
-    decl: Node<'_>,
-    src: &[u8],
-) {
-    let type_name = lua_simple_name(table, src);
-    let mname = lua_simple_name(field, src);
-    if type_name.is_empty() || mname.is_empty() {
+        _ => return,
+    };
+    // engine.py:11618: a name that normalizes to nothing is skipped.
+    if normalize_id(&text).is_empty() {
         return;
     }
-    lua_ensure_type(b, &type_name, line(decl));
-
-    let mid = b.id(&[&type_name, &mname]);
-    b.add_node(&mid, &format!("{type_name}.{mname}()"), line(decl));
-    let type_id = b.id(&[&type_name]);
-    b.res.edges.push(Edge {
-        source: type_id,
-        target: mid.clone(),
-        relation: Relation::CONTAINS,
-        confidence: Confidence::EXTRACTED,
-        source_file: b.src,
-        source_location: line(decl),
-        ..Edge::default()
-    });
-    // Register under the bare method name so `x.method()` call sites resolve.
-    b.res.defs.push(Def {
-        id: mid.clone(),
-        name: mname,
-        file: b.file.clone(),
-        ..Def::default()
-    });
-    lua_calls(b, body, &mid, src);
+    b.def(&id, &text, &format!("{text}()"), line(n));
+    // engine.py:12705: `lua_self_table[nid]`: the label up to its last `:` (else `.`).
+    let table = text
+        .rsplit_once(':')
+        .or_else(|| text.rsplit_once('.'))
+        .map(|(t, _)| t.to_string());
+    lua_calls(b, body, &id, table.as_deref(), labels, src);
 }
 
-/// Go `luaEnsureType`: registers a table name as a type definition if not already seen.
-fn lua_ensure_type(b: &mut Builder, name: &str, loc: Loc) {
-    let id = b.id(&[name]);
-    if b.seen.contains(&id) {
-        return;
+/// D-181 (upstream `engine.py:9828` and `extract.py:1876-1891` at 0.9.126): the module name
+/// upstream mints for a `require` where it differs from the call's own string. Upstream's
+/// walker does not enter a function declaration, so a `require` in one makes no edge (empty
+/// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
+/// declaration, which takes the first `require` of it. `None`: the call's own string.
+fn lua_upstream(b: &Builder, c: Node<'_>, caller_id: &str, src: &[u8]) -> Option<String> {
+    if caller_id != b.file_id {
+        return Some(String::new());
     }
-    b.def(&id, name, name, loc);
-}
-
-/// Go `luaAssign`: `local M = {}` / `M = {}` (an assignment whose value is a table constructor)
-/// is a module/class table definition.
-fn lua_assign(b: &mut Builder, n: Node<'_>, src: &[u8]) {
-    let assign = if n.kind() == "variable_declaration" {
-        match child_by_kind(n, "assignment_statement") {
-            Some(a) => a,
-            None => return,
+    let mut p = c.parent();
+    while let Some(n) = p {
+        if n.kind() == "variable_declaration" {
+            return Some(lua_first_require(&node_text(n, src)).unwrap_or_default());
         }
-    } else {
-        n
-    };
-    let (Some(vars), Some(vals)) = (
-        child_by_kind(assign, "variable_list"),
-        child_by_kind(assign, "expression_list"),
-    ) else {
-        return;
-    };
-    // Pair the first variable with the first value; only a bare identifier assigned a table
-    // constructor counts as a type.
-    let name = lua_simple_name(first_named(vars), src);
-    let val = first_named(vals);
-    if name.is_empty() || val.is_none_or(|v| v.kind() != "table_constructor") {
-        return;
+        p = n.parent();
     }
-    lua_ensure_type(b, &name, line(n));
+    None
+}
+
+/// Upstream's `require\s*[\('"]\s*['"]?([^'")\s]+)`: the first module name it finds in `text`.
+fn lua_first_require(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(i) = rest.find("require") {
+        rest = &rest[i + "require".len()..];
+        let t = rest.trim_start_matches(is_space);
+        let Some(t) = t.strip_prefix(['(', '\'', '"']) else {
+            continue;
+        };
+        let t = t.trim_start_matches(is_space);
+        let t = t.strip_prefix(['\'', '"']).unwrap_or(t);
+        let end = t
+            .find(|ch: char| ch == '\'' || ch == '"' || ch == ')' || is_space(ch))
+            .unwrap_or(t.len());
+        if end > 0 {
+            return Some(t[..end].to_string());
+        }
+    }
+    None
 }
 
 /// Go `luaSimpleName`: the bare identifier name of a variable / identifier node, unwrapping the
@@ -173,44 +148,74 @@ fn lua_simple_name(mut n: Option<Node<'_>>, src: &[u8]) -> String {
     String::new()
 }
 
-/// Go `luaTopCalls`: records require()/other call sites that sit directly in a statement at
-/// chunk level (e.g. `local x = require "m"`), attributing them to the file node so module-level
-/// requires are captured even outside a function.
-fn lua_top_calls(b: &mut Builder, n: Node<'_>, src: &[u8]) {
-    let file_id = b.file_id.clone();
-    lua_calls(b, Some(n), &file_id, src);
-}
-
-/// Go `luaCalls` (and the walk of `luaTopCalls`): records each call site under `body`,
+/// Go `luaCalls`: records each call site under `body`,
 /// attributing them to `caller_id`.
-fn lua_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+fn lua_calls(
+    b: &mut Builder,
+    body: Option<Node<'_>>,
+    caller_id: &str,
+    table: Option<&str>,
+    labels: &HashSet<String>,
+    src: &[u8],
+) {
     let mask = *LUA_CALL_KINDS
         .get()
         .expect("kinds::register_kinds was not called");
     walk_kinds(body, mask, |cv| {
-        lua_call(b, cv, caller_id, src);
+        lua_call(b, cv, caller_id, table, labels, src);
         true
     });
 }
 
 /// Go `luaCall`: one function_call. `require "m"` / `require("m")` is an import; everything else
-/// records the trailing callee name (identifier for `f()`, field for `m.f()`, method for
-/// `o:f()`).
-fn lua_call(b: &mut Builder, c: Node<'_>, caller_id: &str, src: &[u8]) {
+/// records the callee: the identifier for `f()`, the method for `o:f()`, and (engine.py:13800,
+/// `call_accessor_node_types` holds only `method_index_expression`) the whole name text for
+/// `m.f()` / `a.b.c()`, which so binds only to a node labelled exactly `m.f()`.
+fn lua_call(
+    b: &mut Builder,
+    c: Node<'_>,
+    caller_id: &str,
+    table: Option<&str>,
+    labels: &HashSet<String>,
+    src: &[u8],
+) {
     let Some(name) = c.child_by_field_name("name") else {
         return;
     };
-    let callee = lua_callee_name(name, src);
+    let mut callee = lua_callee_name(name, src);
     if callee == "require" {
         let spec = lua_require_spec(c, src);
         if !spec.is_empty() {
             b.imp(&spec, line(c));
+            if let Some(up) = lua_upstream(b, c, caller_id, src)
+                && let Some(imp) = b.res.imps.last_mut()
+            {
+                imp.up = vec![up];
+            }
         }
         return;
     }
-    let recv = name
+    if name.kind() == "dot_index_expression" {
+        callee = node_text(name, src).into_owned();
+        b.call(caller_id, &callee, line(c));
+        return;
+    }
+    let mut recv = name
         .child_by_field_name("table")
         .map_or_else(String::new, |t| node_text(t, src).into_owned());
+    // engine.py:13886: `self:m()` in a method is a call of the sibling `T:m`, else `T.m`.
+    if let (true, "self", Some(t)) = (
+        name.kind() == "method_index_expression" && !callee.is_empty(),
+        recv.as_str(),
+        table,
+    ) {
+        let dot = format!("{t}.{callee}");
+        callee = format!("{t}:{callee}");
+        if !labels.contains(&callee) && labels.contains(&dot) {
+            callee = dot;
+        }
+        recv.clear();
+    }
     b.call_recv(caller_id, &callee, &recv, line(c));
 }
 

@@ -188,7 +188,7 @@ export function sub(n) { return import(`./${n}`); }
             "dyn.ts:g() imports_from c.ts:c.ts deferred",
             "dyn.ts:t() imports_from d.ts:d.ts deferred",
             "dyn.ts:inner() imports_from h.ts:h.ts deferred",
-            "dyn.ts:ext() imports_from :lodash deferred",
+            "dyn.ts:ext() imports_from :ref_lodash deferred",
             "dyn2.js:jf() imports_from a.ts:a.ts deferred",
             "dyn.ts:dyn.ts imports_from e.ts:e.ts",
             "dyn.ts:dyn.ts imports_from f.ts:f.ts", // require() stays at the file
@@ -198,7 +198,7 @@ export function sub(n) { return import(`./${n}`); }
             "dyn.ts:dyn.ts imports_from b.ts:b.ts",
             "dyn.ts:dyn.ts imports_from h.ts:h.ts",
             "dyn.ts:dyn.ts dynamic_import e.ts:e.ts",
-            "dyn.ts:dyn.ts imports :lodash",
+            "dyn.ts:dyn.ts imports :ref_lodash",
         ],
     );
     let n = got
@@ -320,7 +320,7 @@ export function d() { return import(`./e$f`); }
             "main.js:f() imports_from c.ts:c.ts deferred",
             "m.ts:x() imports_from a.ts:a.ts deferred",
             "m.ts:w() imports_from c.ts:c.ts deferred",
-            "m.ts:d() imports_from :./e$f deferred",
+            "m.ts:d() imports_from :ref_e_f deferred",
             "main.js:main.js imports_from a.ts:a.ts", // as on main
         ],
         &[
@@ -634,7 +634,7 @@ fn test_js_dynamic_import_external_behind_static() {
         &got,
         &[
             "a.ts:a.ts dynamic_import :react",
-            "a.ts:f() imports_from :react deferred",
+            "a.ts:f() imports_from :ref_react deferred",
         ],
         &[],
     );
@@ -660,7 +660,8 @@ fn test_js_dynamic_import_absolute() {
     check_edges(
         &got,
         &[
-            "a.ts:f() imports_from :/abs/inner deferred",
+            // D-181: upstream names an absolute specifier by its empty package root, `ref`.
+            "a.ts:f() imports_from :ref deferred",
             "R.vue:g() imports_from :/abs/vue deferred",
         ],
         &[

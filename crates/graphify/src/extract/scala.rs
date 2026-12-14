@@ -159,6 +159,10 @@ impl Builder {
                 self.scala_extension(m, local, &skip, src);
                 continue;
             }
+            if m.kind() == "enum_case_definitions" {
+                self.scala_cases(&type_id, m, src);
+                continue;
+            }
             if matches!(
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
@@ -167,6 +171,28 @@ impl Builder {
                 continue;
             }
             self.scala_member(&type_id, &name, m, &skip, false, src);
+        }
+    }
+
+    /// Upstream `_scala_extra_walk` (`engine.py:7937-7955`): a node per `simple_enum_case` /
+    /// `full_enum_case` of an `enum_case_definitions`, named by its first `identifier`, with a
+    /// `case_of` edge from the enum.
+    fn scala_cases(&mut self, enum_id: &str, defs: Node<'_>, src: &[u8]) {
+        for i in 0..defs.child_count() {
+            let Some(c) = defs.child(i) else { continue };
+            if !matches!(c.kind(), "simple_enum_case" | "full_enum_case") {
+                continue;
+            }
+            let Some(id) = (0..c.child_count())
+                .filter_map(|j| c.child(j))
+                .find(|x| x.kind() == "identifier")
+            else {
+                continue;
+            };
+            let name = node_text(id, src);
+            if !name.is_empty() {
+                self.enum_member(enum_id, &name, line(c), false, true);
+            }
         }
     }
 
@@ -209,6 +235,10 @@ impl Builder {
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             self.nested.scope = path.clone();
+            if m.kind() == "enum_case_definitions" {
+                self.scala_cases(&type_id, m, src);
+                continue;
+            }
             if matches!(
                 m.kind(),
                 "class_definition" | "object_definition" | "trait_definition" | "enum_definition"

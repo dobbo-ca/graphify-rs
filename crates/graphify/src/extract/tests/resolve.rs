@@ -340,8 +340,8 @@ fn test_resolve_receiver_calls() {
             "a.lua",
             "local A = {}\nlocal B = {}\nfunction A:step() end\nfunction B:step() end\nfunction A:run() self:step() end\n",
         )],
-        &[c("A.run()", "A.step()")],
-        &[c("A.run()", "B.step()")],
+        &[c("A:run()", "A:step()")],
+        &[c("A:run()", "B:step()")],
     );
     receiver_case(
         "python typed parameter",
@@ -600,7 +600,8 @@ fn test_resolve_import_edges_across_batches() {
         // Every third file imports the target again, as a value.
         let again = i % 3 == 0;
         want.push((id.clone(), "t_ts".into(), "imports_from".into(), !again));
-        want.push((id.clone(), "lib".into(), "imports".into(), false));
+        // D-181: an external TS specifier is `ref_<package>`, by `imports_from`.
+        want.push((id.clone(), "ref_lib".into(), "imports_from".into(), false));
         if again {
             results.push(Result {
                 imps: vec![Imp {

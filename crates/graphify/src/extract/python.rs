@@ -387,6 +387,7 @@ impl<'t> Py<'t> {
                 self.b
                     .imp_typed(&node_text(module, src), line(n), type_only);
                 if let Some(imp) = self.b.res.imps.last_mut() {
+                    imp.from_import = true;
                     for i in 0..n.child_count() {
                         if n.field_name_for_child(i) != Some("name") {
                             continue;

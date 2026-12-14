@@ -52,8 +52,9 @@ fn test_extract_and_resolve() {
         "no calls edges (expected Sum->Add and boot->start)"
     );
     assert!(
-        rels.get("imports").copied().unwrap_or(0) != 0,
-        "no external import edges (expected express)"
+        rels.get("imports_from").copied().unwrap_or(0) != 0
+            && ext.nodes.iter().any(|n| n.label == "ref_express"),
+        "no external import edges (expected ref_express)"
     );
 
     // Specific: Sum calls Add (same-file resolution).
