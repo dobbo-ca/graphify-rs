@@ -251,6 +251,8 @@ fn test_bash_source_outside_root_d107() {
             let ext = resolve_files(&root, &["deploy.sh", "helpers.sh"]);
             assert!(
                 !ext.edges.iter().any(|e| e.source == make_id(&["deploy.sh"])
+                    // D-184: the file's `contains` edge to its entry node is not a binding.
+                    && e.relation != Relation::CONTAINS
                     // An absolute spec may stay an external include, but not bind helpers.sh.
                     && (spec != "/helpers.sh" || e.target == make_id(&["helpers.sh"]))),
                 "{kw} {spec}: out-of-root source produced an edge; edges={:?}",

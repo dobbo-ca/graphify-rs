@@ -22,6 +22,11 @@ pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
         // Collect all function names first so a command that invokes a script is not
         // mistaken for one, and a forward-defined function still shadows a runner.
         let funcs = collect_bash_funcs(root, src);
+        // D-184: upstream's entry node `<name> script` (`extractors/bash.py:389-393`).
+        let entry = format!("{}__entry", b.file_id);
+        let label = format!("{} script", gostd::filepath::base(rel));
+        b.add_node(&entry, &label, line(root));
+        b.contains(&entry, line(root));
         bash_items(&mut b, root, src, &funcs);
         b.res
     })
@@ -71,8 +76,30 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
     // D-145: file-scope variables holding a directory relative to the script's own.
     let mut vars: HashMap<String, String> = HashMap::new();
     n.children(&mut buf);
+    // D-184: `export`/`readonly`/`declare`/`local` commands directly under the program.
+    let top: HashSet<u32> = buf
+        .iter()
+        .filter(|c| c.kind() == "declaration_command")
+        .map(|c| c.start_byte())
+        .collect();
     stack.extend(buf.iter().rev().map(|&c| (c, 0)));
     while let Some((c, caller)) = stack.pop() {
+        if c.kind() == "declaration_command" && top.contains(&c.start_byte()) {
+            // `bash.py:944-960`: a node and a `defines` edge per `NAME=value` operand; a bare
+            // `export NAME` has none. The id is the function id's shape, so a variable and a
+            // function of one name share the node (upstream keeps the first, edges both).
+            let mut kids: Vec<Node<'_>> = Vec::new();
+            c.children(&mut kids);
+            for a in kids.iter().filter(|a| a.kind() == "variable_assignment") {
+                let name = field_text(*a, "name", src);
+                let name = gostd::strings::trim_space(&name);
+                if !name.is_empty() {
+                    let id = b.plain_id(&[name]);
+                    b.add_node(&id, name, line(*a));
+                    b.contains(&id, line(*a));
+                }
+            }
+        }
         match c.kind() {
             "variable_assignment" if caller == 0 => {
                 let name = field_text(c, "name", src);
@@ -410,3 +437,7 @@ mod bash_scriptinvocation_tests;
 #[cfg(test)]
 #[path = "tests/bash_scriptdir.rs"]
 mod bash_scriptdir_tests;
+
+#[cfg(test)]
+#[path = "tests/bash_entry_vars.rs"]
+mod bash_entry_vars_tests;
