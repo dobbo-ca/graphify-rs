@@ -48,3 +48,21 @@ fn test_declaration_variable_duplicate_keeps_first() {
     let ext = extract_one("s.sh", "#!/bin/bash\nexport A=1\nexport A=2\n");
     assert_eq!(loc(&ext, "A"), ["L2"]);
 }
+
+#[test]
+fn test_entry_node_line_is_one_with_leading_blank_lines() {
+    for src in [
+        "\n\n\n# c\nexport LATE=1\n",
+        "\n\n",
+        "\n#!/bin/bash\nexport V=1\n",
+    ] {
+        let ext = extract_one("b.sh", src);
+        assert_eq!(loc(&ext, "b.sh script"), ["L1"], "{src:?}");
+        let e = ext
+            .edges
+            .iter()
+            .find(|e| e.target.ends_with("__entry"))
+            .unwrap();
+        assert_eq!(e.source_location.to_string(), "L1", "{src:?}");
+    }
+}

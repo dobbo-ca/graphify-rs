@@ -9,7 +9,7 @@ use arborist_grammars::bash;
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::Result;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Relation};
+use crate::model::{Confidence, Edge, Relation, line as model_line};
 
 /// Go `bashFuncKinds` (`bash.go:43`): the mask of `function_definition`.
 static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
@@ -25,8 +25,8 @@ pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
         // D-184: upstream's entry node `<name> script` (`extractors/bash.py:389-393`).
         let entry = format!("{}__entry", b.file_id);
         let label = format!("{} script", gostd::filepath::base(rel));
-        b.add_node(&entry, &label, line(root));
-        b.contains(&entry, line(root));
+        b.add_node(&entry, &label, model_line(1));
+        b.contains(&entry, model_line(1));
         bash_items(&mut b, root, src, &funcs);
         b.res
     })
