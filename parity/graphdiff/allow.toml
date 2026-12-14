@@ -203,3 +203,10 @@ op = "change"
 kind = "node"
 source_file = "*.md"
 corpus = "redis"
+
+[[rule]]
+id = "D-179"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "upstream"

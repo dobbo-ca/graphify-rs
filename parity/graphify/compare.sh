@@ -62,6 +62,9 @@ same() {
 # Go cuts at the first one); graphdiff with its allow.toml rules is the gate for it (README.md,
 # "graphdiff"). Its transcripts (commands.txt column 2) and corpus/upstream are not compared here.
 skip=$(awk '$2 == "upstream" { printf "%s ", $1 }' /parity/graphify/commands.txt)
+# D-179: transcripts that print a colliding .md file label, now parent-folder qualified: explain
+# README.md (008), serve (026, its query and neighbours), and diff of two ggo graphs (057, 058)
+skip="$skip 008 026 057 058 "
 
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
@@ -103,11 +106,9 @@ if has hook; then
   rm -rf "$hk"
 fi
 
-# /work copies the Rust side made (the merge-driver result)
-for d in "$rs"/work/*; do
-  [ -d "$d" ] || continue
-  diff -r -I '^  "multigraph": ' "$go/work/${d##*/}" "$d" || bad "work/${d##*/}"
-done
+# /work copies the Rust side made (the merge-driver result). D-179: all are made from the ggo
+# graph.json, whose colliding .md file labels differ from Go's, so none is compared byte for byte
+# (graphdiff gates the ggo graph they come from), and the loop that diffed them is removed.
 
 [ "$fail" = 0 ] && echo "graphify-parity: no differences"
 exit "$fail"
