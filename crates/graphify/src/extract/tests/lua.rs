@@ -1,8 +1,8 @@
 //! graphify-go `internal/extract/lua_test.go`, and the cases of the upstream graphify v0.9.107
 //! `test_lua_import.py` and `test_lua_method_calls.py` whose assertion holds for graphify-go
 //! v0.12.0 (see the `extract-lua` block of `parity/README.md`). The upstream sources are written
-//! inline, so no fixture is copied. Upstream labels a colon method `Animal:speak()`; Go labels
-//! every method `Table.name()`. A dotted `require("config.lazy")` names no file in Go: it is an
+//! inline, so no fixture is copied. Upstream labels a colon method `Animal:speak()` (D-183 ports
+//! it; Go labelled every method `Table.name()`). A dotted `require("config.lazy")` names no file in Go: it is an
 //! external dependency node labelled `config.lazy`, never an `imports_from` edge to
 //! `config.lazy.lua`.
 
@@ -43,9 +43,7 @@ fn test_extract_lua() {
         "server.lua",
         "add()",
         "boot()",
-        "M",
         "M.double()",
-        "Server",
         "Server.start()",
         "socket", // external dependency from require
     ] {
@@ -60,15 +58,16 @@ fn test_extract_lua() {
         })
     };
 
-    // Method scoped under its table, with a contains edge.
+    // D-183: a table field function is contained by the file; the table is no node.
     assert!(
-        has("M", "contains", "M.double()"),
-        "expected M --contains--> M.double()"
+        has("math.lua", "contains", "M.double()"),
+        "expected math.lua --contains--> M.double()"
     );
     assert!(
-        has("Server", "contains", "Server.start()"),
-        "expected Server --contains--> Server.start()"
+        has("server.lua", "contains", "Server.start()"),
+        "expected server.lua --contains--> Server.start()"
     );
+    assert!(!labels.contains("M") && !labels.contains("Server"));
     // Same-file call: M.double -> add.
     assert!(
         has("M.double()", "calls", "add()"),
@@ -263,7 +262,7 @@ fn test_lua_self_colon_call_resolves_to_sibling_method() {
          end\n",
     )]);
     assert!(
-        has_edge(&ext, "Animal.speak()", "calls", "Animal.describe()"),
+        has_edge(&ext, "Animal:speak()", "calls", "Animal:describe()"),
         "got {:?}",
         pairs(&ext, "calls")
     );
@@ -283,7 +282,7 @@ fn test_lua_self_colon_call_resolves_dot_defined_sibling() {
          end\n",
     )]);
     assert!(
-        has_edge(&ext, "Animal.run()", "calls", "Animal.helper()"),
+        has_edge(&ext, "Animal:run()", "calls", "Animal.helper()"),
         "got {:?}",
         pairs(&ext, "calls")
     );
@@ -303,7 +302,7 @@ fn test_lua_self_colon_call_does_not_bind_to_unrelated_bare_function() {
          end\n",
     )]);
     assert!(
-        !has_edge(&ext, "Animal.run()", "calls", "process()"),
+        !has_edge(&ext, "Animal:run()", "calls", "process()"),
         "self:process() bound to the bare function process()"
     );
 }
@@ -323,7 +322,7 @@ fn test_lua_colon_call_on_unknown_receiver_is_fail_closed() {
          end\n",
     )]);
     assert!(
-        !has_edge(&ext, "Animal.run()", "calls", "process()"),
+        !has_edge(&ext, "Animal:run()", "calls", "process()"),
         "obj:process() bound by bare name to process()"
     );
 }
@@ -346,6 +345,118 @@ fn test_lua_dot_and_plain_calls_still_resolve() {
         "got {:?}",
         pairs(&ext, "calls")
     );
+}
+
+// D-183: `function_declaration` labels and nodes, `extractors/engine.py:11785-11830` (the name
+// text plus `()`), `_lua_pre_scan_field_collisions` (engine.py:2508) and the call rules at
+// engine.py:13800-13905.
+
+fn labels(ext: &Extraction) -> BTreeSet<&str> {
+    ext.nodes.iter().map(|n| n.label.as_str()).collect()
+}
+
+fn id_of<'a>(ext: &'a Extraction, label: &str) -> &'a str {
+    &ext.nodes.iter().find(|n| n.label == label).unwrap().id
+}
+
+#[test]
+fn test_lua_colon_method_keeps_colon_label() {
+    let ext = run(&[("a.lua", "function Class:foo() end\n")]);
+    assert!(labels(&ext).contains("Class:foo()"), "{:?}", labels(&ext));
+    assert!(has_edge(&ext, "a.lua", "contains", "Class:foo()"));
+}
+
+#[test]
+fn test_lua_dot_method_keeps_dot_label() {
+    let ext = run(&[("a.lua", "function Class.foo() end\n")]);
+    assert!(labels(&ext).contains("Class.foo()"), "{:?}", labels(&ext));
+}
+
+#[test]
+fn test_lua_nested_table_names_are_nodes() {
+    let ext = run(&[("a.lua", "function tbl.k1:f3() end\nfunction a.b.c() end\n")]);
+    assert!(labels(&ext).contains("tbl.k1:f3()"), "{:?}", labels(&ext));
+    assert!(labels(&ext).contains("a.b.c()"), "{:?}", labels(&ext));
+}
+
+#[test]
+fn test_lua_table_is_no_node_and_no_method_edge() {
+    let ext = run(&[(
+        "a.lua",
+        "local M = {}\nfunction M:f() end\nfunction g() end\n",
+    )]);
+    assert_eq!(
+        labels(&ext),
+        BTreeSet::from(["a.lua", "M:f()", "g()"]),
+        "no node for the table `M`"
+    );
+    assert!(pairs(&ext, "method").is_empty());
+    assert!(!has_edge(&ext, "M", "contains", "M:f()"));
+}
+
+#[test]
+fn test_lua_colon_and_dot_spelling_share_one_node() {
+    let ext = run(&[("a.lua", "function M:f() end\nfunction M.f() end\n")]);
+    let fs: Vec<_> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.label.ends_with("f()"))
+        .collect();
+    assert_eq!(fs.len(), 1, "{fs:?}");
+    assert_eq!(fs[0].label, "M:f()", "the first declaration names the node");
+}
+
+#[test]
+fn test_lua_public_field_keeps_plain_id_over_underscore_twin() {
+    let ext = run(&[("a.lua", "function M._load() end\nfunction M.load() end\n")]);
+    let (private, public) = (id_of(&ext, "M._load()"), id_of(&ext, "M.load()"));
+    assert!(public.ends_with("m_load"), "{public}");
+    assert!(
+        private.starts_with(public) && private != public,
+        "{private}"
+    );
+}
+
+#[test]
+fn test_lua_dot_call_binds_only_to_the_same_qualified_label() {
+    let ext = run(&[(
+        "a.lua",
+        "function Class.stat() end\nfunction t1() Class.stat() end\nfunction t2() other.stat() end\nfunction t3() stat() end\n",
+    )]);
+    assert!(has_edge(&ext, "t1()", "calls", "Class.stat()"));
+    assert!(!has_edge(&ext, "t2()", "calls", "Class.stat()"));
+    assert!(!has_edge(&ext, "t3()", "calls", "Class.stat()"));
+}
+
+#[test]
+fn test_lua_dotted_chain_call_binds_to_full_name() {
+    let ext = run(&[("a.lua", "function a.b.c() end\nfunction t() a.b.c() end\n")]);
+    assert!(has_edge(&ext, "t()", "calls", "a.b.c()"));
+}
+
+#[test]
+fn test_lua_colon_call_never_binds_to_a_qualified_method() {
+    let ext = run(&[(
+        "a.lua",
+        "function Class:foo() end\nfunction t() Class:foo() end\n",
+    )]);
+    assert!(!has_edge(&ext, "t()", "calls", "Class:foo()"));
+}
+
+#[test]
+fn test_lua_self_call_in_dotted_chain_method_uses_its_table() {
+    let ext = run(&[(
+        "a.lua",
+        "function tbl.k1:run() self:go() end\nfunction tbl.k1:go() end\nfunction tbl:go() end\n",
+    )]);
+    assert!(has_edge(&ext, "tbl.k1:run()", "calls", "tbl.k1:go()"));
+    assert!(!has_edge(&ext, "tbl.k1:run()", "calls", "tbl:go()"));
+}
+
+#[test]
+fn test_lua_self_call_in_a_bare_function_binds_nothing() {
+    let ext = run(&[("a.lua", "function go() end\nfunction t() self:go() end\n")]);
+    assert!(!has_edge(&ext, "t()", "calls", "go()"));
 }
 
 /// Every distinct inline Lua source of the tests above (and the `lua self` case of

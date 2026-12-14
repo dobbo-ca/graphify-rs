@@ -340,8 +340,8 @@ fn test_resolve_receiver_calls() {
             "a.lua",
             "local A = {}\nlocal B = {}\nfunction A:step() end\nfunction B:step() end\nfunction A:run() self:step() end\n",
         )],
-        &[c("A.run()", "A.step()")],
-        &[c("A.run()", "B.step()")],
+        &[c("A:run()", "A:step()")],
+        &[c("A:run()", "B:step()")],
     );
     receiver_case(
         "python typed parameter",
