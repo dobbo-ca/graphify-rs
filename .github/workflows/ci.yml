@@ -126,8 +126,10 @@ jobs:
   # P3: this byte gate stays the proof for the go-parity-v0.12.0 tag. As D-entries land and a corpus
   # can no longer be byte-equal, it is disabled for that corpus (corpus upstream since D-178); the step
   # `graphdiff` below, with its allowlist, is then the gate for it (parity/README.md).
+  # It runs on PRs too (#458 turned main red unseen when it ran only on schedule); PR runs read
+  # the caches but do not write them.
   graphify-parity:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -142,7 +144,7 @@ jobs:
           push: false
           outputs: type=local,dest=gate-go-out
           cache-from: type=gha,scope=graphify-rs-gate-go
-          cache-to: type=gha,mode=min,scope=graphify-rs-gate-go
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: graphify-gate-go, path: gate-go-out, if-no-files-found: error }
       - id: rs
@@ -161,7 +163,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-graphify-parity
-          cache-to: type=gha,mode=min,scope=graphify-rs-graphify-parity
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=min,scope=graphify-rs-graphify-parity' || '' }}
       # graphdiff: node and edge sets, Go against Rust, with parity/graphdiff/allow.toml (empty
       # today, so it passes exactly when the byte diff above does). It runs even when the byte diff
       # fails, so the log shows whether each difference is a recorded one. Read the step
@@ -177,7 +179,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-graphdiff
-          cache-to: type=gha,mode=min,scope=graphify-rs-graphdiff
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=min,scope=graphify-rs-graphdiff' || '' }}
 
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
   # by label and source_file: counts of nodes and edges only on one side, per relation. It runs
