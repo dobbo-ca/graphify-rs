@@ -296,9 +296,7 @@ impl Graph {
             None => (Vec::new(), q),
         };
         let lmem = to_lower(mem);
-        let sym = |n: &&Node| {
-            !n.label.is_empty() && !is_file_label(n)
-        };
+        let sym = |n: &&Node| !n.label.is_empty() && !is_file_label(n);
         let tier1: Vec<&Node> = self
             .nodes
             .iter()
