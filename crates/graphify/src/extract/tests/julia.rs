@@ -284,6 +284,26 @@ fn test_julia_import_quoted_operator_list() {
     assert_eq!(labels, ["Base.:+", "Foo", "t.jl"], "{labels:?}");
 }
 
+// julia.py:448-484 (D-186): every item of an operator import list is named, whatever the grammar
+// makes of the ERROR nodes; a selection names only its module; a following line stays apart.
+#[test]
+fn test_julia_import_operator_lists_and_lines() {
+    let (labels, _) = one("import Foo, Base.:+, Bar.:-\n");
+    assert_eq!(labels, ["Bar.:-", "Base.:+", "Foo", "t.jl"], "{labels:?}");
+    let (labels, _) = one("import A.:+, B.:+, C\n");
+    assert_eq!(labels, ["A.:+", "B.:+", "C", "t.jl"], "{labels:?}");
+    let (labels, _) = one("import Base.:(==), Foo.:(<)\n");
+    assert_eq!(labels, ["Base.:(==)", "Foo.:(<)", "t.jl"], "{labels:?}");
+    let (labels, _) = one("using ..Rel.:+, Foo\n");
+    assert_eq!(labels, ["Foo", "t.jl"], "{labels:?}");
+    let (labels, _) = one("import Base.:+, ..Rel\n");
+    assert_eq!(labels, ["Base.:+", "Rel", "t.jl"], "{labels:?}");
+    let (labels, _) = one("using ..Rel.:+: x\n");
+    assert_eq!(labels, ["t.jl"], "{labels:?}");
+    let (labels, _) = one("import Base.:+\nexport area, scale\n");
+    assert!(labels.contains(&"Base.:+".to_string()), "{labels:?}");
+}
+
 // julia.py:448-484 (D-186): `import Base.:(==)` is labelled `Base.:(==)`.
 #[test]
 fn test_julia_import_parenthesised_operator() {

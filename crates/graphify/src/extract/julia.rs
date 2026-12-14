@@ -394,6 +394,21 @@ impl<'t> Julia<'_, 't> {
     /// file at top level), to a node labelled by the module name.
     fn imports(&mut self, n: Node<'t>, scope: &str) {
         let loc = line(n);
+        // A quoted operator (`Base.:+`, `Base.:(==)`) parses as one `scoped_identifier` upstream,
+        // but this grammar leaves it as ERROR nodes whose shape depends on what follows, so a
+        // statement whose line holds `.:` is read from its text instead.
+        let start = n.start_byte() as usize;
+        let end = self.src[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(self.src.len(), |i| start + i);
+        let text = std::str::from_utf8(&self.src[start..end]).unwrap_or_default();
+        if text.contains(".:") {
+            for name in op_import_names(text) {
+                self.import_node(scope, &name, loc);
+            }
+            return;
+        }
         // The grammar here has no `scoped_identifier`: `Base.Threads` is an `import_path` like
         // the relative `..Sibling` is. Upstream names the first by its text; a relative path
         // wraps a `scoped_identifier` when dotted (`..A.B`), which has no name, so only the
@@ -414,69 +429,26 @@ impl<'t> Julia<'_, 't> {
             _ => None,
         };
         const PATH: [&str; 3] = ["identifier", "scoped_identifier", "import_path"];
-        // The grammar leaves a quoted operator (`.:+`, `.:(==)`) as ERROR nodes: after the path
-        // (or the statement), inside a `selected_import`'s path, or as `Base.:` before `(op)`.
-        let ks = kids(n);
-        let next = |x: Node<'t>| {
-            let sib = |x: Node<'t>| {
-                let k = kids(x.parent()?);
-                let i = k
-                    .iter()
-                    .position(|y| y.kind() == x.kind() && y.start_byte() == x.start_byte())?;
-                k.get(i + 1).copied()
-            };
-            sib(x).or_else(|| sib(n))
-        };
-        let span = |from: Node<'_>, to: Node<'_>| {
-            let r = from.start_byte() as usize..to.end_byte() as usize;
-            std::str::from_utf8(&self.src[r])
-                .unwrap_or_default()
-                .trim_end_matches([',', ' '])
-                .to_string()
-        };
-        for (i, &c) in ks.iter().enumerate() {
-            let op_err = next(c).filter(|e| e.kind() == "ERROR" && self.text(*e).starts_with(".:"));
-            let name = if c.kind() == "ERROR" && self.text(c).ends_with(".:") {
-                // `import Base.:(==)`: `Base.:` then `(`, the operator, `)`.
-                match ks.get(i + 3) {
-                    Some(close) if close.kind() == ")" && ks[i + 1].kind() == "(" => {
-                        Some(span(c, *close))
-                    }
-                    _ => None,
-                }
-            } else if PATH.contains(&c.kind()) {
-                if self.text(c).starts_with('.') {
-                    // A relative path takes no operator: upstream names nothing.
-                    if op_err.is_some() {
-                        None
-                    } else {
-                        mod_name(self, c)
-                    }
-                } else if let Some(e) = op_err {
-                    Some(span(c, e))
-                } else {
-                    mod_name(self, c)
-                }
+        for c in kids(n) {
+            let name = if PATH.contains(&c.kind()) {
+                mod_name(self, c)
             } else if c.kind() == "selected_import" {
-                first_of(c, &PATH).and_then(|p| {
-                    // `import Base.:+, Base.:-`: the path swallows `Base.:+, Base.`.
-                    match first_of(p, &["ERROR"]) {
-                        Some(e) if p.kind() == "import_path" => Some(span(p, e)),
-                        _ => mod_name(self, p),
-                    }
-                })
+                first_of(c, &PATH).and_then(|p| mod_name(self, p))
             } else {
                 None
             };
-            let Some(name) = name.filter(|m| !m.is_empty()) else {
-                continue;
-            };
-            // Upstream's id is `make_id(name)`, which a same-named definition (`using Foo` and
-            // `foo`) or the import of another file would share; here it is the file's.
-            let id = self.b.plain_id(&["import", &name]);
-            self.b.add_node(&id, &name, loc);
-            self.edge(scope, &id, Relation::IMPORTS, loc);
+            if let Some(name) = name.filter(|m| !m.is_empty()) {
+                self.import_node(scope, &name, loc);
+            }
         }
+    }
+
+    fn import_node(&mut self, scope: &str, name: &str, loc: Loc) {
+        // Upstream's id is `make_id(name)`, which a same-named definition (`using Foo` and
+        // `foo`) or the import of another file would share; here it is the file's.
+        let id = self.b.plain_id(&["import", name]);
+        self.b.add_node(&id, name, loc);
+        self.edge(scope, &id, Relation::IMPORTS, loc);
     }
 
     /// A receiver, broadcast or pipe call: upstream targets `make_id(stem, name)`, so it only
@@ -543,3 +515,56 @@ impl<'t> Julia<'_, 't> {
 #[cfg(test)]
 #[path = "tests/julia.rs"]
 mod julia_tests;
+
+/// The module names of a `using`/`import` line holding a quoted operator, as upstream's
+/// `scoped_identifier` items give them (`julia.py:448-484`): each comma item `Mod.Path` or
+/// `Mod.Path.:op` / `Mod.Path.:(op)` is named by its text; a relative item (`..Rel`) is named by
+/// its single identifier, and by nothing when dotted further or quoting an operator; a
+/// `Mod: a, b` selection names only `Mod`.
+fn op_import_names(line: &str) -> Vec<String> {
+    let body = line.trim_start();
+    let body = ["import", "using"]
+        .iter()
+        .find_map(|k| body.strip_prefix(k))
+        .unwrap_or(body);
+    let body = body.split('#').next().unwrap_or_default();
+    // Split on top-level commas; a `:` not after `.` starts a selection list.
+    let (mut items, mut cur, mut depth, mut prev) = (Vec::new(), String::new(), 0i32, ' ');
+    for ch in body.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(std::mem::take(&mut cur));
+                prev = ch;
+                continue;
+            }
+            ':' if depth == 0 && prev != '.' => {
+                items.push(std::mem::take(&mut cur));
+                return named(items.into_iter().take(1));
+            }
+            _ => {}
+        }
+        cur.push(ch);
+        prev = ch;
+    }
+    items.push(cur);
+    named(items.into_iter())
+}
+
+fn named(items: impl Iterator<Item = String>) -> Vec<String> {
+    items
+        .filter_map(|it| {
+            let it = it.trim();
+            if it.is_empty() {
+                return None;
+            }
+            if it.starts_with('.') {
+                let rest = it.trim_start_matches('.');
+                return (!rest.contains('.') && !rest.contains(':') && !rest.is_empty())
+                    .then(|| rest.to_string());
+            }
+            Some(it.to_string())
+        })
+        .collect()
+}
