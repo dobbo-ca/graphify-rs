@@ -616,8 +616,9 @@ be byte-equal; the byte gate is then pinned or disabled for that corpus, and `gr
 Corpus `upstream` has been out of the byte gate since D-178 (`compare.sh` skips its transcripts and `corpus/upstream`);
 `graphdiff` with its D-178 rules in `allow.toml` is the gate for it. The output trees (`graph.json`,
 `GRAPH_REPORT.md`) of corpora `curl`, `ggo`, `gositter` and `redis` have been out of it since D-179 (colliding `.md`
-basenames take a parent-folder label); their D-179 rules in `allow.toml` gate those graphs, and their transcripts are
-still compared byte for byte.
+basenames take a parent-folder label); their D-179 rules in `allow.toml` gate those graphs. Their transcripts are still
+compared byte for byte, except four that print a colliding `.md` label (008, 026, 057, 058), and the `/work`
+merge-driver copies of the ggo graph are no longer diffed.
 
 - Where: the step `graphdiff` of the `graphify-parity` job (schedule and `workflow_dispatch`), after the byte
   diff. It runs even if the byte diff failed, so the log shows whether each difference is recorded. It runs
