@@ -266,3 +266,92 @@ fn test_python_import_under_type_checking_is_type_only() {
         .expect("an edge to tc_only");
     assert!(e.type_only());
 }
+
+/// The sorted edges of `rels` of a corpus, as `source rel target @line`.
+fn rel_edges(srcs: &[(&str, &str)], rels: &[&str]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let mut results = vec![Result::default()];
+    let mut files: Vec<String> = Vec::new();
+    for (f, s) in srcs {
+        results.push(file_from_bytes(f, s.as_bytes()));
+        files.push(f.to_string());
+    }
+    files.sort();
+    let out = resolve(&results, &files, 1);
+    let mut edges: Vec<String> = out
+        .edges
+        .iter()
+        .filter(|e| rels.contains(&e.relation.as_str()))
+        .map(|e| {
+            format!(
+                "{} {} {} @{}",
+                e.source,
+                e.relation.as_str(),
+                e.target,
+                e.source_location
+            )
+        })
+        .collect();
+    edges.sort();
+    edges
+}
+
+#[test]
+fn test_js_external_dynamic_import_is_the_bare_package() {
+    // upstream extract.py:2855-2899 (rescued `import()`): no `ref_`, the package root.
+    let got = rel_edges(
+        &[(
+            "a.js",
+            "const m = import('later');\nconst n = import('@sc/pkg/deep');\n",
+        )],
+        &["dynamic_import"],
+    );
+    assert_eq!(
+        got,
+        [
+            "a_js dynamic_import later @",
+            "a_js dynamic_import sc_pkg @"
+        ]
+    );
+}
+
+#[test]
+fn test_rust_use_group_binding_has_its_own_line() {
+    // upstream rust.py:252, 267-269: each binding is at its own line.
+    let got = rel_edges(
+        &[(
+            "a.rs",
+            "use std::{\n    fmt,\n    io::{\n        Read,\n        Write,\n    },\n};\n",
+        )],
+        &["imports_from"],
+    );
+    assert_eq!(
+        got,
+        [
+            "a_rs imports_from fmt @L2",
+            "a_rs imports_from read @L4",
+            "a_rs imports_from write @L5",
+        ]
+    );
+}
+
+#[test]
+fn test_js_require_outside_a_declarator_makes_no_edge() {
+    // upstream engine.py:6603-6700: only `const x = require('m')` and `require('m').y`.
+    check(
+        "a.js",
+        "require('bare');\nmodule.exports = require('reexp');\nfoo(require('arg'));\nw = require('assigned');\nrequire('or1') || require('or2');\nconst k = require('kept');\nconst y = require('chain').y;\n",
+        &["a_js imports_from ref_chain", "a_js imports_from ref_kept"],
+    );
+}
+
+#[test]
+fn test_python_namespace_dir_found_through_an_ancestor() {
+    // upstream resolution.py:3769-3778: a non-package ancestor of the importer is probed too.
+    let got = import_edges(&[
+        ("py/a.py", "from nsdir2 import zzz\nfrom rel.nsr import k\n"),
+        ("py/nsdir2/other.py", "x = 1\n"),
+        ("py/rel/nsr/m.py", "x = 1\n"),
+    ]);
+    assert_eq!(got, Vec::<String>::new());
+}

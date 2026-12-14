@@ -159,6 +159,8 @@ struct ImpRec<'r> {
     type_only: bool,
     external: bool,
     deferred: bool,
+    /// A line of its own, where the import's is not the edge's (D-181 Rust `use` groups).
+    loc: Option<Loc>,
 }
 
 /// Go `extract.ResolveParts`: [`resolve`] without the join, the parts in the order `resolve`
@@ -1130,7 +1132,7 @@ pub fn resolve_parts(
                 relation,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&e.imp.file),
-                source_location: e.imp.loc,
+                source_location: e.loc.unwrap_or(e.imp.loc),
                 ..Edge::default()
             };
             if relation == Relation::DYNAMIC_IMPORT {
@@ -1328,7 +1330,14 @@ fn import_edges<'r>(
                 let external = tgts.is_empty();
                 if external {
                     // D-181: an external JS/TS specifier is `ref_<package>`, as upstream.
-                    let dep = if plain_js(&im.file) {
+                    // A deferred `import()` is `ref_`; a rescued `import()` is the bare
+                    // package id (`_resolve_rescued_specifier`), labelled by the specifier.
+                    let bare_dyn = relation == Relation::DYNAMIC_IMPORT
+                        && plain_js(&im.file)
+                        && !im.spec.starts_with('.');
+                    let dep = if bare_dyn {
+                        make_id(&[&js_pkg_root(&im.spec)])
+                    } else if plain_js(&im.file) {
                         js_ref_id(&im.spec).unwrap_or_default()
                     } else {
                         make_id(&[&im.spec])
@@ -1337,7 +1346,11 @@ fn import_edges<'r>(
                         continue;
                     }
                     if ext_seen.insert(dep.clone()) {
-                        let label = if plain_js(&im.file) { &dep } else { &im.spec };
+                        let label = if plain_js(&im.file) && !bare_dyn {
+                            &dep
+                        } else {
+                            &im.spec
+                        };
                         imp_nodes.push(dep_node(label, &dep));
                     }
                     tgts.push(dep);
@@ -1371,6 +1384,7 @@ fn import_edges<'r>(
                             type_only: false,
                             external,
                             deferred: im.dynamic == DYN_DEFERRED,
+                            loc: None,
                         },
                     );
                 }
@@ -1413,6 +1427,7 @@ fn import_edges<'r>(
                         type_only: im.type_only,
                         external: false,
                         deferred: false,
+                        loc: None,
                     },
                 );
             }
@@ -1429,6 +1444,11 @@ fn import_edges<'r>(
                     if ext_seen.insert(dep.clone()) {
                         imp_nodes.push(dep_node(&dep, &dep));
                     }
+                    // A Rust `use` group binding carries its own line after a tab.
+                    let loc = im.up.iter().find_map(|u| {
+                        let (m, at) = u.split_once('\t')?;
+                        (make_id(&[m]) == dep).then(|| at.parse().ok().map(Loc))?
+                    });
                     push(
                         &mut parts,
                         &mut n,
@@ -1439,6 +1459,7 @@ fn import_edges<'r>(
                             type_only: im.type_only,
                             external: true,
                             deferred: false,
+                            loc,
                         },
                     );
                 }
@@ -1495,6 +1516,7 @@ fn import_edges<'r>(
                     type_only: false,
                     external: true,
                     deferred: false,
+                    loc: None,
                 },
             );
         }
@@ -1521,13 +1543,17 @@ fn js_ref_id(spec: &str) -> Option<String> {
     if spec.rsplit('/').next().is_none_or(str::is_empty) {
         return None;
     }
+    Some(make_id(&["ref", &js_pkg_root(spec)]))
+}
+
+/// The package a bare/scoped specifier names (`@a/b/c` -> `@a/b`, `lodash/fp` -> `lodash`).
+fn js_pkg_root(spec: &str) -> String {
     let mut segs = spec.split('/');
     let first = segs.next().unwrap_or_default();
-    let root = match (spec.starts_with('@'), segs.next()) {
+    match (spec.starts_with('@'), segs.next()) {
         (true, Some(second)) => format!("{first}/{second}"),
         _ => first.to_string(),
-    };
-    Some(make_id(&["ref", &root]))
+    }
 }
 
 /// D-181: the (node id, relation) pairs upstream 0.9.126 makes for an import that names no corpus
@@ -1547,7 +1573,7 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
     let named = |relation: Relation| {
         let mut out = Vec::new();
         for name in &im.up {
-            out.extend(one(relation, name));
+            out.extend(one(relation, name.split('\t').next().unwrap_or_default()));
         }
         out
     };
@@ -1597,9 +1623,11 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
         ),
         ".py" => py_external(im, corpus),
         ".rs" => one(Relation::IMPORTS_FROM, &im.spec),
-        _ if plain_js(&im.file) => js_ref_id(&im.spec)
+        // An empty `up`: a `require` outside a declarator, which upstream drops.
+        _ if plain_js(&im.file) && im.up.is_empty() => js_ref_id(&im.spec)
             .map(|id| vec![(id, Relation::IMPORTS_FROM)])
             .unwrap_or_default(),
+        _ if plain_js(&im.file) => Vec::new(),
         _ => return None,
     })
 }
@@ -1623,12 +1651,24 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
         return id(spec.trim_start_matches('.'), Relation::IMPORTS);
     }
     if !spec.starts_with('.') {
+        // `_resolve_python_namespace_dir`: the root, then each non-package ancestor of the importer.
         let dir = spec.replace('.', "/");
-        let prefix = format!("{dir}/");
-        if !corpus.contains(&format!("{prefix}__init__.py"))
-            && corpus.iter().any(|f| f.starts_with(&prefix))
-        {
-            return Vec::new();
+        let mut base = path::dir(&im.file);
+        let mut bases = vec![String::new()];
+        while base != "." && !base.is_empty() {
+            bases.push(format!("{base}/"));
+            base = path::dir(&base);
+        }
+        for b in bases {
+            if !b.is_empty() && corpus.contains(&format!("{b}__init__.py")) {
+                continue;
+            }
+            let prefix = format!("{b}{dir}/");
+            if !corpus.contains(&format!("{prefix}__init__.py"))
+                && corpus.iter().any(|f| f.starts_with(&prefix))
+            {
+                return Vec::new();
+            }
         }
         return id(spec, Relation::IMPORTS_FROM);
     }

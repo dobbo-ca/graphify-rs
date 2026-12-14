@@ -181,7 +181,7 @@ export function sub(n) { return import(`./${n}`); }
             "dyn.ts:dyn.ts dynamic_import c.ts:c.ts",
             "dyn.ts:dyn.ts dynamic_import d.ts:d.ts",
             "dyn.ts:dyn.ts dynamic_import h.ts:h.ts",
-            "dyn.ts:dyn.ts dynamic_import :ref_lodash",
+            "dyn.ts:dyn.ts dynamic_import :lodash",
             "dyn2.js:dyn2.js dynamic_import a.ts:a.ts",
             "dyn.ts:f() imports_from b.ts:b.ts deferred",
             "dyn.ts:twice() imports_from b.ts:b.ts deferred",
@@ -633,7 +633,7 @@ fn test_js_dynamic_import_external_behind_static() {
     check_edges(
         &got,
         &[
-            "a.ts:a.ts dynamic_import :ref_react",
+            "a.ts:a.ts dynamic_import :react",
             "a.ts:f() imports_from :ref_react deferred",
         ],
         &[],

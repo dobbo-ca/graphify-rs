@@ -1638,11 +1638,12 @@ fn rust_use_modules(arg: Node<'_>, src: &[u8]) -> Vec<String> {
     if grouped {
         let mut bindings = Vec::new();
         rust_use_bindings(arg, src, "", "", &mut bindings);
-        for b in bindings {
+        for (b, at) in bindings {
             let w = rust_use_path_written(&b).unwrap_or(b);
             let m = rust_use_module(&w);
             if !m.is_empty() {
-                out.push(m);
+                // The binding's own line rides after a tab (`rust.py:_rust_use_bindings`).
+                out.push(format!("{m}\t{at}"));
             }
         }
     }
@@ -1706,9 +1707,10 @@ fn rust_use_bindings(
     src: &[u8],
     prefix: &str,
     self_path: &str,
-    out: &mut Vec<String>,
+    out: &mut Vec<(String, u32)>,
 ) {
     let kind = n.kind();
+    let at = line(n).0;
     if kind == "use_list" {
         for i in 0..n.named_child_count() {
             if let Some(c) = n.named_child(i) {
@@ -1736,11 +1738,11 @@ fn rust_use_bindings(
     }
     let Some(node) = node else { return };
     if node.kind() == "self" && !self_path.is_empty() {
-        out.push(format!("{self_path}{alias}"));
+        out.push((format!("{self_path}{alias}"), at));
     } else if matches!(
         node.kind(),
         "use_wildcard" | "identifier" | "scoped_identifier" | "crate" | "self" | "super"
     ) {
-        out.push(format!("{prefix}{}{alias}", node_text(node, src)));
+        out.push((format!("{prefix}{}{alias}", node_text(node, src)), at));
     }
 }

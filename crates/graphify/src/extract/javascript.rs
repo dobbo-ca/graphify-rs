@@ -663,6 +663,12 @@ impl Js {
             if let Some(a) = one {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
                 self.js_require_names(n, src);
+                // D-181: upstream reads only `const x = require('m')` and `require('m').y`.
+                if !js_require_declared(n)
+                    && let Some(im) = self.b.res.imps.last_mut()
+                {
+                    im.up = vec![String::new()];
+                }
             }
         } else if f.kind() == "import" {
             if js_in_type_position(n) {
@@ -2709,6 +2715,20 @@ fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool, src: &[u8]) -> boo
     exported
         && d.child_by_field_name("name")
             .is_some_and(|nm| nm.kind() == "identifier")
+}
+
+/// Whether the `require` call `n` is the value of a declarator, or the object of a member chain
+/// that is (upstream `_find_require_call`).
+fn js_require_declared(n: Node<'_>) -> bool {
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "member_expression" if p.child_by_field_name("object") == Some(cur) => cur = p,
+            "variable_declarator" => return p.child_by_field_name("value") == Some(cur),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether `v` is `require('lit')`, the call `js_call_import` records as an import.
