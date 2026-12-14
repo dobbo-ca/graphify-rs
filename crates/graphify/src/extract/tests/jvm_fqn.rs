@@ -125,18 +125,12 @@ fn jvm_import_picks_the_named_package() {
     assert_eq!(user.3, Confidence::EXTRACTED);
 }
 
-// An import outside the corpus keeps its stub.
+// An import outside the corpus keeps its stub, named by its last segment (D-181).
 #[test]
 fn jvm_external_import_keeps_stub() {
     let got = edges(&[(
         "c/User.java",
         "package c;\nimport java.util.List;\nclass User { }\n",
     )]);
-    has(
-        &got,
-        "User.java",
-        "imports",
-        "java.util.List",
-        Confidence::EXTRACTED,
-    );
+    has(&got, "User.java", "imports", "list", Confidence::EXTRACTED);
 }

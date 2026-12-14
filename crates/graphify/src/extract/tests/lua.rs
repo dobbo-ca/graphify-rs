@@ -131,7 +131,7 @@ fn has_edge(ext: &Extraction, src: &str, relation: &str, tgt: &str) -> bool {
 }
 
 /// Every `import` of `init.lua` in `srcs` is an `imports` edge to an external node of the module
-/// name; none is an `imports_from` edge.
+/// id (D-181: upstream labels the stub by `make_id` of the name, `config.lazy` is `config_lazy`); none is an `imports_from` edge.
 fn assert_external_imports(srcs: &[(&str, &str)], modules: &[&str]) {
     let ext = run(srcs);
     for m in modules {
@@ -159,7 +159,7 @@ fn test_lua_bare_require_emits_import_edge() {
             ("init.lua", "require(\"config.lazy\")\n"),
             ("config.lazy.lua", "-- lazy\n"),
         ],
-        &["config.lazy"],
+        &["config_lazy"],
     );
 }
 
@@ -172,7 +172,7 @@ fn test_lua_assigned_require_still_emits_import_edge() {
             ("init.lua", "local ok = require(\"config.lazy\")\n"),
             ("config.lazy.lua", "-- lazy\n"),
         ],
-        &["config.lazy"],
+        &["config_lazy"],
     );
 }
 
@@ -189,7 +189,7 @@ fn test_lua_multiple_bare_requires_each_emit_an_import_edge() {
             ("config.options.lua", "-- options\n"),
             ("config.keymaps.lua", "-- keymaps\n"),
         ],
-        &["config.options", "config.keymaps"],
+        &["config_options", "config_keymaps"],
     );
 }
 
@@ -201,7 +201,7 @@ fn test_lua_bare_require_resolves_lua_directory_layout() {
         ("init.lua", "require(\"config.lazy\")\n"),
         ("lua/config/lazy.lua", "-- lazy\n"),
     ];
-    assert_external_imports(&srcs, &["config.lazy"]);
+    assert_external_imports(&srcs, &["config_lazy"]);
     assert!(
         !has_edge(&run(&srcs), "init.lua", "imports", "lazy.lua"),
         "the require must not bind to lua/config/lazy.lua"
@@ -217,7 +217,7 @@ fn test_lua_bare_require_without_parens_single_quotes() {
             ("init.lua", "require 'config.lazy'\n"),
             ("config.lazy.lua", "-- lazy\n"),
         ],
-        &["config.lazy"],
+        &["config_lazy"],
     );
 }
 
@@ -243,7 +243,7 @@ fn test_lua_bare_require_without_parens_double_quotes() {
             ("init.lua", "require \"config.lazy\"\n"),
             ("config.lazy.lua", "-- lazy\n"),
         ],
-        &["config.lazy"],
+        &["config_lazy"],
     );
 }
 

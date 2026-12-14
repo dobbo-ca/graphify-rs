@@ -107,10 +107,20 @@ fn test_namespace_module_under_two_src_roots_stays_unresolved() {
     );
 }
 
+/// An `imports_from` edge into a corpus file (D-181: an unbound import is an edge to a stub with
+/// no source file, which names no file).
 fn imports_from(ext: &Extraction, target: &str) -> bool {
-    ext.edges
+    ext.edges.iter().any(|e| {
+        e.relation == Relation::IMPORTS_FROM
+            && e.target.contains(target)
+            && in_corpus(ext, &e.target)
+    })
+}
+
+fn in_corpus(ext: &Extraction, id: &str) -> bool {
+    ext.nodes
         .iter()
-        .any(|e| e.relation == Relation::IMPORTS_FROM && e.target.contains(target))
+        .any(|n| n.id == id && !n.source_file.is_empty())
 }
 
 #[test]
@@ -151,7 +161,8 @@ fn test_regular_package_copy_makes_namespace_module_ambiguous() {
             .iter()
             .any(|e| e.relation == Relation::IMPORTS_FROM
                 && e.source.contains("presto")
-                && e.target.contains("sql")),
+                && e.target.contains("sql")
+                && in_corpus(&ext, &e.target)),
         "{:?}",
         ext.edges
     );

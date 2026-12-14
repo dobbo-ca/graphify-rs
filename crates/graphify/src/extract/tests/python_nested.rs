@@ -285,11 +285,8 @@ fn test_python_imported_symbol_edges() {
         "main.py -imports-> func_a()",
         "main.py -imports-> func_b()",
         "main.py -imports-> in_mod()",
-        // an import of the file itself stays the external it was
-        "main.py -imports-> main",
         "main.py -imports-> reexp()",
         "main.py -imports-> renamed_src()",
-        "main.py -imports-> typing",
         "pkg/__init__.py -imports-> reexp()",
         "pkg/__init__.py -imports-> renamed_src()",
         "pkg/plain.py -imports-> func_b()",
@@ -297,11 +294,15 @@ fn test_python_imported_symbol_edges() {
     assert_eq!(got, want, "imports:\n got {got:?}\nwant {want:?}");
     // The module edges stay as they are: none for the import inside lazy.
     let got = py_edges(srcs, &[Relation::IMPORTS_FROM]);
+    // D-181: an external from-import is an `imports_from` edge to its stub, and `from main import`
+    // in `main.py` too (it stays the external it was).
     let want = [
+        "main.py -imports_from-> main",
         "main.py -imports_from-> pkg/__init__.py",
         "main.py -imports_from-> pkg/core.py",
         "main.py -imports_from-> pkg/mod.py",
         "main.py -imports_from-> pkg/plain.py",
+        "main.py -imports_from-> typing",
         "pkg/__init__.py -imports_from-> pkg/core.py",
         "pkg/plain.py -imports_from-> pkg/core.py",
     ];

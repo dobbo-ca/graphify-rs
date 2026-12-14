@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use arborist::Node;
 use arborist_grammars::lua;
+use gostd::unicode::is_space;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
 use super::extract::{Def, Result};
@@ -160,6 +161,46 @@ fn lua_assign(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     lua_ensure_type(b, &name, line(n));
 }
 
+/// D-181 (upstream `engine.py:9828` and `extract.py:1876-1891` at 0.9.126): the module name
+/// upstream mints for a `require` where it differs from the call's own string. Upstream's
+/// walker does not enter a function declaration, so a `require` in one makes no edge (empty
+/// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
+/// declaration, which takes the first `require` of it. `None`: the call's own string.
+fn lua_upstream(b: &Builder, c: Node<'_>, caller_id: &str, src: &[u8]) -> Option<String> {
+    if caller_id != b.file_id {
+        return Some(String::new());
+    }
+    let mut p = c.parent();
+    while let Some(n) = p {
+        if n.kind() == "variable_declaration" {
+            return Some(lua_first_require(&node_text(n, src)).unwrap_or_default());
+        }
+        p = n.parent();
+    }
+    None
+}
+
+/// Upstream's `require\s*[\('"]\s*['"]?([^'")\s]+)`: the first module name it finds in `text`.
+fn lua_first_require(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(i) = rest.find("require") {
+        rest = &rest[i + "require".len()..];
+        let t = rest.trim_start_matches(is_space);
+        let Some(t) = t.strip_prefix(['(', '\'', '"']) else {
+            continue;
+        };
+        let t = t.trim_start_matches(is_space);
+        let t = t.strip_prefix(['\'', '"']).unwrap_or(t);
+        let end = t
+            .find(|ch: char| ch == '\'' || ch == '"' || ch == ')' || is_space(ch))
+            .unwrap_or(t.len());
+        if end > 0 {
+            return Some(t[..end].to_string());
+        }
+    }
+    None
+}
+
 /// Go `luaSimpleName`: the bare identifier name of a variable / identifier node, unwrapping the
 /// `variable` wrapper (Go's recursion, as a loop). Non-identifier targets return "".
 fn lua_simple_name(mut n: Option<Node<'_>>, src: &[u8]) -> String {
@@ -205,6 +246,11 @@ fn lua_call(b: &mut Builder, c: Node<'_>, caller_id: &str, src: &[u8]) {
         let spec = lua_require_spec(c, src);
         if !spec.is_empty() {
             b.imp(&spec, line(c));
+            if let Some(up) = lua_upstream(b, c, caller_id, src)
+                && let Some(imp) = b.res.imps.last_mut()
+            {
+                imp.up = vec![up];
+            }
         }
         return;
     }

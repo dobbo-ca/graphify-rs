@@ -494,6 +494,11 @@ impl Js {
             "import_statement" => {
                 if let Some(s) = n.child_by_field_name("source") {
                     self.js_imp(n, &unquote(&node_text(s, src)), src, false);
+                } else if let Some(s) = child_by_kind(n, "import_require_clause")
+                    .and_then(|c| child_by_kind(c, "string"))
+                {
+                    // D-181: TS `import x = require("m")` (upstream `extract.py:1163-1176`).
+                    self.js_imp(n, &unquote(&node_text(s, src)), src, false);
                 }
             }
             "function_declaration" | "generator_function_declaration" => self.js_func(n, src),

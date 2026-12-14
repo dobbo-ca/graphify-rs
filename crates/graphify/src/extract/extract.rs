@@ -143,6 +143,12 @@ pub struct Imp {
     /// Rust only: the names a `use` binds that `names` leaves out, a `self` item of a list and an
     /// `as` alias (D-125).
     pub binds: Vec<String>,
+    /// Python only: a `from m import ...` statement (upstream `imports_from`, not `imports`).
+    pub from_import: bool,
+    /// The module names upstream 0.9.126 mints an edge to for this import (D-181), where `spec`
+    /// is not enough to derive them (Rust `use`, C# `using`, Lua `require`). A single empty
+    /// name means upstream makes no edge. Empty: derive from `spec`.
+    pub up: Vec<String>,
 }
 
 /// Go's struct encoding of `Imp` (`Dyn` as a number, omitempty).
@@ -165,6 +171,14 @@ impl Marshal for Imp {
         )?;
         write_field(e, &mut first, "Names", &self.names, false)?;
         write_field(e, &mut first, "Binds", &self.binds, self.binds.is_empty())?;
+        write_field(
+            e,
+            &mut first,
+            "FromImport",
+            &self.from_import,
+            !self.from_import,
+        )?;
+        write_field(e, &mut first, "Up", &self.up, self.up.is_empty())?;
         e.write_raw(b"}");
         Ok(())
     }
@@ -175,8 +189,19 @@ impl Unmarshal for Imp {
     const GO_TYPE: &'static str = "extract.Imp";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> std::result::Result<(), JsonError> {
-        const KEYS: [&str; 10] = [
-            "FileID", "File", "Spec", "Loc", "TypeOnly", "Rel", "Export", "Dyn", "Names", "Binds",
+        const KEYS: [&str; 12] = [
+            "FileID",
+            "File",
+            "Spec",
+            "Loc",
+            "TypeOnly",
+            "Rel",
+            "Export",
+            "Dyn",
+            "Names",
+            "Binds",
+            "FromImport",
+            "Up",
         ];
         d.read_struct(&KEYS, |d, key| match key {
             "FileID" => d.value(&mut self.file_id),
@@ -193,6 +218,8 @@ impl Unmarshal for Imp {
                 Ok(())
             }
             "Binds" => d.value(&mut self.binds),
+            "FromImport" => d.value(&mut self.from_import),
+            "Up" => d.value(&mut self.up),
             _ => d.value(&mut self.names),
         })
     }

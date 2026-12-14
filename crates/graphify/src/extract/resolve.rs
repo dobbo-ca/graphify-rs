@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use gostd::path;
 use gostd::regexp::Regexp;
-use gostd::strings::{equal_fold, to_lower};
+use gostd::strings::{equal_fold, to_lower, trim_space};
 
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
@@ -415,7 +415,7 @@ pub fn resolve_parts(
         }
         targets.push(per);
     }
-    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit);
+    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus);
     drop(targets);
 
     let md_edges = resolve_markdown(results, files, &corpus, &quals, &global, &value, &owner);
@@ -1258,6 +1258,7 @@ fn import_edges<'r>(
     results: &'r [Result],
     targets: &[Vec<Vec<String>>],
     jvm_hit: &HashSet<Key2>,
+    corpus: &Corpus,
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
     fn push<'r>(parts: &mut Vec<Vec<ImpRec<'r>>>, n: &mut usize, e: ImpRec<'r>) {
         if (*n).is_multiple_of(IMP_PART) {
@@ -1276,6 +1277,7 @@ fn import_edges<'r>(
     let mut tgt_num: HashMap<String, u32> = HashMap::new();
     let mut tgt_ids: HashMap<&str, (String, u32)> = HashMap::new();
     let mut dyn_seen: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut up_seen: HashSet<(String, String, Relation)> = HashSet::new();
     let mut n = 0usize;
     // D-107: the ids of the corpus files, which an absolute bash `source` never takes.
     let file_ids: HashSet<String> = results.iter().map(|r| make_id(&[&r.file])).collect();
@@ -1325,12 +1327,18 @@ fn import_edges<'r>(
                 let mut tgts: Vec<String> = targets.iter().map(|t| make_id(&[t])).collect();
                 let external = tgts.is_empty();
                 if external {
-                    let dep = make_id(&[&im.spec]);
+                    // D-181: an external JS/TS specifier is `ref_<package>`, as upstream.
+                    let dep = if plain_js(&im.file) {
+                        js_ref_id(&im.spec).unwrap_or_default()
+                    } else {
+                        make_id(&[&im.spec])
+                    };
                     if dep.is_empty() {
                         continue;
                     }
                     if ext_seen.insert(dep.clone()) {
-                        imp_nodes.push(dep_node(&im.spec, &dep));
+                        let label = if plain_js(&im.file) { &dep } else { &im.spec };
+                        imp_nodes.push(dep_node(label, &dep));
                     }
                     tgts.push(dep);
                 }
@@ -1408,6 +1416,34 @@ fn import_edges<'r>(
                     },
                 );
             }
+            // D-181: an import outside the corpus is the node upstream names it, by the rule of
+            // its language (`upstream_imports`).
+            if targets.is_empty()
+                && !jvm_hit.contains(&k2(&im.file, &im.spec))
+                && let Some(ups) = upstream_imports(im, corpus)
+            {
+                for (dep, relation) in ups {
+                    if !up_seen.insert((im.file_id.clone(), dep.clone(), relation)) {
+                        continue;
+                    }
+                    if ext_seen.insert(dep.clone()) {
+                        imp_nodes.push(dep_node(&dep, &dep));
+                    }
+                    push(
+                        &mut parts,
+                        &mut n,
+                        ImpRec {
+                            imp: im,
+                            tgt: dep,
+                            rel: relation,
+                            type_only: im.type_only,
+                            external: true,
+                            deferred: false,
+                        },
+                    );
+                }
+                continue;
+            }
             // D-175: a Go import outside the corpus is the sink `go_pkg_<path>`, labelled by its
             // id and reached by `imports_from` (upstream go.py:854-868); Go made a concept node
             // labelled with the path and the relation `imports`.
@@ -1464,6 +1500,163 @@ fn import_edges<'r>(
         }
     }
     (imp_nodes, parts)
+}
+
+/// A JS or TS source file; a Vue, Svelte or Astro component has its own stubs upstream
+/// (`extract.py:2855-2955`) and keeps the rule it had.
+fn plain_js(file: &str) -> bool {
+    matches!(
+        to_lower(path::ext(file)).as_str(),
+        ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts"
+    )
+}
+
+/// D-181: `ref_<package>` of an external JS/TS specifier, or `ref_<specifier>` for a relative one
+/// (upstream `resolution.py:982-1033`, `extract.py:1186-1194`); `None` for `pkg/`, which has no
+/// module name.
+fn js_ref_id(spec: &str) -> Option<String> {
+    if spec.starts_with('.') {
+        return Some(make_id(&["ref", spec]));
+    }
+    if spec.rsplit('/').next().is_none_or(str::is_empty) {
+        return None;
+    }
+    let mut segs = spec.split('/');
+    let first = segs.next().unwrap_or_default();
+    let root = match (spec.starts_with('@'), segs.next()) {
+        (true, Some(second)) => format!("{first}/{second}"),
+        _ => first.to_string(),
+    };
+    Some(make_id(&["ref", &root]))
+}
+
+/// D-181: the (node id, relation) pairs upstream 0.9.126 makes for an import that names no corpus
+/// file. The id is `make_id` of the module name its language's `_import_*` reads; the node is a
+/// leaf stub labelled by its id (`build.py:353-377`). `None`: the language keeps the rule it had.
+fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>> {
+    let one = |relation: Relation, name: &str| {
+        let id = make_id(&[name]);
+        if id.is_empty() {
+            Vec::new()
+        } else {
+            vec![(id, relation)]
+        }
+    };
+    let ext = to_lower(path::ext(&im.file));
+    // An extractor that read the modules itself (Rust `use`, C# `using`, Lua `require`).
+    let named = |relation: Relation| {
+        let mut out = Vec::new();
+        for name in &im.up {
+            out.extend(one(relation, name));
+        }
+        out
+    };
+    let relation = match ext.as_str() {
+        ".rs" => Relation::IMPORTS_FROM,
+        _ => Relation::IMPORTS,
+    };
+    if !im.up.is_empty() && matches!(ext.as_str(), ".rs" | ".cs" | ".lua") {
+        return Some(named(relation));
+    }
+    Some(match ext.as_str() {
+        // `extract.py:1280-1316`: the last segment of the path.
+        ".java" => one(
+            Relation::IMPORTS,
+            im.spec.rsplit('.').next().unwrap_or_default(),
+        ),
+        // `extract.py:1408-1463`: the last segment, none for a wildcard (not recorded).
+        ".kt" | ".kts" => one(
+            Relation::IMPORTS,
+            trim_space(im.spec.rsplit('.').next().unwrap_or_default()),
+        ),
+        // `extract.py:1466-1483`: the first identifier of the declaration, so `scala.a.B` is `scala`.
+        ".scala" | ".sc" => {
+            let first = im
+                .spec
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_matches(['{', '}', ' ']);
+            if first == "_" {
+                Vec::new()
+            } else {
+                one(Relation::IMPORTS, first)
+            }
+        }
+        ".cs" | ".lua" => one(Relation::IMPORTS, &im.spec),
+        // `zig.py:62-82`: the file name of the path, up to its first dot.
+        ".zig" => one(
+            Relation::IMPORTS_FROM,
+            im.spec
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .split('.')
+                .next()
+                .unwrap_or_default(),
+        ),
+        ".py" => py_external(im, corpus),
+        ".rs" => one(Relation::IMPORTS_FROM, &im.spec),
+        _ if plain_js(&im.file) => js_ref_id(&im.spec)
+            .map(|id| vec![(id, Relation::IMPORTS_FROM)])
+            .unwrap_or_default(),
+        _ => return None,
+    })
+}
+
+/// D-181 (upstream `extract.py:974-1143`): an external Python import is `imports` of the dotted
+/// module for `import m`, and `imports_from` for `from m import ...`. A relative `from` that
+/// names no file is the module path under the scan root (`_missing_relative_module_name`, or
+/// `ref:<spec>` above it); an absolute one naming a directory with no `__init__.py` makes no
+/// edge (a namespace package, upstream's marker).
+fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
+    let spec = im.spec.as_str();
+    let id = |name: &str, relation| {
+        let id = make_id(&[name]);
+        if id.is_empty() {
+            Vec::new()
+        } else {
+            vec![(id, relation)]
+        }
+    };
+    if !im.from_import {
+        return id(spec.trim_start_matches('.'), Relation::IMPORTS);
+    }
+    if !spec.starts_with('.') {
+        let dir = spec.replace('.', "/");
+        let prefix = format!("{dir}/");
+        if !corpus.contains(&format!("{prefix}__init__.py"))
+            && corpus.iter().any(|f| f.starts_with(&prefix))
+        {
+            return Vec::new();
+        }
+        return id(spec, Relation::IMPORTS_FROM);
+    }
+    let module = spec.trim_start_matches('.');
+    let dots = spec.len() - module.len();
+    let dir = path::dir(&im.file);
+    let mut segs: Vec<&str> = if dir == "." {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    let mut above = false;
+    for _ in 1..dots {
+        above |= segs.pop().is_none();
+    }
+    let name = if above {
+        String::new()
+    } else {
+        segs.extend(module.split('.').filter(|m| !m.is_empty()));
+        if segs.last() == Some(&"__init__") {
+            segs.pop();
+        }
+        segs.join(".")
+    };
+    if name.is_empty() {
+        return id(&format!("ref:{spec}"), Relation::IMPORTS_FROM);
+    }
+    id(&name, Relation::IMPORTS_FROM)
 }
 
 /// Where the type of a Go field call must be declared.

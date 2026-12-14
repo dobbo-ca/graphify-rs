@@ -42,7 +42,7 @@ fn test_extract_scala() {
         "MathUtils.double()",
         "Server",
         "Server.start()",
-        "scala.collection.mutable.Map", // external import dependency node
+        "scala", // external import dependency node: upstream names it by the first identifier (D-181)
     ] {
         assert!(labels.contains(want), "missing node label {want:?}");
     }
@@ -76,8 +76,8 @@ fn test_extract_scala() {
     );
     // Import recorded as an external dependency edge from the file node.
     assert!(
-        has("server.scala", "imports", "scala.collection.mutable.Map"),
-        "expected server.scala --imports--> scala.collection.mutable.Map"
+        has("server.scala", "imports", "scala"),
+        "expected server.scala --imports--> scala"
     );
 }
 

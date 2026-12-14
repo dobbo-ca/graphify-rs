@@ -178,11 +178,11 @@ fn test_resolve_at_slash_alias_import() {
     }
     assert!(found, "expected app/page.tsx --imports_from--> lib/x.ts");
 
-    // A genuinely bare specifier still becomes an external node.
+    // A genuinely bare specifier still becomes an external node, `ref_<package>` (D-181).
     let bare = ext
         .nodes
         .iter()
-        .any(|n| n.label == "react" && n.file_type == "concept");
+        .any(|n| n.label == "ref_react" && n.file_type == "concept");
     assert!(bare, "expected external concept node for react");
 }
 

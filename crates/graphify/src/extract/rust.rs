@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
+use gostd::strings::trim_space;
 
 use super::builder::{
-    Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
+    Builder, bind_type, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds,
 };
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
@@ -833,6 +834,10 @@ impl Ex<'_> {
                         if !name.is_empty() {
                             // `mod x;` loads x.rs, so the file depends on it.
                             self.b.imp(&format!("self::{name}"), line(c));
+                            // D-181: upstream makes no import edge for `mod x;`.
+                            if let Some(imp) = self.b.res.imps.last_mut() {
+                                imp.up = vec![String::new()];
+                            }
                         }
                     }
                 }
@@ -1344,6 +1349,18 @@ impl Ex<'_> {
     /// (`use a::{b, c}`) and aliased uses record the leading path; the names bound under it are
     /// kept too, since `use crate::a` names a module.
     fn rust_use(&mut self, n: Node<'_>) {
+        let before = self.b.res.imps.len();
+        self.rust_use_imp(n);
+        // D-181: the modules upstream makes an `imports_from` edge to.
+        if self.b.res.imps.len() > before
+            && let Some(arg) = n.child_by_field_name("argument")
+            && let Some(imp) = self.b.res.imps.last_mut()
+        {
+            imp.up = rust_use_modules(arg, self.src);
+        }
+    }
+
+    fn rust_use_imp(&mut self, n: Node<'_>) {
         let src = self.src;
         let Some(arg) = n.child_by_field_name("argument") else {
             return;
@@ -1600,3 +1617,130 @@ fn macro_args_are_exprs(name: &str) -> bool {
 #[cfg(test)]
 #[path = "tests/rust.rs"]
 mod rust_tests;
+
+/// D-181 (upstream `extractors/rust.py:219-266, 1008-1035` at 0.9.126): the module names a `use`
+/// makes an `imports_from` edge to: the last path segment of its argument (with an `as` alias
+/// kept), or for a group that of each of its bindings.
+fn rust_use_modules(arg: Node<'_>, src: &[u8]) -> Vec<String> {
+    let grouped = matches!(arg.kind(), "use_list" | "scoped_use_list");
+    let raw = node_text(arg, src);
+    let first = if grouped {
+        raw.to_string()
+    } else {
+        rust_use_path_written(&raw).unwrap_or_else(|| raw.to_string())
+    };
+    let mut out = Vec::new();
+    // A group's own edge is dropped by upstream (`extract.py:15041`); its bindings stay.
+    let m = rust_use_module(&first);
+    if !grouped && !m.is_empty() {
+        out.push(m);
+    }
+    if grouped {
+        let mut bindings = Vec::new();
+        rust_use_bindings(arg, src, "", "", &mut bindings);
+        for b in bindings {
+            let w = rust_use_path_written(&b).unwrap_or(b);
+            let m = rust_use_module(&w);
+            if !m.is_empty() {
+                out.push(m);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Upstream `_rust_use_module`.
+fn rust_use_module(argument: &str) -> String {
+    let clean = argument.split('{').next().unwrap_or_default();
+    let clean = clean
+        .trim_end_matches(':')
+        .trim_end_matches('*')
+        .trim_end_matches(':');
+    trim_space(clean.rsplit("::").next().unwrap_or_default()).to_string()
+}
+
+/// Upstream `_rust_use_path_info(...)["written"]`: the text without comments, trimmed; `None`
+/// when it holds no path segment.
+fn rust_use_path_written(written: &str) -> Option<String> {
+    let mut clean = String::new();
+    let mut rest = written;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("/*")
+            && let Some(end) = r.find("*/")
+        {
+            clean.push(' ');
+            rest = &r[end + 2..];
+        } else if rest.starts_with("//") {
+            clean.push(' ');
+            rest = rest.find('\n').map_or("", |i| &rest[i..]);
+        } else {
+            let ch = rest.chars().next()?;
+            clean.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    let clean = trim_space(&clean);
+    let path = trim_space(clean.split(" as ").next().unwrap_or_default());
+    let mut segments: Vec<&str> = path
+        .trim_start_matches(':')
+        .split("::")
+        .map(trim_space)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if segments.last() == Some(&"*") {
+        segments.pop();
+    }
+    if path.is_empty() || segments.is_empty() {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Upstream `_rust_use_bindings`: each binding of a `use` tree as the argument of the plain `use`
+/// that binds the same name; paths keep their text as written.
+fn rust_use_bindings(
+    n: Node<'_>,
+    src: &[u8],
+    prefix: &str,
+    self_path: &str,
+    out: &mut Vec<String>,
+) {
+    let kind = n.kind();
+    if kind == "use_list" {
+        for i in 0..n.named_child_count() {
+            if let Some(c) = n.named_child(i) {
+                rust_use_bindings(c, src, prefix, self_path, out);
+            }
+        }
+        return;
+    }
+    if kind == "scoped_use_list" {
+        let (path, group) = (n.child_by_field_name("path"), n.child_by_field_name("list"));
+        if let Some(group) = group {
+            let between = &src[n.start_byte() as usize..group.start_byte() as usize];
+            let lead = format!("{prefix}{}", go_text(between));
+            let owner = path.map_or_else(String::new, |p| format!("{prefix}{}", node_text(p, src)));
+            rust_use_bindings(group, src, &lead, &owner, out);
+        }
+        return;
+    }
+    let (mut node, mut alias) = (Some(n), String::new());
+    if kind == "use_as_clause" {
+        node = n.child_by_field_name("path");
+        if let Some(p) = node {
+            alias = go_text(&src[p.end_byte() as usize..n.end_byte() as usize]).into_owned();
+        }
+    }
+    let Some(node) = node else { return };
+    if node.kind() == "self" && !self_path.is_empty() {
+        out.push(format!("{self_path}{alias}"));
+    } else if matches!(
+        node.kind(),
+        "use_wildcard" | "identifier" | "scoped_identifier" | "crate" | "self" | "super"
+    ) {
+        out.push(format!("{prefix}{}{alias}", node_text(node, src)));
+    }
+}
