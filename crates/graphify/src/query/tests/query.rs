@@ -328,3 +328,17 @@ fn test_resolve_prefers_exact_case() {
     // no exact case among Run()/run()/.Run(): a tie
     assert!(lookup("RUN()").is_err());
 }
+
+#[test]
+fn explain_basename_finds_both_qualified_file_nodes() {
+    // D-179: colliding basenames carry `a/models.py` labels; `models.py` is still ambiguous
+    // between the two file nodes, not "no node matching".
+    let g = load_str(
+        r#"{"directed":false,"multigraph":false,"graph":{},"nodes":[
+        {"id":"fa","label":"a/models.py","file_type":"code","source_file":"a/models.py","source_location":"L1"},
+        {"id":"fb","label":"b/models.py","file_type":"code","source_file":"b/models.py","source_location":"L1"}],
+        "links":[]}"#,
+    );
+    let err = explain(&g, "models.py").expect_err("two files share the basename");
+    assert!(matches!(err, Error::Ambiguous(_)), "err = {err:?}");
+}

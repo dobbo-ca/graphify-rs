@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use gostd::{filepath, strings};
+use gostd::strings;
 
 use crate::model::{Graph, Node, Relation};
 
@@ -438,7 +438,7 @@ pub(super) fn is_file_node(g: &Graph, id: &str) -> bool {
     if n.label.is_empty() {
         return false;
     }
-    if !n.source_file.is_empty() && n.label == filepath::base(&n.source_file) {
+    if !n.source_file.is_empty() && crate::graph::is_file_node_label(&n.label, &n.source_file) {
         return true;
     }
     if n.label.starts_with('.') && n.label.ends_with("()") {

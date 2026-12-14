@@ -571,3 +571,13 @@ fn test_the_percentile_suppresses_the_hub() {
     );
     assert!(gods.iter().all(|g| g.degree < 40), "gods = {gods:?}");
 }
+
+#[test]
+fn qualified_file_label_is_a_file_node() {
+    // D-179: a colliding basename gives the file node a `dir/name` label.
+    let mut g = Graph::new();
+    g.add_node(node("f", "a/models.py", "a/models.py"));
+    g.add_node(node("s", "a/other.py", "b/other.py"));
+    assert!(is_file_node(&g, "f"));
+    assert!(!is_file_node(&g, "s"));
+}
