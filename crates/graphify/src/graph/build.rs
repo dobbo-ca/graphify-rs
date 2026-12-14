@@ -70,9 +70,9 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
     g
 }
 
-/// Upstream `build._is_file_node_label` (0.9.126 `build.py:1031-1043`): the label is the bare
+/// Upstream `build._is_file_node_label` (0.9.126 `build.py:1030-1041`): the label is the bare
 /// basename of `source_file`, or a slash-delimited suffix of it.
-fn is_file_node_label(label: &str, source_file: &str) -> bool {
+pub(crate) fn is_file_node_label(label: &str, source_file: &str) -> bool {
     if label.is_empty() || source_file.is_empty() {
         return false;
     }
@@ -82,7 +82,7 @@ fn is_file_node_label(label: &str, source_file: &str) -> bool {
 }
 
 /// Upstream `_file_label_reassignments` / `_disambiguate_file_node_labels` (0.9.126
-/// `build.py:1093-1143`, run last in `build_from_json` `:2601`, #2032): file nodes whose
+/// `build.py:1092-1141`, run last in `build_from_json` `:2602`, #2032): file nodes whose
 /// basename is shared by two or more distinct source files take the shortest trailing path
 /// suffix no other file of that basename group shares. Labels only; ids never change.
 fn disambiguate_file_labels(g: &mut Graph) {

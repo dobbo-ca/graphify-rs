@@ -171,3 +171,35 @@ kind = "edge"
 relation = "contains"
 source_file = "worked/rsl-siege-manager/manifest.json"
 corpus = "upstream"
+
+# D-179: a file node whose basename another file shares takes a parent-folder label. In the gate corpora
+# only .md files collide (the other file groups are filtered out), so the label of those nodes changes.
+# Those corpora are out of the byte gate for it.
+
+[[rule]]
+id = "D-179"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-179"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "ggo"
+
+[[rule]]
+id = "D-179"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "gositter"
+
+[[rule]]
+id = "D-179"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "redis"

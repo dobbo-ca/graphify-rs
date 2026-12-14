@@ -455,6 +455,8 @@ enum Want {
     NoMatch,
     /// [`Error::Ambiguous`] with these candidates.
     Ambiguous(&'static [&'static str]),
+    /// The node with this id.
+    Resolves(&'static str),
 }
 
 /// Runs `g.resolve(q)` and checks it against `want`.
@@ -462,6 +464,7 @@ fn assert_resolves(name: &str, g: &Graph, q: &str, want: &Want) {
     let got = g.resolve(q);
     match (&got, want) {
         (Ok(None), Want::NoMatch) => {}
+        (Ok(Some(n)), Want::Resolves(id)) if n.id == *id => {}
         (Err(Error::Ambiguous(e)), Want::Ambiguous(c)) if e.candidates == *c && e.more == 0 => {}
         _ => panic!("{name}: resolve({q:?}) = {got:?}"),
     }
@@ -504,19 +507,18 @@ const DOCSTRING: (&str, &str, &str) = (
 /// file node to be the lone non-heading node on L1 when its label is not the bare basename).
 #[test]
 fn upstream_test_affected_path_file_node() {
-    // pins Go v0.12.0 (no match: two non-heading nodes on L1 and no label "hooks.py");
-    // upstream 0.9.107 resolves the file node app_alpha_hooks -> P3 (B52)
+    // D-179: the file node's qualified label counts as a file label, so it resolves as upstream does
     assert_resolves(
         "test_shared_basename_with_module_docstring_on_l1_resolves_file_node",
         &shared_basename(DOCSTRING),
         "app/alpha/hooks.py",
-        &Want::NoMatch,
+        &Want::Resolves("app_alpha_hooks"),
     );
     assert_resolves(
         "test_shared_basename_with_one_line_definition_on_l1_resolves_file_node",
         &shared_basename(("app_alpha_hooks_check", "check()", "code")),
         "app/alpha/hooks.py",
-        &Want::NoMatch,
+        &Want::Resolves("app_alpha_hooks"),
     );
     // Upstream passes `root=tmp_path`; Go makes an absolute path relative to the working
     // directory, so the absolute path here is under the test process's cwd.
@@ -526,9 +528,9 @@ fn upstream_test_affected_path_file_node() {
         "test_shared_basename_resolves_from_absolute_path",
         &shared_basename(DOCSTRING),
         abs.to_str().expect("utf-8 cwd"),
-        &Want::NoMatch,
+        &Want::Resolves("app_alpha_hooks"),
     );
-    // Holds for Go: two file-shaped labels are not guessed between.
+    // Two file-shaped labels are not guessed between.
     let two = nx_graph(
         true,
         &[
@@ -541,7 +543,10 @@ fn upstream_test_affected_path_file_node() {
         "test_ambiguous_file_shaped_labels_still_refuse_to_guess",
         &two,
         "app/alpha/hooks.py",
-        &Want::NoMatch,
+        &Want::Ambiguous(&[
+            "alpha/hooks.py (app/alpha/hooks.py:1)",
+            "alpha/hooks.py (app/alpha/hooks.py:1)",
+        ]),
     );
 }
 

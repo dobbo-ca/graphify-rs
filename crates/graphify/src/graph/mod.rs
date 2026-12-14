@@ -3,6 +3,7 @@
 mod build;
 
 pub use build::{build, build_parts};
+pub(crate) use build::is_file_node_label;
 
 #[cfg(test)]
 mod tests;

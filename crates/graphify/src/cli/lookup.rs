@@ -440,7 +440,7 @@ fn path_matches(source_file: &str, want: &str) -> bool {
 }
 
 fn is_file_node(n: &Node) -> bool {
-    !n.source_file.is_empty() && n.label == base_name(&n.source_file)
+    crate::graph::is_file_node_label(&n.label, &n.source_file)
 }
 
 /// Every definition node `name` matches, in `file, line, label, id` order.

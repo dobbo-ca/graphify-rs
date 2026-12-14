@@ -297,7 +297,7 @@ impl Graph {
         };
         let lmem = to_lower(mem);
         let sym = |n: &&Node| {
-            !n.label.is_empty() && !equal_fold(&n.label, &gostd::path::base(&n.source_file))
+            !n.label.is_empty() && !is_file_label(n)
         };
         let tier1: Vec<&Node> = self
             .nodes
@@ -387,7 +387,7 @@ impl Graph {
             }
             if let Some(p) = self.node(&l.source)
                 && !p.label.is_empty()
-                && !equal_fold(&p.label, &gostd::path::base(&p.source_file))
+                && !is_file_label(p)
             {
                 m.entry(l.target.as_str()).or_insert(p);
             }
@@ -917,13 +917,20 @@ pub(super) fn ambiguous(s: &str, hits: &[&Node], total: usize) -> AmbiguousError
     e
 }
 
+/// A file node: the label is the basename (Go, any case) or the qualified form D-179 gives
+/// colliding basenames.
+fn is_file_label(n: &Node) -> bool {
+    equal_fold(&n.label, &gostd::path::base(&n.source_file))
+        || crate::graph::is_file_node_label(&n.label, &n.source_file)
+}
+
 /// Go `fileNodes`: the file-level node of nodes sharing a source file (labelled with the
 /// basename, non-heading preferred), else the lone non-heading node at L1.
 fn file_nodes<'g>(in_: &[&'g Node]) -> Vec<&'g Node> {
     let mut lab: Vec<&Node> = Vec::new();
     let mut top: Vec<&Node> = Vec::new();
     for &n in in_ {
-        if equal_fold(&n.label, &gostd::path::base(&n.source_file)) {
+        if is_file_label(n) {
             lab.push(n);
         }
         if n.file_type != "heading" && n.source_location == "L1" {
