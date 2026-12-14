@@ -414,26 +414,57 @@ impl<'t> Julia<'_, 't> {
             _ => None,
         };
         const PATH: [&str; 3] = ["identifier", "scoped_identifier", "import_path"];
-        for c in kids(n) {
-            let name = if PATH.contains(&c.kind()) {
-                // `import Base.:+`: the grammar leaves `.:+` as an ERROR node after `Base`;
-                // upstream parses the whole as one `scoped_identifier`.
-                let tail = &self.src[c.end_byte() as usize..];
-                if tail.starts_with(b".:") {
-                    let len = tail
-                        .iter()
-                        .position(|b| b.is_ascii_whitespace() || *b == b',')
-                        .unwrap_or(tail.len());
-                    Some(format!(
-                        "{}{}",
-                        self.text(c),
-                        std::str::from_utf8(&tail[..len]).unwrap_or_default()
-                    ))
+        // The grammar leaves a quoted operator (`.:+`, `.:(==)`) as ERROR nodes: after the path
+        // (or the statement), inside a `selected_import`'s path, or as `Base.:` before `(op)`.
+        let ks = kids(n);
+        let next = |x: Node<'t>| {
+            let sib = |x: Node<'t>| {
+                let k = kids(x.parent()?);
+                let i = k
+                    .iter()
+                    .position(|y| y.kind() == x.kind() && y.start_byte() == x.start_byte())?;
+                k.get(i + 1).copied()
+            };
+            sib(x).or_else(|| sib(n))
+        };
+        let span = |from: Node<'_>, to: Node<'_>| {
+            let r = from.start_byte() as usize..to.end_byte() as usize;
+            std::str::from_utf8(&self.src[r])
+                .unwrap_or_default()
+                .trim_end_matches([',', ' '])
+                .to_string()
+        };
+        for (i, &c) in ks.iter().enumerate() {
+            let op_err = next(c).filter(|e| e.kind() == "ERROR" && self.text(*e).starts_with(".:"));
+            let name = if c.kind() == "ERROR" && self.text(c).ends_with(".:") {
+                // `import Base.:(==)`: `Base.:` then `(`, the operator, `)`.
+                match ks.get(i + 3) {
+                    Some(close) if close.kind() == ")" && ks[i + 1].kind() == "(" => {
+                        Some(span(c, *close))
+                    }
+                    _ => None,
+                }
+            } else if PATH.contains(&c.kind()) {
+                if self.text(c).starts_with('.') {
+                    // A relative path takes no operator: upstream names nothing.
+                    if op_err.is_some() {
+                        None
+                    } else {
+                        mod_name(self, c)
+                    }
+                } else if let Some(e) = op_err {
+                    Some(span(c, e))
                 } else {
                     mod_name(self, c)
                 }
             } else if c.kind() == "selected_import" {
-                first_of(c, &PATH).and_then(|p| mod_name(self, p))
+                first_of(c, &PATH).and_then(|p| {
+                    // `import Base.:+, Base.:-`: the path swallows `Base.:+, Base.`.
+                    match first_of(p, &["ERROR"]) {
+                        Some(e) if p.kind() == "import_path" => Some(span(p, e)),
+                        _ => mod_name(self, p),
+                    }
+                })
             } else {
                 None
             };

@@ -275,6 +275,29 @@ fn test_julia_import_quoted_operator() {
     assert!(!labels.iter().any(|x| x == "Base"), "{labels:?}");
 }
 
+// julia.py:448-484 (D-186): only the first of `Base.:+, Base.:-` is named; the second is not.
+#[test]
+fn test_julia_import_quoted_operator_list() {
+    let (labels, _) = one("import Base.:+, Base.:-\n");
+    assert_eq!(labels, ["Base.:+", "t.jl"], "{labels:?}");
+    let (labels, _) = one("import Base.:+, Foo\n");
+    assert_eq!(labels, ["Base.:+", "Foo", "t.jl"], "{labels:?}");
+}
+
+// julia.py:448-484 (D-186): `import Base.:(==)` is labelled `Base.:(==)`.
+#[test]
+fn test_julia_import_parenthesised_operator() {
+    let (labels, _) = one("import Base.:(==)\n");
+    assert_eq!(labels, ["Base.:(==)", "t.jl"], "{labels:?}");
+}
+
+// julia.py:448-484 (D-186): a relative path takes no operator: no node.
+#[test]
+fn test_julia_relative_operator_import_makes_none() {
+    let (labels, _) = one("using ..Rel.:+\n");
+    assert_eq!(labels, ["t.jl"], "{labels:?}");
+}
+
 // julia.py:238-272: receiver, broadcast and pipe calls target `make_id(stem, name)`: the same
 // file only, never another file's function of that name.
 #[test]
