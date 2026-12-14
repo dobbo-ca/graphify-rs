@@ -501,14 +501,160 @@ pub(crate) fn base_type_name(text: &str) -> String {
     trim_space(text).to_string()
 }
 
-/// Go `rationaleLabel`: secrets redacted (D-108), then the first 80 runes, line breaks made
-/// spaces, trimmed.
+/// Upstream `_shorten_rationale_label` (0.9.126 `extract.py:1990-2007`, D-185): secrets redacted
+/// first, whitespace collapsed, then `textwrap.shorten(text, width=80, placeholder="…")`, with a
+/// plain 79-char cut plus `…` when that leaves nothing but the placeholder (first word over 80).
 pub(crate) fn rationale_label(text: &str) -> String {
+    const WIDTH: usize = 80;
     let text = crate::security::redact_secrets(text);
-    let text: String = text.chars().take(80).collect();
-    // Go: "\r\n", then "\r", then "\n", each made one space.
-    let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    trim_space(&text).to_string()
+    let flat = text
+        .split(py_space)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let label = textwrap_shorten(&flat, WIDTH);
+    if label.is_empty() || label == "…" {
+        let n = flat.chars().count();
+        return if n <= WIDTH {
+            flat
+        } else {
+            flat.chars().take(WIDTH - 1).collect::<String>() + "…"
+        };
+    }
+    label
+}
+
+/// Python `str.isspace` / `str.split()` separators.
+fn py_space(c: char) -> bool {
+    gostd::unicode::is_space(c) || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// Python `\w`.
+fn py_word(c: char) -> bool {
+    gostd::unicode::is_letter(c) || gostd::unicode::is_number(c) || c == '_'
+}
+
+/// `textwrap`'s `[^\d\W]`: `\w` minus decimal digits (Nd), so letters, `_` and non-decimal
+/// numbers such as `²` and `Ⅻ` count.
+fn py_letter(c: char) -> bool {
+    py_word(c) && !gostd::unicode::category("Nd").is_some_and(|nd| gostd::unicode::is(nd, c))
+}
+
+/// `textwrap.TextWrapper.wordsep_re` split of one space-free word (Python 3.15
+/// `textwrap.py` `_wordsep_re`): chunks end after a hyphen between letters
+/// (`well-known` -> `well-`, `known`) and around `--` runs.
+fn wordsep_chunks(w: &[char]) -> Vec<String> {
+    let wp = |c: char| py_word(c) || "!\"'&.,?".contains(c);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < w.len() {
+        // em-dash run between word characters: `(?<=wp) -{2,} (?=\w)`
+        if i > 0 && wp(w[i - 1]) && w[i] == '-' {
+            let mut e = i;
+            while e < w.len() && w[e] == '-' {
+                e += 1;
+            }
+            if e - i >= 2 && e < w.len() && py_word(w[e]) {
+                out.push(w[i..e].iter().collect());
+                i = e;
+                continue;
+            }
+        }
+        // lazy `nws+?` then the first alternative that holds
+        let mut e = i + 1;
+        loop {
+            if e >= w.len() {
+                break;
+            }
+            // hyphenated word: the hyphen at `e` is part of the chunk
+            if w[e] == '-' {
+                let lb = (e >= 2 && py_letter(w[e - 1]) && py_letter(w[e - 2]))
+                    || (e >= 3 && py_letter(w[e - 1]) && w[e - 2] == '-' && py_letter(w[e - 3]));
+                let la = e + 1 < w.len()
+                    && py_letter(w[e + 1])
+                    && ((e + 2 < w.len() && py_letter(w[e + 2]))
+                        || (e + 3 < w.len() && w[e + 2] == '-' && py_letter(w[e + 3])));
+                if lb && la {
+                    e += 1;
+                    break;
+                }
+            }
+            // em-dash after this chunk: `(?<=wp) (?=-{2,}\w)`
+            if wp(w[e - 1]) && w[e] == '-' {
+                let mut k = e;
+                while k < w.len() && w[k] == '-' {
+                    k += 1;
+                }
+                if k - e >= 2 && k < w.len() && py_word(w[k]) {
+                    break;
+                }
+            }
+            e += 1;
+        }
+        out.push(w[i..e.min(w.len())].iter().collect());
+        i = e.min(w.len());
+    }
+    out
+}
+
+/// `textwrap.shorten(flat, width, placeholder="…")` for already-collapsed text (single spaces):
+/// one line, whole chunks while they fit, then chunks dropped from the end until the placeholder
+/// fits after a non-space chunk (Python `_wrap_chunks` with `max_lines=1`).
+fn textwrap_shorten(flat: &str, width: usize) -> String {
+    let mut chunks: Vec<String> = Vec::new();
+    for (n, word) in flat.split(' ').enumerate() {
+        if n > 0 {
+            chunks.push(" ".to_string());
+        }
+        if !word.is_empty() {
+            chunks.extend(wordsep_chunks(&word.chars().collect::<Vec<_>>()));
+        }
+    }
+    let mut line: Vec<String> = Vec::new();
+    let mut cur = 0;
+    let mut k = 0;
+    while k < chunks.len() {
+        let l = chunks[k].chars().count();
+        if cur + l > width {
+            break;
+        }
+        line.push(chunks[k].clone());
+        cur += l;
+        k += 1;
+    }
+    if k < chunks.len() {
+        let chunk: Vec<char> = chunks[k].chars().collect();
+        if chunk.len() > width {
+            // `_handle_long_word`: break_long_words, breaking after a hyphen when one fits
+            let space_left = width - cur;
+            let mut end = space_left;
+            if chunk.len() > space_left
+                && let Some(h) = chunk[..space_left].iter().rposition(|&c| c == '-')
+                && h > 0
+                && chunk[..h].iter().any(|&c| c != '-')
+            {
+                end = h + 1;
+            }
+            line.push(chunk[..end].iter().collect());
+            cur = line.iter().map(|c| c.chars().count()).sum();
+            k = chunks.len() + 1; // chunks remain: the line was cut
+        }
+    }
+    if let Some(c) = line.pop_if(|c| c == " ") {
+        cur -= c.chars().count();
+    }
+    if !line.is_empty() && k == chunks.len() {
+        return line.concat();
+    }
+    while let Some(last) = line.last() {
+        if last != " " && cur < width {
+            line.push("…".to_string());
+            return line.concat();
+        }
+        cur -= last.chars().count();
+        line.pop();
+    }
+    "…".to_string()
 }
 
 /// Go `walk`: preorder over `n` and its descendants; `f` returns false to skip a node's
