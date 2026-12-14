@@ -32,7 +32,7 @@ pub(crate) fn extract_julia(rel: &str, src: &[u8]) -> Option<Result> {
         };
         let file_id = j.b.file_id.clone();
         j.walk(root, &file_id);
-        // `julia.py:312-326`: the calls of each definition, after the whole file is walked.
+        // `julia.py:491-501`: the calls of each definition, after the whole file is walked.
         for (id, n, short) in std::mem::take(&mut j.bodies) {
             if short {
                 j.calls(n, &id);
@@ -96,7 +96,7 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:101-111`: a type name, unwrapping a parametric head (`Box{T}`).
+    /// `julia.py:92-105`: a type name, unwrapping a parametric head (`Box{T}`).
     fn type_name(&self, n: Option<Node<'_>>) -> Option<String> {
         let n = n?;
         match n.kind() {
@@ -106,7 +106,7 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:113-136`: (name, supertype) of a `type_head`.
+    /// `julia.py:107-133`: (name, supertype) of a `type_head`.
     fn type_head_names(&self, head: Node<'_>) -> (Option<String>, Option<String>) {
         if let Some(bin) = first_of(head, &["binary_expression"]) {
             let ops: Vec<_> = kids(bin)
@@ -129,7 +129,7 @@ impl<'t> Julia<'_, 't> {
         (self.type_name(name), None)
     }
 
-    /// `julia.py:138-170`: the type parameters a head declares (`{T}`, `{T<:Number}`).
+    /// `julia.py:135-163`: the type parameters a head declares (`{T}`, `{T<:Number}`).
     fn type_head_params(&self, head: Node<'_>) -> Vec<String> {
         let mut pte = None;
         for c in kids(head) {
@@ -160,7 +160,7 @@ impl<'t> Julia<'_, 't> {
         out
     }
 
-    /// `julia.py:172-180`: the `call_expression` at or under `where`/`::T` wrappers.
+    /// `julia.py:165-173`: the `call_expression` at or under `where`/`::T` wrappers.
     fn unwrap_call(n: Option<Node<'t>>) -> Option<Node<'t>> {
         let mut n = n;
         while let Some(x) = n {
@@ -172,7 +172,7 @@ impl<'t> Julia<'_, 't> {
         n.filter(|x| x.kind() == "call_expression")
     }
 
-    /// `julia.py:182-198`: bare name of a functor receiver (`Box`, `Box{T}`, `Mod.Box`).
+    /// `julia.py:175-190`: bare name of a functor receiver (`Box`, `Box{T}`, `Mod.Box`).
     fn functor_type_name(&self, n: Option<Node<'_>>) -> Option<String> {
         let mut n = n;
         while let Some(x) = n {
@@ -186,7 +186,7 @@ impl<'t> Julia<'_, 't> {
         None
     }
 
-    /// `julia.py:200-235`: (bare name, label) of a method definition's callee: `foo`, `+`,
+    /// `julia.py:192-224`: (bare name, label) of a method definition's callee: `foo`, `+`,
     /// `Base.show` (label keeps the qualifier), `Base.:+`, and functors `(c::Circle)(x)`.
     fn def_name(&self, call: Option<Node<'_>>) -> Option<(String, String)> {
         let callee = call?.child(0)?;
@@ -213,7 +213,7 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:237-248`: (bare name, label) from a `signature` node.
+    /// `julia.py:226-236`: (bare name, label) from a `signature` node.
     fn signature_name(&self, sig: Node<'t>) -> Option<(String, String)> {
         for c in kids(sig) {
             if let Some(call) = Self::unwrap_call(Some(c)) {
@@ -223,7 +223,7 @@ impl<'t> Julia<'_, 't> {
         None
     }
 
-    /// `julia.py:90-109`: the node a type annotation or supertype names: a type of the corpus,
+    /// `julia.py:68-90`: the node a type annotation or supertype names: a type of the corpus,
     /// else a leaf stub (`ensure_named_node`).
     fn type_ref(&mut self, from: &str, name: &str, relation: &str, loc: Loc) {
         self.b.ref_(from, name, relation, false, loc);
@@ -232,7 +232,7 @@ impl<'t> Julia<'_, 't> {
     fn walk(&mut self, n: Node<'t>, scope: &str) {
         let loc = line(n);
         match n.kind() {
-            // `julia.py:333-346`. The file, not the enclosing module, defines it (quirk).
+            // `julia.py:277-288`. The file, not the enclosing module, defines it (quirk).
             "module_definition" => {
                 if let Some(name) = first_of(n, &["identifier"]) {
                     let name = self.text(name);
@@ -243,7 +243,7 @@ impl<'t> Julia<'_, 't> {
                     }
                 }
             }
-            // `julia.py:350-381`
+            // `julia.py:290-320`
             "struct_definition" => {
                 let Some(head) = first_of(n, &["type_head"]) else {
                     return;
@@ -278,7 +278,7 @@ impl<'t> Julia<'_, 't> {
                     }
                 }
             }
-            // `julia.py:384-404`
+            // `julia.py:321-339`
             "abstract_definition" => {
                 if let Some(head) = first_of(n, &["type_head"])
                     && let (Some(name), sup) = self.type_head_names(head)
@@ -290,7 +290,7 @@ impl<'t> Julia<'_, 't> {
                     }
                 }
             }
-            // `julia.py:407-420`
+            // `julia.py:341-354`
             "function_definition" => {
                 if let Some(sig) = first_of(n, &["signature"])
                     && let Some((name, label)) = self.signature_name(sig)
@@ -300,7 +300,7 @@ impl<'t> Julia<'_, 't> {
                     self.bodies.push((id, n, false));
                 }
             }
-            // `julia.py:426-440`: a macro is `@name`, with no parentheses.
+            // `julia.py:359-370`: a macro is `@name`, with no parentheses.
             "macro_definition" => {
                 if let Some(sig) = first_of(n, &["signature"])
                     && let Some((name, _)) = self.signature_name(sig)
@@ -322,7 +322,7 @@ impl<'t> Julia<'_, 't> {
                     self.walk(c, scope);
                 }
             }
-            // `julia.py:508-521`: `f(x) = expr`, and the `where` form.
+            // `julia.py:432-446`: `f(x) = expr`, and the `where` form.
             "assignment" => {
                 let ch = kids(n);
                 let lhs = ch.first().copied();
@@ -343,7 +343,7 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:443-505`: `@enum Name a b c` and its block / valued / typed forms.
+    /// `julia.py:372-430`: `@enum Name a b c` and its block / valued / typed forms.
     fn enum_def(&mut self, n: Node<'t>, scope: &str) {
         let mut args: Vec<Node<'t>> = Vec::new();
         if let Some(list) = first_of(n, &["macro_argument_list"]) {
@@ -390,25 +390,48 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:523-558`: one `imports` edge per module named, from the enclosing module (the
+    /// `julia.py:448-484`: one `imports` edge per module named, from the enclosing module (the
     /// file at top level), to a node labelled by the module name.
     fn imports(&mut self, n: Node<'t>, scope: &str) {
         let loc = line(n);
         // The grammar here has no `scoped_identifier`: `Base.Threads` is an `import_path` like
-        // the relative `..Sibling` is. Upstream names the first by its text and the second by its
-        // last identifier (a relative path starts with a dot).
+        // the relative `..Sibling` is. Upstream names the first by its text; a relative path
+        // wraps a `scoped_identifier` when dotted (`..A.B`), which has no name, so only the
+        // single-segment `..Sibling` is named, by its identifier.
         let mod_name = |s: &Self, x: Node<'_>| match x.kind() {
-            "import_path" if s.text(x).starts_with('.') => kids(x)
-                .into_iter()
-                .rfind(|c| c.kind() == "identifier")
-                .map(|i| s.text(i)),
+            "import_path" if s.text(x).starts_with('.') => {
+                let ids: Vec<_> = kids(x)
+                    .into_iter()
+                    .filter(|c| c.kind() == "identifier")
+                    .collect();
+                if ids.len() == 1 {
+                    Some(s.text(ids[0]))
+                } else {
+                    None
+                }
+            }
             "import_path" | "identifier" | "scoped_identifier" => Some(s.text(x)),
             _ => None,
         };
         const PATH: [&str; 3] = ["identifier", "scoped_identifier", "import_path"];
         for c in kids(n) {
             let name = if PATH.contains(&c.kind()) {
-                mod_name(self, c)
+                // `import Base.:+`: the grammar leaves `.:+` as an ERROR node after `Base`;
+                // upstream parses the whole as one `scoped_identifier`.
+                let tail = &self.src[c.end_byte() as usize..];
+                if tail.starts_with(b".:") {
+                    let len = tail
+                        .iter()
+                        .position(|b| b.is_ascii_whitespace() || *b == b',')
+                        .unwrap_or(tail.len());
+                    Some(format!(
+                        "{}{}",
+                        self.text(c),
+                        std::str::from_utf8(&tail[..len]).unwrap_or_default()
+                    ))
+                } else {
+                    mod_name(self, c)
+                }
             } else if c.kind() == "selected_import" {
                 first_of(c, &PATH).and_then(|p| mod_name(self, p))
             } else {
@@ -425,7 +448,22 @@ impl<'t> Julia<'_, 't> {
         }
     }
 
-    /// `julia.py:253-295`: the calls under `n`, none inside a nested function definition.
+    /// A receiver, broadcast or pipe call: upstream targets `make_id(stem, name)`, so it only
+    /// ever resolves to a definition of this file, never across the corpus.
+    fn same_file_call(&mut self, caller: &str, name: &str, loc: Loc) {
+        let target = self.b.plain_id(&[name]);
+        let dup = self
+            .b
+            .res
+            .edges
+            .iter()
+            .any(|e| e.source == caller && e.target == target && e.relation == Relation::CALLS);
+        if self.b.seen.contains(&target) && !dup {
+            self.edge(caller, &target, Relation::CALLS, loc);
+        }
+    }
+
+    /// `julia.py:238-272`: the calls under `n`, none inside a nested function definition.
     fn calls(&mut self, n: Node<'t>, caller: &str) {
         if matches!(
             n.kind(),
@@ -446,14 +484,14 @@ impl<'t> Julia<'_, 't> {
                     "field_expression" if callee.child_count() >= 3 => {
                         let last = callee.child(callee.child_count() - 1).unwrap_or(callee);
                         let name = self.text(last);
-                        self.b.call(caller, &name, loc);
+                        self.same_file_call(caller, &name, loc);
                     }
                     _ => {}
                 }
             }
             "broadcast_call_expression" if !ch.is_empty() && ch[0].kind() == "identifier" => {
                 let name = self.text(ch[0]);
-                self.b.call(caller, &name, loc);
+                self.same_file_call(caller, &name, loc);
             }
             "binary_expression"
                 if ch.len() == 3
@@ -461,7 +499,7 @@ impl<'t> Julia<'_, 't> {
                     && ch[2].kind() == "identifier" =>
             {
                 let name = self.text(ch[2]);
-                self.b.call(caller, &name, loc);
+                self.same_file_call(caller, &name, loc);
             }
             _ => {}
         }

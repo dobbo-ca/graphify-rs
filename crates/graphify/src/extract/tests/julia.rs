@@ -133,7 +133,7 @@ fn has_edge(edges: &[String], e: &str) -> bool {
     edges.iter().any(|x| x == e)
 }
 
-// D-186, upstream julia.py:523-558: an import is a node labelled by the module name, `imports`
+// D-186, upstream julia.py:448-484: an import is a node labelled by the module name, `imports`
 // edge from the file, at the statement's line.
 #[test]
 fn test_julia_import_node_is_the_module_name() {
@@ -144,7 +144,7 @@ fn test_julia_import_node_is_the_module_name() {
     }
 }
 
-// julia.py:542-545: `Base.Threads` keeps its dots; a relative `..Sibling` is its last identifier.
+// julia.py:452-462: `Base.Threads` keeps its dots; a relative `..Sibling` is its last identifier.
 #[test]
 fn test_julia_scoped_and_relative_import() {
     let (labels, _) = one("using Base.Threads\nimport ..Sibling\nimport .Local\n");
@@ -153,7 +153,7 @@ fn test_julia_scoped_and_relative_import() {
     }
 }
 
-// julia.py:548-558: `using A: x` is the package; `import A as B` makes no edge (quirk).
+// julia.py:470-484: `using A: x` is the package; `import A as B` makes no edge (quirk).
 #[test]
 fn test_julia_selected_import_and_alias() {
     let (labels, _) = one("using Foo.Bar: qux\nimport Foo: bar\nimport Pkg as P\n");
@@ -162,14 +162,14 @@ fn test_julia_selected_import_and_alias() {
     assert!(!labels.iter().any(|x| x == "Pkg"), "{labels:?}");
 }
 
-// julia.py:333-346 + 523: an import inside a module is an edge of the module.
+// julia.py:277-288 + 448: an import inside a module is an edge of the module.
 #[test]
 fn test_julia_import_in_module_is_the_modules() {
     let (_, edges) = one("module M\nusing Printf\nend\n");
     assert!(has_edge(&edges, "M imports Printf"), "{edges:?}");
 }
 
-// julia.py:407-420 + 200-235: `Base.copy` keeps its qualifier in the label.
+// julia.py:341-354 + 200-235: `Base.copy` keeps its qualifier in the label.
 #[test]
 fn test_julia_qualified_method_label() {
     let (labels, _) = one("function Base.copy(x)\nx\nend\nBase.length(x) = 1\nBase.:+(a, b) = a\n");
@@ -178,7 +178,7 @@ fn test_julia_qualified_method_label() {
     }
 }
 
-// julia.py:333-346, 407-420: a function in a module is labelled by its own name.
+// julia.py:277-288, 407-420: a function in a module is labelled by its own name.
 #[test]
 fn test_julia_module_function_unqualified() {
     let (labels, edges) = one("module Geo\nfunction area(c) 1 end\nend\n");
@@ -186,7 +186,7 @@ fn test_julia_module_function_unqualified() {
     assert!(has_edge(&edges, "Geo contains area()"), "{edges:?}");
 }
 
-// julia.py:182-235: a functor `(c::Circle)(x)` is `(Circle)()`.
+// julia.py:175-224: a functor `(c::Circle)(x)` is `(Circle)()`.
 #[test]
 fn test_julia_functor_label() {
     let (labels, _) = one("(c::Circle)(x) = x\nfunction (b::Mod.Box{T})(x) where {T} x end\n");
@@ -194,7 +194,7 @@ fn test_julia_functor_label() {
     assert!(labels.iter().any(|x| x == "(Box)()"), "{labels:?}");
 }
 
-// julia.py:172-180: `where` and `::T` wrappers around the call head.
+// julia.py:165-173: `where` and `::T` wrappers around the call head.
 #[test]
 fn test_julia_where_and_typed_signatures() {
     let (labels, _) = one(
@@ -205,7 +205,7 @@ fn test_julia_where_and_typed_signatures() {
     }
 }
 
-// julia.py:200-206: an operator is a name too.
+// julia.py:192-198: an operator is a name too.
 #[test]
 fn test_julia_operator_definition() {
     // Operators share one blank id (upstream's `make_id(stem, "⊕")` is the stem): one node each file.
@@ -215,14 +215,14 @@ fn test_julia_operator_definition() {
     assert!(labels.iter().any(|x| x == "\u{2297}()"), "{labels:?}");
 }
 
-// julia.py:426-440: a macro is `@name` with no parentheses.
+// julia.py:359-370: a macro is `@name` with no parentheses.
 #[test]
 fn test_julia_macro_label() {
     let (labels, _) = one("macro delegate(a) end\n");
     assert!(labels.iter().any(|x| x == "@delegate"), "{labels:?}");
 }
 
-// julia.py:350-404: `<:` is an inherits edge, a field type a references edge, a type parameter none.
+// julia.py:290-339: `<:` is an inherits edge, a field type a references edge, a type parameter none.
 #[test]
 fn test_julia_struct_inherits_and_field_refs() {
     let (_, edges) = one(
@@ -234,7 +234,7 @@ fn test_julia_struct_inherits_and_field_refs() {
     assert!(!has_edge(&edges, "Box references T"), "{edges:?}");
 }
 
-// julia.py:443-505: `@enum` members are `case_of` nodes, also in block and valued forms.
+// julia.py:372-430: `@enum` members are `case_of` nodes, also in block and valued forms.
 #[test]
 fn test_julia_enum_members() {
     let (labels, edges) = one("@enum Color red green\n@enum Big begin\n x1\n y1 = 2\nend\n");
@@ -247,7 +247,7 @@ fn test_julia_enum_members() {
     assert!(labels.iter().any(|x| x == "Big"), "{labels:?}");
 }
 
-// julia.py:253-295: calls by method name, broadcast and pipe, none from a nested function.
+// julia.py:238-272: calls by method name, broadcast and pipe, none from a nested function.
 #[test]
 fn test_julia_call_forms() {
     let (_, edges) = one(
@@ -255,4 +255,55 @@ fn test_julia_call_forms() {
     );
     assert!(has_edge(&edges, "apply() calls sq()"), "{edges:?}");
     assert!(has_edge(&edges, "apply() calls cp()"), "{edges:?}");
+}
+
+// julia.py:448-484: a dotted relative path wraps a `scoped_identifier` upstream, which
+// `_julia_mod_name` does not name: no node (D-186).
+#[test]
+fn test_julia_dotted_relative_import_makes_none() {
+    let (labels, edges) =
+        one("import ..Parent.Child\nusing .A.B\nusing ..Up.Two: x\nimport ..Sib\n");
+    assert_eq!(labels, ["Sib", "t.jl"], "{labels:?}");
+    assert!(has_edge(&edges, "t.jl imports Sib"), "{edges:?}");
+}
+
+// julia.py:448-484: `import Base.:+` is one `scoped_identifier`, labelled `Base.:+`.
+#[test]
+fn test_julia_import_quoted_operator() {
+    let (labels, _) = one("import Base.:+\n");
+    assert!(labels.iter().any(|x| x == "Base.:+"), "{labels:?}");
+    assert!(!labels.iter().any(|x| x == "Base"), "{labels:?}");
+}
+
+// julia.py:238-272: receiver, broadcast and pipe calls target `make_id(stem, name)`: the same
+// file only, never another file's function of that name.
+#[test]
+fn test_julia_receiver_calls_bind_in_file_only() {
+    kinds::register_kinds();
+    let src = |s: &str| s.as_bytes().to_vec();
+    let a = crate::extract::file_from_bytes(
+        "a.jl",
+        &src("g(x) = 1\nloc(x) = 1\nf(o, xs) = (o.g(); g.(xs); xs |> g; o.loc())\n"),
+    );
+    let b = crate::extract::file_from_bytes(
+        "b.jl",
+        &src("other(o, xs) = (o.loc(); loc.(xs); xs |> loc)\n"),
+    );
+    let files = vec!["a.jl".to_string(), "b.jl".to_string()];
+    let ext = resolve(&[a, b], &files, 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or("", |n| n.label.as_str())
+    };
+    let calls: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| format!("{} {}", label(&e.source), label(&e.target)))
+        .collect();
+    assert!(calls.contains(&"f() g()".to_string()), "{calls:?}");
+    assert!(calls.contains(&"f() loc()".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("other()")), "{calls:?}");
 }
