@@ -33,12 +33,12 @@ fn test_extract_julia() {
         "math.jl",
         "geometry.jl",
         "MathUtils",
-        "MathUtils.square()",
+        "square()",
         "cube()",
         "Circle",
         "Shapes",
-        "Shapes.area()",
-        "Shapes.scale()",
+        "area()",
+        "scale()",
         "LinearAlgebra",
         "Printf",
     ] {
@@ -53,20 +53,20 @@ fn test_extract_julia() {
         })
     };
 
-    // Module function scoped under its module, with a contains edge.
+    // Module function scoped under its module, labelled by its own name (D-186).
     assert!(
-        has("Shapes", "contains", "Shapes.area()"),
-        "expected Shapes --contains--> Shapes.area()"
+        has("Shapes", "contains", "area()"),
+        "expected Shapes --contains--> area()"
     );
-    // Same-file call: Shapes.area -> Shapes.scale.
+    // Same-file call: area -> scale.
     assert!(
-        has("Shapes.area()", "calls", "Shapes.scale()"),
-        "expected Shapes.area --calls--> Shapes.scale"
+        has("area()", "calls", "scale()"),
+        "expected area --calls--> scale"
     );
-    // Cross-file call: Shapes.scale -> MathUtils.square (unique global square).
+    // Cross-file call: scale -> square (unique global square).
     assert!(
-        has("Shapes.scale()", "calls", "MathUtils.square()"),
-        "expected cross-file Shapes.scale --calls--> MathUtils.square"
+        has("scale()", "calls", "square()"),
+        "expected cross-file scale --calls--> square"
     );
 
     // `using LinearAlgebra` records an external import.
@@ -98,4 +98,161 @@ fn smoke_extract_julia_sources() {
             "juliaproj/{f}: parse over budget"
         );
     }
+}
+
+/// `(source label, relation, target label)` of every edge and the node labels of one `.jl` file.
+fn one(src: &str) -> (Vec<String>, Vec<String>) {
+    kinds::register_kinds();
+    let r = crate::extract::file_from_bytes("t.jl", src.as_bytes());
+    let files = vec!["t.jl".to_string()];
+    let ext = resolve(&[r], &files, 1);
+    let id2label: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let mut edges: Vec<String> = ext
+        .edges
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                id2label.get(e.source.as_str()).unwrap_or(&""),
+                e.relation.as_str(),
+                id2label.get(e.target.as_str()).unwrap_or(&"")
+            )
+        })
+        .collect();
+    edges.sort();
+    let mut labels: Vec<String> = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    labels.sort();
+    (labels, edges)
+}
+
+fn has_edge(edges: &[String], e: &str) -> bool {
+    edges.iter().any(|x| x == e)
+}
+
+// D-186, upstream julia.py:523-558: an import is a node labelled by the module name, `imports`
+// edge from the file, at the statement's line.
+#[test]
+fn test_julia_import_node_is_the_module_name() {
+    let (labels, edges) = one("using LinearAlgebra\nimport Base\nusing A, B.C\n");
+    for l in ["LinearAlgebra", "Base", "A", "B.C"] {
+        assert!(labels.iter().any(|x| x == l), "{l}: {labels:?}");
+        assert!(has_edge(&edges, &format!("t.jl imports {l}")), "{edges:?}");
+    }
+}
+
+// julia.py:542-545: `Base.Threads` keeps its dots; a relative `..Sibling` is its last identifier.
+#[test]
+fn test_julia_scoped_and_relative_import() {
+    let (labels, _) = one("using Base.Threads\nimport ..Sibling\nimport .Local\n");
+    for l in ["Base.Threads", "Sibling", "Local"] {
+        assert!(labels.iter().any(|x| x == l), "{l}: {labels:?}");
+    }
+}
+
+// julia.py:548-558: `using A: x` is the package; `import A as B` makes no edge (quirk).
+#[test]
+fn test_julia_selected_import_and_alias() {
+    let (labels, _) = one("using Foo.Bar: qux\nimport Foo: bar\nimport Pkg as P\n");
+    assert!(labels.iter().any(|x| x == "Foo.Bar"), "{labels:?}");
+    assert!(labels.iter().any(|x| x == "Foo"), "{labels:?}");
+    assert!(!labels.iter().any(|x| x == "Pkg"), "{labels:?}");
+}
+
+// julia.py:333-346 + 523: an import inside a module is an edge of the module.
+#[test]
+fn test_julia_import_in_module_is_the_modules() {
+    let (_, edges) = one("module M\nusing Printf\nend\n");
+    assert!(has_edge(&edges, "M imports Printf"), "{edges:?}");
+}
+
+// julia.py:407-420 + 200-235: `Base.copy` keeps its qualifier in the label.
+#[test]
+fn test_julia_qualified_method_label() {
+    let (labels, _) = one("function Base.copy(x)\nx\nend\nBase.length(x) = 1\nBase.:+(a, b) = a\n");
+    for l in ["Base.copy()", "Base.length()", "Base.:+()"] {
+        assert!(labels.iter().any(|x| x == l), "{l}: {labels:?}");
+    }
+}
+
+// julia.py:333-346, 407-420: a function in a module is labelled by its own name.
+#[test]
+fn test_julia_module_function_unqualified() {
+    let (labels, edges) = one("module Geo\nfunction area(c) 1 end\nend\n");
+    assert!(labels.iter().any(|x| x == "area()"), "{labels:?}");
+    assert!(has_edge(&edges, "Geo contains area()"), "{edges:?}");
+}
+
+// julia.py:182-235: a functor `(c::Circle)(x)` is `(Circle)()`.
+#[test]
+fn test_julia_functor_label() {
+    let (labels, _) = one("(c::Circle)(x) = x\nfunction (b::Mod.Box{T})(x) where {T} x end\n");
+    assert!(labels.iter().any(|x| x == "(Circle)()"), "{labels:?}");
+    assert!(labels.iter().any(|x| x == "(Box)()"), "{labels:?}");
+}
+
+// julia.py:172-180: `where` and `::T` wrappers around the call head.
+#[test]
+fn test_julia_where_and_typed_signatures() {
+    let (labels, _) = one(
+        "function g(x::T) where {T<:Number} x end\nfunction h(x)::Int x end\nf(x)::Float64 = x\n",
+    );
+    for l in ["g()", "h()", "f()"] {
+        assert!(labels.iter().any(|x| x == l), "{l}: {labels:?}");
+    }
+}
+
+// julia.py:200-206: an operator is a name too.
+#[test]
+fn test_julia_operator_definition() {
+    // Operators share one blank id (upstream's `make_id(stem, "⊕")` is the stem): one node each file.
+    let (labels, _) = one("\u{2295}(a, b) = a\n");
+    assert!(labels.iter().any(|x| x == "\u{2295}()"), "{labels:?}");
+    let (labels, _) = one("function \u{2297}(a, b) a end\n");
+    assert!(labels.iter().any(|x| x == "\u{2297}()"), "{labels:?}");
+}
+
+// julia.py:426-440: a macro is `@name` with no parentheses.
+#[test]
+fn test_julia_macro_label() {
+    let (labels, _) = one("macro delegate(a) end\n");
+    assert!(labels.iter().any(|x| x == "@delegate"), "{labels:?}");
+}
+
+// julia.py:350-404: `<:` is an inherits edge, a field type a references edge, a type parameter none.
+#[test]
+fn test_julia_struct_inherits_and_field_refs() {
+    let (_, edges) = one(
+        "abstract type Shape end\nstruct Box{T} <: Shape\n v::T\n w::Int\nend\nabstract type Sub <: Shape end\n",
+    );
+    assert!(has_edge(&edges, "Box inherits Shape"), "{edges:?}");
+    assert!(has_edge(&edges, "Sub inherits Shape"), "{edges:?}");
+    assert!(has_edge(&edges, "Box references Int"), "{edges:?}");
+    assert!(!has_edge(&edges, "Box references T"), "{edges:?}");
+}
+
+// julia.py:443-505: `@enum` members are `case_of` nodes, also in block and valued forms.
+#[test]
+fn test_julia_enum_members() {
+    let (labels, edges) = one("@enum Color red green\n@enum Big begin\n x1\n y1 = 2\nend\n");
+    for m in ["red", "green"] {
+        assert!(has_edge(&edges, &format!("Color case_of {m}")), "{edges:?}");
+    }
+    for m in ["x1", "y1"] {
+        assert!(has_edge(&edges, &format!("Big case_of {m}")), "{edges:?}");
+    }
+    assert!(labels.iter().any(|x| x == "Big"), "{labels:?}");
+}
+
+// julia.py:253-295: calls by method name, broadcast and pipe, none from a nested function.
+#[test]
+fn test_julia_call_forms() {
+    let (_, edges) = one(
+        "sq(x) = x\ncp(x) = x\nfunction apply(xs)\n xs .|> sq\n Base.cp(xs)\nend\nfunction other(f, xs)\n f.(xs)\nend\n",
+    );
+    assert!(has_edge(&edges, "apply() calls sq()"), "{edges:?}");
+    assert!(has_edge(&edges, "apply() calls cp()"), "{edges:?}");
 }
