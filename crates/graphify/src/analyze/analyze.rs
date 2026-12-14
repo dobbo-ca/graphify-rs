@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use gostd::{filepath, strings};
+use gostd::strings;
 
 use crate::model::{Graph, Node, Relation};
 
