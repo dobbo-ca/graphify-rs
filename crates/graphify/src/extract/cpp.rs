@@ -602,6 +602,7 @@ impl Cpp {
                 .find(|id| !self.b.seen.contains(id) && !self.stub_ids.contains(id))
                 .expect("unbounded range");
             self.b.add_node(&id, &g.name, g.loc);
+            self.b.res.rust_only.push(id.clone());
             self.b.contains(&id, g.loc);
         }
     }

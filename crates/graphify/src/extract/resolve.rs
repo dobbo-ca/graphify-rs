@@ -609,6 +609,9 @@ pub fn resolve_parts(
             let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
             // graphify-rs-0gc.79: a `std::`-qualified C++ type is the standard library's.
             let std_ref = t.qual == "std" && c_fam;
+            // Upstream `ensure_named_node` hands back the referrer's own id when the name's id in
+            // this file is it: no edge, whatever type the corpus holds under that name.
+            let self_ref = c_fam && t.stub && !std_ref && make_id(&[&t.file, &t.name]) == t.from_id;
             // graphify-rs-0gc.24: a type the file imports by its full name.
             let jvm_id = if t.qual.is_empty() && !t.deco && is_jvm(&t.file) {
                 jvm_imp.get(&k2(&t.file, &t.name))
@@ -661,7 +664,7 @@ pub fn resolve_parts(
                     contains(&files, text(&id_file, id))
                 });
                 stub_only = true;
-            } else if std_ref {
+            } else if std_ref || self_ref {
                 stub_only = true;
             } else {
                 let c = cands(own, &name);
@@ -741,6 +744,10 @@ pub fn resolve_parts(
                 // Upstream binds a name only to the one type of the corpus; else to its one
                 // function, unless the name is a base type.
                 let tl = type_like.get_or_init(|| {
+                    let rust_only: HashSet<&str> = results
+                        .iter()
+                        .flat_map(|r| r.rust_only.iter().map(String::as_str))
+                        .collect();
                     let mut m: HashMap<String, Vec<&str>> = HashMap::new();
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
@@ -752,6 +759,7 @@ pub fn resolve_parts(
                             || (plain_c.contains(n.source_file.as_str())
                                 && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
                             || cpp.is_folded_forward(&n.id)
+                            || rust_only.contains(n.id.as_str())
                         {
                             continue;
                         }

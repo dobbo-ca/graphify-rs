@@ -204,6 +204,7 @@ fn full() -> Result {
         ],
         over_budget: true,
         plain_c: true,
+        rust_only: vec![s(24)],
     }
 }
 

@@ -948,6 +948,7 @@ impl Ex<'_> {
             // A method of the type that folds to the same id (`name`, `name()`) keeps it.
             let id = self.free_id(id, "field");
             self.b.add_node(&id, fname, line(f));
+            self.b.res.rust_only.push(id.clone());
             self.b.res.edges.push(Edge {
                 source: type_id.clone(),
                 target: id,

@@ -639,6 +639,45 @@ fn test_c_reference_to_the_referrers_own_name_makes_no_edge() {
     assert!(edges.iter().all(|e| e[1] != "references"), "{edges:?}");
 }
 
+// D-187: a variable only Rust makes (C++ file-scope `var`) is no candidate for the one type, so
+// the name stays a stub; upstream has no such node.
+#[test]
+fn test_c_family_reference_ignores_nodes_only_rust_makes() {
+    let (nodes, edges) = resolve_src(&[
+        ("a.hpp", "class Gizmo {};\n"),
+        (
+            "b.cpp",
+            "Gizmo *f(void) { return 0; }\nint g(MaxN n) { return 0; }\n",
+        ),
+        ("v.cpp", "int MaxN = 3;\n"),
+    ]);
+    assert!(
+        edges.iter().any(|e| e[0] == "b.cpp:g()")
+            && edges
+                .iter()
+                .all(|e| e[1] != "references" || e[2] != "v.cpp:MaxN"),
+        "{nodes:?} {edges:?}"
+    );
+    check_edges(&edges, &[["b.cpp:f()", "references", "a.hpp:Gizmo"]], &[]);
+}
+
+// D-187, upstream `ensure_named_node`: a reference whose file-scoped id is the referrer's own
+// makes no edge, even when the corpus holds one type of that name.
+#[test]
+fn test_c_reference_to_the_referrers_own_id_makes_no_edge_before_binding() {
+    let (_, edges) = resolve_src(&[
+        ("p.c", "Widget *widget(void) { return 0; }\n"),
+        ("q.cpp", "Widget *widget2(void) { return 0; }\n"),
+        ("t.hpp", "class Widget {};\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[["q.cpp:widget2()", "references", "t.hpp:Widget"]],
+        &[],
+    );
+    assert!(edges.iter().all(|e| e[0] != "p.c:widget()"), "{edges:?}");
+}
+
 // D-187, upstream `_rewire_unique_stub_nodes`: a function of the file defined after the reference
 // does not stop the name from binding to the one type of the corpus.
 #[test]

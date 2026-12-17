@@ -391,6 +391,9 @@ pub struct Result {
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
     /// the target of a C-family reference.
     pub plain_c: bool,
+    /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
+    /// `const`, a C++ namespace or file-scope variable): no C-family reference binds to them.
+    pub rust_only: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -423,6 +426,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     py_props => "PyProps" omitempty,
     over_budget => "OverBudget" omitempty,
     plain_c => "PlainC" omitempty,
+    rust_only => "RustOnly" omitempty,
 });
 
 impl Result {
