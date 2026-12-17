@@ -761,26 +761,3 @@ fn test_given_definition_is_a_type_with_methods() {
     assert!(has_edge(&ext, "intOrd", "method", "intOrd.other()"));
     assert!(has_edge(&ext, "M", "contains", "given Ord"));
 }
-
-// D-188: upstream walks into ERROR nodes, so a method the parser wrapped in an ERROR inside a
-// template body is still a member of its type.
-#[test]
-fn test_method_inside_error_in_template_body_is_a_member() {
-    let ext = run(&[(
-        "e.scala",
-        "object O extends T {\n  def tests = Tests {\n    test(\"a\") {\n      \
-         val obj = Obj(Str(\"1\") -> Int32(0))\n      obj.value += S\0tr(\"-1\") -> Int32(0)\n      \
-         val x = 1\n    }\n  }\n  def other = 1\n}\n",
-    )]);
-    assert!(has_edge(&ext, "O", "method", "O.tests()"));
-}
-
-// D-188: the same at the top level: a `def` inside an ERROR next to a type is a file-level function.
-#[test]
-fn test_function_inside_top_level_error_is_a_file_function() {
-    let ext = run(&[(
-        "w.scala",
-        "class W(arr: Array[Elem], start: Int) extends CharSequence{\n//  assert(\n//    start < 1\n//  )\n  def length() = toString.length\n\n  def charAt(index: Int) =:\n    toString.charAt(index)\n  \n\n  def subSequence(newStart: Int, newEnd: Int) =:\n    new W(arr, start + newStart)\n  \n\n  private[this] var toString0: String = null\n  override def toString =:\n    if (toString0 != null) toString0\n    else:\n      val res = ElemOps.newString(arr, start)\n      toString0 = res\n      res\n  \n}\n",
-    )]);
-    assert!(has_edge(&ext, "w.scala", "contains", "length()"));
-}

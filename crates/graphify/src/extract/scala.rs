@@ -98,9 +98,6 @@ impl Builder {
                     self.scala_type(n, local, src)
                 }
                 "import_declaration" => self.scala_import(n, src),
-                // Upstream walks every child, ERROR nodes included, so a definition the parser
-                // recovered inside an ERROR is still found.
-                "ERROR" => stack.extend(scala_members(n).into_iter().rev()),
                 "package_clause" => {
                     // Braced `package foo { ... }` nests definitions in a template body.
                     if let Some(body) = n.child_by_field_name("body") {
@@ -146,7 +143,8 @@ impl Builder {
         let Some(body) = body else {
             return;
         };
-        for m in scala_members(body) {
+        for i in 0..body.child_count() {
+            let Some(m) = body.child(i) else { continue };
             self.nested.scope = name.clone();
             match m.kind() {
                 "val_definition" | "var_definition" => {
@@ -240,7 +238,8 @@ impl Builder {
         known.insert(name.clone());
         let skip = scala_type_params(n, &known, src);
         let Some(body) = body else { return };
-        for m in scala_members(body) {
+        for i in 0..body.child_count() {
+            let Some(m) = body.child(i) else { continue };
             self.nested.scope = path.clone();
             if m.kind() == "enum_case_definitions" {
                 self.scala_cases(&type_id, m, src);
@@ -577,24 +576,6 @@ impl Builder {
             }
         }
     }
-}
-
-/// The children of `n` in order, an ERROR node replaced by its own children: upstream's walk
-/// descends into ERROR nodes, so members the parser recovered inside one still count.
-fn scala_members(n: Node<'_>) -> Vec<Node<'_>> {
-    let mut out = Vec::new();
-    let mut stack: Vec<Node<'_>> = (0..n.child_count())
-        .rev()
-        .filter_map(|i| n.child(i))
-        .collect();
-    while let Some(c) = stack.pop() {
-        if c.kind() == "ERROR" {
-            stack.extend((0..c.child_count()).rev().filter_map(|i| c.child(i)));
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// The name of a type definition; an anonymous `given` is named after its type.
