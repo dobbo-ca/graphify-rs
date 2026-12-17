@@ -831,7 +831,7 @@ pub fn resolve_parts(
                 if node(&tgt).is_some() || type_owned {
                     // A C or C++ stub is a different node from it: it takes a salted id, and so
                     // does a Java one when a file-level function `size()` owns the id of `Size`.
-                    if !c_fam && !(ext == ".java" && !type_owned) {
+                    if !c_fam && !(ext == ".java" && !type_owned && node(&tgt) == Some(true)) {
                         continue;
                     }
                     tgt = salt_id(&tgt, &t.file);

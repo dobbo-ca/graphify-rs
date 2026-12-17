@@ -47,6 +47,23 @@ fn error_shape_calls_bind_but_builtin_names_do_not() {
     assert!(has(&edges, "Rect()", "calls", "helper()"), "{edges:?}");
     // `set(v)` names a builtin global: upstream binds no bare call to it.
     assert!(!edges.iter().any(|e| e.1 == "calls" && e.2 == "set()"));
+    // With a `set()` of the file in scope, the bare call still binds nothing; `helper(v)` does.
+    let (_, edges) = graph(&TRUNC.replace(
+        "public void helper",
+        "public void set(double[] v) {}\n    public void helper",
+    ));
+    assert!(edges.iter().any(|e| e.2 == "set()"), "{edges:?}");
+    assert!(!has(&edges, "Rect()", "calls", "set()"), "{edges:?}");
+    assert!(has(&edges, "Rect()", "calls", "helper()"));
+}
+
+#[test]
+fn error_shape_function_makes_no_stub_for_a_case_variant_of_the_class() {
+    let (nodes, edges) = graph(
+        "import java.net.URL;\npublic class Url {\n  URL get(String s) { return null; }\n}\n",
+    );
+    assert!(!nodes.iter().any(|n| n == "URL"), "{nodes:?}");
+    assert!(!edges.iter().any(|e| e.2 == "URL"), "{edges:?}");
 }
 
 #[test]
@@ -76,7 +93,8 @@ fn enum_constructor_and_method_have_nodes() {
     let (nodes, edges) = graph(
         "public enum Code {\n  OK(0);\n  private final int c;\n  Code(int c) { this.c = c; }\n  int code() { return c; }\n}\n",
     );
-    assert!(nodes.iter().any(|n| n == "Code.Code()"), "{nodes:?}");
-    assert!(nodes.iter().any(|n| n == "Code.code()"), "{nodes:?}");
-    assert!(has(&edges, "Code", "method", "Code.code()"));
+    // Upstream labels an enum's methods `.name()`.
+    assert!(nodes.iter().any(|n| n == ".Code()"), "{nodes:?}");
+    assert!(nodes.iter().any(|n| n == ".code()"), "{nodes:?}");
+    assert!(has(&edges, "Code", "method", ".code()"));
 }

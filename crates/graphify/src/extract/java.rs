@@ -108,7 +108,7 @@ fn java_function(b: &mut Builder, m: Node<'_>, src: &[u8]) {
     }
     java_type_refs(b, &id, m.child_by_field_name("type"), &skip, false, src);
     java_annotations(b, &id, m, &skip, src);
-    // Upstream finds a type named like the function itself (`Size` in `size()`) as the function.
+    // Upstream finds a type named like the function (`Size` in `size()`) under the function's own id.
     // D-189: a type the file imports by name gets no edge (upstream makes the full-name node).
     let kept = b.res.type_refs.split_off(refs);
     let imps = &b.res.imps;
@@ -232,8 +232,9 @@ fn java_type(
                 for j in 0..m.named_child_count() {
                     let Some(f) = m.named_child(j) else { continue };
                     match f.kind() {
+                        // Upstream labels an enum's methods `.name()`, with no type before the dot.
                         "method_declaration" | "constructor_declaration" => {
-                            java_member(b, rets, &type_id, &name, f, &skip, src)
+                            java_member(b, rets, &type_id, "", f, &skip, src)
                         }
                         "field_declaration" => java_type_refs(
                             b,
