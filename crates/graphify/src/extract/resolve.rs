@@ -533,6 +533,9 @@ pub fn resolve_parts(
         .map(|r| r.file.as_str())
         .collect();
     // Names used as a base type: a stub for one is never bound to a function.
+    // Upstream `_is_type_like_definition`: every sourced code node whose label has no `(` and no
+    // `.` is one (a struct field too), by its label without punctuation.
+    let type_like: OnceCell<HashMap<String, Vec<&str>>> = OnceCell::new();
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -666,9 +669,7 @@ pub fn resolve_parts(
                     tgt = c[0].clone();
                 } else if !own_fn.is_empty() {
                     tgt.clone_from(&own_fn);
-                } else if !type_defs(own, &name, &id_file).is_empty()
-                    && !plain_c.contains(t.file.as_str())
-                {
+                } else if !type_defs(own, &name, &id_file).is_empty() && !c_fam {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
                 } else if t.qual.is_empty() {
@@ -739,9 +740,31 @@ pub fn resolve_parts(
             if tgt.is_empty() && !js && !stub_only && c_fam {
                 // Upstream binds a name only to the one type of the corpus; else to its one
                 // function, unless the name is a base type.
-                let all = cands(ids(&global, &name), &name);
-                tgt = if all.len() == 1 {
-                    all[0].clone()
+                let tl = type_like.get_or_init(|| {
+                    let mut m: HashMap<String, Vec<&str>> = HashMap::new();
+                    for n in results.iter().flat_map(|r| &r.nodes) {
+                        let l = n.label.as_str();
+                        if n.file_type != "code"
+                            || n.source_file.is_empty()
+                            || l.ends_with(')')
+                            || l.starts_with('.')
+                            || l.contains('.')
+                            || (plain_c.contains(n.source_file.as_str())
+                                && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
+                            || cpp.is_folded_forward(&n.id)
+                        {
+                            continue;
+                        }
+                        let v = m.entry(alnum(l)).or_default();
+                        if !v.contains(&n.id.as_str()) {
+                            v.push(&n.id);
+                        }
+                    }
+                    m
+                });
+                let all = tl.get(&alnum(&name)).map_or(&[][..], Vec::as_slice);
+                tgt = if let [one] = all {
+                    (*one).to_string()
                 } else if base_names.contains(name.as_str()) {
                     String::new()
                 } else {
@@ -790,6 +813,10 @@ pub fn resolve_parts(
                 } else {
                     make_id(&[&t.file, &label])
                 };
+                // Upstream finds the referrer itself under that id: a reference to itself.
+                if c_fam && tgt == t.from_id {
+                    continue;
+                }
                 // A salted type of the file (D-040) owns it too.
                 if node(&tgt).is_some()
                     || (!go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty())
@@ -4132,6 +4159,14 @@ impl<'a> ImportedSet<'a> {
         }
         memo.as_ref().is_some_and(|(_, s)| s.contains(t))
     }
+}
+
+/// Upstream `_node_label_key`: a label without the characters other than `[A-Za-z0-9_]`.
+fn alnum(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
 }
 
 /// Go `cSource`: the extensions of C and C++ source files.

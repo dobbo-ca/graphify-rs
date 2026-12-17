@@ -579,7 +579,8 @@ fn test_c_family_reference_binds_only_to_a_unique_type() {
 }
 
 // D-187, upstream `ensure_named_node`: a reference binds to a function of its own file that
-// came before it, even when another file has one too; a later one is a stub with its own id, unless it is the one function of the corpus.
+// came before it, even when another file has one too; a later one is a stub with its own id,
+// unless it is the one function of the corpus.
 #[test]
 fn test_c_reference_binds_to_an_earlier_function_of_its_file() {
     let (_, edges) = resolve_src(&[
@@ -599,6 +600,60 @@ fn test_c_reference_binds_to_an_earlier_function_of_its_file() {
             ["a.c:third()", "references", ":later"],
         ],
         &[["a.c:third()", "references", "a.c:later()"]],
+    );
+}
+
+// D-187, upstream `_is_type_like_definition`: a struct field is a type-like node too, so it is a
+// candidate that makes a name ambiguous or the one a reference binds to.
+#[test]
+fn test_c_family_reference_counts_a_field_as_a_type() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a.hpp",
+            "typedef struct Zset {\n  dict *dict;\n  rio *rio;\n} Zset;\n",
+        ),
+        ("b.h", "typedef struct dict { int n; } dict;\n"),
+        ("c.hpp", "class dict {};\n"),
+        (
+            "use.c",
+            "dict f(void) { return 0; }\nrio g(void) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["use.c:f()", "references", ":dict"],
+            ["use.c:g()", "references", "a.hpp:rio"],
+        ],
+        &[["use.c:f()", "references", "c.hpp:dict"]],
+    );
+}
+
+// D-187: a reference to the name of the function that makes it is upstream's own node, so no edge.
+#[test]
+fn test_c_reference_to_the_referrers_own_name_makes_no_edge() {
+    let (_, edges) = resolve_src(&[(
+        "usage.c",
+        "typedef struct { int n; } Usage;\nstatic Usage usage(void) { Usage u; return u; }\n",
+    )]);
+    assert!(edges.iter().all(|e| e[1] != "references"), "{edges:?}");
+}
+
+// D-187, upstream `_rewire_unique_stub_nodes`: a function of the file defined after the reference
+// does not stop the name from binding to the one type of the corpus.
+#[test]
+fn test_cpp_reference_falls_through_to_the_unique_type() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a/derived.cpp",
+            "Widget *mk(int z) { return 0; }\nvoid Widget(void) {}\n",
+        ),
+        ("b/widget.hpp", "class Widget {};\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[["a/derived.cpp:mk()", "references", "b/widget.hpp:Widget"]],
+        &[],
     );
 }
 
