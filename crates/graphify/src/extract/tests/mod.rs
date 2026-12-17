@@ -29,6 +29,7 @@ mod handoff_js_resolve;
 mod idsalt;
 mod indirect_call;
 mod inherits;
+mod java_error_shapes;
 mod java_overloads;
 mod js_alias_members;
 mod js_default_object;

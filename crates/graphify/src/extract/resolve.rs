@@ -826,11 +826,12 @@ pub fn resolve_parts(
                     continue;
                 }
                 // A salted type of the file (D-040) owns it too.
-                if node(&tgt).is_some()
-                    || (!go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty())
-                {
-                    // A C or C++ stub is a different node from it: it takes a salted id.
-                    if !c_fam {
+                let type_owned =
+                    !go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty();
+                if node(&tgt).is_some() || type_owned {
+                    // A C or C++ stub is a different node from it: it takes a salted id, and so
+                    // does a Java one when a file-level function `size()` owns the id of `Size`.
+                    if !c_fam && !(ext == ".java" && !type_owned) {
                         continue;
                     }
                     tgt = salt_id(&tgt, &t.file);
@@ -3071,7 +3072,7 @@ static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
 static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\.|\\"));
 
 /// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds.
-const MD_BUILTIN_GLOBALS: &[&str] = &[
+pub(crate) const MD_BUILTIN_GLOBALS: &[&str] = &[
     "String",
     "Number",
     "Boolean",
