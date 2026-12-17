@@ -97,11 +97,17 @@ fn a_constructor_is_labelled_by_its_own_name() {
 }
 
 #[test]
-fn a_loose_method_shares_its_stubs_and_draws_no_generic_argument_reference() {
+fn a_loose_method_shares_its_stubs_and_its_generic_argument_reference() {
     kinds::register_kinds();
     let loose = "class S : IA\n#if X\n  , IC\n#endif\n{\n  [Fact]\n  void M() { B.By<Value>(); }\n  void Cut";
     let (n, e) = resolve_src(&[("a.cs", loose), ("b.cs", loose)]);
     let facts = n.iter().filter(|x| x[1] == "Fact").count();
     assert_eq!(facts, 1, "{n:?}");
-    assert!(!e.iter().any(|x| x[2].ends_with(":Value")), "{e:?}");
+    let values = n.iter().filter(|x| x[1] == "Value").count();
+    assert_eq!(values, 1, "{n:?}");
+    let refs = e
+        .iter()
+        .filter(|x| x[1] == "references" && x[2].ends_with(":Value"))
+        .count();
+    assert_eq!(refs, 2, "{e:?}");
 }

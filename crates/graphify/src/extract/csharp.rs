@@ -406,12 +406,10 @@ impl Ex<'_> {
         }
         let from = self.b.res.type_refs.len();
         self.cs_calls(n, &id, &HashMap::new(), &tps);
-        // Upstream draws no reference for a generic argument in such a body.
-        let mut i = 0;
-        self.b.res.type_refs.retain(|t| {
-            i += 1;
-            i <= from || !t.arg
-        });
+        // A generic argument in such a body is a shared stub too.
+        for t in &mut self.b.res.type_refs[from..] {
+            t.bare |= t.arg;
+        }
     }
 
     /// D-124: a delegate is a body-less type node with no constructor.

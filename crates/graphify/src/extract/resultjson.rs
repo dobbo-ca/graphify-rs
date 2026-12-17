@@ -76,6 +76,9 @@ impl Result {
             if t.arg {
                 b.extend_from_slice(br#","Arg":true"#);
             }
+            if t.bare {
+                b.extend_from_slice(br#","Bare":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;
