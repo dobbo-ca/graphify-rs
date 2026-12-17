@@ -503,7 +503,7 @@ func F[U any](l *Local, u U, vs ...Inner) (n int, err error) { return }
 
 // Upstream 0.9.88 on fixtures c1, c3, c6: a typedef name in a return or
 // parameter type gives references; `struct S` and primitive types give
-// nothing. Not copied: upstream has no struct node, so its target is a stub.
+// nothing. Upstream has no node for a plain C struct, so its target is a stub (D-187).
 #[test]
 fn test_c_references() {
     let (nodes, edges) = resolve_src(&[
@@ -531,24 +531,168 @@ Pt (*getfp(Arg a))(Inner) { return 0; }
     check_edges(
         &edges,
         &[
-            ["main.c:make_point()", "references", "types.h:Point"],
-            ["main.c:area()", "references", "types.h:Point"],
+            ["main.c:make_point()", "references", ":Point"],
+            ["main.c:area()", "references", ":Point"],
             ["main.c:area()", "references", ":Missing"],
             ["main.c:area()", "references", ":FILE"],
             ["main.c:getfp()", "references", ":Pt"],
             ["main.c:getfp()", "references", ":Arg"],
             ["main.c:paren()", "references", ":Missing"],
             ["main.c:PREFIX()", "references", ":FILE"],
-            ["kv.c:kvlen()", "references", "kv.c:_kv"], // not the unrelated kv of bench.c
+            ["kv.c:kvlen()", "references", ":kv"],
         ],
-        // struct Box is a tag, not a typedef name
-        &[["main.c:make_point()", "references", "types.h:Box"]],
+        // struct Box is a tag, not a typedef name; a plain C struct is never bound to
+        &[
+            ["main.c:make_point()", "references", "types.h:Box"],
+            ["main.c:make_point()", "references", "types.h:Point"],
+            ["kv.c:kvlen()", "references", "kv.c:_kv"],
+        ],
     );
     check_no_stubs(
         &nodes,
         &[
-            "uint32_t", "size_t", "Other", "Inner", "Box", "int", "name3", "kv",
+            "uint32_t", "size_t", "Other", "Inner", "Box", "int", "name3",
         ],
+    );
+}
+
+// D-187, upstream `_rewire_unique_stub_nodes`: a C or C++ reference binds only to the one type of
+// the corpus with its name; two types of that name leave a stub.
+#[test]
+fn test_c_family_reference_binds_only_to_a_unique_type() {
+    let (_, edges) = resolve_src(&[
+        ("solo.hpp", "class Solo {};\nclass Dup {};\n"),
+        ("dup.hpp", "class Dup {};\n"),
+        ("use.c", "Solo f(Dup d) { return 0; }\n"),
+        ("use.cpp", "Solo g(Dup d) { return 0; }\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["use.c:f()", "references", "solo.hpp:Solo"],
+            ["use.c:f()", "references", ":Dup"],
+            ["use.cpp:g()", "references", "solo.hpp:Solo"],
+            ["use.cpp:g()", "references", ":Dup"],
+        ],
+        &[["use.c:f()", "references", "solo.hpp:Dup"]],
+    );
+}
+
+// D-187, upstream `ensure_named_node`: a reference binds to a function of its own file that
+// came before it, even when another file has one too; a later one is a stub with its own id,
+// unless it is the one function of the corpus.
+#[test]
+fn test_c_reference_binds_to_an_earlier_function_of_its_file() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a.c",
+            "int first(void) { return 0; }\nfirst second(void) { return 0; }\nlater third(void) { return 0; }\nint later(void) { return 0; }\n",
+        ),
+        (
+            "b.c",
+            "int first(void) { return 0; }\nint later(void) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["a.c:second()", "references", "a.c:first()"],
+            ["a.c:third()", "references", ":later"],
+        ],
+        &[["a.c:third()", "references", "a.c:later()"]],
+    );
+}
+
+// D-187, upstream `_is_type_like_definition`: a struct field is a type-like node too, so it is a
+// candidate that makes a name ambiguous or the one a reference binds to.
+#[test]
+fn test_c_family_reference_counts_a_field_as_a_type() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a.hpp",
+            "typedef struct Zset {\n  dict *dict;\n  rio *rio;\n} Zset;\n",
+        ),
+        ("b.h", "typedef struct dict { int n; } dict;\n"),
+        ("c.hpp", "class dict {};\n"),
+        (
+            "use.c",
+            "dict f(void) { return 0; }\nrio g(void) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["use.c:f()", "references", ":dict"],
+            ["use.c:g()", "references", "a.hpp:rio"],
+        ],
+        &[["use.c:f()", "references", "c.hpp:dict"]],
+    );
+}
+
+// D-187: a reference to the name of the function that makes it is upstream's own node, so no edge.
+#[test]
+fn test_c_reference_to_the_referrers_own_name_makes_no_edge() {
+    let (_, edges) = resolve_src(&[(
+        "usage.c",
+        "typedef struct { int n; } Usage;\nstatic Usage usage(void) { Usage u; return u; }\n",
+    )]);
+    assert!(edges.iter().all(|e| e[1] != "references"), "{edges:?}");
+}
+
+// D-187: a variable only Rust makes (C++ file-scope `var`) is no candidate for the one type, so
+// the name stays a stub; upstream has no such node.
+#[test]
+fn test_c_family_reference_ignores_nodes_only_rust_makes() {
+    let (nodes, edges) = resolve_src(&[
+        ("a.hpp", "class Gizmo {};\n"),
+        (
+            "b.cpp",
+            "Gizmo *f(void) { return 0; }\nint g(MaxN n) { return 0; }\n",
+        ),
+        ("v.cpp", "int MaxN = 3;\n"),
+    ]);
+    assert!(
+        edges.iter().any(|e| e[0] == "b.cpp:g()")
+            && edges
+                .iter()
+                .all(|e| e[1] != "references" || e[2] != "v.cpp:MaxN"),
+        "{nodes:?} {edges:?}"
+    );
+    check_edges(&edges, &[["b.cpp:f()", "references", "a.hpp:Gizmo"]], &[]);
+}
+
+// D-187, upstream `ensure_named_node`: a reference whose file-scoped id is the referrer's own
+// makes no edge, even when the corpus holds one type of that name.
+#[test]
+fn test_c_reference_to_the_referrers_own_id_makes_no_edge_before_binding() {
+    let (_, edges) = resolve_src(&[
+        ("p.c", "Widget *widget(void) { return 0; }\n"),
+        ("q.cpp", "Widget *widget2(void) { return 0; }\n"),
+        ("t.hpp", "class Widget {};\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[["q.cpp:widget2()", "references", "t.hpp:Widget"]],
+        &[],
+    );
+    assert!(edges.iter().all(|e| e[0] != "p.c:widget()"), "{edges:?}");
+}
+
+// D-187, upstream `_rewire_unique_stub_nodes`: a function of the file defined after the reference
+// does not stop the name from binding to the one type of the corpus.
+#[test]
+fn test_cpp_reference_falls_through_to_the_unique_type() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a/derived.cpp",
+            "Widget *mk(int z) { return 0; }\nvoid Widget(void) {}\n",
+        ),
+        ("b/widget.hpp", "class Widget {};\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[["a/derived.cpp:mk()", "references", "b/widget.hpp:Widget"]],
+        &[],
     );
 }
 
@@ -583,17 +727,18 @@ geo::Point Shape::far(Other o) { return geo::Point(); }
     check_edges(
         &edges,
         &[
-            ["shape.cpp:Shape", "inherits", "types.hpp:Base"],
+            // Point and Base have two definitions in the corpus: no unique type to bind.
+            ["shape.cpp:Shape", "inherits", ":Base"],
             ["shape.cpp:Shape", "inherits", ":Missing"],
             ["shape.cpp:Shape", "references", "types.hpp:Dep"],
             ["shape.cpp:Shape", "references", ":vector"],
-            ["shape.cpp:Shape", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape", "references", ":Point"],
             ["shape.cpp:Shape", "references", ":Unknown"],
-            ["shape.cpp:Shape.center()", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape.center()", "references", ":Point"],
             ["shape.cpp:Shape.center()", "references", ":string"],
-            ["shape.cpp:ident()", "references", "types.hpp:Point"],
+            ["shape.cpp:ident()", "references", ":Point"],
             ["shape.cpp:Shape.far()", "references", ":Other"],
-            ["shape.cpp:Shape.far()", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape.far()", "references", ":Point"],
         ],
         &[],
     );

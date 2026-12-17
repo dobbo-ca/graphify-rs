@@ -364,7 +364,6 @@ pub struct Result {
     /// graphify-rs-0gc.41: the node ids of the methods of an anonymous `export default {..}`.
     pub default_members: Vec<String>,
     pub exports: Vec<String>,
-    pub type_aliases: Vec<String>,
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
     pub java_ovl: Vec<String>,
@@ -389,6 +388,12 @@ pub struct Result {
     pub py_props: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
+    /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
+    /// the target of a C-family reference.
+    pub plain_c: bool,
+    /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
+    /// `const`, a C++ namespace or file-scope variable): no C-family reference binds to them.
+    pub rust_only: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -410,7 +415,6 @@ gostd::json_fields!(decode Result, "extract.Result", {
     default => "Default" omitempty,
     default_members => "DefaultMembers" omitempty,
     exports => "Exports" omitempty,
-    type_aliases => "TypeAliases" omitempty,
     java_rets => "JavaRets" omitempty,
     java_ovl => "JavaOvl" omitempty,
     cs_types => "CsTypes" omitempty,
@@ -421,6 +425,8 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,
     over_budget => "OverBudget" omitempty,
+    plain_c => "PlainC" omitempty,
+    rust_only => "RustOnly" omitempty,
 });
 
 impl Result {

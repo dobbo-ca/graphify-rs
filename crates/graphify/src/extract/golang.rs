@@ -368,6 +368,7 @@ impl Builder {
                     continue;
                 };
                 self.add_node(&id, &name, line(v));
+                self.res.rust_only.push(id.clone());
                 self.contains(&id, line(v));
                 self.go_refs(&id, typ, &no_skip, src, line(s), pkgs);
                 if is_const && seq_iota {

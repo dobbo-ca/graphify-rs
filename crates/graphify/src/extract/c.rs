@@ -18,7 +18,8 @@ use crate::model::{Confidence, Edge, Relation};
 pub(crate) fn extract_c(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::c::language(), |root| {
         let mut b = Builder::new(rel);
-
+        // Upstream makes no type node for a plain C file, so none is a reference target.
+        b.res.plain_c = true;
         c_items(&mut b, root, src);
         b.res
     })
@@ -45,29 +46,13 @@ fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
                 c_static_decl(b, n, src);
                 // A struct/union/enum can be introduced inside a declaration
                 // (`struct S {...} x;`) or a typedef (`typedef struct {...} S;`).
-                if let Some(spec) = n.child_by_field_name("type") {
-                    // `typedef struct _kv kv;`: kv names the tag _kv. Any other
-                    // type has no tag.
-                    let mut tag = String::new();
-                    if matches!(
+                if let Some(spec) = n.child_by_field_name("type")
+                    && matches!(
                         spec.kind(),
                         "struct_specifier" | "union_specifier" | "enum_specifier"
-                    ) {
-                        c_type(b, spec, src);
-                        tag = field_text(spec, "name", src);
-                    }
-                    if n.kind() == "type_definition" {
-                        for j in 0..n.child_count() {
-                            let Some(d) = n.child(j) else { continue };
-                            if n.field_name_for_child(j) == Some("declarator")
-                                && d.kind() == "type_identifier"
-                            {
-                                b.res
-                                    .type_aliases
-                                    .push(format!("{} {}", node_text(d, src), tag));
-                            }
-                        }
-                    }
+                    )
+                {
+                    c_type(b, spec, src);
                 }
             }
             _ => {}

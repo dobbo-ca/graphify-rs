@@ -165,7 +165,6 @@ impl Result {
         for (key, v) in [
             (r#","DefaultMembers":"#, &self.default_members),
             (r#","Exports":"#, &self.exports),
-            (r#","TypeAliases":"#, &self.type_aliases),
             (r#","JavaRets":"#, &self.java_rets),
             (r#","JavaOvl":"#, &self.java_ovl),
             (r#","CsTypes":"#, &self.cs_types),
@@ -174,6 +173,7 @@ impl Result {
             (r#","GoFields":"#, &self.go_fields),
             (r#","PyProps":"#, &self.py_props),
             (r#","GoIfaces":"#, &self.go_ifaces),
+            (r#","RustOnly":"#, &self.rust_only),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());
@@ -182,6 +182,9 @@ impl Result {
         }
         if self.over_budget {
             b.extend_from_slice(br#","OverBudget":true"#);
+        }
+        if self.plain_c {
+            b.extend_from_slice(br#","PlainC":true"#);
         }
         b.push(b'}');
         Ok(())
