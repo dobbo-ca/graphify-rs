@@ -109,6 +109,8 @@ pub struct TypeRef {
     pub deco: bool,
     pub qual: String,
     pub arg: bool,
+    /// A C# stub shared by every file under the bare name's id (not part of the Go wire form).
+    pub bare: bool,
 }
 
 gostd::json_fields!(decode TypeRef, "extract.TypeRef", {

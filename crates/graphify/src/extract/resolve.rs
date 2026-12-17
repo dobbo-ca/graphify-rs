@@ -818,6 +818,8 @@ pub fn resolve_parts(
                 };
                 tgt = if std_ref {
                     make_id(&["std", &label])
+                } else if t.bare {
+                    make_id(&[&label])
                 } else {
                     make_id(&[&t.file, &label])
                 };
@@ -827,7 +829,7 @@ pub fn resolve_parts(
                 }
                 // A salted type of the file (D-040) owns it too.
                 let type_owned =
-                    !go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty();
+                    !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
                 if node(&tgt).is_some() || type_owned {
                     // A C or C++ stub is a different node from it: it takes a salted id, and so
                     // does a Java one when a file-level function `size()` owns the id of `Size`.

@@ -329,9 +329,6 @@ impl Ex<'_> {
                 // header it could not parse) or in a preprocessor group; it belongs to no type.
                 "method_declaration" => self.cs_loose_method(c),
                 "ERROR" => self.cs_items(c, ifaces, ns.clone(), uses.clone()),
-                k if k.starts_with("preproc_") => {
-                    self.cs_items(c, ifaces, ns.clone(), uses.clone());
-                }
                 "using_directive" => {
                     self.cs_using(c);
                     let u = cs_use_code(&node_text(c, src));
@@ -402,8 +399,19 @@ impl Ex<'_> {
         self.own_nested = HashSet::new();
         self.b.nested.scope.clear();
         let tps = cs_type_params(n, &HashSet::new(), src);
+        let from = self.b.res.type_refs.len();
         cs_signature(&mut self.b, &id, n, &HashSet::new(), src);
+        for t in &mut self.b.res.type_refs[from..] {
+            t.bare = true;
+        }
+        let from = self.b.res.type_refs.len();
         self.cs_calls(n, &id, &HashMap::new(), &tps);
+        // Upstream draws no reference for a generic argument in such a body.
+        let mut i = 0;
+        self.b.res.type_refs.retain(|t| {
+            i += 1;
+            i <= from || !t.arg
+        });
     }
 
     /// D-124: a delegate is a body-less type node with no constructor.
