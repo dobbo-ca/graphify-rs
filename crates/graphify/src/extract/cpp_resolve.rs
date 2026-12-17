@@ -460,6 +460,11 @@ impl CppTypes {
         }
     }
 
+    /// Whether `id` is a class forward declaration that folds into its definition.
+    pub(crate) fn is_folded_forward(&self, id: &str) -> bool {
+        self.forwards.iter().any(|(f, _)| f == id)
+    }
+
     /// The class of the C++ method `id` ("" when it has none, or two).
     pub(crate) fn class_of(&self, id: &str) -> &str {
         self.class_of.get(id).map_or("", String::as_str)

@@ -190,7 +190,6 @@ fn full() -> Result {
         default: s(13),
         default_members: Vec::new(),
         exports: vec![s(14), s(15)],
-        type_aliases: vec![s(16), s(17)],
         java_rets: vec![s(18), s(19)],
         java_ovl: vec!["m a b 1".to_string(), "c 0 2".to_string()],
         cs_types: vec![s(20), s(21)],
@@ -204,6 +203,7 @@ fn full() -> Result {
             "Handler hc net/http.Client".to_string(),
         ],
         over_budget: true,
+        plain_c: true,
     }
 }
 

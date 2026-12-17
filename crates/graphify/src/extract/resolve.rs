@@ -28,7 +28,7 @@ use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_PROP_RECV, py_spec_stem};
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
 
@@ -525,17 +525,20 @@ pub fn resolve_parts(
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
-    // C typedef name -> each tag it stands for and the file that says so.
-    let mut ctags: HashMap<String, Vec<Key2>> = HashMap::new();
-    for r in results {
-        for a in &r.type_aliases {
-            let (name, tag) = a.split_once(' ').unwrap_or((a, ""));
-            ctags
-                .entry(name.to_string())
-                .or_default()
-                .push(k2(tag, &r.file));
-        }
-    }
+    let cpp = CppTypes::new(results);
+    // Files of plain C: upstream makes no type node for them, so none is a reference target.
+    let plain_c: HashSet<&str> = results
+        .iter()
+        .filter(|r| r.plain_c)
+        .map(|r| r.file.as_str())
+        .collect();
+    // Names used as a base type: a stub for one is never bound to a function.
+    let base_names: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| &r.type_refs)
+        .filter(|t| matches!(t.relation.as_str(), "inherits" | "implements" | "extends"))
+        .map(|t| t.name.as_str())
+        .collect();
     for r in results {
         let js = !r.type_refs.is_empty() && js_like(&r.file);
         let bound = if js { jm.bound(r) } else { HashMap::new() };
@@ -546,22 +549,20 @@ pub fn resolve_parts(
                 alias.entry(&a.local).or_default().push(a);
             }
         }
+        // Each node's place in the walk: a reference binds to a function of its file that
+        // came before it (upstream `ensure_named_node`).
+        let npos: HashMap<&str, usize> = if r.type_refs.is_empty() {
+            HashMap::new()
+        } else {
+            r.nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.id.as_str(), i))
+                .collect()
+        };
         for t in &r.type_refs {
             let is_ref = t.relation == "references";
-            let mut name = t.name.clone();
-            let (mut no_tag, mut via_tag) = (false, false);
-            let ext0 = path::ext(&t.file);
-            if is_ref
-                && (ext0 == ".c" || ext0 == ".h")
-                && ctags.get(&name).is_some_and(|v| !v.is_empty())
-                && type_defs(ids2(&local, &t.file, &name), &name, &id_file).is_empty()
-            {
-                let (tag, ok) = ctag(&ctags, &imported, &t.file, &name);
-                (no_tag, via_tag) = (!ok, ok);
-                if ok {
-                    name = tag;
-                }
-            }
+            let name = t.name.clone();
             let ext = to_lower(path::ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
@@ -580,21 +581,28 @@ pub fn resolve_parts(
                         to_lower(&stem_name(f)) == q || to_lower(&path::base(&path::dir(f))) == q
                     });
                 }
-                // A type of another C or C++ source file is not in scope, but for one this
-                // file includes and for the struct behind a typedef.
-                if c_fam && !via_tag {
+                // Upstream makes no type node for plain C, and a forward declaration that folds
+                // into its definition is one type with it.
+                if c_fam {
                     ids = keep(&ids, |id| {
-                        let f = text(&id_file, id);
-                        f == t.file
-                            || imported.has(&t.file, f)
-                            || !is_c_source(&to_lower(path::ext(f)))
+                        !plain_c.contains(text(&id_file, id)) && !cpp.is_folded_forward(id)
                     });
                 }
                 ids
             };
             let mut tgt = String::new();
-            let mut stub_only = no_tag;
+            let mut stub_only = false;
             let own = ids2(&local, &t.file, &name);
+            // A function of this file already walked when the reference was.
+            let own_fn = npos
+                .get(t.from_id.as_str())
+                .filter(|_| c_fam)
+                .and_then(|&at| {
+                    type_defs(own, &name, &id_file).into_iter().find(|id| {
+                        node(id) == Some(true) && npos.get(id.as_str()).is_some_and(|&p| p < at)
+                    })
+                })
+                .unwrap_or_default();
             let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
             // graphify-rs-0gc.79: a `std::`-qualified C++ type is the standard library's.
             let std_ref = t.qual == "std" && c_fam;
@@ -656,7 +664,11 @@ pub fn resolve_parts(
                 let c = cands(own, &name);
                 if c.len() == 1 {
                     tgt = c[0].clone();
-                } else if !type_defs(own, &name, &id_file).is_empty() {
+                } else if !own_fn.is_empty() {
+                    tgt.clone_from(&own_fn);
+                } else if !type_defs(own, &name, &id_file).is_empty()
+                    && !plain_c.contains(t.file.as_str())
+                {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
                 } else if t.qual.is_empty() {
@@ -724,7 +736,26 @@ pub fn resolve_parts(
                 };
                 stub_only = true;
             }
-            if tgt.is_empty() && !js && !stub_only {
+            if tgt.is_empty() && !js && !stub_only && c_fam {
+                // Upstream binds a name only to the one type of the corpus; else to its one
+                // function, unless the name is a base type.
+                let all = cands(ids(&global, &name), &name);
+                tgt = if all.len() == 1 {
+                    all[0].clone()
+                } else if base_names.contains(name.as_str()) {
+                    String::new()
+                } else {
+                    let fns = keep(&type_defs(ids(&global, &name), &name, &id_file), |id| {
+                        node(id) == Some(true)
+                    });
+                    if fns.len() == 1 {
+                        fns[0].clone()
+                    } else {
+                        String::new()
+                    }
+                };
+            }
+            if tgt.is_empty() && !js && !stub_only && !c_fam {
                 tgt = disambiguate(
                     &cands(ids(&global, &name), &name),
                     &t.file,
@@ -763,7 +794,11 @@ pub fn resolve_parts(
                 if node(&tgt).is_some()
                     || (!go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty())
                 {
-                    continue;
+                    // A C or C++ stub is a different node from it: it takes a salted id.
+                    if !c_fam {
+                        continue;
+                    }
+                    tgt = salt_id(&tgt, &t.file);
                 }
                 if stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
@@ -925,7 +960,6 @@ pub fn resolve_parts(
             (lo, n) = (hi + 1, 0);
         }
     }
-    let cpp = CppTypes::new(results);
     // Go struct field types by package directory, struct and field.
     let mut go_fields: HashMap<String, String> = HashMap::new();
     let clauses = go_clauses(results);
@@ -4098,30 +4132,6 @@ impl<'a> ImportedSet<'a> {
         }
         memo.as_ref().is_some_and(|(_, s)| s.contains(t))
     }
-}
-
-/// Go `ctag`: the tag a C file means by a typedef name: what the typedefs it can see say, else
-/// what all of the corpus says. `false` when they disagree or name no tag.
-fn ctag(
-    ctags: &HashMap<String, Vec<Key2>>,
-    imported: &ImportedSet<'_>,
-    file: &str,
-    name: &str,
-) -> (String, bool) {
-    let all = ctags.get(name).map_or(&[][..], Vec::as_slice);
-    let vis: Vec<Key2> = all
-        .iter()
-        .filter(|r| r[1] == file || imported.has(file, &r[1]))
-        .cloned()
-        .collect();
-    let recs = if vis.is_empty() { all } else { &vis[..] };
-    let Some(first) = recs.first() else {
-        return (String::new(), false);
-    };
-    if recs.iter().any(|r| r[0].is_empty() || r[0] != first[0]) {
-        return (String::new(), false);
-    }
-    (first[0].clone(), true)
 }
 
 /// Go `cSource`: the extensions of C and C++ source files.

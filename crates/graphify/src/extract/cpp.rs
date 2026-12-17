@@ -370,29 +370,15 @@ impl Cpp {
                 | "declaration_list"
                 | "ERROR" => self.cpp_items(c, src),
                 "type_definition" => {
-                    // `typedef struct S {...} T;` defines S, and T names the tag S.
-                    let mut tag = String::new();
+                    // `typedef struct S {...} T;` defines S.
                     if let Some(spec) = c.child_by_field_name("type")
                         && matches!(
                             spec.kind(),
                             "struct_specifier" | "union_specifier" | "enum_specifier"
                         )
+                        && spec.child_by_field_name("body").is_some()
                     {
-                        if spec.child_by_field_name("body").is_some() {
-                            self.cpp_type(spec, src);
-                        }
-                        tag = cpp_name_text(spec.child_by_field_name("name"), src);
-                    }
-                    for j in 0..c.child_count() {
-                        let Some(d) = c.child(j) else { continue };
-                        if c.field_name_for_child(j) == Some("declarator")
-                            && d.kind() == "type_identifier"
-                        {
-                            self.b
-                                .res
-                                .type_aliases
-                                .push(format!("{} {}", node_text(d, src), tag));
-                        }
+                        self.cpp_type(spec, src);
                     }
                     self.cpp_alias_nodes(c, src);
                 }

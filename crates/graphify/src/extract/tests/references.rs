@@ -503,7 +503,7 @@ func F[U any](l *Local, u U, vs ...Inner) (n int, err error) { return }
 
 // Upstream 0.9.88 on fixtures c1, c3, c6: a typedef name in a return or
 // parameter type gives references; `struct S` and primitive types give
-// nothing. Not copied: upstream has no struct node, so its target is a stub.
+// nothing. Upstream has no node for a plain C struct, so its target is a stub (D-187).
 #[test]
 fn test_c_references() {
     let (nodes, edges) = resolve_src(&[
@@ -531,24 +531,74 @@ Pt (*getfp(Arg a))(Inner) { return 0; }
     check_edges(
         &edges,
         &[
-            ["main.c:make_point()", "references", "types.h:Point"],
-            ["main.c:area()", "references", "types.h:Point"],
+            ["main.c:make_point()", "references", ":Point"],
+            ["main.c:area()", "references", ":Point"],
             ["main.c:area()", "references", ":Missing"],
             ["main.c:area()", "references", ":FILE"],
             ["main.c:getfp()", "references", ":Pt"],
             ["main.c:getfp()", "references", ":Arg"],
             ["main.c:paren()", "references", ":Missing"],
             ["main.c:PREFIX()", "references", ":FILE"],
-            ["kv.c:kvlen()", "references", "kv.c:_kv"], // not the unrelated kv of bench.c
+            ["kv.c:kvlen()", "references", ":kv"],
         ],
-        // struct Box is a tag, not a typedef name
-        &[["main.c:make_point()", "references", "types.h:Box"]],
+        // struct Box is a tag, not a typedef name; a plain C struct is never bound to
+        &[
+            ["main.c:make_point()", "references", "types.h:Box"],
+            ["main.c:make_point()", "references", "types.h:Point"],
+            ["kv.c:kvlen()", "references", "kv.c:_kv"],
+        ],
     );
     check_no_stubs(
         &nodes,
         &[
-            "uint32_t", "size_t", "Other", "Inner", "Box", "int", "name3", "kv",
+            "uint32_t", "size_t", "Other", "Inner", "Box", "int", "name3",
         ],
+    );
+}
+
+// D-187, upstream `_rewire_unique_stub_nodes`: a C or C++ reference binds only to the one type of
+// the corpus with its name; two types of that name leave a stub.
+#[test]
+fn test_c_family_reference_binds_only_to_a_unique_type() {
+    let (_, edges) = resolve_src(&[
+        ("solo.hpp", "class Solo {};\nclass Dup {};\n"),
+        ("dup.hpp", "class Dup {};\n"),
+        ("use.c", "Solo f(Dup d) { return 0; }\n"),
+        ("use.cpp", "Solo g(Dup d) { return 0; }\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["use.c:f()", "references", "solo.hpp:Solo"],
+            ["use.c:f()", "references", ":Dup"],
+            ["use.cpp:g()", "references", "solo.hpp:Solo"],
+            ["use.cpp:g()", "references", ":Dup"],
+        ],
+        &[["use.c:f()", "references", "solo.hpp:Dup"]],
+    );
+}
+
+// D-187, upstream `ensure_named_node`: a reference binds to a function of its own file that
+// came before it, even when another file has one too; a later one is a stub with its own id, unless it is the one function of the corpus.
+#[test]
+fn test_c_reference_binds_to_an_earlier_function_of_its_file() {
+    let (_, edges) = resolve_src(&[
+        (
+            "a.c",
+            "int first(void) { return 0; }\nfirst second(void) { return 0; }\nlater third(void) { return 0; }\nint later(void) { return 0; }\n",
+        ),
+        (
+            "b.c",
+            "int first(void) { return 0; }\nint later(void) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["a.c:second()", "references", "a.c:first()"],
+            ["a.c:third()", "references", ":later"],
+        ],
+        &[["a.c:third()", "references", "a.c:later()"]],
     );
 }
 
@@ -583,17 +633,18 @@ geo::Point Shape::far(Other o) { return geo::Point(); }
     check_edges(
         &edges,
         &[
-            ["shape.cpp:Shape", "inherits", "types.hpp:Base"],
+            // Point and Base have two definitions in the corpus: no unique type to bind.
+            ["shape.cpp:Shape", "inherits", ":Base"],
             ["shape.cpp:Shape", "inherits", ":Missing"],
             ["shape.cpp:Shape", "references", "types.hpp:Dep"],
             ["shape.cpp:Shape", "references", ":vector"],
-            ["shape.cpp:Shape", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape", "references", ":Point"],
             ["shape.cpp:Shape", "references", ":Unknown"],
-            ["shape.cpp:Shape.center()", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape.center()", "references", ":Point"],
             ["shape.cpp:Shape.center()", "references", ":string"],
-            ["shape.cpp:ident()", "references", "types.hpp:Point"],
+            ["shape.cpp:ident()", "references", ":Point"],
             ["shape.cpp:Shape.far()", "references", ":Other"],
-            ["shape.cpp:Shape.far()", "references", "types.hpp:Point"],
+            ["shape.cpp:Shape.far()", "references", ":Point"],
         ],
         &[],
     );
