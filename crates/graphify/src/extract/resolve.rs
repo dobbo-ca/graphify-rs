@@ -818,6 +818,8 @@ pub fn resolve_parts(
                 };
                 tgt = if std_ref {
                     make_id(&["std", &label])
+                } else if t.bare {
+                    make_id(&[&label])
                 } else {
                     make_id(&[&t.file, &label])
                 };
@@ -826,11 +828,12 @@ pub fn resolve_parts(
                     continue;
                 }
                 // A salted type of the file (D-040) owns it too.
-                if node(&tgt).is_some()
-                    || (!go_qual && !std_ref && !type_defs(own, &name, &id_file).is_empty())
-                {
-                    // A C or C++ stub is a different node from it: it takes a salted id.
-                    if !c_fam {
+                let type_owned =
+                    !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
+                if node(&tgt).is_some() || type_owned {
+                    // A C or C++ stub is a different node from it: it takes a salted id, and so
+                    // does a Java one when a file-level function `size()` owns the id of `Size`.
+                    if !c_fam && !(ext == ".java" && !type_owned && node(&tgt) == Some(true)) {
                         continue;
                     }
                     tgt = salt_id(&tgt, &t.file);
@@ -1109,9 +1112,14 @@ pub fn resolve_parts(
             }
         }
     }
+    // A C# namespace is one node for every file that declares it, the first file's.
+    let mut cs_ns: HashSet<String> = HashSet::new();
     for r in results {
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
+        if r.file.ends_with(".cs") {
+            ns.retain(|n| !n.id.starts_with("csharp_namespace_") || cs_ns.insert(n.id.clone()));
+        }
         if r.file.ends_with(".go") {
             let have: HashMap<&str, &str> = r
                 .nodes
@@ -3071,7 +3079,7 @@ static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
 static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\.|\\"));
 
 /// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds.
-const MD_BUILTIN_GLOBALS: &[&str] = &[
+pub(crate) const MD_BUILTIN_GLOBALS: &[&str] = &[
     "String",
     "Number",
     "Boolean",

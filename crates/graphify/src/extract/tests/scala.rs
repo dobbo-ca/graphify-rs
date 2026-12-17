@@ -743,3 +743,21 @@ fn test_extension_receiver_without_node_in_this_file_is_file_level() {
     assert!(has_edge(&ext, "nest.scala", "contains", "area()"));
     assert!(has_edge(&ext, "PointOps.scala", "contains", "flip()"));
 }
+
+// D-188: a Scala 3 `given` is a class-like node (upstream `given_definition` is a class type):
+// `given <Type>` when anonymous, its own name when named, with its `def`s as methods.
+#[test]
+fn test_given_definition_is_a_type_with_methods() {
+    let ext = run(&[(
+        "g.scala",
+        "trait Ord[T]:\n  def compare(a: T, b: T): Int\n\n\
+         given Ord[Int] with\n  def compare(a: Int, b: Int) = a - b\n\n\
+         given intOrd: Ord[Int] with\n  def other(x: Int): Int = x\n\n\
+         object M:\n  given Ord[Long] with\n    def compare(a: Long, b: Long) = 0\n",
+    )]);
+    assert!(has_edge(&ext, "g.scala", "contains", "given Ord"));
+    assert!(has_edge(&ext, "given Ord", "method", "given Ord.compare()"));
+    assert!(has_edge(&ext, "g.scala", "contains", "intOrd"));
+    assert!(has_edge(&ext, "intOrd", "method", "intOrd.other()"));
+    assert!(has_edge(&ext, "M", "contains", "given Ord"));
+}

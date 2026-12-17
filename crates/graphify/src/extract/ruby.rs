@@ -31,7 +31,7 @@ fn mask(m: &OnceLock<u32>) -> u32 {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     let lang = ruby::language();
-    RUBY_METHOD_KINDS.get_or_init(|| lang.kind_mask(&["method"]));
+    RUBY_METHOD_KINDS.get_or_init(|| lang.kind_mask(&["method", "singleton_method"]));
     RUBY_LOCAL_KINDS.get_or_init(|| {
         lang.kind_mask(&[
             "assignment",
@@ -56,19 +56,26 @@ fn ruby_requires(name: &str) -> bool {
 pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, ruby::language(), |root| {
         let mut ruby_methods = HashSet::new();
+        let mut own = HashSet::new();
+        let mut members = HashSet::new();
         walk_kinds(Some(root), mask(&RUBY_METHOD_KINDS), |nv| {
-            ruby_methods.insert(field_text(nv, "name", src));
+            let name = field_text(nv, "name", src);
+            if let Some(t) = enclosing_type(nv) {
+                members.insert(name.clone());
+                own.insert((t, name.clone()));
+            }
+            ruby_methods.insert(name);
             true
         });
         let mut rb = Rb {
             b: Builder::new(rel),
             ruby_methods,
+            own,
+            members,
+            ns: Vec::new(),
+            singleton: false,
         };
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i) {
-                rb.ruby_statement(n, src);
-            }
-        }
+        rb.walk(root, None, false, src);
         rb.b.res
     })
 }
@@ -78,103 +85,230 @@ struct Rb {
     b: Builder,
     /// Go `rubyMethods`: method names defined in the file (bare self-sends).
     ruby_methods: HashSet<String>,
+    /// (start byte of the enclosing class or module, method name) of every def in it.
+    own: HashSet<(usize, String)>,
+    /// Names that some class or module defines (the others are free functions of the file).
+    members: HashSet<String>,
+    /// Upstream `ruby_namespace`: the `::` segments of the enclosing classes and modules.
+    ns: Vec<String>,
+    /// Inside `class << self`: its methods are class methods.
+    singleton: bool,
+}
+
+/// The start byte of the nearest class or module around `n`.
+fn enclosing_type(n: Node<'_>) -> Option<usize> {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if matches!(x.kind(), "class" | "module") {
+            return Some(x.start_byte() as usize);
+        }
+        p = x.parent();
+    }
+    None
+}
+
+/// The enclosing type of a member: its node id and its qualified name.
+type Owner<'a> = Option<(&'a str, &'a str)>;
+
+/// Upstream `config.name_field` with `name_fallback_child_types`: the `name` field, else the first
+/// child that is a constant, a scope resolution or an identifier.
+fn ruby_name_node(n: Node<'_>) -> Option<Node<'_>> {
+    n.child_by_field_name("name").or_else(|| {
+        (0..n.child_count())
+            .filter_map(|i| n.child(i))
+            .find(|c| matches!(c.kind(), "constant" | "scope_resolution" | "identifier"))
+    })
+}
+
+/// Upstream `_find_body`: the `body` field, else the first `body_statement` child.
+fn ruby_body(n: Node<'_>) -> Option<Node<'_>> {
+    n.child_by_field_name("body").or_else(|| {
+        (0..n.child_count())
+            .filter_map(|i| n.child(i))
+            .find(|c| c.kind() == "body_statement")
+    })
 }
 
 impl Rb {
-    /// Go `rubyStatement`: one top-level statement.
-    fn ruby_statement(&mut self, n: Node<'_>, src: &[u8]) {
+    /// Upstream `walk`: any node, at any depth (a def inside a block, an `unless` or a parse
+    /// error is still a def). `top` is a direct child of the program or of a class body, where a
+    /// `require` counts as an import.
+    fn walk(&mut self, n: Node<'_>, owner: Owner<'_>, top: bool, src: &[u8]) {
         match n.kind() {
-            "method" => self.ruby_method(n, src),
-            "class" | "module" => self.ruby_type(n, src),
-            "call" => ruby_require(&mut self.b, n, "", src),
-            _ => {}
-        }
-    }
-
-    /// Go `rubyMethod`.
-    fn ruby_method(&mut self, n: Node<'_>, src: &[u8]) {
-        let name = field_text(n, "name", src);
-        if name.is_empty() {
-            return;
-        }
-        let id = self.b.id(&[&name]);
-        self.b.def(&id, &name, &format!("{name}()"), line(n));
-        self.ruby_calls(n.child_by_field_name("body"), &id, src);
-    }
-
-    /// Go `rubyType`: a class or module and the methods defined directly in its body, each
-    /// method scoped under the type's bare name.
-    fn ruby_type(&mut self, n: Node<'_>, src: &[u8]) {
-        let name = ruby_const_name(n.child_by_field_name("name"), src);
-        if name.is_empty() {
-            return;
-        }
-        let type_id = self.b.id(&[&name]);
-        self.b.def(&type_id, &name, &name, line(n));
-        // The superclass lets an inherited self-send walk the chain.
-        if let Some(sup) = n.child_by_field_name("superclass") {
-            let sup_name = ruby_const_name(first_named(sup), src);
-            self.b.ref_(&type_id, &sup_name, "inherits", false, line(n));
-        }
-
-        let Some(body) = n.child_by_field_name("body") else {
-            return;
-        };
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else {
-                continue;
-            };
-            match m.kind() {
-                "method" => self.ruby_member(m, &name, &type_id, src),
-                // require/include inside a class body still counts as a file import.
-                "call" => {
-                    ruby_require(&mut self.b, m, &type_id, src);
-                    // `private def x`: the definition is an argument, still a class member.
-                    if m.child_by_field_name("receiver").is_none()
-                        && let Some(args) = m.child_by_field_name("arguments")
-                    {
-                        for j in 0..args.child_count() {
-                            if let Some(d) = args.child(j)
-                                && d.kind() == "method"
-                            {
-                                self.ruby_member(d, &name, &type_id, src);
-                            }
+            "class" | "module" => return self.ruby_type(n, owner, src),
+            "method" | "singleton_method" => return self.ruby_method(n, owner, src),
+            // `class << self` keeps its methods on the lexical class.
+            "singleton_class" if owner.is_some() => {
+                if let Some(v) = n.child_by_field_name("value")
+                    && node_text(v, src) == "self"
+                    && let Some(body) = n.child_by_field_name("body")
+                {
+                    self.singleton = true;
+                    for i in 0..body.child_count() {
+                        if let Some(c) = body.child(i) {
+                            self.walk(c, owner, false, src);
                         }
                     }
+                    self.singleton = false;
+                    return;
                 }
-                _ => {}
+            }
+            "call" => {
+                // require/include inside a class body still counts as a file import.
+                if top {
+                    ruby_require(
+                        &mut self.b,
+                        n,
+                        owner.map_or("", |o| o.0),
+                        &self.ruby_methods,
+                        src,
+                    );
+                }
+                // `private def x`: the definition is an argument, still a class member.
+                if owner.is_some()
+                    && n.child_by_field_name("receiver").is_none()
+                    && let Some(args) = n.child_by_field_name("arguments")
+                    && (0..args.child_count())
+                        .filter_map(|i| args.child(i))
+                        .any(|d| matches!(d.kind(), "method" | "singleton_method"))
+                {
+                    for i in 0..n.child_count() {
+                        let Some(c) = n.child(i) else {
+                            continue;
+                        };
+                        if c == args {
+                            for j in 0..args.child_count() {
+                                if let Some(d) = args.child(j) {
+                                    let o = matches!(d.kind(), "method" | "singleton_method")
+                                        .then_some(owner)
+                                        .flatten();
+                                    self.walk(d, o, false, src);
+                                }
+                            }
+                        } else {
+                            self.walk(c, None, false, src);
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let top = n.kind() == "program";
+        for i in 0..n.child_count() {
+            if let Some(c) = n.child(i) {
+                self.walk(c, None, top, src);
             }
         }
     }
 
-    /// A method defined in the body of the type `name` (id `type_id`).
-    fn ruby_member(&mut self, m: Node<'_>, name: &str, type_id: &str, src: &[u8]) {
-        let mname = field_text(m, "name", src);
-        if mname.is_empty() {
+    /// Go `rubyMethod` / the member branch of `rubyType`: a def, a member of `owner` when it has
+    /// one. Upstream does not look inside the body for more defs.
+    fn ruby_method(&mut self, n: Node<'_>, owner: Owner<'_>, src: &[u8]) {
+        let name = ruby_name_node(n).map_or_else(String::new, |x| node_text(x, src).into_owned());
+        if name.is_empty() {
             return;
         }
-        let mid = self.b.id(&[name, &mname]);
-        self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        let Some((type_id, type_name)) = owner else {
+            let id = self.b.id(&[&name]);
+            self.b.def(&id, &name, &format!("{name}()"), line(n));
+            self.ruby_calls(ruby_body(n), &id, false, false, src);
+            return;
+        };
+        let mid = self.b.id(&[type_name, &name]);
+        self.b
+            .add_node(&mid, &format!("{type_name}.{name}()"), line(n));
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
-            source_location: line(m),
+            source_location: line(n),
             ..Edge::default()
         });
         self.b.res.defs.push(Def {
             id: mid.clone(),
-            name: mname,
+            name,
             file: self.b.file.clone(),
             ..Def::default()
         });
-        self.ruby_calls(m.child_by_field_name("body"), &mid, src);
+        let class_method = self.singleton || n.kind() == "singleton_method";
+        self.ruby_calls(ruby_body(n), &mid, true, class_method, src);
     }
 
-    /// Go `rubyCalls`: walks a method body and records each call site.
-    fn ruby_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+    /// Go `rubyType`: a class or module, qualified by the enclosing ones (`Rack::Auth`, and
+    /// `module A::B` splits into the segments `A`, `B`), contained by its enclosing type or the
+    /// file, and the members of its body.
+    fn ruby_type(&mut self, n: Node<'_>, owner: Owner<'_>, src: &[u8]) {
+        let Some(name_node) = ruby_name_node(n) else {
+            return;
+        };
+        let segments: Vec<String> = node_text(name_node, src)
+            .split("::")
+            .map(str::to_string)
+            .collect();
+        let name = self
+            .ns
+            .iter()
+            .chain(&segments)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("::");
+        let type_id = self.b.id(&[&name]);
+        let bare = segments.last().map_or("", String::as_str);
+        match owner {
+            Some((parent_id, _)) if parent_id != type_id => {
+                self.b.add_node(&type_id, &name, line(n));
+                self.b.res.edges.push(Edge {
+                    source: parent_id.to_string(),
+                    target: type_id.clone(),
+                    relation: Relation::CONTAINS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: self.b.src,
+                    source_location: line(n),
+                    ..Edge::default()
+                });
+                self.b.res.defs.push(Def {
+                    id: type_id.clone(),
+                    name: bare.to_string(),
+                    file: self.b.file.clone(),
+                    ..Def::default()
+                });
+            }
+            _ => self.b.def(&type_id, bare, &name, line(n)),
+        }
+        // The superclass lets an inherited self-send walk the chain.
+        if let Some(sup) = n.child_by_field_name("superclass") {
+            let sup_name = ruby_const_name(first_named(sup), src);
+            self.b.ref_(&type_id, &sup_name, "inherits", false, line(n));
+        }
+
+        let Some(body) = ruby_body(n) else {
+            return;
+        };
+        let depth = self.ns.len();
+        self.ns.extend(segments);
+        for i in 0..body.child_count() {
+            if let Some(m) = body.child(i) {
+                self.walk(m, Some((&type_id, &name)), true, src);
+            }
+        }
+        self.ns.truncate(depth);
+    }
+
+    /// Go `rubyCalls`: walks a method body and records each call site. `in_type`: the method is
+    /// a member of a class or module; `class_method`: it is a class method, whose receiver-less call
+    /// of a name this file does not define is not bound (upstream never crosses the method kind,
+    /// and the name alone cannot tell the kind of a definition in another file).
+    fn ruby_calls(
+        &mut self,
+        body: Option<Node<'_>>,
+        caller_id: &str,
+        in_type: bool,
+        class_method: bool,
+        src: &[u8],
+    ) {
         let Some(body) = body else {
             return;
         };
@@ -201,21 +335,44 @@ impl Rb {
             }
             true
         });
+        let own_type = body.parent().and_then(enclosing_type);
         let b = &mut self.b;
         let ruby_methods = &self.ruby_methods;
+        let own = &self.own;
+        let members = &self.members;
         walk_kinds(Some(body), mask(&RUBY_CALL_KINDS), |c| {
             match c.kind() {
-                "call" => ruby_record_call(b, c, caller_id, src),
-                // Paren-less self-send parses as a bare identifier statement.
-                "identifier" if c.parent().is_some_and(|p| p.kind() == "body_statement") => {
+                "call" => {
+                    let bare = c.child_by_field_name("receiver").is_none();
+                    let foreign = c
+                        .child_by_field_name("method")
+                        .is_some_and(|m| !ruby_methods.contains(&*node_text(m, src)));
+                    if !(class_method && bare && foreign) {
+                        match c.child_by_field_name("method") {
+                            // A receiver-less call of a method the caller's own class defines
+                            // binds there, even when a subclass overrides it.
+                            Some(m)
+                                if own_type.is_some_and(|t| {
+                                    in_type
+                                        && bare
+                                        && matches!(m.kind(), "identifier" | "constant")
+                                        && own.contains(&(t, node_text(m, src).into_owned()))
+                                }) =>
+                            {
+                                b.call_recv(caller_id, &node_text(m, src), "self", line(c));
+                            }
+                            _ => ruby_record_call(b, c, caller_id, ruby_methods, src),
+                        }
+                    }
+                }
+                // Paren-less self-send parses as a bare identifier, unless it is the method or
+                // receiver of a call.
+                "identifier" if !c.parent().is_some_and(|p| ruby_call_part(p, c)) => {
                     let name = node_text(c, src);
                     if ruby_methods.contains(&*name) && !locals.contains(&*name) {
-                        // Inside a class it binds to that class, not by bare name.
-                        let in_type = body
-                            .parent()
-                            .and_then(|m| m.parent())
-                            .is_some_and(|p| p.kind() != "program");
-                        if in_type {
+                        // Inside a class it binds to that class, not by bare name, unless
+                        // only a free function of the file has the name.
+                        if in_type && members.contains(&*name) {
                             b.call_recv(caller_id, &name, "self", line(c));
                         } else {
                             b.call(caller_id, &name, line(c));
@@ -241,7 +398,13 @@ fn add_idents(n: Option<Node<'_>>, src: &[u8], locals: &mut HashSet<String>) {
 
 /// Go `rubyRequire`: `require 'x'` / `require_relative 'x'` record the quoted path as the import
 /// spec. If `caller_id` is non-empty, a non-require call is a call site (a call in a class body).
-fn ruby_require(b: &mut Builder, n: Node<'_>, caller_id: &str, src: &[u8]) {
+fn ruby_require(
+    b: &mut Builder,
+    n: Node<'_>,
+    caller_id: &str,
+    ruby_methods: &HashSet<String>,
+    src: &[u8],
+) {
     let Some(method) = n.child_by_field_name("method") else {
         return;
     };
@@ -256,7 +419,7 @@ fn ruby_require(b: &mut Builder, n: Node<'_>, caller_id: &str, src: &[u8]) {
         return;
     }
     if !caller_id.is_empty() {
-        ruby_record_call(b, n, caller_id, src);
+        ruby_record_call(b, n, caller_id, ruby_methods, src);
     }
 }
 
@@ -303,14 +466,44 @@ fn ruby_first_string_arg(n: Node<'_>, src: &[u8]) -> String {
 
 /// Go `rubyRecordCall`: a `call` node's callee. Both bare calls (`f(...)`) and method calls
 /// (`x.f(...)`) record the method name from the `method` field.
-fn ruby_record_call(b: &mut Builder, c: Node<'_>, caller_id: &str, src: &[u8]) {
+/// A receiver that is not a constant or `self` (`x.f`, `@x.f`) binds by the bare name of a method
+/// defined in the file, as upstream does; the typed receivers stay with `resolve`.
+fn ruby_record_call(
+    b: &mut Builder,
+    c: Node<'_>,
+    caller_id: &str,
+    ruby_methods: &HashSet<String>,
+    src: &[u8],
+) {
     let Some(method) = c.child_by_field_name("method") else {
         return;
     };
     if matches!(method.kind(), "identifier" | "constant") {
+        let name = node_text(method, src);
         let recv = recv_text(Some(c), Some(method), src);
-        b.call_recv(caller_id, &node_text(method, src), &recv, line(c));
+        if let Some(r) = c.child_by_field_name("receiver")
+            && ruby_methods.contains(&*name)
+            && match r.kind() {
+                "self" => false,
+                "identifier" | "constant" | "scope_resolution" => {
+                    !node_text(r, src).starts_with(gostd::unicode::is_upper)
+                }
+                _ => true,
+            }
+        {
+            b.call(caller_id, &name, line(c));
+        } else {
+            b.call_recv(caller_id, &name, &recv, line(c));
+        }
     }
+}
+
+/// Whether `c` is the `method` or the `receiver` field of the `call` node `p`.
+fn ruby_call_part(p: Node<'_>, c: Node<'_>) -> bool {
+    p.kind() == "call"
+        && ["method", "receiver"]
+            .iter()
+            .any(|f| p.child_by_field_name(f) == Some(c))
 }
 
 #[cfg(test)]

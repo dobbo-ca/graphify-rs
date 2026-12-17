@@ -11,6 +11,7 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
+use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `ktCallKinds`, named by [`register_kinds`].
@@ -262,6 +263,8 @@ impl Builder {
             }
             match callee.kind() {
                 "identifier" if !bare => {}
+                // Upstream binds no bare call to a builtin global's name (`set(x)`).
+                "identifier" if MD_BUILTIN_GLOBALS.contains(&&*node_text(callee, src)) => {}
                 "identifier" => self.call(caller_id, &node_text(callee, src), line(c)),
                 "navigation_expression" => {
                     if let Some(nm) = kt_nav_name(callee) {

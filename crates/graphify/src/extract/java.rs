@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
+use gostd::strings::equal_fold;
 
 use super::builder::{
     Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk_kinds,
@@ -15,7 +16,7 @@ use super::extract::{CallText, Def, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
-use super::resolve::{contains, keep};
+use super::resolve::{MD_BUILTIN_GLOBALS, contains, keep};
 use crate::model::{Confidence, Edge, File, Relation, file_of};
 
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
@@ -25,19 +26,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
         // Go `javaRets` (a map on the builder): method id -> declared return type.
         let mut rets: HashMap<String, String> = HashMap::new();
 
-        for i in 0..root.child_count() {
-            let Some(n) = root.child(i) else { continue };
-            match n.kind() {
-                "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
-                | "annotation_type_declaration" => java_type(&mut b, &mut rets, n, None, src),
-                "import_declaration" => java_import(&mut b, n, src),
-                "package_declaration" => b.res.go_pkg = jvm_package(n, src),
-                _ => {}
-            }
-        }
+        java_walk(&mut b, &mut rets, root, src);
         for d in &b.res.defs {
             if let Some(t) = rets.remove(&d.id)
                 && !t.is_empty()
@@ -68,6 +57,69 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
         });
         b.res
     })
+}
+
+/// Upstream's generic walk: a type, import or method found anywhere outside a type (an `ERROR`
+/// node of a truncated or mutated file holds them) counts as at the top. A method there has no
+/// owner, so it is a file-level function `name()` (a constructor too).
+fn java_walk(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, src: &[u8]) {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        match c.kind() {
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration" => java_type(b, rets, c, None, src),
+            "method_declaration" | "constructor_declaration" => java_function(b, c, src),
+            "import_declaration" => java_import(b, c, src),
+            "package_declaration" if n.kind() == "program" => b.res.go_pkg = jvm_package(c, src),
+            _ => java_walk(b, rets, c, src),
+        }
+    }
+}
+
+/// A method outside any type (see [`java_walk`]): `name()` under the file, with its calls and the
+/// types of its parameters, return and annotations.
+fn java_function(b: &mut Builder, m: Node<'_>, src: &[u8]) {
+    let name = field_text(m, "name", src);
+    if name.is_empty() {
+        return;
+    }
+    let id = b.id(&[&name]);
+    b.def(&id, &name, &format!("{name}()"), line(m));
+    java_calls(b, m.child_by_field_name("body"), &id, src);
+    let refs = b.res.type_refs.len();
+    let skip = java_type_params(m, src, &HashSet::new());
+    if let Some(ps) = m.child_by_field_name("parameters") {
+        for i in 0..ps.named_child_count() {
+            if let Some(p) = ps.named_child(i) {
+                match p.kind() {
+                    "formal_parameter" => {
+                        java_type_refs(b, &id, p.child_by_field_name("type"), &skip, false, src)
+                    }
+                    "spread_parameter" => {
+                        java_type_refs(b, &id, java_spread_type(p), &skip, false, src)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    java_type_refs(b, &id, m.child_by_field_name("type"), &skip, false, src);
+    java_annotations(b, &id, m, &skip, src);
+    // Upstream finds a type named like the function (`Size` in `size()`) under the function's own id.
+    // D-189: a type the file imports by name gets no edge (upstream makes the full-name node).
+    let kept = b.res.type_refs.split_off(refs);
+    let imps = &b.res.imps;
+    let keep = |t: &&crate::extract::extract::TypeRef| {
+        !equal_fold(&t.name, &name)
+            && !imps
+                .iter()
+                .any(|i| i.spec.rsplit('.').next() == Some(t.name.as_str()))
+    };
+    let kept: Vec<_> = kept.iter().filter(keep).cloned().collect();
+    b.res.type_refs.extend(kept);
 }
 
 /// D-162: a nested type that [`java_type`] reads (a member of a type, however deep) has a node, so
@@ -177,10 +229,13 @@ fn java_type(
             }
             "enum_constant" => java_enum_constant(b, rets, &type_id, m, src),
             "enum_body_declarations" => {
-                // Enum methods have no node here, only the fields count.
                 for j in 0..m.named_child_count() {
                     let Some(f) = m.named_child(j) else { continue };
                     match f.kind() {
+                        // Upstream labels an enum's methods `.name()`, with no type before the dot.
+                        "method_declaration" | "constructor_declaration" => {
+                            java_member(b, rets, &type_id, "", f, &skip, src)
+                        }
                         "field_declaration" => java_type_refs(
                             b,
                             &type_id,
@@ -607,6 +662,12 @@ fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
     walk_kinds(body, mask, |c| {
         if let Some(name) = c.child_by_field_name("name") {
+            // Upstream binds no bare call to a builtin global's name (`set(x)`, `max(a, b)`).
+            if c.child_by_field_name("object").is_none()
+                && MD_BUILTIN_GLOBALS.contains(&&*node_text(name, src))
+            {
+                return true;
+            }
             let mut recv = recv_text(Some(c), Some(name), src);
             if let Some(obj) = c.child_by_field_name("object") {
                 let k = obj.kind();

@@ -109,6 +109,8 @@ pub struct TypeRef {
     pub deco: bool,
     pub qual: String,
     pub arg: bool,
+    /// A C# stub shared by every file under the bare name's id.
+    pub bare: bool,
 }
 
 gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
@@ -121,6 +123,7 @@ gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
     deco => "Deco" omitempty,
     qual => "Qual" omitempty,
     arg => "Arg" omitempty,
+    bare => "Bare" omitempty,
 });
 
 /// Go `Imp.Dyn` values: a file's dynamic import, a function's deferred import.

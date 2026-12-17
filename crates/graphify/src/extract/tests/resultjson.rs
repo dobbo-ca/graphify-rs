@@ -92,6 +92,7 @@ fn full() -> Result {
                 deco: true,
                 qual: s(6),
                 arg: true,
+                bare: true,
             },
             TypeRef {
                 from_id: s(7),

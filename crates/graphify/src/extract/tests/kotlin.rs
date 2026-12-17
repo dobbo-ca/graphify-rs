@@ -908,3 +908,29 @@ fn smoke_extract_kotlin_sources() {
         );
     }
 }
+
+/// Upstream binds no bare call to a builtin global's name, even when the file defines it.
+#[test]
+fn kotlin_bare_builtin_call_binds_nothing() {
+    kinds::register_kinds();
+    let rel = "t.kt".to_string();
+    let src = "fun set(x: Int) {}\nfun helper() {}\nfun top() { set(1); helper() }\n";
+    let ext = resolve(&[file_from_bytes(&rel, src.as_bytes())], &[rel], 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| n.label.clone())
+    };
+    let calls: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.to_string() == "calls")
+        .map(|e| (label(&e.source), label(&e.target)))
+        .collect();
+    assert!(
+        calls.contains(&("top()".to_string(), "helper()".to_string())),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.1 == "set()"), "{calls:?}");
+}

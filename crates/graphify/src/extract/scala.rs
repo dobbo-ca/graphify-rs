@@ -94,7 +94,9 @@ impl Builder {
                     self.scala_extension(n, local, &HashSet::new(), src)
                 }
                 "class_definition" | "object_definition" | "trait_definition"
-                | "enum_definition" | "package_object" => self.scala_type(n, local, src),
+                | "enum_definition" | "package_object" | "given_definition" => {
+                    self.scala_type(n, local, src)
+                }
                 "import_declaration" => self.scala_import(n, src),
                 "package_clause" => {
                     // Braced `package foo { ... }` nests definitions in a template body.
@@ -127,7 +129,7 @@ impl Builder {
     /// Go `scalaType` records a class/object/trait/enum and the methods in its template body,
     /// scoping each method under the type's name.
     fn scala_type(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
-        let name = field_text(n, "name", src);
+        let name = scala_type_name(n, src);
         if name.is_empty() {
             return;
         }
@@ -165,7 +167,11 @@ impl Builder {
             }
             if matches!(
                 m.kind(),
-                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+                "class_definition"
+                    | "object_definition"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "given_definition"
             ) {
                 self.scala_nested_type(m, &type_id, &name, &skip, src);
                 continue;
@@ -208,7 +214,7 @@ impl Builder {
         outer: &HashSet<String>,
         src: &[u8],
     ) {
-        let name = field_text(n, "name", src);
+        let name = scala_type_name(n, src);
         if name.is_empty() {
             return;
         }
@@ -241,7 +247,11 @@ impl Builder {
             }
             if matches!(
                 m.kind(),
-                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+                "class_definition"
+                    | "object_definition"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "given_definition"
             ) {
                 self.scala_nested_type(m, &type_id, &path, &skip, src);
             } else {
@@ -566,6 +576,41 @@ impl Builder {
             }
         }
     }
+}
+
+/// The name of a type definition; an anonymous `given` is named after its type.
+fn scala_type_name(n: Node<'_>, src: &[u8]) -> String {
+    let name = field_text(n, "name", src);
+    if name.is_empty() && n.kind() == "given_definition" {
+        return scala_given_name(n, src);
+    }
+    name
+}
+
+/// Upstream `_scala_given_synthetic_name`: `given <Type>` for an anonymous given, `given` when
+/// the type names no base.
+fn scala_given_name(n: Node<'_>, src: &[u8]) -> String {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        let base = match c.kind() {
+            "generic_type" => (0..c.child_count()).filter_map(|j| c.child(j)).find(|x| {
+                matches!(
+                    x.kind(),
+                    "type_identifier" | "stable_type_identifier" | "identifier"
+                )
+            }),
+            "type_identifier" | "stable_type_identifier" => Some(c),
+            _ => None,
+        };
+        if let Some(b) = base {
+            let t = node_text(b, src);
+            let t = gostd::strings::trim_space(&t);
+            if !t.is_empty() {
+                return format!("given {t}");
+            }
+        }
+    }
+    "given".to_string()
 }
 
 /// Pushes the named children of `n` in reverse, so popping visits them in order.

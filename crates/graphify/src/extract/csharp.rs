@@ -16,6 +16,7 @@ use gostd::unicode::is_upper;
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
+use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation};
 
 /// Go `csCallKinds`, named by [`register_kinds`].
@@ -324,6 +325,10 @@ impl Ex<'_> {
                 k if is_type_decl(k) => self.cs_type(c, ifaces, &ns, &uses),
                 "delegate_declaration" => self.cs_delegate(c, &ns),
                 "local_function_statement" => self.cs_func(c),
+                // Upstream's walk reaches a method that tree-sitter left in an ERROR (a type
+                // header it could not parse) or in a preprocessor group; it belongs to no type.
+                "method_declaration" => self.cs_loose_method(c),
+                "ERROR" => self.cs_items(c, ifaces, ns.clone(), uses.clone()),
                 "using_directive" => {
                     self.cs_using(c);
                     let u = cs_use_code(&node_text(c, src));
@@ -332,13 +337,16 @@ impl Ex<'_> {
                     }
                 }
                 "namespace_declaration" => {
+                    let inner = cs_namespace(&ns, c, src);
+                    self.cs_ns_node(c, &inner);
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.cs_items(body, ifaces, cs_namespace(&ns, c, src), uses.clone());
+                        self.cs_items(body, ifaces, inner, uses.clone());
                     }
                 }
                 "file_scoped_namespace_declaration" => {
                     // Members follow as siblings, not children.
                     ns = cs_namespace(&ns, c, src);
+                    self.cs_ns_node(c, &ns);
                     self.cs_items(c, ifaces, ns.clone(), uses.clone());
                 }
                 _ => {}
@@ -353,12 +361,55 @@ impl Ex<'_> {
         if name.is_empty() {
             return;
         }
-        let id = self.b.id(&[&name]);
+        // A type of the same name keeps the plain id (a `scoped` type next to a `scoped()` function).
+        let id = if self.fields.contains_key(&name) {
+            self.b.id(&[&format!("{name}()")])
+        } else {
+            self.b.id(&[&name])
+        };
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.own_nested = HashSet::new();
         self.b.nested.scope.clear();
         let tps = cs_type_params(n, &HashSet::new(), src);
         self.cs_calls(n, &id, &HashMap::new(), &tps);
+    }
+
+    /// Upstream `_csharp_extra_walk` (`engine.py:7792-7828`): a `csharp_namespace` node for the
+    /// dotted namespace `label` declared by `n`, shared by the files that declare it, with a
+    /// `contains` edge from the file.
+    fn cs_ns_node(&mut self, n: Node<'_>, label: &str) {
+        if field_text(n, "name", self.src).is_empty() {
+            return;
+        }
+        let id = make_id(&["csharp_namespace", label]);
+        self.b.add_node(&id, label, line(n));
+        self.b.contains(&id, line(n));
+    }
+
+    /// A method outside any type body, as upstream's generic walk reads it: a `name()` node the
+    /// file contains, with the references of its signature and the calls of its body.
+    fn cs_loose_method(&mut self, n: Node<'_>) {
+        let src = self.src;
+        let name = field_text(n, "name", src);
+        if name.is_empty() {
+            return;
+        }
+        let id = self.b.id(&[&name]);
+        self.b.def(&id, &name, &format!("{name}()"), line(n));
+        self.own_nested = HashSet::new();
+        self.b.nested.scope.clear();
+        let tps = cs_type_params(n, &HashSet::new(), src);
+        let from = self.b.res.type_refs.len();
+        cs_signature(&mut self.b, &id, n, &HashSet::new(), src);
+        for t in &mut self.b.res.type_refs[from..] {
+            t.bare = true;
+        }
+        let from = self.b.res.type_refs.len();
+        self.cs_calls(n, &id, &HashMap::new(), &tps);
+        // A generic argument in such a body is a shared stub too.
+        for t in &mut self.b.res.type_refs[from..] {
+            t.bare |= t.arg;
+        }
     }
 
     /// D-124: a delegate is a body-less type node with no constructor.
@@ -513,11 +564,13 @@ impl Ex<'_> {
                 "constructor_declaration" => {
                     // D-127: an instance or static constructor: a node owned by the type, never
                     // a call target by name.
+                    // Upstream labels it by its own name: `M() {}` in `class C` is `C.M()`.
+                    let cname = field_text(m, "name", src);
                     let cid = self.cs_member(
                         &type_id,
                         &name,
                         &name,
-                        &format!("{name}()"),
+                        &format!("{}()", if cname.is_empty() { &name } else { &cname }),
                         m,
                         Relation::METHOD,
                     );
@@ -543,7 +596,7 @@ impl Ex<'_> {
                     self.cs_enum_member(&type_id, m);
                     continue;
                 }
-                k if is_type_decl(k) => {
+                k if is_type_decl(k) || k == "delegate_declaration" => {
                     self.cs_nested(m, &type_id, &name, &tps);
                     continue;
                 }
@@ -805,7 +858,7 @@ impl Ex<'_> {
         let tps = cs_type_params(n, tps, src);
         for m in kids(body) {
             let mname = match m.kind() {
-                k if is_type_decl(k) => {
+                k if is_type_decl(k) || k == "delegate_declaration" => {
                     self.cs_nested(m, &type_id, &path, &tps);
                     continue;
                 }
@@ -821,7 +874,11 @@ impl Ex<'_> {
                 continue;
             }
             let mid = self.b.child_id(&type_id, &mname);
-            self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+            let label = match field_text(m, "name", src) {
+                n if m.kind() == "constructor_declaration" && !n.is_empty() => n,
+                _ => mname.clone(),
+            };
+            self.b.add_node(&mid, &format!("{name}.{label}()"), line(m));
             self.cs_contains(&type_id, &mid, m, Relation::METHOD);
             if m.kind() == "method_declaration" {
                 self.b.nested.add_method(&path, &mname, &mid);
