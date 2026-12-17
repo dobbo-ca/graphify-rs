@@ -10,6 +10,7 @@ mod cpp_header_routing;
 mod cpp_ifargs;
 mod cpp_lambda_std_fnptr;
 mod csharp_dispatch;
+mod csharp_error_shapes;
 mod degenerate;
 mod dispatch;
 mod enum_members;

@@ -1110,9 +1110,14 @@ pub fn resolve_parts(
             }
         }
     }
+    // A C# namespace is one node for every file that declares it, the first file's.
+    let mut cs_ns: HashSet<String> = HashSet::new();
     for r in results {
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
+        if r.file.ends_with(".cs") {
+            ns.retain(|n| !n.id.starts_with("csharp_namespace_") || cs_ns.insert(n.id.clone()));
+        }
         if r.file.ends_with(".go") {
             let have: HashMap<&str, &str> = r
                 .nodes
