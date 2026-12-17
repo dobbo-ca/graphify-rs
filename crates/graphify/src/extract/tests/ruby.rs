@@ -473,7 +473,7 @@ fn test_framework_qualified_receiver_does_not_bind_same_named_local_class() {
             "class Thing\n  class Base\n    def self.call(x) = x\n  end\nend\n",
         ),
     ]);
-    assert!(!label_set(&ext).contains("Thing::Base"));
+    assert!(label_set(&ext).contains("Thing::Base"));
     assert!(!calls_from(&ext, "Other.framework_ar()"));
     assert!(!calls_from(&ext, "Other.framework_aj()"));
 }
@@ -570,7 +570,7 @@ fn test_inherited_call_does_not_cross_method_kind() {
             "class Child < Base\n  def self.call\n    helper()\n  end\nend\n",
         ),
     ]);
-    assert!(!label_set(&ext).contains("Child.call()"));
+    assert!(label_set(&ext).contains("Child.call()"));
     assert!(!calls_from(&ext, "Child.call()"));
 }
 
@@ -616,7 +616,7 @@ fn test_inherited_singleton_call_stays_inferred_for_external_owner() {
         ),
         ("reopen.rb", "def Child.helper; :child; end\n"),
     ]);
-    assert!(!label_set(&ext).contains("Child.call()"));
+    assert!(label_set(&ext).contains("Child.call()"));
     assert!(!calls_from(&ext, "Child.call()"));
 }
 
@@ -845,4 +845,89 @@ fn test_private_def_stays_a_class_member() {
     let labels: BTreeSet<&str> = ext.nodes.iter().map(|n| n.label.as_str()).collect();
     assert!(labels.contains("Billing.validate()"), "{labels:?}");
     assert!(!labels.contains("validate()"), "{labels:?}");
+}
+
+// ruby test (p5-ruby; upstream 0.9.126 `engine.py` class branch, `_ruby_namespace`): a class
+// nested in a module is `Outer::Inner`, contained by its enclosing type (not the file), and a
+// compact `module A::B` joins the namespace with its segments.
+#[test]
+fn test_nested_type_is_qualified_and_contained_by_its_owner() {
+    let ext = run(&[(
+        "rack.rb",
+        "module Rack\n  module Auth\n    class Req\n      def ok; end\n    end\n  end\nend\nmodule A::B\n  class C; end\nend\n",
+    )]);
+    let labels = label_set(&ext);
+    for want in [
+        "Rack",
+        "Rack::Auth",
+        "Rack::Auth::Req",
+        "Rack::Auth::Req.ok()",
+        "A::B",
+        "A::B::C",
+    ] {
+        assert!(labels.contains(want), "{want}: {labels:?}");
+    }
+    assert!(has_edge(&ext, "rack.rb", "contains", "Rack"));
+    assert!(has_edge(&ext, "Rack", "contains", "Rack::Auth"));
+    assert!(has_edge(&ext, "Rack::Auth", "contains", "Rack::Auth::Req"));
+    assert!(!has_edge(&ext, "rack.rb", "contains", "Rack::Auth"));
+    assert!(has_edge(
+        &ext,
+        "Rack::Auth::Req",
+        "method",
+        "Rack::Auth::Req.ok()"
+    ));
+    assert!(has_edge(&ext, "A::B", "contains", "A::B::C"));
+}
+
+// ruby test (p5-ruby): `def self.x` and `class << self` methods are members of their type.
+#[test]
+fn test_singleton_methods_are_members() {
+    let ext = run(&[(
+        "fib.rb",
+        "module Fib\n  def self.seq(n)\n    step\n  end\n  def self.step; end\n  class << self\n    def other; end\n  end\nend\n",
+    )]);
+    let labels = label_set(&ext);
+    for want in ["Fib.seq()", "Fib.step()", "Fib.other()"] {
+        assert!(labels.contains(want), "{want}: {labels:?}");
+    }
+    assert!(has_edge(&ext, "Fib", "method", "Fib.seq()"));
+    assert!(has_edge(&ext, "Fib", "method", "Fib.other()"));
+    assert!(has_edge(&ext, "Fib.seq()", "calls", "Fib.step()"));
+}
+
+// ruby test (p5-ruby; upstream walks every node): a def below a block, a condition or a parse
+// error is a def; with no enclosing type the file contains it.
+#[test]
+fn test_def_anywhere_is_contained_by_the_file() {
+    let ext = run(&[(
+        "t.rb",
+        "unless YAML.respond_to?(:x)\n  def YAML.unsafe_load(body)\n    1\n  end\nend\ndescribe Foo do\n  def helper; end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "t.rb", "contains", "unsafe_load()"));
+    assert!(has_edge(&ext, "t.rb", "contains", "helper()"));
+}
+
+// ruby test (p5-ruby): a truncated module (no `end`) parses as an error node holding its
+// `def self.x`; the defs are still found, as top-level functions of the file.
+#[test]
+fn test_def_in_a_truncated_module_is_found() {
+    let ext = run(&[(
+        "tail.rb",
+        "module Fib\n  def self.gen(n)\n    n\n  end\n\n  def self.nth(n)\n    gen(n)\n  end\n",
+    )]);
+    assert!(has_edge(&ext, "tail.rb", "contains", "gen()"));
+    assert!(has_edge(&ext, "tail.rb", "contains", "nth()"));
+}
+
+// ruby test (p5-ruby; upstream `walk_calls`): a paren-less self-send anywhere (an index, an
+// argument) is a call, and `x.f` / `@x.f` bind by the name of a method of the file.
+#[test]
+fn test_bare_send_in_an_expression_and_member_call_by_name() {
+    let ext = run(&[(
+        "a.rb",
+        "class A\n  def run(x)\n    y = x[key]\n    x.send_it(key)\n    @w.send_it\n  end\n  def key; end\n  def send_it(a = 1); end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "A.run()", "calls", "A.key()"));
+    assert!(has_edge(&ext, "A.run()", "calls", "A.send_it()"));
 }
