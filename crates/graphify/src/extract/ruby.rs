@@ -56,13 +56,22 @@ fn ruby_requires(name: &str) -> bool {
 pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, ruby::language(), |root| {
         let mut ruby_methods = HashSet::new();
+        let mut own = HashSet::new();
+        let mut members = HashSet::new();
         walk_kinds(Some(root), mask(&RUBY_METHOD_KINDS), |nv| {
-            ruby_methods.insert(field_text(nv, "name", src));
+            let name = field_text(nv, "name", src);
+            if let Some(t) = enclosing_type(nv) {
+                members.insert(name.clone());
+                own.insert((t, name.clone()));
+            }
+            ruby_methods.insert(name);
             true
         });
         let mut rb = Rb {
             b: Builder::new(rel),
             ruby_methods,
+            own,
+            members,
             ns: Vec::new(),
             singleton: false,
         };
@@ -76,10 +85,26 @@ struct Rb {
     b: Builder,
     /// Go `rubyMethods`: method names defined in the file (bare self-sends).
     ruby_methods: HashSet<String>,
+    /// (start byte of the enclosing class or module, method name) of every def in it.
+    own: HashSet<(usize, String)>,
+    /// Names that some class or module defines (the others are free functions of the file).
+    members: HashSet<String>,
     /// Upstream `ruby_namespace`: the `::` segments of the enclosing classes and modules.
     ns: Vec<String>,
     /// Inside `class << self`: its methods are class methods.
     singleton: bool,
+}
+
+/// The start byte of the nearest class or module around `n`.
+fn enclosing_type(n: Node<'_>) -> Option<usize> {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if matches!(x.kind(), "class" | "module") {
+            return Some(x.start_byte() as usize);
+        }
+        p = x.parent();
+    }
+    None
 }
 
 /// The enclosing type of a member: its node id and its qualified name.
@@ -310,8 +335,11 @@ impl Rb {
             }
             true
         });
+        let own_type = body.parent().and_then(enclosing_type);
         let b = &mut self.b;
         let ruby_methods = &self.ruby_methods;
+        let own = &self.own;
+        let members = &self.members;
         walk_kinds(Some(body), mask(&RUBY_CALL_KINDS), |c| {
             match c.kind() {
                 "call" => {
@@ -320,7 +348,21 @@ impl Rb {
                         .child_by_field_name("method")
                         .is_some_and(|m| !ruby_methods.contains(&*node_text(m, src)));
                     if !(class_method && bare && foreign) {
-                        ruby_record_call(b, c, caller_id, ruby_methods, src);
+                        match c.child_by_field_name("method") {
+                            // A receiver-less call of a method the caller's own class defines
+                            // binds there, even when a subclass overrides it.
+                            Some(m)
+                                if own_type.is_some_and(|t| {
+                                    in_type
+                                        && bare
+                                        && matches!(m.kind(), "identifier" | "constant")
+                                        && own.contains(&(t, node_text(m, src).into_owned()))
+                                }) =>
+                            {
+                                b.call_recv(caller_id, &node_text(m, src), "self", line(c));
+                            }
+                            _ => ruby_record_call(b, c, caller_id, ruby_methods, src),
+                        }
                     }
                 }
                 // Paren-less self-send parses as a bare identifier, unless it is the method or
@@ -328,8 +370,9 @@ impl Rb {
                 "identifier" if !c.parent().is_some_and(|p| ruby_call_part(p, c)) => {
                     let name = node_text(c, src);
                     if ruby_methods.contains(&*name) && !locals.contains(&*name) {
-                        // Inside a class it binds to that class, not by bare name.
-                        if in_type {
+                        // Inside a class it binds to that class, not by bare name, unless
+                        // only a free function of the file has the name.
+                        if in_type && members.contains(&*name) {
                             b.call_recv(caller_id, &name, "self", line(c));
                         } else {
                             b.call(caller_id, &name, line(c));

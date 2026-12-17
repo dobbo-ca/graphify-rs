@@ -931,3 +931,27 @@ fn test_bare_send_in_an_expression_and_member_call_by_name() {
     assert!(has_edge(&ext, "A.run()", "calls", "A.key()"));
     assert!(has_edge(&ext, "A.run()", "calls", "A.send_it()"));
 }
+
+// ruby test (p5-ruby): a receiver-less call binds to the caller's own class when a subclass
+// overrides the method.
+#[test]
+fn test_bare_call_binds_own_class_despite_subclass_override() {
+    let ext = run(&[(
+        "e.rb",
+        "class Api\n  def get(p)\n    fetch(p, 1)\n  end\n  def put(p)\n    fetch2 p\n  end\n  def fetch(p, m); end\n  def fetch2(p); end\nend\nclass Sub < Api\n  def fetch(p, m); end\n  def fetch2(p); end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Api.get()", "calls", "Api.fetch()"));
+    assert!(has_edge(&ext, "Api.put()", "calls", "Api.fetch2()"));
+}
+
+// ruby test (p5-ruby): a paren-less call of a free function from a class method or an instance
+// method binds to the function.
+#[test]
+fn test_bare_identifier_binds_free_function_from_class() {
+    let ext = run(&[(
+        "h.rb",
+        "def helper; end\nclass C\n  def self.cm\n    helper\n  end\n  def im\n    helper\n  end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "C.cm()", "calls", "helper()"));
+    assert!(has_edge(&ext, "C.im()", "calls", "helper()"));
+}
