@@ -94,8 +94,13 @@ impl Builder {
                     self.scala_extension(n, local, &HashSet::new(), src)
                 }
                 "class_definition" | "object_definition" | "trait_definition"
-                | "enum_definition" | "package_object" => self.scala_type(n, local, src),
+                | "enum_definition" | "package_object" | "given_definition" => {
+                    self.scala_type(n, local, src)
+                }
                 "import_declaration" => self.scala_import(n, src),
+                // Upstream walks every child, ERROR nodes included, so a definition the parser
+                // recovered inside an ERROR is still found.
+                "ERROR" => stack.extend(scala_members(n).into_iter().rev()),
                 "package_clause" => {
                     // Braced `package foo { ... }` nests definitions in a template body.
                     if let Some(body) = n.child_by_field_name("body") {
@@ -127,7 +132,7 @@ impl Builder {
     /// Go `scalaType` records a class/object/trait/enum and the methods in its template body,
     /// scoping each method under the type's name.
     fn scala_type(&mut self, n: Node<'_>, local: &HashSet<String>, src: &[u8]) {
-        let name = field_text(n, "name", src);
+        let name = scala_type_name(n, src);
         if name.is_empty() {
             return;
         }
@@ -141,8 +146,7 @@ impl Builder {
         let Some(body) = body else {
             return;
         };
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
+        for m in scala_members(body) {
             self.nested.scope = name.clone();
             match m.kind() {
                 "val_definition" | "var_definition" => {
@@ -165,7 +169,11 @@ impl Builder {
             }
             if matches!(
                 m.kind(),
-                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+                "class_definition"
+                    | "object_definition"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "given_definition"
             ) {
                 self.scala_nested_type(m, &type_id, &name, &skip, src);
                 continue;
@@ -208,7 +216,7 @@ impl Builder {
         outer: &HashSet<String>,
         src: &[u8],
     ) {
-        let name = field_text(n, "name", src);
+        let name = scala_type_name(n, src);
         if name.is_empty() {
             return;
         }
@@ -232,8 +240,7 @@ impl Builder {
         known.insert(name.clone());
         let skip = scala_type_params(n, &known, src);
         let Some(body) = body else { return };
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
+        for m in scala_members(body) {
             self.nested.scope = path.clone();
             if m.kind() == "enum_case_definitions" {
                 self.scala_cases(&type_id, m, src);
@@ -241,7 +248,11 @@ impl Builder {
             }
             if matches!(
                 m.kind(),
-                "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+                "class_definition"
+                    | "object_definition"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "given_definition"
             ) {
                 self.scala_nested_type(m, &type_id, &path, &skip, src);
             } else {
@@ -566,6 +577,59 @@ impl Builder {
             }
         }
     }
+}
+
+/// The children of `n` in order, an ERROR node replaced by its own children: upstream's walk
+/// descends into ERROR nodes, so members the parser recovered inside one still count.
+fn scala_members(n: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Node<'_>> = (0..n.child_count())
+        .rev()
+        .filter_map(|i| n.child(i))
+        .collect();
+    while let Some(c) = stack.pop() {
+        if c.kind() == "ERROR" {
+            stack.extend((0..c.child_count()).rev().filter_map(|i| c.child(i)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The name of a type definition; an anonymous `given` is named after its type.
+fn scala_type_name(n: Node<'_>, src: &[u8]) -> String {
+    let name = field_text(n, "name", src);
+    if name.is_empty() && n.kind() == "given_definition" {
+        return scala_given_name(n, src);
+    }
+    name
+}
+
+/// Upstream `_scala_given_synthetic_name`: `given <Type>` for an anonymous given, `given` when
+/// the type names no base.
+fn scala_given_name(n: Node<'_>, src: &[u8]) -> String {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        let base = match c.kind() {
+            "generic_type" => (0..c.child_count()).filter_map(|j| c.child(j)).find(|x| {
+                matches!(
+                    x.kind(),
+                    "type_identifier" | "stable_type_identifier" | "identifier"
+                )
+            }),
+            "type_identifier" | "stable_type_identifier" => Some(c),
+            _ => None,
+        };
+        if let Some(b) = base {
+            let t = node_text(b, src);
+            let t = gostd::strings::trim_space(&t);
+            if !t.is_empty() {
+                return format!("given {t}");
+            }
+        }
+    }
+    "given".to_string()
 }
 
 /// Pushes the named children of `n` in reverse, so popping visits them in order.

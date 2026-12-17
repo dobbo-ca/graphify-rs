@@ -743,3 +743,44 @@ fn test_extension_receiver_without_node_in_this_file_is_file_level() {
     assert!(has_edge(&ext, "nest.scala", "contains", "area()"));
     assert!(has_edge(&ext, "PointOps.scala", "contains", "flip()"));
 }
+
+// D-188: a Scala 3 `given` is a class-like node (upstream `given_definition` is a class type):
+// `given <Type>` when anonymous, its own name when named, with its `def`s as methods.
+#[test]
+fn test_given_definition_is_a_type_with_methods() {
+    let ext = run(&[(
+        "g.scala",
+        "trait Ord[T]:\n  def compare(a: T, b: T): Int\n\n\
+         given Ord[Int] with\n  def compare(a: Int, b: Int) = a - b\n\n\
+         given intOrd: Ord[Int] with\n  def other(x: Int): Int = x\n\n\
+         object M:\n  given Ord[Long] with\n    def compare(a: Long, b: Long) = 0\n",
+    )]);
+    assert!(has_edge(&ext, "g.scala", "contains", "given Ord"));
+    assert!(has_edge(&ext, "given Ord", "method", "given Ord.compare()"));
+    assert!(has_edge(&ext, "g.scala", "contains", "intOrd"));
+    assert!(has_edge(&ext, "intOrd", "method", "intOrd.other()"));
+    assert!(has_edge(&ext, "M", "contains", "given Ord"));
+}
+
+// D-188: upstream walks into ERROR nodes, so a method the parser wrapped in an ERROR inside a
+// template body is still a member of its type.
+#[test]
+fn test_method_inside_error_in_template_body_is_a_member() {
+    let ext = run(&[(
+        "e.scala",
+        "object O extends T {\n  def tests = Tests {\n    test(\"a\") {\n      \
+         val obj = Obj(Str(\"1\") -> Int32(0))\n      obj.value += S\0tr(\"-1\") -> Int32(0)\n      \
+         val x = 1\n    }\n  }\n  def other = 1\n}\n",
+    )]);
+    assert!(has_edge(&ext, "O", "method", "O.tests()"));
+}
+
+// D-188: the same at the top level: a `def` inside an ERROR next to a type is a file-level function.
+#[test]
+fn test_function_inside_top_level_error_is_a_file_function() {
+    let ext = run(&[(
+        "w.scala",
+        "class W(arr: Array[Elem], start: Int) extends CharSequence{\n//  assert(\n//    start < 1\n//  )\n  def length() = toString.length\n\n  def charAt(index: Int) =:\n    toString.charAt(index)\n  \n\n  def subSequence(newStart: Int, newEnd: Int) =:\n    new W(arr, start + newStart)\n  \n\n  private[this] var toString0: String = null\n  override def toString =:\n    if (toString0 != null) toString0\n    else:\n      val res = ElemOps.newString(arr, start)\n      toString0 = res\n      res\n  \n}\n",
+    )]);
+    assert!(has_edge(&ext, "w.scala", "contains", "length()"));
+}
