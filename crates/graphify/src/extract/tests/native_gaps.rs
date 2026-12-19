@@ -58,6 +58,25 @@ fn rust_impl_node_names_the_type_as_written() {
 }
 
 #[test]
+fn rust_impl_of_a_declared_type_spelled_differently_adds_no_node() {
+    for src in [
+        "pub struct Ex<'a>{x:&'a str}\nimpl Ex<'_> { fn run(&self){} }\n",
+        "struct Foo;\nimpl Display for &Foo {}\n",
+        "impl From<i32> for &Bar {}\nstruct Bar;\nimpl Bar {}\n",
+    ] {
+        let (n, _) = run("a.rs", src);
+        assert!(
+            !n.iter().any(|l| l.contains('&') || l.contains('<')),
+            "{src}: {n:?}"
+        );
+        let mut ids: Vec<_> = n.iter().collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n.len(), "{n:?}");
+    }
+}
+
+#[test]
 fn c_function_inside_a_macro_statement_block() {
     // lua_bit.c: the parser takes `BIT_OP(a, &=)` for a statement and wraps the rest in an ERROR.
     let src = r#"#define BIT_OP(func, opr) \

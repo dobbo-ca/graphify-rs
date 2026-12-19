@@ -1257,10 +1257,18 @@ impl Ex<'_> {
         // an impl of a type nothing declares, or of a generic one, still has its own node.
         if let Some(t) = n.child_by_field_name("type") {
             let text = trim_space(&node_text(t, self.src)).to_string();
-            let id = self
-                .b
-                .id(&[if text == type_name { &type_name } else { &text }]);
-            self.b.add_node(&id, &text, line(n));
+            // Spelled differently, the text takes the plain id: it must not claim it from the
+            // struct (`Ex<'_>` and `&Foo` fold to the id of `Ex` and `Foo`).
+            let id = if text == type_name {
+                self.b.id(&[&type_name])
+            } else {
+                self.b.plain_id(&[&text])
+            };
+            let is_declared_alias =
+                id == self.b.plain_id(&[&type_name]) && self.type_decls.contains_key(&type_name);
+            if !is_declared_alias {
+                self.b.add_node(&id, &text, line(n));
+            }
         }
         let new = rust_t_params(
             n.child_by_field_name("type_parameters"),
