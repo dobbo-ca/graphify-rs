@@ -16,7 +16,7 @@ use gostd::strings::{to_lower as lower, trim_space};
 
 use super::builder::go_text;
 use super::extract::{Result, to_utf8};
-use super::pascal_forms::{PyRe, py_regex};
+use super::pascal_forms::{PyRe, mask, py_regex};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
@@ -234,13 +234,17 @@ fn split_bases(s: &str) -> Vec<String> {
 
 /// `_pascal_find_body`: the balanced `begin ... end` after `start`, `(0, 0)` without a `begin`.
 fn find_body(text: &str, start: usize) -> (usize, usize) {
-    let Some((_, e)) = BEGIN.find_string_index(&text[start..]) else {
+    // `text` is masked; slices keep the start-of-text context of the old per-call slices.
+    let Some((_, e)) = BEGIN.raw().find_string_index(&text[start..]) else {
         return (0, 0);
     };
     let body_start = start + e;
+    let sub = &text[body_start..];
     let mut depth = 1;
-    for (s, e) in BEGIN_END.find_all_string_index(&text[body_start..], -1) {
-        if gostd::strings::to_lower(&text[body_start + s..body_start + e]) == "end" {
+    let mut pos = 0;
+    // Lazily, as Python's `finditer`: stop at the matching `end`.
+    while let Some((s, e)) = BEGIN_END.raw().find_string_index_at(sub, pos) {
+        if gostd::strings::to_lower(&sub[s..e]) == "end" {
             depth -= 1;
             if depth == 0 {
                 return (body_start, body_start + s);
@@ -248,6 +252,7 @@ fn find_body(text: &str, start: usize) -> (usize, usize) {
         } else {
             depth += 1;
         }
+        pos = e;
     }
     (body_start, text.len())
 }
@@ -459,9 +464,13 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     } else {
         (iface, iface_off)
     };
+    let search_masked = mask(search);
     let mut pos = 0;
     while pos < search.len() {
-        let Some(m) = TYPE_HEADER.find_submatch_index(&search[pos..]) else {
+        let Some(m) = TYPE_HEADER
+            .raw()
+            .find_submatch_index(search_masked[pos..].as_bytes())
+        else {
             break;
         };
         let at = |g: usize| grp(&search[pos..], &m, g);
@@ -480,7 +489,8 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
             }
         }
         let end = END_SEMI
-            .find_string_index(&search[he..])
+            .raw()
+            .find_string_index(&search_masked[he..])
             .map(|(s, e)| (he + s, he + e));
         let body = end.map_or("", |(s, _)| &search[he..s]);
         for m in METHOD_DECL.find_all_submatch_index(body, -1) {
@@ -494,6 +504,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     }
 
     // Implementation headers.
+    let imp_masked = mask(imp);
     let mut recs: Vec<Rec> = Vec::new();
     for m in IMPL_HEADER.find_all_submatch_index(imp, -1) {
         let (s, e) = m[0].unwrap();
@@ -524,7 +535,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
         let id = make_id(&[rel, qual]);
         add_node(&mut res, &id, &label, n);
         add_edge(&mut res, &container, &id, rel_kind, n);
-        let (bs, be) = find_body(imp, e);
+        let (bs, be) = find_body(&imp_masked, e);
         recs.push(Rec {
             id,
             line: n,

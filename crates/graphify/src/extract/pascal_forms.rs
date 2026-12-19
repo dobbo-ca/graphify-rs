@@ -26,7 +26,7 @@ pub(crate) fn py_regex(pat: &str) -> PyRe {
     PyRe(Regexp::must_compile(pat))
 }
 
-fn mask(s: &str) -> Cow<'_, str> {
+pub(crate) fn mask(s: &str) -> Cow<'_, str> {
     if s.bytes()
         .all(|c| c < 0x80 && !matches!(c, 0x0b | 0x1c..=0x1f))
     {
@@ -58,6 +58,10 @@ fn mask(s: &str) -> Cow<'_, str> {
 type Groups = Vec<Option<(usize, usize)>>;
 
 impl PyRe {
+    /// The regexp itself, for text already passed through [`mask`] (masked once, matched often).
+    pub(crate) fn raw(&self) -> &Regexp {
+        &self.0
+    }
     pub(crate) fn match_string(&self, s: &str) -> bool {
         self.0.match_string(&mask(s))
     }
