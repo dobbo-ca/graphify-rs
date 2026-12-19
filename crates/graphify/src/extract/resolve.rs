@@ -3462,7 +3462,6 @@ fn resolve_markdown(
     // plain-id holder (upstream remaps each edge target by its target file).
     let page_ids: HashMap<&str, &str> = results
         .iter()
-        .filter(|_| any)
         .filter_map(|r| r.nodes.first())
         .filter(|n| is_markdown(&n.source_file))
         .map(|n| (n.source_file.as_str(), n.id.as_str()))
@@ -3570,6 +3569,11 @@ fn resolve_markdown(
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.
+    let page_id = |f: &str| {
+        page_ids
+            .get(f)
+            .map_or_else(|| make_id(&[no_ext(f)]), |id| (*id).to_string())
+    };
     for f in files {
         if !is_markdown(f) || equal_fold(&stem_name(f), "index") {
             continue;
@@ -3583,8 +3587,8 @@ fn resolve_markdown(
             continue;
         };
         out.push(Edge {
-            source: make_id(&[no_ext(&idx)]),
-            target: make_id(&[no_ext(f)]),
+            source: page_id(&idx),
+            target: page_id(f),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&idx),

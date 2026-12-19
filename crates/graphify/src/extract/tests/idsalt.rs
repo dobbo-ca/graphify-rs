@@ -392,3 +392,27 @@ fn test_markdown_link_to_salted_page_lands_on_page() {
     assert!(e.contains(&r("README.md", "output.md")), "{e:?}");
     assert!(!e.contains(&r("README.md", "Install")), "{e:?}");
 }
+
+#[test]
+fn test_markdown_index_contains_lands_on_salted_page() {
+    let c = run(&[
+        ("docs/index.md", "# Index\n"),
+        ("docs/guide.md", "# Guide\n## Install\n"),
+        ("docs/guide_install.md", "# Page\n"),
+        ("docs/a/b.md", "# B\n"),
+        ("docs/a_b.md", "# AB\n"),
+    ]);
+    assert_unique_ids(&c);
+    let e = edges(&c);
+    let r = |t: &str| {
+        (
+            "index.md".to_string(),
+            "contains".to_string(),
+            t.to_string(),
+        )
+    };
+    assert!(e.contains(&r("guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("a_b.md")), "{e:?}");
+    assert!(!e.contains(&r("Install")), "{e:?}");
+    assert!(!e.contains(&r("b.md")), "{e:?}");
+}
