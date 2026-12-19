@@ -43,6 +43,8 @@ mod rust;
 mod scala;
 mod terraform;
 mod verilog;
+mod xaml;
+mod xmlproj;
 mod yaml;
 mod zig;
 
@@ -55,6 +57,7 @@ pub use manifest::introspect_manifests;
 pub(crate) use markdown::headings as markdown_headings;
 pub use mcpconfig::is_mcp_config_path;
 pub use resolve::{join, resolve, resolve_parts};
+pub use xaml::set_scan;
 
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,13 @@
 .json json
 .yaml yaml
 .yml yaml
+.sln xmlproj
+.slnx xmlproj
+.csproj xmlproj
+.fsproj xmlproj
+.vbproj xmlproj
+.xaml xmlproj
+.lpk xmlproj
 .md nogrammar
 .mdx nogrammar
 .markdown nogrammar
