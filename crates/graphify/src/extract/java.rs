@@ -977,7 +977,7 @@ fn java_type_list(
 
 /// Go `javaBuiltin` (`java.go:344`, filled by its `init`): upstream's list of java.* type names
 /// that give no reference.
-fn java_builtin() -> &'static HashSet<&'static str> {
+pub(super) fn java_builtin() -> &'static HashSet<&'static str> {
     static BUILTIN: OnceLock<HashSet<&'static str>> = OnceLock::new();
     BUILTIN.get_or_init(|| {
         set(&[

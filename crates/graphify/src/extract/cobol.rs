@@ -1,0 +1,703 @@
+//! D-195: upstream 0.9.126 `extractors/cobol.py`: programs, paragraphs and sections, data items,
+//! `COPY` references, and `PERFORM`, `GO TO` and `CALL` edges out of fixed- and free-format
+//! COBOL. Upstream's `resolve_cobol_copybook_performs` (a `PERFORM` of a paragraph that a
+//! copybook or the copying program holds) runs over every file at once: [`copybook_performs`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use gostd::regexp::Regexp;
+use gostd::strings::{to_lower, to_upper, trim_space};
+
+use super::builder::Builder;
+use super::extract::{Def, Imp, Result};
+use super::groovy::text_lines;
+use crate::idutil::make_id;
+use crate::model::{Confidence, Edge, Relation, file_of, line};
+
+const NAME: &str = r"[A-Z0-9][A-Z0-9-]*";
+
+fn re(s: &str) -> Regexp {
+    Regexp::must_compile(&s.replace("NAME", NAME))
+}
+
+static PROGRAM: LazyLock<Regexp> = LazyLock::new(|| re(r"(?i)\bPROGRAM-ID\s*\.\s*(NAME)"));
+static PARAGRAPH: LazyLock<Regexp> = LazyLock::new(|| re(r"(?i)^(NAME)(?:\s+(SECTION))?\s*\.\s*$"));
+static PERFORM: LazyLock<Regexp> =
+    LazyLock::new(|| re(r"(?i)\bPERFORM\s+(NAME)(?:\s+(?:THRU|THROUGH)\s+(NAME))?\b"));
+static COPY: LazyLock<Regexp> =
+    LazyLock::new(|| re(r#"(?i)\bCOPY\s+(?:'([^']+)'|"([^"]+)"|(NAME(?:\.[A-Z0-9-]+)?))"#));
+static GO_TO: LazyLock<Regexp> = LazyLock::new(|| re(r"(?i)\bGO\s+TO\s+"));
+static GO_TO_WORDS: LazyLock<Regexp> = LazyLock::new(|| re(r"(?i)^NAME(?:[\s,]+NAME)*"));
+static CALL: LazyLock<Regexp> =
+    LazyLock::new(|| re(r#"(?i)\bCALL\s+(?:'([A-Z0-9-]+)'|"([A-Z0-9-]+)")"#));
+static END_PROGRAM: LazyLock<Regexp> = LazyLock::new(|| re(r"(?i)\bEND\s+PROGRAM\b"));
+static DATA_ITEM: LazyLock<Regexp> =
+    LazyLock::new(|| re(r"(?i)^\s*(?:0[1-9]|[1-4][0-9]|66|77|88)\s+(NAME)\b"));
+static SQL_DECLARATION: LazyLock<Regexp> =
+    LazyLock::new(|| re(r"^(?:INCLUDE|DECLARE|BEGIN\s+DECLARE|END\s+DECLARE)\b"));
+static EXEC: LazyLock<Regexp> = LazyLock::new(|| re(r"\bEXEC\s+(SQL|CICS)\b"));
+static FORCED_FREE: LazyLock<Regexp> =
+    LazyLock::new(|| re(r"(?i)>>\s*SOURCE\s+FORMAT\s+(?:IS\s+)?FREE"));
+static FIXED_MARK: LazyLock<Regexp> = LazyLock::new(|| re(r"^(?: {6}|[0-9]{6})[ *\-/dD]"));
+static STRINGS: LazyLock<Regexp> = LazyLock::new(|| re(r#"'[^']*'|"[^"]*""#));
+static LITERALS: LazyLock<Regexp> = LazyLock::new(|| re(r#"'(?:''|[^'])*'|"(?:""|[^"])*""#));
+static NEXT_SENTENCE: LazyLock<Regexp> = LazyLock::new(|| re(r"^NEXT\s+SENTENCE"));
+
+const NOT_PARAGRAPHS: &[&str] = &[
+    "IDENTIFICATION",
+    "ENVIRONMENT",
+    "DATA",
+    "PROCEDURE",
+    "FILE",
+    "WORKING-STORAGE",
+    "LOCAL-STORAGE",
+    "LINKAGE",
+    "CONFIGURATION",
+    "INPUT-OUTPUT",
+    "STOP",
+    "EXIT",
+    "GOBACK",
+    "CONTINUE",
+    "DISPLAY",
+    "MOVE",
+    "COMPUTE",
+    "ADD",
+    "SUBTRACT",
+    "MULTIPLY",
+    "DIVIDE",
+    "PERFORM",
+    "COPY",
+    "CALL",
+    "IF",
+    "ELSE",
+    "END-IF",
+    "END-PERFORM",
+    "END-EXEC",
+];
+const PERFORM_MODIFIERS: &[&str] = &["UNTIL", "VARYING", "TIMES", "WITH", "TEST", "FOREVER"];
+/// The verbs a statement begins with (`_STATEMENT`; `NEXT SENTENCE` is [`NEXT_SENTENCE`]).
+const STATEMENTS: &[&str] = &[
+    "ACCEPT",
+    "ADD",
+    "ALLOCATE",
+    "ALTER",
+    "CALL",
+    "CANCEL",
+    "CLOSE",
+    "COMMIT",
+    "COMPUTE",
+    "CONTINUE",
+    "DELETE",
+    "DISPLAY",
+    "DIVIDE",
+    "ENTRY",
+    "EVALUATE",
+    "EXIT",
+    "FREE",
+    "GENERATE",
+    "GO",
+    "GOBACK",
+    "IF",
+    "INITIALIZE",
+    "INITIATE",
+    "INSPECT",
+    "INVOKE",
+    "JSON",
+    "MERGE",
+    "MOVE",
+    "MULTIPLY",
+    "OPEN",
+    "PERFORM",
+    "RAISE",
+    "READ",
+    "RELEASE",
+    "RESUME",
+    "RETURN",
+    "REWRITE",
+    "ROLLBACK",
+    "SEARCH",
+    "SET",
+    "SORT",
+    "START",
+    "STOP",
+    "STRING",
+    "SUBTRACT",
+    "SUPPRESS",
+    "TERMINATE",
+    "UNLOCK",
+    "UNSTRING",
+    "VALIDATE",
+    "WRITE",
+    "XML",
+];
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'
+}
+
+/// Upstream `_STATEMENT.match`: a whole-word verb at the start.
+fn is_statement(s: &str) -> bool {
+    let tok: String = s.chars().take_while(|&c| is_name_char(c)).collect();
+    if STATEMENTS.contains(&tok.as_str()) {
+        return true;
+    }
+    NEXT_SENTENCE
+        .find_string_index(s)
+        .is_some_and(|(_, e)| !s[e..].chars().next().is_some_and(is_name_char))
+}
+
+fn mask_strings(code: &str) -> String {
+    STRINGS.replace_all_string_func(code, |m| " ".repeat(m.chars().count()))
+}
+
+fn rstrip(s: &str) -> &str {
+    s.trim_end_matches(gostd::unicode::is_space)
+}
+
+/// Upstream `_code_lines`: logical lines with fixed-format continuations joined.
+fn code_lines(source: &str) -> Vec<(usize, String)> {
+    let physical = text_lines(source);
+    let forced_free = FORCED_FREE.match_string(source);
+    let fixed_markers = physical
+        .iter()
+        .filter(|l| !trim_space(l).is_empty() && FIXED_MARK.match_string(l))
+        .count();
+    let nonempty = physical
+        .iter()
+        .filter(|l| !trim_space(l).is_empty())
+        .count();
+    let free = forced_free || fixed_markers < 1.max(nonempty / 2);
+
+    let mut logical: Vec<(usize, String)> = Vec::new();
+    for (i, l) in physical.iter().enumerate() {
+        let number = i + 1;
+        if free {
+            let code = rstrip(l.split("*>").next().unwrap_or(""));
+            if trim_space(code).is_empty()
+                || code
+                    .trim_start_matches(gostd::unicode::is_space)
+                    .starts_with(">>")
+            {
+                continue;
+            }
+            logical.push((number, code.to_string()));
+            continue;
+        }
+        let cs: Vec<char> = l.chars().collect();
+        if cs.len() < 7 {
+            continue;
+        }
+        let indicator = cs[6];
+        if indicator == '*' || indicator == '/' {
+            continue;
+        }
+        let body: String = cs[7..cs.len().min(72)].iter().collect();
+        let code = rstrip(body.split("*>").next().unwrap_or("")).to_string();
+        if trim_space(&code).is_empty() {
+            continue;
+        }
+        match logical.last_mut() {
+            Some((_, prior)) if indicator == '-' => {
+                let joiner = if rstrip(prior).ends_with('-') {
+                    ""
+                } else {
+                    " "
+                };
+                let head = rstrip(prior).to_string();
+                *prior = format!(
+                    "{head}{joiner}{}",
+                    code.trim_start_matches(gostd::unicode::is_space)
+                );
+            }
+            _ => logical.push((number, code)),
+        }
+    }
+    logical
+}
+
+/// Upstream `_procedure_copybook_start`: the line where the procedure code of a headerless
+/// copybook begins.
+fn procedure_copybook_start(lines: &[(usize, String)]) -> Option<usize> {
+    let mut start: Option<usize> = None;
+    let mut has_statement = false;
+    let mut in_exec = false;
+    let mut sql_undecided = false;
+    for (n, code) in lines {
+        let upper = trim_space(&mask_strings(&to_upper(code))).to_string();
+        if in_exec {
+            if sql_undecided && !upper.is_empty() {
+                sql_undecided = false;
+                if start.is_some() && !SQL_DECLARATION.match_string(&upper) {
+                    has_statement = true;
+                }
+            }
+            if upper.contains("END-EXEC") {
+                in_exec = false;
+                sql_undecided = false;
+            }
+            continue;
+        }
+        if PROGRAM.match_string(&upper) || upper.contains("PROCEDURE DIVISION") {
+            return None;
+        }
+        if let Some(m) = EXEC.find_string_submatch(&upper) {
+            if !upper.contains("END-EXEC") {
+                in_exec = true;
+            }
+            let end = EXEC.find_string_index(&upper).map_or(0, |(_, e)| e);
+            let rest = trim_space(&upper[end..]);
+            let sql = m[1] == Some("SQL");
+            if sql && rest.is_empty() {
+                sql_undecided = in_exec;
+            } else if start.is_some() && !(sql && SQL_DECLARATION.match_string(rest)) {
+                has_statement = true;
+            }
+            continue;
+        }
+        if start.is_none() {
+            if let Some(h) = PARAGRAPH.find_string_submatch(&upper)
+                && !NOT_PARAGRAPHS.contains(&h[1].unwrap_or_default())
+            {
+                start = Some(*n);
+            }
+        } else if is_statement(&upper) {
+            has_statement = true;
+        }
+    }
+    if has_statement { start } else { None }
+}
+
+/// Whether `offset` lies inside a COBOL quoted literal.
+fn starts_inside_string(code: &str, offset: usize) -> bool {
+    LITERALS
+        .find_all_string_index(code, -1)
+        .iter()
+        .any(|&(s, e)| s <= offset && offset < e)
+}
+
+/// Upstream `_go_to_targets`: the procedure names a GO TO jumps to, from the words after it.
+fn go_to_targets<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let Some(dep) = words.iter().position(|w| *w == "DEPENDING") else {
+        return words.iter().take(1).copied().collect();
+    };
+    let mut out = Vec::new();
+    let mut skip = false;
+    for w in &words[..dep] {
+        if skip {
+            skip = false;
+        } else if *w == "OF" || *w == "IN" {
+            skip = true;
+        } else {
+            out.push(*w);
+        }
+    }
+    out
+}
+
+/// Python `Path(name).suffix`, `.stem`.
+fn split_suffix(name: &str) -> (&str, &str) {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    match base.rfind('.') {
+        Some(i) if i > 0 && i < base.len() - 1 => (&base[..i], &base[i..]),
+        _ => (base, ""),
+    }
+}
+
+struct Cob {
+    b: Builder,
+    seen_edges: HashSet<(String, String, Relation)>,
+}
+
+impl Cob {
+    fn node(&mut self, id: &str, label: &str, ln: usize, callable: bool) -> String {
+        self.b.add_node(id, label, line(ln as i64));
+        if callable {
+            self.b.res.defs.push(Def {
+                id: id.to_string(),
+                name: label.to_string(),
+                file: self.b.file.clone(),
+                ..Def::default()
+            });
+        }
+        id.to_string()
+    }
+
+    fn edge(&mut self, from: &str, to: &str, rel: Relation, ln: usize) {
+        if from.is_empty() || to.is_empty() || from == to {
+            return;
+        }
+        if !self
+            .seen_edges
+            .insert((from.to_string(), to.to_string(), rel))
+        {
+            return;
+        }
+        self.b.res.edges.push(Edge {
+            source: from.to_string(),
+            target: to.to_string(),
+            relation: rel,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: line(ln as i64),
+            ..Edge::default()
+        });
+    }
+}
+
+/// `extract_cobol`.
+pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
+    let source = crate::detect::go_lossy(src);
+    let mut c = Cob {
+        b: Builder::new(rel),
+        seen_edges: HashSet::new(),
+    };
+    let file_id = c.b.file_id.clone();
+    let lines = code_lines(&source);
+    let mut current_program = file_id.clone();
+    let mut current_scope = file_id.clone();
+    let mut in_procedure = false;
+    let mut in_exec = false;
+    let mut paragraphs: HashMap<(String, String), String> = HashMap::new();
+    // (scope, program, name, line)
+    let mut performs: Vec<(String, String, String, usize)> = Vec::new();
+    let mut go_tos: Vec<(String, String, String, usize)> = Vec::new();
+    let mut order: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    // (scope, program, first, last, line)
+    let mut ranges: Vec<(String, String, String, String, usize)> = Vec::new();
+    let mut program_stack: Vec<String> = Vec::new();
+    let proc_start = procedure_copybook_start(&lines);
+
+    for (ln, code) in &lines {
+        let ln = *ln;
+        let upper = trim_space(&to_upper(code)).to_string();
+        if in_exec {
+            if upper.contains("END-EXEC") {
+                in_exec = false;
+            }
+            continue;
+        }
+        if EXEC.match_string(&upper) {
+            if !upper.contains("END-EXEC") {
+                in_exec = true;
+            }
+            continue;
+        }
+        if END_PROGRAM.match_string(&upper) {
+            if let Some(p) = program_stack.pop() {
+                current_program = p;
+                current_scope = current_program.clone();
+                in_procedure = true;
+            }
+            continue;
+        }
+        if let Some(m) = PROGRAM.find_string_submatch(&upper) {
+            let name = to_upper(m[1].unwrap_or_default());
+            program_stack.push(current_program.clone());
+            let id = make_id(&[&file_id, "program", &to_lower(&name)]);
+            current_program = c.node(&id, &name, ln, true);
+            c.b.res.cs_types.push(format!("K {current_program}"));
+            c.edge(&file_id, &current_program.clone(), Relation::CONTAINS, ln);
+            current_scope = current_program.clone();
+            in_procedure = false;
+            continue;
+        }
+        if let Some(m) = COPY.find_string_submatch(code) {
+            let written = m[1..4].iter().flatten().next().copied().unwrap_or_default();
+            let copy_name = written.trim_end_matches('.');
+            let (stem, suffix) = split_suffix(copy_name);
+            let mut target = copy_name.to_string();
+            if suffix.is_empty() {
+                target.push_str(".cpy");
+            }
+            let dir = gostd::path::dir(rel);
+            if dir != "." && !target.starts_with('/') {
+                target = format!("{dir}/{target}");
+            }
+            let id = make_id(&[&current_program, "copybook", &to_lower(copy_name)]);
+            let r = c.node(&id, &to_upper(stem), ln, false);
+            c.edge(&current_program.clone(), &r, Relation::CONTAINS, ln);
+            let key = (
+                current_program.clone(),
+                make_id(&[&target]),
+                Relation::IMPORTS_FROM,
+            );
+            if !c.seen_edges.contains(&key) {
+                c.seen_edges.insert(key);
+                c.b.res.imps.push(Imp {
+                    file_id: current_program.clone(),
+                    file: c.b.file.clone(),
+                    spec: target.clone(),
+                    loc: line(ln as i64),
+                    ..Imp::default()
+                });
+                c.b.res
+                    .cs_types
+                    .push(format!("C {current_program} {target}"));
+            }
+        }
+        if upper.contains("PROCEDURE DIVISION") {
+            in_procedure = true;
+            current_scope = current_program.clone();
+            continue;
+        }
+        if proc_start.is_some_and(|s| ln >= s) {
+            in_procedure = true;
+        }
+        if !in_procedure {
+            if let Some(m) = DATA_ITEM.find_string_submatch(&upper) {
+                let name = to_upper(m[1].unwrap_or_default());
+                if name != "FILLER" {
+                    let id = make_id(&[&current_program, "data", &to_lower(&name)]);
+                    let item = c.node(&id, &name, ln, false);
+                    c.edge(&current_program.clone(), &item, Relation::CONTAINS, ln);
+                }
+            }
+            continue;
+        }
+        if let Some(m) = PARAGRAPH.find_string_submatch(&upper)
+            && !NOT_PARAGRAPHS.contains(&m[1].unwrap_or_default())
+        {
+            let name = to_upper(m[1].unwrap_or_default());
+            let key = (current_program.clone(), to_lower(&name));
+            let pid = match paragraphs.get(&key) {
+                Some(p) => p.clone(),
+                None => {
+                    let id = make_id(&[&current_program, "paragraph", &to_lower(&name)]);
+                    let pid = c.node(&id, &name, ln, true);
+                    paragraphs.insert(key, pid.clone());
+                    order
+                        .entry(current_program.clone())
+                        .or_default()
+                        .push((pid.clone(), m[2].is_some()));
+                    c.edge(&current_program.clone(), &pid, Relation::CONTAINS, ln);
+                    // The owner and the label for the resolver of copybook performs.
+                    c.b.res
+                        .cs_types
+                        .push(format!("O {pid} {current_program} {name}"));
+                    pid
+                }
+            };
+            current_scope = pid;
+            continue;
+        }
+
+        let masked = mask_strings(&upper);
+        for m in PERFORM.find_all_string_submatch(&masked, -1) {
+            for g in [m[1], m[2]].into_iter().flatten() {
+                let name = to_upper(g);
+                if !PERFORM_MODIFIERS.contains(&name.as_str()) {
+                    performs.push((current_scope.clone(), current_program.clone(), name, ln));
+                }
+            }
+            if let Some(last) = m[2] {
+                let (first, last) = (to_upper(m[1].unwrap_or_default()), to_upper(last));
+                if !PERFORM_MODIFIERS.contains(&first.as_str())
+                    && !PERFORM_MODIFIERS.contains(&last.as_str())
+                {
+                    ranges.push((
+                        current_scope.clone(),
+                        current_program.clone(),
+                        first,
+                        last,
+                        ln,
+                    ));
+                }
+            }
+        }
+        let jumps = GO_TO.find_all_string_index(&masked, -1);
+        for (i, &(_, e)) in jumps.iter().enumerate() {
+            let end = jumps.get(i + 1).map_or(masked.len(), |j| j.0);
+            let Some((_, we)) = GO_TO_WORDS.find_string_index(&masked[e..end]) else {
+                continue;
+            };
+            let words: Vec<&str> = masked[e..e + we]
+                .split(|c: char| gostd::unicode::is_space(c) || c == ',')
+                .filter(|w| !w.is_empty())
+                .collect();
+            for name in go_to_targets(&words) {
+                go_tos.push((
+                    current_scope.clone(),
+                    current_program.clone(),
+                    name.to_string(),
+                    ln,
+                ));
+            }
+        }
+        for m in CALL.find_all_submatch_index(upper.as_bytes(), -1) {
+            if starts_inside_string(&upper, m[0].map_or(0, |g| g.0)) {
+                continue;
+            }
+            let g = m[1].or(m[2]).map_or("", |(a, z)| &upper[a..z]);
+            c.b.call(&current_scope, &to_upper(g), line(ln as i64));
+        }
+    }
+
+    for (caller, program, name, ln) in performs {
+        match paragraphs.get(&(program, to_lower(&name))).cloned() {
+            Some(t) => c.edge(&caller, &t, Relation::CALLS, ln),
+            None => c.b.res.cs_types.push(format!("P {caller} {name} {ln}")),
+        }
+    }
+    // After the PERFORMs, so that a paragraph that both performs and jumps keeps its PERFORM edge.
+    for (caller, program, name, ln) in go_tos {
+        if let Some(t) = paragraphs.get(&(program, to_lower(&name))).cloned() {
+            c.edge(&caller, &t, Relation::CALLS, ln);
+        }
+    }
+    for (caller, program, first, last, ln) in ranges {
+        let (Some(s), Some(e)) = (
+            paragraphs.get(&(program.clone(), to_lower(&first))),
+            paragraphs.get(&(program.clone(), to_lower(&last))),
+        ) else {
+            continue;
+        };
+        let ord = order.get(&program).cloned().unwrap_or_default();
+        let ids: Vec<&str> = ord.iter().map(|(p, _)| p.as_str()).collect();
+        let (Some(start), Some(mut end)) = (
+            ids.iter().position(|p| p == s),
+            ids.iter().position(|p| p == e),
+        ) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        if ord[end].1 {
+            while end + 1 < ord.len() && !ord[end + 1].1 {
+                end += 1;
+            }
+        }
+        for p in &ids[start + 1..=end] {
+            c.edge(&caller, p, Relation::CALLS, ln);
+        }
+    }
+    Some(c.b.res)
+}
+
+/// Upstream `resolve_cobol_copybook_performs`: a `PERFORM` that names no paragraph of its own
+/// program binds to the one paragraph of that name in the program's files (itself and the
+/// copybooks it copies, theirs included), or in a copybook's own files when no program copies it.
+/// `results` hold the facts [`extract_cobol`] left in `cs_types`; `edges` are the
+/// resolved ones (calls already made).
+pub(crate) fn copybook_performs(results: &[Result], edges: &[Vec<Edge>]) -> Vec<Edge> {
+    let cobol: Vec<&Result> = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                to_lower(gostd::path::ext(&r.file)).as_str(),
+                ".cbl" | ".cob" | ".cobol" | ".cpy"
+            )
+        })
+        .collect();
+    if cobol.is_empty() {
+        return Vec::new();
+    }
+    // Kinds: a file node, a program node, a paragraph (owner and label).
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut programs: BTreeSet<String> = BTreeSet::new();
+    let mut owner: HashMap<&str, &str> = HashMap::new();
+    let mut labels: HashMap<&str, String> = HashMap::new();
+    let mut copied: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for r in &cobol {
+        let fid = make_id(&[&r.file]);
+        files.insert(fid.clone());
+        for s in &r.cs_types {
+            if let Some(id) = s.strip_prefix("K ") {
+                programs.insert(id.to_string());
+            }
+            let p: Vec<&str> = s.splitn(4, ' ').collect();
+            if p[0] == "O" && p.len() == 4 {
+                owner.insert(p[1], p[2]);
+                labels.insert(p[1], to_upper(p[3]));
+            }
+        }
+    }
+    for r in &cobol {
+        for s in &r.cs_types {
+            if let Some(rest) = s.strip_prefix("C ")
+                && let Some((from, target)) = rest.split_once(' ')
+            {
+                let t = make_id(&[target]);
+                if files.contains(&t) {
+                    copied.entry(from.to_string()).or_default().insert(t);
+                }
+            }
+        }
+    }
+    let mut existing: HashSet<(String, String)> = edges
+        .iter()
+        .flatten()
+        .filter(|e| e.relation == Relation::CALLS)
+        .map(|e| (e.source.clone(), e.target.clone()))
+        .collect();
+    let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::new();
+    for (&p, &scope) in &owner {
+        by_scope
+            .entry(scope)
+            .or_default()
+            .entry(labels[p].clone())
+            .or_default()
+            .push(p);
+    }
+    let files_of = |root: &str| -> BTreeSet<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::from([root.to_string()]);
+        let mut stack = vec![root.to_string()];
+        while let Some(x) = stack.pop() {
+            for c in copied.get(&x).into_iter().flatten() {
+                if seen.insert(c.clone()) {
+                    stack.push(c.clone());
+                }
+            }
+        }
+        seen
+    };
+    let units: Vec<BTreeSet<String>> = programs.iter().map(|p| files_of(p)).collect();
+    let mut made = Vec::new();
+    for r in &cobol {
+        for s in &r.cs_types {
+            let Some(rest) = s.strip_prefix("P ") else {
+                continue;
+            };
+            let p: Vec<&str> = rest.splitn(3, ' ').collect();
+            let [caller, name, loc] = p[..] else { continue };
+            let name = to_upper(name);
+            let scope = owner.get(caller).copied().unwrap_or(caller);
+            let mut pick: Vec<BTreeSet<String>> = units
+                .iter()
+                .filter(|u| u.contains(scope))
+                .cloned()
+                .collect();
+            if pick.is_empty() && files.contains(scope) {
+                pick.push(files_of(scope));
+            }
+            for u in pick {
+                let mut cand: Vec<&str> = u
+                    .iter()
+                    .filter(|o| o.as_str() != scope)
+                    .filter_map(|o| by_scope.get(o.as_str()))
+                    .flat_map(|m| m.get(&name).into_iter().flatten().copied())
+                    .collect();
+                cand.sort();
+                if cand.len() != 1 || cand[0] == caller {
+                    continue;
+                }
+                if !existing.insert((caller.to_string(), cand[0].to_string())) {
+                    continue;
+                }
+                let n: i64 = loc.parse().unwrap_or(0);
+                made.push(Edge {
+                    source: caller.to_string(),
+                    target: cand[0].to_string(),
+                    relation: Relation::CALLS,
+                    confidence: Confidence::EXTRACTED,
+                    confidence_score: 1.0,
+                    source_file: file_of(&r.file),
+                    source_location: line(n),
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+    made
+}

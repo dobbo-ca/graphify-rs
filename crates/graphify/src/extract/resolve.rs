@@ -337,6 +337,8 @@ pub fn resolve_parts(
     let mut jvm_edges: Vec<Edge> = Vec::new();
     {
         let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
+        // D-195: the same types by simple name, for a Groovy import.
+        let mut simple: HashMap<String, Vec<String>> = HashMap::new();
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
             let label: HashMap<&str, &str> = r
                 .nodes
@@ -351,7 +353,29 @@ pub fn resolve_parts(
                         format!("{}.{}", r.go_pkg, d.name)
                     };
                     fqn.entry(q).or_default().push(d.id.clone());
+                    simple.entry(d.name.clone()).or_default().push(d.id.clone());
                 }
+            }
+        }
+        // D-195: upstream binds the target of a Groovy `import a.b.T` to the type named T.
+        for r in results
+            .iter()
+            .filter(|r| matches!(path::ext(&r.file), ".groovy" | ".gradle"))
+        {
+            for im in r.imps.iter().filter(|im| im.dynamic == 0) {
+                let [id] = ids(&simple, im.spec.rsplit('.').next().unwrap_or_default()) else {
+                    continue;
+                };
+                jvm_hit.insert(k2(&r.file, &im.spec));
+                jvm_edges.push(Edge {
+                    source: im.file_id.clone(),
+                    target: id.clone(),
+                    relation: Relation::IMPORTS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&im.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
             }
         }
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
@@ -1323,6 +1347,8 @@ pub fn resolve_parts(
     dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
     // D-136: Go interfaces are implemented implicitly, by method set.
     dispatch.extend(resolve_go_dispatch(results, &nodes));
+    // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
+    dispatch.extend(super::cobol::copybook_performs(results, &edges));
     edges.push(dispatch);
     // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
     cpp.fold_members(&mut nodes, &mut edges);
@@ -1663,11 +1689,13 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
         return Some(named(relation));
     }
     Some(match ext.as_str() {
-        // `extract.py:1280-1316`: the last segment of the path.
-        ".java" => one(
+        // `extract.py:1280-1316`: the last segment of the path (D-195: Groovy's `_import_java` too).
+        ".java" | ".groovy" | ".gradle" => one(
             Relation::IMPORTS,
             im.spec.rsplit('.').next().unwrap_or_default(),
         ),
+        // `extractors/cobol.py`: the copybook file a `COPY` names.
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => one(Relation::IMPORTS_FROM, &im.spec),
         // `extract.py:1408-1463`: the last segment, none for a wildcard (not recorded).
         ".kt" | ".kts" => one(
             Relation::IMPORTS,

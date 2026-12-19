@@ -370,6 +370,8 @@ pub struct Result {
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
     pub java_ovl: Vec<String>,
+    /// A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
+    /// `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).
     pub cs_types: Vec<String>,
     /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
     /// import path of the package of the receiver's type: empty for a type of the file's own
@@ -517,6 +519,8 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".h" | ".c" => super::c::extract_c(rel, src),
         ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" => super::cpp::extract_cpp(rel, src),
         ".java" => super::java::extract_java(rel, src),
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => super::cobol::extract_cobol(rel, src),
+        ".groovy" | ".gradle" => super::groovy::extract_groovy(rel, src),
         ".cs" => super::csharp::extract_csharp(rel, src),
         ".rb" | ".rake" => super::ruby::extract_ruby(rel, src),
         ".php" | ".phtml" => super::php::extract_php(rel, src),

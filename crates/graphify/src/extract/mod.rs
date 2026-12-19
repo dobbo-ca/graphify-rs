@@ -9,6 +9,7 @@ mod bash;
 pub(crate) mod builder;
 mod c;
 mod cargo;
+mod cobol;
 mod component;
 mod cpp;
 mod cpp_blank;
@@ -19,6 +20,7 @@ mod dispatch;
 #[allow(clippy::module_inception)]
 mod extract;
 mod golang;
+mod groovy;
 mod idsalt;
 mod java;
 mod javascript;
