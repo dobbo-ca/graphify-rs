@@ -67,18 +67,19 @@ fn kotlin_typealias_is_a_node() {
 }
 
 #[test]
-fn csharp_delegate_is_a_node_without_a_constructor() {
+fn csharp_delegate_is_a_node_with_a_constructor_d200() {
     has(
         &[(
             "A.cs",
             "namespace N {\n  public delegate int Handler(string s);\n  public class A {\n    public Handler H;\n  }\n  public class B {\n    public void Take(Handler h) { }\n  }\n}\n",
         )],
-        &[["A.cs", "Handler"]],
+        &[["A.cs", "Handler"], ["A.cs", "Handler.Handler()"]],
         &[
             ["A.cs:A", "references", "A.cs:Handler"],
             ["A.cs:B.Take()", "references", "A.cs:Handler"],
+            ["A.cs:Handler", "method", "A.cs:Handler.Handler()"],
         ],
-        &[["A.cs", "Handler.Handler()"]],
+        &[],
     );
 }
 

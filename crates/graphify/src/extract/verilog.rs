@@ -1,12 +1,15 @@
 //! Port of `verilog.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.41.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
+use gostd::regexp::Regexp;
+use gostd::strings::trim_space;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
-use super::extract::{Def, Result};
-use crate::model::{Confidence, Edge, Relation};
+use super::extract::Result;
+use crate::model::{Confidence, Edge, Relation, line as model_line, rel};
 
 /// Go `verilogCallKinds`, set by `register_kinds`.
 static VERILOG_CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -22,6 +25,8 @@ pub(crate) fn extract_verilog(rel: &str, src: &[u8]) -> Option<Result> {
         let mut b = Builder::new(rel);
 
         b.verilog_items(root, src);
+        // D-200: classes are read from the text, as upstream does.
+        b.sv_classes(&crate::detect::go_lossy(src));
         b.res
     })
 }
@@ -38,7 +43,6 @@ impl Builder {
                     self.verilog_module(c, src)
                 }
                 "package_declaration" => self.verilog_package(c, src),
-                "class_declaration" => self.verilog_class(c, src),
                 "function_declaration" | "task_declaration" => self.verilog_subroutine(c, src),
                 "include_compiler_directive" => self.verilog_include(c, src),
                 // Top-level functions/tasks/classes are wrapped in this node.
@@ -60,7 +64,40 @@ impl Builder {
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &name, line(n));
+        self.verilog_module_subs(n, &id, &name, src);
         self.verilog_calls(Some(n), &id, src);
+    }
+
+    /// D-200: a function (`name()`) or task (`name`) declared in a module is a node with a
+    /// `contains` edge from the module (upstream `extractors/verilog.py:307-333`); classes are
+    /// skipped, the text pass reads them.
+    fn verilog_module_subs(&mut self, n: Node<'_>, mod_id: &str, mod_name: &str, src: &[u8]) {
+        let mut subs = Vec::new();
+        walk(Some(n), |c| match c.kind() {
+            "class_declaration" | "interface_class_declaration" => false,
+            "function_declaration" | "task_declaration" => {
+                subs.push(c);
+                true
+            }
+            _ => true,
+        });
+        for c in subs {
+            let name = subroutine_name(c, src);
+            if name.is_empty() {
+                continue;
+            }
+            let id = self.id(&[mod_name, &name]);
+            self.add_node(&id, &sub_label(c, &name), line(c));
+            self.res.edges.push(Edge {
+                source: mod_id.to_string(),
+                target: id,
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: self.src,
+                source_location: line(c),
+                ..Edge::default()
+            });
+        }
     }
 
     /// Go `verilogPackage` records a package as a type definition (its name is the first
@@ -76,69 +113,6 @@ impl Builder {
         self.verilog_items(n, src);
     }
 
-    /// Go `verilogClass` records a class as a type definition and its function/task
-    /// methods scoped under the class name, each with a contains edge.
-    fn verilog_class(&mut self, n: Node<'_>, src: &[u8]) {
-        let name = first_ident_in(n, "class_identifier", src);
-        if name.is_empty() {
-            return;
-        }
-        let class_id = self.id(&[&name]);
-        self.def(&class_id, &name, &name, line(n));
-
-        for i in 0..n.child_count() {
-            let Some(item) = n.child(i) else { continue };
-            if item.kind() != "class_item" {
-                continue;
-            }
-            for j in 0..item.child_count() {
-                let Some(cm) = item.child(j) else { continue };
-                if cm.kind() != "class_method" {
-                    continue;
-                }
-                self.verilog_method(cm, &name, &class_id, src);
-            }
-        }
-    }
-
-    /// Go `verilogMethod` records a single function/task method of a class.
-    fn verilog_method(&mut self, cm: Node<'_>, type_name: &str, class_id: &str, src: &[u8]) {
-        for k in 0..cm.child_count() {
-            let Some(sub) = cm.child(k) else { continue };
-            let ctor = sub.kind() == "class_constructor_declaration";
-            if !ctor && sub.kind() != "function_declaration" && sub.kind() != "task_declaration" {
-                continue;
-            }
-            // D-113: a constructor has no function_identifier; its name is `new`.
-            let mname = if ctor {
-                "new".to_string()
-            } else {
-                subroutine_name(sub, src)
-            };
-            if mname.is_empty() {
-                continue;
-            }
-            let mid = self.id(&[type_name, &mname]);
-            self.add_node(&mid, &format!("{type_name}.{mname}()"), line(sub));
-            self.res.edges.push(Edge {
-                source: class_id.to_string(),
-                target: mid.clone(),
-                relation: Relation::METHOD,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.src,
-                source_location: line(sub),
-                ..Edge::default()
-            });
-            self.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.file.clone(),
-                ..Def::default()
-            });
-            self.verilog_calls(Some(sub), &mid, src);
-        }
-    }
-
     /// Go `verilogSubroutine` records a top-level function/task as a definition and its
     /// internal call sites.
     fn verilog_subroutine(&mut self, n: Node<'_>, src: &[u8]) {
@@ -147,7 +121,7 @@ impl Builder {
             return;
         }
         let id = self.id(&[&name]);
-        self.def(&id, &name, &format!("{name}()"), line(n));
+        self.def(&id, &name, &sub_label(n, &name), line(n));
         self.verilog_calls(Some(n), &id, src);
     }
 
@@ -198,6 +172,15 @@ impl Builder {
                 true
             },
         );
+    }
+}
+
+/// A function is labelled `name()`, a task `name` (upstream `extractors/verilog.py:312`, `:323`).
+fn sub_label(n: Node<'_>, name: &str) -> String {
+    if n.kind() == "task_declaration" {
+        name.to_string()
+    } else {
+        format!("{name}()")
     }
 }
 
@@ -289,6 +272,251 @@ fn child_of_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
         }
     }
     None
+}
+
+const PARENS_INNER: &str = r"(?:[^()]|\([^()]*\))*";
+
+static CLASS_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(r"(?s)\b(?:(interface)\s+)?class\s+(\w+)([^;{]*)\s*;(.*?)\bendclass\b")
+});
+static FUNC_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(&format!(
+        r"(?m)\bfunction\s+(?:([A-Za-z_]\w*(?:\s*#\s*\({PARENS_INNER}\))?)\s+)?(\w+)\s*\(({PARENS_INNER})\)\s*;"
+    ))
+});
+static TASK_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(&format!(r"(?m)\btask\s+(\w+)\s*\(({PARENS_INNER})\)\s*;"))
+});
+static PARAM_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(&format!(
+        r"^\s*(?:input|output|inout|ref|const\s+ref)?\s*([A-Za-z_]\w*(?:\s*#\s*\({PARENS_INNER}\))?)\s+\w+"
+    ))
+});
+static FIELD_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"(?m)^\s*(?:(?:rand|randc|local|protected|static|const|automatic|var)\s+)*([A-Za-z_]\w*(?:\s*#\s*\([^;]+?\))?)\s+\w+\s*;",
+    )
+});
+static HASH_ARGS_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(&format!(r"#\s*\(({PARENS_INNER})\)")));
+static BLOCK_COMMENT_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?s)/\*.*?\*/"));
+static LINE_COMMENT_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"//.*"));
+static FUNC_BODY_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?s)\bfunction\b.*?\bendfunction\b"));
+static TASK_BODY_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?s)\btask\b.*?\bendtask\b"));
+static EXTENDS_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"\bextends\s+(\w+)"));
+static IMPLEMENTS_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"\bimplements\s+([^;{]+)"));
+static TYPE_PARAM_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"\btype\s+(\w+)"));
+static HEAD_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^([A-Za-z_]\w*)"));
+
+/// Upstream `_SV_BUILTIN_TYPES` and `_SV_NON_TYPE_WORDS`.
+const NOT_TYPES: &[&str] = &[
+    "bit",
+    "logic",
+    "reg",
+    "wire",
+    "int",
+    "integer",
+    "shortint",
+    "longint",
+    "byte",
+    "time",
+    "real",
+    "shortreal",
+    "void",
+    "string",
+    "type",
+    "event",
+    "mailbox",
+    "semaphore",
+    "process",
+    "chandle",
+    "return",
+    "if",
+    "else",
+    "for",
+    "foreach",
+    "while",
+    "case",
+    "begin",
+    "end",
+    "function",
+    "task",
+    "class",
+    "endclass",
+    "endfunction",
+    "endtask",
+];
+
+/// Upstream `_sv_split_type_list`: the top-level comma-separated items, trimmed, none empty.
+fn split_type_list(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(trim_space(&text[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(trim_space(&text[start..]));
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Upstream `_sv_collect_type_refs`: the type name and each `#(...)` argument, as (name, generic).
+fn collect_type_refs(type_text: &str, generic: bool, skip: &[String]) -> Vec<(String, bool)> {
+    let mut refs = Vec::new();
+    let text = trim_space(type_text);
+    if let Some(Some(m)) = HEAD_RE
+        .find_string_submatch(text)
+        .map(|v| v.get(1).copied().flatten())
+        && !NOT_TYPES.contains(&m)
+        && !skip.iter().any(|s| s == m)
+    {
+        refs.push((m.to_string(), generic));
+    }
+    if let Some(Some(args)) = HASH_ARGS_RE
+        .find_string_submatch(text)
+        .map(|v| v.get(1).copied().flatten())
+    {
+        for a in split_type_list(args) {
+            refs.extend(collect_type_refs(a, true, skip));
+        }
+    }
+    refs
+}
+
+/// The edge-writing state of the text pass: upstream's `label_to_nid`.
+struct Sv<'a> {
+    b: &'a mut Builder,
+    labels: HashMap<String, String>,
+}
+
+impl Sv<'_> {
+    fn add_node(&mut self, id: &str, label: &str, ln: i64) {
+        self.b.add_node(id, label, model_line(ln));
+        self.labels.insert(label.to_string(), id.to_string());
+    }
+
+    fn edge(&mut self, src: &str, tgt: &str, relation: Relation, ln: i64) {
+        self.b.res.edges.push(Edge {
+            source: src.to_string(),
+            target: tgt.to_string(),
+            relation,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: model_line(ln),
+            ..Edge::default()
+        });
+    }
+
+    /// Upstream `add_edge`: the edge to the node labelled `label`, made first if none is.
+    fn edge_to(&mut self, src: &str, label: &str, relation: Relation, ln: i64) {
+        let tgt = match self.labels.get(label) {
+            Some(t) => t.clone(),
+            None => {
+                let t = self.b.id(&[label]);
+                self.add_node(&t, label, ln);
+                t
+            }
+        };
+        self.edge(src, &tgt, relation, ln);
+    }
+
+    fn refs(&mut self, src: &str, ty: &str, skip: &[String], ln: i64) {
+        for (name, _) in collect_type_refs(ty, false, skip) {
+            self.edge_to(src, &name, Relation::REFERENCES, ln);
+        }
+    }
+
+    fn params(&mut self, src: &str, params: &str, skip: &[String], ln: i64) {
+        for p in split_type_list(params) {
+            if let Some(m) = PARAM_RE.find_string_submatch(p)
+                && let Some(Some(ty)) = m.get(1)
+            {
+                self.refs(src, ty, skip, ln);
+            }
+        }
+    }
+}
+
+impl Builder {
+    /// D-200: upstream `_augment_systemverilog_semantics` (`extractors/verilog.py:115-239`). Every
+    /// `class` (and `interface class`) of the comment-stripped text is a node with a `defines`
+    /// edge from the file, an `inherits` edge for `extends`, `implements` edges, `references`
+    /// edges for the types of its fields, and for each `function` and `task` a plain-labelled
+    /// node with a `method` edge from the class and `references` edges for its types. Lines
+    /// are counted in the raw text at the offset found in the stripped text, as upstream does.
+    fn sv_classes(&mut self, raw: &str) {
+        let text = BLOCK_COMMENT_RE.replace_all_string(raw, "");
+        let text = LINE_COMMENT_RE.replace_all_string(&text, "");
+        let labels = self
+            .res
+            .nodes
+            .iter()
+            .map(|n| (n.label.clone(), n.id.clone()))
+            .collect();
+        let file_id = self.file_id.clone();
+        let mut sv = Sv { b: self, labels };
+        let nl = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as i64;
+        for m in CLASS_RE.find_all_submatch_index(text.as_bytes(), -1) {
+            let g = |i: usize| m[i].map_or("", |(a, z)| &text[a..z]);
+            let (name, header, body) = (g(2), g(3), g(4));
+            let off = text[..m[0].map_or(0, |x| x.0)].chars().count();
+            let ln = 1 + nl(&raw.chars().take(off).collect::<String>());
+            let type_params: Vec<String> = TYPE_PARAM_RE
+                .find_all_string_submatch(header, -1)
+                .iter()
+                .filter_map(|v| v[1].map(str::to_string))
+                .collect();
+            let class_id = sv.b.id(&[name]);
+            sv.add_node(&class_id, name, ln);
+            sv.edge(&file_id, &class_id, rel("defines"), ln);
+            if let Some(v) = EXTENDS_RE.find_string_submatch(header) {
+                sv.edge_to(&class_id, v[1].unwrap_or(""), Relation::INHERITS, ln);
+            }
+            if let Some(v) = IMPLEMENTS_RE.find_string_submatch(header) {
+                for i in split_type_list(v[1].unwrap_or("")) {
+                    let n = trim_space(i.split('#').next().unwrap_or(""));
+                    sv.edge_to(&class_id, n, Relation::IMPLEMENTS, ln);
+                }
+            }
+            // A method's locals must not leak into the field scan.
+            let blank = |s: &str| "\n".repeat(nl(s) as usize);
+            let no_fns = FUNC_BODY_RE.replace_all_string_func(body, blank);
+            let no_methods = TASK_BODY_RE.replace_all_string_func(&no_fns, blank);
+            for f in FIELD_RE.find_all_submatch_index(no_methods.as_bytes(), -1) {
+                let Some((a, z)) = f[1] else { continue };
+                let fl = ln + nl(&no_methods[..a]);
+                sv.refs(&class_id, &no_methods[a..z], &type_params, fl);
+            }
+            for f in FUNC_RE.find_all_submatch_index(body.as_bytes(), -1) {
+                let g = |i: usize| f[i].map_or("", |(a, z)| &body[a..z]);
+                let fl = ln + nl(&body[..f[0].map_or(0, |x| x.0)]);
+                let id = sv.b.id(&[&class_id, g(2)]);
+                sv.add_node(&id, g(2), fl);
+                sv.edge(&class_id, &id, Relation::METHOD, fl);
+                sv.refs(&id, g(1), &type_params, fl);
+                sv.params(&id, g(3), &type_params, fl);
+            }
+            for t in TASK_RE.find_all_submatch_index(body.as_bytes(), -1) {
+                let g = |i: usize| t[i].map_or("", |(a, z)| &body[a..z]);
+                let tl = ln + nl(&body[..t[0].map_or(0, |x| x.0)]);
+                let id = sv.b.id(&[&class_id, g(1)]);
+                sv.add_node(&id, g(1), tl);
+                sv.edge(&class_id, &id, Relation::METHOD, tl);
+                sv.params(&id, g(2), &type_params, tl);
+            }
+        }
+    }
 }
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).

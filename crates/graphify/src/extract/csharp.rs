@@ -412,7 +412,8 @@ impl Ex<'_> {
         }
     }
 
-    /// D-124: a delegate is a body-less type node with no constructor.
+    /// D-124: a delegate is a body-less type node. D-200: it holds the constructor node `Name.Name()`
+    /// upstream gives every type of `class_types` (`extract.py:1761`).
     fn cs_delegate(&mut self, n: Node<'_>, ns: &str) {
         let name = field_text(n, "name", self.src);
         if name.is_empty() {
@@ -420,7 +421,15 @@ impl Ex<'_> {
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
+        self.cs_delegate_ctor(&id, &name, n);
         self.b.res.cs_types.push(format!("{id} {ns}"));
+    }
+
+    /// D-200: the phantom constructor of a delegate, a `method` of the delegate type.
+    fn cs_delegate_ctor(&mut self, type_id: &str, name: &str, n: Node<'_>) {
+        let mid = self.b.child_id(type_id, name);
+        self.b.add_node(&mid, &format!("{name}.{name}()"), line(n));
+        self.cs_contains(type_id, &mid, n, Relation::METHOD);
     }
 
     /// Go `csType`: records a type definition and the methods declared in its body, each scoped
@@ -852,6 +861,9 @@ impl Ex<'_> {
         let type_id = self.b.child_id(outer_id, &name);
         self.b.add_node(&type_id, &name, line(n));
         self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
+        if n.kind() == "delegate_declaration" {
+            self.cs_delegate_ctor(&type_id, &name, n);
+        }
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
