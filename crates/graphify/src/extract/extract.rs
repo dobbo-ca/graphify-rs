@@ -530,6 +530,14 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".md" | ".mdx" | ".markdown" | ".skill" => {
             Some(super::markdown::extract_markdown(rel, src))
         }
+        ".sln" => super::xmlproj::extract_sln(rel, src),
+        // A file that does not parse gives no nodes at all, not the file node (upstream's `error`).
+        ".slnx" => super::xmlproj::extract_slnx(rel, src).or_else(|| Some(Result::default())),
+        ".csproj" | ".fsproj" | ".vbproj" => {
+            super::xmlproj::extract_csproj(rel, src).or_else(|| Some(Result::default()))
+        }
+        ".lpk" => super::xmlproj::extract_lpk(rel, src).or_else(|| Some(Result::default())),
+        ".xaml" => super::xaml::extract_xaml(rel, src).or_else(|| Some(Result::default())),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),

@@ -321,6 +321,7 @@ pub(crate) fn assemble_with(
 ) -> (Vec<ExtractResult>, Cache, StatIndex, AssembleStats) {
     // Every kind is named before any worker parses (plan hazard "KindMask registration order").
     extract::kinds::register_kinds();
+    extract::set_scan(root, files);
     let workers = workers.min(files.len()).max(1);
     // Cold build only: an update parses few files and already stats each.
     let big = if prev.is_none() {
@@ -353,6 +354,13 @@ pub(crate) fn assemble_with(
         let path = root.join(raw_key.map_or(Path::new(key), PathBuf::as_path));
         let Some((h, stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
             return Slot::Skipped(format!("  warning: skipped {key}\n"));
+        };
+        // A XAML result also reads the C# files of its project (`xaml::deps_digest`).
+        let deps = extract::deps_digest(key);
+        let h = if deps.is_empty() {
+            h
+        } else {
+            cache::hash_bytes(format!("{h}\n{deps}").as_bytes())
         };
         if raw_key.is_none()
             && let Some(e) = prev.and_then(|p| p.get(key))

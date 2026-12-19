@@ -180,6 +180,13 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".vue",
     ".svelte",
     ".astro",
+    ".sln",
+    ".slnx",
+    ".csproj",
+    ".fsproj",
+    ".vbproj",
+    ".xaml",
+    ".lpk",
 ];
 
 /// Go `skipDirs`.
