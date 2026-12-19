@@ -134,14 +134,6 @@ impl<'t> Py<'t> {
             },
             "function_definition" => self.py_func(n, None, src),
             "class_definition" => self.py_class(n, None, src),
-            // D-198: upstream's generic walk (`engine.py:12596`) goes into an `ERROR` node.
-            "ERROR" => {
-                for i in 0..n.child_count() {
-                    if let Some(c) = n.child(i) {
-                        self.py_statement(c, src);
-                    }
-                }
-            }
             "type_alias_statement" => {
                 let name = field_text(n, "left", src);
                 let name = trim_space(name.split('[').next().unwrap_or(""));

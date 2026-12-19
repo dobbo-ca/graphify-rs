@@ -27,35 +27,27 @@ pub(super) fn register_kinds() {
 pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
-        b.kt_top(root, src);
+        for i in 0..root.child_count() {
+            let Some(n) = root.child(i) else { continue };
+            match n.kind() {
+                "function_declaration" => b.kt_func(n, src),
+                "class_declaration" | "object_declaration" => b.kt_type(n, src),
+                "type_alias" => b.kt_alias(n, src),
+                // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
+                "property_declaration" => {
+                    let file_id = b.file_id.clone();
+                    b.kt_calls_in(n, Some(n), &file_id, true, src);
+                }
+                "import" => b.kt_import(n, src),
+                "package_header" => b.res.go_pkg = super::java::jvm_package(n, src),
+                _ => {}
+            }
+        }
         b.res
     })
 }
 
 impl Builder {
-    /// The top-level declarations under `parent`. Upstream's generic walk also recurses into an
-    /// `ERROR` node (`engine.py:12596`), so a type that tree-sitter left in one (`actual interface
-    /// Sink`) is found too.
-    fn kt_top(&mut self, parent: Node<'_>, src: &[u8]) {
-        for i in 0..parent.child_count() {
-            let Some(n) = parent.child(i) else { continue };
-            match n.kind() {
-                "function_declaration" => self.kt_func(n, src),
-                "class_declaration" | "object_declaration" => self.kt_type(n, src),
-                "type_alias" => self.kt_alias(n, src),
-                // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
-                "property_declaration" => {
-                    let file_id = self.file_id.clone();
-                    self.kt_calls_in(n, Some(n), &file_id, true, src);
-                }
-                "import" => self.kt_import(n, src),
-                "package_header" => self.res.go_pkg = super::java::jvm_package(n, src),
-                "ERROR" => self.kt_top(n, src),
-                _ => {}
-            }
-        }
-    }
-
     /// Go `ktFunc`.
     fn kt_func(&mut self, n: Node<'_>, src: &[u8]) {
         let name = field_text(n, "name", src);
@@ -108,7 +100,7 @@ impl Builder {
                     "type_alias" => self.kt_alias(m, src),
                     "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
                     "companion_object" => {
-                        // Its members belong to the enclosing type.
+                        // Its properties belong to the enclosing type.
                         for k in 0..m.named_child_count() {
                             let Some(cb) = m.named_child(k) else { continue };
                             if cb.kind() != "class_body" {
@@ -117,10 +109,6 @@ impl Builder {
                             for l in 0..cb.named_child_count() {
                                 let Some(p) = cb.named_child(l) else { continue };
                                 match p.kind() {
-                                    // D-198: a companion `fun` is a method of the enclosing type.
-                                    "function_declaration" => {
-                                        self.kt_member(&type_id, &name, p, &skip, src);
-                                    }
                                     "property_declaration" => {
                                         self.kt_property(&type_id, p, &skip, src);
                                         self.kt_calls_in(p, Some(p), &type_id, bare, src);

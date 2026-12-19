@@ -985,19 +985,14 @@ impl Js {
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
         let mut scans: Vec<(Option<Node<'_>>, String)> = Vec::new();
-        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49). D-198:
-        // upstream's walk keeps the class for whatever an ERROR holds (`engine.py:12596`), so a
-        // method or signature recovered there is a member too.
+        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49).
         let mut members: Vec<Node<'_>> = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             if m.kind() == "ERROR" {
                 for j in 0..m.child_count() {
                     if let Some(c) = m.child(j)
-                        && matches!(
-                            c.kind(),
-                            "abstract_method_signature" | "method_signature" | "method_definition"
-                        )
+                        && c.kind() == "abstract_method_signature"
                     {
                         members.push(c);
                     }
