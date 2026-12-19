@@ -210,3 +210,40 @@ op = "change"
 kind = "node"
 source_file = "*.md"
 corpus = "upstream"
+
+# D-196: .md page labels are the file name, salted ids for colliding stems, CURLOPT_*.md pages kept
+
+[[rule]]
+id = "D-196"
+op = "add"
+kind = "node"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-196"
+op = "add"
+kind = "edge"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-196"
+op = "remove"
+kind = "edge"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-196"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-196"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "ggo-testdata"

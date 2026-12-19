@@ -54,10 +54,8 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         None | Some("") => "document".to_string(),
         Some(t) => t.to_string(),
     };
-    let label = match fm.get("title").map(String::as_str) {
-        None | Some("") => gostd::filepath::base(rel),
-        Some(t) => t.to_string(),
-    };
+    // D-196: upstream labels the page by its file name; the frontmatter title is not used.
+    let label = gostd::filepath::base(rel);
 
     let mut res = Result::default();
     res.nodes.push(Node {

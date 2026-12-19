@@ -121,6 +121,36 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
+        // D-197: upstream keeps one edge per pair, `inherits` over `implements`
+        // (`trait Foo: C {}` with `impl Foo for C {}` is `Foo inherits C` only).
+        let labels: HashMap<&str, &str> = b
+            .res
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        let label = |id: &str| labels.get(id).map(|l| l.to_string());
+        let inherits: HashSet<(String, String)> = b
+            .res
+            .type_refs
+            .iter()
+            .filter(|r| r.relation == "inherits")
+            .filter_map(|r| Some((label(&r.from_id)?, r.name.clone())))
+            .collect();
+        let drop: Vec<bool> = b
+            .res
+            .type_refs
+            .iter()
+            .map(|r| {
+                r.relation == "implements"
+                    && label(&r.from_id).is_some_and(|l| inherits.contains(&(r.name.clone(), l)))
+            })
+            .collect();
+        let mut i = 0;
+        b.res.type_refs.retain(|_| {
+            i += 1;
+            !drop[i - 1]
+        });
         ex.b.res
     })
 }
@@ -816,7 +846,14 @@ impl Ex<'_> {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "function_item" => self.rust_func(c),
+                "function_item" | "function_signature_item" => self.rust_func(c),
+                // D-197: upstream's walk descends into an ERROR node and an `extern` block.
+                "ERROR" => self.rust_items(c),
+                "foreign_mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_items(body);
+                    }
+                }
                 "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" => {
                     self.rust_type(c)
                 }
@@ -1245,6 +1282,23 @@ impl Ex<'_> {
         let type_name = rust_type_name(n.child_by_field_name("type"), self.src);
         if type_name.is_empty() {
             return;
+        }
+        // D-197: upstream names the impl's node by the type as written (`Stack<T>`, `&Ref`), so
+        // an impl of a type nothing declares, or of a generic one, still has its own node.
+        if let Some(t) = n.child_by_field_name("type") {
+            let text = trim_space(&node_text(t, self.src)).to_string();
+            // Spelled differently, the text takes the plain id: it must not claim it from the
+            // struct (`Ex<'_>` and `&Foo` fold to the id of `Ex` and `Foo`).
+            let id = if text == type_name {
+                self.b.id(&[&type_name])
+            } else {
+                self.b.plain_id(&[&text])
+            };
+            let is_declared_alias =
+                id == self.b.plain_id(&[&type_name]) && self.type_decls.contains_key(&type_name);
+            if !is_declared_alias {
+                self.b.add_node(&id, &text, line(n));
+            }
         }
         let new = rust_t_params(
             n.child_by_field_name("type_parameters"),

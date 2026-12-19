@@ -68,10 +68,10 @@ fn test_extract_markdown() {
 
     // One concept node per file, with the frontmatter `type` as file_type.
     let want_nodes = [
-        ("index", "bundle", "Analytics Knowledge Bundle"),
-        ("glossary", "glossary", "Business Glossary"),
-        ("tables_index", "index", "Tables"),
-        ("tables_orders", "table", "orders"),
+        ("index", "bundle", "index.md"),
+        ("glossary", "glossary", "glossary.md"),
+        ("tables_index", "index", "index.md"),
+        ("tables_orders", "table", "orders.md"),
     ];
     let by_id: BTreeMap<&str, (&str, &str)> = ext
         .nodes
@@ -99,7 +99,7 @@ fn test_extract_markdown() {
         );
         assert_eq!(
             got_label, label,
-            "node {id:?} label = {got_label:?}, want {label:?} (frontmatter title)"
+            "node {id:?} label = {got_label:?}, want {label:?} (D-196: the file name)"
         );
     }
 

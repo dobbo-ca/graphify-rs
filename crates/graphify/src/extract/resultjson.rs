@@ -33,6 +33,9 @@ impl Result {
             if !d.mods.is_empty() {
                 fields(b, &[(r#","Mods":"#, &d.mods)]);
             }
+            if d.func {
+                boolean(b, r#","Func":"#, true);
+            }
             b.push(b'}');
             Ok(())
         })?;

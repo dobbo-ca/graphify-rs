@@ -251,7 +251,12 @@ impl<'t> Py<'t> {
                 self.py_imports(n, src, type_only);
                 return;
             }
-            "function_definition" | "class_definition" | "decorated_definition" => return,
+            // D-198: upstream's generic walk reaches a def or class under a module-level `if`,
+            // `try`, `with`, `for`, `while` or `match`; it is the file's own.
+            "function_definition" | "class_definition" | "decorated_definition" => {
+                self.py_statement(n, src);
+                return;
+            }
             "if_statement" | "elif_clause" => {
                 let mut cond = n.child_by_field_name("condition");
                 if let Some(c) = cond.filter(|c| c.kind() == "attribute") {

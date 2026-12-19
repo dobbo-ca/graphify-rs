@@ -588,6 +588,20 @@ pub fn resolve_parts(
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
+    // D-197: the module nodes a Rust file's `use` declarations make (`use libc::c_int` is `c_int`).
+    let rs_use_ids: HashMap<&str, HashSet<String>> = results
+        .iter()
+        .filter(|r| r.file.ends_with(".rs"))
+        .map(|r| {
+            let ids = r
+                .imps
+                .iter()
+                .flat_map(|im| &im.up)
+                .map(|u| make_id(&[u.split('\t').next().unwrap_or_default()]))
+                .collect();
+            (r.file.as_str(), ids)
+        })
+        .collect();
     // D-195: the stubs of Groovy references, which an `import` of the same name shares.
     let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
@@ -919,7 +933,30 @@ pub fn resolve_parts(
                 // A salted type of the file (D-040) owns it too.
                 let type_owned =
                     !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
-                if node(&tgt).is_some() || type_owned {
+                // D-197: a lower-case name the file `use`s (`c_int`) is that module's node, not a
+                // stub of its own. A capitalised one (`LanguageFn`) keeps its stub: upstream's
+                // import and reference both name the file's stub there.
+                let used = !go_qual
+                    && label == make_id(&[&label])
+                    && !std_ref
+                    && !t.bare
+                    && !type_owned
+                    && node(&tgt).is_none()
+                    && rs_use_ids
+                        .get(t.file.as_str())
+                        .is_some_and(|ids| ids.contains(&make_id(&[&label])));
+                if used {
+                    tgt = make_id(&[&label]);
+                }
+                // D-197: the node an `impl` of a type declared elsewhere makes is no definition the
+                // global index knows, but a reference to its name is still to it.
+                let impl_node = ext == ".rs"
+                    && !go_qual
+                    && !std_ref
+                    && !t.bare
+                    && !type_owned
+                    && node(&tgt) == Some(false);
+                if !impl_node && (node(&tgt).is_some() || type_owned) {
                     // A C or C++ stub is a different node from it: it takes a salted id, and so
                     // does a Java one when a file-level function `size()` owns the id of `Size`.
                     if !c_fam
@@ -933,7 +970,7 @@ pub fn resolve_parts(
                 if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
                     groovy_stubs.insert(tgt.clone());
                 }
-                if stub_seen.insert(tgt.clone()) {
+                if !used && !impl_node && stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
                         id: tgt.clone(),
                         label,
@@ -3457,6 +3494,22 @@ fn resolve_markdown(
         .flat_map(|r| &r.nodes)
         .filter(|n| n.label.ends_with("()"))
         .map(|n| n.id.as_str())
+        .chain(
+            results
+                .iter()
+                .filter(|_| any)
+                .flat_map(|r| &r.defs)
+                .filter(|d| d.func)
+                .map(|d| d.id.as_str()),
+        )
+        .collect();
+    // D-196: a salted page keeps its own id, so a link lands on the page node, not on the
+    // plain-id holder (upstream remaps each edge target by its target file).
+    let page_ids: HashMap<&str, &str> = results
+        .iter()
+        .filter_map(|r| r.nodes.first())
+        .filter(|n| is_markdown(&n.source_file))
+        .map(|n| (n.source_file.as_str(), n.id.as_str()))
         .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
     if any {
@@ -3524,11 +3577,16 @@ fn resolve_markdown(
                 out.push(Edge {
                     source: m.from_id.clone(),
                     // D-158: a source file's node id keeps its extension.
-                    target: make_id(&[if is_markdown(&tgt) {
-                        no_ext(&tgt)
-                    } else {
-                        &tgt
-                    }]),
+                    target: page_ids.get(tgt.as_str()).map_or_else(
+                        || {
+                            make_id(&[if is_markdown(&tgt) {
+                                no_ext(&tgt)
+                            } else {
+                                &tgt
+                            }])
+                        },
+                        |id| (*id).to_string(),
+                    ),
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
@@ -3556,6 +3614,11 @@ fn resolve_markdown(
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.
+    let page_id = |f: &str| {
+        page_ids
+            .get(f)
+            .map_or_else(|| make_id(&[no_ext(f)]), |id| (*id).to_string())
+    };
     for f in files {
         if !is_markdown(f) || equal_fold(&stem_name(f), "index") {
             continue;
@@ -3569,8 +3632,8 @@ fn resolve_markdown(
             continue;
         };
         out.push(Edge {
-            source: make_id(&[no_ext(&idx)]),
-            target: make_id(&[no_ext(f)]),
+            source: page_id(&idx),
+            target: page_id(f),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&idx),
@@ -4055,7 +4118,7 @@ fn is_external_link(target: &str) -> bool {
 }
 
 /// Go `isMarkdown`.
-fn is_markdown(p: &str) -> bool {
+pub(super) fn is_markdown(p: &str) -> bool {
     MD_EXTS.iter().any(|ext| equal_fold(path::ext(p), ext))
 }
 

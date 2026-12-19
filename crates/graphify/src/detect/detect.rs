@@ -65,9 +65,27 @@ pub fn is_sensitive(rel: &str) -> bool {
         let is_source_code = SUPPORTED_EXTENSIONS.contains(&ext)
             && !DOCUMENT_EXTS.contains(&ext)
             && !SECRET_PRONE_DATA_EXTS.contains(&ext);
-        return !is_source_code;
+        return !(is_source_code || is_prose_note(name));
     }
     false
+}
+
+/// D-196, upstream `_is_prose_note`: a prose file (`.md`, `.rst`, ...) whose stem (name minus its
+/// last extension, leading dots dropped) is not exactly a bare keyword (`CURLOPT_PASSWORD.md` is
+/// a note, `secrets.md` a dump) is not dropped for the generic keyword.
+fn is_prose_note(name: &str) -> bool {
+    let ext = gostd::strings::to_lower(gostd::filepath::ext(name));
+    if ![".md", ".markdown", ".rst", ".org", ".adoc", ".tex"].contains(&ext.as_str()) {
+        return false;
+    }
+    let stem = &name[..name.len() - ext.len()];
+    let stem = match stem.trim_start_matches('.') {
+        "" => stem,
+        t => t,
+    };
+    !GENERIC_KEYWORD_PATTERN
+        .find_string_index(stem)
+        .is_some_and(|(a, b)| a == 0 && b == stem.len())
 }
 
 /// A file name as Go holds it, made a Rust string (plan R3, D-008): each byte that Go's

@@ -34,7 +34,7 @@ fn test_extract_verilog() {
         "add()",
         "compute()",
         "Counter",
-        "Counter.step()",
+        "step",
         "alu",
         "defs.svh",
     ] {
@@ -48,20 +48,15 @@ fn test_extract_verilog() {
                 && id2label.get(e.target.as_str()) == Some(&tgt)
         })
     };
-    // Class method scoped under its type, with a method edge.
+    // Class method under its type (D-200: plain label), with a method edge.
     assert!(
-        has("Counter", "method", "Counter.step()"),
-        "expected Counter --method--> Counter.step()"
+        has("Counter", "method", "step"),
+        "expected Counter --method--> step"
     );
     // Same-file call inside a function body: compute -> add.
     assert!(
         has("compute()", "calls", "add()"),
         "expected compute --calls--> add"
-    );
-    // Same-file call inside a method body: Counter.step -> compute.
-    assert!(
-        has("Counter.step()", "calls", "compute()"),
-        "expected Counter.step --calls--> compute"
     );
     // `include "defs.svh"` recorded as an external import.
     assert!(
@@ -79,14 +74,7 @@ fn test_extract_verilog_unresolved() {
     let res = super::extract_verilog("rtl/alu.sv", &src).expect("parse budget");
 
     let labels: BTreeSet<&str> = res.nodes.iter().map(|n| n.label.as_str()).collect();
-    for want in [
-        "alu.sv",
-        "add()",
-        "compute()",
-        "Counter",
-        "Counter.step()",
-        "alu",
-    ] {
+    for want in ["alu.sv", "add()", "compute()", "Counter", "step", "alu"] {
         assert!(labels.contains(want), "missing node label {want:?}");
     }
     let id2label: BTreeMap<&str, &str> = res
@@ -98,9 +86,9 @@ fn test_extract_verilog_unresolved() {
         res.edges.iter().any(|e| {
             e.relation.as_str() == "method"
                 && id2label.get(e.source.as_str()) == Some(&"Counter")
-                && id2label.get(e.target.as_str()) == Some(&"Counter.step()")
+                && id2label.get(e.target.as_str()) == Some(&"step")
         }),
-        "expected Counter --method--> Counter.step()"
+        "expected Counter --method--> step"
     );
     assert!(
         res.imps.iter().any(|i| i.spec == "defs.svh"),
@@ -108,31 +96,124 @@ fn test_extract_verilog_unresolved() {
     );
 }
 
-/// D-113 (graphify-rs-0gc.57): a class constructor `function new(...)` becomes `Pkt.new()`.
+/// D-200 (upstream `extractors/verilog.py`): a class method is a plain-labelled node; a
+/// constructor is `new`; `extends`, `implements` and field, return and parameter types are edges.
 #[test]
-fn test_verilog_class_constructor_new_d113() {
+fn test_verilog_class_text_pass_d200() {
     kinds::register_kinds();
-    let src = b"class Cfg;\nendclass\nclass Pkt;\n  int x;\n  function new(Cfg c);\n    x = 1;\n  endfunction\n  task send(Cfg c);\n    int tmp;\n    tmp = 1;\n  endtask\nendclass\n";
+    let src = b"interface class Proc;\nendclass\nclass Cfg;\nendclass\nclass Pkt extends Base implements Proc;\n  rand Cfg c;\n  function new(Cfg c);\n  endfunction\n  task send(Cfg c);\n    Flag f;\n  endtask\nendclass\n";
     let res = super::extract_verilog("p.sv", src).expect("parse budget");
-    let labels: BTreeSet<&str> = res.nodes.iter().map(|n| n.label.as_str()).collect();
-    for want in ["Pkt", "Pkt.new()", "Pkt.send()"] {
-        assert!(labels.contains(want), "missing node label {want:?}");
+    let id2label: BTreeMap<&str, &str> = res
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let has = |s: &str, r: &str, t: &str| {
+        res.edges.iter().any(|e| {
+            e.relation.as_str() == r
+                && id2label.get(e.source.as_str()) == Some(&s)
+                && id2label.get(e.target.as_str()) == Some(&t)
+        })
+    };
+    for (s, r, t) in [
+        ("p.sv", "defines", "Proc"),
+        ("p.sv", "defines", "Pkt"),
+        ("Pkt", "inherits", "Base"),
+        ("Pkt", "implements", "Proc"),
+        ("Pkt", "references", "Cfg"),
+        ("Pkt", "method", "new"),
+        ("Pkt", "method", "send"),
+        ("new", "references", "Cfg"),
+        ("send", "references", "Cfg"),
+    ] {
+        assert!(has(s, r, t), "missing {s} --{r}--> {t}");
     }
     assert!(
-        !labels.contains("Cfg.new()"),
-        "constructor named after a port type"
+        !id2label.values().any(|l| *l == "Flag"),
+        "a task local is no reference"
+    );
+    // Methods stay `Def`s so a lone `new` elsewhere in a corpus does not become unique.
+    assert!(res.defs.iter().any(|d| d.name == "new"));
+    assert!(res.defs.iter().any(|d| d.name == "send"));
+}
+
+/// D-200: class lines come from the raw text at the stripped-text char offset, across several
+/// classes and multibyte comments.
+#[test]
+fn test_verilog_class_lines_multibyte_d200() {
+    kinds::register_kinds();
+    let src = "// h\u{e9}llo \u{4e16}\nclass A;\nendclass\n/* \u{e9}\n */\nclass B;\nendclass\n";
+    let res = super::extract_verilog("l.sv", src.as_bytes()).expect("parse budget");
+    let loc = |l: &str| {
+        res.nodes
+            .iter()
+            .find(|n| n.label == l)
+            .map(|n| n.source_location.clone())
+    };
+    assert_ne!(loc("A"), loc("B"));
+    assert!(loc("A").is_some());
+}
+
+/// D-200: a function (`name()`) and a task (`name`) in a module are nodes the module contains.
+#[test]
+fn test_verilog_module_subroutines_d200() {
+    kinds::register_kinds();
+    let src = b"module top;\n  function int add(input int a);\n    return a;\n  endfunction\n  task tick;\n  endtask\nendmodule\n";
+    let res = super::extract_verilog("m.sv", src).expect("parse budget");
+    let id2label: BTreeMap<&str, &str> = res
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    for want in ["add()", "tick"] {
+        assert!(
+            res.edges.iter().any(|e| e.relation.as_str() == "contains"
+                && id2label.get(e.source.as_str()) == Some(&"top")
+                && id2label.get(e.target.as_str()) == Some(&want)),
+            "expected top --contains--> {want}"
+        );
+    }
+}
+
+/// D-200: a bare markdown span naming a SystemVerilog class method (owner not cited) or top-level task still needs
+/// evidence to bind, as it did when their labels ended in `()`.
+#[test]
+fn test_verilog_bare_span_needs_evidence_d200() {
+    kinds::register_kinds();
+    let files = [
+        (
+            "r.sv",
+            "class my_reg;\n  function void build_fields();\n  endfunction\nendclass\ntask run;\nendtask\n",
+        ),
+        ("README.md", "Call `build_fields` before `run` runs.\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| crate::extract::file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(rel, _)| rel.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    assert!(
+        !ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "references" && e.source_file.as_str() == "README.md"),
+        "{:?}",
+        ext.edges
     );
 }
 
-/// D-113: `c = new();` constructs a class; it must not bind to a `Pkt.new()` constructor.
+/// D-200: a field typed as the superclass adds no `references` edge beside the `inherits` edge.
 #[test]
-fn test_verilog_new_call_not_a_call_edge_d113() {
+fn test_verilog_field_of_super_type_adds_no_reference_d200() {
     kinds::register_kinds();
-    let src = b"class Cfg;\nendclass\nclass Pkt;\n  function new(Cfg c);\n  endfunction\n  task send(Cfg c);\n    c = new();\n  endtask\nendclass\n";
+    let src =
+        b"class Base;\nendclass\nclass D extends Base;\n  protected Base m_parent;\nendclass\n";
     let res = super::extract_verilog("p.sv", src).expect("parse budget");
-    assert!(
-        !res.call_text.iter().any(|t| t == "new"),
-        "constructor call recorded as a call: {:?}",
-        res.call_text
-    );
+    let rels: Vec<_> = res
+        .edges
+        .iter()
+        .map(|e| e.relation.as_str())
+        .filter(|r| matches!(*r, "inherits" | "references"))
+        .collect();
+    assert_eq!(rels, ["inherits"]);
 }

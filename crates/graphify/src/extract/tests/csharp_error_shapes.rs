@@ -73,8 +73,11 @@ fn a_method_in_an_error_is_a_free_node() {
 fn a_nested_delegate_is_a_node_its_type_contains() {
     has(
         &[("Z.cs", "class Z {\n  delegate void Zed();\n}\n")],
-        &[["Z.cs", "Zed"]],
-        &[["Z.cs:Z", "contains", "Z.cs:Zed"]],
+        &[["Z.cs", "Zed"], ["Z.cs", "Zed.Zed()"]],
+        &[
+            ["Z.cs:Z", "contains", "Z.cs:Zed"],
+            ["Z.cs:Zed", "method", "Z.cs:Zed.Zed()"],
+        ],
     );
 }
 

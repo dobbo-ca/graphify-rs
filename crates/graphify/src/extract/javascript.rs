@@ -1629,6 +1629,7 @@ impl Js {
         if !js_const_value(d, val, exported, src) {
             return false;
         }
+        let req = js_require_call(val, src);
         if nm.kind() == "object_pattern" && exported {
             for i in 0..nm.named_child_count() {
                 let Some(pr) = nm.named_child(i) else {
@@ -1648,7 +1649,7 @@ impl Js {
                 }
                 if !degenerate_name(&name) {
                     let id = self.b.id(&[&name]);
-                    self.const_def(&id, &name, line(d));
+                    self.const_or_require(&id, &name, line(d), req);
                 }
             }
             return true;
@@ -1658,7 +1659,7 @@ impl Js {
             return true;
         }
         let id = self.b.id(&[&name]);
-        self.const_def(&id, &name, line(d));
+        self.const_or_require(&id, &name, line(d), req);
         let mut inner = val;
         while inner.kind() == "as_expression" || inner.kind() == "satisfies_expression" {
             let Some(c) = inner.named_child(0) else {
@@ -1680,6 +1681,15 @@ impl Js {
     }
 
     /// Go `constDef`: `const_node` for a const, which a call can bind.
+    /// D-198: a `require('pkg')` const is a node but no call target (upstream binds no call to it).
+    fn const_or_require(&mut self, id: &str, name: &str, loc: Loc, req: bool) {
+        if req {
+            self.const_node(id, name, loc);
+        } else {
+            self.const_def(id, name, loc);
+        }
+    }
+
     fn const_def(&mut self, id: &str, name: &str, loc: Loc) {
         self.const_node(id, name, loc);
         // Abstract: a function of the same name wins the call.
@@ -2696,9 +2706,20 @@ fn js_func_value(n: Node<'_>) -> bool {
 }
 
 /// Go `jsConstValue`: whether jsConst takes the declarator `d`.
-/// graphify-rs-0gc.3: `const X = require('m')` binds an import, it is no const node.
+/// graphify-rs-0gc.3: `const X = require('./m')` binds an import, it is no const node. D-198:
+/// upstream (`engine.py:7523`, `_js_require_resolves_locally`) suppresses it only when the
+/// specifier resolves to a file; `require('pkg')` of an external package keeps its const node.
 fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool, src: &[u8]) -> bool {
-    if js_require_call(val, src) {
+    if js_require_call(val, src)
+        && val
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+            .is_some_and(|a| {
+                node_text(a, src)
+                    .trim_matches(['\'', '"', '`', ' '])
+                    .starts_with('.')
+            })
+    {
         return false;
     }
     if matches!(

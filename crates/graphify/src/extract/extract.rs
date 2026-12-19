@@ -33,6 +33,9 @@ pub struct Def {
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
     pub mods: String,
+    /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
+    /// still needs evidence to bind it.
+    pub func: bool,
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -46,6 +49,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     trait_method => "TraitMethod",
     nested => "Nested",
     mods => "Mods" omitempty,
+    func => "Func" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value

@@ -12,6 +12,7 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::first_named;
+use crate::idutil::salt_id;
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `extractC`: `None` when the parse budget stops the parse (see `builder`).
@@ -38,7 +39,17 @@ fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
             | "preproc_elifdef"
             | "linkage_specification"
             | "declaration_list"
-            | "ERROR" => c_items(b, n, src),
+            | "ERROR"
+            // D-197: a macro the parser took for a statement (`BIT_SH(f, g)`) opens a block in
+            // an ERROR whose functions upstream's walk still reaches, as a `switch` it opened.
+            | "compound_statement"
+            | "switch_statement"
+            | "case_statement"
+            | "if_statement"
+            | "else_clause"
+            | "while_statement"
+            | "for_statement"
+            | "do_statement" => c_items(b, n, src),
             "function_definition" => c_func(b, n, src),
             "struct_specifier" | "union_specifier" | "enum_specifier" => c_type(b, n, src),
             "preproc_include" => c_include(b, n, src),
@@ -66,7 +77,20 @@ fn c_func(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     if name.is_empty() {
         return;
     }
-    let id = b.id(&[&name]);
+    let mut id = b.id(&[&name]);
+    // D-197: a struct of the same name holds the id (`struct sigpipe_ignore` and
+    // `sigpipe_ignore()`); upstream has no type node of a plain C file, so the function keeps its.
+    if b.seen.contains(&id)
+        && b.res
+            .nodes
+            .iter()
+            .any(|n| n.id == id && !n.label.ends_with(')'))
+    {
+        let taken = id.clone();
+        id = salt_id(&taken, &format!("{name}()"));
+        // The type no longer competes with the function for a call of the name.
+        b.res.defs.retain(|d| d.id != taken);
+    }
     b.def(&id, &name, &format!("{name}()"), line(n));
     // A `static` function has internal linkage: the same fact as a `static` prototype.
     if c_is_static(n, src) {

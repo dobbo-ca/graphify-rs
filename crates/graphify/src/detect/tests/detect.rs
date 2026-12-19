@@ -65,6 +65,9 @@ fn test_is_sensitive_source_exemption() {
         "passwords_controller.rb",
         "credentials_controller.rb",
         "secret_store.py",
+        // D-196 (upstream `_is_prose_note`): a prose file that is not a bare keyword is a note.
+        "secret_notes.md",
+        "CURLOPT_PASSWORD.md",
     ];
     for name in kept {
         assert!(
@@ -78,8 +81,7 @@ fn test_is_sensitive_source_exemption() {
         ".env",
         "id_rsa",
         "server.pem",
-        // Document formats: upstream FileType.DOCUMENT, not exempt.
-        "secret_notes.md",
+        // Document formats: a bare keyword name is a dump, and `.mdx` is not a prose note.
         "credentials.md",
         "password.mdx",
         "secrets.markdown",

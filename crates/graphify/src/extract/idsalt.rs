@@ -31,6 +31,22 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
             }
         }
     }
+    // D-196: a markdown node (a page or a heading) whose id another markdown file already holds
+    // (`_OUTPUT.md` and `output.md` are both `docs_cmdline_opts_output`; the heading `DEFAULT` of
+    // `CURLOPT_SSLENGINE.md` and the page `CURLOPT_SSLENGINE_DEFAULT.md`) takes a salted id. A
+    // markdown result carries no `file`, so a node's own source file salts it.
+    let mut md_owner: HashMap<&str, usize> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        for n in r
+            .nodes
+            .iter()
+            .filter(|n| super::resolve::is_markdown(&n.source_file))
+        {
+            if md_owner.entry(&n.id).or_insert(i) != &i {
+                renames.push((i, &n.id, salt_id(&n.id, &n.source_file)));
+            }
+        }
+    }
     if renames.is_empty() {
         return None;
     }

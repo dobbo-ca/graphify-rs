@@ -311,3 +311,108 @@ fn test_unique_public_spelling_keeps_the_plain_id_whatever_the_order() {
     let both = run(&[("b.py", "def _x():\n    pass\n\ndef __x():\n    pass\n")]);
     assert_eq!(id_of(&both, "_x()"), "b_py_x");
 }
+
+/// D-196: `_OUTPUT.md` and `output.md` share the id `docs_cmdline_opts_output` (curl); both
+/// files and both `OUTPUT` headings stay (upstream salts both ids).
+#[test]
+fn test_markdown_files_with_one_id_stay_two_nodes() {
+    let c = run(&[
+        ("d/_OUTPUT.md", "# OUTPUT\nbody\n"),
+        ("d/output.md", "---\ntitle: Out\n---\n# OUTPUT\nbody\n"),
+    ]);
+    assert_unique_ids(&c);
+    let files: Vec<_> = c
+        .nodes
+        .iter()
+        .filter(|n| n.label.ends_with(".md"))
+        .map(|n| (n.label.as_str(), n.source_file.as_str()))
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    let heads = c.nodes.iter().filter(|n| n.label == "OUTPUT").count();
+    assert_eq!(heads, 2);
+    // the page label is the file name, not the frontmatter title
+    assert!(c.nodes.iter().any(|n| n.label == "output.md"));
+    assert_eq!(
+        c.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "contains")
+            .count(),
+        2
+    );
+}
+
+/// D-196: a heading id that is another markdown file's page id (curl `CURLOPT_SSLENGINE.md`
+/// `DEFAULT` and `CURLOPT_SSLENGINE_DEFAULT.md`) keeps both nodes.
+#[test]
+fn test_markdown_heading_and_page_with_one_id_stay_two_nodes() {
+    let c = run(&[
+        (
+            "d/A.md",
+            "# DEFAULT
+body
+",
+        ),
+        (
+            "d/A_DEFAULT.md",
+            "# NAME
+body
+",
+        ),
+    ]);
+    assert_unique_ids(&c);
+    let labels = labels(&c);
+    assert!(
+        labels.contains("DEFAULT") && labels.contains("A_DEFAULT.md"),
+        "{labels:?}"
+    );
+}
+
+/// D-196: a link to a salted page lands on that page, not on the heading or page that holds the
+/// plain id (upstream remaps each edge target by its target file).
+#[test]
+fn test_markdown_link_to_salted_page_lands_on_page() {
+    let c = run(&[
+        (
+            "README.md",
+            "# Top\n[g](docs/guide_install.md)\n[o](docs/output.md)\n",
+        ),
+        (
+            "docs/guide.md",
+            "# Guide\n## Install\n[i](guide_install.md)\n",
+        ),
+        ("docs/guide_install.md", "# Page\n"),
+        ("docs/_OUTPUT.md", "# X\n"),
+        ("docs/output.md", "# Y\n"),
+    ]);
+    assert_unique_ids(&c);
+    let e = edges(&c);
+    let r = |s: &str, t: &str| (s.to_string(), "references".to_string(), t.to_string());
+    assert!(e.contains(&r("README.md", "guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("guide.md", "guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("README.md", "output.md")), "{e:?}");
+    assert!(!e.contains(&r("README.md", "Install")), "{e:?}");
+}
+
+#[test]
+fn test_markdown_index_contains_lands_on_salted_page() {
+    let c = run(&[
+        ("docs/index.md", "# Index\n"),
+        ("docs/guide.md", "# Guide\n## Install\n"),
+        ("docs/guide_install.md", "# Page\n"),
+        ("docs/a/b.md", "# B\n"),
+        ("docs/a_b.md", "# AB\n"),
+    ]);
+    assert_unique_ids(&c);
+    let e = edges(&c);
+    let r = |t: &str| {
+        (
+            "index.md".to_string(),
+            "contains".to_string(),
+            t.to_string(),
+        )
+    };
+    assert!(e.contains(&r("guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("a_b.md")), "{e:?}");
+    assert!(!e.contains(&r("Install")), "{e:?}");
+    assert!(!e.contains(&r("b.md")), "{e:?}");
+}
