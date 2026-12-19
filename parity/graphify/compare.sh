@@ -65,6 +65,9 @@ skip=$(awk '$2 == "upstream" { printf "%s ", $1 }' /parity/graphify/commands.txt
 # D-179: transcripts that print a colliding .md file label, now parent-folder qualified: explain
 # README.md (008), serve (026, its query and neighbours), and diff of two ggo graphs (057, 058)
 skip="$skip 008 026 057 058 "
+# D-196: .md page labels are file names and curl keeps more .md pages: ggo-testdata god-nodes
+# (033) and the curl build, update and validate counts (046, 047, 050)
+skip="$skip 033 046 047 050 "
 
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
@@ -85,7 +88,7 @@ if has build; then
   # graph.json and GRAPH_REPORT.md; graphdiff and its D-179 rules gate those graphs. Their
   # transcripts are still compared.
   # shellcheck disable=SC2086
-  diff -r -I "$mg" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis "$go/corpus" "$rs/corpus" || bad corpus
+  diff -r -I "$mg" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
   # D-008: graph.json only
   g=corpus/nonutf8/graph.json
   diff -a -I "$mg" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
