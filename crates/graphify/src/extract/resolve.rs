@@ -4055,7 +4055,7 @@ fn is_external_link(target: &str) -> bool {
 }
 
 /// Go `isMarkdown`.
-fn is_markdown(p: &str) -> bool {
+pub(super) fn is_markdown(p: &str) -> bool {
     MD_EXTS.iter().any(|ext| equal_fold(path::ext(p), ext))
 }
 

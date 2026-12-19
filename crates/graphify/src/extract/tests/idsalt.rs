@@ -311,3 +311,58 @@ fn test_unique_public_spelling_keeps_the_plain_id_whatever_the_order() {
     let both = run(&[("b.py", "def _x():\n    pass\n\ndef __x():\n    pass\n")]);
     assert_eq!(id_of(&both, "_x()"), "b_py_x");
 }
+
+/// D-196: `_OUTPUT.md` and `output.md` share the id `docs_cmdline_opts_output` (curl); both
+/// files and both `OUTPUT` headings stay (upstream salts both ids).
+#[test]
+fn test_markdown_files_with_one_id_stay_two_nodes() {
+    let c = run(&[
+        ("d/_OUTPUT.md", "# OUTPUT\nbody\n"),
+        ("d/output.md", "---\ntitle: Out\n---\n# OUTPUT\nbody\n"),
+    ]);
+    assert_unique_ids(&c);
+    let files: Vec<_> = c
+        .nodes
+        .iter()
+        .filter(|n| n.label.ends_with(".md"))
+        .map(|n| (n.label.as_str(), n.source_file.as_str()))
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    let heads = c.nodes.iter().filter(|n| n.label == "OUTPUT").count();
+    assert_eq!(heads, 2);
+    // the page label is the file name, not the frontmatter title
+    assert!(c.nodes.iter().any(|n| n.label == "output.md"));
+    assert_eq!(
+        c.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "contains")
+            .count(),
+        2
+    );
+}
+
+/// D-196: a heading id that is another markdown file's page id (curl `CURLOPT_SSLENGINE.md`
+/// `DEFAULT` and `CURLOPT_SSLENGINE_DEFAULT.md`) keeps both nodes.
+#[test]
+fn test_markdown_heading_and_page_with_one_id_stay_two_nodes() {
+    let c = run(&[
+        (
+            "d/A.md",
+            "# DEFAULT
+body
+",
+        ),
+        (
+            "d/A_DEFAULT.md",
+            "# NAME
+body
+",
+        ),
+    ]);
+    assert_unique_ids(&c);
+    let labels = labels(&c);
+    assert!(
+        labels.contains("DEFAULT") && labels.contains("A_DEFAULT.md"),
+        "{labels:?}"
+    );
+}
