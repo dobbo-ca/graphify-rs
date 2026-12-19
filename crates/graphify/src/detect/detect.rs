@@ -155,6 +155,12 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".hh",
     ".hxx",
     ".java",
+    ".groovy",
+    ".gradle",
+    ".cbl",
+    ".cob",
+    ".cobol",
+    ".cpy",
     ".cs",
     ".rb",
     ".rake",
@@ -187,6 +193,19 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".vbproj",
     ".xaml",
     ".lpk",
+    ".razor",
+    ".cshtml",
+    ".cls",
+    ".trigger",
+    // D-193: upstream's Pascal and Delphi sources and forms.
+    ".pas",
+    ".pp",
+    ".dpr",
+    ".dpk",
+    ".lpr",
+    ".inc",
+    ".dfm",
+    ".lfm",
 ];
 
 /// Go `skipDirs`.

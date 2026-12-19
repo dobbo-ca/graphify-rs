@@ -11,10 +11,12 @@ use gostd::strings::trim_space;
 
 /// Every non-test source file of `src/extract`, by module name.
 const SOURCES: &[(&str, &str)] = &[
+    ("apex", include_str!("../apex.rs")),
     ("bash", include_str!("../bash.rs")),
     ("builder", include_str!("../builder.rs")),
     ("c", include_str!("../c.rs")),
     ("cargo", include_str!("../cargo.rs")),
+    ("cobol", include_str!("../cobol.rs")),
     ("component", include_str!("../component.rs")),
     ("cpp", include_str!("../cpp.rs")),
     ("cpp_blank", include_str!("../cpp_blank.rs")),
@@ -24,6 +26,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("dispatch", include_str!("../dispatch.rs")),
     ("extract", include_str!("../extract.rs")),
     ("golang", include_str!("../golang.rs")),
+    ("groovy", include_str!("../groovy.rs")),
     ("idsalt", include_str!("../idsalt.rs")),
     ("java", include_str!("../java.rs")),
     ("javascript", include_str!("../javascript.rs")),
@@ -41,8 +44,12 @@ const SOURCES: &[(&str, &str)] = &[
     ("mod", include_str!("../mod.rs")),
     ("nulllabel", include_str!("../nulllabel.rs")),
     ("nulllabel_resolve", include_str!("../nulllabel_resolve.rs")),
+    ("pascal", include_str!("../pascal.rs")),
+    ("pascal_forms", include_str!("../pascal_forms.rs")),
+    ("pascal_resolve", include_str!("../pascal_resolve.rs")),
     ("php", include_str!("../php.rs")),
     ("python", include_str!("../python.rs")),
+    ("razor", include_str!("../razor.rs")),
     ("resolve", include_str!("../resolve.rs")),
     ("resultjson", include_str!("../resultjson.rs")),
     ("ruby", include_str!("../ruby.rs")),

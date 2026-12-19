@@ -370,6 +370,8 @@ pub struct Result {
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
     pub java_ovl: Vec<String>,
+    // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
+    // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).
     pub cs_types: Vec<String>,
     /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
     /// import path of the package of the receiver's type: empty for a type of the file's own
@@ -389,6 +391,10 @@ pub struct Result {
     pub cpp_types: Vec<String>,
     /// graphify-rs-0gc.59 (D-137): the ids of the Python methods that are a `@property`.
     pub py_props: Vec<String>,
+    /// D-193: what a Pascal file leaves to the corpus (`pascal.rs`), as `u\tmodule id\tline\tunit`
+    /// (a `uses` entry), `b\tclass id\tline\tbase` (a base class declared elsewhere) and
+    /// `c\tcaller id\tline\tcallee` (a call the file cannot place).
+    pub pas: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
@@ -427,6 +433,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,
+    pas => "Pas" omitempty,
     over_budget => "OverBudget" omitempty,
     plain_c => "PlainC" omitempty,
     rust_only => "RustOnly" omitempty,
@@ -483,6 +490,9 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
 /// Go `fileFromBytes` (`extract.go:239-307`): `to_utf8`, the MCP config check, then the
 /// extension (lowercased Go `filepath.Ext`, or the shebang's for an extensionless file).
 pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
+    // D-193: a `.dfm` that starts `FF 0A` is a binary resource stream, which is not UTF-8.
+    let binary_dfm = src.starts_with(&[0xff, 0x0a]);
+    let raw = src;
     let src = to_utf8(src);
     let src: &[u8] = &src;
     if super::mcpconfig::is_mcp_config_path(rel) {
@@ -517,6 +527,8 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".h" | ".c" => super::c::extract_c(rel, src),
         ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" => super::cpp::extract_cpp(rel, src),
         ".java" => super::java::extract_java(rel, src),
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => super::cobol::extract_cobol(rel, src),
+        ".groovy" | ".gradle" => super::groovy::extract_groovy(rel, src),
         ".cs" => super::csharp::extract_csharp(rel, src),
         ".rb" | ".rake" => super::ruby::extract_ruby(rel, src),
         ".php" | ".phtml" => super::php::extract_php(rel, src),
@@ -538,6 +550,17 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ".lpk" => super::xmlproj::extract_lpk(rel, src).or_else(|| Some(Result::default())),
         ".xaml" => super::xaml::extract_xaml(rel, src).or_else(|| Some(Result::default())),
+        ".razor" | ".cshtml" => Some(super::razor::extract_razor(rel, src)),
+        ".cls" | ".trigger" => Some(super::apex::extract_apex(rel, src)),
+        // D-193: upstream's regex Pascal path, and the form files that go with it. They read
+        // the file's own bytes: `source_text` is upstream's cp1252 fallback, a form replaces.
+        ".pas" | ".pp" | ".dpr" | ".dpk" | ".lpr" | ".inc" => {
+            Some(super::pascal::extract_pascal(rel, raw))
+        }
+        ".dfm" => Some(super::pascal_forms::extract_form(
+            rel, raw, binary_dfm, false,
+        )),
+        ".lfm" => Some(super::pascal_forms::extract_form(rel, raw, false, true)),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),

@@ -150,6 +150,13 @@ impl Regexp {
         Some((m[0] as usize, m[1] as usize))
     }
 
+    /// The leftmost match starting the search at byte `pos` of `s` (context before `pos` is kept,
+    /// as Go's `FindAll` does between matches), as `(start, end)` in `s`.
+    pub fn find_string_index_at(&self, s: &str, pos: usize) -> Option<(usize, usize)> {
+        let m = self.find(s.as_bytes(), pos, 2)?;
+        Some((m[0] as usize, m[1] as usize))
+    }
+
     /// Go `FindStringSubmatch` (regexp.go:885); `None` entries are unmatched groups.
     pub fn find_string_submatch<'s>(&self, s: &'s str) -> Option<Vec<Option<&'s str>>> {
         let m = self.find(s.as_bytes(), 0, self.prog.num_cap)?;

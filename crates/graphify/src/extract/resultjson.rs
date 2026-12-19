@@ -176,6 +176,7 @@ impl Result {
             (r#","GoFields":"#, &self.go_fields),
             (r#","PyProps":"#, &self.py_props),
             (r#","GoIfaces":"#, &self.go_ifaces),
+            (r#","Pas":"#, &self.pas),
             (r#","RustOnly":"#, &self.rust_only),
         ] {
             if !v.is_empty() {

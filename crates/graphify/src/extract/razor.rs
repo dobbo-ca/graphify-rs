@@ -1,0 +1,329 @@
+//! Port of upstream 0.9.126 `extractors/razor.py` (D-194): the regexp-based Razor extractor for
+//! `.razor` and `.cshtml`. The `context` and `metadata` of an edge are not carried (the model has
+//! no field for them).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use gostd::regexp::Regexp;
+use gostd::strings::trim_space;
+
+use super::builder::{go_text, py_lines};
+use super::extract::Result;
+use super::resolve::alnum;
+use crate::idutil::make_id;
+use crate::langfamily;
+use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line};
+
+static USING: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^@using\s+(.+)"));
+static INJECT: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^@inject\s+([\w.<>\[\]]+)\s+(\w+)"));
+static INHERITS: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^@inherits\s+([\w.<>\[\]]+)"));
+static IMPLEMENTS: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^@implements\s+([\w.<>\[\]]+)"));
+static MODEL: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^@model\s+([\w.<>\[\]]+)"));
+static PAGE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r#"^@page\s+"([^"]+)""#));
+static COMPONENT: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"<([A-Z][A-Za-z0-9]+)[\s/>]"));
+/// `@code` is the Blazor spelling, `@functions` the Razor Pages and MVC one.
+static CODE_BLOCK: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"@(?:code|functions)\s*\{"));
+static METHOD: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"(?:public|private|protected|internal|static|async|override|virtual|abstract)\s+[\p{L}\p{N}_<>\[\],\s]+\s+([\p{L}\p{N}_]+)\s*\(",
+    )
+});
+
+const HTML_TAGS: [&str; 26] = [
+    "DOCTYPE", "Html", "Head", "Body", "Div", "Span", "Table", "Form", "Input", "Button", "Select",
+    "Option", "Label", "Textarea", "Script", "Style", "Link", "Meta", "Title", "Header", "Footer",
+    "Nav", "Main", "Section", "Article", "Aside",
+];
+
+/// The per-file state of `extract_razor`: the result and the ids seen, from the id upstream gives
+/// a node (`make_id(name)`, shared by every directive that names it) to the id it has here.
+struct Razor<'a> {
+    rel: &'a str,
+    file_id: String,
+    res: Result,
+    seen: HashMap<String, String>,
+}
+
+impl Razor<'_> {
+    fn node(&mut self, id: &str, label: &str, file_type: &str, source_file: &str, loc: Loc) {
+        self.res.nodes.push(Node {
+            id: id.to_string(),
+            label: label.to_string(),
+            file_type: file_type.to_string(),
+            source_file: source_file.to_string(),
+            source_location: loc.to_string(),
+            ..Node::default()
+        });
+    }
+
+    fn edge(&mut self, target: &str, relation: Relation, loc: Loc) {
+        self.res.edges.push(Edge {
+            source: self.file_id.clone(),
+            target: target.to_string(),
+            relation,
+            confidence: Confidence::EXTRACTED,
+            source_file: file_of(self.rel),
+            source_location: loc,
+            ..Edge::default()
+        });
+    }
+
+    /// The node of `bare` (made by `make`, once) and an edge from the file to it.
+    fn reach(&mut self, bare: String, relation: Relation, loc: Loc, make: impl FnOnce(&mut Self)) {
+        if !self.seen.contains_key(&bare) {
+            make(self);
+        }
+        let id = self.seen[&bare].clone();
+        self.edge(&id, relation, loc);
+    }
+
+    /// A node for `name` (once) and an edge from the file to it.
+    fn add_ref(&mut self, name: &str, relation: Relation, n: i64) {
+        let bare = make_id(&[name]);
+        if bare.is_empty() {
+            return;
+        }
+        self.reach(bare.clone(), relation, line(n), |r| {
+            let id = make_id(&[r.rel, name]);
+            r.node(&id, name, "code", r.rel, line(n));
+            r.seen.insert(bare, id);
+        });
+    }
+}
+
+/// `extract_razor`: directives, component references and the methods of `@code` and
+/// `@functions` blocks. Every referenced name's id is file-qualified (upstream's colliding-id
+/// pass), except an `@inject` type's, which has no source file.
+pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
+    // Upstream reads the file with universal newlines: `\r\n` and a lone `\r` are `\n`.
+    let text = go_text(src).replace("\r\n", "\n").replace('\r', "\n");
+    let text: &str = &text;
+    let stem = rel.strip_suffix(gostd::filepath::ext(rel)).unwrap_or(rel);
+    let file_id = make_id(&[rel]);
+    let mut r = Razor {
+        rel,
+        file_id: file_id.clone(),
+        res: Result {
+            file: rel.to_string(),
+            ..Result::default()
+        },
+        seen: HashMap::from([(file_id.clone(), file_id.clone())]),
+    };
+    r.node(
+        &file_id,
+        &gostd::filepath::base(rel),
+        "code",
+        rel,
+        Loc::default(),
+    );
+
+    for (i, l) in py_lines(text).into_iter().enumerate() {
+        let n = i as i64 + 1;
+        if let Some(m) = USING.find_string_submatch(l) {
+            let raw = trim_space(m[1].unwrap_or("")).trim_end_matches(';');
+            let target = if let Some(s) = raw.strip_prefix("static ") {
+                trim_space(s)
+            } else if let Some((_, rhs)) = raw.split_once('=') {
+                trim_space(rhs)
+            } else {
+                raw
+            };
+            if !target.is_empty() {
+                let bare = make_id(&[target]);
+                if !bare.is_empty() {
+                    r.reach(bare.clone(), Relation::IMPORTS, line(n), |r| {
+                        let id = make_id(&[rel, target]);
+                        r.node(&id, target, "code", rel, line(n));
+                        r.seen.insert(bare, id);
+                    });
+                }
+            }
+        } else if let Some(m) = INJECT.find_string_submatch(l) {
+            let raw = trim_space(m[1].unwrap_or(""));
+            let base = trim_space(raw.split('<').next().unwrap_or(""));
+            let token = base.rsplit('.').next().unwrap_or("");
+            if !token.is_empty() {
+                // One node for a type, whatever file injects it: it has no source file to salt by.
+                let bare = make_id(&[token]);
+                if !bare.is_empty() {
+                    r.reach(bare.clone(), Relation::REFERENCES, line(n), |r| {
+                        r.node(&bare, token, "code", "", Loc::default());
+                        r.seen.insert(bare.clone(), bare.clone());
+                    });
+                }
+            }
+        } else if let Some(m) = INHERITS.find_string_submatch(l) {
+            r.add_ref(m[1].unwrap_or(""), Relation::INHERITS, n);
+        } else if let Some(m) = IMPLEMENTS.find_string_submatch(l) {
+            r.add_ref(m[1].unwrap_or(""), Relation::IMPLEMENTS, n);
+        } else if let Some(m) = MODEL.find_string_submatch(l) {
+            r.add_ref(m[1].unwrap_or(""), Relation::REFERENCES, n);
+        } else if let Some(m) = PAGE.find_string_submatch(l) {
+            let route = m[1].unwrap_or("");
+            let bare = make_id(&["route", route]);
+            if !bare.is_empty() && !r.seen.contains_key(&bare) {
+                let id = make_id(&[rel, "route", route]);
+                r.node(&id, &format!("route:{route}"), "concept", rel, line(n));
+                r.seen.insert(bare, id.clone());
+                r.edge(&id, Relation::REFERENCES, Loc::default());
+            }
+        }
+    }
+
+    let nl = |end: usize| text[..end].matches('\n').count() as i64 + 1;
+    for m in COMPONENT.find_all_submatch_index(text.as_bytes(), -1) {
+        let (Some((start, _)), Some((s, e))) = (m[0], m[1]) else {
+            continue;
+        };
+        let name = &text[s..e];
+        if !HTML_TAGS.contains(&name) {
+            r.add_ref(name, Relation::CALLS, nl(start));
+        }
+    }
+
+    for m in CODE_BLOCK.find_all_string_index(text, -1) {
+        let start = m.1;
+        let mut depth = 1;
+        let mut pos = start;
+        for &c in &text.as_bytes()[start..] {
+            if depth == 0 {
+                break;
+            }
+            match c {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            pos += 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        let block = &text[start..pos - 1];
+        for mm in METHOD.find_all_submatch_index(block.as_bytes(), -1) {
+            let (Some((ms, _)), Some((s, e))) = (mm[0], mm[1]) else {
+                continue;
+            };
+            let name = &block[s..e];
+            let id = make_id(&[stem, name]);
+            if !id.is_empty() && !r.seen.contains_key(&id) {
+                let loc = line(nl(start + ms));
+                r.node(&id, name, "code", rel, loc);
+                r.seen.insert(id.clone(), id.clone());
+                r.edge(&id, Relation::CONTAINS, Loc::default());
+            }
+        }
+    }
+    r.res.edges = one_per_pair(std::mem::take(&mut r.res.edges));
+    r.res
+}
+
+/// Upstream's stub rewire (`extract.py:5740-5870`) for an `@inject` type, which is a node with no
+/// source file: an edge of a Razor file onto it follows to the one type-like node of the corpus
+/// with the same label (`_is_type_like_definition`), unless that node is of another language
+/// family or a `.cs` file (`is_csharp_scoped_edge`). A stub no edge names any more is dropped.
+/// ponytail: a type-like node of a case-insensitive language and a unique top-level function are
+/// no candidates (upstream's two fallbacks).
+pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
+    let razor = |f: &str| matches!(gostd::filepath::ext(f), ".razor" | ".cshtml");
+    let stubs: HashMap<&str, &str> = nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.source_file.is_empty())
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let named: HashSet<&str> = edges
+        .iter()
+        .flatten()
+        .filter(|e| razor(e.source_file.as_str()))
+        .map(|e| e.target.as_str())
+        .filter(|t| stubs.contains_key(t))
+        .collect();
+    if named.is_empty() {
+        return;
+    }
+    let mut real: HashMap<String, Vec<&Node>> = HashMap::new();
+    for n in nodes.iter().flatten() {
+        let l = n.label.as_str();
+        if n.file_type == "code"
+            && !n.source_file.is_empty()
+            && !l.ends_with(')')
+            && !l.starts_with('.')
+            && !l.contains('.')
+        {
+            real.entry(alnum(l)).or_default().push(n);
+        }
+    }
+    let remap: HashMap<String, (String, String)> = named
+        .iter()
+        .filter_map(|&id| match real.get(&alnum(stubs[id])).map(Vec::as_slice) {
+            Some([one]) if one.id != id => {
+                Some((id.to_string(), (one.id.clone(), one.source_file.clone())))
+            }
+            _ => None,
+        })
+        .collect();
+    drop(real);
+    if remap.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut().flatten() {
+        let f = e.source_file.as_str();
+        if !razor(f) {
+            continue;
+        }
+        if let Some((to, to_file)) = remap.get(&e.target)
+            && gostd::filepath::ext(to_file) != ".cs"
+            && !langfamily::cross(f, to_file)
+        {
+            e.target.clone_from(to);
+        }
+    }
+    let used: HashSet<&str> = edges
+        .iter()
+        .flatten()
+        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+        .collect();
+    let gone: HashSet<String> = remap
+        .keys()
+        .filter(|id| !used.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for p in nodes.iter_mut() {
+        p.retain(|n| !(n.source_file.is_empty() && gone.contains(&n.id)));
+    }
+}
+
+/// Upstream's `build_from_json` keeps one edge per pair of nodes. The edges of a pair go in the
+/// order of their relation names; a later one replaces the stored one, but a `references` never
+/// replaces another relation, and an edge with no line never replaces one with a line of the same
+/// relation. The survivor stands at the place of the first.
+fn one_per_pair(edges: Vec<Edge>) -> Vec<Edge> {
+    let mut sorted: Vec<&Edge> = edges.iter().collect();
+    sorted.sort_by(|a, b| (&a.target, a.relation.as_str()).cmp(&(&b.target, b.relation.as_str())));
+    let mut kept: HashMap<&str, &Edge> = HashMap::new();
+    for e in sorted {
+        let keep_old = kept.get(e.target.as_str()).is_some_and(|old| {
+            (e.relation == Relation::REFERENCES && old.relation != Relation::REFERENCES)
+                || (old.relation == e.relation
+                    && old.source_location != Loc::default()
+                    && e.source_location == Loc::default())
+        });
+        if !keep_old {
+            kept.insert(&e.target, e);
+        }
+    }
+    let mut done: HashSet<&str> = HashSet::new();
+    edges
+        .iter()
+        .filter(|e| done.insert(&e.target))
+        .map(|e| kept[e.target.as_str()].clone())
+        .collect()
+}

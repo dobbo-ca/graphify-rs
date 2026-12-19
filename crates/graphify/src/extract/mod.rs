@@ -4,10 +4,12 @@
 //! graphify-rs-ihc.16 (plan Task 15).
 #![allow(dead_code, unused_variables, clippy::ptr_arg)]
 
+mod apex;
 mod bash;
 pub(crate) mod builder;
 mod c;
 mod cargo;
+mod cobol;
 mod component;
 mod cpp;
 mod cpp_blank;
@@ -18,6 +20,7 @@ mod dispatch;
 #[allow(clippy::module_inception)]
 mod extract;
 mod golang;
+mod groovy;
 mod idsalt;
 mod java;
 mod javascript;
@@ -34,8 +37,12 @@ mod mcpconfig;
 mod nested_calls;
 mod nulllabel;
 mod nulllabel_resolve;
+mod pascal;
+mod pascal_forms;
+mod pascal_resolve;
 mod php;
 mod python;
+mod razor;
 mod resolve;
 mod resultjson;
 mod ruby;

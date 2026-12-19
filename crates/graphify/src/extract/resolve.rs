@@ -335,23 +335,86 @@ pub fn resolve_parts(
     let mut jvm_imp: HashMap<Key2, String> = HashMap::new();
     let mut jvm_hit: HashSet<Key2> = HashSet::new();
     let mut jvm_edges: Vec<Edge> = Vec::new();
+    // D-195: the Groovy import edges, each with its target or the (file, name) of the bare
+    // reference whose target it takes.
+    let mut groovy_imps: Vec<(Edge, Option<String>, Key2)> = Vec::new();
+    let mut groovy_ref: HashMap<Key2, String> = HashMap::new();
     {
         let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
+        // D-195: the types by simple name with their file and line, for a Groovy import.
+        let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::new();
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
-            let label: HashMap<&str, &str> = r
-                .nodes
-                .iter()
-                .map(|n| (n.id.as_str(), n.label.as_str()))
-                .collect();
+            let label: HashMap<&str, &Node> = r.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
             for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
-                if label.get(d.id.as_str()) == Some(&d.name.as_str()) {
+                if let Some(n) = label.get(d.id.as_str()).filter(|n| n.label == d.name) {
                     let q = if r.go_pkg.is_empty() {
                         d.name.clone()
                     } else {
                         format!("{}.{}", r.go_pkg, d.name)
                     };
                     fqn.entry(q).or_default().push(d.id.clone());
+                    let at = crate::model::loc_of(&n.source_location);
+                    simple
+                        .entry(d.name.clone())
+                        .or_default()
+                        .push((d.id.as_str(), r, at));
                 }
+            }
+        }
+        // D-195: a Groovy `import a.b.T` is the id `T` (`_import_java`), which upstream resolves
+        // through the declared ids first: the node the file's own bare reference to `T` creates
+        // or binds (the edge is added once the references are resolved). Else the alias index
+        // of `build.py` names the one file of the corpus whose stem is `T` (the file itself, or
+        // a file of another known language family, binds nothing), else a type `T` defined
+        // after a reference to it in its own file. Any other is an external node. A repeated
+        // import of one target keeps the last line.
+        let mut by_stem: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+        for n in results.iter().flat_map(|r| &r.nodes) {
+            if !n.source_file.is_empty() && n.label == path::base(&n.source_file) {
+                by_stem
+                    .entry(make_id(&[&stem_name(&n.source_file)]))
+                    .or_default()
+                    .push((&n.source_file, &n.id));
+            }
+        }
+        for r in results
+            .iter()
+            .filter(|r| matches!(path::ext(&r.file), ".groovy" | ".gradle"))
+        {
+            for im in r.imps.iter().filter(|im| im.dynamic == 0) {
+                let name = im.spec.rsplit('.').next().unwrap_or_default();
+                let stem = by_stem
+                    .get(&make_id(&[name]))
+                    .map_or(&[][..], Vec::as_slice);
+                let defs = simple.get(name).map_or(&[][..], Vec::as_slice);
+                let own_ref = r.type_refs.iter().any(|t| t.bare && t.name == name);
+                let target = match (stem, defs) {
+                    _ if own_ref => None,
+                    ([(f, _)], _) if *f == r.file => {
+                        jvm_hit.insert(k2(&r.file, &im.spec));
+                        continue;
+                    }
+                    ([(f, id)], _) if !langfamily::cross(f, &r.file) => Some((*id).to_string()),
+                    (_, [(id, d, at)])
+                        if d.type_refs.iter().any(|t| t.name == name && t.loc < *at) =>
+                    {
+                        Some((*id).to_string())
+                    }
+                    _ => continue,
+                };
+                jvm_hit.insert(k2(&r.file, &im.spec));
+                groovy_imps.push((
+                    Edge {
+                        source: im.file_id.clone(),
+                        relation: Relation::IMPORTS,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&im.file),
+                        source_location: im.loc,
+                        ..Edge::default()
+                    },
+                    target,
+                    k2(&r.file, name),
+                ));
             }
         }
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
@@ -525,6 +588,8 @@ pub fn resolve_parts(
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
+    // D-195: the stubs of Groovy references, which an `import` of the same name shares.
+    let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
     // Files of plain C: upstream makes no type node for them, so none is a reference target.
     let plain_c: HashSet<&str> = results
@@ -838,6 +903,9 @@ pub fn resolve_parts(
                     }
                     tgt = salt_id(&tgt, &t.file);
                 }
+                if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
+                    groovy_stubs.insert(tgt.clone());
+                }
                 if stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
                         id: tgt.clone(),
@@ -873,6 +941,11 @@ pub fn resolve_parts(
             } else {
                 Confidence::INFERRED
             };
+            if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
+                groovy_ref
+                    .entry(k2(&t.file, &t.name))
+                    .or_insert_with(|| tgt.clone());
+            }
             inherit.push(Edge {
                 source: t.from_id.clone(),
                 target: tgt,
@@ -1160,6 +1233,22 @@ pub fn resolve_parts(
         edges.extend(parts);
     }
     edges.push(inherit);
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
+    for (mut e, target, key) in groovy_imps {
+        e.target = target.unwrap_or_else(|| {
+            groovy_ref
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| make_id(&[&key[1]]))
+        });
+        match at.entry((e.source.clone(), e.target.clone())) {
+            std::collections::hash_map::Entry::Occupied(o) => jvm_edges[*o.get()] = e,
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(jvm_edges.len());
+                jvm_edges.push(e);
+            }
+        }
+    }
     edges.push(jvm_edges);
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
@@ -1222,6 +1311,7 @@ pub fn resolve_parts(
         edges.push(part);
     }
     let mut out_nodes: Vec<Node> = imp_nodes;
+    out_nodes.retain(|n| !groovy_stubs.contains(&n.id));
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
 
@@ -1323,11 +1413,19 @@ pub fn resolve_parts(
     dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
     // D-136: Go interfaces are implemented implicitly, by method set.
     dispatch.extend(resolve_go_dispatch(results, &nodes));
+    // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
+    dispatch.extend(super::cobol::copybook_performs(results, &edges));
     edges.push(dispatch);
     // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
     cpp.fold_members(&mut nodes, &mut edges);
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
+    super::razor::rewire_injects(&mut nodes, &mut edges);
+    // D-193: the `uses` units, base classes and inherited calls of Pascal files, and form handlers.
+    let (pas_nodes, pas_edges) =
+        super::pascal_resolve::resolve_pascal(results, files, &nodes, &edges);
+    nodes.push(pas_nodes);
+    edges.push(pas_edges);
     (nodes, edges)
 }
 
@@ -1662,11 +1760,13 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
         return Some(named(relation));
     }
     Some(match ext.as_str() {
-        // `extract.py:1280-1316`: the last segment of the path.
-        ".java" => one(
+        // `extract.py:1280-1316`: the last segment of the path (D-195: Groovy's `_import_java` too).
+        ".java" | ".groovy" | ".gradle" => one(
             Relation::IMPORTS,
             im.spec.rsplit('.').next().unwrap_or_default(),
         ),
+        // `extractors/cobol.py`: the copybook file a `COPY` names.
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => one(Relation::IMPORTS_FROM, &im.spec),
         // `extract.py:1408-1463`: the last segment, none for a wildcard (not recorded).
         ".kt" | ".kts" => one(
             Relation::IMPORTS,
@@ -4178,7 +4278,7 @@ impl<'a> ImportedSet<'a> {
 }
 
 /// Upstream `_node_label_key`: a label without the characters other than `[A-Za-z0-9_]`.
-fn alnum(label: &str) -> String {
+pub(crate) fn alnum(label: &str) -> String {
     label
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
