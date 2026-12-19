@@ -57,6 +57,7 @@ pub use manifest::introspect_manifests;
 pub(crate) use markdown::headings as markdown_headings;
 pub use mcpconfig::is_mcp_config_path;
 pub use resolve::{join, resolve, resolve_parts};
+pub(crate) use xaml::deps_digest;
 pub use xaml::set_scan;
 
 #[cfg(test)]

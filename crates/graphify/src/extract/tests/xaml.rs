@@ -257,3 +257,56 @@ fn explicit_data_context_names_the_view_model() {
     let res = extract_xaml_in(Some(&scan), "Main.xaml", xaml.as_bytes()).expect("xaml");
     assert!(!edges(&res).iter().any(|e| e.contains("MainViewModel")));
 }
+
+#[test]
+fn attribute_whitespace_is_normalized() {
+    let res = run(
+        "a.xaml",
+        "<Window xmlns=\"p\" xmlns:x=\"x\">\n<TextBox x:Name=\"EmailBox\" Text=\"{Binding\n   Email, Converter={StaticResource Conv}}\" />\n<ListBox x:Name=\"List1\" ItemsSource=\"{Binding\tSelected}\" />\n</Window>",
+    );
+    for e in [
+        "EmailBox references Email L1 EXTRACTED",
+        "List1 references Selected L1 EXTRACTED",
+    ] {
+        assert!(has(&res, e), "{e}: {:?}", edges(&res));
+    }
+}
+
+#[test]
+fn deps_digest_follows_the_project_cs_files() {
+    let a = [
+        ("App/A.csproj", "<Project/>"),
+        ("App/V.xaml", "<A/>"),
+        ("App/V.xaml.cs", "x"),
+    ];
+    let b = [
+        ("App/A.csproj", "<Project/>"),
+        ("App/V.xaml", "<A/>"),
+        ("App/V.xaml.cs", "y"),
+    ];
+    let (_d1, s1) = project(&a);
+    let (_d2, s2) = project(&b);
+    let (d1, d2) = (
+        crate::extract::xaml::deps_digest_in(&s1, "App/V.xaml"),
+        crate::extract::xaml::deps_digest_in(&s2, "App/V.xaml"),
+    );
+    assert!(!d1.is_empty() && d1 != d2);
+    assert_eq!(
+        crate::extract::xaml::deps_digest_in(&s1, "App/A.csproj"),
+        ""
+    );
+}
+
+#[test]
+fn unicode_handler_names() {
+    crate::extract::kinds::register_kinds();
+    let xaml = "<Window x:Class=\"D.V\" xmlns=\"p\" xmlns:x=\"x\" Loaded=\"Clické_Handler\"/>";
+    let cs = "namespace D\n{\n    public partial class V\n    {\n        void Clické_Handler(object sender, RoutedEventArgs e)\n        {\n        }\n    }\n}\n";
+    let (_d, scan) = project(&[("A/V.xaml", xaml), ("A/V.xaml.cs", cs)]);
+    let res = extract_xaml_in(Some(&scan), "A/V.xaml", xaml.as_bytes()).expect("xaml");
+    assert!(
+        has(&res, "Window references V.Clické_Handler() L1 EXTRACTED"),
+        "{:?}",
+        edges(&res)
+    );
+}

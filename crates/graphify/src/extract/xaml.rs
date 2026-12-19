@@ -15,7 +15,6 @@ use super::extract::Result;
 use super::xmlproj::{El, parse_xml, py_splitlines};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line, rel as model_rel};
-use crate::security::sanitize_label;
 
 /// Upstream `_XAML_NON_EVENT_ATTRS`.
 const NON_EVENT_ATTRS: &[&str] = &[
@@ -34,18 +33,20 @@ const NON_EVENT_ATTRS: &[&str] = &[
     "Source",
 ];
 
-static IDENT: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_][A-Za-z0-9_]*$"));
+// Python's `\w` is Unicode: letters, digits and `_` (`\pL\pN_`).
+static IDENT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_][\pL\pN_]*$"));
 
 static EVENT_SIGNATURE: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"\(\s*object\??\s+\w+\s*,\s*[\w.]*EventArgs(?:<[^>]*>)?\s+\w+\s*\)")
+    Regexp::must_compile(
+        r"\(\s*object\??\s+[\pL\pN_]+\s*,\s*[\pL\pN_.]*EventArgs(?:<[^>]*>)?\s+[\pL\pN_]+\s*\)",
+    )
 });
 static DESIGN_INSTANCE_TYPE: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\bType\s*=\s*(?:\{x:Type\s+)?([\w.:+]+)"));
+    LazyLock::new(|| Regexp::must_compile(r"\bType\s*=\s*(?:\{x:Type\s+)?([\pL\pN_.:+]+)"));
 static TOOLKIT_FIELD: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\b(_?m?_?[A-Za-z_]\w*)\s*(?:=.*)?;"));
+    LazyLock::new(|| Regexp::must_compile(r"\b(_?m?_?[A-Za-z_][\pL\pN_]*)\s*(?:=.*)?;"));
 static TOOLKIT_METHOD: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\b([A-Za-z_]\w*)\s*\("));
+    LazyLock::new(|| Regexp::must_compile(r"\b([A-Za-z_][\pL\pN_]*)\s*\("));
 
 /// The files of the run and its root: where the code-behind and the view models are looked up.
 /// `vms` holds, per project directory, the `*ViewModel` nodes its C# files declare.
@@ -53,6 +54,8 @@ pub(crate) struct Scan {
     root: PathBuf,
     files: Vec<String>,
     vms: Mutex<HashMap<String, Arc<Vec<Node>>>>,
+    /// Per project directory, the digest of its C# files ([`deps_digest`]).
+    deps: Mutex<HashMap<String, String>>,
 }
 
 static SCAN: RwLock<Option<Arc<Scan>>> = RwLock::new(None);
@@ -65,6 +68,7 @@ impl Scan {
             root: root.to_path_buf(),
             files,
             vms: Mutex::default(),
+            deps: Mutex::default(),
         }
     }
 }
@@ -72,6 +76,50 @@ impl Scan {
 /// Upstream `set_active_scan_root`: the run the XAML files are extracted in.
 pub fn set_scan(root: &Path, files: &[String]) {
     *SCAN.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Scan::new(root, files)));
+}
+
+/// The digest of the C# files a XAML result reads (its code-behind and view models, all in the
+/// project directory): the cache key of a `.xaml` file covers them, so a changed `.cs` re-extracts
+/// the views. Empty for any other file or with no scan.
+pub(crate) fn deps_digest(rel: &str) -> String {
+    let scan = SCAN.read().unwrap_or_else(PoisonError::into_inner).clone();
+    scan.map_or_else(String::new, |s| deps_digest_in(&s, rel))
+}
+
+pub(super) fn deps_digest_in(scan: &Scan, rel: &str) -> String {
+    if !gostd::strings::to_lower(rel).ends_with(".xaml") {
+        return String::new();
+    }
+    let dir = project_dir(scan, rel);
+    if let Some(d) = scan
+        .deps
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&dir)
+    {
+        return d.clone();
+    }
+    let prefix = if dir == "." {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut all = String::new();
+    for f in scan
+        .files
+        .iter()
+        .filter(|f| gostd::strings::to_lower(f).ends_with(".cs") && f.starts_with(&prefix))
+    {
+        let h = std::fs::read(scan.root.join(f))
+            .map_or(String::new(), |b| crate::cache::hash_bytes(&b));
+        all.push_str(&format!("{f}:{h}\n"));
+    }
+    let d = crate::cache::hash_bytes(all.as_bytes());
+    scan.deps
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dir, d.clone());
+    d
 }
 
 /// Upstream `_xaml_codebehind_path`: `<name>.xaml.cs`, else a scanned sibling of that name in any
@@ -374,7 +422,7 @@ impl Xaml<'_> {
     fn node(&mut self, id: &str, label: &str, at: i64, file_type: &str) {
         let n = Node {
             id: id.to_string(),
-            label: sanitize_label(label),
+            label: label.to_string(),
             file_type: file_type.to_string(),
             source_file: self.rel.to_string(),
             source_location: line(at).to_string(),

@@ -261,3 +261,12 @@ fn lpk_without_a_name_is_named_by_its_file() {
     node(&res, "Thing");
     node(&res, "u");
 }
+
+#[test]
+fn csproj_version_whitespace_is_normalized() {
+    let res = run(
+        "a/B.csproj",
+        "<Project><ItemGroup><PackageReference Include=\"Name\" Version=\"1\n2\"/></ItemGroup></Project>",
+    );
+    node(&res, "Name (1 2)");
+}

@@ -13,7 +13,6 @@ use super::extract::Result;
 use crate::detect::SUPPORTED_EXTENSIONS;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, file_of, line, rel as model_rel};
-use crate::security::sanitize_label;
 
 /// Upstream `_PROJECT_XML_MAX_BYTES`.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -108,7 +107,11 @@ pub(super) fn parse_xml(src: &[u8]) -> Option<El> {
                         a.name.space != "xmlns"
                             && !(a.name.space.is_empty() && a.name.local == "xmlns")
                     })
-                    .map(|a| (a.name.space, a.name.local, a.value))
+                    // XML 1.0 3.3.3: a literal tab or line break in a value is a space.
+                    .map(|a| {
+                        let v = a.value.replace(['\t', '\n', '\r'], " ");
+                        (a.name.space, a.name.local, v)
+                    })
                     .collect();
                 stack.push(El {
                     space: name.space,
@@ -243,7 +246,7 @@ impl Out {
         }
         self.res.nodes.push(crate::model::Node {
             id: id.to_string(),
-            label: sanitize_label(label),
+            label: label.to_string(),
             file_type: file_type.to_string(),
             source_file: sf.to_string(),
             source_location: loc.to_string(),
@@ -303,7 +306,7 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
             && no_ext(&sf) == no_ext(rel)
         {
             let n = &mut o.res.nodes[0];
-            (n.id, n.label, n.source_file) = (id.clone(), sanitize_label(name), sf.clone());
+            (n.id, n.label, n.source_file) = (id.clone(), name.to_string(), sf.clone());
             o.seen.insert(id.clone());
             file_id.clone_from(&id);
             o.edge(&file_id, &id, Relation::CONTAINS, Loc::default());

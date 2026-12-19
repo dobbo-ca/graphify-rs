@@ -355,6 +355,13 @@ pub(crate) fn assemble_with(
         let Some((h, stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
             return Slot::Skipped(format!("  warning: skipped {key}\n"));
         };
+        // A XAML result also reads the C# files of its project (`xaml::deps_digest`).
+        let deps = extract::deps_digest(key);
+        let h = if deps.is_empty() {
+            h
+        } else {
+            cache::hash_bytes(format!("{h}\n{deps}").as_bytes())
+        };
         if raw_key.is_none()
             && let Some(e) = prev.and_then(|p| p.get(key))
             && e.hash == h
