@@ -816,7 +816,14 @@ impl Ex<'_> {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             match c.kind() {
-                "function_item" => self.rust_func(c),
+                "function_item" | "function_signature_item" => self.rust_func(c),
+                // D-197: upstream's walk descends into an ERROR node and an `extern` block.
+                "ERROR" => self.rust_items(c),
+                "foreign_mod_item" => {
+                    if let Some(body) = c.child_by_field_name("body") {
+                        self.rust_items(body);
+                    }
+                }
                 "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item" => {
                     self.rust_type(c)
                 }
@@ -1245,6 +1252,15 @@ impl Ex<'_> {
         let type_name = rust_type_name(n.child_by_field_name("type"), self.src);
         if type_name.is_empty() {
             return;
+        }
+        // D-197: upstream names the impl's node by the type as written (`Stack<T>`, `&Ref`), so
+        // an impl of a type nothing declares, or of a generic one, still has its own node.
+        if let Some(t) = n.child_by_field_name("type") {
+            let text = trim_space(&node_text(t, self.src)).to_string();
+            let id = self
+                .b
+                .id(&[if text == type_name { &type_name } else { &text }]);
+            self.b.add_node(&id, &text, line(n));
         }
         let new = rust_t_params(
             n.child_by_field_name("type_parameters"),

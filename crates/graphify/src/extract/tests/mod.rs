@@ -45,6 +45,7 @@ mod jvm_receivers;
 mod kinds;
 mod local_imports;
 mod lombok_getter;
+mod native_gaps;
 mod nested_owner;
 mod nodeid;
 mod pascal;

@@ -186,6 +186,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
         };
 
         c.cpp_items(root, src);
+        c.cpp_string_tests(src);
         c.cpp_alias_facts(root, src);
         c.cpp_usings(root, src);
         c.cpp_flush_nested(root, src);
@@ -227,6 +228,14 @@ fn in_list(root: Node<'_>, b: usize) -> bool {
 static CPP_EXPORT_MACRO_RE: LazyLock<gostd::regexp::Regexp> = LazyLock::new(|| {
     gostd::regexp::Regexp::must_compile(
         r"^(?:class|struct)\s+((?:[A-Z][A-Z0-9_]*\s+)+)([A-Za-z_]\w*(?:\s+final)?\s*)([:{])",
+    )
+});
+
+/// Upstream `_CPP_STRING_TEST_RE` (`extract.py:3523`): a doctest or Catch2 `TEST_CASE("name")`,
+/// which the grammar reads as an ERROR.
+static CPP_STRING_TEST_RE: LazyLock<gostd::regexp::Regexp> = LazyLock::new(|| {
+    gostd::regexp::Regexp::must_compile(
+        r#"(?m)^[ \t]*(?:TEST_CASE|TEST_CASE_TEMPLATE|SCENARIO)\s*\(\s*"((?:[^"\\]|\\.)+)""#,
     )
 });
 
@@ -317,6 +326,7 @@ impl Cpp {
                     self.cpp_globals(c, src);
                     self.cpp_global_names(c, src);
                     self.cpp_static_decls(c, src);
+                    self.cpp_elaborated(c, src);
                 }
                 "preproc_include" => self.cpp_include(c, src),
                 "using_declaration" => self.cpp_using(c, src),
@@ -381,6 +391,7 @@ impl Cpp {
                         self.cpp_type(spec, src);
                     }
                     self.cpp_alias_nodes(c, src);
+                    self.cpp_elaborated(c, src);
                 }
                 "alias_declaration" => self.cpp_alias_nodes(c, src),
                 _ => {}
@@ -745,6 +756,52 @@ impl Cpp {
         self.cpp_type_in(n, src, None);
     }
 
+    /// D-197, upstream `_augment_cpp_string_tests` (`extract.py:3531`): a node labelled with the
+    /// quoted name for each `TEST_CASE("name")` line, contained by the file.
+    fn cpp_string_tests(&mut self, src: &[u8]) {
+        for m in CPP_STRING_TEST_RE.find_all_submatch_index(src, -1) {
+            let (Some((at, _)), Some((a, z))) = (m[0], m[1]) else {
+                continue;
+            };
+            let name = crate::detect::go_lossy(&src[a..z]);
+            let loc =
+                crate::model::line(src[..at].iter().filter(|&&c| c == b'\n').count() as i64 + 1);
+            let id = self.b.id(&[&name]);
+            if !self.b.seen.contains(&id) {
+                self.b.add_node(&id, &format!("\"{name}\""), loc);
+                self.b.contains(&id, loc);
+            }
+        }
+    }
+
+    /// D-197: upstream's walk reaches every `struct X` written in a declaration (a parameter, a
+    /// return type, a variable's type, `struct W {..} w;`) outside a body, and makes the type node of a name that has
+    /// none yet.
+    fn cpp_elaborated(&mut self, decl: Node<'_>, src: &[u8]) {
+        let mut specs = Vec::new();
+        walk(Some(decl), |n| {
+            if matches!(
+                n.kind(),
+                "compound_statement" | "field_declaration_list" | "enumerator_list"
+            ) {
+                return false;
+            }
+            if matches!(
+                n.kind(),
+                "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
+            ) {
+                specs.push(n);
+            }
+            true
+        });
+        for s in specs {
+            let name = cpp_name_text(s.child_by_field_name("name"), src);
+            if !name.is_empty() && !self.b.seen.contains(&self.b.plain_id(&[&name])) {
+                self.cpp_type(s, src);
+            }
+        }
+    }
+
     /// `cpp_type`, for a type written in the body of the type with id key `outer` too: its id is
     /// scoped to that type, takes the first free one, and only the type contains it. Returns the
     /// id of the type node.
@@ -877,6 +934,17 @@ impl Cpp {
             // A destructor or constructor declaration (`virtual ~T();`) is a `declaration`.
             if matches!(m.kind(), "field_declaration" | "declaration") {
                 self.cpp_method_decls(m, type_id, name, src);
+            }
+            // D-197: `friend void f() {..}` defines a free function; upstream's walk has no
+            // `friend_declaration` branch, so the function inside is a plain one.
+            if m.kind() == "friend_declaration" {
+                for j in 0..m.named_child_count() {
+                    if let Some(c) = m.named_child(j)
+                        && c.kind() == "function_definition"
+                    {
+                        self.cpp_func(c, src);
+                    }
+                }
             }
             // D-150: `template<class T> void Inline() {}` in the body is a method too; its
             // parameters name no type while it lasts.
@@ -1329,7 +1397,11 @@ impl Cpp {
                 continue;
             }
             // `int Q::*pm;` parses as the field `Q` followed by an ERROR: a pointer to member.
-            if m.child(i + 1).is_some_and(|x| x.is_error()) {
+            // D-197: that is a lone `:` ERROR; the one of `Q_OBJECT public: Foo()` holds nodes and
+            // leaves `public` a field.
+            if m.child(i + 1)
+                .is_some_and(|x| x.is_error() && x.named_child_count() == 0)
+            {
                 continue;
             }
             let fname = cpp_field_name(d, src);
