@@ -30,7 +30,7 @@ static CODE_BLOCK: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"@(?:code|functions)\s*\{"));
 static METHOD: LazyLock<Regexp> = LazyLock::new(|| {
     Regexp::must_compile(
-        r"(?:public|private|protected|internal|static|async|override|virtual|abstract)\s+[\w<>\[\],\s]+\s+(\w+)\s*\(",
+        r"(?:public|private|protected|internal|static|async|override|virtual|abstract)\s+[\p{L}\p{N}_<>\[\],\s]+\s+([\p{L}\p{N}_]+)\s*\(",
     )
 });
 
@@ -87,8 +87,8 @@ impl Razor<'_> {
 }
 
 /// `extract_razor`: directives, component references and the methods of `@code` and
-/// `@functions` blocks. Upstream gives a bare id shared by two files a per-file one, so every
-/// referenced name's id is file-qualified here.
+/// `@functions` blocks. Every referenced name's id is file-qualified (upstream's colliding-id
+/// pass), except an `@inject` type's, which has no source file.
 pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
     let text = go_text(src);
     let text: &str = &text;
@@ -136,7 +136,8 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
             let base = trim_space(raw.split('<').next().unwrap_or(""));
             let token = base.rsplit('.').next().unwrap_or("");
             if !token.is_empty() {
-                let id = make_id(&[rel, token]);
+                // One node for a type, whatever file injects it: it has no source file to salt by.
+                let id = make_id(&[token]);
                 if !id.is_empty() {
                     if !r.seen.contains(&id) {
                         r.node(&id, token, "code", "", Loc::default());
