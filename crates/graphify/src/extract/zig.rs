@@ -25,16 +25,16 @@ pub(crate) fn extract_zig(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// The top-level declarations under `parent`. Upstream's generic `walk` also recurses into a
-/// top-level `ERROR` node (`zig.py:150-155`), so its declarations are found too.
+/// The declarations under `parent`. Upstream's generic `walk` (`zig.py:86-155`) recurses into
+/// every node but a function and a variable declaration: an `ERROR` node, a `comptime` or
+/// `test` block, so `_ = @import("x.zig")` there is an import too.
 fn zig_top(b: &mut Builder, parent: Node<'_>, src: &[u8]) {
     for i in 0..parent.child_count() {
         let Some(n) = parent.child(i) else { continue };
         match n.kind() {
             "function_declaration" => zig_func(b, n, src),
             "variable_declaration" => zig_var_decl(b, n, src),
-            "ERROR" => zig_top(b, n, src),
-            _ => {}
+            _ => zig_top(b, n, src),
         }
     }
 }

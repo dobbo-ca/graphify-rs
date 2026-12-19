@@ -407,3 +407,48 @@ fn method_of_sibling_type_ignores_a_casefolded_var_and_function() {
         .collect();
     assert_eq!(ids, ["p_b_go_server"], "{ids:?}");
 }
+
+// D-199 (upstream `_rewire_unique_stub_nodes`): a Go type name binds only to the one type of the
+// corpus. `scanner` is declared in two packages, so the reference in `a/x_test.go` is a stub
+// even though a sibling file of its own package declares one; `Uniq` has one declaration.
+#[test]
+fn go_type_reference_binds_only_to_the_one_type_of_the_corpus() {
+    let srcs = [
+        ("a/scanner.go", "package a\ntype scanner struct{}\n"),
+        ("a/x_test.go", "package a\nfunc f(s *scanner) {}\n"),
+        ("b/scanner.go", "package b\ntype scanner struct{}\n"),
+        ("c/t.go", "package c\ntype Uniq struct{}\n"),
+        ("c/u.go", "package c\nfunc g(u *Uniq) {}\n"),
+    ];
+    let edges = resolved(&srcs);
+    let refs = edges_of(&edges, "references");
+    assert!(
+        refs.iter().any(|e| e == "a/x_test.go:f() -> :scanner"),
+        "{refs:?}"
+    );
+    assert!(
+        refs.iter().any(|e| e == "c/u.go:g() -> c/t.go:Uniq"),
+        "{refs:?}"
+    );
+}
+
+// D-199 (upstream `ensure_named_node`): a type is a node of its file once the walk has met its
+// declaration or a method on it. `N` declared below `A` is still a stub when `A` names it, and a
+// signature before the first method on `R` is, but the one after it binds to the package's `R`.
+#[test]
+fn go_type_reference_waits_for_the_declaration_or_a_method_of_its_file() {
+    let srcs = [
+        (
+            "a/x.go",
+            "package a\ntype A struct{ n N }\ntype N struct{}\nfunc early(r R) {}\nfunc (r R) M() R { return r }\nfunc late(r R) {}\n",
+        ),
+        ("a/r.go", "package a\ntype R struct{}\n"),
+        ("b/n.go", "package b\ntype N struct{}\ntype R struct{}\n"),
+    ];
+    let refs = edges_of(&resolved(&srcs), "references");
+    let has = |e: &str| refs.iter().any(|r| r == e);
+    assert!(has("a/x.go:A -> :N"), "{refs:?}");
+    assert!(has("a/x.go:early() -> :R"), "{refs:?}");
+    assert!(has("a/x.go:R.M() -> a/r.go:R"), "{refs:?}");
+    assert!(has("a/x.go:late() -> a/r.go:R"), "{refs:?}");
+}
