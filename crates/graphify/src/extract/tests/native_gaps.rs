@@ -77,6 +77,33 @@ fn rust_impl_of_a_declared_type_spelled_differently_adds_no_node() {
 }
 
 #[test]
+fn rust_impl_node_keeps_the_trait_edge_and_the_use_node() {
+    // One edge per pair: `Foo inherits C`, not `C implements Foo`, as upstream.
+    for src in [
+        "pub trait Foo: C {}\nimpl Foo for C {}\n",
+        "pub struct C;\npub trait Foo: C {}\nimpl Foo for C {}\n",
+    ] {
+        let (n, e) = run("m.rs", src);
+        let has_edge =
+            |s: &str, r: &str, t: &str| e.iter().any(|(a, b, c)| a == s && b == r && c == t);
+        assert!(has_edge("Foo", "inherits", "C"), "{src}: {e:?}");
+        assert!(!has_edge("C", "implements", "Foo"), "{src}: {e:?}");
+        assert_eq!(n.iter().filter(|l| *l == "C").count(), 1, "{n:?}");
+    }
+    // A name the file `use`s is that module's node: no second `c_int`.
+    let (n, e) = run(
+        "m.rs",
+        "use libc::c_int;\nextern \"C\" {\n    pub fn ext(x: u32) -> c_int;\n}\n",
+    );
+    assert_eq!(n.iter().filter(|l| *l == "c_int").count(), 1, "{n:?}");
+    assert!(
+        e.iter()
+            .any(|(s, r, t)| s == "ext()" && r == "references" && t == "c_int"),
+        "{e:?}"
+    );
+}
+
+#[test]
 fn c_function_inside_a_macro_statement_block() {
     // lua_bit.c: the parser takes `BIT_OP(a, &=)` for a statement and wraps the rest in an ERROR.
     let src = r#"#define BIT_OP(func, opr) \

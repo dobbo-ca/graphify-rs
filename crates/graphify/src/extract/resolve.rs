@@ -588,6 +588,20 @@ pub fn resolve_parts(
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
+    // D-197: the module nodes a Rust file's `use` declarations make (`use libc::c_int` is `c_int`).
+    let rs_use_ids: HashMap<&str, HashSet<String>> = results
+        .iter()
+        .filter(|r| r.file.ends_with(".rs"))
+        .map(|r| {
+            let ids = r
+                .imps
+                .iter()
+                .flat_map(|im| &im.up)
+                .map(|u| make_id(&[u.split('\t').next().unwrap_or_default()]))
+                .collect();
+            (r.file.as_str(), ids)
+        })
+        .collect();
     // D-195: the stubs of Groovy references, which an `import` of the same name shares.
     let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
@@ -919,7 +933,30 @@ pub fn resolve_parts(
                 // A salted type of the file (D-040) owns it too.
                 let type_owned =
                     !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
-                if node(&tgt).is_some() || type_owned {
+                // D-197: a lower-case name the file `use`s (`c_int`) is that module's node, not a
+                // stub of its own. A capitalised one (`LanguageFn`) keeps its stub: upstream's
+                // import and reference both name the file's stub there.
+                let used = !go_qual
+                    && label == make_id(&[&label])
+                    && !std_ref
+                    && !t.bare
+                    && !type_owned
+                    && node(&tgt).is_none()
+                    && rs_use_ids
+                        .get(t.file.as_str())
+                        .is_some_and(|ids| ids.contains(&make_id(&[&label])));
+                if used {
+                    tgt = make_id(&[&label]);
+                }
+                // D-197: the node an `impl` of a type declared elsewhere makes is no definition the
+                // global index knows, but a reference to its name is still to it.
+                let impl_node = ext == ".rs"
+                    && !go_qual
+                    && !std_ref
+                    && !t.bare
+                    && !type_owned
+                    && node(&tgt) == Some(false);
+                if !impl_node && (node(&tgt).is_some() || type_owned) {
                     // A C or C++ stub is a different node from it: it takes a salted id, and so
                     // does a Java one when a file-level function `size()` owns the id of `Size`.
                     if !c_fam
@@ -933,7 +970,7 @@ pub fn resolve_parts(
                 if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
                     groovy_stubs.insert(tgt.clone());
                 }
-                if stub_seen.insert(tgt.clone()) {
+                if !used && !impl_node && stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
                         id: tgt.clone(),
                         label,

@@ -121,6 +121,36 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
         b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
+        // D-197: upstream keeps one edge per pair, `inherits` over `implements`
+        // (`trait Foo: C {}` with `impl Foo for C {}` is `Foo inherits C` only).
+        let labels: HashMap<&str, &str> = b
+            .res
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        let label = |id: &str| labels.get(id).map(|l| l.to_string());
+        let inherits: HashSet<(String, String)> = b
+            .res
+            .type_refs
+            .iter()
+            .filter(|r| r.relation == "inherits")
+            .filter_map(|r| Some((label(&r.from_id)?, r.name.clone())))
+            .collect();
+        let drop: Vec<bool> = b
+            .res
+            .type_refs
+            .iter()
+            .map(|r| {
+                r.relation == "implements"
+                    && label(&r.from_id).is_some_and(|l| inherits.contains(&(r.name.clone(), l)))
+            })
+            .collect();
+        let mut i = 0;
+        b.res.type_refs.retain(|_| {
+            i += 1;
+            !drop[i - 1]
+        });
         ex.b.res
     })
 }
