@@ -61,3 +61,29 @@ fn out_of_line_constructor_and_destructor_keep_the_scope_label() {
         assert!(got.contains(want), "want {want}, got {got:?}");
     }
 }
+
+#[test]
+fn in_class_ctor_declaration_adds_no_dot_label_beside_the_out_of_line_one() {
+    let got = labels(
+        "a.cpp",
+        "class Foo { public: Foo(); ~Foo(); };\nFoo::Foo() {}\nFoo::~Foo() {}\n",
+    );
+    assert!(got.contains("Foo::Foo()"), "{got:?}");
+    assert!(!got.contains("Foo.Foo()"), "{got:?}");
+}
+
+#[test]
+fn using_is_no_import_in_a_gpu_file_but_stays_in_cpp() {
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nfloat f() { return 1; }\n";
+    let specs = |rel: &str| -> Vec<String> {
+        file_from_bytes(rel, src.as_bytes())
+            .imps
+            .into_iter()
+            .map(|i| i.spec)
+            .collect()
+    };
+    for rel in ["a.metal", "a.cu", "a.cuh"] {
+        assert_eq!(specs(rel), ["metal_stdlib"], "{rel}");
+    }
+    assert!(specs("a.cpp").contains(&"metal".to_string()));
+}

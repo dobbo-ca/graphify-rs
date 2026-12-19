@@ -4404,14 +4404,17 @@ pub(crate) fn alnum(label: &str) -> String {
 
 /// Go `cSource`: the extensions of C and C++ source files.
 fn is_c_source(ext: &str) -> bool {
-    matches!(ext, ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm")
+    matches!(
+        ext,
+        ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm" | ".cu" | ".metal"
+    )
 }
 
 /// Go `cHeader`: the extensions of C and C++ headers.
 fn is_c_header(ext: &str) -> bool {
     matches!(
         ext,
-        ".h" | ".hh" | ".hpp" | ".hxx" | ".inl" | ".ipp" | ".tcc"
+        ".h" | ".hh" | ".hpp" | ".hxx" | ".inl" | ".ipp" | ".tcc" | ".cuh"
     )
 }
 

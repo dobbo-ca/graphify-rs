@@ -1590,6 +1590,15 @@ impl Cpp {
 
     /// Go `cppUsing`: records a `using` declaration's qualified path as an import.
     fn cpp_using(&mut self, n: Node<'_>, src: &[u8]) {
+        // D-203: upstream makes no import of a `using` in a CUDA or Metal file.
+        if matches!(
+            gostd::filepath::ext(&self.b.file)
+                .to_ascii_lowercase()
+                .as_str(),
+            ".metal" | ".cu" | ".cuh"
+        ) {
+            return;
+        }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             if c.kind() == "identifier" || c.kind() == "qualified_identifier" {
