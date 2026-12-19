@@ -71,6 +71,27 @@ fn php_group_use_and_self() {
 }
 
 #[test]
+fn php_group_function_clause_is_bare() {
+    // extract.py `_import_php`: an in-clause `function`/`const` imports the bare name, or its alias.
+    let got = edges(&[(
+        "a.php",
+        "<?php\nuse Foo\\Bar\\{Baz, function qux, function fn3 as baz3, const QUX};\n",
+    )]);
+    for want in ["Foo\\Bar\\Baz", "qux", "baz3", "qux"] {
+        assert!(
+            got.iter()
+                .any(|g| g.starts_with("imports a.php -> ") && g.contains(want)),
+            "{want}: {got:?}"
+        );
+    }
+    assert!(
+        !got.iter()
+            .any(|g| g.contains("Foo\\Bar\\qux") || g.contains("fn3")),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn rust_associated_type_is_a_reference() {
     // rust.py:86: the last segment of a path names the type.
     let got = edges(&[(

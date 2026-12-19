@@ -13,9 +13,11 @@ use crate::model::{Edge, File, Node, Relation, file_of, rel};
 /// (upstream's stubs share one id per name; here each file has its own).
 pub(super) fn rewire(results: &[Result], nodes: &mut Vec<Vec<Node>>, edges: &mut [Vec<Edge>]) {
     // Per Java file: simple name -> FQN of its explicit imports.
-    let mut imports: HashMap<File, HashMap<String, String>> = HashMap::new();
+    // and make_id(simple name) -> simple name, for the `imports` edges.
+    type Names = HashMap<String, String>;
+    let mut imports: HashMap<File, (Names, Names)> = HashMap::new();
     for r in results.iter().filter(|r| r.file.ends_with(".java")) {
-        let mut m = HashMap::new();
+        let (mut m, mut ids) = (HashMap::new(), HashMap::new());
         for im in &r.imps {
             let (spec, wild) = (&im.spec, format!("w {}", im.spec));
             if !spec.contains('.') || r.java_ovl.contains(&wild) {
@@ -24,10 +26,11 @@ pub(super) fn rewire(results: &[Result], nodes: &mut Vec<Vec<Node>>, edges: &mut
             let simple = spec.rsplit('.').next().unwrap_or_default();
             if simple.chars().next().is_some_and(gostd::unicode::is_upper) {
                 m.insert(simple.to_string(), spec.clone());
+                ids.insert(make_id(&[simple]), simple.to_string());
             }
         }
         if !m.is_empty() {
-            imports.insert(file_of(&r.file), m);
+            imports.insert(file_of(&r.file), (m, ids));
         }
     }
     if imports.is_empty() {
@@ -57,7 +60,7 @@ pub(super) fn rewire(results: &[Result], nodes: &mut Vec<Vec<Node>>, edges: &mut
     let mut made: BTreeMap<String, String> = BTreeMap::new();
     let mut from: HashSet<String> = HashSet::new();
     for e in edges.iter_mut().flatten() {
-        let Some(m) = imports.get(&e.source_file) else {
+        let Some((m, ids)) = imports.get(&e.source_file) else {
             continue;
         };
         if !repoint(e.relation) {
@@ -65,9 +68,9 @@ pub(super) fn rewire(results: &[Result], nodes: &mut Vec<Vec<Node>>, edges: &mut
         }
         let fqn = if e.relation == Relation::IMPORTS {
             // Its target is the id of the last segment of an import, a concept the stub shares.
-            m.iter()
-                .find(|(s, _)| make_id(&[s]) == e.target && named.contains(s.as_str()))
-                .map(|(_, f)| f)
+            ids.get(&e.target)
+                .filter(|s| named.contains(s.as_str()))
+                .and_then(|s| m.get(s))
         } else {
             stub.get(e.target.as_str()).and_then(|l| m.get(*l))
         };

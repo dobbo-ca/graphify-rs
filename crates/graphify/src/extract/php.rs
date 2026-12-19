@@ -151,23 +151,37 @@ fn php_use(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let mut prefix = String::new();
     for i in 0..n.child_count() {
         let Some(c) = n.child(i) else { continue };
-        // D-201: `use Foo\Bar\{Baz, function qux}` imports `Foo\Bar\Baz` and `Foo\Bar\qux`, a `const`
-        // clause none (upstream `resolution.py:5760`, `extract.py:1486`).
+        // D-201: `use Foo\Bar\{Baz, function qux}` imports `Foo\Bar\Baz` and the bare `qux` (its alias, if any), as does a
+        // `const` clause (upstream `resolution.py:5740`, `extract.py:1486`).
         if c.kind() == "namespace_name" {
             prefix = node_text(c, src).into_owned();
         }
         if c.kind() == "namespace_use_group" {
             for j in 0..c.child_count() {
                 let Some(g) = c.child(j) else { continue };
-                if g.kind() != "namespace_use_clause"
-                    || (0..g.child_count()).any(|k| g.child(k).is_some_and(|x| x.kind() == "const"))
-                {
+                if g.kind() != "namespace_use_clause" {
                     continue;
                 }
-                if let Some(nm) = (0..g.child_count())
+                let kw = |g: Node<'_>| {
+                    (0..g.child_count()).any(|k| {
+                        g.child(k)
+                            .is_some_and(|x| matches!(x.kind(), "const" | "function"))
+                    })
+                };
+                let Some(nm) = (0..g.child_count())
                     .filter_map(|k| g.child(k))
                     .find(|x| x.kind() == "qualified_name" || x.kind() == "name")
-                {
+                else {
+                    continue;
+                };
+                if kw(g) {
+                    // An in-clause `function`/`const` imports the bare name, or its alias.
+                    let alias = (0..g.child_count())
+                        .filter_map(|k| g.child(k))
+                        .skip_while(|x| x.kind() != "as")
+                        .find(|x| x.kind() == "name");
+                    b.imp(&node_text(alias.unwrap_or(nm), src), line(n));
+                } else {
                     b.imp(&format!("{prefix}\\{}", node_text(nm, src)), line(n));
                 }
             }
