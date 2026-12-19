@@ -4,6 +4,7 @@
 //! graphify-rs-ihc.16 (plan Task 15).
 #![allow(dead_code, unused_variables, clippy::ptr_arg)]
 
+mod apex;
 mod bash;
 pub(crate) mod builder;
 mod c;
@@ -36,6 +37,7 @@ mod nulllabel;
 mod nulllabel_resolve;
 mod php;
 mod python;
+mod razor;
 mod resolve;
 mod resultjson;
 mod ruby;

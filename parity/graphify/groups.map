@@ -60,3 +60,7 @@
 .sv verilog
 .svh verilog
 .vh verilog
+.razor razor
+.cshtml razor
+.cls apex
+.trigger apex

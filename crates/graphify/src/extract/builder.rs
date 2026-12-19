@@ -672,3 +672,28 @@ pub(crate) fn walk_kinds<'t>(n: Option<Node<'t>>, mask: u32, f: impl FnMut(Node<
         n.preorder_mask(mask, f);
     }
 }
+
+/// Python `str.splitlines()`: the text split at `\n`, `\r\n`, `\r`, `\v`, `\f`, `\x1c`-`\x1e`,
+/// `\x85`, U+2028 and U+2029, with no empty last line (the line extractors of upstream).
+pub(crate) fn py_lines(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if !matches!(
+            c,
+            '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        ) {
+            continue;
+        }
+        out.push(&s[start..i]);
+        start = i + c.len_utf8();
+        if c == '\r' && it.next_if(|&(_, n)| n == '\n').is_some() {
+            start += 1;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}

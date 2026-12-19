@@ -538,6 +538,8 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ".lpk" => super::xmlproj::extract_lpk(rel, src).or_else(|| Some(Result::default())),
         ".xaml" => super::xaml::extract_xaml(rel, src).or_else(|| Some(Result::default())),
+        ".razor" | ".cshtml" => Some(super::razor::extract_razor(rel, src)),
+        ".cls" | ".trigger" => Some(super::apex::extract_apex(rel, src)),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),

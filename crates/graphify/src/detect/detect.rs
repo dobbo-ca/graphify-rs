@@ -187,6 +187,10 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".vbproj",
     ".xaml",
     ".lpk",
+    ".razor",
+    ".cshtml",
+    ".cls",
+    ".trigger",
 ];
 
 /// Go `skipDirs`.

@@ -52,6 +52,7 @@ mod python_imports;
 mod python_pep420_src;
 mod rationale_label;
 mod rationale_scan;
+mod razor_apex;
 mod recvtail;
 mod references;
 mod resolve;

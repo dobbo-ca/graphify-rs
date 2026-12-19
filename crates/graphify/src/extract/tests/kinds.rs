@@ -11,6 +11,7 @@ use gostd::strings::trim_space;
 
 /// Every non-test source file of `src/extract`, by module name.
 const SOURCES: &[(&str, &str)] = &[
+    ("apex", include_str!("../apex.rs")),
     ("bash", include_str!("../bash.rs")),
     ("builder", include_str!("../builder.rs")),
     ("c", include_str!("../c.rs")),
@@ -43,6 +44,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("nulllabel_resolve", include_str!("../nulllabel_resolve.rs")),
     ("php", include_str!("../php.rs")),
     ("python", include_str!("../python.rs")),
+    ("razor", include_str!("../razor.rs")),
     ("resolve", include_str!("../resolve.rs")),
     ("resultjson", include_str!("../resultjson.rs")),
     ("ruby", include_str!("../ruby.rs")),
