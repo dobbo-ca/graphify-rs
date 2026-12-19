@@ -1328,6 +1328,7 @@ pub fn resolve_parts(
     cpp.fold_members(&mut nodes, &mut edges);
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
+    super::razor::rewire_injects(&mut nodes, &mut edges);
     (nodes, edges)
 }
 
@@ -4178,7 +4179,7 @@ impl<'a> ImportedSet<'a> {
 }
 
 /// Upstream `_node_label_key`: a label without the characters other than `[A-Za-z0-9_]`.
-fn alnum(label: &str) -> String {
+pub(crate) fn alnum(label: &str) -> String {
     label
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')

@@ -20,8 +20,14 @@ const ANNOTATION: &str = r"(?:\s*@\w+(?:\s*\([^)]*\))?\s*)*";
 /// `Map<String, Object>`); the group excludes `;{}()=` so an initialised declaration is no method.
 const RETTYPE: &str = r"[\w.\[\]]+(?:\s*<[^;{}()=]*>)?";
 
+/// `s` with Python's Unicode `\w` for RE2's ASCII one (a `\w` in a class too).
+fn uni(s: &str) -> String {
+    s.replace(r"[\w", r"[\p{L}\p{N}_")
+        .replace(r"\w", r"[\p{L}\p{N}_]")
+}
+
 fn re(s: String) -> Regexp {
-    Regexp::must_compile(&format!("(?i)^{s}"))
+    Regexp::must_compile(&uni(&format!("(?i)^{s}")))
 }
 
 static CLS: LazyLock<Regexp> = LazyLock::new(|| {
@@ -46,11 +52,14 @@ static METHOD: LazyLock<Regexp> = LazyLock::new(|| {
         r"{ANNOTATION}\s*{ACCESS}{MOD}\s*(?:static\s+)?{RETTYPE}\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+\w+\s*)?\{{?"
     ))
 });
-static ANNOTATION_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)@(\w+)"));
+static ANNOTATION_NAME: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(&uni(r"(?i)@(\w+)")));
 static SOQL: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)\[\s*SELECT\b[^\]]+FROM\s+(\w+)"));
+    LazyLock::new(|| Regexp::must_compile(&uni(r"(?i)\[\s*SELECT\b[^\]]+FROM\s+(\w+)")));
 static DML: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"(?i)\b(insert|update|delete|upsert|merge|undelete)\s+\w")
+    Regexp::must_compile(&uni(
+        r"(?i)(?:^|[^\p{L}\p{N}_])(insert|update|delete|upsert|merge|undelete)\s+\w",
+    ))
 });
 
 const CONTROL_FLOW: [&str; 22] = [

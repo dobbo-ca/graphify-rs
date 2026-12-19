@@ -221,3 +221,193 @@ fn test_cls_without_apex() {
         &["N Plain.cls|code|r/Plain.cls|L1"]
     );
 }
+
+/// The nodes (`N label|source_file`) and edges (`E source relation target @loc`, by label) of a
+/// resolved corpus.
+fn corpus(srcs: &[(&str, &str)]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let scanned: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let mut ext = crate::extract::resolve(&results, &scanned, 1);
+    let mut seen = std::collections::HashSet::new();
+    ext.nodes.retain(|n| seen.insert(n.id.clone()));
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or(id.to_string(), |n| format!("{}|{}", n.label, n.source_file))
+    };
+    let mut out: Vec<String> = ext
+        .nodes
+        .iter()
+        .map(|n| format!("N {}|{}", n.label, n.source_file))
+        .collect();
+    out.extend(ext.edges.iter().map(|e| {
+        let loc = e.source_location;
+        format!(
+            "E {} {} {} @{loc}",
+            label(&e.source),
+            e.relation,
+            label(&e.target)
+        )
+    }));
+    out
+}
+
+fn count(got: &[String], line: &str) -> usize {
+    got.iter().filter(|l| *l == line).count()
+}
+
+/// An `@inject` type is one node for every file that injects it (upstream: no source file).
+#[test]
+fn test_razor_inject_shared() {
+    let got = corpus(&[
+        ("P/A.razor", "@inject IShared a\n"),
+        ("P/B.razor", "\n@inject IShared b\n"),
+    ]);
+    assert_eq!(count(&got, "N IShared|"), 1, "{got:?}");
+    assert_eq!(
+        count(&got, "E A.razor|P/A.razor references IShared| @L1"),
+        1,
+        "{got:?}"
+    );
+    assert_eq!(
+        count(&got, "E B.razor|P/B.razor references IShared| @L2"),
+        1,
+        "{got:?}"
+    );
+}
+
+/// A name a file injects and names again shares one node (upstream `make_id(name)`), which the
+/// first directive makes: an `@inject` stub, or the file's own node. One edge stays per pair,
+/// with the relation and line of the last, unless the last is a `references`.
+#[test]
+fn test_razor_inject_and_same_name_in_one_file() {
+    let got = corpus(&[
+        ("p/One.razor", "@inject Widget W\n<Widget />\n"),
+        ("p/Two.razor", "@inherits Foo\n@inject Foo F\n"),
+        ("p/Three.cshtml", "@inject Bar B\n@model Bar\n@using Bar\n"),
+    ]);
+    assert_eq!(count(&got, "N Widget|"), 1, "{got:?}");
+    assert_eq!(count(&got, "N Widget|p/One.razor"), 0, "{got:?}");
+    assert!(
+        got.contains(&"E One.razor|p/One.razor calls Widget| @L2".to_string()),
+        "{got:?}"
+    );
+    assert_eq!(count(&got, "N Foo|p/Two.razor"), 1, "{got:?}");
+    assert_eq!(count(&got, "N Foo|"), 0, "{got:?}");
+    assert!(
+        got.contains(&"E Two.razor|p/Two.razor inherits Foo|p/Two.razor @L1".to_string()),
+        "{got:?}"
+    );
+    assert_eq!(count(&got, "N Bar|"), 1, "{got:?}");
+    assert!(
+        got.contains(&"E Three.cshtml|p/Three.cshtml imports Bar| @L3".to_string()),
+        "{got:?}"
+    );
+    assert_eq!(
+        got.iter()
+            .filter(|l| l.contains("Three.cshtml|p/Three.cshtml "))
+            .count(),
+        1,
+        "{got:?}"
+    );
+}
+
+/// An `@inject` stub follows to the one type-like node of the corpus with its label, of a Razor
+/// or Apex file; not to a `.cs` type, and not when two files hold one.
+#[test]
+fn test_razor_inject_rewires_to_the_unique_type() {
+    let got = corpus(&[
+        ("X.razor", "@inherits Foo\n<Bar />\n"),
+        ("Y.razor", "@inject Foo F\n@inject Bar B\n"),
+        ("Z.razor", "@inject Foo F\n"),
+    ]);
+    assert_eq!(count(&got, "N Foo|"), 0, "{got:?}");
+    assert_eq!(count(&got, "N Bar|"), 0, "{got:?}");
+    assert!(
+        got.contains(&"E Y.razor|Y.razor references Foo|X.razor @L1".to_string()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"E Y.razor|Y.razor references Bar|X.razor @L2".to_string()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"E Z.razor|Z.razor references Foo|X.razor @L1".to_string()),
+        "{got:?}"
+    );
+
+    let apex = corpus(&[
+        ("a/Solo.cls", "public interface Solo {}\n"),
+        ("a/I.razor", "@inject Solo S\n"),
+        ("a/J.razor", "@inject Two T\n"),
+        ("a/Two1.cls", "public class Two {}\n"),
+        ("a/Two2.cls", "public class Two {}\n"),
+    ]);
+    assert!(
+        apex.contains(&"E I.razor|a/I.razor references Solo|a/Solo.cls @L1".to_string()),
+        "{apex:?}"
+    );
+    assert_eq!(count(&apex, "N Two|"), 1, "{apex:?}");
+
+    let cs = corpus(&[
+        ("S/Foo.cs", "public interface IFoo { }\n"),
+        ("P/A.razor", "@inject IFoo F\n"),
+    ]);
+    assert_eq!(count(&cs, "N IFoo|"), 1, "{cs:?}");
+}
+
+/// A lone `\r` is a line break (upstream reads the file with universal newlines).
+#[test]
+fn test_razor_cr_only_lines() {
+    let got = dump("P/Cr.razor", "@page \"/x\"\r<Old />\r");
+    assert!(
+        got.contains(&"N Old|code|P/Cr.razor|L2".to_string()),
+        "{got:?}"
+    );
+}
+
+/// A repeated component keeps the line of its first use as a node and of its last as an edge.
+#[test]
+fn test_razor_repeated_component_edge_line() {
+    let got = dump("P/R.razor", "<Counter />\n\n<Counter />\n");
+    assert!(
+        got.contains(&"N Counter|code|P/R.razor|L1".to_string()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"E R.razor -calls(EXTRACTED)-> Counter @L3".to_string()),
+        "{got:?}"
+    );
+}
+
+/// Python's `\w` is Unicode: a Razor or Apex name with a letter beyond ASCII is a node.
+#[test]
+fn test_razor_apex_unicode_names() {
+    let got = dump("P/L.razor", "@code {\n    public void Mé() { }\n}\n");
+    assert!(
+        got.contains(&"N Mé|code|P/L.razor|L2".to_string()),
+        "{got:?}"
+    );
+    let apex = dump(
+        "P/Ü.cls",
+        "public class Ünï {\n    public void Mé() {\n        éinsert x;\n        insert x;\n    }\n}\n",
+    );
+    assert!(
+        apex.contains(&"N Ünï|code|P/Ü.cls|L1".to_string()),
+        "{apex:?}"
+    );
+    assert!(
+        apex.contains(&"N .Mé()|code|P/Ü.cls|L2".to_string()),
+        "{apex:?}"
+    );
+    // `éinsert x` (L3) holds no DML: the node of `insert` is made at L4.
+    assert!(
+        apex.contains(&"N insert|code|P/Ü.cls|L4".to_string()),
+        "{apex:?}"
+    );
+}
