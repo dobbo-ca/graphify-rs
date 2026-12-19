@@ -95,3 +95,32 @@ fn ts_method_signature_in_a_class_error_node() {
     );
     has(&got, &["V.Copyright()@L3", "V.constructor()@L5"]);
 }
+
+#[test]
+fn js_require_const_is_no_call_target_in_another_file() {
+    kinds::register_kinds();
+    let files = [
+        ("a.js", "const merge = require('webpack-merge');\n"),
+        (
+            "b.js",
+            "export function build(a) {\n  return merge(a);\n}\n",
+        ),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(r, s)| file_from_bytes(r, s.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|(r, _)| (*r).to_string()).collect();
+    let ext = resolve(&results, &rels, 1);
+    assert!(ext.nodes.iter().any(|n| n.label == "merge"));
+    let m = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "merge")
+        .unwrap()
+        .id
+        .clone();
+    let calls =
+        |e: &&crate::model::Edge| e.target == m && format!("{:?}", e.relation).contains("alls");
+    assert!(!ext.edges.iter().any(|e| calls(&e)), "{:#?}", ext.edges);
+}

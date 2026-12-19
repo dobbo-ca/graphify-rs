@@ -1634,6 +1634,7 @@ impl Js {
         if !js_const_value(d, val, exported, src) {
             return false;
         }
+        let req = js_require_call(val, src);
         if nm.kind() == "object_pattern" && exported {
             for i in 0..nm.named_child_count() {
                 let Some(pr) = nm.named_child(i) else {
@@ -1653,7 +1654,7 @@ impl Js {
                 }
                 if !degenerate_name(&name) {
                     let id = self.b.id(&[&name]);
-                    self.const_def(&id, &name, line(d));
+                    self.const_or_require(&id, &name, line(d), req);
                 }
             }
             return true;
@@ -1663,7 +1664,7 @@ impl Js {
             return true;
         }
         let id = self.b.id(&[&name]);
-        self.const_def(&id, &name, line(d));
+        self.const_or_require(&id, &name, line(d), req);
         let mut inner = val;
         while inner.kind() == "as_expression" || inner.kind() == "satisfies_expression" {
             let Some(c) = inner.named_child(0) else {
@@ -1685,6 +1686,15 @@ impl Js {
     }
 
     /// Go `constDef`: `const_node` for a const, which a call can bind.
+    /// D-198: a `require('pkg')` const is a node but no call target (upstream binds no call to it).
+    fn const_or_require(&mut self, id: &str, name: &str, loc: Loc, req: bool) {
+        if req {
+            self.const_node(id, name, loc);
+        } else {
+            self.const_def(id, name, loc);
+        }
+    }
+
     fn const_def(&mut self, id: &str, name: &str, loc: Loc) {
         self.const_node(id, name, loc);
         // Abstract: a function of the same name wins the call.
