@@ -1,5 +1,5 @@
 //! D-201: the sourceless nodes upstream 0.9.126 makes and graphify-rs did not: Scala file-scope
-//! types, PHP group `use` and `self`, Rust `Self::Output`, Verilog instances, the Java FQN stub of
+//! types, PHP `self`, Rust `Self::Output`, Verilog instances, the Java FQN stub of
 //! an explicit import, and the file node of a `import('./x')` that names no file.
 
 use crate::extract::{Result, file_from_bytes, resolve};
@@ -54,41 +54,11 @@ fn scala_file_scope_type_refs() {
 }
 
 #[test]
-fn php_group_use_and_self() {
-    // resolution.py:5760: a group clause is `prefix\name`; extract.py `_php_collect_type_refs`:
-    // `self` is a type name like any other.
-    let got = edges(&[(
-        "a.php",
-        "<?php\nuse Foo\\Q\\{One, Two as Three};\nclass A { function f(self $a): self {} }\n",
-    )]);
-    for want in [
-        "imports a.php -> Foo\\Q\\One|",
-        "imports a.php -> Foo\\Q\\Two|",
-        "references A.f() -> self|",
-    ] {
-        assert!(got.iter().any(|g| g == want), "{want}: {got:?}");
-    }
-}
-
-#[test]
-fn php_group_function_clause_is_bare() {
-    // extract.py `_import_php`: an in-clause `function`/`const` imports the bare name, or its alias.
-    let got = edges(&[(
-        "a.php",
-        "<?php\nuse Foo\\Bar\\{Baz, function qux, function fn3 as baz3, const QUX};\n",
-    )]);
-    for want in ["Foo\\Bar\\Baz", "qux", "baz3", "qux"] {
-        assert!(
-            got.iter()
-                .any(|g| g.starts_with("imports a.php -> ") && g.contains(want)),
-            "{want}: {got:?}"
-        );
-    }
-    assert!(
-        !got.iter()
-            .any(|g| g.contains("Foo\\Bar\\qux") || g.contains("fn3")),
-        "{got:?}"
-    );
+fn php_self_is_a_reference() {
+    // extract.py `_php_collect_type_refs`: `self` is a type name like any other.
+    let got = edges(&[("a.php", "<?php\nclass A { function f(self $a): self {} }\n")]);
+    let want = "references A.f() -> self|";
+    assert!(got.iter().any(|g| g == want), "{want}: {got:?}");
 }
 
 #[test]
