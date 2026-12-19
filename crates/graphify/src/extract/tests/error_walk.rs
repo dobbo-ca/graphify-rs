@@ -106,6 +106,22 @@ fn kotlin_type_in_an_error_node_and_a_companion_fun() {
         "package okio\n\nclass Typed<T : Any>(list: List<T>) : AbstractList<T>() {\n  override fun get(index: Int) = list[index]\n\n  companion object {\n    @JvmStatic\n    inline fun <T : Any> of(values: Iterable<T>): Typed<T> {\n      return Typed(values.toList())\n    }\n  }\n}\n",
     );
     has(&got, &["Typed@L3", "Typed.get()@L4", ".of()@L7"]);
+    let ext = file_from_bytes(
+        "c.kt",
+        "package okio\n\nclass Typed<T : Any>(list: List<T>) {\n  companion object {\n    fun of(values: Iterable<T>): Typed<T> {\n      return Typed(values.toList())\n    }\n  }\n}\n".as_bytes(),
+    );
+    assert!(
+        ext.type_refs.iter().all(|t| t.name != "Typed"),
+        "{:#?}",
+        ext.type_refs
+    );
+    assert!(
+        ext.calls
+            .iter()
+            .all(|c| ext.call_text[c.callee as usize] != "Typed"),
+        "{:#?}",
+        ext.calls
+    );
 }
 
 #[test]

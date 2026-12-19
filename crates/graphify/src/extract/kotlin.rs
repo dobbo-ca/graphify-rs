@@ -122,7 +122,7 @@ impl Builder {
                                 match p.kind() {
                                     // D-198: a companion `fun` is a method of the enclosing type.
                                     "function_declaration" => {
-                                        self.kt_member(&type_id, "", p, &skip, src);
+                                        self.kt_companion_fun(&type_id, &name, p, &skip, src);
                                     }
                                     "property_declaration" => {
                                         self.kt_property(&type_id, p, &skip, src);
@@ -193,6 +193,31 @@ impl Builder {
         });
         self.kt_signature(&mid, m, skip, src);
         self.kt_calls(m, &mid, src);
+    }
+
+    /// D-202: a companion `fun` is a method of the enclosing type, but upstream draws no edge
+    /// from it to that type (`make(v): Box = Box(v)`), so those calls and refs are dropped.
+    fn kt_companion_fun(
+        &mut self,
+        type_id: &str,
+        type_name: &str,
+        m: Node<'_>,
+        skip: &HashSet<String>,
+        src: &[u8],
+    ) {
+        let (nc, nt) = (self.res.calls.len(), self.res.type_refs.len());
+        self.kt_member(type_id, "", m, skip, src);
+        let texts = &self.res.call_text;
+        let mut i = 0;
+        self.res.calls.retain(|c| {
+            i += 1;
+            i <= nc || texts[c.callee as usize] != type_name
+        });
+        let mut i = 0;
+        self.res.type_refs.retain(|t| {
+            i += 1;
+            i <= nt || t.name != type_name
+        });
     }
 
     /// Go `ktEnumEntry` records an enum entry as a `case_of` the enum type; an entry's anonymous
