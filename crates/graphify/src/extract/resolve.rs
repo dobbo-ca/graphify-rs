@@ -3494,6 +3494,14 @@ fn resolve_markdown(
         .flat_map(|r| &r.nodes)
         .filter(|n| n.label.ends_with("()"))
         .map(|n| n.id.as_str())
+        .chain(
+            results
+                .iter()
+                .filter(|_| any)
+                .flat_map(|r| &r.defs)
+                .filter(|d| d.func)
+                .map(|d| d.id.as_str()),
+        )
         .collect();
     // D-196: a salted page keeps its own id, so a link lands on the page node, not on the
     // plain-id holder (upstream remaps each edge target by its target file).

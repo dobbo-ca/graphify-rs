@@ -122,6 +122,9 @@ impl Builder {
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &sub_label(n, &name), line(n));
+        if let Some(d) = self.res.defs.last_mut() {
+            d.func = true;
+        }
         self.verilog_calls(Some(n), &id, src);
     }
 
@@ -406,13 +409,15 @@ impl Sv<'_> {
         self.labels.insert(label.to_string(), id.to_string());
     }
 
-    /// Records a method as a `Def` as origin/main did, so a unique `new` or method name keeps
-    /// binding where it did and a lone Rust `new` does not become unique (D-200).
-    fn def(&mut self, id: &str, name: &str) {
+    /// Records a class or method as a `Def` as origin/main did, so a unique `new` or method name
+    /// keeps binding where it did and a lone Rust `new` does not become unique (D-200); `func`
+    /// marks a bare-labelled method, which a markdown span gates as a `name()` label is.
+    fn def(&mut self, id: &str, name: &str, func: bool) {
         self.b.res.defs.push(Def {
             id: id.to_string(),
             name: name.to_string(),
             file: self.b.file.clone(),
+            func,
             ..Def::default()
         });
     }
@@ -439,6 +444,17 @@ impl Sv<'_> {
                 t
             }
         };
+        // Upstream's undirected graph merges a `references` edge into an `inherits` or
+        // `implements` edge between the same two nodes, so it never shows.
+        if relation == Relation::REFERENCES
+            && self.b.res.edges.iter().any(|e| {
+                e.source == src
+                    && e.target == tgt
+                    && matches!(e.relation, Relation::INHERITS | Relation::IMPLEMENTS)
+            })
+        {
+            return;
+        }
         self.edge(src, &tgt, relation, ln);
     }
 
@@ -502,6 +518,9 @@ impl Builder {
             let class_id = sv.b.id(&[name]);
             sv.add_node(&class_id, name, ln);
             sv.edge(&file_id, &class_id, rel("defines"), ln);
+            // The class is a `Def` as on origin/main: a bare span naming one of its methods
+            // needs the class cited (D-158 owner evidence).
+            sv.def(&class_id, name, false);
             if let Some(v) = EXTENDS_RE.find_string_submatch(header) {
                 sv.edge_to(&class_id, v[1].unwrap_or(""), Relation::INHERITS, ln);
             }
@@ -526,7 +545,7 @@ impl Builder {
                 let id = sv.b.id(&[&class_id, g(2)]);
                 sv.add_node(&id, g(2), fl);
                 sv.edge(&class_id, &id, Relation::METHOD, fl);
-                sv.def(&id, g(2));
+                sv.def(&id, g(2), true);
                 sv.refs(&id, g(1), &type_params, fl);
                 sv.params(&id, g(3), &type_params, fl);
             }
@@ -536,7 +555,7 @@ impl Builder {
                 let id = sv.b.id(&[&class_id, g(1)]);
                 sv.add_node(&id, g(1), tl);
                 sv.edge(&class_id, &id, Relation::METHOD, tl);
-                sv.def(&id, g(1));
+                sv.def(&id, g(1), true);
                 sv.params(&id, g(2), &type_params, tl);
             }
         }

@@ -53,6 +53,7 @@ fn full() -> Result {
                 trait_method: true,
                 nested: true,
                 mods: s(6),
+                func: false,
             },
             Def {
                 id: s(5),

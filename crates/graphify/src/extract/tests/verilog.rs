@@ -174,3 +174,46 @@ fn test_verilog_module_subroutines_d200() {
         );
     }
 }
+
+/// D-200: a bare markdown span naming a SystemVerilog class method (owner not cited) or top-level task still needs
+/// evidence to bind, as it did when their labels ended in `()`.
+#[test]
+fn test_verilog_bare_span_needs_evidence_d200() {
+    kinds::register_kinds();
+    let files = [
+        (
+            "r.sv",
+            "class my_reg;\n  function void build_fields();\n  endfunction\nendclass\ntask run;\nendtask\n",
+        ),
+        ("README.md", "Call `build_fields` before `run` runs.\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| crate::extract::file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(rel, _)| rel.to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    assert!(
+        !ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "references" && e.source_file.as_str() == "README.md"),
+        "{:?}",
+        ext.edges
+    );
+}
+
+/// D-200: a field typed as the superclass adds no `references` edge beside the `inherits` edge.
+#[test]
+fn test_verilog_field_of_super_type_adds_no_reference_d200() {
+    kinds::register_kinds();
+    let src =
+        b"class Base;\nendclass\nclass D extends Base;\n  protected Base m_parent;\nendclass\n";
+    let res = super::extract_verilog("p.sv", src).expect("parse budget");
+    let rels: Vec<_> = res
+        .edges
+        .iter()
+        .map(|e| e.relation.as_str())
+        .filter(|r| matches!(*r, "inherits" | "references"))
+        .collect();
+    assert_eq!(rels, ["inherits"]);
+}
