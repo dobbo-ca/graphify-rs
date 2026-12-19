@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::extract::file_from_bytes;
+use crate::extract::{Result, file_from_bytes, resolve};
 
 fn labels(rel: &str, src: &str) -> BTreeSet<String> {
     file_from_bytes(rel, src.as_bytes())
@@ -86,4 +86,56 @@ fn using_is_no_import_in_a_gpu_file_but_stays_in_cpp() {
         assert_eq!(specs(rel), ["metal_stdlib"], "{rel}");
     }
     assert!(specs("a.cpp").contains(&"metal".to_string()));
+}
+
+#[test]
+fn cuda_and_metal_includes_follow_the_c_family() {
+    // D-134 c_fam rules: a local include is `imports` (not `imports_from`); an external one keeps
+    // the stem label.
+    crate::extract::kinds::register_kinds();
+    let srcs = [
+        ("a.h", "int f(void);\n"),
+        (
+            "y.cu",
+            "#include \"a.h\"\n#include <thrust/device_vector.h>\n",
+        ),
+        ("z.metal", "#include \"a.h\"\n"),
+    ];
+    let mut results = vec![Result::default()];
+    let mut files = Vec::new();
+    for (f, s) in srcs {
+        results.push(file_from_bytes(f, s.as_bytes()));
+        files.push(f.to_string());
+    }
+    files.sort();
+    let out = resolve(&results, &files, 1);
+    let label = |id: &str| {
+        out.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.label.clone())
+    };
+    let got: BTreeSet<String> = out
+        .edges
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                label(&e.source).unwrap_or_default(),
+                e.relation.as_str(),
+                label(&e.target).unwrap_or_default()
+            )
+        })
+        .collect();
+    for want in [
+        "y.cu imports a.h",
+        "z.metal imports a.h",
+        "y.cu imports device_vector",
+    ] {
+        assert!(got.contains(want), "want {want}, got {got:?}");
+    }
+    assert!(
+        !got.iter().any(|g| g.contains("imports_from a.h")),
+        "{got:?}"
+    );
 }
