@@ -366,3 +366,29 @@ body
         "{labels:?}"
     );
 }
+
+/// D-196: a link to a salted page lands on that page, not on the heading or page that holds the
+/// plain id (upstream remaps each edge target by its target file).
+#[test]
+fn test_markdown_link_to_salted_page_lands_on_page() {
+    let c = run(&[
+        (
+            "README.md",
+            "# Top\n[g](docs/guide_install.md)\n[o](docs/output.md)\n",
+        ),
+        (
+            "docs/guide.md",
+            "# Guide\n## Install\n[i](guide_install.md)\n",
+        ),
+        ("docs/guide_install.md", "# Page\n"),
+        ("docs/_OUTPUT.md", "# X\n"),
+        ("docs/output.md", "# Y\n"),
+    ]);
+    assert_unique_ids(&c);
+    let e = edges(&c);
+    let r = |s: &str, t: &str| (s.to_string(), "references".to_string(), t.to_string());
+    assert!(e.contains(&r("README.md", "guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("guide.md", "guide_install.md")), "{e:?}");
+    assert!(e.contains(&r("README.md", "output.md")), "{e:?}");
+    assert!(!e.contains(&r("README.md", "Install")), "{e:?}");
+}

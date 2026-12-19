@@ -3458,6 +3458,15 @@ fn resolve_markdown(
         .filter(|n| n.label.ends_with("()"))
         .map(|n| n.id.as_str())
         .collect();
+    // D-196: a salted page keeps its own id, so a link lands on the page node, not on the
+    // plain-id holder (upstream remaps each edge target by its target file).
+    let page_ids: HashMap<&str, &str> = results
+        .iter()
+        .filter(|_| any)
+        .filter_map(|r| r.nodes.first())
+        .filter(|n| is_markdown(&n.source_file))
+        .map(|n| (n.source_file.as_str(), n.id.as_str()))
+        .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
     if any {
         for f in corpus.iter() {
@@ -3524,11 +3533,16 @@ fn resolve_markdown(
                 out.push(Edge {
                     source: m.from_id.clone(),
                     // D-158: a source file's node id keeps its extension.
-                    target: make_id(&[if is_markdown(&tgt) {
-                        no_ext(&tgt)
-                    } else {
-                        &tgt
-                    }]),
+                    target: page_ids.get(tgt.as_str()).map_or_else(
+                        || {
+                            make_id(&[if is_markdown(&tgt) {
+                                no_ext(&tgt)
+                            } else {
+                                &tgt
+                            }])
+                        },
+                        |id| (*id).to_string(),
+                    ),
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
