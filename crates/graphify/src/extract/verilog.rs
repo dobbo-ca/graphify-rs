@@ -1,6 +1,6 @@
 //! Port of `verilog.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.41.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -401,6 +401,8 @@ fn collect_type_refs(type_text: &str, generic: bool, skip: &[String]) -> Vec<(St
 struct Sv<'a> {
     b: &'a mut Builder,
     labels: HashMap<String, String>,
+    /// The (source, target) pairs that have an `inherits` or `implements` edge.
+    supers: HashSet<(String, String)>,
 }
 
 impl Sv<'_> {
@@ -446,12 +448,10 @@ impl Sv<'_> {
         };
         // Upstream's undirected graph merges a `references` edge into an `inherits` or
         // `implements` edge between the same two nodes, so it never shows.
-        if relation == Relation::REFERENCES
-            && self.b.res.edges.iter().any(|e| {
-                e.source == src
-                    && e.target == tgt
-                    && matches!(e.relation, Relation::INHERITS | Relation::IMPLEMENTS)
-            })
+        if relation == Relation::INHERITS || relation == Relation::IMPLEMENTS {
+            self.supers.insert((src.to_string(), tgt.clone()));
+        } else if relation == Relation::REFERENCES
+            && self.supers.contains(&(src.to_string(), tgt.clone()))
         {
             return;
         }
@@ -492,7 +492,11 @@ impl Builder {
             .map(|n| (n.label.clone(), n.id.clone()))
             .collect();
         let file_id = self.file_id.clone();
-        let mut sv = Sv { b: self, labels };
+        let mut sv = Sv {
+            b: self,
+            labels,
+            supers: HashSet::new(),
+        };
         let nl = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as i64;
         // Matches come in order, so the char offset and raw line count advance incrementally.
         let (mut t_byte, mut t_chars, mut r_byte, mut r_chars, mut r_lines) = (0, 0, 0, 0, 0);
