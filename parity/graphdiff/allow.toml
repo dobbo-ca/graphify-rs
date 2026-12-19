@@ -247,3 +247,41 @@ op = "change"
 kind = "node"
 source_file = "*.md"
 corpus = "ggo-testdata"
+
+# D-203: .cu and .metal files now go through the C++ extractor; graphify-go reads neither, so their
+# nodes, edges and include stubs (cstdio, vector, metal_stdlib) are Rust-only in the upstream corpus
+
+[[rule]]
+id = "D-203"
+op = "add"
+kind = "node"
+source_file = "*.cu"
+corpus = "upstream"
+
+[[rule]]
+id = "D-203"
+op = "add"
+kind = "node"
+source_file = "*.metal"
+corpus = "upstream"
+
+[[rule]]
+id = "D-203"
+op = "add"
+kind = "node"
+source_file = ""
+corpus = "upstream"
+
+[[rule]]
+id = "D-203"
+op = "add"
+kind = "edge"
+source_file = "*.cu"
+corpus = "upstream"
+
+[[rule]]
+id = "D-203"
+op = "add"
+kind = "edge"
+source_file = "*.metal"
+corpus = "upstream"
