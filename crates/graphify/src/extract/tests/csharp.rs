@@ -54,10 +54,10 @@ fn test_cs_property_is_not_a_method() {
     let r = extract_csharp("c.cs", src).expect("parse budget");
     let ext = resolve(&[r], &["c.cs".to_string()], 1);
     assert!(has_edge(&ext, "C", "method", "C.M()"));
-    assert!(has_edge(&ext, "C", "contains", "C.P"));
-    assert!(has_edge(&ext, "C", "contains", "C.this[]"));
-    assert!(!has_edge(&ext, "C", "method", "C.P"));
-    assert!(!has_edge(&ext, "C", "method", "C.this[]"));
+    assert!(has_edge(&ext, "C", "contains", "P"));
+    assert!(has_edge(&ext, "C", "contains", "this[]"));
+    assert!(!has_edge(&ext, "C", "method", "P"));
+    assert!(!has_edge(&ext, "C", "method", "this[]"));
 }
 
 #[test]

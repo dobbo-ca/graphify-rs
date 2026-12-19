@@ -945,7 +945,13 @@ impl Ex<'_> {
             sig.insert_str(0, "static");
         }
         let mid = self.cs_overload_id(tname, mname, sig);
-        self.b.add_node(&mid, &format!("{tname}.{label}"), line(m));
+        // D-203: upstream labels a property or indexer by its bare name (`B`, `this[]`).
+        let full = if rel == Relation::CONTAINS {
+            label.to_string()
+        } else {
+            format!("{tname}.{label}")
+        };
+        self.b.add_node(&mid, &full, line(m));
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),

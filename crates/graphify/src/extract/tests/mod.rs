@@ -28,6 +28,7 @@ mod go_iota;
 mod go_pkg_receivers;
 mod go_var_init;
 mod gotargets;
+mod gpu_dialects;
 mod groovy;
 mod handoff_js_resolve;
 mod idsalt;
