@@ -8,7 +8,7 @@ use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
 use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
-use super::extract::Result;
+use super::extract::{Def, Result};
 use crate::model::{Confidence, Edge, Relation, line as model_line, rel};
 
 /// Go `verilogCallKinds`, set by `register_kinds`.
@@ -406,6 +406,17 @@ impl Sv<'_> {
         self.labels.insert(label.to_string(), id.to_string());
     }
 
+    /// Records a method as a `Def` as origin/main did, so a unique `new` or method name keeps
+    /// binding where it did and a lone Rust `new` does not become unique (D-200).
+    fn def(&mut self, id: &str, name: &str) {
+        self.b.res.defs.push(Def {
+            id: id.to_string(),
+            name: name.to_string(),
+            file: self.b.file.clone(),
+            ..Def::default()
+        });
+    }
+
     fn edge(&mut self, src: &str, tgt: &str, relation: Relation, ln: i64) {
         self.b.res.edges.push(Edge {
             source: src.to_string(),
@@ -467,11 +478,22 @@ impl Builder {
         let file_id = self.file_id.clone();
         let mut sv = Sv { b: self, labels };
         let nl = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as i64;
+        // Matches come in order, so the char offset and raw line count advance incrementally.
+        let (mut t_byte, mut t_chars, mut r_byte, mut r_chars, mut r_lines) = (0, 0, 0, 0, 0);
         for m in CLASS_RE.find_all_submatch_index(text.as_bytes(), -1) {
             let g = |i: usize| m[i].map_or("", |(a, z)| &text[a..z]);
             let (name, header, body) = (g(2), g(3), g(4));
-            let off = text[..m[0].map_or(0, |x| x.0)].chars().count();
-            let ln = 1 + nl(&raw.chars().take(off).collect::<String>());
+            let start = m[0].map_or(0, |x| x.0);
+            t_chars += text[t_byte..start].chars().count();
+            t_byte = start;
+            let r_end = raw[r_byte..]
+                .char_indices()
+                .nth(t_chars - r_chars)
+                .map_or(raw.len(), |(i, _)| r_byte + i);
+            r_lines += nl(&raw[r_byte..r_end]);
+            r_chars += raw[r_byte..r_end].chars().count();
+            r_byte = r_end;
+            let ln = 1 + r_lines;
             let type_params: Vec<String> = TYPE_PARAM_RE
                 .find_all_string_submatch(header, -1)
                 .iter()
@@ -504,6 +526,7 @@ impl Builder {
                 let id = sv.b.id(&[&class_id, g(2)]);
                 sv.add_node(&id, g(2), fl);
                 sv.edge(&class_id, &id, Relation::METHOD, fl);
+                sv.def(&id, g(2));
                 sv.refs(&id, g(1), &type_params, fl);
                 sv.params(&id, g(3), &type_params, fl);
             }
@@ -513,6 +536,7 @@ impl Builder {
                 let id = sv.b.id(&[&class_id, g(1)]);
                 sv.add_node(&id, g(1), tl);
                 sv.edge(&class_id, &id, Relation::METHOD, tl);
+                sv.def(&id, g(1));
                 sv.params(&id, g(2), &type_params, tl);
             }
         }

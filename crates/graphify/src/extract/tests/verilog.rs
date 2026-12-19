@@ -132,6 +132,26 @@ fn test_verilog_class_text_pass_d200() {
         !id2label.values().any(|l| *l == "Flag"),
         "a task local is no reference"
     );
+    // Methods stay `Def`s so a lone `new` elsewhere in a corpus does not become unique.
+    assert!(res.defs.iter().any(|d| d.name == "new"));
+    assert!(res.defs.iter().any(|d| d.name == "send"));
+}
+
+/// D-200: class lines come from the raw text at the stripped-text char offset, across several
+/// classes and multibyte comments.
+#[test]
+fn test_verilog_class_lines_multibyte_d200() {
+    kinds::register_kinds();
+    let src = "// h\u{e9}llo \u{4e16}\nclass A;\nendclass\n/* \u{e9}\n */\nclass B;\nendclass\n";
+    let res = super::extract_verilog("l.sv", src.as_bytes()).expect("parse budget");
+    let loc = |l: &str| {
+        res.nodes
+            .iter()
+            .find(|n| n.label == l)
+            .map(|n| n.source_location.clone())
+    };
+    assert_ne!(loc("A"), loc("B"));
+    assert!(loc("A").is_some());
 }
 
 /// D-200: a function (`name()`) and a task (`name`) in a module are nodes the module contains.
