@@ -25,6 +25,7 @@ pub(crate) fn extract_verilog(rel: &str, src: &[u8]) -> Option<Result> {
         let mut b = Builder::new(rel);
 
         b.verilog_items(root, src);
+        b.verilog_instances(root, src);
         // D-200: classes are read from the text, as upstream does.
         b.sv_classes(&crate::detect::go_lossy(src));
         b.res
@@ -66,6 +67,62 @@ impl Builder {
         self.def(&id, &name, &name, line(n));
         self.verilog_module_subs(n, &id, &name, src);
         self.verilog_calls(Some(n), &id, src);
+    }
+
+    /// D-201: a module instantiates the module type of each `module_instantiation` or
+    /// `checker_instantiation` in its body (upstream `extractors/verilog.py:351-386`): an edge to
+    /// the module of this file that bears the name, else a reference the resolver binds to the one
+    /// module of the corpus or leaves as a stub.
+    fn verilog_instances(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut locals = HashSet::new();
+        walk(Some(root), |c| {
+            if c.kind() == "module_declaration" {
+                locals.insert(header_name(c, src));
+            }
+            true
+        });
+        let mut stack = vec![(root, String::new())];
+        while let Some((n, module)) = stack.pop() {
+            let mut module = module;
+            match n.kind() {
+                "class_declaration" | "interface_class_declaration" => continue,
+                "module_declaration" => {
+                    let name = header_name(n, src);
+                    if !name.is_empty() {
+                        module = self.id(&[&name]);
+                    }
+                }
+                "module_instantiation" | "checker_instantiation" if !module.is_empty() => {
+                    let ty = match n.child_by_field_name("module_type") {
+                        Some(t) => trim_space(&node_text(t, src)).to_string(),
+                        None => first_simple_ident(Some(n), src),
+                    };
+                    if !ty.is_empty() && locals.contains(&ty) {
+                        self.res.edges.push(Edge {
+                            source: module.clone(),
+                            target: self.id(&[&ty]),
+                            relation: rel("instantiates"),
+                            confidence: Confidence::EXTRACTED,
+                            source_file: self.src,
+                            source_location: line(n),
+                            ..Edge::default()
+                        });
+                    } else {
+                        self.ref_(&module, &ty, "instantiates", false, line(n));
+                        // upstream's stub has the bare id of the name, one node for every file
+                        if let Some(t) = self.res.type_refs.last_mut() {
+                            t.bare = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for i in (0..n.child_count()).rev() {
+                if let Some(c) = n.child(i) {
+                    stack.push((c, module.clone()));
+                }
+            }
+        }
     }
 
     /// D-200: a function (`name()`) or task (`name`) declared in a module is a node with a

@@ -62,6 +62,7 @@ mod recvtail;
 mod references;
 mod resolve;
 mod resultjson;
+mod sourceless_stubs;
 mod ts_class_fields;
 mod ts_enum;
 mod ts_fields_calls;

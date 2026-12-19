@@ -148,8 +148,30 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
 /// Go `phpUse`: records the qualified path of each clause in a `use` declaration as an import
 /// (e.g. `use App\Models\User;` records App\Models\User).
 fn php_use(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+    let mut prefix = String::new();
     for i in 0..n.child_count() {
         let Some(c) = n.child(i) else { continue };
+        // D-201: `use Foo\Bar\{Baz, function qux}` imports `Foo\Bar\Baz` and `Foo\Bar\qux`, a `const`
+        // clause none (upstream `resolution.py:5760`, `extract.py:1486`).
+        if c.kind() == "namespace_name" {
+            prefix = node_text(c, src).into_owned();
+        }
+        if c.kind() == "namespace_use_group" {
+            for j in 0..c.child_count() {
+                let Some(g) = c.child(j) else { continue };
+                if g.kind() != "namespace_use_clause"
+                    || (0..g.child_count()).any(|k| g.child(k).is_some_and(|x| x.kind() == "const"))
+                {
+                    continue;
+                }
+                if let Some(nm) = (0..g.child_count())
+                    .filter_map(|k| g.child(k))
+                    .find(|x| x.kind() == "qualified_name" || x.kind() == "name")
+                {
+                    b.imp(&format!("{prefix}\\{}", node_text(nm, src)), line(n));
+                }
+            }
+        }
         if c.kind() != "namespace_use_clause" {
             continue;
         }
@@ -515,8 +537,9 @@ fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node
     php_type_refs(b, id, n.child_by_field_name("return_type"), src);
 }
 
-/// Go `phpTypeRefs`: records a reference from `id` to each class `t` names. Builtin types and
-/// the self, static and parent keywords give nothing. Go recurses into the named children; the
+/// Go `phpTypeRefs`: records a reference from `id` to each class `t` names. Builtin types give
+/// nothing; D-201: `self` is a name like any other (upstream `_php_collect_type_refs`), Go skipped
+/// it; `static` and `parent` still give nothing. Go recurses into the named children; the
 /// explicit stack visits them in the same preorder.
 fn php_type_refs(b: &mut Builder, id: &str, t: Option<Node<'_>>, src: &[u8]) {
     let Some(t) = t else { return };
@@ -529,7 +552,7 @@ fn php_type_refs(b: &mut Builder, id: &str, t: Option<Node<'_>>, src: &[u8]) {
             "primitive_type" => {}
             "name" | "qualified_name" => {
                 let name = php_last(t, src);
-                if !matches!(to_lower(&name).as_str(), "self" | "static" | "parent") {
+                if !matches!(to_lower(&name).as_str(), "static" | "parent") {
                     b.ref_q(id, &name, "references", &php_qual(t, src), line(t));
                 }
             }

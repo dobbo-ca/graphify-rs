@@ -29,6 +29,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("groovy", include_str!("../groovy.rs")),
     ("idsalt", include_str!("../idsalt.rs")),
     ("java", include_str!("../java.rs")),
+    ("java_fqn", include_str!("../java_fqn.rs")),
     ("javascript", include_str!("../javascript.rs")),
     ("jsnew", include_str!("../jsnew.rs")),
     ("jsmodules", include_str!("../jsmodules.rs")),
