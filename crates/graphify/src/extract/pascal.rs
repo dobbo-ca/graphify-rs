@@ -12,49 +12,48 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use gostd::regexp::Regexp;
 use gostd::strings::{to_lower as lower, trim_space};
 
 use super::builder::go_text;
 use super::extract::{Result, to_utf8};
-use super::pascal_forms::py_regex;
+use super::pascal_forms::{PyRe, py_regex};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
 /// `_PAS_TOKEN_RE`: a string, a `{}` or `(* *)` comment, a `//` comment.
-static TOKEN: LazyLock<Regexp> =
+static TOKEN: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"));
-static MODULE: LazyLock<Regexp> =
+static MODULE: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
-static USES: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
-static TYPE_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
+static USES: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
+static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
         r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s*\(\s*([^)]*)\s*\))?",
     )
 });
-static END_SEMI: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bend\s*;"));
-static METHOD_DECL: LazyLock<Regexp> = LazyLock::new(|| {
+static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\bend\s*;"));
+static METHOD_DECL: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
         r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
-static IMPL_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
+static IMPL_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
         r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>]+>)?(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
-static BEGIN_END: LazyLock<Regexp> =
+static BEGIN_END: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(begin|end|case|try|asm|record)\b"));
-static CALL: LazyLock<Regexp> =
+static CALL: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*[(;]"));
-static BEGIN: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bbegin\b"));
-static INTERFACE: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\binterface\b"));
-static IMPLEMENTATION: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bimplementation\b"));
-static INIT_FINAL: LazyLock<Regexp> =
+static BEGIN: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\bbegin\b"));
+static INTERFACE: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\binterface\b"));
+static IMPLEMENTATION: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\bimplementation\b"));
+static INIT_FINAL: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(initialization|finalization)\b"));
-static IDENT: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"^[A-Za-z_]\w*$"));
-static UNIT_NAME: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"^[A-Za-z_][\w.]*$"));
-static IN_CLAUSE: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\s+in\s+"));
+static IDENT: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"^[A-Za-z_]\w*$"));
+static UNIT_NAME: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"^[A-Za-z_][\w.]*$"));
+static IN_CLAUSE: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\s+in\s+"));
 
 /// `_PAS_KEYWORDS`: words a `name(` or `name;` is not a call of.
 const KEYWORDS: &[&str] = &[
@@ -155,7 +154,7 @@ fn strip_comments(text: &str) -> String {
 }
 
 /// The text of group `g` of a match of `text`; empty when it did not take part.
-fn grp<'a>(text: &'a str, m: &[Option<(usize, usize)>], g: usize) -> &'a str {
+pub(crate) fn grp<'a>(text: &'a str, m: &[Option<(usize, usize)>], g: usize) -> &'a str {
     m.get(g).copied().flatten().map_or("", |(a, b)| &text[a..b])
 }
 
@@ -349,7 +348,7 @@ impl Callees {
 
 /// `_read_source_text`: valid UTF-8 as is; a UTF-32 or UTF-16 file with a byte-order mark decoded;
 /// anything else cp1252, then latin-1 (cp1252 leaves five bytes undefined).
-fn source_text(src: &[u8]) -> String {
+pub(crate) fn source_text(src: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(src) {
         return s.to_string();
     }
@@ -435,7 +434,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     };
 
     let mut module_id = file_id.clone();
-    if let Some(m) = MODULE.find_submatch_index(stripped.as_bytes()) {
+    if let Some(m) = MODULE.find_submatch_index(&stripped) {
         let name = grp(&stripped, &m, 2);
         let n = lineno(m[0].unwrap().0);
         module_id = make_id(&[rel, name]);
@@ -446,7 +445,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let (iface, iface_off, imp, imp_off) = split_sections(&stripped);
 
     for (text, off) in [(iface, iface_off), (imp, imp_off)] {
-        for m in USES.find_all_submatch_index(text.as_bytes(), -1) {
+        for m in USES.find_all_submatch_index(text, -1) {
             let n = lineno(off + m[0].unwrap().0);
             for unit in split_uses(grp(text, &m, 1)) {
                 res.pas.push(format!("u\t{module_id}\t{n}\t{unit}"));
@@ -462,7 +461,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     };
     let mut pos = 0;
     while pos < search.len() {
-        let Some(m) = TYPE_HEADER.find_submatch_index(&search.as_bytes()[pos..]) else {
+        let Some(m) = TYPE_HEADER.find_submatch_index(&search[pos..]) else {
             break;
         };
         let at = |g: usize| grp(&search[pos..], &m, g);
@@ -484,7 +483,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
             .find_string_index(&search[he..])
             .map(|(s, e)| (he + s, he + e));
         let body = end.map_or("", |(s, _)| &search[he..s]);
-        for m in METHOD_DECL.find_all_submatch_index(body.as_bytes(), -1) {
+        for m in METHOD_DECL.find_all_submatch_index(body, -1) {
             let name = grp(body, &m, 1);
             let mline = lineno(search_off + he + m[0].unwrap().0);
             let method_id = make_id(&[&cls_id, name]);
@@ -496,7 +495,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
 
     // Implementation headers.
     let mut recs: Vec<Rec> = Vec::new();
-    for m in IMPL_HEADER.find_all_submatch_index(imp.as_bytes(), -1) {
+    for m in IMPL_HEADER.find_all_submatch_index(imp, -1) {
         let (s, e) = m[0].unwrap();
         let qual = grp(imp, &m, 1);
         let n = lineno(imp_off + s);
@@ -543,7 +542,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let callees = Callees::new(&recs, &res.edges, &module_id);
     let mut seen_calls: HashSet<(String, String)> = HashSet::new();
     for r in &recs {
-        for m in CALL.find_all_submatch_index(r.body.as_bytes(), -1) {
+        for m in CALL.find_all_submatch_index(&r.body, -1) {
             let s = m[0].unwrap().0;
             let name = grp(&r.body, &m, 1);
             let name = lower(name.rsplit('.').next().unwrap_or(name));

@@ -557,8 +557,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".pas" | ".pp" | ".dpr" | ".dpk" | ".lpr" | ".inc" => {
             Some(super::pascal::extract_pascal(rel, raw))
         }
-        ".dfm" => Some(super::pascal_forms::extract_form(rel, raw, binary_dfm)),
-        ".lfm" => Some(super::pascal_forms::extract_form(rel, raw, false)),
+        ".dfm" => Some(super::pascal_forms::extract_form(
+            rel, raw, binary_dfm, false,
+        )),
+        ".lfm" => Some(super::pascal_forms::extract_form(rel, raw, false, true)),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),

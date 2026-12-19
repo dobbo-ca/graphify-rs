@@ -1314,3 +1314,34 @@ fn test_form_bad_bytes_replaced() {
     let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
     assert_eq!(labels, ["f.dfm", "TF"]);
 }
+
+/// A `.lfm` is read as source text (upstream `_read_source_text`): cp1252 when it is not UTF-8,
+/// and UTF-16 with a byte-order mark; only `.dfm` replaces bad bytes.
+#[test]
+fn test_lfm_decodes_as_source_text() {
+    kinds::register_kinds();
+    let r = file_from_bytes(
+        "a/LatL.lfm",
+        b"object B\xe9: TB\xe9x\n  OnClick = Cl\xe9ck\nend\n",
+    );
+    let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, ["LatL.lfm", "TB\u{e9}x", "Cl\u{e9}ck()"]);
+    let mut u16le = vec![0xff, 0xfe];
+    for c in "object G: TGee\n  OnClick = Go\nend\n".encode_utf16() {
+        u16le.extend(c.to_le_bytes());
+    }
+    let r = file_from_bytes("a/U16.lfm", &u16le);
+    let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, ["U16.lfm", "TGee", "Go()"]);
+}
+
+/// Python `\b` follows Unicode `\w`: `Übersicht` and `МойClass` are no `bersicht` and `Class`
+/// (RE2 would see a boundary after the non-ASCII letter).
+#[test]
+fn test_word_boundary_is_unicode() {
+    kinds::register_kinds();
+    let src = "unit Ub;\ninterface\ntype\n  \u{dc}bersicht = class(TObject)\n    procedure Zeige;\n  end;\n  \u{41c}\u{43e}\u{439}Class = class\n  end;\nimplementation\nend.\n";
+    let r = file_from_bytes("a/Ub.pas", src.as_bytes());
+    let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, ["Ub.pas", "Ub"], "{labels:?}");
+}
