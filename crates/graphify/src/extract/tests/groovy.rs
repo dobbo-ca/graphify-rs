@@ -246,22 +246,103 @@ fn a_gradle_file_extracts_its_classes() {
 }
 
 #[test]
-fn an_import_binds_to_the_one_jvm_type_of_that_name() {
+fn an_import_binds_to_the_one_file_of_that_stem() {
     let (_, edges) = run(&[
         (
-            "t/User.groovy",
-            "import a.b.Processor\nimport x.Missing\nclass User { }\n",
+            "a/Str.groovy",
+            "import b.Util\nimport b.Gutil\nimport x.Missing\nimport c.Other\nclass Str { }\n",
+        ),
+        ("b/Util.java", "package b;\npublic class Util { }\n"),
+        ("b/Gutil.groovy", "package b\nclass Gutil { }\n"),
+        ("b/Other.java", "package b;\nclass Second { }\n"),
+    ]);
+    has(
+        &edges,
+        &[
+            "Str.groovy -imports-> Util.java@L1",
+            "Str.groovy -imports-> Gutil.groovy@L2",
+            "Str.groovy -imports-> missing@L3",
+            "Str.groovy -imports-> Other.java@L4",
+        ],
+    );
+}
+
+#[test]
+fn an_import_binds_to_a_type_defined_after_a_reference_to_it() {
+    let (_, edges) = run(&[
+        (
+            "a/U.groovy",
+            "import x.Proc\nimport x.Base\nimport x.Zed\nclass U { }\n",
         ),
         (
-            "t/Processor.java",
-            "package c.d;\npublic class Processor { }\n",
+            "b/Fix.java",
+            "class Base { }\nclass Impl extends Base implements Proc { }\ninterface Proc { }\n",
         ),
     ]);
     has(
         &edges,
         &[
-            "User.groovy -imports-> Processor@L1",
-            "User.groovy -imports-> missing@L2",
+            "U.groovy -imports-> Proc@L1",
+            "U.groovy -imports-> base@L2",
+            "U.groovy -imports-> zed@L3",
         ],
+    );
+}
+
+#[test]
+fn an_imported_annotation_is_the_stub_of_its_reference() {
+    let (nodes, edges) = run(&[(
+        "S.groovy",
+        "import groovy.transform.CompileStatic\n\n@CompileStatic\nclass Outer { }\n",
+    )]);
+    has(
+        &edges,
+        &[
+            "S.groovy -imports-> CompileStatic@L1",
+            "Outer -references-> CompileStatic@L3",
+        ],
+    );
+    assert!(
+        !nodes.iter().any(|n| n.starts_with("compilestatic")),
+        "{nodes:#?}"
+    );
+}
+
+#[test]
+fn a_byte_order_mark_is_skipped() {
+    let (nodes, edges) = run(&[(
+        "Bom.groovy",
+        "\u{feff}class Bommed { void m() { n() } void n() {} }\n",
+    )]);
+    has(&nodes, &["Bommed@L1", ".m()@L1", ".n()@L1"]);
+    has(&edges, &[".m() -calls-> .n()@L1"]);
+}
+
+#[test]
+fn an_overload_puts_the_method_edge_on_the_last_declaration() {
+    let (nodes, edges) = run(&[(
+        "O.groovy",
+        "class O {\n  O() {}\n  O(int a) {}\n  void f() {}\n  void f(int a) {}\n}\n",
+    )]);
+    has(&nodes, &[".O()@L2", ".f()@L4"]);
+    has(&edges, &["O -method-> .O()@L3", "O -method-> .f()@L5"]);
+    assert!(!edges.contains("O -method-> .f()@L4"), "{edges:#?}");
+}
+
+#[test]
+fn a_nested_type_with_itself_as_type_argument_has_no_self_reference() {
+    let (nodes, edges) = run(&[(
+        "S.groovy",
+        "class Outer {\n  static class Inner implements Comparable<Inner> {\n  }\n}\n",
+    )]);
+    assert!(
+        !edges.iter().any(|e| e.contains("Inner -references->")),
+        "{edges:#?}"
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.starts_with("Inner@") && n.ends_with('@')),
+        "{nodes:#?}"
     );
 }

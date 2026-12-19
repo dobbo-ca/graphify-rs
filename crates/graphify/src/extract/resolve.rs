@@ -337,39 +337,61 @@ pub fn resolve_parts(
     let mut jvm_edges: Vec<Edge> = Vec::new();
     {
         let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
-        // D-195: the same types by simple name, for a Groovy import.
-        let mut simple: HashMap<String, Vec<String>> = HashMap::new();
+        // D-195: the types by simple name with their file and line, for a Groovy import.
+        let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::new();
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
-            let label: HashMap<&str, &str> = r
-                .nodes
-                .iter()
-                .map(|n| (n.id.as_str(), n.label.as_str()))
-                .collect();
+            let label: HashMap<&str, &Node> = r.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
             for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
-                if label.get(d.id.as_str()) == Some(&d.name.as_str()) {
+                if let Some(n) = label.get(d.id.as_str()).filter(|n| n.label == d.name) {
                     let q = if r.go_pkg.is_empty() {
                         d.name.clone()
                     } else {
                         format!("{}.{}", r.go_pkg, d.name)
                     };
                     fqn.entry(q).or_default().push(d.id.clone());
-                    simple.entry(d.name.clone()).or_default().push(d.id.clone());
+                    let at = crate::model::loc_of(&n.source_location);
+                    simple
+                        .entry(d.name.clone())
+                        .or_default()
+                        .push((d.id.as_str(), r, at));
                 }
             }
         }
-        // D-195: upstream binds the target of a Groovy `import a.b.T` to the type named T.
+        // D-195: a Groovy `import a.b.T` is the id `T` (`_import_java`), which upstream resolves
+        // to the one file of the corpus whose stem is `T` (the alias index of `build.py`), else
+        // to a type `T` defined after a reference to it in its own file (that reference's stub
+        // takes the definition's place). Any other is an external node.
+        let mut by_stem: HashMap<String, Vec<&str>> = HashMap::new();
+        for r in results {
+            by_stem
+                .entry(make_id(&[&stem_name(&r.file)]))
+                .or_default()
+                .push(&r.file);
+        }
         for r in results
             .iter()
             .filter(|r| matches!(path::ext(&r.file), ".groovy" | ".gradle"))
         {
             for im in r.imps.iter().filter(|im| im.dynamic == 0) {
-                let [id] = ids(&simple, im.spec.rsplit('.').next().unwrap_or_default()) else {
-                    continue;
+                let name = im.spec.rsplit('.').next().unwrap_or_default();
+                let stem = by_stem
+                    .get(&make_id(&[name]))
+                    .map_or(&[][..], Vec::as_slice);
+                let defs = simple.get(name).map_or(&[][..], Vec::as_slice);
+                let target = match (stem, defs) {
+                    ([f], _) if is_jvm_family(f) && *f != r.file => Some(make_id(&[f])),
+                    (_, [(id, d, at)])
+                        if d.type_refs.iter().any(|t| t.name == name && t.loc < *at) =>
+                    {
+                        Some((*id).to_string())
+                    }
+                    _ => None,
                 };
+                let Some(target) = target else { continue };
                 jvm_hit.insert(k2(&r.file, &im.spec));
                 jvm_edges.push(Edge {
                     source: im.file_id.clone(),
-                    target: id.clone(),
+                    target,
                     relation: Relation::IMPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&im.file),
@@ -549,6 +571,8 @@ pub fn resolve_parts(
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
+    // D-195: the stubs of Groovy references, which an `import` of the same name shares.
+    let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
     // Files of plain C: upstream makes no type node for them, so none is a reference target.
     let plain_c: HashSet<&str> = results
@@ -861,6 +885,9 @@ pub fn resolve_parts(
                         continue;
                     }
                     tgt = salt_id(&tgt, &t.file);
+                }
+                if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
+                    groovy_stubs.insert(tgt.clone());
                 }
                 if stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
@@ -1246,6 +1273,7 @@ pub fn resolve_parts(
         edges.push(part);
     }
     let mut out_nodes: Vec<Node> = imp_nodes;
+    out_nodes.retain(|n| !groovy_stubs.contains(&n.id));
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
 
@@ -4366,6 +4394,14 @@ pub(crate) fn import_targets(
 }
 
 /// A Java or Kotlin file (graphify-rs-0gc.24).
+/// The JVM language family of upstream's `_LANG_FAMILY_BY_EXT`.
+fn is_jvm_family(file: &str) -> bool {
+    matches!(
+        path::ext(file),
+        ".java" | ".kt" | ".kts" | ".scala" | ".groovy" | ".gradle"
+    )
+}
+
 fn is_jvm(file: &str) -> bool {
     matches!(path::ext(file), ".java" | ".kt" | ".kts")
 }

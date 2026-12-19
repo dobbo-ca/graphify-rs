@@ -63,6 +63,8 @@ const NOT_CALLS: &[&str] = &[
 /// `extract_groovy`: the Spock fallback when the file has a `def "feature"()`, else the scan.
 pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
     let text = crate::detect::go_lossy(src);
+    // Upstream reads the file as text, which drops a UTF-8 byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut b = Builder::new(rel);
     let masked = mask(text.as_bytes());
     let g = G {
@@ -78,9 +80,9 @@ pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
         m: &masked,
         calls: RefCell::default(),
     };
-    if SPOCK_RE.match_string(&text) {
+    if SPOCK_RE.match_string(text) {
         g.imports_only(&mut b);
-        spock(&mut b, &text);
+        spock(&mut b, text);
     } else {
         g.scan(&mut b, 0, masked.len(), None, &mut Pending::default());
         g.resolve_calls(&mut b);
@@ -584,7 +586,8 @@ impl G<'_> {
                 id
             }
         };
-        let mut skip = HashSet::new();
+        // A type argument naming the type itself is a self reference, which draws no edge.
+        let mut skip = HashSet::from([name.clone()]);
         let mut h = self.ws(ne);
         if self.m.get(h) == Some(&b'<') {
             let e = self.close(h);
@@ -599,7 +602,7 @@ impl G<'_> {
         let mut seen = HashSet::new();
         for (a, l) in anns {
             if seen.insert(a.clone()) {
-                b.ref_(&id, a, "references", false, line(*l));
+                stub(b, &id, a, "references", line(*l));
             }
         }
         let o = Owner {
@@ -682,7 +685,7 @@ impl G<'_> {
         if java_builtin().contains(name.as_str()) {
             b.type_ref(id, &name, rel, loc);
         } else {
-            b.ref_(id, &name, rel, false, loc);
+            stub(b, id, &name, rel, loc);
         }
         if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
             for arg in split_top(&t[a + 1..z]) {
@@ -701,7 +704,7 @@ impl G<'_> {
         );
         let name = base_type_name(t);
         if !name.is_empty() && !skip.contains(&name) && !java_builtin().contains(name.as_str()) {
-            b.ref_(id, &name, "references", false, loc);
+            stub(b, id, &name, "references", loc);
         }
         if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
             for arg in split_top(&t[a + 1..z]) {
@@ -780,11 +783,35 @@ fn split_top(s: &str) -> Vec<&str> {
     out
 }
 
-/// A method node `.name()` and its `method` edge, once per id.
+/// A method node `.name()` once per id, and its `method` edge: an overload moves the edge to its
+/// own line (upstream keeps the last of the duplicate edges).
 fn method_node(b: &mut Builder, owner: &str, id: &str, name: &str, loc: Loc) {
-    if !b.seen.contains(id) {
-        b.add_node(id, &format!(".{name}()"), loc);
+    method_edge(b, owner, id, &format!(".{name}()"), loc);
+}
+
+fn method_edge(b: &mut Builder, owner: &str, id: &str, label: &str, loc: Loc) {
+    if b.seen.contains(id) {
+        if let Some(e) = b
+            .res
+            .edges
+            .iter_mut()
+            .find(|e| e.relation == Relation::METHOD && e.source == owner && e.target == id)
+        {
+            e.source_location = loc;
+        }
+    } else {
+        b.add_node(id, label, loc);
         edge(b, owner, id, Relation::METHOD, loc);
+    }
+}
+
+/// A reference whose stub, as upstream's, has the bare name's id, so an `import` of the same name
+/// is that node.
+fn stub(b: &mut Builder, from: &str, name: &str, relation: &str, loc: Loc) {
+    let n = b.res.type_refs.len();
+    b.ref_(from, name, relation, false, loc);
+    if let Some(t) = b.res.type_refs.get_mut(n) {
+        t.bare = true;
     }
 }
 
@@ -817,10 +844,7 @@ fn spock(b: &mut Builder, text: &str) {
         if let Some(f) = FEATURE_RE.find_string_submatch(l) {
             let name = f[1].or(f[2]).unwrap_or_default();
             let id = b.child_id(&owner, name);
-            if !b.seen.contains(&id) {
-                b.add_node(&id, &format!("\"{name}\""), loc);
-                edge(b, &owner, &id, Relation::METHOD, loc);
-            }
+            method_edge(b, &owner, &id, &format!("\"{name}\""), loc);
         } else if let Some(p) = PLAIN_RE.find_string_submatch(l) {
             let name = p[1].unwrap_or_default();
             if !matches!(name, "if" | "while" | "for" | "switch" | "catch") {
