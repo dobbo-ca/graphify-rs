@@ -370,8 +370,8 @@ pub struct Result {
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
     pub java_ovl: Vec<String>,
-    /// A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
-    /// `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).
+    // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
+    // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).
     pub cs_types: Vec<String>,
     /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
     /// import path of the package of the receiver's type: empty for a type of the file's own

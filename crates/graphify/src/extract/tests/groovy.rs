@@ -346,3 +346,68 @@ fn a_nested_type_with_itself_as_type_argument_has_no_self_reference() {
         "{nodes:#?}"
     );
 }
+
+#[test]
+fn an_import_of_a_type_the_file_references_binds_to_that_reference() {
+    // The file's own bare reference makes (or binds) the node the import id names.
+    let (_, edges) = run(&[
+        (
+            "a/Str.groovy",
+            "import b.Util\nclass Str extends Util { Util u }\n",
+        ),
+        ("b/Util.java", "package b;\npublic class Util { }\n"),
+    ]);
+    has(
+        &edges,
+        &["Str.groovy -imports-> Util@L1", "Str -inherits-> Util@L2"],
+    );
+    let (_, edges) = run(&[
+        (
+            "a/Str.groovy",
+            "import b.Gutil\nclass Str implements Gutil { }\n",
+        ),
+        ("b/Gutil.groovy", "package b\ninterface Gutil { }\n"),
+    ]);
+    has(&edges, &["Str.groovy -imports-> Gutil@L1"]);
+    // No definition of the name: the shared stub, not the file of that stem.
+    let (_, edges) = run(&[
+        ("a/Str.groovy", "import b.Util\n@Util\nclass Str { }\n"),
+        ("b/Util.java", "package b;\npublic class Helper { }\n"),
+    ]);
+    has(&edges, &["Str.groovy -imports-> Util@L1"]);
+    assert!(
+        !edges.contains("Str.groovy -imports-> Util.java@L1"),
+        "{edges:#?}"
+    );
+}
+
+#[test]
+fn an_import_of_the_own_stem_is_dropped_and_a_document_stem_binds() {
+    let (nodes, edges) = run(&[("a/Str.groovy", "import a.Str\nclass Str { }\n")]);
+    assert!(
+        !edges.iter().any(|e| e.contains("-imports->")),
+        "{edges:#?}"
+    );
+    assert!(!nodes.iter().any(|n| n.starts_with("str@")), "{nodes:#?}");
+    let (_, edges) = run(&[
+        ("a/Str.groovy", "import b.Util\nclass Str { }\n"),
+        ("docs/Util.md", "# Util\n"),
+    ]);
+    has(&edges, &["Str.groovy -imports-> Util.md@L1"]);
+}
+
+#[test]
+fn a_repeated_import_of_one_target_keeps_the_last_line() {
+    let (_, edges) = run(&[
+        (
+            "a/Str.groovy",
+            "import b.Help as H\nimport b.X\nimport b.Help\nclass Str { }\n",
+        ),
+        ("b/Help.groovy", "class Help { }\n"),
+    ]);
+    has(&edges, &["Str.groovy -imports-> Help.groovy@L3"]);
+    assert!(
+        !edges.contains("Str.groovy -imports-> Help.groovy@L1"),
+        "{edges:#?}"
+    );
+}
