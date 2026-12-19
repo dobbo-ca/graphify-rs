@@ -222,13 +222,6 @@ corpus = "curl"
 
 [[rule]]
 id = "D-196"
-op = "remove"
-kind = "node"
-source_file = "*.md"
-corpus = "curl"
-
-[[rule]]
-id = "D-196"
 op = "add"
 kind = "edge"
 source_file = "*.md"
@@ -245,13 +238,6 @@ corpus = "curl"
 id = "D-196"
 op = "change"
 kind = "node"
-source_file = "*.md"
-corpus = "curl"
-
-[[rule]]
-id = "D-196"
-op = "change"
-kind = "edge"
 source_file = "*.md"
 corpus = "curl"
 
