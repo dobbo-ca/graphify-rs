@@ -197,6 +197,15 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".cshtml",
     ".cls",
     ".trigger",
+    // D-193: upstream's Pascal and Delphi sources and forms.
+    ".pas",
+    ".pp",
+    ".dpr",
+    ".dpk",
+    ".lpr",
+    ".inc",
+    ".dfm",
+    ".lfm",
 ];
 
 /// Go `skipDirs`.

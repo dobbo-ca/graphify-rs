@@ -1421,6 +1421,11 @@ pub fn resolve_parts(
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
+    // D-193: the `uses` units, base classes and inherited calls of Pascal files, and form handlers.
+    let (pas_nodes, pas_edges) =
+        super::pascal_resolve::resolve_pascal(results, files, &nodes, &edges);
+    nodes.push(pas_nodes);
+    edges.push(pas_edges);
     (nodes, edges)
 }
 

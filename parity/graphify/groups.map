@@ -70,3 +70,11 @@
 .cob cobol
 .cobol cobol
 .cpy cobol
+.pas pascal
+.pp pascal
+.dpr pascal
+.dpk pascal
+.lpr pascal
+.inc pascal
+.dfm pascal
+.lfm pascal

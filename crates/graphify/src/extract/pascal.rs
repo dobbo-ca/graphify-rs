@@ -1,0 +1,530 @@
+//! Pascal and Delphi sources (upstream 0.9.126 `extractors/pascal.py` `_extract_pascal_regex`,
+//! D-193): units, classes, routines, `uses` clauses and calls, by regex. Upstream falls back to
+//! this when `tree-sitter-pascal` (an optional extra) is absent, which is the plain
+//! `pip install graphifyy`; the grammar path is not ported.
+//!
+//! What upstream settles by scanning the disk (a `uses` unit, a base class by the `TFooBar` ->
+//! `FooBar.pas` convention) is left to `pascal_resolve.rs`, which reads it from `Result::pas`:
+//! `u\tmodule id\tline\tunit`, `b\tclass id\tline\tbase` and `c\tcaller id\tline\tcallee`.
+//! Tests: `src/extract/tests/pascal.rs`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use gostd::regexp::Regexp;
+use gostd::strings::{to_lower as lower, trim_space};
+
+use super::builder::go_text;
+use super::extract::Result;
+use crate::idutil::make_id;
+use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
+
+/// `_PAS_TOKEN_RE`: a string, a `{}` or `(* *)` comment, a `//` comment.
+static TOKEN: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"));
+static MODULE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
+static USES: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?is)\buses\b\s*([^;]+);"));
+static TYPE_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s*\(\s*([^)]*)\s*\))?",
+    )
+});
+static END_SEMI: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\bend\s*;"));
+static METHOD_DECL: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
+    )
+});
+static IMPL_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>]+>)?(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
+    )
+});
+static BEGIN_END: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(begin|end|case|try|asm|record)\b"));
+static CALL: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*[(;]"));
+static BEGIN: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\bbegin\b"));
+static INTERFACE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\binterface\b"));
+static IMPLEMENTATION: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?i)\bimplementation\b"));
+static INIT_FINAL: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(initialization|finalization)\b"));
+static IDENT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_]\w*$"));
+static UNIT_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_][\w.]*$"));
+static IN_CLAUSE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\s+in\s+"));
+
+/// `_PAS_KEYWORDS`: words a `name(` or `name;` is not a call of.
+const KEYWORDS: &[&str] = &[
+    "begin",
+    "end",
+    "if",
+    "then",
+    "else",
+    "while",
+    "do",
+    "for",
+    "to",
+    "downto",
+    "repeat",
+    "until",
+    "case",
+    "of",
+    "try",
+    "finally",
+    "except",
+    "with",
+    "inherited",
+    "result",
+    "var",
+    "const",
+    "type",
+    "nil",
+    "true",
+    "false",
+    "exit",
+    "break",
+    "continue",
+    "uses",
+    "unit",
+    "program",
+    "library",
+    "interface",
+    "implementation",
+    "initialization",
+    "finalization",
+    "procedure",
+    "function",
+    "constructor",
+    "destructor",
+    "operator",
+    "class",
+    "record",
+    "object",
+    "array",
+    "string",
+    "integer",
+    "boolean",
+    "real",
+    "char",
+    "writeln",
+    "write",
+    "readln",
+    "read",
+    "assigned",
+    "length",
+    "high",
+    "low",
+    "inc",
+    "dec",
+    "new",
+    "dispose",
+    "setlength",
+    "copy",
+    "pos",
+    "trim",
+    "format",
+    "inttostr",
+    "strtoint",
+    "ord",
+    "chr",
+    "sizeof",
+    "create",
+    "free",
+    "destroy",
+];
+
+/// `_pascal_strip_comments`: comments blanked, newlines and strings kept.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (s, e) in TOKEN.find_all_string_index(text, -1) {
+        out.push_str(&text[last..s]);
+        let tok = &text[s..e];
+        if tok.starts_with('\'') {
+            out.push_str(tok);
+        } else {
+            out.extend(tok.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+        }
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The text of group `g` of a match of `text`; empty when it did not take part.
+fn grp<'a>(text: &'a str, m: &[Option<(usize, usize)>], g: usize) -> &'a str {
+    m.get(g).copied().flatten().map_or("", |(a, b)| &text[a..b])
+}
+
+/// Python `text[a:b]`: empty when `a >= b`.
+fn sub(text: &str, a: usize, b: usize) -> &str {
+    if a >= b { "" } else { &text[a..b] }
+}
+
+/// `_pascal_split_sections`: `(interface text, its offset, implementation text, its offset)`;
+/// a file without both keywords is all implementation.
+fn split_sections(text: &str) -> (&str, usize, &str, usize) {
+    if let (Some((_, iface_off)), Some((impl_start, impl_off))) = (
+        INTERFACE.find_string_index(text),
+        IMPLEMENTATION.find_string_index(text),
+    ) {
+        let impl_end = INIT_FINAL
+            .find_string_index(&text[impl_off..])
+            .map_or(text.len(), |(s, _)| impl_off + s);
+        return (
+            sub(text, iface_off, impl_start),
+            iface_off,
+            sub(text, impl_off, impl_end),
+            impl_off,
+        );
+    }
+    ("", 0, text, 0)
+}
+
+/// `_pascal_split_uses`: the unit names of a `uses` list (`Foo in 'foo.pas'` is `Foo`).
+fn split_uses(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for chunk in s.split(',') {
+        let chunk = trim_space(chunk);
+        let name = IN_CLAUSE
+            .find_string_index(chunk)
+            .map_or(chunk, |(i, _)| &chunk[..i]);
+        let name = trim_space(name).trim_matches(';');
+        if !name.is_empty() && UNIT_NAME.match_string(name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// `_pascal_split_bases`: the names of an inheritance list, generics cut (`TList<T, U>`).
+fn split_bases(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut depth, mut buf) = (0i32, String::new());
+    let mut push = |buf: &str| {
+        let name = trim_space(buf);
+        let name = name.find('<').map_or(name, |i| &name[..i]);
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+    };
+    for ch in s.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                buf.push(ch);
+            }
+            '>' => {
+                depth -= 1;
+                buf.push(ch);
+            }
+            ',' if depth == 0 => {
+                push(&buf);
+                buf.clear();
+            }
+            _ => buf.push(ch),
+        }
+    }
+    push(&buf);
+    out.retain(|n| IDENT.match_string(n));
+    out
+}
+
+/// `_pascal_find_body`: the balanced `begin ... end` after `start`, `(0, 0)` without a `begin`.
+fn find_body(text: &str, start: usize) -> (usize, usize) {
+    let Some((_, e)) = BEGIN.find_string_index(&text[start..]) else {
+        return (0, 0);
+    };
+    let body_start = start + e;
+    let mut depth = 1;
+    for (s, e) in BEGIN_END.find_all_string_index(&text[body_start..], -1) {
+        if gostd::strings::to_lower(&text[body_start + s..body_start + e]) == "end" {
+            depth -= 1;
+            if depth == 0 {
+                return (body_start, body_start + s);
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    (body_start, text.len())
+}
+
+/// The routine of an implementation header: its node, line, body text, owner and lowercase name.
+struct Rec {
+    id: String,
+    line: i64,
+    body: String,
+    container: String,
+    name: String,
+}
+
+/// `_resolve_pascal_callee_factory`: the routine a call from a routine to `name` binds to inside
+/// the file: a method of the caller's class, then of its ancestors, then a file-level routine,
+/// then a name only one routine of the file has; none when it is ambiguous.
+struct Callees {
+    bases: HashMap<String, Vec<String>>,
+    class_procs: HashMap<String, HashMap<String, Vec<String>>>,
+    module_procs: HashMap<String, Vec<String>>,
+    global_procs: HashMap<String, Vec<String>>,
+    owner: HashMap<String, String>,
+}
+
+impl Callees {
+    fn new(recs: &[Rec], edges: &[Edge], module_id: &str) -> Callees {
+        let mut c = Callees {
+            bases: HashMap::new(),
+            class_procs: HashMap::new(),
+            module_procs: HashMap::new(),
+            global_procs: HashMap::new(),
+            owner: HashMap::new(),
+        };
+        for e in edges.iter().filter(|e| e.relation == Relation::INHERITS) {
+            c.bases
+                .entry(e.source.clone())
+                .or_default()
+                .push(e.target.clone());
+        }
+        for r in recs {
+            c.owner.insert(r.id.clone(), r.container.clone());
+            c.global_procs
+                .entry(r.name.clone())
+                .or_default()
+                .push(r.id.clone());
+            if r.container == module_id {
+                c.module_procs
+                    .entry(r.name.clone())
+                    .or_default()
+                    .push(r.id.clone());
+            } else {
+                c.class_procs
+                    .entry(r.container.clone())
+                    .or_default()
+                    .entry(r.name.clone())
+                    .or_default()
+                    .push(r.id.clone());
+            }
+        }
+        c
+    }
+
+    /// The one candidate, none when there are several.
+    fn one(c: Option<&Vec<String>>) -> Option<Option<String>> {
+        let c = c.filter(|c| !c.is_empty())?;
+        Some((c.len() == 1).then(|| c[0].clone()))
+    }
+
+    fn resolve(&self, caller: &str, name: &str) -> Option<String> {
+        if let Some(owner) = self.owner.get(caller) {
+            if let Some(r) = Self::one(self.class_procs.get(owner).and_then(|m| m.get(name))) {
+                return r;
+            }
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&String> = self
+                .bases
+                .get(owner)
+                .map_or_else(Default::default, |b| b.iter().collect());
+            while let Some(base) = queue.pop_front() {
+                if !seen.insert(base) {
+                    continue;
+                }
+                if let Some(r) = Self::one(self.class_procs.get(base).and_then(|m| m.get(name))) {
+                    return r;
+                }
+                if let Some(b) = self.bases.get(base) {
+                    queue.extend(b);
+                }
+            }
+        }
+        if let Some(r) = Self::one(self.module_procs.get(name)) {
+            return r;
+        }
+        let g = self.global_procs.get(name)?;
+        (g.len() == 1).then(|| g[0].clone())
+    }
+}
+
+/// `_extract_pascal_regex`.
+pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
+    let raw = go_text(src).replace("\r\n", "\n").replace('\r', "\n");
+    let src_file = file_of(rel);
+    let mut res = Result {
+        file: rel.to_string(),
+        ..Result::default()
+    };
+    let seen: RefCell<HashSet<String>> = RefCell::default();
+    let mut seen_edges: HashSet<(String, String, Relation)> = HashSet::new();
+    let add_node = |res: &mut Result, id: &str, label: &str, n: i64| {
+        if seen.borrow_mut().insert(id.to_string()) {
+            res.nodes.push(Node {
+                id: id.to_string(),
+                label: label.to_string(),
+                file_type: "code".to_string(),
+                source_file: rel.to_string(),
+                source_location: line(n).to_string(),
+                ..Node::default()
+            });
+        }
+    };
+    let mut add_edge = |res: &mut Result, from: &str, to: &str, r: Relation, n: i64| {
+        if seen_edges.insert((from.to_string(), to.to_string(), r)) {
+            res.edges.push(Edge {
+                source: from.to_string(),
+                target: to.to_string(),
+                relation: r,
+                confidence: Confidence::EXTRACTED,
+                source_file: src_file,
+                source_location: line(n),
+                ..Edge::default()
+            });
+        }
+    };
+
+    let file_id = make_id(&[rel]);
+    add_node(&mut res, &file_id, &gostd::filepath::base(rel), 1);
+    let stripped = strip_comments(&raw);
+    let lineno = |off: usize| {
+        stripped.as_bytes()[..off]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as i64
+            + 1
+    };
+
+    let mut module_id = file_id.clone();
+    if let Some(m) = MODULE.find_submatch_index(stripped.as_bytes()) {
+        let name = grp(&stripped, &m, 2);
+        let n = lineno(m[0].unwrap().0);
+        module_id = make_id(&[rel, name]);
+        add_node(&mut res, &module_id, name, n);
+        add_edge(&mut res, &file_id, &module_id, Relation::CONTAINS, n);
+    }
+
+    let (iface, iface_off, imp, imp_off) = split_sections(&stripped);
+
+    for (text, off) in [(iface, iface_off), (imp, imp_off)] {
+        for m in USES.find_all_submatch_index(text.as_bytes(), -1) {
+            let n = lineno(off + m[0].unwrap().0);
+            for unit in split_uses(grp(text, &m, 1)) {
+                res.pas.push(format!("u\t{module_id}\t{n}\t{unit}"));
+            }
+        }
+    }
+
+    // Types, from the interface section (the whole file when it has none).
+    let (search, search_off) = if iface.is_empty() {
+        (stripped.as_str(), 0)
+    } else {
+        (iface, iface_off)
+    };
+    let mut pos = 0;
+    while pos < search.len() {
+        let Some(m) = TYPE_HEADER.find_submatch_index(&search.as_bytes()[pos..]) else {
+            break;
+        };
+        let at = |g: usize| grp(&search[pos..], &m, g);
+        let (hs, he) = (pos + m[0].unwrap().0, pos + m[0].unwrap().1);
+        let type_name = at(1);
+        let n = lineno(search_off + hs);
+        let cls_id = make_id(&[rel, type_name]);
+        add_node(&mut res, &cls_id, type_name, n);
+        add_edge(&mut res, &module_id, &cls_id, Relation::CONTAINS, n);
+        for base in split_bases(at(3)) {
+            let same = make_id(&[rel, &base]);
+            if seen.borrow().contains(&same) {
+                add_edge(&mut res, &cls_id, &same, Relation::INHERITS, n);
+            } else {
+                res.pas.push(format!("b\t{cls_id}\t{n}\t{base}"));
+            }
+        }
+        let end = END_SEMI
+            .find_string_index(&search[he..])
+            .map(|(s, e)| (he + s, he + e));
+        let body = end.map_or("", |(s, _)| &search[he..s]);
+        for m in METHOD_DECL.find_all_submatch_index(body.as_bytes(), -1) {
+            let name = grp(body, &m, 1);
+            let mline = lineno(search_off + he + m[0].unwrap().0);
+            let method_id = make_id(&[&cls_id, name]);
+            add_node(&mut res, &method_id, &format!("{name}()"), mline);
+            add_edge(&mut res, &cls_id, &method_id, Relation::METHOD, mline);
+        }
+        pos = end.map_or(search.len(), |(_, e)| e);
+    }
+
+    // Implementation headers.
+    let mut recs: Vec<Rec> = Vec::new();
+    for m in IMPL_HEADER.find_all_submatch_index(imp.as_bytes(), -1) {
+        let (s, e) = m[0].unwrap();
+        let qual = grp(imp, &m, 1);
+        let n = lineno(imp_off + s);
+        let (container, rel_kind, label, name) = match qual.split_once('.') {
+            Some((cls, method)) => {
+                let cls_id = make_id(&[rel, cls]);
+                let known = seen.borrow().contains(&cls_id);
+                (
+                    if known { cls_id } else { module_id.clone() },
+                    if known {
+                        Relation::METHOD
+                    } else {
+                        Relation::CONTAINS
+                    },
+                    format!("{method}()"),
+                    lower(method),
+                )
+            }
+            None => (
+                module_id.clone(),
+                Relation::CONTAINS,
+                format!("{qual}()"),
+                lower(qual),
+            ),
+        };
+        let id = make_id(&[rel, qual]);
+        add_node(&mut res, &id, &label, n);
+        add_edge(&mut res, &container, &id, rel_kind, n);
+        let (bs, be) = find_body(imp, e);
+        recs.push(Rec {
+            id,
+            line: n,
+            body: if bs > 0 {
+                imp[bs..be].to_string()
+            } else {
+                String::new()
+            },
+            container,
+            name,
+        });
+    }
+
+    // Calls inside the file; a name it cannot place goes to `pascal_resolve` (`raw_calls`).
+    let callees = Callees::new(&recs, &res.edges, &module_id);
+    let mut seen_calls: HashSet<(String, String)> = HashSet::new();
+    for r in &recs {
+        for m in CALL.find_all_submatch_index(r.body.as_bytes(), -1) {
+            let s = m[0].unwrap().0;
+            let name = grp(&r.body, &m, 1);
+            let name = lower(name.rsplit('.').next().unwrap_or(name));
+            if KEYWORDS.contains(&name.as_str()) {
+                continue;
+            }
+            let n = r.line
+                + r.body.as_bytes()[..s]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count() as i64;
+            match callees.resolve(&r.id, &name) {
+                Some(t) if t == r.id => {}
+                Some(t) => {
+                    if seen_calls.insert((r.id.clone(), t.clone())) {
+                        add_edge(&mut res, &r.id, &t, Relation::CALLS, n);
+                    }
+                }
+                None => res.pas.push(format!("c\t{}\t{n}\t{name}", r.id)),
+            }
+        }
+    }
+    res
+}

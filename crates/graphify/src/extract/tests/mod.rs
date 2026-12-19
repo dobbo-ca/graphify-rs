@@ -47,6 +47,7 @@ mod local_imports;
 mod lombok_getter;
 mod nested_owner;
 mod nodeid;
+mod pascal;
 mod python_bare_samefile;
 mod python_builtins_aliases;
 mod python_import_guided;
