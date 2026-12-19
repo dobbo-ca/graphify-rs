@@ -745,24 +745,20 @@ struct Ex<'a> {
 impl Ex<'_> {
     /// Go `rustTypeRefs`: a reference from `id` to the types `t` names and to its generic
     /// arguments. `rel` applies to the outermost name only: a supertrait is inherited, what it
-    /// takes as arguments is referenced. A primitive, a prelude name, a type parameter and an
-    /// associated type name no type.
+    /// takes as arguments is referenced. A primitive, a prelude name and a type parameter
+    /// name no type.
     fn rust_type_refs(&mut self, id: &str, t: Option<Node<'_>>, rel: &str) {
         let Some(t) = t else { return };
         let src = self.src;
         match t.kind() {
             "primitive_type" => {}
             "type_identifier" => self.rust_ref(id, &node_text(t, src), rel, line(t), true),
+            // D-201: the last segment of any path names a type, `Self::Output`, `T::Item`,
+            // `<T as Tr>::X` and `::c_char` included (upstream `_rust_collect_type_refs`).
             "scoped_type_identifier" => {
-                if let Some(p) = t.child_by_field_name("path")
-                    && p.kind() != "bracketed_type"
-                {
-                    let text = node_text(p, src);
-                    let first = text.split_once("::").map_or(&*text, |(f, _)| f);
-                    if first != "Self" && !self.tparams.contains(first) {
-                        self.rust_ref(id, &field_text(t, "name", src), rel, line(t), false);
-                    }
-                }
+                let text = node_text(t, src);
+                let last = text.rsplit("::").next().unwrap_or_default();
+                self.rust_ref(id, last, rel, line(t), false);
             }
             // `for<'a> Tr<&'a X>`: the bound is the trait, so the outer relation stays.
             "higher_ranked_trait_bound" => {

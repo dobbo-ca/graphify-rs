@@ -195,6 +195,11 @@ fn lua_call(
         }
         return;
     }
+    // D-202: upstream draws a `calls` edge only from a function body (`engine.py:13800`), so a call
+    // at file level (`main()` below its definition) makes none.
+    if caller_id == b.file_id {
+        return;
+    }
     if name.kind() == "dot_index_expression" {
         callee = node_text(name, src).into_owned();
         b.call(caller_id, &callee, line(c));

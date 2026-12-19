@@ -13,6 +13,7 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
+use super::lua::child_by_kind;
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `extractZig`: `None` when the parse budget stops the parse (see `builder`).
@@ -63,7 +64,10 @@ fn zig_var_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     };
     match val.kind() {
         "struct_declaration" | "enum_declaration" | "union_declaration" | "opaque_declaration" => {
-            zig_type(b, &name, val, src)
+            // D-202: a type found past an `ERROR` has methods labelled `.name()` as upstream
+            // writes them (no `labels differ`).
+            let past_err = child_by_kind(n, "ERROR").is_some();
+            zig_type(b, &name, val, past_err, src)
         }
         "error_set_declaration" => {
             // Upstream `zig.py:173-199`: the type plus a `case_of` member per identifier.
@@ -91,7 +95,7 @@ fn zig_var_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 
 /// Go `zigType`: records a container type definition and each method (a function_declaration
 /// directly inside the container body) scoped under it.
-fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
+fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, past_err: bool, src: &[u8]) {
     let type_id = b.id(&[name]);
     b.def(&type_id, name, name, line(container));
 
@@ -123,7 +127,8 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, src: &[u8]) {
             continue;
         }
         let mid = b.id(&[name, &mname]);
-        b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        let owner = if past_err { "" } else { name };
+        b.add_node(&mid, &format!("{owner}.{mname}()"), line(m));
         b.res.edges.push(Edge {
             source: type_id.clone(),
             target: mid.clone(),
@@ -221,7 +226,9 @@ fn zig_var_value(n: Node<'_>) -> Option<Node<'_>> {
                 }
                 return Some(c);
             }
-            "byte_alignment" | "address_space" | "link_section" | "string" => continue,
+            // D-202: upstream scans every child for the value (`zig.py:145-152`), so an `ERROR`
+            // between the name and the value (`const Err\0r = error{ Foo };`) is no value.
+            "byte_alignment" | "address_space" | "link_section" | "string" | "ERROR" => continue,
             _ => {}
         }
         return Some(c);

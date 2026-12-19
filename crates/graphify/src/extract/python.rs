@@ -33,6 +33,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_singletons: py_singletons(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
+            in_err: false,
         };
 
         for i in 0..root.child_count() {
@@ -109,6 +110,8 @@ struct Py<'t> {
     py_fields: HashMap<u32, HashMap<String, String>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
     js_linked: HashSet<(String, String)>,
+    /// D-202: inside an `ERROR` node.
+    in_err: bool,
 }
 
 impl<'t> Py<'t> {
@@ -134,6 +137,17 @@ impl<'t> Py<'t> {
             },
             "function_definition" => self.py_func(n, None, src),
             "class_definition" => self.py_class(n, None, src),
+            // D-202: upstream's generic walk goes into an `ERROR` node (`engine.py:12596`). A class
+            // found there has methods labelled `.name()` as upstream writes them (no `labels differ`).
+            "ERROR" => {
+                let was = std::mem::replace(&mut self.in_err, true);
+                for i in 0..n.child_count() {
+                    if let Some(c) = n.child(i) {
+                        self.py_statement(c, src);
+                    }
+                }
+                self.in_err = was;
+            }
             "type_alias_statement" => {
                 let name = field_text(n, "left", src);
                 let name = trim_space(name.split('[').next().unwrap_or(""));
@@ -338,7 +352,9 @@ impl<'t> Py<'t> {
                 continue;
             }
             let mid = self.b.child_id(&class_id, &mname);
-            self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+            let owner = if self.in_err { "" } else { &name };
+            self.b
+                .add_node(&mid, &format!("{owner}.{mname}()"), line(m));
             self.b.res.edges.push(Edge {
                 source: class_id.clone(),
                 target: mid.clone(),

@@ -1485,6 +1485,8 @@ pub fn resolve_parts(
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
+    // D-201: a Java type an explicit import names that no file of the corpus holds.
+    super::java_fqn::rewire(results, &mut nodes, &mut edges);
     // D-193: the `uses` units, base classes and inherited calls of Pascal files, and form handlers.
     let (pas_nodes, pas_edges) =
         super::pascal_resolve::resolve_pascal(results, files, &nodes, &edges);
@@ -1553,6 +1555,13 @@ fn import_edges<'r>(
             let ext = to_lower(path::ext(&r.file));
             is_c_source(&ext) || is_c_header(&ext)
         };
+        // D-201: the specifiers a file's rescued `import()` calls name.
+        let rescued: HashSet<&str> = r
+            .imps
+            .iter()
+            .filter(|o| o.dynamic == DYN_IMPORT)
+            .map(|o| o.spec.as_str())
+            .collect();
         for (im, targets) in r.imps.iter().zip(tg) {
             let next = src_num.len() as u32;
             let src = *src_num.entry(&im.file_id).or_insert(next);
@@ -1574,7 +1583,17 @@ fn import_edges<'r>(
                     let bare_dyn = relation == Relation::DYNAMIC_IMPORT
                         && plain_js(&im.file)
                         && !im.spec.starts_with('.');
-                    let dep = if bare_dyn {
+                    // D-201: a rescued `import('./x')` of a file the corpus lacks is a code node
+                    // labelled by the specifier at the path it names (`extract.py:2902`); the
+                    // deferred edge of a function that makes the same call ends on it.
+                    let dyn_file = (plain_js(&im.file)
+                        && im.spec.starts_with('.')
+                        && (relation == Relation::DYNAMIC_IMPORT
+                            || rescued.contains(im.spec.as_str())))
+                    .then(|| path::clean(&path::join(&[&path::dir(&im.file), &im.spec])));
+                    let dep = if let Some(sf) = &dyn_file {
+                        make_id(&[sf])
+                    } else if bare_dyn {
                         make_id(&[&js_pkg_root(&im.spec)])
                     } else if plain_js(&im.file) {
                         js_ref_id(&im.spec).unwrap_or_default()
@@ -1590,7 +1609,13 @@ fn import_edges<'r>(
                         } else {
                             &im.spec
                         };
-                        imp_nodes.push(dep_node(label, &dep));
+                        let mut node = dep_node(label, &dep);
+                        if let Some(sf) = dyn_file {
+                            node.label.clone_from(&im.spec);
+                            node.file_type = "code".to_string();
+                            node.source_file = sf;
+                        }
+                        imp_nodes.push(node);
                     }
                     tgts.push(dep);
                 }
@@ -4379,14 +4404,17 @@ pub(crate) fn alnum(label: &str) -> String {
 
 /// Go `cSource`: the extensions of C and C++ source files.
 fn is_c_source(ext: &str) -> bool {
-    matches!(ext, ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm")
+    matches!(
+        ext,
+        ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm" | ".cu" | ".metal"
+    )
 }
 
 /// Go `cHeader`: the extensions of C and C++ headers.
 fn is_c_header(ext: &str) -> bool {
     matches!(
         ext,
-        ".h" | ".hh" | ".hpp" | ".hxx" | ".inl" | ".ipp" | ".tcc"
+        ".h" | ".hh" | ".hpp" | ".hxx" | ".inl" | ".ipp" | ".tcc" | ".cuh"
     )
 }
 

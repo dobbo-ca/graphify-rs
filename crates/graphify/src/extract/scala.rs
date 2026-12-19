@@ -98,6 +98,13 @@ impl Builder {
                     self.scala_type(n, local, src)
                 }
                 "import_declaration" => self.scala_import(n, src),
+                // D-201: a file-scope `val`, `var` or `type` references the types it names
+                // from the file (`extractors/engine.py:11374`).
+                "val_definition" | "var_definition" | "type_definition" => {
+                    let id = self.file_id.clone();
+                    let skip = scala_type_params(n, &HashSet::new(), src);
+                    self.scala_type_refs(&id, n.child_by_field_name("type"), &skip, src);
+                }
                 "package_clause" => {
                     // Braced `package foo { ... }` nests definitions in a template body.
                     if let Some(body) = n.child_by_field_name("body") {

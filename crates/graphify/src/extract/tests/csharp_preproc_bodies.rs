@@ -24,12 +24,9 @@ fn test_cs_property_indexer_operator_bodies() {
          \x20   public int M() => Helper.Work();\n  }}\n}}\n"
     );
     let e = cs_call_edges(&[("A.cs", src.as_str())]);
-    assert!(has(&e, "Props.P[A.cs]", "Helper.Work()[A.cs]"), "{e:?}");
-    assert!(has(&e, "Props.Q[A.cs]", "Helper.Other()[A.cs]"), "{e:?}");
-    assert!(
-        has(&e, "Props.this[][A.cs]", "Helper.Work()[A.cs]"),
-        "{e:?}"
-    );
+    assert!(has(&e, "P[A.cs]", "Helper.Work()[A.cs]"), "{e:?}");
+    assert!(has(&e, "Q[A.cs]", "Helper.Other()[A.cs]"), "{e:?}");
+    assert!(has(&e, "this[][A.cs]", "Helper.Work()[A.cs]"), "{e:?}");
     assert!(
         has(&e, "Props.operator +()[A.cs]", "Helper.Work()[A.cs]"),
         "{e:?}"

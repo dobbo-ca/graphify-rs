@@ -23,6 +23,7 @@ mod golang;
 mod groovy;
 mod idsalt;
 mod java;
+mod java_fqn;
 mod javascript;
 mod jsmodules;
 mod jsnew;

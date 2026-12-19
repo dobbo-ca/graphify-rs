@@ -687,8 +687,8 @@ fn test_csharp_enum_member_cannot_steal_external_parameter_type() {
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_csharp_property_cannot_steal_external_parameter_type() {
-    // Upstream also finds the property node `Node.Type` and asserts the reference does not end
-    // on it; Go has no property nodes, so only the stub is asserted.
+    // Upstream asserts the reference does not end on the property node `Type` (D-203: a property
+    // is labelled by its bare name).
     let ext = run(&[
         (
             "Node.cs",
@@ -719,7 +719,11 @@ fn test_csharp_property_cannot_steal_external_parameter_type() {
             .any(|n| n.label == "Type" && n.source_file.is_empty()),
         "Type parameter must remain on an external stub"
     );
-    assert!(defs(&ext, "Type").is_empty());
+    assert!(
+        describe_refs
+            .iter()
+            .all(|n| n.label != "Type" || n.source_file.is_empty())
+    );
 }
 
 // pins Go v0.12.0; upstream 0.9.107 differs -> P3

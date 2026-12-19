@@ -629,7 +629,13 @@ impl Cpp {
         if !scope.is_empty() {
             let scope_name = scope.clone();
             let mid = self.b.id(&[&scope, &name]);
-            self.b.add_node(&mid, &format!("{scope}.{name}()"), line(n));
+            // D-203: upstream labels the out-of-line definition of a constructor or destructor
+            // `Scope::name()` (the class body makes no method of them). An ordinary method
+            // keeps `Scope.name()` (D-180).
+            let ctor = name.starts_with('~') || scope.rsplit("::").next() == Some(&name);
+            let sep = if ctor { "::" } else { "." };
+            self.b
+                .add_node(&mid, &format!("{scope}{sep}{name}()"), line(n));
             // The full qualifier (`net::io` for `net::io::f`): the function lies there if it is a
             // namespace.
             self.qual = cpp_scope_chain(n.child_by_field_name("declarator"), src);
@@ -714,7 +720,7 @@ impl Cpp {
         match t.kind() {
             "type_identifier" => {
                 let name = node_text(t, src);
-                if !self.t_params.contains(&*name) {
+                if !self.t_params.contains(&*name) && !self.dialect_qualifier(&name) {
                     if std {
                         self.b.ref_q(id, &name, "references", "std", loc);
                     } else {
@@ -732,6 +738,45 @@ impl Cpp {
                 self.cpp_template_args(id, t, src, loc);
             }
             _ => {}
+        }
+    }
+
+    /// D-203, upstream `_CPP_DIALECT_TYPE_QUALIFIERS` (`engine.py:2973`): in a Metal or CUDA file
+    /// the grammar reads a leading `kernel` / `__global__` as the declaration's type, and no
+    /// reference is made to it. Keyed by extension: the words are plain identifiers in C++.
+    fn dialect_qualifier(&self, name: &str) -> bool {
+        const METAL: [&str; 10] = [
+            "kernel",
+            "vertex",
+            "fragment",
+            "device",
+            "constant",
+            "threadgroup",
+            "threadgroup_imageblock",
+            "thread",
+            "ray_data",
+            "object_data",
+        ];
+        const CUDA: [&str; 11] = [
+            "__global__",
+            "__device__",
+            "__host__",
+            "__shared__",
+            "__constant__",
+            "__managed__",
+            "__restrict__",
+            "__forceinline__",
+            "__noinline__",
+            "__grid_constant__",
+            "__launch_bounds__",
+        ];
+        match gostd::filepath::ext(&self.b.file)
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            ".metal" => METAL.contains(&name),
+            ".cu" | ".cuh" => CUDA.contains(&name),
+            _ => false,
         }
     }
 
@@ -1305,12 +1350,14 @@ impl Cpp {
             }
             let label = format!("{}.{}()", d.owner, d.name);
             let plain = self.b.plain_id(&[&d.key, &d.name]);
+            // D-203: an out-of-line constructor or destructor is labelled `Owner::name()`.
+            let scoped = format!("{}::{}()", d.owner, d.name);
             if self
                 .b
                 .res
                 .nodes
                 .iter()
-                .any(|n| n.id == plain && n.label == label)
+                .any(|n| n.id == plain && (n.label == label || n.label == scoped))
             {
                 continue;
             }
@@ -1543,6 +1590,15 @@ impl Cpp {
 
     /// Go `cppUsing`: records a `using` declaration's qualified path as an import.
     fn cpp_using(&mut self, n: Node<'_>, src: &[u8]) {
+        // D-203: upstream makes no import of a `using` in a CUDA or Metal file.
+        if matches!(
+            gostd::filepath::ext(&self.b.file)
+                .to_ascii_lowercase()
+                .as_str(),
+            ".metal" | ".cu" | ".cuh"
+        ) {
+            return;
+        }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             if c.kind() == "identifier" || c.kind() == "qualified_identifier" {

@@ -38,34 +38,31 @@ edges per relation (only in upstream / only in rs):
   invokes: 2 / 0
   method: 3 / 0
   references: 85 / 95
-== gositter: upstream 5858 nodes 11100 edges, rs 15906 nodes 21531 edges
-nodes only in upstream: 170, only in rs: 10218
-labels differ: 877
+== gositter: upstream 5858 nodes 11100 edges, rs 15944 nodes 21566 edges
+nodes only in upstream: 129, only in rs: 10215
+labels differ: 862
 edges per relation (only in upstream / only in rs):
-  calls: 139 / 256
-  case_of: 6 / 6
-  contains: 54 / 9616
+  calls: 139 / 231
+  case_of: 4 / 6
+  contains: 46 / 9616
   defines: 57 / 515
   depends_on: 0 / 64
-  dynamic_import: 2 / 2
   embeds: 2 / 0
-  implements: 3 / 1
-  imports: 45 / 70
-  imports_from: 23 / 294
+  imports: 35 / 68
+  imports_from: 19 / 293
   indirect_call: 9 / 0
-  inherits: 13 / 5
-  instantiates: 13 / 0
-  method: 85 / 6
+  inherits: 12 / 5
+  method: 76 / 6
   mixes_in: 5 / 0
   re_exports: 3 / 0
-  references: 111 / 167
+  references: 98 / 168
   references_constant: 0 / 1
   uses_config: 2 / 0
-== redis: upstream 14262 nodes 50128 edges, rs 15362 nodes 50794 edges
+== redis: upstream 14262 nodes 50128 edges, rs 15362 nodes 50782 edges
 nodes only in upstream: 2, only in rs: 1102
 labels differ: 54
 edges per relation (only in upstream / only in rs):
-  calls: 253 / 143
+  calls: 253 / 131
   contains: 8 / 746
   defines: 10 / 25
   imports: 736 / 772
@@ -73,28 +70,26 @@ edges per relation (only in upstream / only in rs):
   invokes: 1 / 0
   method: 14 / 0
   references: 47 / 49
-== upstream: upstream 1862 nodes 2368 edges, rs 1723 nodes 2147 edges
-nodes only in upstream: 157, only in rs: 18
-labels differ: 167
+== upstream: upstream 1862 nodes 2368 edges, rs 1747 nodes 2176 edges
+nodes only in upstream: 130, only in rs: 15
+labels differ: 165
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
-  calls: 17 / 7
+  calls: 14 / 7
   case_of: 4 / 0
-  contains: 52 / 27
-  defines: 26 / 8
+  contains: 40 / 27
+  defines: 20 / 8
   dispatches_to: 2 / 0
-  dynamic_import: 3 / 3
   embeds: 3 / 0
   extends: 0 / 1
   implements: 4 / 0
-  imports: 16 / 4
-  imports_from: 17 / 6
+  imports: 13 / 4
+  imports_from: 14 / 3
   indirect_call: 1 / 0
   inherits: 4 / 0
-  instantiates: 1 / 0
   listened_by: 3 / 0
   method: 45 / 0
-  references: 113 / 72
+  references: 109 / 72
   references_constant: 0 / 5
   uses: 37 / 0
   uses_config: 2 / 0

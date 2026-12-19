@@ -27,27 +27,36 @@ pub(super) fn register_kinds() {
 pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
-        for i in 0..root.child_count() {
-            let Some(n) = root.child(i) else { continue };
-            match n.kind() {
-                "function_declaration" => b.kt_func(n, src),
-                "class_declaration" | "object_declaration" => b.kt_type(n, src),
-                "type_alias" => b.kt_alias(n, src),
-                // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
-                "property_declaration" => {
-                    let file_id = b.file_id.clone();
-                    b.kt_calls_in(n, Some(n), &file_id, true, src);
-                }
-                "import" => b.kt_import(n, src),
-                "package_header" => b.res.go_pkg = super::java::jvm_package(n, src),
-                _ => {}
-            }
-        }
+        b.kt_top(root, false, src);
         b.res
     })
 }
 
 impl Builder {
+    /// The top-level declarations under `parent`. Upstream's generic walk also recurses into an
+    /// `ERROR` node (`engine.py:12596`), so a type that tree-sitter left in one (`actual interface
+    /// Sink`) is found too. D-202: the methods of such a type, and a companion `fun`, carry
+    /// upstream's own `.name()` label, so the node is a label match and no `labels differ`.
+    fn kt_top(&mut self, parent: Node<'_>, err: bool, src: &[u8]) {
+        for i in 0..parent.child_count() {
+            let Some(n) = parent.child(i) else { continue };
+            match n.kind() {
+                "function_declaration" => self.kt_func(n, src),
+                "class_declaration" | "object_declaration" => self.kt_type(n, err, src),
+                "type_alias" => self.kt_alias(n, src),
+                // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
+                "property_declaration" => {
+                    let file_id = self.file_id.clone();
+                    self.kt_calls_in(n, Some(n), &file_id, true, src);
+                }
+                "import" => self.kt_import(n, src),
+                "package_header" => self.res.go_pkg = super::java::jvm_package(n, src),
+                "ERROR" => self.kt_top(n, true, src),
+                _ => {}
+            }
+        }
+    }
+
     /// Go `ktFunc`.
     fn kt_func(&mut self, n: Node<'_>, src: &[u8]) {
         let name = field_text(n, "name", src);
@@ -62,7 +71,7 @@ impl Builder {
 
     /// Go `ktType` records a class/interface/enum/object and the methods declared in its body.
     /// Both `class_body` and `enum_class_body` hold `function_declaration` members directly.
-    fn kt_type(&mut self, n: Node<'_>, src: &[u8]) {
+    fn kt_type(&mut self, n: Node<'_>, err: bool, src: &[u8]) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
@@ -88,7 +97,9 @@ impl Builder {
             for j in 0..body.child_count() {
                 let Some(m) = body.child(j) else { continue };
                 match m.kind() {
-                    "function_declaration" => self.kt_member(&type_id, &name, m, &skip, src),
+                    "function_declaration" => {
+                        self.kt_member(&type_id, if err { "" } else { &name }, m, &skip, src);
+                    }
                     "property_declaration" => {
                         self.kt_property(&type_id, m, &skip, src);
                         self.kt_calls_in(m, Some(m), &type_id, bare, src);
@@ -100,7 +111,7 @@ impl Builder {
                     "type_alias" => self.kt_alias(m, src),
                     "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
                     "companion_object" => {
-                        // Its properties belong to the enclosing type.
+                        // Its members belong to the enclosing type.
                         for k in 0..m.named_child_count() {
                             let Some(cb) = m.named_child(k) else { continue };
                             if cb.kind() != "class_body" {
@@ -109,6 +120,10 @@ impl Builder {
                             for l in 0..cb.named_child_count() {
                                 let Some(p) = cb.named_child(l) else { continue };
                                 match p.kind() {
+                                    // D-198: a companion `fun` is a method of the enclosing type.
+                                    "function_declaration" => {
+                                        self.kt_companion_fun(&type_id, &name, p, &skip, src);
+                                    }
                                     "property_declaration" => {
                                         self.kt_property(&type_id, p, &skip, src);
                                         self.kt_calls_in(p, Some(p), &type_id, bare, src);
@@ -178,6 +193,31 @@ impl Builder {
         });
         self.kt_signature(&mid, m, skip, src);
         self.kt_calls(m, &mid, src);
+    }
+
+    /// D-202: a companion `fun` is a method of the enclosing type, but upstream draws no edge
+    /// from it to that type (`make(v): Box = Box(v)`), so those calls and refs are dropped.
+    fn kt_companion_fun(
+        &mut self,
+        type_id: &str,
+        type_name: &str,
+        m: Node<'_>,
+        skip: &HashSet<String>,
+        src: &[u8],
+    ) {
+        let (nc, nt) = (self.res.calls.len(), self.res.type_refs.len());
+        self.kt_member(type_id, "", m, skip, src);
+        let texts = &self.res.call_text;
+        let mut i = 0;
+        self.res.calls.retain(|c| {
+            i += 1;
+            i <= nc || texts[c.callee as usize] != type_name
+        });
+        let mut i = 0;
+        self.res.type_refs.retain(|t| {
+            i += 1;
+            i <= nt || t.name != type_name
+        });
     }
 
     /// Go `ktEnumEntry` records an enum entry as a `case_of` the enum type; an entry's anonymous

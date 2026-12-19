@@ -1000,6 +1000,9 @@ pub fn d(f: &dyn Fn(Early) -> Late, g: Box<dyn Tr<Item = Late>>, c: fn(M) -> N) 
             ["a.rs:d()", "references", "a.rs:Tr"],
             ["a.rs:d()", "references", ":M"],
             ["a.rs:d()", "references", ":N"],
+            // D-201: the last segment of `Self::Item` is a type name.
+            ["a.rs:f()", "references", ":Item"],
+            ["a.rs:S.g()", "references", ":Out"],
         ],
         &[
             ["a.rs:S", "references", "b.rs:helper()"],
@@ -1011,7 +1014,7 @@ pub fn d(f: &dyn Fn(Early) -> Late, g: Box<dyn Tr<Item = Late>>, c: fn(M) -> N) 
     check_no_stubs(
         &nodes,
         &[
-            "T", "U", "Item", "Out", "Debug", "Result", "Fn", "Box", "String", "Raw", "Foreign",
+            "T", "U", "Debug", "Result", "Fn", "Box", "String", "Raw", "Foreign",
         ],
     );
 }
@@ -1367,6 +1370,8 @@ enum En: string implements IMiss2 { case A = 'a'; }
             ["a.php:top()", "references", ":TopRet"],
             ["a.php:TrA", "references", "b.php:Late"],
             ["a.php:En", "implements", ":IMiss2"],
+            // D-201: `self` is a type name; `static` and `parent` are not.
+            ["a.php:User", "references", ":self"],
         ],
         &[
             ["a.php:User", "references", ":Attr1"],
@@ -1375,9 +1380,7 @@ enum En: string implements IMiss2 { case A = 'a'; }
     );
     check_no_stubs(
         &nodes,
-        &[
-            "self", "static", "parent", "array", "int", "void", "Attr1", "Attr2",
-        ],
+        &["static", "parent", "array", "int", "void", "Attr1", "Attr2"],
     );
 }
 

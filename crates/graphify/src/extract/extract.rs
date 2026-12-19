@@ -529,7 +529,9 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".rs" => super::rust::extract_rust(rel, src),
         ".h" if is_cpp_header(src) => super::cpp::extract_cpp(rel, src),
         ".h" | ".c" => super::c::extract_c(rel, src),
-        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" => super::cpp::extract_cpp(rel, src),
+        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" => {
+            super::cpp::extract_cpp(rel, src)
+        }
         ".java" => super::java::extract_java(rel, src),
         ".cbl" | ".cob" | ".cobol" | ".cpy" => super::cobol::extract_cobol(rel, src),
         ".groovy" | ".gradle" => super::groovy::extract_groovy(rel, src),
@@ -541,7 +543,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".jl" => super::julia::extract_julia(rel, src),
         ".v" | ".sv" | ".svh" | ".vh" => super::verilog::extract_verilog(rel, src),
         ".kt" | ".kts" => super::kotlin::extract_kotlin(rel, src),
-        ".lua" => super::lua::extract_lua(rel, src),
+        ".lua" | ".luau" => super::lua::extract_lua(rel, src),
         ".zig" => super::zig::extract_zig(rel, src),
         ".md" | ".mdx" | ".markdown" | ".skill" => {
             Some(super::markdown::extract_markdown(rel, src))
