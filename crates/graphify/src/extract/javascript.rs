@@ -985,14 +985,19 @@ impl Js {
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
         let mut scans: Vec<(Option<Node<'_>>, String)> = Vec::new();
-        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49).
+        // `abstract f() {}` parses as an ERROR holding the signatures (graphify-go-vi5.49). D-198:
+        // upstream's walk keeps the class for whatever an ERROR holds (`engine.py:12596`), so a
+        // method or signature recovered there is a member too.
         let mut members: Vec<Node<'_>> = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             if m.kind() == "ERROR" {
                 for j in 0..m.child_count() {
                     if let Some(c) = m.child(j)
-                        && c.kind() == "abstract_method_signature"
+                        && matches!(
+                            c.kind(),
+                            "abstract_method_signature" | "method_signature" | "method_definition"
+                        )
                     {
                         members.push(c);
                     }
@@ -2696,9 +2701,20 @@ fn js_func_value(n: Node<'_>) -> bool {
 }
 
 /// Go `jsConstValue`: whether jsConst takes the declarator `d`.
-/// graphify-rs-0gc.3: `const X = require('m')` binds an import, it is no const node.
+/// graphify-rs-0gc.3: `const X = require('./m')` binds an import, it is no const node. D-198:
+/// upstream (`engine.py:7523`, `_js_require_resolves_locally`) suppresses it only when the
+/// specifier resolves to a file; `require('pkg')` of an external package keeps its const node.
 fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool, src: &[u8]) -> bool {
-    if js_require_call(val, src) {
+    if js_require_call(val, src)
+        && val
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+            .is_some_and(|a| {
+                node_text(a, src)
+                    .trim_matches(['\'', '"', '`', ' '])
+                    .starts_with('.')
+            })
+    {
         return false;
     }
     if matches!(

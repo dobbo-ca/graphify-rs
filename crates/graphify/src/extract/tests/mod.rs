@@ -15,6 +15,7 @@ mod csharp_error_shapes;
 mod degenerate;
 mod dispatch;
 mod enum_members;
+mod error_walk;
 mod external_imports;
 mod extract;
 mod gaps;

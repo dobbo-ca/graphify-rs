@@ -50,7 +50,10 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         top.1 += 1;
         let Some(c) = p.child(i) else { continue };
         match c.kind() {
-            "function_definition" => php_func(b, cx, c, src),
+            // D-198: upstream's generic walk reaches what tree-sitter left in an `ERROR` node (a
+            // truncated or mutated file). A method there has no type, so it is a function.
+            "function_definition" | "method_declaration" => php_func(b, cx, c, src),
+            "ERROR" => stack.push((c, 0)),
             "class_declaration"
             | "interface_declaration"
             | "trait_declaration"

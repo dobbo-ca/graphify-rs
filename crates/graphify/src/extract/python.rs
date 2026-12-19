@@ -134,6 +134,14 @@ impl<'t> Py<'t> {
             },
             "function_definition" => self.py_func(n, None, src),
             "class_definition" => self.py_class(n, None, src),
+            // D-198: upstream's generic walk (`engine.py:12596`) goes into an `ERROR` node.
+            "ERROR" => {
+                for i in 0..n.child_count() {
+                    if let Some(c) = n.child(i) {
+                        self.py_statement(c, src);
+                    }
+                }
+            }
             "type_alias_statement" => {
                 let name = field_text(n, "left", src);
                 let name = trim_space(name.split('[').next().unwrap_or(""));
@@ -251,7 +259,12 @@ impl<'t> Py<'t> {
                 self.py_imports(n, src, type_only);
                 return;
             }
-            "function_definition" | "class_definition" | "decorated_definition" => return,
+            // D-198: upstream's generic walk reaches a def or class under a module-level `if`,
+            // `try`, `with`, `for`, `while` or `match`; it is the file's own.
+            "function_definition" | "class_definition" | "decorated_definition" => {
+                self.py_statement(n, src);
+                return;
+            }
             "if_statement" | "elif_clause" => {
                 let mut cond = n.child_by_field_name("condition");
                 if let Some(c) = cond.filter(|c| c.kind() == "attribute") {
