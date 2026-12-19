@@ -490,15 +490,13 @@ func F[U any](l *Local, u U, vs ...Inner) (n int, err error) { return }
             ["app/a.go:Gen.Get()", "references", "lib/t.go:Dup"],
             ["app/a.go:F()", "references", "app/a.go:Local"],
             ["app/a.go:F()", "references", "app/a.go:Inner"],
-            ["app/b.go:G()", "references", "app/a.go:Dup"],
+            // D-199: `Dup` is declared in two packages, so a sibling file's is no binding.
+            ["app/b.go:G()", "references", ":Dup"],
             ["app/b.go:G()", "references", "app/a.go:Local"],
         ],
         &[],
     );
-    check_no_stubs(
-        &nodes,
-        &["T", "U", "int", "error", "Dup", "Reader", "Context"],
-    );
+    check_no_stubs(&nodes, &["T", "U", "int", "error", "Reader", "Context"]);
 }
 
 // Upstream 0.9.88 on fixtures c1, c3, c6: a typedef name in a return or

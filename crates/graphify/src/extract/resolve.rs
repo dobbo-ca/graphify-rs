@@ -628,6 +628,17 @@ pub fn resolve_parts(
                 .map(|(i, n)| (n.id.as_str(), i))
                 .collect()
         };
+        // D-199: where a Go file's walk first meets a method on a type: from there the file has a
+        // node for the type (upstream `ensure_named_node` asks the nodes made so far).
+        let mut go_recv: HashMap<&str, usize> = HashMap::new();
+        if r.file.ends_with(".go") {
+            for d in r.defs.iter().filter(|d| !d.owner.is_empty()) {
+                if let Some(&at) = npos.get(d.id.as_str()) {
+                    let e = go_recv.entry(&d.owner).or_insert(at);
+                    *e = (*e).min(at);
+                }
+            }
+        }
         for t in &r.type_refs {
             let is_ref = t.relation == "references";
             let name = t.name.clone();
@@ -660,6 +671,7 @@ pub fn resolve_parts(
             };
             let mut tgt = String::new();
             let mut stub_only = false;
+            let mut go_ahead = false;
             let own = ids2(&local, &t.file, &name);
             // A function of this file already walked when the reference was.
             let own_fn = npos
@@ -733,7 +745,14 @@ pub fn resolve_parts(
                 stub_only = true;
             } else {
                 let c = cands(own, &name);
-                if c.len() == 1 {
+                // D-199: a Go type declared further down its own file is no node yet, so the
+                // reference is a stub unless the corpus holds one such type.
+                go_ahead = is_ref
+                    && t.file.ends_with(".go")
+                    && c.len() == 1
+                    && matches!((npos.get(c[0].as_str()), npos.get(t.from_id.as_str())),
+                        (Some(d), Some(f)) if d > f);
+                if c.len() == 1 && !go_ahead {
                     tgt = c[0].clone();
                 } else if !own_fn.is_empty() {
                     tgt.clone_from(&own_fn);
@@ -767,13 +786,6 @@ pub fn resolve_parts(
                         }
                     }
                 }
-            }
-            if tgt.is_empty() && !stub_only && is_ref && t.file.ends_with(".go") {
-                // A Go package is a directory: its own T comes first.
-                let dir = path::dir(&t.file);
-                tgt = unique(&cands(ids(&global, &name), &name), |id| {
-                    path::dir(text(&id_file, id)) == dir
-                });
             }
             // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
             // path starts in; a crate outside the corpus makes it a stub. A scan with no
@@ -852,12 +864,24 @@ pub fn resolve_parts(
                 };
             }
             if tgt.is_empty() && !js && !stub_only && !c_fam {
-                tgt = disambiguate(
-                    &cands(ids(&global, &name), &name),
-                    &t.file,
-                    &id_file,
-                    &imported,
-                );
+                let all = cands(ids(&global, &name), &name);
+                // D-199: a Go type name binds only to the one type of the corpus (upstream
+                // `_rewire_unique_stub_nodes`); a sibling file of the package is no tie-break,
+                // unless the file has a method on the type, which gives it a node of its own
+                // (upstream `ensure_named_node`): then the one of its directory is it.
+                tgt = if is_ref && t.file.ends_with(".go") {
+                    let dir = path::dir(&t.file);
+                    let from_at = npos.get(t.from_id.as_str());
+                    if all.len() > 1
+                        && matches!((go_recv.get(name.as_str()), from_at), (Some(m), Some(f)) if m <= f)
+                    {
+                        unique(&all, |id| path::dir(text(&id_file, id)) == dir)
+                    } else {
+                        unique(&all, |_| true)
+                    }
+                } else {
+                    disambiguate(&all, &t.file, &id_file, &imported)
+                };
             }
             let mut bound = false;
             if tgt.is_empty()
@@ -898,7 +922,10 @@ pub fn resolve_parts(
                 if node(&tgt).is_some() || type_owned {
                     // A C or C++ stub is a different node from it: it takes a salted id, and so
                     // does a Java one when a file-level function `size()` owns the id of `Size`.
-                    if !c_fam && !(ext == ".java" && !type_owned && node(&tgt) == Some(true)) {
+                    if !c_fam
+                        && !go_ahead
+                        && !(ext == ".java" && !type_owned && node(&tgt) == Some(true))
+                    {
                         continue;
                     }
                     tgt = salt_id(&tgt, &t.file);
@@ -1756,7 +1783,9 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
         ".rs" => Relation::IMPORTS_FROM,
         _ => Relation::IMPORTS,
     };
-    if !im.up.is_empty() && matches!(ext.as_str(), ".rs" | ".cs" | ".lua") {
+    // A bare Bash `source lib.sh` (`bash.py:786-798`) carries its spec; the script may have no
+    // extension (a shebang).
+    if !im.up.is_empty() && matches!(ext.as_str(), ".rs" | ".cs" | ".lua" | ".sh" | ".bash" | "") {
         return Some(named(relation));
     }
     Some(match ext.as_str() {

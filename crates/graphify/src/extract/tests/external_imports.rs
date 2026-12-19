@@ -98,6 +98,26 @@ fn test_zig_import_is_the_file_name_stem() {
 }
 
 #[test]
+fn test_zig_import_in_a_comptime_or_test_block() {
+    // D-199: upstream's walk recurses into `comptime` and `test` blocks (zig.py:86-155).
+    check(
+        "a.zig",
+        "comptime {\n    _ = @import(\"lsp/code_actions.zig\");\n}\ntest \"x\" {\n    _ = @import(\"t.zig\");\n}\n",
+        &["a_zig imports_from code_actions", "a_zig imports_from t"],
+    );
+}
+
+#[test]
+fn test_bash_bare_source_is_imports_of_its_id() {
+    // D-199: bash.py:786-798, a bare name that binds no file, also in a script with no extension.
+    check(
+        "run",
+        "#!/bin/bash\nsource \"config.sh\"\n",
+        &["run imports config_sh"],
+    );
+}
+
+#[test]
 fn test_lua_require_is_its_dotted_name() {
     // upstream extract.py:1876-1891, resolution.py:1035-1063
     check(

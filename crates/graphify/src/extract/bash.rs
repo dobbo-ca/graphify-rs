@@ -193,6 +193,13 @@ fn bash_command(
         // D-107: a spec that leaves the scan root is dropped, not bound.
         if !spec.is_empty() && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
+            // `bash.py:786-798`: a bare name that binds no file is `imports` of its id.
+            if !spec.starts_with(['.', '/'])
+                && !spec.contains('$')
+                && let Some(im) = b.res.imps.last_mut()
+            {
+                im.up = vec![spec];
+            }
         }
         return;
     }
