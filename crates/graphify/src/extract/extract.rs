@@ -541,7 +541,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".jl" => super::julia::extract_julia(rel, src),
         ".v" | ".sv" | ".svh" | ".vh" => super::verilog::extract_verilog(rel, src),
         ".kt" | ".kts" => super::kotlin::extract_kotlin(rel, src),
-        ".lua" => super::lua::extract_lua(rel, src),
+        ".lua" | ".luau" => super::lua::extract_lua(rel, src),
         ".zig" => super::zig::extract_zig(rel, src),
         ".md" | ".mdx" | ".markdown" | ".skill" => {
             Some(super::markdown::extract_markdown(rel, src))

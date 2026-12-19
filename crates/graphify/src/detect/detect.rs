@@ -196,6 +196,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".kt",
     ".kts",
     ".lua",
+    ".luau",
     ".zig",
     ".md",
     ".mdx",
