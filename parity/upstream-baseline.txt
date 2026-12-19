@@ -1,51 +1,51 @@
-== curl: upstream 16052 nodes 33842 edges, rs 17004 nodes 34442 edges
-nodes only in upstream: 45, only in rs: 997
+== curl: upstream 16052 nodes 33842 edges, rs 17041 nodes 34475 edges
+nodes only in upstream: 2, only in rs: 991
 labels differ: 595
 edges per relation (only in upstream / only in rs):
-  calls: 120 / 294
-  contains: 53 / 690
+  calls: 117 / 290
+  contains: 19 / 688
   defines: 21 / 0
   imports: 1388 / 1476
   imports_from: 3 / 11
   indirect_call: 9 / 0
   method: 1 / 0
   re_exports: 8 / 0
-  references: 405 / 155
+  references: 353 / 105
   uses: 18 / 0
-== ggo-testdata: upstream 132 nodes 138 edges, rs 151 nodes 157 edges
-nodes only in upstream: 5, only in rs: 24
-labels differ: 16
+== ggo-testdata: upstream 132 nodes 138 edges, rs 151 nodes 156 edges
+nodes only in upstream: 1, only in rs: 20
+labels differ: 15
 edges per relation (only in upstream / only in rs):
-  calls: 10 / 4
-  contains: 4 / 25
-  defines: 7 / 2
+  calls: 10 / 3
+  contains: 0 / 20
+  defines: 6 / 2
   depends_on: 0 / 1
   imports: 1 / 4
   method: 1 / 0
-  references: 2 / 8
-== ggo: upstream 2657 nodes 9642 edges, rs 3643 nodes 10719 edges
-nodes only in upstream: 5, only in rs: 991
-labels differ: 362
+  references: 0 / 6
+== ggo: upstream 2657 nodes 9642 edges, rs 3643 nodes 10718 edges
+nodes only in upstream: 1, only in rs: 987
+labels differ: 361
 edges per relation (only in upstream / only in rs):
-  calls: 24 / 239
+  calls: 24 / 238
   case_of: 0 / 21
-  contains: 4 / 298
-  defines: 7 / 519
+  contains: 0 / 293
+  defines: 6 / 519
   depends_on: 0 / 31
   embeds: 3 / 0
   imports: 1 / 4
   indirect_call: 1 / 0
   invokes: 2 / 0
   method: 3 / 0
-  references: 87 / 97
-== gositter: upstream 5858 nodes 11100 edges, rs 15845 nodes 21470 edges
-nodes only in upstream: 236, only in rs: 10223
-labels differ: 880
+  references: 85 / 95
+== gositter: upstream 5858 nodes 11100 edges, rs 15906 nodes 21531 edges
+nodes only in upstream: 170, only in rs: 10218
+labels differ: 877
 edges per relation (only in upstream / only in rs):
   calls: 139 / 256
   case_of: 6 / 6
-  contains: 93 / 9624
-  defines: 69 / 515
+  contains: 54 / 9616
+  defines: 57 / 515
   depends_on: 0 / 64
   dynamic_import: 2 / 2
   embeds: 2 / 0
@@ -53,48 +53,48 @@ edges per relation (only in upstream / only in rs):
   imports: 45 / 70
   imports_from: 23 / 294
   indirect_call: 9 / 0
-  inherits: 20 / 6
+  inherits: 13 / 5
   instantiates: 13 / 0
-  method: 100 / 14
+  method: 85 / 6
   mixes_in: 5 / 0
   re_exports: 3 / 0
-  references: 116 / 167
+  references: 111 / 167
   references_constant: 0 / 1
   uses_config: 2 / 0
-== redis: upstream 14262 nodes 50128 edges, rs 15370 nodes 50766 edges
-nodes only in upstream: 19, only in rs: 1127
-labels differ: 58
+== redis: upstream 14262 nodes 50128 edges, rs 15362 nodes 50794 edges
+nodes only in upstream: 2, only in rs: 1102
+labels differ: 54
 edges per relation (only in upstream / only in rs):
-  calls: 263 / 143
-  contains: 21 / 746
-  defines: 11 / 25
+  calls: 253 / 143
+  contains: 8 / 746
+  defines: 10 / 25
   imports: 736 / 772
   imports_from: 1 / 1
   invokes: 1 / 0
   method: 14 / 0
-  references: 239 / 237
-== upstream: upstream 1862 nodes 2368 edges, rs 1717 nodes 2132 edges
-nodes only in upstream: 163, only in rs: 18
-labels differ: 170
+  references: 47 / 49
+== upstream: upstream 1862 nodes 2368 edges, rs 1723 nodes 2147 edges
+nodes only in upstream: 157, only in rs: 18
+labels differ: 167
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
   calls: 17 / 7
   case_of: 4 / 0
-  contains: 57 / 32
-  defines: 32 / 8
+  contains: 52 / 27
+  defines: 26 / 8
   dispatches_to: 2 / 0
   dynamic_import: 3 / 3
   embeds: 3 / 0
   extends: 0 / 1
-  implements: 5 / 0
+  implements: 4 / 0
   imports: 16 / 4
   imports_from: 17 / 6
   indirect_call: 1 / 0
-  inherits: 5 / 0
+  inherits: 4 / 0
   instantiates: 1 / 0
   listened_by: 3 / 0
   method: 45 / 0
-  references: 120 / 72
+  references: 113 / 72
   references_constant: 0 / 5
   uses: 37 / 0
   uses_config: 2 / 0
