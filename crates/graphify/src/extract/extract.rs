@@ -492,6 +492,7 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
 pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     // D-193: a `.dfm` that starts `FF 0A` is a binary resource stream, which is not UTF-8.
     let binary_dfm = src.starts_with(&[0xff, 0x0a]);
+    let raw = src;
     let src = to_utf8(src);
     let src: &[u8] = &src;
     if super::mcpconfig::is_mcp_config_path(rel) {
@@ -551,12 +552,13 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".xaml" => super::xaml::extract_xaml(rel, src).or_else(|| Some(Result::default())),
         ".razor" | ".cshtml" => Some(super::razor::extract_razor(rel, src)),
         ".cls" | ".trigger" => Some(super::apex::extract_apex(rel, src)),
-        // D-193: upstream's regex Pascal path, and the form files that go with it.
+        // D-193: upstream's regex Pascal path, and the form files that go with it. They read
+        // the file's own bytes: `source_text` is upstream's cp1252 fallback, a form replaces.
         ".pas" | ".pp" | ".dpr" | ".dpk" | ".lpr" | ".inc" => {
-            Some(super::pascal::extract_pascal(rel, src))
+            Some(super::pascal::extract_pascal(rel, raw))
         }
-        ".dfm" => Some(super::pascal_forms::extract_form(rel, src, binary_dfm)),
-        ".lfm" => Some(super::pascal_forms::extract_form(rel, src, false)),
+        ".dfm" => Some(super::pascal_forms::extract_form(rel, raw, binary_dfm)),
+        ".lfm" => Some(super::pascal_forms::extract_form(rel, raw, false)),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
         _ => Some(Result::default()),

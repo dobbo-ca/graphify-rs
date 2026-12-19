@@ -16,45 +16,45 @@ use gostd::regexp::Regexp;
 use gostd::strings::{to_lower as lower, trim_space};
 
 use super::builder::go_text;
-use super::extract::Result;
+use super::extract::{Result, to_utf8};
+use super::pascal_forms::py_regex;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
 /// `_PAS_TOKEN_RE`: a string, a `{}` or `(* *)` comment, a `//` comment.
 static TOKEN: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"));
+    LazyLock::new(|| py_regex(r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"));
 static MODULE: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
-static USES: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?is)\buses\b\s*([^;]+);"));
+    LazyLock::new(|| py_regex(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
+static USES: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
 static TYPE_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(
+    py_regex(
         r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s*\(\s*([^)]*)\s*\))?",
     )
 });
-static END_SEMI: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\bend\s*;"));
+static END_SEMI: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bend\s*;"));
 static METHOD_DECL: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(
+    py_regex(
         r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
 static IMPL_HEADER: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(
+    py_regex(
         r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>]+>)?(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
 static BEGIN_END: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(begin|end|case|try|asm|record)\b"));
+    LazyLock::new(|| py_regex(r"(?i)\b(begin|end|case|try|asm|record)\b"));
 static CALL: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*[(;]"));
-static BEGIN: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\bbegin\b"));
-static INTERFACE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\binterface\b"));
-static IMPLEMENTATION: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)\bimplementation\b"));
+    LazyLock::new(|| py_regex(r"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*[(;]"));
+static BEGIN: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bbegin\b"));
+static INTERFACE: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\binterface\b"));
+static IMPLEMENTATION: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\bimplementation\b"));
 static INIT_FINAL: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)\b(initialization|finalization)\b"));
-static IDENT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_]\w*$"));
-static UNIT_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_][\w.]*$"));
-static IN_CLAUSE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)\s+in\s+"));
+    LazyLock::new(|| py_regex(r"(?i)\b(initialization|finalization)\b"));
+static IDENT: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"^[A-Za-z_]\w*$"));
+static UNIT_NAME: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"^[A-Za-z_][\w.]*$"));
+static IN_CLAUSE: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)\s+in\s+"));
 
 /// `_PAS_KEYWORDS`: words a `name(` or `name;` is not a call of.
 const KEYWORDS: &[&str] = &[
@@ -347,9 +347,49 @@ impl Callees {
     }
 }
 
+/// `_read_source_text`: valid UTF-8 as is; a UTF-32 or UTF-16 file with a byte-order mark decoded;
+/// anything else cp1252, then latin-1 (cp1252 leaves five bytes undefined).
+fn source_text(src: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(src) {
+        return s.to_string();
+    }
+    let u32s = |f: fn([u8; 4]) -> u32, skip: usize| {
+        let (chunks, rest) = src[skip..].as_chunks::<4>();
+        let s: Option<String> = chunks.iter().map(|&c| char::from_u32(f(c))).collect();
+        s.filter(|_| rest.is_empty())
+    };
+    let utf32 = if src.starts_with(&[0xFF, 0xFE, 0, 0]) {
+        u32s(u32::from_le_bytes, 4)
+    } else if src.starts_with(&[0, 0, 0xFE, 0xFF]) {
+        u32s(u32::from_be_bytes, 4)
+    } else {
+        None
+    };
+    if let Some(s) = utf32 {
+        return s;
+    }
+    if src.starts_with(&[0xFF, 0xFE]) || src.starts_with(&[0xFE, 0xFF]) {
+        return go_text(&to_utf8(src)).into_owned();
+    }
+    const CP1252: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    let undefined = src
+        .iter()
+        .any(|b| matches!(b, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d));
+    src.iter()
+        .map(|&b| match b {
+            0x80..=0x9f if !undefined => CP1252[usize::from(b - 0x80)],
+            _ => char::from(b),
+        })
+        .collect()
+}
+
 /// `_extract_pascal_regex`.
 pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
-    let raw = go_text(src).replace("\r\n", "\n").replace('\r', "\n");
+    let raw = source_text(src).replace("\r\n", "\n").replace('\r', "\n");
     let src_file = file_of(rel);
     let mut res = Result {
         file: rel.to_string(),

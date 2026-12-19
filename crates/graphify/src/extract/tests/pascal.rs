@@ -1251,3 +1251,66 @@ fn test_form_blocks() {
         .collect::<BTreeSet<_>>()
     );
 }
+
+/// Python `\w` and `\s` are Unicode (upstream, same files): a Cyrillic class, component and
+/// handler name; a no-break space as indentation (`\s`), and `splitlines` still reads U+000C as a
+/// line end.
+#[test]
+fn test_unicode_names_and_space() {
+    let ext = run(&[
+        (
+            "forms/Uni.lfm",
+            "object F: TФорма\n  object П: TButton\n    OnClick = Нажать\n  end\nend\n",
+        ),
+        (
+            "forms/Nbsp.lfm",
+            "object F: TF\n\u{a0} object G: TG\n\u{a0} end\n  OnClick = A\x0cOnClick = B\nend\n",
+        ),
+        (
+            "sub/Uni.pas",
+            "unit Uni;\ninterface\ntype\n  TКласс = class\n    procedure Проц;\n  end;\nimplementation\nend.\n",
+        ),
+    ]);
+    let s = shape(&ext);
+    for want in [
+        "E contains TФорма@forms/Uni.lfm -> TButton@forms/Uni.lfm",
+        "E references TButton@forms/Uni.lfm -> Нажать()@forms/Uni.lfm",
+        "E contains TF@forms/Nbsp.lfm -> TG@forms/Nbsp.lfm",
+        "E references TF@forms/Nbsp.lfm -> B()@forms/Nbsp.lfm",
+        "E contains Uni@sub/Uni.pas -> TКласс@sub/Uni.pas",
+    ] {
+        assert!(s.contains(want), "{want} in {s:?}");
+    }
+    assert!(!s.iter().any(|l| l.contains("T@")), "{s:?}");
+}
+
+/// A Pascal file that is not UTF-8 is read as cp1252 (upstream `_read_source_bytes`), so `TCafž`
+/// and the `TCafž.Run` it implements stay whole (`\x9e` is `ž` in cp1252, a control in latin-1).
+#[test]
+fn test_cp1252_source() {
+    kinds::register_kinds();
+    let src = b"unit Lat;\ninterface\ntype\n  TCaf\x9e = class\n    procedure Run;\n  end;\nimplementation\nprocedure TCaf\x9e.Run;\nbegin\nend;\nend.\n";
+    let r = vec![file_from_bytes("sub/Lat.pas", src)];
+    let ext = resolve(&r, &["sub/Lat.pas".to_string()], 1);
+    let s = shape(&ext);
+    for want in [
+        "N TCafž@sub/Lat.pas",
+        "N Run()@sub/Lat.pas",
+        "E method TCafž@sub/Lat.pas -> Run()@sub/Lat.pas",
+    ] {
+        assert!(s.contains(want), "{want} in {s:?}");
+    }
+}
+
+/// A form that is not UTF-8 has each bad byte replaced (Python `errors="replace"`), and U+FFFD
+/// is not `\w`: `object B\xe9: TB\xe9x` is no component, as upstream.
+#[test]
+fn test_form_bad_bytes_replaced() {
+    kinds::register_kinds();
+    let r = file_from_bytes(
+        "f.dfm",
+        b"object F: TF\n  object B\xe9: TB\xe9x\n  end\n  OnClick = Cl\xe9ck\nend\n",
+    );
+    let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, ["f.dfm", "TF"]);
+}

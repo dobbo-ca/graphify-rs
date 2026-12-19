@@ -1,6 +1,6 @@
 //! Delphi `.dfm` and Lazarus `.lfm` forms (upstream 0.9.126 `extractors/pascal_forms.py`,
 //! D-193): a component tree from `object Name: TClass ... end` blocks, by regex.
-//! Tests: `src/extract/tests/pascal_forms.rs`.
+//! Tests: `src/extract/tests/pascal.rs`.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -12,15 +12,44 @@ use super::extract::Result;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line};
 
+/// Python `re` on `str`: `\w` is `[\p{L}\p{N}_]` and `\s` is Unicode white space (NBSP, U+2000..,
+/// the `\x1c`..`\x1f` separators), where RE2 reads both as ASCII. Rewrites each, inside a
+/// bracket class too, then compiles. `\b` stays RE2's ASCII word boundary.
+pub(crate) fn py_regex(pat: &str) -> Regexp {
+    const W: &str = r"\p{L}\p{N}_";
+    const S: &str = r"\t-\r\x1c-\x1f \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}";
+    let (mut out, mut in_class, mut esc) = (String::new(), false, false);
+    for c in pat.chars() {
+        let (open, close) = if in_class { ("", "") } else { ("[", "]") };
+        if esc {
+            match c {
+                'w' => out.push_str(&format!("{open}{W}{close}")),
+                's' => out.push_str(&format!("{open}{S}{close}")),
+                _ => {
+                    out.push('\\');
+                    out.push(c);
+                }
+            }
+        } else if c != '\\' {
+            match c {
+                '[' => in_class = true,
+                ']' => in_class = false,
+                _ => {}
+            }
+            out.push(c);
+        }
+        esc = !esc && c == '\\';
+    }
+    Regexp::must_compile(&out)
+}
+
 /// `obj_re`: `object Name: TClass`, `inherited` and `inline` too.
-static OBJ: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"(?i)^\s*(?:object|inherited|inline)\s+\w+\s*:\s*(\w+)")
-});
+static OBJ: LazyLock<Regexp> =
+    LazyLock::new(|| py_regex(r"(?i)^\s*(?:object|inherited|inline)\s+\w+\s*:\s*(\w+)"));
 /// `event_re`: `OnClick = Handler`.
-static EVENT: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(?i)^\s*On\w+\s*=\s*(\w+)"));
+static EVENT: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)^\s*On\w+\s*=\s*(\w+)"));
 /// `end_re`.
-static END: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"(?i)^\s*end\s*$"));
+static END: LazyLock<Regexp> = LazyLock::new(|| py_regex(r"(?i)^\s*end\s*$"));
 
 /// Python `str.splitlines()`.
 pub(crate) fn splitlines(s: &str) -> Vec<&str> {
