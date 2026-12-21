@@ -13,3 +13,10 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+# Release artifacts and benchmarks (#326): the gositter-rs lexer-form decision was measured with
+# fat LTO and one codegen unit. A separate profile keeps the parity stages' --release builds fast.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
