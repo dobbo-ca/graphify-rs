@@ -431,7 +431,10 @@ namespace App {
             ),
         ],
         want: &[
-            // Every target is a nested type, which has no Go node.
+            // #493: a local typed by a nested type binds to its method, as upstream (Go has no
+            // node for a nested type). `new Slot()` of another type's nested `Slot` stays unbound.
+            "Outer.Build()[Outer.cs] -> Inner.InM()[Outer.cs] INFERRED 0.85",
+            "Setup.Link()[Outer.cs] -> Inner.InM()[Outer.cs] INFERRED 0.85",
         ],
     },
     Case {

@@ -486,3 +486,45 @@ fn test_csharp_nested_calls_from_property_bodies_and_generic_bare_calls() {
         .count();
     assert_eq!(to_mk, 2);
 }
+
+/// #493: C# calls into a nested type from outside the same-file scope walk: a
+/// namespace-qualified path, a parameter or local typed by a nested type, another file's
+/// `Outer.Inner.M()` through a `using`, and `Inner.M()` in a method of the owner.
+#[test]
+fn test_csharp_nested_calls_across_files_paths_and_typed_receivers() {
+    let (_, edges) = run(&[
+        (
+            "a.cs",
+            "namespace Ns {\npublic class Left { public class Builder { public void Make() {} } void Own() { Builder.Make(); } }\npublic class Right { public class Builder { public void Make() {} } }\npublic class Use {\n  void Run(Left.Builder b) { b.Make(); }\n  void Q() { Ns.Right.Builder.Make(); }\n  void L() { var x = new Left.Builder(); x.Make(); }\n}\n}\n",
+        ),
+        (
+            "b.cs",
+            "using Ns;\npublic class Other { void Go() { Right.Builder.Make(); Left.Builder.Make(); } }\n",
+        ),
+    ]);
+    let calls = |from: &str| -> Vec<String> {
+        let mut v: Vec<String> = edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(from))
+            .map(|e| format!("{} {}", e.target, e.confidence.as_str()))
+            .collect();
+        v.sort();
+        v
+    };
+    let tail = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|t| t.split_once("_cs_").map_or(t.clone(), |x| x.1.to_string()))
+            .collect()
+    };
+    assert_eq!(tail(calls("_use_run")), ["left_builder_make INFERRED"]);
+    assert_eq!(tail(calls("_use_q")), ["right_builder_make EXTRACTED"]);
+    assert_eq!(tail(calls("_use_l")), ["left_builder_make INFERRED"]);
+    assert_eq!(tail(calls("_left_own")), ["left_builder_make EXTRACTED"]);
+    assert_eq!(
+        tail(calls("_other_go")),
+        [
+            "left_builder_make EXTRACTED",
+            "right_builder_make EXTRACTED"
+        ]
+    );
+}

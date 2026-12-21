@@ -680,8 +680,6 @@ impl Ex<'_> {
         fields: &HashMap<String, String>,
         tps: &HashSet<String>,
     ) {
-        let scope = self.b.nested.scope.clone();
-        self.cs_nested_calls(fn_node, caller_id, &scope);
         let bodies = cs_bodies(fn_node);
         let src = self.src;
         let mut skip = tps.clone();
@@ -859,6 +857,10 @@ impl Ex<'_> {
         let path = format!("{outer_path}.{name}");
         self.b.nested.add_type(&path);
         let type_id = self.b.child_id(outer_id, &name);
+        self.b
+            .res
+            .cs_nested
+            .push(format!("T {outer_id} {name} {type_id}"));
         self.b.add_node(&type_id, &name, line(n));
         self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
         if n.kind() == "delegate_declaration" {
@@ -894,6 +896,10 @@ impl Ex<'_> {
             self.cs_contains(&type_id, &mid, m, Relation::METHOD);
             if m.kind() == "method_declaration" {
                 self.b.nested.add_method(&path, &mname, &mid);
+                self.b
+                    .res
+                    .cs_nested
+                    .push(format!("M {type_id} {mname} {mid}"));
             }
             self.cs_nested_calls(m, &mid, &path);
         }
@@ -1350,7 +1356,7 @@ fn cs_scope_of<'f>(
                     bind(
                         s,
                         &field_text(p, "name", src),
-                        &cs_recv_type(t, src),
+                        &cs_local_type(t, src),
                         scope,
                         &cs_elem_type(t, tps, src),
                     );
@@ -1385,7 +1391,7 @@ fn cs_scope_of<'f>(
             "local_declaration_statement" => {
                 if let Some(vd) = named(n).find(|vd| vd.kind() == "variable_declaration") {
                     let t = vd.child_by_field_name("type");
-                    let declared = cs_recv_type(t, src);
+                    let declared = cs_local_type(t, src);
                     let elem = cs_elem_type(t, tps, src);
                     for d in named(vd) {
                         if d.kind() != "variable_declarator" {
@@ -1398,7 +1404,7 @@ fn cs_scope_of<'f>(
                                 break;
                             }
                             if g.kind() == "object_creation_expression" {
-                                typ = cs_recv_type(g.child_by_field_name("type"), src);
+                                typ = cs_local_type(g.child_by_field_name("type"), src);
                             } else if g.kind() == "invocation_expression" {
                                 break;
                             } else if let Some(segs) = cs_path(g, src).filter(|v| v.len() > 1) {
@@ -1502,6 +1508,11 @@ fn cs_scope_of<'f>(
                 continue;
             }
             let t = s.type_at(h, d.lo);
+            // #493: a qualified declared type reads by its last name here, as before.
+            let t = match t.strip_prefix("@^") {
+                Some(p) => p.split_once('|').map_or("", |x| x.1).to_string(),
+                None => t,
+            };
             let t = if t.is_empty() || t.starts_with('@') || t.contains(' ') {
                 String::new()
             } else {
@@ -1593,6 +1604,31 @@ fn cs_type_name(n: Option<Node<'_>>, src: &[u8]) -> (String, bool, String, bool)
 }
 
 /// Go `csRecvType`: the type `t` names when a receiver of it can own a method: Pascal case.
+/// #493: the type of a parameter or local: a qualified name `Outer.Inner` (or `Ns.T`) as
+/// `@^Outer.Inner|T`, which binds by its path when that ends on a nested type (told from its
+/// namesakes) and else as `T`, the [`cs_recv_type`] it had before; any other type as that.
+fn cs_local_type(t: Option<Node<'_>>, src: &[u8]) -> String {
+    fn segs(n: Node<'_>, src: &[u8]) -> Option<Vec<String>> {
+        match n.kind() {
+            "identifier" => Some(vec![node_text(n, src).into_owned()]),
+            "qualified_name" => {
+                let mut v = segs(n.child_by_field_name("qualifier")?, src)?;
+                v.extend(segs(n.child_by_field_name("name")?, src)?);
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+    let old = cs_recv_type(t, src);
+    match t
+        .filter(|t| t.kind() == "qualified_name")
+        .and_then(|t| segs(t, src))
+    {
+        Some(v) => format!("@^{}|{old}", v.join(".")),
+        None => old,
+    }
+}
+
 fn cs_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
     let (tail, _, _) = cs_read_type_name(t, src);
     if !first_is_upper(&tail) {
