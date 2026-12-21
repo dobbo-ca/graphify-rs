@@ -1,4 +1,4 @@
-//! TS enum members (graphify-rs-a9n.12). Upstream 0.9.127 `engine.py:7820-7852`: a node per member
+//! TS enum members (#324). Upstream 0.9.127 `engine.py:7820-7852`: a node per member
 //! (bare or `= value`, quoted names unquoted) and an edge enum -`case_of`-> member.
 
 use crate::extract::file_from_bytes;

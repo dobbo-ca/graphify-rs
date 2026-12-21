@@ -6,7 +6,7 @@
 //!   `syntax.POSIX|ClassNL` and leftmost-longest, which the public API cannot express, so a row
 //!   checks that the pattern compiles or not, whether it matches and where the match starts)
 //! TestLongest: not ported: `Longest` is not in the API
-//! TestProgramTooLongForBacktrack: not ported: the backtrack engine is deferred (graphify-rs-aa6.8)
+//! TestProgramTooLongForBacktrack: not ported: the backtrack engine is deferred (#383)
 //!
 //! BenchmarkMatch and BenchmarkMatch_onepass_regex are benchmarks, not tests; makeText is theirs.
 //!

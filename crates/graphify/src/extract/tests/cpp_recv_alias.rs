@@ -1,4 +1,4 @@
-//! graphify-rs-0gc.13 acceptance (c105/cppchain, d99/cpprecv 1-3) and 0gc.30: receivers typed
+//! graphify-rs-0gc.13 acceptance (c105/cppchain, d99/cpprecv 1-3) and #370: receivers typed
 //! through aliases, inherited methods and forward-declared pointees (c105/cppalias, cppinh, cppfwdptr).
 
 use std::collections::BTreeSet;

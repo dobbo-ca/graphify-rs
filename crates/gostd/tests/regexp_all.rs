@@ -13,8 +13,8 @@
 //! TestSubexp: ported (NumSubexp and SubexpNames only; SubexpIndex is not in the API, so the indices column is dropped)
 //! TestSplit: ported
 //! TestParseAndCompile: ported
-//! TestOnePassCutoff: not ported: compileOnePass, the onepass engine is deferred (graphify-rs-aa6.8)
-//! TestSwitchBacktrack: not ported: maxBacktrackVector, the backtrack engine is deferred (graphify-rs-aa6.8)
+//! TestOnePassCutoff: not ported: compileOnePass, the onepass engine is deferred (#383)
+//! TestSwitchBacktrack: not ported: maxBacktrackVector, the backtrack engine is deferred (#383)
 //! TestDeepEqual: not ported: reflect.DeepEqual on Regexp internals has no Rust equivalent
 //! TestMinInputLen: not ported: internal minInputLen is not reachable from the public API
 //! TestUnmarshalText: not ported: MarshalText, UnmarshalText and AppendText are not reached

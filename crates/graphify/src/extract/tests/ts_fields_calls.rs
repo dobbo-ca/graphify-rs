@@ -1,5 +1,5 @@
 //! TS calls through typed fields and constructor parameter properties
-//! (graphify-rs-0td.1, graphify-rs-0gc.85). Upstream 0.9.127 `engine.py:6416`
+//! (#491, graphify-rs-0gc.85). Upstream 0.9.127 `engine.py:6416`
 //! `_ts_receiver_type_table`: the call binds to the declared type's method, so a field typed by
 //! an interface binds to the interface method, not to an implementer.
 

@@ -1,4 +1,4 @@
-//! D-168 (graphify-rs-0gc.75, upstream 0.9.110 #5185): calls from a nested C# or Scala method
+//! D-168 (#493, upstream 0.9.110 #5185): calls from a nested C# or Scala method
 //! and calls through `Outer.Inner.m()`, bound to the nested method of the same file.
 //!
 //! A nested type has no def, so the call resolver cannot bind to it. The extractor keeps a table

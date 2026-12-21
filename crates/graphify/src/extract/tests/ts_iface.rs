@@ -1,4 +1,4 @@
-//! TS interface method signatures and abstract methods with a body (graphify-rs-a9n.11).
+//! TS interface method signatures and abstract methods with a body (#325).
 //! Upstream 0.9.127 `extract.py:1616` lists `method_signature` and `abstract_method_signature`
 //! as function types, so `interface I { m(): T }` gives a method node owned by `I`.
 

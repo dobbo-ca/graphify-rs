@@ -68,7 +68,7 @@
 
 Create in graphify-rs (`bd create`, each epic's description names its spec sections):
 - Epic `P1': gostd` (spec 3, 4, 5) and epic `P1': bedrock` (spec 10).
-- Epic `P2: extractors, resolve, CLI to Go parity` (spec 5, 6); the milestone `graphify-rs-63i` depends on it; it depends on both P1' epics and on the gositter-rs P1 milestone (cross-repo: recorded as an external ref `gositter-rs:<id>` in the description).
+- Epic `P2: extractors, resolve, CLI to Go parity` (spec 5, 6); the milestone `#313` depends on it; it depends on both P1' epics and on the gositter-rs P1 milestone (cross-repo: recorded as an external ref `gositter-rs:<id>` in the description).
 
 Create in gositter-rs:
 - Epic `P1: runtime` and epic `P1: grammars (gengrammar, tables, scanners)`; milestone `P1: all 1,423 goldens green on amd64 and arm64` depends on both.

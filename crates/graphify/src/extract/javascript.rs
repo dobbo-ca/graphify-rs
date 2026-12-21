@@ -1385,7 +1385,7 @@ impl Js {
     }
 
     /// A node `Type.prop` with a `defines` edge from the interface or type alias for each kept
-    /// property (beyond upstream; as the class fields of a9n.13), made after every other node
+    /// property (beyond upstream; as the class fields of #323), made after every other node
     /// of the file so it never takes an id a declaration needs: a taken id steps aside to
     /// `<id>_field`. A property a merged interface repeats is one node. No Def.
     fn flush_props(&mut self) {
