@@ -25,7 +25,7 @@ use super::java::{
     Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
     resolve_java_chains,
 };
-use super::javascript::{JS_NEW_RECV, TS_TYPED_RECV};
+use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_PROP_RECV, py_spec_stem};
@@ -1157,6 +1157,14 @@ pub fn resolve_parts(
             }
         }
     }
+    let mut ts_fields: HashMap<String, String> = HashMap::new();
+    for f in results.iter().flat_map(|r| &r.ts_fields) {
+        let mut p = f.splitn(4, '\t');
+        if let (Some(c), Some(k), Some(n), Some(t)) = (p.next(), p.next(), p.next(), p.next()) {
+            ts_fields.insert(format!("{c}\0{k}"), String::new());
+            ts_fields.insert(format!("{c}\0{k}\0{n}"), t.to_string());
+        }
+    }
     let jm_lock = Mutex::new(jm);
     let rs_trait_method: HashSet<String> = results
         .iter()
@@ -1175,6 +1183,7 @@ pub fn resolve_parts(
     let binder = Binder {
         abs_go: &abs_go,
         go_fields: &go_fields,
+        ts_fields: &ts_fields,
         go_pkg_of: &go_pkg_of,
         go_pkgs: &go_pkgs,
         resolved: &resolved,
@@ -2259,6 +2268,8 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
 struct Binder<'a, 'j> {
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
+    /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
+    ts_fields: &'a HashMap<String, String>,
     go_pkg_of: &'a HashMap<String, String>,
     go_pkgs: &'a HashMap<String, Vec<String>>,
     resolved: &'a HashSet<CallSite>,
@@ -2448,6 +2459,21 @@ impl Binder<'_, '_> {
                     typed = t.to_string();
                     c.recv = orig.to_string();
                 }
+                // #491: `this.field.m()` with a field typed by a base class: the type is judged
+                // from the file that declares the field, as upstream.
+                let mut typed_file = r.file.as_str();
+                if let Some(rest) = c.recv.strip_prefix(TS_BASE_RECV)
+                    && let Some((key, orig)) = rest.split_once('\0')
+                {
+                    let (k, f) = key.split_at(1);
+                    if let Some((t, cls)) =
+                        ts_base_field(self.ts_fields, self.supers, text(owner, &c.caller_id), k, f)
+                    {
+                        typed = t.to_string();
+                        typed_file = text(id_file, cls);
+                    }
+                    c.recv = orig.to_string();
+                }
                 // `module::f()`: the callee is a free function.
                 let local_var = c.recv == RS_LOCAL_RECV;
                 if local_var {
@@ -2579,10 +2605,11 @@ impl Binder<'_, '_> {
                     let (hint, typed) = typed.split_once('\x01').unwrap_or(("", &typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
-                    let mut cls: Vec<String> = ids2(self.local, &r.file, typed).to_vec();
+                    let mut cls: Vec<String> = ids2(self.local, typed_file, typed).to_vec();
                     if cls.is_empty() {
                         cls = keep(ids(self.global, typed), |id| {
-                            sym_imp(id) || imported.has(&r.file, text(id_file, id))
+                            typed_file == r.file && sym_imp(id)
+                                || imported.has(typed_file, text(id_file, id))
                         });
                     }
                     // The file the path names declares it: a re-export hides the real type.
@@ -3946,6 +3973,43 @@ fn no_ext(file: &str) -> &str {
 /// the method of that name on `cls`, else on the nearest ancestor reached over resolved
 /// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
 /// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
+/// #491 (upstream `_resolve_typescript_member_calls` `_field_type`): the type of `field` (`k`:
+/// `i` instance, `s` static) in the bases of `cls`, depth first, at most 8 levels, and the class
+/// that declares it. As upstream, the walk goes only through bases that type some field.
+fn ts_base_field<'m>(
+    fields: &'m HashMap<String, String>,
+    supers: &'m HashMap<String, Vec<String>>,
+    cls: &str,
+    k: &str,
+    field: &str,
+) -> Option<(&'m str, &'m str)> {
+    fn walk<'m>(
+        fields: &'m HashMap<String, String>,
+        supers: &'m HashMap<String, Vec<String>>,
+        cls: &str,
+        k: &str,
+        field: &str,
+        depth: u32,
+    ) -> Option<(&'m str, &'m str)> {
+        if depth >= 8 {
+            return None;
+        }
+        for b in ids(supers, cls) {
+            if !fields.contains_key(&format!("{b}\0{k}")) {
+                continue;
+            }
+            if let Some(t) = fields.get(&format!("{b}\0{k}\0{field}")) {
+                return Some((t, b));
+            }
+            if let Some(hit) = walk(fields, supers, b, k, field, depth + 1) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+    walk(fields, supers, cls, k, field, 0)
+}
+
 pub(crate) fn self_target(
     cls: &str,
     name: &str,

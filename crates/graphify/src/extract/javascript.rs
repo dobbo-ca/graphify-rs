@@ -86,6 +86,11 @@ static JS_NEW_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
 pub(crate) const TS_TYPED_RECV: &str = "\x00ty:";
 
+/// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
+/// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
+/// classes the class inherits from (#491).
+pub(crate) const TS_BASE_RECV: &str = "\x00tb:";
+
 /// Go `jsNewRecv`: marks the call of a `new X()`, which binds only with import evidence.
 pub(crate) const JS_NEW_RECV: &str = "\x00new";
 
@@ -978,6 +983,14 @@ impl Js {
             return;
         };
         let fields = ts_class_fields(body, src);
+        for (k, fs) in [('i', &fields.inst), ('s', &fields.stat)] {
+            for (f, t) in fs.iter().collect::<std::collections::BTreeMap<_, _>>() {
+                self.b
+                    .res
+                    .ts_fields
+                    .push(format!("{class_id}\t{k}\t{f}\t{t}"));
+            }
+        }
         if !(fields.inst.is_empty() && fields.stat.is_empty()) {
             self.ts_fields.insert(class_id.clone(), fields);
         }
@@ -2270,11 +2283,19 @@ impl Js {
                             .is_some_and(|t| t.kind() == "this")
                         && let Some(fp) = o.child_by_field_name("property")
                         && let Some((cls, st)) = self.ts_class_of.get(caller_id)
-                        && let Some(fs) = self.ts_fields.get(cls)
-                        && let Some(ty) =
-                            (if *st { &fs.stat } else { &fs.inst }).get(node_text(fp, src).as_ref())
                     {
-                        recv = format!("{TS_TYPED_RECV}{ty}\x00{recv}");
+                        let f = node_text(fp, src);
+                        match self
+                            .ts_fields
+                            .get(cls)
+                            .and_then(|fs| (if *st { &fs.stat } else { &fs.inst }).get(f.as_ref()))
+                        {
+                            Some(ty) => recv = format!("{TS_TYPED_RECV}{ty}\x00{recv}"),
+                            None => {
+                                let k = if *st { 's' } else { 'i' };
+                                recv = format!("{TS_BASE_RECV}{k}{f}\x00{recv}");
+                            }
+                        }
                     }
                     self.b
                         .call_recv(caller_id, &node_text(p, src), &recv, line(c));
@@ -2352,8 +2373,9 @@ fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
 
 /// Field types of one class body, in upstream's tiers: declared (type, else `= new T()`), then
 /// constructor parameter properties, then `this.x = new T()` in the constructor, then in other
-/// methods. A field takes the type of the first tier that has one; assignments of different
-/// types in that tier give it none. Static fields are kept apart.
+/// methods (a `get`/`set` accessor types its name as a declaration; `this.x = p` takes the type
+/// of a typed parameter `p`). A field takes the type of the first tier that has one; assignments
+/// of different types in that tier give it none. Static fields are kept apart.
 fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
     let new_type = |v: Node<'_>| {
         let c = v.child_by_field_name("constructor")?;
@@ -2383,22 +2405,50 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
                 }
             }
             "method_definition" => {
-                let ctor = field_text(m, "name", src) == "constructor";
-                if ctor && let Some(ps) = m.child_by_field_name("parameters") {
+                let mname = field_text(m, "name", src);
+                let ctor = mname == "constructor";
+                let (tier, st) = (if ctor { 2 } else { 3 }, is_static(m));
+                // Typed parameters: a property in a constructor, and what `this.x = p` assigns.
+                let mut typed: HashMap<String, String> = HashMap::new();
+                let mut first_ty = None;
+                if let Some(ps) = m.child_by_field_name("parameters") {
                     for j in 0..ps.named_child_count() {
                         let Some(p) = ps.named_child(j) else { continue };
-                        if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
+                        if p.kind() != "required_parameter" && p.kind() != "optional_parameter" {
+                            continue;
+                        }
+                        let ty = p
+                            .child_by_field_name("type")
+                            .and_then(|t| ts_type_name(t, src));
+                        if first_ty.is_none() {
+                            first_ty = Some(ty.clone());
+                        }
+                        let Some(ty) = ty else { continue };
+                        if ctor
                             && (child_by_kind(p, "accessibility_modifier").is_some()
                                 || child_by_kind(p, "readonly").is_some())
-                            && let Some(ty) = p
-                                .child_by_field_name("type")
-                                .and_then(|t| ts_type_name(t, src))
                         {
-                            found.push((1, false, field_text(p, "pattern", src), ty));
+                            found.push((1, false, field_text(p, "pattern", src), ty.clone()));
+                        }
+                        if p.child_by_field_name("pattern")
+                            .is_some_and(|x| x.kind() == "identifier")
+                        {
+                            typed.insert(field_text(p, "pattern", src), ty);
                         }
                     }
                 }
-                let (tier, st) = (if ctor { 2 } else { 3 }, is_static(m));
+                // `get f(): T` and `set f(v: T)` type `this.f` as a declared field does.
+                let acc = if child_by_kind(m, "get").is_some() {
+                    m.child_by_field_name("return_type")
+                        .and_then(|t| ts_type_name(t, src))
+                } else if child_by_kind(m, "set").is_some() {
+                    first_ty.flatten()
+                } else {
+                    None
+                };
+                if let Some(ty) = acc {
+                    found.push((0, st, mname, ty));
+                }
                 // `this` is the class's only outside nested functions, methods and classes.
                 walk(m.child_by_field_name("body"), |c| {
                     if matches!(
@@ -2420,7 +2470,12 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
                         && l.kind() == "member_expression"
                         && l.child_by_field_name("object")
                             .is_some_and(|o| o.kind() == "this")
-                        && let Some(ty) = c.child_by_field_name("right").and_then(new_type)
+                        && let Some(r) = c.child_by_field_name("right")
+                        && let Some(ty) = (if r.kind() == "identifier" {
+                            typed.get(node_text(r, src).as_ref()).cloned()
+                        } else {
+                            new_type(r)
+                        })
                     {
                         found.push((tier, st, field_text(l, "property", src), ty));
                     }
