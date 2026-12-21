@@ -216,7 +216,7 @@ usage:
   graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, or okf [--graph path]
-  graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
+  graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify version             print version"#
     )
 }
