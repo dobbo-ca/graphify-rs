@@ -131,3 +131,65 @@ fn test_cmd_save_result_flags() {
         assert!(r.is_err(), "cmd_save_result({a:?}) = Ok, want error");
     }
 }
+
+// #411 (upstream cli.py:2451-2480): --answer-file reads the answer (stripped) and overrides
+// --answer; --memory-dir picks the write dir; one of --answer and --answer-file is required.
+#[test]
+fn test_cmd_save_result_answer_file_and_memory_dir() {
+    let cwd = TempDir::new();
+    let mut out = Vec::<u8>::new();
+    std::fs::write(cwd.join("a.txt"), "line1\nline2\n").unwrap();
+    must(
+        "cmd_save_result",
+        cmd_save_result_in(
+            cwd.path(),
+            &args(&[
+                "--question",
+                "q",
+                "--answer",
+                "ignored",
+                "--answer-file",
+                "a.txt",
+            ]),
+            &mut out,
+        ),
+    );
+    let mem = cwd.join(MEMORY_DIR_PATH);
+    let entries = names(&mem).unwrap_or_default();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let body = std::fs::read_to_string(mem.join(&entries[0])).unwrap_or_default();
+    assert!(
+        body.contains("## Answer\n\nline1\nline2\n") && !body.contains("ignored"),
+        "unexpected doc:\n{body}"
+    );
+
+    let abs = TempDir::new();
+    for (dir, want) in [
+        ("m", cwd.join("m")),
+        (abs.path().to_str().unwrap(), abs.path().to_path_buf()),
+    ] {
+        must(
+            "cmd_save_result",
+            cmd_save_result_in(
+                cwd.path(),
+                &args(&["--question", "q", "--answer", "a", "--memory-dir", dir]),
+                &mut out,
+            ),
+        );
+        assert_eq!(
+            names(&want).unwrap_or_default().len(),
+            1,
+            "--memory-dir {dir}"
+        );
+    }
+
+    let r = cmd_save_result_in(cwd.path(), &args(&["--question", "q"]), &mut out);
+    let Err(e) = r else {
+        panic!("no answer: Ok, want error")
+    };
+    assert!(
+        e.to_string()
+            .starts_with("--answer or --answer-file is required"),
+        "{e}"
+    );
+}

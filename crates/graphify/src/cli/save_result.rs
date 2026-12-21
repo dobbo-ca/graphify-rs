@@ -16,7 +16,7 @@ use crate::detect::go_lossy;
 /// Go `memoryDirPath`: where the Q&A docs go, relative to the working directory.
 const MEMORY_DIR_PATH: &str = "graphify-out/memory";
 
-const USAGE: &str = "usage: graphify save-result --question Q --answer A [--type T] [--nodes N...] [--outcome useful|dead_end|corrected] [--correction TEXT]";
+const USAGE: &str = "usage: graphify save-result --question Q (--answer A | --answer-file F) [--memory-dir D] [--type T] [--nodes N...] [--outcome useful|dead_end|corrected] [--correction TEXT]";
 
 /// Go `cmdSaveResult`.
 pub fn cmd_save_result(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
@@ -46,6 +46,7 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
     let (mut question, mut answer, mut correction, mut outcome) =
         (String::new(), String::new(), String::new(), String::new());
     let mut query_type = "query".to_string();
+    let (mut answer_file, mut memory_dir) = (String::new(), MEMORY_DIR_PATH.to_string());
     let mut nodes: Vec<String> = Vec::new();
     let mut i = 0;
     while i < strs.len() {
@@ -57,6 +58,8 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
         match name {
             "--question" => question = value(&strs, &mut i, name, val)?,
             "--answer" => answer = value(&strs, &mut i, name, val)?,
+            "--answer-file" => answer_file = value(&strs, &mut i, name, val)?,
+            "--memory-dir" => memory_dir = value(&strs, &mut i, name, val)?,
             "--type" => query_type = value(&strs, &mut i, name, val)?,
             "--outcome" => outcome = value(&strs, &mut i, name, val)?,
             "--correction" => correction = value(&strs, &mut i, name, val)?,
@@ -82,8 +85,23 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
     if question.is_empty() {
         return Err(Error::Msg(format!("--question is required\n{USAGE}")));
     }
-    if answer.is_empty() {
-        return Err(Error::Msg(format!("--answer is required\n{USAGE}")));
+    // Upstream (#411, cli.py:2465-2468): the file's stripped text overrides --answer.
+    let cwd_s = go_lossy(cwd.as_os_str().as_encoded_bytes());
+    let in_cwd = |p: &str| {
+        if Path::new(p).is_absolute() {
+            p.to_string()
+        } else {
+            join(&[&cwd_s, p])
+        }
+    };
+    if !answer_file.is_empty() {
+        let text = std::fs::read_to_string(in_cwd(&answer_file))
+            .map_err(|e| Error::Msg(format!("--answer-file {answer_file}: {e}")))?;
+        answer = gostd::strings::trim_space(&text).to_string();
+    } else if answer.is_empty() {
+        return Err(Error::Msg(format!(
+            "--answer or --answer-file is required\n{USAGE}"
+        )));
     }
     if !outcome.is_empty() && !["useful", "dead_end", "corrected"].contains(&outcome.as_str()) {
         return Err(Error::Msg(format!(
@@ -92,10 +110,7 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
         )));
     }
 
-    let dir = join(&[
-        &go_lossy(cwd.as_os_str().as_encoded_bytes()),
-        MEMORY_DIR_PATH,
-    ]);
+    let dir = in_cwd(&memory_dir);
     let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
     let path = save_result(
         Path::new(&dir),
