@@ -4,7 +4,9 @@ use std::fs::File;
 use std::path::Path;
 
 use gostd::csv::Writer;
-use gostd::json::unmarshal;
+use std::collections::BTreeMap;
+
+use gostd::json::{Value, marshal, unmarshal};
 use gostd::strconv::format_float;
 use gostd::xml::{HEADER, Node, marshal_indent};
 
@@ -17,12 +19,16 @@ use super::export::{Error, JsonGraph, path_err, write_file};
 
 /// Go `readGraphJSON` (`formats.go:18`).
 pub(super) fn read_graph_json(path: &Path) -> Result<JsonGraph, Error> {
-    // Go `os.ReadFile`: an open error is "open <path>", anything after it "read <path>" (a
-    // directory opens and fails at the read with EISDIR).
+    unmarshal::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)
+}
+
+/// Go `os.ReadFile`: an open error is "open <path>", anything after it "read <path>" (a
+/// directory opens and fails at the read with EISDIR).
+fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     let mut f = File::open(path).map_err(|e| path_err("open", path, &e))?;
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut f, &mut data).map_err(|e| path_err("read", path, &e))?;
-    unmarshal::<JsonGraph>(&data).map_err(Error::Json)
+    Ok(data)
 }
 
 // --- GraphML ---
@@ -45,54 +51,142 @@ fn gml_data(key: &str, val: &str) -> Node {
     element("data", &[("key", key)], val, Vec::new())
 }
 
-/// Go `GraphMLFromJSON` (`formats.go:69`).
-pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> {
-    let g = read_graph_json(json_path)?;
-    let mut children: Vec<Node> = [
-        ("label", "node", "label", "string"),
-        ("file_type", "node", "file_type", "string"),
-        ("source_file", "node", "source_file", "string"),
-        ("community", "node", "community", "int"),
-        ("relation", "edge", "relation", "string"),
-        ("confidence", "edge", "confidence", "string"),
-    ]
-    .iter()
-    .map(|&(id, for_, attr_name, attr_type)| {
-        let attrs = [
-            ("id", id),
-            ("for", for_),
-            ("attr.name", attr_name),
-            ("attr.type", attr_type),
-        ];
-        element("key", &attrs, "", Vec::new())
-    })
-    .collect();
-    let mut graph = Vec::new();
-    for n in g.nodes.as_deref().unwrap_or_default() {
-        let mut data = vec![
-            gml_data("label", &n.label),
-            gml_data("file_type", &n.file_type),
-            gml_data("source_file", &n.source_file),
-        ];
-        if let Some(c) = n.community {
-            data.push(gml_data("community", &c.to_string()));
-        }
-        graph.push(element("node", &[("id", &n.id)], "", data));
+/// The GraphML `attr.type` of key `k`: `boolean` or a number type when every value is one, else
+/// `string` (a non-scalar is written as JSON text).
+// ponytail: a decoded number has lost Python's int/float split, so only `community` is `int`;
+// read the raw number text if another integer attribute appears.
+fn gml_type(k: &str, vals: &[&Value]) -> &'static str {
+    if vals.iter().all(|v| matches!(v, Value::Bool(_))) {
+        "boolean"
+    } else if k == "community" && vals.iter().all(|v| matches!(v, Value::Number(_))) {
+        "int"
+    } else if vals.iter().all(|v| matches!(v, Value::Number(_))) {
+        "double"
+    } else {
+        "string"
     }
-    for e in g.links.as_deref().unwrap_or_default() {
-        let data = vec![
-            gml_data("relation", &e.relation),
-            gml_data("confidence", &e.confidence),
+}
+
+/// Upstream `_graphml_safe`: the text of a value; null is "", a non-scalar is JSON.
+fn gml_text(v: &Value, ty: &str) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) if ty == "int" => format!("{}", *n as i64),
+        // Python's float repr: `1.0`, not Go's `1`.
+        Value::Number(n) if n.fract() == 0.0 && n.abs() < 1e16 => format!("{n:.1}"),
+        Value::Number(n) => format_float(*n, b'g'),
+        Value::String(s) => s.clone(),
+        other => String::from_utf8(marshal(other).unwrap_or_default()).unwrap_or_default(),
+    }
+}
+
+/// The `key` elements of one scope (`for`) and its data per element: every attribute but `skip`
+/// and `_`-prefixed ones, by name, each with the id `prefix` + name.
+fn gml_scope(
+    objs: &[&BTreeMap<String, Value>],
+    skip: &[&str],
+    for_: &str,
+    prefix: &str,
+    keys: &mut Vec<Node>,
+) -> Vec<Vec<Node>> {
+    let mut vals: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for o in objs {
+        for (k, v) in o.iter() {
+            if !k.starts_with('_') && !skip.contains(&k.as_str()) {
+                vals.entry(k).or_default().push(v);
+            }
+        }
+    }
+    let types: BTreeMap<&str, &str> = vals.iter().map(|(k, v)| (*k, gml_type(k, v))).collect();
+    for (k, ty) in &types {
+        let id = format!("{prefix}{k}");
+        let attrs = [
+            ("id", id.as_str()),
+            ("for", for_),
+            ("attr.name", k),
+            ("attr.type", ty),
         ];
-        let attrs = [("source", e.source.as_str()), ("target", e.target.as_str())];
+        keys.push(element("key", &attrs, "", Vec::new()));
+    }
+    objs.iter()
+        .map(|o| {
+            types
+                .iter()
+                .filter_map(|(k, ty)| {
+                    let v = o.get(*k)?;
+                    Some(gml_data(&format!("{prefix}{k}"), &gml_text(v, ty)))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Go `GraphMLFromJSON` (`formats.go:69`), writing every attribute as upstream 0.9.126
+/// `to_graphml` does (#404): nodes, edges and the `graph` object (plus `hyperedges` when
+/// non-empty), minus `_`-prefixed keys; `community` is -1 when unassigned.
+pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> {
+    let raw = read_bytes(json_path)?;
+    let doc = unmarshal::<Value>(&raw).map_err(Error::Json)?;
+    let empty = BTreeMap::new();
+    let top = match &doc {
+        Value::Object(m) => m,
+        _ => &empty,
+    };
+    let list = |k: &str| -> Vec<BTreeMap<String, Value>> {
+        match top.get(k) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut nodes = list("nodes");
+    for n in &mut nodes {
+        if matches!(n.get("community"), None | Some(Value::Null)) {
+            n.insert("community".to_string(), Value::Number(-1.0));
+        }
+    }
+    let links = list("links");
+    let mut graph_attrs = match top.get("graph") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => BTreeMap::new(),
+    };
+    if let Some(Value::Array(h)) = top.get("hyperedges")
+        && !h.is_empty()
+    {
+        graph_attrs.insert("hyperedges".to_string(), Value::Array(h.clone()));
+    }
+    let str_of = |m: &BTreeMap<String, Value>, k: &str| match m.get(k) {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => gml_text(v, "string"),
+        None => String::new(),
+    };
+    let mut keys = Vec::new();
+    let node_refs: Vec<_> = nodes.iter().collect();
+    let node_data = gml_scope(&node_refs, &["id"], "node", "", &mut keys);
+    let link_refs: Vec<_> = links.iter().collect();
+    let link_data = gml_scope(&link_refs, &["source", "target"], "edge", "e_", &mut keys);
+    let mut graph_data = gml_scope(&[&graph_attrs], &[], "graph", "g_", &mut keys);
+    let mut graph = graph_data.pop().unwrap_or_default();
+    for (n, data) in nodes.iter().zip(node_data) {
+        graph.push(element("node", &[("id", &str_of(n, "id"))], "", data));
+    }
+    for (e, data) in links.iter().zip(link_data) {
+        let (src, tgt) = (str_of(e, "source"), str_of(e, "target"));
+        let attrs = [("source", src.as_str()), ("target", tgt.as_str())];
         graph.push(element("edge", &attrs, "", data));
     }
-    children.push(element("graph", &[("edgedefault", "directed")], "", graph));
+    keys.push(element("graph", &[("edgedefault", "directed")], "", graph));
     let doc = element(
         "graphml",
         &[("xmlns", "http://graphml.graphdrawing.org/xmlns")],
         "",
-        children,
+        keys,
     );
     let mut out = HEADER.as_bytes().to_vec();
     out.extend(marshal_indent(&doc, "", "  "));
