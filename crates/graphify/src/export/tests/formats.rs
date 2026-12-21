@@ -349,3 +349,46 @@ fn csv_confidence_score_g_format() {
         );
     }
 }
+
+// #404 (upstream 0.9.126 export.py:1579-1659 `to_graphml`): every attribute except `_`-prefixed
+// ones is a GraphML key, community is -1 when unassigned, and a non-scalar is a JSON string.
+#[test]
+fn test_graph_ml_writes_every_attribute() {
+    let dir = TempDir::new();
+    let json_path = dir.write(
+        "graph.json",
+        br#"{"directed":true,"multigraph":false,"graph":{"name":"g"},
+"nodes":[
+ {"id":"a","label":"a()","file_type":"code","source_file":"m.py","source_location":"L1","community":0,"norm_label":"a()","metadata":{"z":1,"k":"v"},"_origin":"ast"},
+ {"id":"b","label":"b()","file_type":"code","source_file":"m.py","source_location":"L4","community":null,"norm_label":"b()"}
+],
+"links":[
+ {"source":"a","target":"b","relation":"calls","confidence":"EXTRACTED","source_file":"m.py","source_location":"L2","confidence_score":1.0,"_src":"a"}
+],
+"hyperedges":[]}"#,
+    );
+    let out = dir.join("graph.graphml");
+    graphml_from_json(&json_path, &out).expect("GraphMLFromJSON");
+    let text = String::from_utf8(fs::read(&out).expect("read")).expect("UTF-8");
+    for want in [
+        r#"<key id="source_location" for="node" attr.name="source_location" attr.type="string">"#,
+        r#"<key id="norm_label" for="node" attr.name="norm_label" attr.type="string">"#,
+        r#"<key id="community" for="node" attr.name="community" attr.type="int">"#,
+        r#"<key id="e_source_file" for="edge" attr.name="source_file" attr.type="string">"#,
+        r#"<key id="e_source_location" for="edge" attr.name="source_location" attr.type="string">"#,
+        r#"<key id="e_confidence_score" for="edge" attr.name="confidence_score" attr.type="double">"#,
+        r#"<key id="g_name" for="graph" attr.name="name" attr.type="string">"#,
+        r#"<data key="e_source_location">L2</data>"#,
+        r#"<data key="metadata">{&#34;k&#34;:&#34;v&#34;,&#34;z&#34;:1}</data>"#,
+    ] {
+        assert!(text.contains(want), "missing {want:?}:\n{text}");
+    }
+    assert!(
+        !text.contains("_origin") && !text.contains("_src"),
+        "{text}"
+    );
+    let doc = parse_graphml(text.as_bytes());
+    assert_eq!(doc.data("b", "community"), Some("-1"));
+    assert_eq!(doc.data("a", "community"), Some("0"));
+    assert_eq!(doc.data("b", "source_location"), Some("L4"));
+}
