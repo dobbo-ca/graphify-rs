@@ -48,7 +48,7 @@ CI builds everything: see `ci/Dockerfile` and `.github/workflows/ci.yml` (BuildK
 
 ## Issue tracking
 
-Work is tracked in GitHub issues: `gh issue list`, `gh issue view <n>`, `gh issue create`. Put `Fixes #<n>` in the PR body so the merge closes the issue. Epics list their work as sub-issues.
+Work is tracked in GitHub issues: `gh issue list`, `gh issue view <n>`, `gh issue create`. Put `Fixes #<n>` in the PR body so the merge closes the issue. Every issue gets exactly one priority:: label (high/medium/low/none). Epics list their work as sub-issues.
 
 ## Licence
 
