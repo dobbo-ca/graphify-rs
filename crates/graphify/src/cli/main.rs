@@ -1586,10 +1586,18 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     let n = args.len();
     args.retain(|a| a != "--undirected");
     let undirected = args.len() != n;
+    // Upstream (#414, cli.py:2555-2578): --directed is the default; with --undirected it is an
+    // error.
+    let m = args.len();
+    args.retain(|a| a != "--directed");
+    if undirected && args.len() != m {
+        let e = "--directed and --undirected are mutually exclusive";
+        return Err(Error::Msg(e.to_string()));
+    }
     let (positionals, graph_path) = parse_graph_flag(args);
     if positionals.len() != 2 {
         return Err(Error::Msg(
-            "usage: graphify path <from> <to> [--undirected] [--graph path]".to_string(),
+            "usage: graphify path <from> <to> [--directed|--undirected] [--graph path]".to_string(),
         ));
     }
     let g = load_graph_at(graph_path)?;
@@ -1599,7 +1607,9 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
         }
         r => r.map_err(|e| lookup_err(e, stderr))?,
     };
-    w!(stdout, "{}\n", res.chain())?;
+    // Upstream's header (cli.py:2714), as the MCP `shortest_path` tool prints it.
+    let hops = res.edges.len();
+    w!(stdout, "Shortest path ({hops} hops):\n  {}\n", res.chain())?;
     w!(stdout, "{}\n", res.confidence_line())
 }
 

@@ -17,6 +17,7 @@ echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 #   .stdout  ask stdout skipped (D-120); serve without its query_graph reply (D-120)
 #            explain, serve, path stdout with the D-121 confidence output Go does not print
 #            god-nodes stdout with the D-206 ` - D edges` rows
+#            path stdout with the D-208 `Shortest path (N hops):` header
 #            (serve text is JSON-escaped: --\u003e and \u003c-- arrows)
 #   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
@@ -38,6 +39,8 @@ same() {
     explain | serve | path)
       d=
       [ "$c" = serve ] && d='/^\{"jsonrpc":"2\.0","id":3,/d'
+      # D-208: path prints `Shortest path (N hops):` and indents the chain under it
+      [ "$c" = path ] && d='/^Shortest path \([0-9]+ hops\):$/d;s/^  //'
       t=$(mktemp); g=$(mktemp)
       sed -E -e "$d" "$1" > "$g"
       sed -E -e "$d" -e 's/^(  (->|<-) .*) \[[A-Z]+( [0-9.]+)?\]$/\1/' \
