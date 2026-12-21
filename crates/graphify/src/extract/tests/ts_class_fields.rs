@@ -1,6 +1,6 @@
-//! TS class fields and constructor parameter properties as nodes (graphify-rs-a9n.13).
+//! TS class fields and constructor parameter properties as nodes (#323).
 //! Beyond upstream: node `Class.field` with a `defines` edge from the class, as the C++ data
-//! members of graphify-rs-a9n.16 (see graphify-rs-0gc.29).
+//! members of graphify-rs-a9n.16 (see #310).
 
 use crate::extract::file_from_bytes;
 

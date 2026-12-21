@@ -1050,7 +1050,7 @@ fn test_dsl_macros_are_not_scanned() {
     );
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (0td.32)
+// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (#339)
 #[test]
 fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
     // The call inside `println!` is read too (L2, first); both calls are the one deduped edge.

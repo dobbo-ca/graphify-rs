@@ -1,4 +1,4 @@
-//! TS interface and type-literal properties as nodes (graphify-rs-a9n.14). Beyond upstream:
+//! TS interface and type-literal properties as nodes (#322). Beyond upstream:
 //! node `Type.prop` with a `defines` edge from the interface or type alias.
 
 use crate::extract::{file_from_bytes, resolve};

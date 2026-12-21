@@ -130,11 +130,11 @@ Oracle package `regexp`: inputs `c00`..`c42` (the 43 constant graphify-go patter
 | `regexp/syntax/parse_test.go` | 10 | 9 (+1 added) | 10 | TestAppendRangeCollapse (internal appendRange); 4 invalidRegexps rows with invalid UTF-8 (`&str` input) |
 | `regexp/syntax/prog_test.go` | 1 | 1 | 1 | - |
 | `regexp/syntax/simplify_test.go` | 1 | 1 | 1 | - |
-| `regexp/all_test.go` | 18 | 10 (+1 added: 43 graphify-go patterns compile) | 11 | TestCopyMatch, TestReplaceAllLiteral, TestLiteralPrefix, TestUnmarshalText (not reached); TestDeepEqual (reflect); TestMinInputLen (internal); TestOnePassCutoff, TestSwitchBacktrack (engines deferred to P4, aa6.8) |
+| `regexp/all_test.go` | 18 | 10 (+1 added: 43 graphify-go patterns compile) | 11 | TestCopyMatch, TestReplaceAllLiteral, TestLiteralPrefix, TestUnmarshalText (not reached); TestDeepEqual (reflect); TestMinInputLen (internal); TestOnePassCutoff, TestSwitchBacktrack (engines deferred to P4, #383) |
 | `regexp/find_test.go` | 18 | 9 | 9 | Find, FindIndex, FindAll, FindAllIndex, FindStringSubmatchIndex, FindAllSubmatch, FindAllStringSubmatchIndex and the Reader variants (not reached) |
-| `regexp/exec_test.go` (re2-search.txt, Fowler .dat files) | 4 | 2 | 2 | TestLongest (POSIX leftmost-longest not reached); TestProgramTooLongForBacktrack (aa6.8) |
+| `regexp/exec_test.go` (re2-search.txt, Fowler .dat files) | 4 | 2 | 2 | TestLongest (POSIX leftmost-longest not reached); TestProgramTooLongForBacktrack (#383) |
 | `regexp/exec2_test.go` (re2-exhaustive.txt from `GOSTD_GOTEST`) | 1 | 1 | 1 (release-mode RUN of the ci stage) | the two Longest runs of each case |
-| `regexp/onepass_test.go` | 3 | 0 | 0 | onepass engine deferred to P4 (aa6.8) |
+| `regexp/onepass_test.go` | 3 | 0 | 0 | onepass engine deferred to P4 (#383) |
 
 #### sha256
 

@@ -178,7 +178,7 @@ fn filters(cmd: &str) -> bool {
 }
 
 /// Flags: `--graph`, and `--depth` for `callers`. Any other `-x` is an error (upstream drops
-/// unknown flags silently, graphify-rs-0td.74).
+/// unknown flags silently, #412).
 fn parse(cmd: &str, args: &[String]) -> Result<Opts, Error> {
     let mut o = Opts {
         pos: Vec::new(),

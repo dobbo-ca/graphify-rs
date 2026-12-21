@@ -1,4 +1,4 @@
-//! D-162 (graphify-rs-0gc.75): nested types get owner-qualified ids, so `Left.Builder` and
+//! D-162 (#493): nested types get owner-qualified ids, so `Left.Builder` and
 //! `Right.Builder` no longer collide, and `Item.Builder` receivers resolve through the owner.
 //! Upstream 0.9.126 `test_nested_type_owners.py`, `test_java_nested_type_identity.py` (#5185).
 

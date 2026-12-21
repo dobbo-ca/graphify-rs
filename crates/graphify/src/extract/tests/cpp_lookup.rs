@@ -1,4 +1,4 @@
-//! graphify-rs-a9n C++ lookup gaps: data member nodes (a9n.16). Oracle: graphifyy 0.9.127,
+//! #307 C++ lookup gaps: data member nodes (a9n.16). Oracle: graphifyy 0.9.127,
 //! `extractors/engine.py:11651-11731` (field_declaration -> node, class `defines` field).
 
 use std::collections::BTreeSet;

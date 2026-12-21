@@ -1,5 +1,5 @@
 //! Go 1.27.4 regexp (RE2): the leftmost-first matcher over `regexp::syntax` programs. The
-//! backtrack and onepass engines are deferred (graphify-rs-aa6.8), so there is no `Engine` type:
+//! backtrack and onepass engines are deferred (#383), so there is no `Engine` type:
 //! every match runs on the NFA machine of `exec`, which gives the same results as all three Go
 //! engines. Strings and byte slices are searched as bytes; the `str` methods slice the subject at
 //! match positions, which are always rune boundaries.

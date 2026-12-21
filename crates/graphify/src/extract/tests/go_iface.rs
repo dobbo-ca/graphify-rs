@@ -1,5 +1,5 @@
 //! Go interface method declarations are method nodes owned by their interface
-//! (graphify-rs-a9n, upstream 0.9.127 `extractors/go.py`: `StoreIface -> .fetchRows()`), and a
+//! (#307, upstream 0.9.127 `extractors/go.py`: `StoreIface -> .fetchRows()`), and a
 //! call through an interface-typed receiver binds to that interface method.
 
 use crate::extract::kinds;

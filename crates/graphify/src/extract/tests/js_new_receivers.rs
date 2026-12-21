@@ -266,7 +266,7 @@ fn calls_from(body: &str, caller: &str) -> Vec<String> {
         .collect()
 }
 
-// graphify-rs-0gc.86 (JS part): `const h = helper; h()` calls helper. Upstream 0.9.127 does.
+// #494 (JS part): `const h = helper; h()` calls helper. Upstream 0.9.127 does.
 #[test]
 fn local_const_alias_calls_the_function() {
     let t = calls_from(

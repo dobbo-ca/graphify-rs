@@ -1,6 +1,6 @@
 //! Exit codes 3 (ambiguous) and 4 (no match) for `query`, `ask`, `explain` and `path`
 //! (graphify-rs-0td.17), `ask --seed` (graphify-rs-0td.16), `explain --all`
-//! (graphify-rs-0td.78) and the `ask --budget` TRUNCATED notice (graphify-rs-a9n.6).
+//! (#492) and the `ask --budget` TRUNCATED notice (graphify-rs-a9n.6).
 //! Ported from upstream graphify 0.9.127 `tests/test_lookup_exit_codes.py`; the `--budget`
 //! notice is `graphify/serve.py:1836`. graphify-go exits 1 (or 0 for `ask` and `query`) here.
 
