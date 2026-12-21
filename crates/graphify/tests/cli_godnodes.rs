@@ -220,3 +220,67 @@ fn test_god_nodes_cli_missing_graph_errors() {
     assert_eq!(r.code, Some(1));
     assert!(r.stderr.contains("graph file not found"), "{:?}", r.stderr);
 }
+
+/// Upstream `tests/test_god_nodes_exclude_hubs.py` `_graph`: one hub (degree 40), core (6), svc (4)
+/// and 40 leaves.
+fn hub_dir() -> TempDir {
+    let mut nodes = vec![r#"{"id":"hub","label":"Registry","file_type":"code","source_file":"u.py","source_location":"L1"}"#.to_string()];
+    let mut links = Vec::new();
+    for i in 0..40 {
+        nodes.push(format!(
+            r#"{{"id":"leaf{i}","label":"leaf{i}","file_type":"code","source_file":"l{i}.py","source_location":"L1"}}"#
+        ));
+        links.push(format!(
+            r#"{{"source":"hub","target":"leaf{i}","relation":"calls"}}"#
+        ));
+    }
+    for (name, deg) in [("core", 6), ("svc", 4)] {
+        nodes.push(format!(
+            r#"{{"id":"{name}","label":"{name}","file_type":"code","source_file":"{name}.py","source_location":"L1"}}"#
+        ));
+        for i in 0..deg {
+            links.push(format!(
+                r#"{{"source":"{name}","target":"leaf{i}","relation":"calls"}}"#
+            ));
+        }
+    }
+    let dir = TempDir::new();
+    let g = format!(
+        r#"{{"nodes":[{}],"links":[{}]}}"#,
+        nodes.join(","),
+        links.join(",")
+    );
+    write(&dir.join("graphify-out/graph.json"), &g);
+    dir
+}
+
+// Upstream `test_the_cli_command_takes_the_flag` and `test_a_bad_flag_value_is_a_usage_error`
+// (#410), the `god_nodes` spelling and the ` - N edges` text rows (cli.py:2381-2450).
+#[test]
+fn test_god_nodes_cli_exclude_hubs_and_alias() {
+    let dir = hub_dir();
+    assert_eq!(gods(&god(&dir, &["--json"]).stdout)[0].1, "Registry");
+    for flag in [&["--exclude-hubs", "90"][..], &["--exclude-hubs=90"]] {
+        let mut a = vec!["--json"];
+        a.extend_from_slice(flag);
+        let r = god(&dir, &a);
+        assert_eq!(r.code, Some(0), "{flag:?}: {}", r.stderr);
+        let g = gods(&r.stdout);
+        assert!(
+            !g.is_empty() && g.iter().all(|(_, l, _)| l != "Registry"),
+            "{flag:?}: {g:?}"
+        );
+    }
+    let bad = god(&dir, &["--exclude-hubs", "lots"]);
+    assert_eq!(bad.code, Some(1));
+    assert_eq!(
+        bad.stderr,
+        "graphify: --exclude-hubs must be a number (percentile 0-100)\n"
+    );
+    let alias = run_in(dir.path(), &["god_nodes", "--top", "1"], &[]);
+    assert_eq!(alias.code, Some(0), "{}", alias.stderr);
+    assert_eq!(
+        alias.stdout,
+        "God nodes (most connected):\n  1. Registry - 40 edges\n"
+    );
+}
