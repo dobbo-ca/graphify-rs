@@ -212,11 +212,14 @@ fn sample_types_members_cases_and_imports() {
             ".log() -dispatches_to-> .log()@L70",
         ],
     );
-    // Upstream draws no edge from a type to itself, and binds no call to a builtin.
+    // Upstream draws no edge from a type to itself, and binds no call to a builtin. Its graph
+    // keeps one edge per pair (D-164): `method` and `calls` replace a `references`.
     lacks(
         &edges,
         &[
             "DataProcessor -references-> DataProcessor@L18",
+            ".run() -references-> DataProcessor@L32",
+            "createProcessor() -references-> DataProcessor@L81",
             "sample.swift -contains-> DataProcessor@L69",
         ],
     );

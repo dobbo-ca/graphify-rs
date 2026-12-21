@@ -123,8 +123,7 @@ impl Builder {
                     if !self.seen.contains(&id) {
                         self.def(&id, &name, &format!("{name}()"), line(n));
                     }
-                    self.sw_signature(&id, n, src);
-                    self.sw_calls(&id, body_of(n), s, src);
+                    self.sw_calls_then_signature(&id, "", n, s, src);
                 }
                 "ERROR" => self.sw_top(n, s, src),
                 _ => {}
@@ -241,7 +240,7 @@ impl Builder {
         };
         for m in kids(body) {
             match m.kind() {
-                k if FUNC_KINDS.contains(&k) => self.sw_member(&id, m, s, src),
+                k if FUNC_KINDS.contains(&k) => self.sw_member(&id, &name, m, s, src),
                 "property_declaration" => self.sw_property(&id, &name, m, s, src),
                 "class_declaration" | "protocol_declaration" => self.sw_type(m, Some(&id), s, src),
                 "enum_entry" => self.sw_case(&id, &name, m, src),
@@ -252,7 +251,7 @@ impl Builder {
 
     /// A method, initializer, deinitializer or subscript of the type `owner_id`: `.name()`, a
     /// `method` edge, and a definition for call sites (a protocol requirement has no body).
-    fn sw_member(&mut self, owner_id: &str, m: Node<'_>, s: &Scan, src: &[u8]) {
+    fn sw_member(&mut self, owner_id: &str, owner: &str, m: Node<'_>, s: &Scan, src: &[u8]) {
         let name = func_name(m, src);
         // ponytail: an operator (`static func ==`) makes no id and no node; port upstream's
         // node for it if one is ever seen in a corpus.
@@ -279,19 +278,38 @@ impl Builder {
                 ..Def::default()
             });
         }
-        self.sw_signature(&mid, m, src);
-        self.sw_calls(&mid, body_of(m), s, src);
+        self.sw_calls_then_signature(&mid, owner, m, s, src);
     }
 
-    /// The types of a function's parameters and its return type (`engine.py:12048-12089`).
-    fn sw_signature(&mut self, fid: &str, f: Node<'_>, src: &[u8]) {
+    /// The calls of a function, then the types of its parameters and its return type
+    /// (`engine.py:12048-12089`). Upstream's graph keeps one edge per pair of nodes (D-164), and
+    /// a `method` or `calls` edge replaces the `references` of the same pair: so no reference
+    /// to `owner`, the type of a method, nor to a name the function calls bare (`Type()`).
+    fn sw_calls_then_signature(
+        &mut self,
+        fid: &str,
+        owner: &str,
+        f: Node<'_>,
+        s: &Scan,
+        src: &[u8],
+    ) {
+        let before = self.res.calls.len();
+        self.sw_calls(fid, body_of(f), s, src);
+        // ponytail: a bare call that binds to nothing still drops the reference of its name.
+        let called: HashSet<String> = self.res.calls[before..]
+            .iter()
+            .filter(|c| c.recv == 0)
+            .map(|c| self.res.call_text[c.callee as usize].clone())
+            .collect();
         let mut refs = Vec::new();
         for p in kids(f).filter(|p| p.kind() == "parameter") {
             refs.extend(type_refs(p.child_by_field_name("type"), src));
         }
         refs.extend(type_refs(f.child_by_field_name("return_type"), src));
         for (r, _) in refs {
-            self.ref_(fid, &r, "references", false, line(f));
+            if r != owner && !called.contains(&r) {
+                self.ref_(fid, &r, "references", false, line(f));
+            }
         }
     }
 
@@ -483,7 +501,7 @@ fn prop_type(p: Node<'_>, src: &[u8]) -> Option<String> {
             // `Type()`; `Outer.Inner()`.
             ("call_expression", "simple_identifier") => {
                 let t = node_text(head, src);
-                if t.chars().next().is_some_and(char::is_uppercase) {
+                if t.chars().next().is_some_and(gostd::unicode::is_upper) {
                     return Some(t.into_owned());
                 }
             }
@@ -495,7 +513,7 @@ fn prop_type(p: Node<'_>, src: &[u8]) -> Option<String> {
             // `Type.shared`.
             ("navigation_expression", "simple_identifier") => {
                 let t = node_text(head, src);
-                if t.chars().next().is_some_and(char::is_uppercase) {
+                if t.chars().next().is_some_and(gostd::unicode::is_upper) {
                     return Some(t.into_owned());
                 }
             }
@@ -549,7 +567,7 @@ fn recv_name(n: Node<'_>, src: &[u8]) -> Option<String> {
                 && !names.is_empty()
                 && names
                     .iter()
-                    .all(|s| s.chars().next().is_some_and(char::is_uppercase))
+                    .all(|s| s.chars().next().is_some_and(gostd::unicode::is_upper))
             {
                 return Some(names.join("."));
             }
