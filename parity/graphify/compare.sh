@@ -16,6 +16,7 @@ echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 #   .exit    ask or query exit 4 where Go exits 0; explain or path exit 3 or 4 where Go exits 1
 #   .stdout  ask stdout skipped (D-120); serve without its query_graph reply (D-120)
 #            explain, serve, path stdout with the D-121 confidence output Go does not print
+#            god-nodes stdout with the D-206 ` - D edges` rows
 #            (serve text is JSON-escaped: --\u003e and \u003c-- arrows)
 #   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
@@ -43,6 +44,11 @@ same() {
         -e 's/((-->|<--|--\\u003e|\\u003c--) [^\\]* \[[^]\\]*\]) \[[A-Z]+( [0-9.]+)?\]/\1/g' \
         -e '/^Path confidence: /d' "$2" > "$t"
       cmp -s "$g" "$t"; r=$?; rm -f "$t" "$g"; [ $r = 0 ] && return 0 ;;
+    # D-206: god-nodes text rows are `  N. label - D edges`; Go pads the label to 40 columns
+    god-nodes)
+      g=$(mktemp)
+      sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
+      cmp -s "$g" "$2"; r=$?; rm -f "$g"; [ $r = 0 ] && return 0 ;;
     esac ;;
   *.stderr)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
