@@ -61,6 +61,10 @@ pub(crate) struct CsIndex<'a> {
     alias_in: HashSet<String>,
     /// type id\0name of a type nested in it
     nested: HashSet<String>,
+    /// #493: type id\0name -> the id of the type of that name nested in it
+    nested_id: HashMap<String, String>,
+    /// #493: the ids of the nested types
+    nested_ids: HashSet<String>,
     /// name -> files with a nested type of it
     nested_in: HashMap<String, Vec<String>>,
     /// generic type ids an in-file stub hides
@@ -150,6 +154,8 @@ pub(crate) fn new_cs_index<'a>(
         aliased: HashSet::new(),
         alias_in: HashSet::new(),
         nested: HashSet::new(),
+        nested_id: HashMap::new(),
+        nested_ids: HashSet::new(),
         nested_in: HashMap::new(),
         shadow: HashSet::new(),
         stubs: HashSet::new(),
@@ -317,6 +323,22 @@ pub(crate) fn new_cs_index<'a>(
             }
             if seen.insert(format!("{id} {ns}{arity}")) {
                 *decls.entry(id.to_string()).or_default() += 1;
+            }
+        }
+        // #493: nested types and their methods, for a path that walks into them.
+        for e in &r.cs_nested {
+            match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
+                ["T", o, n, id] => {
+                    x.nested_id.insert(format!("{o}\0{n}"), id.to_string());
+                    x.nested_ids.insert(id.to_string());
+                }
+                ["M", t, n, id] => {
+                    let ids = x.mkey.entry(format!("{t}\0{}", cs_key(n))).or_default();
+                    if !contains(ids, id) {
+                        ids.push(id.to_string());
+                    }
+                }
+                _ => {}
             }
         }
         for d in &r.defs {
@@ -559,10 +581,22 @@ impl CsIndex<'_> {
             }
         } else if let Some(r) = recv.strip_prefix('!') {
             let (u, typ) = r.split_once(' ').unwrap_or(("", r));
+            // #493: a qualified declared type keeps the type name it had before here.
+            let u = u
+                .strip_prefix("@^")
+                .map_or(u, |p| p.split_once('|').map_or("", |x| x.1));
             untyped = u.is_empty();
             t = self.resolve(u, enc, true);
             if t.is_empty() {
                 t = self.resolve(typ, enc, true);
+            }
+            if t.is_empty() || t == "^" {
+                // #493: a type nested in the caller's own type.
+                t = self
+                    .nested_id
+                    .get(&format!("{enc}\0{typ}"))
+                    .cloned()
+                    .unwrap_or(t);
             }
             conf = Confidence::EXTRACTED;
         } else if let Some(p) = recv.strip_prefix('@') {
@@ -573,11 +607,32 @@ impl CsIndex<'_> {
                 Some((u, f)) => (u, f, true),
                 None => (r, "", false),
             };
-            if let Some(p) = u.strip_prefix('@') {
-                // D-142: a local typed by a path.
-                (t, conf) = self.path(p, enc);
+            if let Some(p) = u.strip_prefix("@^") {
+                // #493: a declared qualified type: by its path only to a nested type, as upstream;
+                // else as the type name it had before.
+                let (p, old) = p.split_once('|').unwrap_or((p, ""));
+                t = self.path(p, enc).0;
+                if !self.nested_ids.contains(&t) {
+                    t = if old.is_empty() {
+                        String::new()
+                    } else {
+                        self.resolve(old, enc, true)
+                    };
+                }
+            } else if let Some(p) = u.strip_prefix('@') {
+                // D-142: a local typed by a path; #493: its declared type is inferred, as
+                // upstream.
+                t = self.path(p, enc).0;
             } else {
                 t = self.resolve(u, enc, true);
+                if t.is_empty() || t == "^" {
+                    // #493: a type nested in the caller's own type.
+                    t = self
+                        .nested_id
+                        .get(&format!("{enc}\0{u}"))
+                        .cloned()
+                        .unwrap_or(t);
+                }
             }
             if !t.is_empty() && t != "^" && chain {
                 let hit = self.lookup(&t, None, f, &self.fields, None);
@@ -636,6 +691,17 @@ impl CsIndex<'_> {
         };
         let mut segs: Vec<&str> = p.split('.').collect();
         let head = segs[0];
+        // #493: a path from a type nested in `enc` (`Inner.M()` in `Outer`) names only nested types.
+        if let Some(id) = self.nested_id.get(&format!("{enc}\0{head}")) {
+            let mut t = id.clone();
+            for s in &segs[1..] {
+                let Some(id) = self.nested_id.get(&format!("{t}\0{s}")) else {
+                    return none;
+                };
+                t.clone_from(id);
+            }
+            return (t, Confidence::EXTRACTED);
+        }
         if self.member_named(enc, head, true) {
             return none;
         }
@@ -704,6 +770,11 @@ impl CsIndex<'_> {
         }
         let mut conf = Confidence::EXTRACTED;
         for s in &segs[i..] {
+            // #493: a type nested in `t` itself is the next step, named in source.
+            if let Some(id) = self.nested_id.get(&format!("{t}\0{s}")) {
+                t.clone_from(id);
+                continue;
+            }
             if self.member_named(&t, s, false) {
                 return none;
             }

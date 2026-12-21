@@ -206,6 +206,7 @@ fn full() -> Result {
             "Handler hc net/http.Client".to_string(),
         ],
         ts_fields: vec!["a_ts_c\ti\trepo\tRepo".to_string()],
+        cs_nested: vec!["T a b a_b".to_string()],
         over_budget: true,
         plain_c: true,
         rust_only: vec![s(24)],
