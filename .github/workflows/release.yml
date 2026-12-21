@@ -37,9 +37,9 @@ jobs:
         run: |
           # cli/main.rs reads these at compile time (option_env!); `graphify version` prints them.
           export GRAPHIFY_VERSION="${VERSION}" GRAPHIFY_COMMIT="${GITHUB_SHA}" GRAPHIFY_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          cargo build --release --locked -p graphify --target ${{ matrix.target }}
+          cargo build --profile dist --locked -p graphify --target ${{ matrix.target }}
           name="graphify-rs-${VERSION}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
-          cp "target/${{ matrix.target }}/release/graphify" graphify
+          cp "target/${{ matrix.target }}/dist/graphify" graphify
           tar czf "$name" graphify
           shasum -a 256 "$name" | cut -d' ' -f1 > "$name.sha256"
           ./graphify version
