@@ -418,7 +418,8 @@ impl CppTypes {
         }
         for part in edges.iter_mut() {
             part.retain(|e| {
-                !(e.relation == Relation::CONTAINS && to.contains_key(e.target.as_str()))
+                !(matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
+                    && to.contains_key(e.target.as_str()))
             });
             for e in part.iter_mut() {
                 if let Some(&(x, _)) = to.get(e.source.as_str()) {
@@ -447,7 +448,8 @@ impl CppTypes {
         }
         for part in edges.iter_mut() {
             part.retain(|e| {
-                !(e.relation == Relation::CONTAINS && to.contains_key(e.target.as_str()))
+                !(matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
+                    && to.contains_key(e.target.as_str()))
             });
             for e in part.iter_mut() {
                 if let Some(&d) = to.get(e.source.as_str()) {

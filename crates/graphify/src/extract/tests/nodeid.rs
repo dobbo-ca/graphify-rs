@@ -119,7 +119,7 @@ fn test_sibling_owner_rules() {
         ),
         ("a/widget.py", "class Widget:\n    pass\n"),
     ]);
-    let want = ["p.h:Msg", "contains", "p.cc:Msg.run()"];
+    let want = ["p.h:Msg", "method", "p.cc:Msg.run()"];
     assert!(has(&edges, want), "missing edge {want:?}\n{edges:?}");
     assert!(
         !has(
@@ -155,7 +155,7 @@ fn test_cpp_out_of_line_method_owner_in_header() {
         "missing Foo.bar() in foo.cpp: {nodes:?}"
     );
     for want in [
-        ["lib/foo.h:Foo", "contains", "lib/foo.cpp:Foo.bar()"],
+        ["lib/foo.h:Foo", "method", "lib/foo.cpp:Foo.bar()"],
         ["lib/foo.cpp:foo.cpp", "contains", "lib/foo.cpp:Foo.bar()"],
         ["lib/foo.cpp:Foo.bar()", "calls", "lib/foo.h:Foo.baz()"],
     ] {

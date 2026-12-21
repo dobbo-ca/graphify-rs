@@ -50,7 +50,7 @@ fn test_extract_cpp() {
     };
     // Inline method scoped under its class, with a contains edge.
     assert!(
-        has("Server", "contains", "Server.start()"),
+        has("Server", "method", "Server.start()"),
         "expected Server --contains--> Server.start"
     );
     // Same-file call: Server.start -> boot.

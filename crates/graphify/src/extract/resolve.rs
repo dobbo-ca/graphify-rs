@@ -1331,11 +1331,17 @@ pub fn resolve_parts(
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
-        let mut in_sibling: HashMap<&str, &str> = HashMap::new(); // method id -> type id
+        // method id -> type id, and whether the edge is a C/C++ `method` (#311, D-167): not for a
+        // constructor or destructor, which upstream makes no node of
+        let mut in_sibling: HashMap<&str, (&str, bool)> = HashMap::new();
+        let ext = to_lower(path::ext(&r.file));
+        let c_fam = is_c_source(&ext) || is_c_header(&ext);
         for d in &r.defs {
             let o = text(&owner, &d.id);
             if !d.owner.is_empty() && !o.contains('\x00') {
-                in_sibling.insert(&d.id, o);
+                let ctor =
+                    d.name.starts_with('~') || d.owner.rsplit("::").next() == Some(d.name.as_str());
+                in_sibling.insert(&d.id, (o, c_fam && !ctor));
             }
         }
         if in_sibling.is_empty() {
@@ -1343,12 +1349,15 @@ pub fn resolve_parts(
         }
         for e in &r.edges {
             // the file's contains edge gives the location
-            if let Some(&o) = in_sibling.get(e.target.as_str())
+            if let Some(&(o, method)) = in_sibling.get(e.target.as_str())
                 && !o.is_empty()
                 && e.relation == Relation::CONTAINS
             {
                 let mut e = e.clone();
                 e.source = o.to_string();
+                if method {
+                    e.relation = Relation::METHOD;
+                }
                 owned.push(e);
             }
         }
