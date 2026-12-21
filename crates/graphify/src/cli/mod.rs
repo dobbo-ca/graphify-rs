@@ -137,7 +137,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"path" => main::cmd_path(rest, stdout, stderr),
         b"def" | b"callers" | b"callees" | b"chain" | b"importers" | b"tests" | b"outline"
         | b"show" => lookup::cmd_lookup(cmd.as_encoded_bytes(), rest, stdout, stderr),
-        b"god-nodes" => main::cmd_god_nodes(rest, stdout, stderr),
+        b"god-nodes" | b"god_nodes" => main::cmd_god_nodes(rest, stdout, stderr),
         // D-147 (upstream 0.9.126): the text of a Markdown section; file-level import cycles.
         b"section" => section::cmd_section(rest, stdout, stderr),
         b"cycles" | b"import-cycles" | b"import_cycles" => {
@@ -206,7 +206,7 @@ usage:
   graphify outline FILE        symbols of FILE by line [--graph path]
   graphify show NAME           the full source body of a symbol [--graph path]
   (def, callers, callees, chain, importers, tests, outline, show and query also take --ref REV: answer for another git revision, without a checkout)
-  graphify god-nodes           most-connected nodes [--top N --graph path --json]
+  graphify god-nodes           most-connected nodes [--top N --exclude-hubs P --graph path --json]
   graphify section "X"         print the text of a Markdown section (heading and subsections) [--max-chars N --graph path]; "docs/api.md::X" picks X in one file; exit 3 ambiguous, 4 no match
   graphify cycles              circular import dependencies at the file level [--max-length N --top N --graph path --json]
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]

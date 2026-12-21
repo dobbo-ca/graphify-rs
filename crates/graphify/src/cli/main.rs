@@ -1606,10 +1606,28 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
 /// Go `cmdGodNodes`: `god-nodes [--top N] [--graph path] [--json]`.
 pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     let (positionals, graph_path) = parse_graph_flag(strs(args));
-    let (mut top, mut as_json) = (10, false);
+    let (mut top, mut as_json, mut hubs) = (10, false, 0);
     let mut i = 0;
     while i < positionals.len() {
         let a = positionals[i].as_str();
+        let hub_val = if let (Some(v), "--exclude-hubs") = (positionals.get(i + 1), a) {
+            i += 1;
+            Some(v.as_str())
+        } else {
+            a.strip_prefix("--exclude-hubs=")
+        };
+        if let Some(v) = hub_val {
+            // Upstream takes a float percentile; analyze::god_nodes takes Go's int (#410).
+            hubs = match v.parse::<f64>() {
+                Ok(p) if p.fract() == 0.0 => p as i64,
+                _ => {
+                    let e = "--exclude-hubs must be a number (percentile 0-100)";
+                    return Err(Error::Msg(e.to_string()));
+                }
+            };
+            i += 1;
+            continue;
+        }
         let val = if a == "--json" {
             as_json = true;
             i += 1;
@@ -1621,7 +1639,8 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Re
             v
         } else {
             return Err(Error::Msg(
-                "usage: graphify god-nodes [--top N] [--graph path] [--json]".to_string(),
+                "usage: graphify god-nodes [--top N] [--exclude-hubs P] [--graph path] [--json]"
+                    .to_string(),
             ));
         };
         match atoi(val) {
@@ -1633,7 +1652,7 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Re
         i += 1;
     }
     let g = load_graph_at(graph_path)?;
-    let gods = analyze::god_nodes(&model_of(&g), top, 0);
+    let gods = analyze::god_nodes(&model_of(&g), top, hubs);
     if as_json {
         return encode_indented(stdout, &gods);
     }
@@ -1642,7 +1661,14 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Re
     }
     w!(stdout, "God nodes (most connected):\n")?;
     for (i, n) in gods.iter().enumerate() {
-        w!(stdout, "  {}. {:<40} {} edges\n", i + 1, n.label, n.degree)?;
+        // Upstream's text row (cli.py:2450), as the MCP tool prints it.
+        w!(
+            stdout,
+            "  {}. {} - {} edges\n",
+            i + 1,
+            security::sanitize_label(&n.label),
+            n.degree
+        )?;
     }
     Ok(())
 }
