@@ -163,7 +163,7 @@ fn ask_seed_starts_the_traversal_at_the_node() {
         let args: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
         let r = go(&fixture(), &args);
         assert_eq!(r.code, Some(0), "{args:?}: {}", r.stderr);
-        assert!(r.stdout.contains("Start: [run()]"), "{}", r.stdout);
+        assert!(r.stdout.contains("Start: ['run()']"), "{}", r.stdout);
         assert!(r.stdout.contains("BetaClient"), "{}", r.stdout);
     }
 }
@@ -185,7 +185,7 @@ fn ask_seed_is_repeatable_and_reports_the_unresolved_ones() {
     );
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(
-        r.stdout.contains("Start: [run(), island()]"),
+        r.stdout.contains("Start: ['run()', 'island()']"),
         "{}",
         r.stdout
     );
@@ -207,7 +207,7 @@ fn ask_seed_ambiguous_is_skipped_when_another_seed_resolves() {
             &["ask", "zzqq", "--seed", "run()", "--seed", tie],
         );
         assert_eq!(r.code, Some(0), "{tie}: {}{}", r.stdout, r.stderr);
-        assert!(r.stdout.contains("Start: [run()]"), "{}", r.stdout);
+        assert!(r.stdout.contains("Start: ['run()']"), "{}", r.stdout);
         assert!(
             r.stdout
                 .contains(&format!("| Unresolved seeds (skipped): ['{tie}']")),
@@ -461,7 +461,7 @@ fn ask_member_name_of_two_nodes_exits_3() {
 fn ask_qualified_name_seeds_one_node() {
     let r = go(&nonce_fixture(), &["ask", "A.nonce()"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    assert!(r.stdout.contains("Start: [A.nonce()] |"), "{}", r.stdout);
+    assert!(r.stdout.contains("Start: ['A.nonce()'] |"), "{}", r.stdout);
 }
 
 /// A chain `alpha - bravo - charlie - delta`: `--depth` and `.graphifyrc` `query_depth` decide

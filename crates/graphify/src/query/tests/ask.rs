@@ -378,7 +378,7 @@ fn test_ask_stored_direction_and_site() {
             ),
         ],
     ));
-    let want = "Traversal: BFS depth=2 | Start: [beta()] | 3 nodes found\n\nNODE beta() [src=m.py loc=L5 community=0]\nNODE m.py [src=m.py loc=L1 community=0]\nNODE alpha() [src=m.py loc=L1 community=0]\nEDGE m.py --contains [EXTRACTED]--> beta() at=m.py:L5\nEDGE beta() --calls [INFERRED]--> alpha() at=m.py:L6\nEDGE m.py --contains [EXTRACTED]--> alpha() at=m.py:L1";
+    let want = "Traversal: BFS depth=2 | Start: ['beta()'] | 3 nodes found\n\nNODE beta() [src=m.py loc=L5 community=0]\nNODE m.py [src=m.py loc=L1 community=0]\nNODE alpha() [src=m.py loc=L1 community=0]\nEDGE m.py --contains [EXTRACTED]--> beta() at=m.py:L5\nEDGE beta() --calls [INFERRED]--> alpha() at=m.py:L6\nEDGE m.py --contains [EXTRACTED]--> alpha() at=m.py:L1";
     let got = ask(&g, "beta", false, 2, 2000, &[]);
     assert_eq!(got, want, "got:\n{got}\nwant:\n{want}");
 }
@@ -430,7 +430,7 @@ fn test_ask_parallel_relations() {
             ),
         ],
     ));
-    let want = "Traversal: BFS depth=2 | Start: [make_alpha()] | 3 nodes found\n\nNODE make_alpha() [src=a.py loc=L4 community=0]\nNODE Alpha [src=a.py loc=L1 community=0]\nNODE a.py [src=a.py loc=L1 community=0]\nEDGE a.py --contains [EXTRACTED]--> make_alpha() at=a.py:L4\nEDGE make_alpha() --calls [INFERRED]--> Alpha at=a.py:L5\nEDGE make_alpha() --references [EXTRACTED]--> Alpha at=a.py:L4\nEDGE a.py --contains [EXTRACTED]--> Alpha at=a.py:L1";
+    let want = "Traversal: BFS depth=2 | Start: ['make_alpha()'] | 3 nodes found\n\nNODE make_alpha() [src=a.py loc=L4 community=0]\nNODE Alpha [src=a.py loc=L1 community=0]\nNODE a.py [src=a.py loc=L1 community=0]\nEDGE a.py --contains [EXTRACTED]--> make_alpha() at=a.py:L4\nEDGE make_alpha() --calls [INFERRED]--> Alpha at=a.py:L5\nEDGE make_alpha() --references [EXTRACTED]--> Alpha at=a.py:L4\nEDGE a.py --contains [EXTRACTED]--> Alpha at=a.py:L1";
     let got = ask(&g, "make_alpha", false, 2, 2000, &[]);
     assert_eq!(got, want, "got:\n{got}\nwant:\n{want}");
     let got = ask(&g, "make_alpha", false, 2, 2000, &rels(&["calls"]));
@@ -493,7 +493,7 @@ fn test_ask_hop_order() {
             link_json("l3", "h", "calls", "EXTRACTED", "m.py", "L6", ""),
         ],
     ));
-    let want = "Traversal: BFS depth=2 | Start: [zeta()] | 3 nodes found\n\nNODE zeta() [src=m.py loc=L1 community=0]\nNODE xray() [src=m.py loc=L2 community=0]\nNODE hub() [src=m.py loc=L3 community=0]\nEDGE zeta() --calls [EXTRACTED]--> xray() at=m.py:L1\nEDGE xray() --calls [EXTRACTED]--> hub() at=m.py:L2";
+    let want = "Traversal: BFS depth=2 | Start: ['zeta()'] | 3 nodes found\n\nNODE zeta() [src=m.py loc=L1 community=0]\nNODE xray() [src=m.py loc=L2 community=0]\nNODE hub() [src=m.py loc=L3 community=0]\nEDGE zeta() --calls [EXTRACTED]--> xray() at=m.py:L1\nEDGE xray() --calls [EXTRACTED]--> hub() at=m.py:L2";
     let got = ask(&g, "zeta", false, 2, 2000, &[]);
     assert_eq!(got, want, "got:\n{got}\nwant:\n{want}");
 }

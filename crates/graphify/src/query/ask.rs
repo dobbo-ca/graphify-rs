@@ -155,7 +155,8 @@ fn ask_inner(
     } else {
         ("BFS", bfs_traverse(g, &adj, &deg, &seeds, depth))
     };
-    let seed_labels: Vec<&str> = seeds.iter().map(|id| node_label(g, id)).collect();
+    // a Python list repr, as upstream (#435)
+    let seed_labels: Vec<String> = seeds.iter().map(|id| py_repr(node_label(g, id))).collect();
     let skipped = if unresolved.is_empty() {
         String::new()
     } else {
@@ -1065,6 +1066,31 @@ fn subgraph_to_text(
         );
     }
     (String::new(), output)
+}
+
+/// Python `repr` of a str: single quotes unless the text has a `'` and no `"`.
+fn py_repr(s: &str) -> String {
+    let q = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(q);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
 }
 
 /// Go `attributesText`: a node's attributes as one lowercased "key value ..." string; empty for
