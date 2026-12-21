@@ -178,6 +178,8 @@ fn tool_handler(name: &str) -> Option<Handler> {
         "surprising_connections" => McpServer::tool_surprising,
         "graph_stats" => McpServer::tool_graph_stats,
         "shortest_path" => McpServer::tool_shortest_path,
+        "affected" => McpServer::tool_affected,
+        "import_cycles" => McpServer::tool_import_cycles,
         _ => return None,
     };
     Some(h)
@@ -507,6 +509,60 @@ impl McpServer {
             out.push('\n');
         }
         out + &commit_line(g)
+    }
+
+    /// Upstream 0.9.126 `_tool_affected` (#376): what `graphify affected <target>` prints, depth
+    /// 1-6 (default 2), `relations` a list (or one string) of relations.
+    fn tool_affected(&self, args: &Args) -> String {
+        let target = trim_space(arg_string(args, "target"));
+        if target.is_empty() {
+            return "Provide a target (node id, label or file path).".to_string();
+        }
+        let depth = match safe_int_arg(args, "depth", 2) {
+            Ok(d) => d.clamp(1, 6),
+            Err(e) => return e,
+        };
+        let relations = match args.get("relations") {
+            Some(Value::String(r)) => vec![r.clone()],
+            _ => arg_strings(args, "relations"),
+        };
+        let g = &self.ctx.g;
+        let (mut files, mut seeds) = (Vec::new(), Vec::new());
+        if super::main::is_file_seed(g, target) {
+            files.push(target.to_string());
+        } else {
+            let mut err = Vec::new();
+            match super::lookup::resolve_seed(g, target, &mut err) {
+                Ok(id) => seeds.push(id),
+                Err(_) => {
+                    let e = go_lossy(&err).trim_end_matches('\n').to_string();
+                    return if e.is_empty() {
+                        format!("No unique node match for {target}")
+                    } else {
+                        e
+                    };
+                }
+            }
+        }
+        let opts = query::AffectedOptions { depth, relations };
+        let out = super::main::affected_text(g, &files, &seeds, &opts);
+        out.trim_end_matches('\n').to_string()
+    }
+
+    /// Upstream 0.9.126 `_import_cycles_text` (#376): `graphify cycles` as an MCP tool.
+    fn tool_import_cycles(&self, args: &Args) -> String {
+        let max_len = match safe_int_arg(args, "max_cycle_length", 5) {
+            Ok(n) => n.max(1),
+            Err(e) => return e,
+        };
+        let top = match safe_int_arg(args, "top_n", 20) {
+            Ok(n) => n.max(0),
+            Err(e) => return e,
+        };
+        match super::section::cycles_report(&self.ctx.g, max_len, top, false) {
+            Ok(s) => s,
+            Err(e) => format!("Error: {e}"),
+        }
     }
 
     /// Go `toolShortestPath`.
@@ -944,6 +1000,48 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
                     ),
                 ],
                 &["source", "target"],
+            ),
+        ),
+        tool(
+            "affected",
+            "Reverse traversal: list the nodes that would be impacted by changing a node (callers, importers, referencing files). Like `graphify affected`.",
+            schema(
+                vec![
+                    (
+                        "target",
+                        typed("string", "Node id, unique label, or file path"),
+                    ),
+                    ("depth", typed("integer", "Reverse traversal depth")),
+                    (
+                        "relations",
+                        object(vec![
+                            ("type", s("array")),
+                            ("items", str_()),
+                            (
+                                "description",
+                                s("Optional relation filter; defaults to the same set as the CLI"),
+                            ),
+                        ]),
+                    ),
+                ],
+                &["target"],
+            ),
+        ),
+        tool(
+            "import_cycles",
+            "Detect circular import dependencies at the file level (shortest cycles first).",
+            schema(
+                vec![
+                    (
+                        "max_cycle_length",
+                        typed("integer", "Maximum cycle length to report"),
+                    ),
+                    (
+                        "top_n",
+                        typed("integer", "Maximum number of cycles to return"),
+                    ),
+                ],
+                &[],
             ),
         ),
     ]

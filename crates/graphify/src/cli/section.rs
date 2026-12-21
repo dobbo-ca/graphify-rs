@@ -189,7 +189,12 @@ pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resul
 }
 
 /// The text `cycles` prints for the loaded graph `g`.
-fn cycles_report(g: &query::Graph, max_len: i64, top: i64, as_json: bool) -> Result<String, Error> {
+pub(super) fn cycles_report(
+    g: &query::Graph,
+    max_len: i64,
+    top: i64,
+    as_json: bool,
+) -> Result<String, Error> {
     let cycles = if top < 1 {
         Vec::new()
     } else {

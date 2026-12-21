@@ -1817,7 +1817,7 @@ pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
 
 /// Whether an `affected` argument names a file: a corpus `source_file`, a file on disk, or a path
 /// (has `/` or `\`, no `:`), so a deleted file is skipped as in Go, not looked up as a symbol.
-fn is_file_seed(g: &query::Graph, a: &str) -> bool {
+pub(super) fn is_file_seed(g: &query::Graph, a: &str) -> bool {
     let a = a.strip_prefix("./").unwrap_or(a);
     Path::new(a).exists()
         || g.nodes.iter().any(|n| n.source_file == a)
@@ -1866,22 +1866,29 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         }
         w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
     }
-    let res = query::affected_seeds(
-        &g,
-        &files,
-        &seeds,
-        &query::AffectedOptions { depth, relations },
-    );
+    let opts = query::AffectedOptions { depth, relations };
+    w!(stdout, "{}", affected_text(&g, &files, &seeds, &opts))
+}
+
+/// The `changed`/`impacted` report of `affected` (also the MCP `affected` tool, #376).
+pub(super) fn affected_text(
+    g: &query::Graph,
+    files: &[String],
+    seeds: &[String],
+    opts: &query::AffectedOptions,
+) -> String {
+    let res = query::affected_seeds(g, files, seeds, opts);
     if res.changed.is_empty() {
-        return w!(stdout, "no graph nodes are defined in those files\n");
+        return "no graph nodes are defined in those files\n".to_string();
     }
+    let mut out = String::new();
     for (title, ns) in [("changed", &res.changed), ("impacted", &res.impacted)] {
-        w!(stdout, "{title} ({}):\n", ns.len())?;
+        out += &format!("{title} ({}):\n", ns.len());
         for n in ns {
-            w!(stdout, "  {:<40} {}\n", n.label, loc_of(n))?;
+            out += &format!("  {:<40} {}\n", n.label, loc_of(n));
         }
     }
-    Ok(())
+    out
 }
 
 /// Go `cmdDiff`: `diff <old.json> <new.json> [--json]`.

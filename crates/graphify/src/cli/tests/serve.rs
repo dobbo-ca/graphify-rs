@@ -354,8 +354,8 @@ fn test_serve_protocol_handshake() {
     );
     let list = object(&resps[1].result);
     match list.get("tools") {
-        Some(Value::Array(tools)) => assert_eq!(tools.len(), 8, "expected 8 tools advertised"),
-        other => panic!("expected 8 tools advertised, got {other:?}"),
+        Some(Value::Array(tools)) => assert_eq!(tools.len(), 10, "expected 10 tools advertised"),
+        other => panic!("expected 10 tools advertised, got {other:?}"),
     }
 }
 
@@ -908,5 +908,57 @@ fn test_tool_get_neighbors_edge_location() {
         out.contains("  <-- Gamma() [calls] [EXTRACTED]\n")
             || out.ends_with("  <-- Gamma() [calls] [EXTRACTED]"),
         "{out}"
+
+// #376 (upstream 0.9.126 serve.py:3430 `affected`, :3539 `import_cycles`): both tools are listed
+// and dispatched; affected prints what `graphify affected` prints for the target.
+#[test]
+fn test_tool_affected_and_import_cycles() {
+    let names: Vec<String> = tool_defs()
+        .iter()
+        .filter_map(|t| match t.get("name") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    for want in ["affected", "import_cycles"] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "{want} not listed: {names:?}"
+        );
+        assert!(super::tool_handler(want).is_some(), "{want} has no handler");
+    }
+    let srv = server_of(
+        r#"{"directed": true, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"a","label":"a.py","file_type":"code","source_file":"a.py","source_location":"L1"},
+    {"id":"b","label":"b.py","file_type":"code","source_file":"b.py","source_location":"L1"},
+    {"id":"f","label":"f()","file_type":"code","source_file":"a.py","source_location":"L3"},
+    {"id":"g","label":"g()","file_type":"code","source_file":"b.py","source_location":"L4"}
+  ],
+  "links": [
+    {"source":"a","target":"b","relation":"imports_from","confidence":"EXTRACTED"},
+    {"source":"b","target":"a","relation":"imports_from","confidence":"EXTRACTED"},
+    {"source":"a","target":"f","relation":"contains","confidence":"EXTRACTED"},
+    {"source":"b","target":"g","relation":"contains","confidence":"EXTRACTED"},
+    {"source":"g","target":"f","relation":"calls","confidence":"EXTRACTED"}
+  ]
+}"#,
+    );
+    let out = srv.tool_affected(&args(&[("target", s("f()"))]));
+    assert!(
+        out.starts_with("changed (1):\n") && out.contains("impacted (") && out.contains("g()"),
+        "{out}"
+    );
+    assert_eq!(
+        srv.tool_affected(&args(&[])),
+        "Provide a target (node id, label or file path)."
+    );
+    let none = srv.tool_affected(&args(&[("target", s("nosuch"))]));
+    assert!(none.contains("nosuch"), "{none}");
+    let cyc = srv.tool_import_cycles(&args(&[]));
+    assert!(cyc.contains("a.py") && cyc.contains("b.py"), "{cyc}");
+    assert_eq!(
+        srv.tool_import_cycles(&args(&[("top_n", Value::Bool(true))])),
+        "error: top_n must be an integer"
     );
 }
