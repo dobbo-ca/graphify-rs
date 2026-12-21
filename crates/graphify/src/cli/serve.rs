@@ -375,8 +375,15 @@ impl McpServer {
                 continue;
             }
             let arrow = if nb.direction == "<-" { "<--" } else { "-->" };
+            // Upstream `_neighbor_lines` (#402): the edge's site, left off with no location.
+            let at = if nb.edge_location.is_empty() {
+                String::new()
+            } else {
+                let (f, l) = (&nb.edge_file, &nb.edge_location);
+                format!(" at={}:{}", sanitize_label(f), sanitize_label(l))
+            };
             items.push(format!(
-                "  {arrow} {} [{}] [{}]",
+                "  {arrow} {} [{}] [{}]{at}",
                 sanitize_label(&nb.label),
                 sanitize_label(&nb.relation),
                 sanitize_label(&nb.confidence)

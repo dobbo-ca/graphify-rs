@@ -548,6 +548,9 @@ pub struct Neighbor {
     pub degree: i64,
     /// The edge's confidence tag, `INFERRED 0.85` or a bare `EXTRACTED` (B62, D-121).
     pub confidence: String,
+    /// The edge's own `source_file` and `source_location` (MCP `get_neighbors` ` at=`, #402).
+    pub edge_file: String,
+    pub edge_location: String,
 }
 
 /// Go `Explanation`: a node plus its neighbours.
@@ -618,6 +621,8 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             file,
             degree: g.adj.get(other).map_or(0, |s| s.len() as i64),
             confidence: conf_tag(l),
+            edge_file: l.source_file.clone(),
+            edge_location: l.source_location.clone(),
         });
     }
     // Most-connected neighbours first; (relation, label, direction) breaks ties.

@@ -880,3 +880,33 @@ fn test_tool_query_graph_token_budget_numeric_string() {
     assert_eq!(q(Some(s("50"))), num);
     assert_ne!(q(None), num);
 }
+
+// #402 (upstream serve.py `_neighbor_lines`): each line ends with ` at=<edge source_file>:<edge
+// source_location>`, left off when the edge has no location.
+#[test]
+fn test_tool_get_neighbors_edge_location() {
+    let srv = server_of(
+        r#"{"directed": true, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"alpha","label":"Alpha()","file_type":"code","source_file":"a.go","source_location":"L3"},
+    {"id":"beta","label":"Beta()","file_type":"code","source_file":"a.go","source_location":"L5"},
+    {"id":"gamma","label":"Gamma()","file_type":"code","source_file":"a.go","source_location":"L9"}
+  ],
+  "links": [
+    {"source":"beta","target":"alpha","relation":"calls","confidence":"EXTRACTED","source_file":"a.go","source_location":"L6"},
+    {"source":"gamma","target":"beta","relation":"calls","confidence":"EXTRACTED"}
+  ]
+}"#,
+    );
+    let out = srv.tool_get_neighbors(&args(&[("label", s("Beta"))]));
+    assert!(
+        out.contains("  --> Alpha() [calls] [EXTRACTED] at=a.go:L6\n")
+            || out.ends_with("  --> Alpha() [calls] [EXTRACTED] at=a.go:L6"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  <-- Gamma() [calls] [EXTRACTED]\n")
+            || out.ends_with("  <-- Gamma() [calls] [EXTRACTED]"),
+        "{out}"
+    );
+}
