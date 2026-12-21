@@ -196,7 +196,7 @@ usage:
   graphify query <pattern>     find nodes by name (regex, case-insensitive) [--no-docs --no-tests]; exit 4 when nothing matches
   graphify ask "<question>"    NL retrieval: relevant subgraph as text [--dfs --budget N --context REL --graph path]
   graphify explain <node>      show a node and its neighbours [--graph path]
-  graphify path <from> <to>    shortest dependency path between two nodes [--undirected --graph path]
+  graphify path <from> <to>    shortest dependency path between two nodes [--directed|--undirected --graph path]
   graphify def NAME            file:line and source line of a definition [--no-docs --no-tests --graph path]; NAME is Name, Class.method or FILE:NAME; exit 3 ambiguous, 4 no match
   graphify callers NAME        every call site of NAME, checked against rg [--depth N --no-docs --no-tests --graph path]
   graphify callees NAME        what NAME calls [--no-docs --no-tests --graph path]

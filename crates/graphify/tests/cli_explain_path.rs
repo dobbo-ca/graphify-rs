@@ -146,7 +146,36 @@ fn test_cmd_path_annotates_hops() {
     ok(&r, "path a c --undirected");
     assert_eq!(
         r.stdout,
-        "a() --calls [INFERRED]--> b() <--imports [EXTRACTED]-- c()\nPath confidence: INFERRED (weakest hop 1: calls)\n"
+        "Shortest path (2 hops):\n  a() --calls [INFERRED]--> b() <--imports [EXTRACTED]-- c()\nPath confidence: INFERRED (weakest hop 1: calls)\n"
+    );
+}
+
+// #414 (upstream cli.py:2555-2578, #2487): --directed is the default and a no-op; with
+// --undirected it is an error.
+#[test]
+fn test_cmd_path_directed_flag() {
+    let dir = TempDir::new();
+    graph(
+        &dir,
+        "graphify-out/graph.json",
+        r#"{"nodes":[{"id":"a","label":"caller()"},{"id":"b","label":"helper()"}],"links":[{"source":"a","target":"b","relation":"calls","confidence":"INFERRED"}]}"#,
+    );
+    let r = go(dir.path(), &["path", "caller()", "helper()", "--directed"]);
+    ok(&r, "path --directed");
+    assert!(
+        r.stdout
+            .starts_with("Shortest path (1 hops):\n  caller() --calls [INFERRED]--> helper()\n"),
+        "{:?}",
+        r.stdout
+    );
+    let both = go(
+        dir.path(),
+        &["path", "caller()", "helper()", "--directed", "--undirected"],
+    );
+    assert_eq!(both.code, Some(1));
+    assert_eq!(
+        both.stderr,
+        "graphify: --directed and --undirected are mutually exclusive\n"
     );
 }
 
@@ -194,7 +223,7 @@ fn test_cmd_path_directed_contains_reverse() {
     ok(&r, "path run() b.py");
     assert_eq!(
         r.stdout,
-        "run() --calls [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
+        "Shortest path (2 hops):\n  run() --calls [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
@@ -207,8 +236,7 @@ const PATCH_GRAPH: &str = concat!(
     r#""links": [{"source": "create_patch", "target": "validate", "relation": "calls", "confidence": "EXTRACTED"}]}"#,
 );
 
-// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (1 hops):`
-// -> P3
+// D-121 adds the Path confidence line; D-208 the `Shortest path (N hops):` header.
 #[test]
 fn test_forward_arrow() {
     let dir = TempDir::new();
@@ -220,12 +248,11 @@ fn test_forward_arrow() {
     ok(&r, "path");
     assert_eq!(
         r.stdout,
-        "createPatchHandler() --calls [EXTRACTED]--> validateSanitySession()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
+        "Shortest path (1 hops):\n  createPatchHandler() --calls [EXTRACTED]--> validateSanitySession()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
-// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (1 hops):`
-// -> P3
+// D-121 adds the Path confidence line; D-208 the `Shortest path (N hops):` header.
 #[test]
 fn test_reverse_arrow() {
     let dir = TempDir::new();
@@ -242,7 +269,7 @@ fn test_reverse_arrow() {
     ok(&r, "path --undirected");
     assert_eq!(
         r.stdout,
-        "validateSanitySession() <--calls [EXTRACTED]-- createPatchHandler()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
+        "Shortest path (1 hops):\n  validateSanitySession() <--calls [EXTRACTED]-- createPatchHandler()\nPath confidence: EXTRACTED (weakest hop 1: calls)\n"
     );
 }
 
@@ -277,8 +304,7 @@ fn test_path_deterministic_across_hash_seeds() {
 }
 
 // A file-to-file dependency that only closes through a contained symbol still resolves.
-// D-121 adds the Path confidence line; upstream 0.9.107 also prints `Shortest path (2 hops):`
-// -> P3
+// D-121 adds the Path confidence line; D-208 the `Shortest path (N hops):` header.
 #[test]
 fn test_path_routes_through_a_contains_edge_to_reach_the_file() {
     let dir = TempDir::new();
@@ -298,6 +324,6 @@ fn test_path_routes_through_a_contains_edge_to_reach_the_file() {
     ok(&r, "path a.py b.py");
     assert_eq!(
         r.stdout,
-        "a.py --imports [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: imports)\n"
+        "Shortest path (2 hops):\n  a.py --imports [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: imports)\n"
     );
 }
