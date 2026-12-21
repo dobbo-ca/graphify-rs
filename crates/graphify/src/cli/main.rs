@@ -972,9 +972,37 @@ pub(crate) fn update_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result
     Ok(root.to_string())
 }
 
+/// Upstream `update` (cli.py:2779-2797): an unknown option or a second path exits 2 (#412);
+/// Go takes either as the root. The `build` flags Go's update accepts stay valid.
+fn reject_update_args(args: &[OsString], stderr: Out<'_>) -> Result<(), Error> {
+    let args = strs(args);
+    let mut paths = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--semantic" => {}
+            "--backend" => i += 1,
+            _ if a.starts_with("--backend=") => {}
+            _ if a.starts_with('-') => {
+                w!(stderr, "error: unknown update option: {a}\n")?;
+                return Err(Error::Exit(2));
+            }
+            _ => paths += 1,
+        }
+        if paths > 1 {
+            w!(stderr, "error: update accepts at most one path argument\n")?;
+            return Err(Error::Exit(2));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Go `cmdUpdate`: `update [path]` with the `build` flags.
 pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let workers = workers();
+    reject_update_args(args, stderr)?;
     let (opts, _) = parse_build_opts_partial(args);
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
@@ -1681,12 +1709,32 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
 }
 
 /// Go `cmdExport`: `export <graphml|dot|csv|okf> [path]` (`run` checks the format is there).
+/// Upstream's `--graph PATH` (#412) reads that graph.json and writes beside it.
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
-    let root = args.get(1).map_or(".", String::as_str);
-    let out_dir = out_dir_for(root);
-    let json_path = join(&[&out_dir, "graph.json"]);
+    let (mut root, mut graph) = (".", None);
+    let mut rest = args[1..].iter();
+    while let Some(a) = rest.next() {
+        if a == "--graph" {
+            graph = rest.next().cloned();
+        } else if let Some(v) = a.strip_prefix("--graph=") {
+            graph = Some(v.to_string());
+        } else if root == "." {
+            root = a;
+        }
+    }
+    let (out_dir, json_path) = match graph {
+        Some(g) => {
+            let dir = Path::new(&g).parent().map_or(String::new(), path_str);
+            (if dir.is_empty() { ".".to_string() } else { dir }, g)
+        }
+        None => {
+            let out_dir = out_dir_for(root);
+            let json_path = join(&[&out_dir, "graph.json"]);
+            (out_dir, json_path)
+        }
+    };
     if fs::metadata(&json_path).is_err() {
         return Err(Error::Msg(format!(
             "no graph at {json_path} — run `graphify build` first"

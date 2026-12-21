@@ -7,7 +7,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{TempDir, ok_in, read, s};
+use common::{TempDir, ok_in, read, run_in, s};
 
 // `update` titles the report like `build` does for the same root argument.
 #[cfg(unix)]
@@ -93,4 +93,39 @@ fn test_force_bypasses_cache_env() {
         read(&graph_path).contains("\"C()\""),
         "GRAPHIFY_FORCE=1 update kept the poisoned entry"
     );
+}
+
+// #412: upstream update exits 2 on an unknown option or a second path (cli.py:2779-2797), and
+// export takes `--graph PATH` (cli.py:3204-3240).
+#[test]
+fn test_update_rejects_unknown_option_and_export_takes_graph() {
+    let root = TempDir::new();
+    let r = root.path();
+    root.write("a.go", "package a\n\nfunc F() {}\n");
+    ok_in(r, &["build", "."], &[]);
+
+    let bad = run_in(r, &["update", "--bogus"], &[]);
+    assert_eq!(bad.code, Some(2), "stdout {:?}", bad.stdout);
+    assert_eq!(bad.stderr, "error: unknown update option: --bogus\n");
+    let two = run_in(r, &["update", ".", "."], &[]);
+    assert_eq!(two.code, Some(2));
+    assert_eq!(
+        two.stderr,
+        "error: update accepts at most one path argument\n"
+    );
+    ok_in(r, &["update", ".", "--force", "--no-cluster"], &[]);
+
+    let other = TempDir::new();
+    let out = ok_in(
+        other.path(),
+        &[
+            "export",
+            "graphml",
+            "--graph",
+            s(&r.join("graphify-out/graph.json")),
+        ],
+        &[],
+    );
+    assert!(out.stdout.starts_with("wrote "), "{:?}", out.stdout);
+    assert!(read(&r.join("graphify-out/graph.graphml")).contains("F()"));
 }
