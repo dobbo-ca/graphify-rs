@@ -908,6 +908,8 @@ fn test_tool_get_neighbors_edge_location() {
         out.contains("  <-- Gamma() [calls] [EXTRACTED]\n")
             || out.ends_with("  <-- Gamma() [calls] [EXTRACTED]"),
         "{out}"
+    );
+}
 
 // #376 (upstream 0.9.126 serve.py:3430 `affected`, :3539 `import_cycles`): both tools are listed
 // and dispatched; affected prints what `graphify affected` prints for the target.
