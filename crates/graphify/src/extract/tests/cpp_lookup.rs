@@ -117,7 +117,7 @@ fn field_and_getter_with_one_normalised_id_stay_two_nodes() {
         "{nodes:?}"
     );
     assert!(
-        has(&edges, "Widget", "contains", "Widget.count()"),
+        has(&edges, "Widget", "method", "Widget.count()"),
         "{edges:?}"
     );
     assert!(has(&edges, "Widget", "defines", "count_"), "{edges:?}");
@@ -175,7 +175,7 @@ fn field_never_takes_a_later_function_or_type_id() {
     assert!(has(&edges, "Buf", "defines", "len"), "{edges:?}");
     assert!(has(&edges, "Dev", "defines", "ops"), "{edges:?}");
     assert!(
-        has(&edges, "Dev_ops", "contains", "Dev_ops.open()"),
+        has(&edges, "Dev_ops", "method", "Dev_ops.open()"),
         "{edges:?}"
     );
     assert!(!has(&edges, "Dev", "defines", "Dev_ops"), "{edges:?}");
@@ -305,10 +305,13 @@ fn in_class_method_declarations_are_nodes() {
         "Store.~Store()",
     ] {
         assert!(nodes.contains(m), "missing {m}: {nodes:?}");
-        assert!(
-            has(&edges, "Store", "contains", m),
-            "no contains for {m}: {edges:?}"
-        );
+        // #311 (D-167): a method edge, but `contains` for the destructor.
+        let rel = if m.contains('~') {
+            "contains"
+        } else {
+            "method"
+        };
+        assert!(has(&edges, "Store", rel, m), "no {rel} for {m}: {edges:?}");
     }
     assert!(!nodes.contains("value()"), "{nodes:?}");
 }
@@ -322,11 +325,8 @@ fn nested_type_members_are_nodes() {
     )]);
     assert!(nodes.contains("Inner"), "{nodes:?}");
     assert!(has(&edges, "Outer", "contains", "Inner"), "{edges:?}");
-    assert!(has(&edges, "Inner", "contains", "Inner.go()"), "{edges:?}");
-    assert!(
-        has(&edges, "Inner", "contains", "Inner.stop()"),
-        "{edges:?}"
-    );
+    assert!(has(&edges, "Inner", "method", "Inner.go()"), "{edges:?}");
+    assert!(has(&edges, "Inner", "method", "Inner.stop()"), "{edges:?}");
     assert!(has(&edges, "Inner", "defines", "f"), "{edges:?}");
 }
 
@@ -338,7 +338,7 @@ fn out_of_line_method_has_class_container() {
         ("s.cpp", "#include \"s.h\"\nvoid Service::run() {}\n"),
     ]);
     assert!(
-        has(&edges, "Service", "contains", "Service.run()"),
+        has(&edges, "Service", "method", "Service.run()"),
         "{edges:?}"
     );
 }
@@ -355,7 +355,7 @@ fn field_beside_declared_getter_stays_two_nodes() {
         "{nodes:?}"
     );
     assert!(
-        has(&edges, "Counter", "contains", "Counter.value()"),
+        has(&edges, "Counter", "method", "Counter.value()"),
         "{edges:?}"
     );
     assert!(has(&edges, "Counter", "defines", "value_"), "{edges:?}");
@@ -432,7 +432,7 @@ fn nested_type_members_never_land_in_a_free_function() {
         .map(|n| {
             edges
                 .iter()
-                .filter(|(s, r, _)| s == n && r == "contains")
+                .filter(|(s, r, _)| s == n && r == "method")
                 .count()
         })
         .collect();
@@ -484,7 +484,7 @@ fn a_nested_type_never_takes_a_function_or_method_id() {
     assert!(has(&edges, "Engine", "contains", "Config"), "{edges:?}");
     assert!(has(&edges, "Pump", "contains", "Valve"), "{edges:?}");
     assert!(has(&edges, "Car", "contains", "Gear"), "{edges:?}");
-    assert!(has(&edges, "Car", "contains", "Car.gear()"), "{edges:?}");
+    assert!(has(&edges, "Car", "method", "Car.gear()"), "{edges:?}");
     assert!(!has(&edges, "Engine", "contains", "config()"), "{edges:?}");
     assert!(!has(&edges, "api.hpp", "contains", "Config"), "{edges:?}");
 }
@@ -514,7 +514,7 @@ fn template_member_declarations_are_nodes() {
     )]);
     assert!(nodes.contains("Counter.push()"), "{nodes:?}");
     assert!(
-        has(&edges, "Counter", "contains", "Counter.push()"),
+        has(&edges, "Counter", "method", "Counter.push()"),
         "{edges:?}"
     );
 }
@@ -577,7 +577,7 @@ fn enumerator_never_takes_a_later_function_or_type_id() {
     assert!(nodes.contains("color_red"), "{nodes:?}");
     assert!(has(&edges, "color_red", "defines", "v"), "{edges:?}");
     assert!(
-        has(&edges, "color_red", "contains", "color_red.paint()"),
+        has(&edges, "color_red", "method", "color_red.paint()"),
         "{edges:?}"
     );
     assert!(has(&edges, "Color", "case_of", "Red"), "{edges:?}");
@@ -699,7 +699,7 @@ fn variable_never_takes_a_later_function_method_or_type_id() {
     assert!(!has(&edges, "check()", "calls", "flags"), "{edges:?}");
     assert!(has(&edges, "home()", "calls", "Env.var()"), "{edges:?}");
     assert!(!has(&edges, "home()", "calls", "env"), "{edges:?}");
-    assert!(has(&edges, "Expr", "contains", "Expr.var()"), "{edges:?}");
+    assert!(has(&edges, "Expr", "method", "Expr.var()"), "{edges:?}");
     assert!(has(&edges, "Point_var", "defines", "x"), "{edges:?}");
     assert!(!has(&edges, "point", "defines", "x"), "{edges:?}");
 }
@@ -1647,11 +1647,11 @@ fn a_nested_qualified_definition_belongs_to_the_innermost_class() {
         "namespace api { class Service { public: void Run() {} void Stop(); }; }\nvoid api::Service::Stop() { }\nnamespace api { void Service::Halt() {} }\n",
     )]);
     assert!(
-        has(&edges, "Service", "contains", "Service.Stop()"),
+        has(&edges, "Service", "method", "Service.Stop()"),
         "{edges:?}"
     );
     assert!(
-        has(&edges, "Service", "contains", "Service.Run()"),
+        has(&edges, "Service", "method", "Service.Run()"),
         "{edges:?}"
     );
     assert!(!nodes.contains("api.Stop()"), "{nodes:?}");
@@ -1667,7 +1667,7 @@ fn functions_returning_references_keep_their_nodes() {
     for want in ["Foo.get()", "freeRef()", "freePtr()"] {
         assert!(nodes.contains(want), "{want}: {nodes:?}");
     }
-    assert!(has(&edges, "Foo", "contains", "Foo.get()"), "{edges:?}");
+    assert!(has(&edges, "Foo", "method", "Foo.get()"), "{edges:?}");
 }
 
 /// `(label, id, attributes)` of every node of the files, in the order given.
@@ -1751,7 +1751,7 @@ fn a_zero_argument_definition_folds_into_its_declaration() {
             "{edges:?}"
         );
         assert!(
-            has(&edges, "Service", "contains", "Service.Run()"),
+            has(&edges, "Service", "method", "Service.Run()"),
             "{edges:?}"
         );
     }

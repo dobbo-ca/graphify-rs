@@ -44,12 +44,8 @@ pub(crate) fn same_named_nested(
     method: &str,
     outer_edge: bool,
 ) {
-    // D-167: `method`, but C++ (not yet ported) keeps `contains`.
-    let rel = if file.ends_with(".cpp") {
-        "contains"
-    } else {
-        "method"
-    };
+    // D-167 (C++: #311).
+    let rel = "method";
     for owners in [["Left", "Right"], ["Right", "Left"]] {
         let src: String = owners
             .iter()

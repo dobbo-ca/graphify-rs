@@ -112,7 +112,7 @@ fn test_cpp_items_inside_conditionals() {
         assert!(has_node(&nodes, want.0, want.1), "missing node {want:?}");
     }
     for want in [
-        ["w.hpp:Widget", "contains", "w.hpp:Widget.extra()"],
+        ["w.hpp:Widget", "method", "w.hpp:Widget.extra()"],
         ["w.hpp:Widget.extra()", "calls", "w.hpp:Widget.draw()"],
         ["w.hpp:Widget", "inherits", "dep.hpp:Base"],
         ["w.hpp:w.hpp", "imports", "dep.hpp:dep.hpp"],

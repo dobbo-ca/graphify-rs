@@ -103,7 +103,7 @@ fn one_class_id_under_two_namespaces_never_folds() {
         assert!(
             edges
                 .iter()
-                .any(|(s, r, t)| s == "Service" && r == "contains" && t == "Service.Run()")
+                .any(|(s, r, t)| s == "Service" && r == "method" && t == "Service.Run()")
                 || !fwd.contains("Run"),
             "{fwd}: {edges:?}"
         );

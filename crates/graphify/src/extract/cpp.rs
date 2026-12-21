@@ -666,7 +666,12 @@ impl Cpp {
             self.b.res.edges.push(Edge {
                 source: type_id,
                 target: mid.clone(),
-                relation: Relation::CONTAINS,
+                // #311 (D-167): a method of the type; upstream makes no constructor node.
+                relation: if ctor {
+                    Relation::CONTAINS
+                } else {
+                    Relation::METHOD
+                },
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
                 source_location: line(n),
@@ -1023,10 +1028,16 @@ impl Cpp {
         }
         let mid = self.b.id(&[&self.scope, &mname]);
         self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        let ctor = mname.starts_with('~') || mname == name;
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
-            relation: Relation::CONTAINS,
+            // #311 (D-167): a method of the type; upstream makes no constructor node.
+            relation: if ctor {
+                Relation::CONTAINS
+            } else {
+                Relation::METHOD
+            },
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(m),
@@ -1375,7 +1386,12 @@ impl Cpp {
             self.b.res.edges.push(Edge {
                 source: d.type_id,
                 target: mid.clone(),
-                relation: Relation::CONTAINS,
+                // #311 (D-167): a method of the type; upstream makes no constructor node.
+                relation: if ctor_or_dtor {
+                    Relation::CONTAINS
+                } else {
+                    Relation::METHOD
+                },
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
                 source_location: d.loc,
