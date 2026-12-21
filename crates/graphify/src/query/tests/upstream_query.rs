@@ -122,7 +122,7 @@ fn upstream_test_query_prints_the_stronger_guaranteed_seed_first_and_is_determin
     assert_eq!(
         text.split('\n').next(),
         Some(
-            "Traversal: BFS depth=1 | Start: [alpha, bravo, zebra, charlie, apple] | 5 nodes found"
+            "Traversal: BFS depth=1 | Start: ['alpha', 'bravo', 'zebra', 'charlie', 'apple'] | 5 nodes found"
         ),
         "{text}"
     );

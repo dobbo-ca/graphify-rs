@@ -1438,6 +1438,17 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         demote_docs.or(rc.demote_docs).unwrap_or(true),
     )
     .map_err(|e| lookup_err(e, stderr))?;
+    // Upstream names the graph and its size first (#435, serve.py:2132): relative under the
+    // cwd, absolute otherwise.
+    let shown = match (abs(Path::new(&graph_path)), getwd()) {
+        (Ok(a), Ok(wd)) => {
+            let a = path_str(&a);
+            rel(&wd, &a).ok().filter(|r| !escapes(r)).unwrap_or(a)
+        }
+        _ => graph_path.clone(),
+    };
+    let graph = format!("Graph: {shown} ({} nodes) | Traversal: ", g.nodes.len());
+    let out = out.replacen("Traversal: ", &graph, 1);
     w!(stdout, "{out}\n")?;
     if out == "No matching nodes found." || out.starts_with(query::NO_SEED_MATCH) {
         return Err(Error::Exit(4));
