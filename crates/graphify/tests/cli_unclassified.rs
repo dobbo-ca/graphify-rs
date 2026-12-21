@@ -17,14 +17,14 @@ const COVERAGE_LINE: &str = "Unclassified: 40 file(s) no extractor handles (.swi
 fn test_build_records_unclassified_corpus() {
     let root = TempDir::new();
     for i in 0..40 {
-        root.write(&format!("View{i}.swift"), "struct V {}\n");
+        root.write(&format!("View{i}.dart"), "class V {}\n");
     }
     root.write("main.go", "package p\n\nfunc A() {}\n");
     ok_in(root.path(), &["build", s(root.path())], &[]);
     let out = ok_in(root.path(), &["validate"], &[]).stdout;
     assert!(
-        out.contains("40") && out.contains(".swift"),
-        "summary {out:?}: want the count 40 and the extension .swift named"
+        out.contains("40") && out.contains(".dart"),
+        "summary {out:?}: want the count 40 and the extension .dart named (D-204: .swift now has an extractor)"
     );
 }
 
