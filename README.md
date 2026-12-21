@@ -37,7 +37,7 @@ No `cc`, `bindgen`, `-sys` crate or FFI to C. `deny.toml` bans `cc`, `cmake`, `b
 | Rule | Here | Reason |
 |---|---|---|
 | Repos private | Public | Owner decision, 2026-11-12. |
-| Tracked in the rust-ports checklist | Tracked in this repo's beads | Owner decision: rust-ports is for image libraries only. |
+| Tracked in the rust-ports checklist | Tracked in this repo's GitHub issues | Owner decision: rust-ports is for image libraries only. |
 | CI on ARC only | GitHub-hosted runners: Linux (BuildKit), plus macOS for darwin test and release jobs (from P2) | Owner decision, 2026-11-24; darwin binaries ship. |
 | Limits / cancel / max_alloc / max_threads | Library crates: yes. CLI: no allocation cap | The CLI reproduces graphify-go, which has neither. |
 | Fuzz targets in the library workspace | `fuzz/` is a separate cargo workspace with its own `Cargo.lock`, outside the root lock and `cargo deny`; it uses `libfuzzer-sys` (as arborist-rs and deflate-rs) | Only `fuzz/` may depend on `libfuzzer-sys`, which builds C++ (the root workspace has no C). |
@@ -48,7 +48,7 @@ CI builds everything: see `ci/Dockerfile` and `.github/workflows/ci.yml` (BuildK
 
 ## Issue tracking
 
-This repo uses [beads](https://github.com/steveyegge/beads): `bd ready`, `bd update <id> --claim`, `bd close <id>`, then `bd dolt push`. A fresh clone gets the issues with `bd dolt pull`.
+Work is tracked in GitHub issues: `gh issue list`, `gh issue view <n>`, `gh issue create`. Put `Fixes #<n>` in the PR body so the merge closes the issue. Epics list their work as sub-issues.
 
 ## Licence
 
