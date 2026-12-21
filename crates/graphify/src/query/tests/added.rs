@@ -209,6 +209,7 @@ fn explain_ties_use_go_pdqsort() {
             file: "x.go".to_string(),
             degree: 1,
             confidence: "EXTRACTED".to_string(),
+            ..Neighbor::default()
         })
         .collect();
     let less = |a: &Neighbor, b: &Neighbor| {
