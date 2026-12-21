@@ -219,3 +219,42 @@ fn bound_function_expression_is_a_this_boundary() {
     assert!(!has("Host.prop()"), "{c:?}");
     assert!(has("Host.cb()"), "{c:?}");
 }
+
+// #491: a field typed by a base class (in another file, which imports the type: the subclass's
+// file need not), static or instance; an own field hides the base's. As upstream, the walk goes
+// only through bases that type a field, so `E2` (base `D` types none) binds nothing. Accessors
+// type their name, and `this.x = p` takes the type of a typed parameter `p`.
+#[test]
+fn inherited_fields_accessors_and_typed_parameters() {
+    let c = calls(&[
+        (
+            "src/repo.ts",
+            "export class RepoA { save() { return 1; } }\nexport class RepoB { save() { return 2; } }\n",
+        ),
+        (
+            "src/base.ts",
+            "import { RepoA, RepoB } from './repo';\nexport class Base { protected repo: RepoB; static s: RepoA; }\n",
+        ),
+        (
+            "src/d.ts",
+            r#"import { Base } from './base';
+import { RepoA } from './repo';
+export class D extends Base { run() { return this.repo.save(); } }
+export class E2 extends D { go() { return this.repo.save(); } }
+export class SD extends Base { static go() { return this.s.save(); } }
+export class Sh extends Base { repo: RepoA; run() { return this.repo.save(); } }
+export class Get { get r(): RepoA { return new RepoA(); } run() { this.r.save(); } }
+export class Set { set w(v: RepoA) {} run() { this.w.save(); } }
+export class P { init(r: RepoA) { this.p = r; } run() { return this.p.save(); } }
+"#,
+        ),
+    ]);
+    assert!(has(&c, "D.run()", "RepoB.save()"), "{c:?}");
+    assert!(!c.iter().any(|e| e.0 == "E2.go()"), "{c:?}");
+    assert!(has(&c, "SD.go()", "RepoA.save()"), "{c:?}");
+    assert!(has(&c, "Sh.run()", "RepoA.save()"), "{c:?}");
+    assert!(!has(&c, "Sh.run()", "RepoB.save()"), "{c:?}");
+    assert!(has(&c, "Get.run()", "RepoA.save()"), "{c:?}");
+    assert!(has(&c, "Set.run()", "RepoA.save()"), "{c:?}");
+    assert!(has(&c, "P.run()", "RepoA.save()"), "{c:?}");
+}

@@ -177,6 +177,7 @@ impl Result {
             (r#","GoTyped":"#, &self.go_typed),
             (r#","CppTypes":"#, &self.cpp_types),
             (r#","GoFields":"#, &self.go_fields),
+            (r#","TsFields":"#, &self.ts_fields),
             (r#","PyProps":"#, &self.py_props),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),

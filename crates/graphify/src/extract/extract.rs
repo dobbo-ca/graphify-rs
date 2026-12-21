@@ -383,6 +383,9 @@ pub struct Result {
     pub go_typed: Vec<String>,
     /// A Go struct's named field and its type, as `Owner field Type`.
     pub go_fields: Vec<String>,
+    /// #491: a TS/JS class's typed field, as `Class\tk\tfield\tType` (`k`: `i` instance, `s`
+    /// static), for `this.field` calls in a class that inherits it.
+    pub ts_fields: Vec<String>,
     /// A Go interface declared in the file, as `Iface` (its own methods are `Def`s owned by
     /// it), `Iface +Embedded` for an embedded type name and `Iface !` for a type-set or other
     /// element that leaves its method set unknown.
@@ -433,6 +436,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
     go_fields => "GoFields" omitempty,
+    ts_fields => "TsFields" omitempty,
     go_ifaces => "GoIfaces" omitempty,
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
