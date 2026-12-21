@@ -17,7 +17,9 @@ use gostd::strings::{equal_fold, to_lower, trim_space};
 
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
-use super::dispatch::{resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch};
+use super::dispatch::{
+    resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
+};
 use super::extract::{DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result};
 use super::java::{
     Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
@@ -1475,6 +1477,8 @@ pub fn resolve_parts(
     let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater));
+    // D-204: and Swift protocols (`swift_dispatch.py`).
+    dispatch.extend(resolve_swift_dispatch(&nodes, &edges));
     // D-136: Go interfaces are implemented implicitly, by method set.
     dispatch.extend(resolve_go_dispatch(results, &nodes));
     // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
@@ -1877,7 +1881,8 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
                 one(Relation::IMPORTS, first)
             }
         }
-        ".cs" | ".lua" => one(Relation::IMPORTS, &im.spec),
+        // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
+        ".cs" | ".lua" | ".swift" => one(Relation::IMPORTS, &im.spec),
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -4521,6 +4526,8 @@ pub(crate) fn import_targets(
         // D-107: an absolute bash `source /x.sh` stays external; joining it onto the script's
         // directory would bind an in-root file of the same relative path.
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
+        // D-204: a Swift `import` names a module, never a file.
+        ".swift" => {}
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {

@@ -64,6 +64,7 @@ mod references;
 mod resolve;
 mod resultjson;
 mod sourceless_stubs;
+mod swift;
 mod ts_class_fields;
 mod ts_enum;
 mod ts_fields_calls;

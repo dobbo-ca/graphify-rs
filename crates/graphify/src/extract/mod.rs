@@ -49,6 +49,7 @@ mod resultjson;
 mod ruby;
 mod rust;
 mod scala;
+mod swift;
 mod terraform;
 mod verilog;
 mod xaml;

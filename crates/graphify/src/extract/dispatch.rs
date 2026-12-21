@@ -48,6 +48,12 @@ pub(crate) fn resolve_jvm_dispatch(
     made
 }
 
+/// D-204: the same pass for Swift protocols (upstream `swift_dispatch.py`), both ends in a
+/// `.swift` file.
+pub(crate) fn resolve_swift_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
+    resolve_dispatch(nodes, edges, &[".swift"], &HashSet::new())
+}
+
 fn resolve_dispatch(
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],

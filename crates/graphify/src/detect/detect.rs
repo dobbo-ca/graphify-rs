@@ -201,6 +201,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".lua",
     ".luau",
     ".zig",
+    ".swift",
     ".md",
     ".mdx",
     ".markdown",
