@@ -693,8 +693,8 @@ fn graphifyignore_comments_ignored() {
 
 /// The UTF-8 BOM cases (#2163). Go keeps the BOM in the first line, so a BOM'd first pattern
 /// never matches; each case still holds because the file it names has no supported extension
-/// (`.log`), is under a skip or sensitive dir (`build/`, `secrets/`), or the next line does the
-/// work. `graphifyignore_patterns` has no Go counterpart.
+/// (`.log`), is under a skip dir (`build/`), or the next line does the work; `info_exclude` does
+/// not hold (D-223). `graphifyignore_patterns` has no Go counterpart.
 /// `test_graphifyignore_utf8_bom_first_pattern_honored`, `test_gitignore_utf8_bom_matches_git`,
 /// `test_graphifyignore_bom_only_file`, `test_graphifyignore_bom_then_comment`,
 /// `test_nested_gitignore_utf8_bom`, `test_git_info_exclude_utf8_bom`.
@@ -759,8 +759,10 @@ fn utf8_bom_ignore_files() {
     must_write(&t.join("secrets/x.py"), "token = 'x'");
     must_write(&t.join("real.py"), "def real(): pass");
     let got = collected(t.path());
+    // D-223: source under secrets/ is kept, and the BOM'd `secrets/` line matches nothing, so
+    // secrets/x.py is collected; upstream (BOM stripped) excludes it.
     assert!(
-        !any_has(&got, "secrets") && got.contains("real.py"),
+        got.contains("secrets/x.py") && got.contains("real.py"),
         "info_exclude: {got:?}"
     );
 }
@@ -1884,6 +1886,64 @@ const SENSITIVE_HOLDS: &[(&str, &str, bool)] = &[
         "serviceaccount.yaml",
         true,
     ),
+    // D-223 (#363): case-folded dir names; source under secrets/ or credentials/ is kept.
+    (
+        "test_sensitive_filter_still_excludes_real_secrets",
+        "Secrets/creds.json",
+        true,
+    ),
+    (
+        "test_sensitive_filter_still_excludes_real_secrets",
+        "SECRETS/db.json",
+        true,
+    ),
+    (
+        "test_sensitive_does_not_flag_source_under_secrets_dir",
+        "internal/secrets/vault.go",
+        false,
+    ),
+    (
+        "test_sensitive_does_not_flag_source_under_secrets_dir",
+        "app/services/credentials/manager.py",
+        false,
+    ),
+    (
+        "test_sensitive_dir_carveout_does_not_bypass_name_screens",
+        "secrets/service_account.py",
+        false,
+    ),
+    (
+        "test_sensitive_dir_carveout_still_drops_tfvars_values_store",
+        "secrets/loader.py",
+        false,
+    ),
+    (
+        "test_sensitive_dir_carveout_still_drops_tfvars_values_store",
+        "secrets/main.tf",
+        false,
+    ),
+    (
+        "D-223: source under an ambiguous dir",
+        "credentials/handler.go",
+        false,
+    ),
+    (
+        "D-223: source under an ambiguous dir",
+        "Credentials/a.rs",
+        false,
+    ),
+    (
+        "D-223: data under an ambiguous dir",
+        "secrets/x.tfvars",
+        true,
+    ),
+    ("D-223: dir names fold case", "Secrets/notes.md", true),
+    ("D-223: dir names fold case", ".AWS/config", true),
+    (
+        "D-223: a credential store keeps source too",
+        ".Ssh/x.py",
+        true,
+    ),
 ];
 
 /// The `_is_sensitive` cases where upstream asserts the opposite, with Go's value.
@@ -1911,47 +1971,11 @@ const SENSITIVE_PINNED: &[(&str, &str, bool)] = &[
         "secring.gpg",
         false,
     ),
-    // pins Go v0.12.0 (false: dir names and id_rsa match case-sensitively); upstream 0.9.107 emits true -> P3
-    (
-        "test_sensitive_filter_still_excludes_real_secrets",
-        "Secrets/creds.json",
-        false,
-    ),
-    (
-        "test_sensitive_filter_still_excludes_real_secrets",
-        "SECRETS/db.json",
-        false,
-    ),
+    // pins Go v0.12.0 (false: id_rsa matches case-sensitively); upstream 0.9.107 emits true -> P3
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         "ID_RSA",
         false,
-    ),
-    // pins Go v0.12.0 (true: no source carve-out under secrets/ or credentials/); upstream 0.9.107 emits false -> P3
-    (
-        "test_sensitive_does_not_flag_source_under_secrets_dir",
-        "internal/secrets/vault.go",
-        true,
-    ),
-    (
-        "test_sensitive_does_not_flag_source_under_secrets_dir",
-        "app/services/credentials/manager.py",
-        true,
-    ),
-    (
-        "test_sensitive_dir_carveout_does_not_bypass_name_screens",
-        "secrets/service_account.py",
-        true,
-    ),
-    (
-        "test_sensitive_dir_carveout_still_drops_tfvars_values_store",
-        "secrets/loader.py",
-        true,
-    ),
-    (
-        "test_sensitive_dir_carveout_still_drops_tfvars_values_store",
-        "secrets/main.tf",
-        true,
     ),
     // pins Go v0.12.0 (true: no dotenv-template carve-out); upstream 0.9.107 emits false -> P3
     (

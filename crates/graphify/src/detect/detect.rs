@@ -46,28 +46,37 @@ pub(super) fn dir_of(p: &Path) -> PathBuf {
 /// read (keys, credentials, env files).
 pub fn is_sensitive(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
-    // Parents only: a root file named "credentials" is handled by name patterns.
-    if parts[..parts.len() - 1]
+    let name = parts[parts.len() - 1];
+    // Parents only: a root file named "credentials" is handled by name patterns. D-223: names
+    // fold case, and source under an ambiguous dir (secrets/) falls through to the name checks.
+    let parents: Vec<String> = parts[..parts.len() - 1]
         .iter()
-        .any(|p| SENSITIVE_DIRS.contains(p))
+        .map(|p| p.to_lowercase())
+        .collect();
+    let under = |dirs: &[&str]| parents.iter().any(|p| dirs.contains(&p.as_str()));
+    if under(CREDENTIAL_STORE_DIRS)
+        || (under(AMBIGUOUS_SENSITIVE_DIRS) && !is_graphable_source(name))
     {
         return true;
     }
-    let name = parts[parts.len() - 1];
     if SENSITIVE_PATTERNS.iter().any(|p| p.match_string(name)) {
         return true;
     }
     // Stage 3: generic secret keywords, only when load-bearing in the name; real source files
     // are exempt, data and document formats are not (detect.go:786-796).
     if generic_keyword_hit(name) {
-        let ext = gostd::strings::to_lower(gostd::filepath::ext(name));
-        let ext = ext.as_str();
-        let is_source_code = SUPPORTED_EXTENSIONS.contains(&ext)
-            && !DOCUMENT_EXTS.contains(&ext)
-            && !SECRET_PRONE_DATA_EXTS.contains(&ext);
-        return !(is_source_code || is_prose_note(name));
+        return !(is_graphable_source(name) || is_prose_note(name));
     }
     false
+}
+
+/// Upstream `_is_graphable_source`: real source code, not a document or a data format.
+fn is_graphable_source(name: &str) -> bool {
+    let ext = gostd::strings::to_lower(gostd::filepath::ext(name));
+    let ext = ext.as_str();
+    SUPPORTED_EXTENSIONS.contains(&ext)
+        && !DOCUMENT_EXTS.contains(&ext)
+        && !SECRET_PRONE_DATA_EXTS.contains(&ext)
 }
 
 /// D-196, upstream `_is_prose_note`: a prose file (`.md`, `.rst`, ...) whose stem (name minus its
@@ -718,16 +727,12 @@ const PACKAGE_MANIFEST_FILES: &[&str] = &[
     "apm.yaml",
 ];
 
-/// Go `sensitiveDirs`: any file under one is skipped.
-const SENSITIVE_DIRS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".gcloud",
-    "secrets",
-    ".secrets",
-    "credentials",
-];
+/// Upstream `_CREDENTIAL_STORE_DIRS`: any file under one is skipped.
+const CREDENTIAL_STORE_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".gcloud"];
+
+/// Upstream `_AMBIGUOUS_SENSITIVE_DIRS`: any file under one but source code is skipped (D-223: Go
+/// skips every file, as for a credential store).
+const AMBIGUOUS_SENSITIVE_DIRS: &[&str] = &["secrets", ".secrets", "credentials"];
 
 /// Go `sensitivePatterns`.
 static SENSITIVE_PATTERNS: LazyLock<[Regexp; 4]> = LazyLock::new(|| {
