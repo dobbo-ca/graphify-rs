@@ -1476,6 +1476,10 @@ type I interface {
 type J interface{}
 
 type U interface{ Arg | ~Ptr }
+
+type C interface{ *Gen[Arg] }
+
+type D interface{ []Ptr }
 ",
         ),
     ]);
@@ -1489,6 +1493,9 @@ type U interface{ Arg | ~Ptr }
     assert_eq!(
         got,
         [
+            ["app/a.go:C", "references", "app/a.go:Arg"],
+            ["app/a.go:C", "references", "app/b.go:Gen"],
+            ["app/a.go:D", "references", "app/b.go:Ptr"],
             ["app/a.go:I", "embeds", ":io.Reader"],
             ["app/a.go:I", "embeds", "app/a.go:J"],
             ["app/a.go:S", "embeds", "app/b.go:Gen"],

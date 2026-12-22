@@ -595,10 +595,14 @@ impl Builder {
             "generic_type" => t.child_by_field_name("type").unwrap_or(t),
             _ => t,
         });
+        // `*T`, `[]T` and other literals are type sets: their names stay `references`.
+        let named = t.is_some_and(|t| matches!(t.kind(), "type_identifier" | "qualified_type"));
         let before = self.res.type_refs.len();
         self.go_refs(id, t, skip, src, loc, pkgs);
-        for r in &mut self.res.type_refs[before..] {
-            r.relation = "embeds".to_string();
+        if named {
+            for r in &mut self.res.type_refs[before..] {
+                r.relation = "embeds".to_string();
+            }
         }
     }
 
