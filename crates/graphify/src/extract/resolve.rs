@@ -3751,9 +3751,13 @@ impl<'a> Binder<'a, '_> {
                             all = Cow::Owned(k);
                         }
                         // D-252: no method in the file, so the caller's own type, whose other
-                        // halves declare it, comes before a namesake elsewhere.
+                        // halves declare it, comes before a namesake elsewhere. Only a half in
+                        // the caller's directory: a half elsewhere can be another assembly's.
                         if here.is_empty() {
                             let own = self.cs.own(text(owner, &c.caller_id), &c.callee, n);
+                            let own = keep(&own, |id| {
+                                path::dir(text(id_file, id)) == path::dir(&r.file)
+                            });
                             if own.len() == 1 {
                                 all = Cow::Owned(own);
                             }

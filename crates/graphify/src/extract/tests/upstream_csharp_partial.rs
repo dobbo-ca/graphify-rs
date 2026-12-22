@@ -191,3 +191,23 @@ fn an_own_method_the_arguments_do_not_fit_leaves_the_base_overload() {
     assert!(has_edge(&ext, "Svc.Run()", "calls", "LoggerBase.Write()"));
     assert!(!has_edge(&ext, "Svc.Run()", "calls", "Svc.Write()"));
 }
+
+#[test]
+fn a_half_in_another_directory_does_not_beat_the_base_class() {
+    let ext = run(&[
+        (
+            "P1/BaseForm.cs",
+            "namespace App { public class BaseForm { public void LoadData() {} } }\n",
+        ),
+        (
+            "P1/Form1.cs",
+            "namespace App { public partial class Form1 : BaseForm { public void Go() { LoadData(); } } }\n",
+        ),
+        (
+            "P2/Form1.cs",
+            "namespace App { public partial class Form1 { public void LoadData() {} } }\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "Form1.Go()", "calls", "BaseForm.LoadData()"));
+    assert!(!has_edge(&ext, "Form1.Go()", "calls", "Form1.LoadData()"));
+}
