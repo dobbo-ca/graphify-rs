@@ -375,3 +375,67 @@ fn test_python_namespace_dir_found_through_an_ancestor() {
     ]);
     assert_eq!(got, Vec::<String>::new());
 }
+
+/// `source rel target` of the edges into the nodes labelled `LanguageFn`/`languagefn` or `foo`,
+/// by target label; no edge may dangle.
+fn type_edges(srcs: &[(&str, &str)]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<Result> = srcs
+        .iter()
+        .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(f, _)| f.to_string()).collect();
+    let out = resolve(&results, &files, 1);
+    let mut got: Vec<String> = Vec::new();
+    for e in &out.edges {
+        let node = out.nodes.iter().find(|n| n.id == e.target);
+        let n = node.unwrap_or_else(|| panic!("dangling {} {}", e.source, e.target));
+        if matches!(e.relation.as_str(), "imports_from" | "references") {
+            got.push(format!(
+                "{} {} {}:{}",
+                e.source,
+                e.relation.as_str(),
+                n.id,
+                n.label
+            ));
+        }
+    }
+    got.sort();
+    got
+}
+
+#[test]
+fn test_rust_use_of_a_type_ends_on_the_files_stub() {
+    // upstream extractors/rust.py:1008-1036: the import and the reference share `make_id(name)`.
+    let src = "use t::LanguageFn;\npub struct H { f: LanguageFn }\n";
+    assert_eq!(
+        type_edges(&[("a.rs", src), ("b.rs", src)]),
+        [
+            "a_rs imports_from a_rs_languagefn:LanguageFn",
+            "a_rs_h references a_rs_languagefn:LanguageFn",
+            "b_rs imports_from b_rs_languagefn:LanguageFn",
+            "b_rs_h references b_rs_languagefn:LanguageFn",
+        ]
+    );
+    // A file that only imports the name keeps the concept node.
+    assert_eq!(
+        type_edges(&[("a.rs", src), ("c.rs", "use t::LanguageFn;\n")]),
+        [
+            "a_rs imports_from a_rs_languagefn:LanguageFn",
+            "a_rs_h references a_rs_languagefn:LanguageFn",
+            "c_rs imports_from languagefn:languagefn",
+        ]
+    );
+}
+
+#[test]
+fn test_rust_use_of_two_cases_of_a_name_dangles_nothing() {
+    let got = type_edges(&[(
+        "a.rs",
+        "use a::{foo, Foo};\npub struct H { f: Foo, g: foo }\n",
+    )]);
+    assert!(
+        got.contains(&"a_rs_h references foo:foo".to_string()),
+        "{got:?}"
+    );
+}
