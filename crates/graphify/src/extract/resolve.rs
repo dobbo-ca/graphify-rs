@@ -29,6 +29,7 @@ use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_PROP_RECV, py_spec_stem};
+use super::ruby::RbConsts;
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -617,6 +618,7 @@ pub fn resolve_parts(
     // Upstream `_is_type_like_definition`: every sourced code node whose label has no `(` and no
     // `.` is one (a struct field too), by its label without punctuation.
     let type_like: OnceCell<HashMap<String, Vec<&str>>> = OnceCell::new();
+    let mut rb_consts: Option<RbConsts> = None;
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -656,6 +658,22 @@ pub fn resolve_parts(
             }
         }
         for t in &r.type_refs {
+            // D-231: a Ruby mixin binds by its constant path only (upstream ruby_resolution).
+            if t.relation == "mixes_in" && langfamily::of(&t.file) == "ruby" {
+                let rb = rb_consts.get_or_insert_with(|| RbConsts::new(results));
+                if let Some(tgt) = rb.mixin(&t.from_id, &t.name) {
+                    inherit.push(Edge {
+                        source: t.from_id.clone(),
+                        target: tgt,
+                        relation: rel(&t.relation),
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&t.file),
+                        source_location: t.loc,
+                        ..Edge::default()
+                    });
+                }
+                continue;
+            }
             let is_ref = t.relation == "references";
             let name = t.name.clone();
             let ext = to_lower(path::ext(&t.file));
