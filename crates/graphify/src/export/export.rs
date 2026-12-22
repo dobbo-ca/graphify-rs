@@ -13,7 +13,7 @@ use gostd::unicode::{self, MN};
 use gostd::xtext::norm::nfkd;
 
 use super::oldnodes::{OldNode, old_nodes};
-use crate::cluster::node_community;
+use crate::cluster::{label_communities_by_hub, node_community};
 use crate::fsutil::write_atomic;
 use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
 use crate::security::sanitize_label;
@@ -123,6 +123,7 @@ pub(super) struct JsonNode {
     pub(super) source_file: String,
     pub(super) source_location: String,
     pub(super) community: Option<i64>,
+    pub(super) community_name: String,
     pub(super) norm_label: String,
     pub(super) computed_name: String,
     pub(super) attributes: BTreeMap<String, String>,
@@ -135,6 +136,7 @@ gostd::json_fields!(decode JsonNode, "export.jsonNode", {
     source_file => "source_file",
     source_location => "source_location" omitempty,
     community => "community",
+    community_name => "community_name" omitempty,
     norm_label => "norm_label",
     computed_name => "computed_name" omitempty,
     attributes => "attributes" omitempty,
@@ -330,6 +332,7 @@ pub(super) fn write_json(
     chunk: usize,
 ) -> Result<(), Error> {
     let nc = node_community(communities);
+    let names = label_communities_by_hub(g, communities);
     let mut out = JsonGraph {
         hyperedges: Some(Vec::new()),
         built_at_commit: built_at_commit.to_string(),
@@ -356,7 +359,11 @@ pub(super) fn write_json(
     let ids = g.node_ids();
     write_chunks(w, ids.len(), workers, chunk, &|b, i| {
         let n = g.node(&ids[i]).expect("node of node_ids");
-        append_json_node(b, &to_json_node(n, &nc))
+        let mut jn = to_json_node(n, &nc);
+        if let Some(c) = jn.community {
+            jn.community_name.clone_from(&names[&c]);
+        }
+        append_json_node(b, &jn)
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
@@ -451,6 +458,10 @@ fn append_json_node(b: &mut Vec<u8>, n: &JsonNode) -> Result<(), JsonError> {
         None => b.extend_from_slice(b"null"),
         Some(c) => b.extend_from_slice(c.to_string().as_bytes()),
     }
+    if !n.community_name.is_empty() {
+        b.extend_from_slice(b",\n      \"community_name\": ");
+        append_json_string(b, &n.community_name);
+    }
     b.extend_from_slice(b",\n      \"norm_label\": ");
     append_json_string(b, &n.norm_label);
     if !n.computed_name.is_empty() {
@@ -517,6 +528,7 @@ pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
         source_file: n.source_file.clone(),
         source_location: n.source_location.clone(),
         community: comm,
+        community_name: String::new(),
         norm_label: nl,
         computed_name: cn,
         attributes: n.attributes.clone(),

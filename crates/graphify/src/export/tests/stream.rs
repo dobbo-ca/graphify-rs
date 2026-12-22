@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cluster::node_community;
+use crate::cluster::{label_communities_by_hub, node_community};
 use crate::export::export::{
     CompactWriter, JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
 };
@@ -11,6 +11,7 @@ use crate::model::{Edge, Graph, Node, conf, file_of, line, rel};
 /// Go `wholeJSON`: the pre-streaming encoder, one MarshalIndent of the document.
 fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<String>>, commit: &str) -> Vec<u8> {
     let nc = node_community(communities);
+    let names = label_communities_by_hub(g, communities);
     let mut out = JsonGraph {
         hyperedges: Some(Vec::new()),
         built_at_commit: commit.to_string(),
@@ -24,7 +25,13 @@ fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<String>>, commit: &str)
     let nodes: Vec<_> = g
         .node_ids()
         .iter()
-        .map(|id| to_json_node(g.node(id).expect("node of node_ids"), &nc))
+        .map(|id| {
+            let mut jn = to_json_node(g.node(id).expect("node of node_ids"), &nc);
+            if let Some(c) = jn.community {
+                jn.community_name.clone_from(&names[&c]);
+            }
+            jn
+        })
         .collect();
     out.nodes = (!nodes.is_empty()).then_some(nodes);
     let links: Vec<_> = g.edges().iter().map(to_json_link).collect();

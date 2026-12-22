@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::analyze::{god_nodes, import_cycles, surprising};
-use crate::cluster::scores;
+use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
 use crate::model::{Confidence, Edge, Graph};
 
@@ -28,6 +28,7 @@ pub fn generate(
         .iter()
         .map(|(cid, nodes)| (*cid, real_labels(g, nodes)))
         .collect();
+    let names = label_communities_by_hub(g, c);
     let confidence = confidence_breakdown(g);
     let ambiguous: Vec<&Edge> = g
         .edges()
@@ -69,6 +70,17 @@ pub fn generate(
         )
         .unwrap();
         writeln!(b, "- Run `graphify build .` after code changes to rebuild.").unwrap();
+    }
+
+    // #353: every community with a node the listing would show, thin ones included.
+    if labels.values().any(|l| !l.is_empty()) {
+        writeln!(b).unwrap();
+        writeln!(b, "## Community Hubs (Navigation)").unwrap();
+        for (cid, real) in &labels {
+            if !real.is_empty() {
+                writeln!(b, "- {}", names[cid]).unwrap();
+            }
+        }
     }
 
     writeln!(b).unwrap();
@@ -137,7 +149,7 @@ pub fn generate(
             display = &display[..8];
         }
         writeln!(b).unwrap();
-        writeln!(b, "### Community {cid}").unwrap();
+        writeln!(b, "### Community {cid} - \"{}\"", names[&cid]).unwrap();
         writeln!(
             b,
             "Cohesion: {:.2}",

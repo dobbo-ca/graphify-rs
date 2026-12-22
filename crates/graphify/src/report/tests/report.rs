@@ -28,6 +28,26 @@ fn test_generate_sections() {
     }
 }
 
+/// #353: a community is named after its hub, in the hubs list (thin ones too, file-only ones
+/// not) and in its heading.
+#[test]
+fn test_generate_community_hubs() {
+    let g = report_graph();
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let c = BTreeMap::from([
+        (0, ids(&["a1", "a2", "a3"])),
+        (1, ids(&["b1"])),
+        (2, ids(&["fb"])),
+    ]);
+    let out = generate(&g, &c, "testroot", "");
+    assert!(
+        out.contains("## Community Hubs (Navigation)\n- a1\n- b1\n\n## God Nodes"),
+        "{out}"
+    );
+    assert!(out.contains("### Community 0 - \"a1\"\n"), "{out}");
+    assert!(!generate(&g, &BTreeMap::new(), "testroot", "").contains("Community Hubs"));
+}
+
 #[test]
 fn test_generate_omits_freshness_without_commit() {
     let g = report_graph();

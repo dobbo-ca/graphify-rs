@@ -4,7 +4,9 @@
 mod cluster;
 mod louvain;
 
-pub use cluster::{cluster, cohesion, node_community, remap_to_previous, scores};
+pub use cluster::{
+    cluster, cohesion, label_communities_by_hub, node_community, remap_to_previous, scores,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

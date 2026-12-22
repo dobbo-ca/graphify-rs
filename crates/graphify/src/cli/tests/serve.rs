@@ -212,6 +212,32 @@ fn test_tool_get_community() {
     );
 }
 
+/// #353: `community_name` heads get_community and names get_node's community; the
+/// `Community N` placeholder is not repeated.
+#[test]
+fn test_tool_community_names() {
+    let srv = server_of(
+        &SERVE_GRAPH
+            .replace(
+                r#""community":0,"#,
+                r#""community":0,"community_name":"auth.go","#,
+            )
+            .replace(
+                r#""community":1,"#,
+                r#""community":1,"community_name":"Community 1","#,
+            ),
+    );
+    let c = |id| srv.tool_get_community(&args(&[("community_id", n(id))]));
+    assert!(
+        c(0.0).contains("Community 0 — auth.go (2 nodes):"),
+        "{}",
+        c(0.0)
+    );
+    assert!(c(1.0).contains("Community 1 (1 nodes):"), "{}", c(1.0));
+    let out = srv.tool_get_node(&args(&[("label", s("authValidate"))]));
+    assert!(out.contains("  Community: auth.go\n"), "{out}");
+}
+
 #[test]
 fn test_tool_get_community_not_found() {
     let out = new_server().tool_get_community(&args(&[("community_id", n(99.0))]));
