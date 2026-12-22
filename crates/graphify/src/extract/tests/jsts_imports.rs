@@ -191,7 +191,7 @@ export function sub(n) { return import(`./${n}`); }
             "dyn.ts:ext() imports_from :ref_lodash deferred",
             "dyn2.js:jf() imports_from a.ts:a.ts deferred",
             "dyn.ts:dyn.ts imports_from e.ts:e.ts",
-            "dyn.ts:dyn.ts imports_from f.ts:f.ts", // require() stays at the file
+            "dyn.ts:lazy() imports_from f.ts:f.ts", // a require() in a function is its own
         ],
         &[
             "dyn.ts:dyn.ts imports_from a.ts:a.ts",
@@ -617,6 +617,39 @@ fn test_js_dynamic_import_spaces() {
         &["imports_from"],
     );
     check_edges(&got, &["a.ts:f2() imports_from d2.ts:d2.ts deferred"], &[]);
+}
+
+// upstream extractors/engine.py:13183-13189: a declared require() at any depth belongs to the
+// enclosing function; a top-level one stays on the file.
+#[test]
+fn test_js_require_in_a_function_is_its_own() {
+    crate::extract::kinds::register_kinds();
+    let got = edge_set(
+        &[
+            ("helper.js", "module.exports = 1;\n"),
+            (
+                "a.js",
+                "const t = require('top');\nfunction f() { const a = require('ajv'); const h = require('./helper'); }\nclass K { m() { const a = require('ajv'); const h = require('./helper'); } }\nconst g = () => { const a = require('ajv'); const h = require('./helper'); };\n",
+            ),
+        ],
+        &["imports_from"],
+    );
+    check_edges(
+        &got,
+        &[
+            "a.js:a.js imports_from :ref_top",
+            "a.js:f() imports_from :ref_ajv",
+            "a.js:f() imports_from helper.js:helper.js",
+            "a.js:K.m() imports_from :ref_ajv",
+            "a.js:K.m() imports_from helper.js:helper.js",
+            "a.js:g() imports_from :ref_ajv",
+            "a.js:g() imports_from helper.js:helper.js",
+        ],
+        &[
+            "a.js:a.js imports_from :ref_ajv",
+            "a.js:a.js imports_from helper.js:helper.js",
+        ],
+    );
 }
 
 // An external module imported statically still gets the file's dynamic_import.

@@ -703,6 +703,10 @@ pub fn resolve_parts(
             (r.file.as_str(), ids)
         })
         .collect();
+    // D-247: the stub a Rust file's capitalised `use`d name got, by (file, the module node's id);
+    // and the module nodes something else reaches.
+    let mut rs_use_stub: HashMap<Key2, String> = HashMap::new();
+    let mut rs_use_kept: HashSet<String> = HashSet::new();
     // D-195: the stubs of Groovy references, which an `import` of the same name shares.
     let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
@@ -1091,8 +1095,8 @@ pub fn resolve_parts(
                 let type_owned =
                     !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
                 // D-197: a lower-case name the file `use`s (`c_int`) is that module's node, not a
-                // stub of its own. A capitalised one (`LanguageFn`) keeps its stub: upstream's
-                // import and reference both name the file's stub there.
+                // stub of its own. A capitalised one (`LanguageFn`) keeps its stub, and the import
+                // ends on it too (D-247): upstream's import and reference both name it.
                 let used = !go_qual
                     && label == make_id(&[&label])
                     && !std_ref
@@ -1104,6 +1108,7 @@ pub fn resolve_parts(
                         .is_some_and(|ids| ids.contains(&make_id(&[&label])));
                 if used {
                     tgt = make_id(&[&label]);
+                    rs_use_kept.insert(tgt.clone());
                 }
                 // D-197: the node an `impl` of a type declared elsewhere makes is no definition the
                 // global index knows, but a reference to its name is still to it.
@@ -1126,6 +1131,18 @@ pub fn resolve_parts(
                 }
                 if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
                     groovy_stubs.insert(tgt.clone());
+                }
+                let id = make_id(&[&label]);
+                if !used
+                    && !impl_node
+                    && !go_qual
+                    && !std_ref
+                    && !t.bare
+                    && rs_use_ids
+                        .get(t.file.as_str())
+                        .is_some_and(|ids| ids.contains(&id))
+                {
+                    rs_use_stub.insert(k2(&t.file, &id), tgt.clone());
                 }
                 if !used && !impl_node && stub_seen.insert(tgt.clone()) {
                     stubs.push(Node {
@@ -1589,10 +1606,20 @@ pub fn resolve_parts(
     }
     edges.push(owned);
 
+    // D-247: the module nodes whose import moved to a stub.
+    let mut rs_use_moved: HashSet<String> = HashSet::new();
+    let rs_use_names: HashSet<&str> = rs_use_stub.keys().map(|k| k[1].as_str()).collect();
     // A Go corpus has as many import edges as all the rest, so they go in parts too.
     for recs in imp_edges {
         let mut part = Vec::with_capacity(recs.len());
-        for e in recs {
+        for mut e in recs {
+            if e.external && rs_use_names.contains(e.tgt.as_str()) {
+                if let Some(stub) = rs_use_stub.get(&k2(&e.imp.file, &e.tgt)) {
+                    rs_use_moved.insert(std::mem::replace(&mut e.tgt, stub.clone()));
+                } else {
+                    rs_use_kept.insert(e.tgt.clone());
+                }
+            }
             let mut relation = e.rel;
             if relation == Relation::default() {
                 relation = if e.external {
@@ -1620,7 +1647,10 @@ pub fn resolve_parts(
         edges.push(part);
     }
     let mut out_nodes: Vec<Node> = imp_nodes;
-    out_nodes.retain(|n| !groovy_stubs.contains(&n.id));
+    out_nodes.retain(|n| {
+        !groovy_stubs.contains(&n.id)
+            && (!rs_use_moved.contains(&n.id) || rs_use_kept.contains(&n.id))
+    });
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
 
