@@ -176,6 +176,9 @@ pub fn resolve_parts(
     if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
         return resolve_parts(&fixed, files, workers);
     }
+    if let Some(fixed) = super::idsalt::merge_cs_partials(results) {
+        return resolve_parts(&fixed, files, workers);
+    }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(results);
     let jlater = java_later(&jovl);
@@ -1001,10 +1004,11 @@ pub fn resolve_parts(
             } else {
                 bound = true;
                 if t.relation == "inherits" {
-                    supers
-                        .entry(t.from_id.clone())
-                        .or_default()
-                        .push(tgt.clone());
+                    // D-233: two halves of a partial type can name one base.
+                    let bs = supers.entry(t.from_id.clone()).or_default();
+                    if !bs.contains(&tgt) {
+                        bs.push(tgt.clone());
+                    }
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     php_traits
                         .entry(t.from_id.clone())

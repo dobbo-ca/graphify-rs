@@ -444,6 +444,15 @@ impl Ex<'_> {
         self.b.def(&type_id, &name, &name, line(n));
         let tps = cs_type_params(n, &HashSet::new(), src);
         let key = cs_arity_key(&name, tps.len());
+        // #349: a `partial` half, for resolve to merge with the others of its namespace.
+        // ponytail: a nested partial type stays one node per half.
+        if kids(n).any(|k| k.kind() == "modifier" && node_text(k, src) == "partial") {
+            let ns = if ns.is_empty() { "-" } else { ns };
+            self.b
+                .res
+                .cs_nested
+                .push(format!("P {type_id} {ns} {name}`{}", tps.len()));
+        }
         self.cur_key = key.clone();
         self.b.nested.scope = name.clone();
         let fields = self.cs_fields_up(&key);
@@ -2795,3 +2804,7 @@ fn cs_using_target(text: &str) -> String {
         None => body.to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/upstream_csharp_partial.rs"]
+mod upstream_csharp_partial_tests;
