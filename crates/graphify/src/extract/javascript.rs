@@ -23,12 +23,13 @@ use crate::idutil::{make_id, normalize_id};
 use crate::model::{Confidence, Edge, Loc, Node as ModelNode, Relation, line as model_line, rel};
 
 /// Go `init()` (`javascript.go:22`): the masks of `call_expression`, `new_expression`,
-/// `method_definition` and `export_statement` for js, ts and tsx, in that order.
-static JS_MASKS: OnceLock<[[u32; 4]; 3]> = OnceLock::new();
+/// `method_definition` and `export_statement` for js, ts and tsx, in that order, then (D-229)
+/// the JSX element kinds.
+static JS_MASKS: OnceLock<[[u32; 5]; 3]> = OnceLock::new();
 
 /// The masks of the language `lang` (Go `langPtr.KindMask(...)`, named by `register_kinds`):
-/// call, new, method, export.
-fn js_masks(lang: &'static Language) -> [u32; 4] {
+/// call, new, method, export, jsx.
+fn js_masks(lang: &'static Language) -> [u32; 5] {
     let m = JS_MASKS.get().expect("register_kinds");
     if std::ptr::eq(lang, arborist_grammars::typescript::language()) {
         m[1]
@@ -244,7 +245,7 @@ fn extract_js_typed(
             ts_class_of: HashMap::new(),
             js_type_imports: HashSet::new(),
         };
-        let [call, new, method, export] = js_masks(lang);
+        let [call, new, method, export, jsx] = js_masks(lang);
 
         for i in 0..root.child_count() {
             if let Some(n) = root.child(i) {
@@ -259,7 +260,7 @@ fn extract_js_typed(
         let mut open: Vec<JsBody> = Vec::new();
         // Open method_definition spans.
         let mut meths: Vec<(u32, u32)> = Vec::new();
-        let mask = call | new | method;
+        let mask = call | new | method | jsx;
         walk_kinds(Some(root), mask, |c| {
             while meths.last().is_some_and(|m| c.start_byte() >= m.1) {
                 meths.pop();
@@ -283,7 +284,13 @@ fn extract_js_typed(
                 let in_method = meths
                     .last()
                     .is_some_and(|m| m.0 >= body.start && *m != (body.start, body.end));
-                js.js_call(c, &body, src, in_method);
+                if c.kind().starts_with("jsx_") {
+                    if !in_method {
+                        js.js_jsx(c, &body, src);
+                    }
+                } else {
+                    js.js_call(c, &body, src, in_method);
+                }
             }
             true
         });
@@ -2163,6 +2170,23 @@ impl Js {
         });
     }
 
+    /// D-229 (#327): `<MyButton/>` in a body calls the component `MyButton`, a capitalised
+    /// identifier tag (upstream `extract.py` call types include `jsx_*`); an intrinsic tag
+    /// (`<div>`) and a member tag (`<Nav.Item>`) call nothing.
+    fn js_jsx(&mut self, c: Node<'_>, body: &JsBody, src: &[u8]) {
+        let Some(tag) = c.child_by_field_name("name") else {
+            return;
+        };
+        let name = node_text(tag, src);
+        if tag.kind() != "identifier"
+            || body.caller_id.is_empty()
+            || !name.starts_with(|ch: char| ch.is_ascii_uppercase() || ch == '_')
+        {
+            return;
+        }
+        self.b.call(&body.caller_id, &name, line(c));
+    }
+
     /// Go `jsCall`: records the call site `c`, a call_expression or new_expression, for the
     /// body's caller.
     fn js_call(&mut self, c: Node<'_>, body: &JsBody, src: &[u8], in_method: bool) {
@@ -3060,7 +3084,16 @@ pub(super) fn register_kinds() {
         arborist_grammars::typescript::language(),
         arborist_grammars::tsx::language(),
     ]
-    .map(|l| names.map(|k| l.kind_mask(&[k])));
+    .map(|l| {
+        let [a, b, c, d] = names.map(|k| l.kind_mask(&[k]));
+        [
+            a,
+            b,
+            c,
+            d,
+            l.kind_mask(&["jsx_opening_element", "jsx_self_closing_element"]),
+        ]
+    });
     let _ = JS_MASKS.set(masks);
 }
 

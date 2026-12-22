@@ -95,3 +95,33 @@ fn bare_builtin_global_binds_cross_file_only_through_an_import() {
         "{edges:?}"
     );
 }
+
+/// #327 (D-229): a JSX element whose tag is a capitalised identifier calls that component
+/// (upstream `extract.py` call types include `jsx_*`); an intrinsic tag (`<div>`) and a member
+/// tag (`<Nav.Item>`) call nothing.
+#[test]
+fn jsx_component_usage_is_a_call() {
+    crate::extract::kinds::register_kinds();
+    let edges = crate::extract::tests::util::extract_all(&[
+        (
+            "page.tsx",
+            "import { MyButton } from './button';\nimport * as Nav from './nav';\nfunction Local() { return <span/>; }\nexport function Page() {\n  return <div><MyButton label=\"x\"/><Nav.Item/><Local></Local><svg/></div>;\n}\n",
+        ),
+        (
+            "button.tsx",
+            "export function MyButton(p: any) { return <button/>; }\n",
+        ),
+        ("nav.tsx", "export function Item() { return <li/>; }\n"),
+    ]);
+    let mut calls: Vec<String> = edges
+        .iter()
+        .filter(|(_, r, _)| r == "calls")
+        .map(|(s, _, t)| format!("{s} -> {t}"))
+        .collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        ["Page() -> Local()", "Page() -> MyButton()"],
+        "{edges:?}"
+    );
+}
