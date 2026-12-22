@@ -46,7 +46,7 @@ pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
-    workspaces: Workspaces,
+    pub(super) workspaces: Workspaces,
 }
 
 impl std::ops::Deref for Corpus {

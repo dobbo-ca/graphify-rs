@@ -309,3 +309,34 @@ fn a_named_re_export_from_outside_hides_the_star() {
         );
     }
 }
+
+#[test]
+fn an_alias_or_subpath_import_is_not_from_outside() {
+    // No workspace: the `paths` patterns are read all the same.
+    assert_edges(
+        &[
+            (
+                "tsconfig.json",
+                r##"{"compilerOptions":{"paths":{"@app/*":["./lib/*"],"*":["./x/*"]}}}"##,
+            ),
+            (
+                "lib/index.ts",
+                "export function helper(){}\nexport function a(){}\nexport function b(){}",
+            ),
+            (
+                "oth/index.ts",
+                "export function a(){}\nexport function b(){}",
+            ),
+            (
+                "app/main.ts",
+                "import { helper } from '../lib/index';\n\
+                 import { a } from '@app/index';\nimport { b } from '#lib';\n\
+                 export function t(){ a(); b() }",
+            ),
+        ],
+        &[
+            "app/main.ts:t() calls lib/index.ts:a()",
+            "app/main.ts:t() calls lib/index.ts:b()",
+        ],
+    );
+}

@@ -20,8 +20,8 @@ const CONDITIONS: [&str; 7] = [
 const BUILD_DIRS: [&str; 5] = ["dist", "build", "target", "out", "dist-protected"];
 
 /// The `js_workspaces` lines of the corpus: `root\t\t\t` per workspace root directory, and
-/// `root\tdir\tname\tpackage.json` per member package; with a workspace, also `\tdir\tpattern..`
-/// per tsconfig/jsconfig directory, its `paths` patterns. `files` is the manifest list.
+/// `root\tdir\tname\tpackage.json` per member package, and `\tdir\tpattern..` per
+/// tsconfig/jsconfig directory, its `paths` patterns. `files` is the manifest list.
 pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
     let mut pkgs: Vec<(String, String, String)> = Vec::new(); // directory, name, package.json
     let mut roots: BTreeMap<String, Vec<String>> = BTreeMap::new(); // directory -> globs
@@ -85,12 +85,10 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
             }
         }
     }
-    if !out.is_empty() {
-        for (dir, config) in configs {
-            let mut patterns = Vec::new();
-            paths_patterns(root, config, &mut BTreeSet::new(), &mut patterns);
-            out.push(format!("\t{dir}\t{}", patterns.join("\t")));
-        }
+    for (dir, config) in configs {
+        let mut patterns = Vec::new();
+        paths_patterns(root, config, &mut BTreeSet::new(), &mut patterns);
+        out.push(format!("\t{dir}\t{}", patterns.join("\t")));
     }
     out
 }
@@ -245,7 +243,7 @@ impl Workspaces {
             }
             at = path::dir(&at);
         };
-        if self.aliased(from, spec) {
+        if self.aliased(from, spec, true) {
             return String::new();
         }
         let Some((dir, manifest, sub)) = pkgs.iter().find_map(|(name, (dir, manifest))| {
@@ -280,11 +278,14 @@ impl Workspaces {
         if build.is_empty() { decl } else { build }
     }
 
-    fn aliased(&self, from: &str, spec: &str) -> bool {
+    /// Whether a `paths` pattern of the nearest config of `from` matches `spec`; a bare `*`
+    /// only with `catch_all`.
+    pub(super) fn aliased(&self, from: &str, spec: &str, catch_all: bool) -> bool {
         let mut at = path::dir(from);
         loop {
             if let Some(patterns) = self.paths.get(&at) {
                 return patterns.iter().any(|p| match p.split_once('*') {
+                    _ if p == "*" => catch_all,
                     Some((pre, suf)) => spec
                         .strip_prefix(pre)
                         .is_some_and(|rest| rest.ends_with(suf)),
