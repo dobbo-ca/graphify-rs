@@ -407,6 +407,30 @@ fn test_update_tree_owning_the_output_passes() {
     }
 }
 
+// D-243: a relative `GRAPHIFY_OUT` with `..` that leaves the picked root does not make it the owner.
+#[test]
+fn test_update_output_outside_the_root_keeps_graph() {
+    for (out, path) in [
+        ("../graphify-out", Some(".")),
+        ("../graphify-out", Some("../sub2")),
+        ("../graphify-out/", None),
+    ] {
+        let base = TempDir::new();
+        let repo = base.join("repo");
+        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        base.write("repo/sub2/c.go", "package c\n\nfunc Deep() {}\n");
+        let abs = repo.join("graphify-out");
+        ok_in(&repo, &["build", "."], &[("GRAPHIFY_OUT", s(&abs))]);
+        write(&abs.join(".graphify_root"), "/nonexistent");
+        let before = read(&abs.join("graph.json"));
+        let args: Vec<&str> = ["update"].into_iter().chain(path).collect();
+        let r = run_in(&repo.join("sub"), &args, &[("GRAPHIFY_OUT", out)]);
+        assert_eq!(r.code, Some(1), "{out} {path:?}: {}", r.stderr);
+        assert_eq!(before, read(&abs.join("graph.json")), "{out} {path:?}");
+    }
+}
+
 // D-243 Limits: a second git worktree sharing one external `GRAPHIFY_OUT` is refused until
 // one `build`.
 #[test]

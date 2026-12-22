@@ -954,9 +954,15 @@ fn is_graph_tree(out: &str, root: &str) -> bool {
     if is_abs(&rec) && fs::canonicalize(&rec).is_ok_and(|r| r.starts_with(&here)) {
         return true;
     }
-    if fs::canonicalize(dir(&clean(out))).is_ok_and(|d| d == here)
-        || !is_abs(out) && fs::canonicalize(join(&[root, out])).ok() == fs::canonicalize(out).ok()
-    {
+    // A relative value with `..` can resolve alike from `root` and the cwd yet lie outside `root`.
+    let owns = fs::canonicalize(dir(&clean(out))).is_ok_and(|d| d == here)
+        || !is_abs(out)
+            && fs::canonicalize(out).is_ok_and(|o| {
+                o != here
+                    && o.starts_with(&here)
+                    && fs::canonicalize(join(&[root, out])).is_ok_and(|r| r == o)
+            });
+    if owns {
         return true;
     }
     cache::load_stat_any(Path::new(&join(&[out, cache::STAT_FILE_NAME])))
