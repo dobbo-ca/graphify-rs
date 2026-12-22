@@ -681,7 +681,7 @@ pub(crate) fn write_outputs(
 }
 
 /// Go `envForce`: `GRAPHIFY_FORCE` set to 1, true or yes (any case, spaces trimmed).
-fn env_force() -> bool {
+pub(super) fn env_force() -> bool {
     matches!(
         gostd::strings::to_lower(trim_space(&getenv("GRAPHIFY_FORCE"))).as_str(),
         "1" | "true" | "yes"
@@ -943,8 +943,68 @@ impl Manifests {
     }
 }
 
+/// D-243: whether scanning `root` can replace the graph in `GRAPHIFY_OUT`: `root` owns that
+/// directory, an absolute `.graphify_root` names it or a directory inside it, or an indexed
+/// file is unchanged there. Names alone never count.
+fn is_graph_tree(out: &str, root: &str) -> bool {
+    let Ok(here) = fs::canonicalize(root) else {
+        return true; // the walk reports it
+    };
+    let rec = read_root_marker(&join(&[out, ROOT_FILE_NAME]));
+    if is_abs(&rec) && fs::canonicalize(&rec).is_ok_and(|r| r.starts_with(&here)) {
+        return true;
+    }
+    // Resolved before its parent is taken: `..`, `.` and a symlink are not where they look.
+    // A relative value with `..` can also resolve alike from `root` and the cwd yet lie
+    // outside `root`.
+    let owns = fs::canonicalize(clean(out)).is_ok_and(|o| {
+        o.parent() == Some(here.as_path())
+            || !is_abs(out)
+                && o != here
+                && o.starts_with(&here)
+                && fs::canonicalize(join(&[root, out])).is_ok_and(|r| r == o)
+    });
+    if owns {
+        return true;
+    }
+    cache::load_stat_any(Path::new(&join(&[out, cache::STAT_FILE_NAME])))
+        .iter()
+        .any(|(f, e)| {
+            let p = here.join(f);
+            e.size > 0
+                && fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == e.size as u64)
+                && cache::hash_file(&p, &StatEntry::default(), false)
+                    .is_some_and(|(h, now, _)| h == e.hash && now.mtime_ns == e.mtime_ns)
+        })
+}
+
 /// Go `updateRoot`: the tree `update` really scans (`watch` polls the same root).
-pub(crate) fn update_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Error> {
+pub(crate) fn update_root(
+    root: &str,
+    root_set: bool,
+    force: bool,
+    stderr: Out<'_>,
+) -> Result<String, Error> {
+    let picked = pick_root(root, root_set, stderr)?;
+    // D-243: scan roots can share `GRAPHIFY_OUT`, and a wrong one would delete its graph.
+    let out = getenv("GRAPHIFY_OUT");
+    if force
+        || out.is_empty()
+        || fs::metadata(join(&[&out, "graph.json"])).is_err()
+        || is_graph_tree(&out, &picked)
+    {
+        return Ok(picked);
+    }
+    let scanned = abs(Path::new(&picked)).map_or_else(|_| picked.clone(), |p| path_str(&p));
+    Err(Error::Msg(format!(
+        "cannot tell that {} was built from {scanned} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it with the graph of {scanned}",
+        join(&[&out, "graph.json"]),
+        quote(read_root_marker(&join(&[&out, ROOT_FILE_NAME])).as_bytes()),
+    )))
+}
+
+/// The root Go picks, before the D-243 check.
+fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Error> {
     if !root_set {
         // No explicit target: update the graph the read commands would load.
         let sr = scan_root(stderr)?;
@@ -1007,7 +1067,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (opts, _) = parse_build_opts_partial(args);
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
-    let root = update_root(&opts.root, opts.root_set, stderr)?;
+    let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
     // Started here so the walk and the cache load hide it.
     let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
     let mut manifests = start_manifests(&root, no_manifests);

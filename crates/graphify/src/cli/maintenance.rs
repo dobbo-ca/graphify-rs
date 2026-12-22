@@ -14,7 +14,7 @@ use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join, rel};
 use gostd::strconv::quote;
 use gostd::strings::trim_space;
 
-use super::main::{cache_stamp, cmd_update, out_dir_for, update_root};
+use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy};
@@ -207,9 +207,9 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         .map_or_else(String::new, |a| go_lossy(a.as_encoded_bytes()));
     let (root, first) = if arg.is_empty() {
         // Same root as the first update, so the report title holds.
-        (update_root("", false, stderr)?, Vec::new())
+        (update_root("", false, env_force(), stderr)?, Vec::new())
     } else {
-        let root = update_root(&arg, true, stderr)?;
+        let root = update_root(&arg, true, env_force(), stderr)?;
         let first = vec![OsString::from(&root)];
         (root, first)
     };
