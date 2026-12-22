@@ -576,6 +576,17 @@ fn an_unwritable_target_leaves_both_alone() {
     let mode = |p: &Path, m: u32| {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
     };
+    // root (CI runs in docker) writes a read-only file, so the case cannot happen.
+    let probe = Fx::new();
+    write(&probe.p("ro"), "");
+    mode(&probe.p("ro"), 0o444);
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(probe.p("ro"))
+        .is_ok()
+    {
+        return;
+    }
     // (what is made read-only, its mode, the mode to restore)
     for (path, ro, rw) in [
         ("proj", 0o555, 0o755),
