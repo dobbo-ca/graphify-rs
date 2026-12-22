@@ -25,6 +25,18 @@ fn has_script_call(edges: &[Edge], src_id: &str, tgt_id: &str) -> bool {
         .any(|e| e.relation == Relation::CALLS && e.source == src_id && e.target == tgt_id)
 }
 
+/// D-225: a script run through a non-shell interpreter is `invokes` INFERRED, never `calls`.
+fn has_invokes(edges: &[Edge], src_id: &str, tgt_id: &str) -> bool {
+    let invokes = crate::model::rel("invokes");
+    let inferred = edges.iter().any(|e| {
+        e.relation == invokes
+            && e.confidence == crate::model::Confidence::INFERRED
+            && e.source == src_id
+            && e.target == tgt_id
+    });
+    inferred && !has_script_call(edges, src_id, tgt_id)
+}
+
 /// Go `writeScript`.
 fn write_script(root: &TempDir, name: &str, body: &str) {
     root.write(name, body.as_bytes());
@@ -139,12 +151,16 @@ fn test_bash_script_invocation_prunes_missing() {
     );
 }
 
-// Non-shell interpreters link to a literal script argument; dynamic ones don't.
-const RUNNER_CASES: [(&str, bool); 5] = [
+// Non-shell interpreters link to a literal script argument; dynamic ones don't. D-225: a bare
+// `$VAR` command word stands for an interpreter (upstream #3802), but not `$(...)` or a path.
+const RUNNER_CASES: [(&str, bool); 8] = [
     ("python3 build.py", true),
     ("node build.js", true),
     ("python3 -u build.py", true),
-    (r#""$PY" build.py"#, false),
+    (r#""$PY" build.py"#, true),
+    ("$PYTHON build.py", true),
+    (r#""$DIR/run2.sh" build.py"#, false),
+    (r#"$(which python3) build.py"#, false),
     (r#"python3 "$X""#, false),
 ];
 
@@ -158,7 +174,7 @@ fn test_bash_runner_non_shell_targets() {
         let ext = resolve_files(&root, &["run.sh", "build.py", "build.js"]);
         let got = ["build.py", "build.js"]
             .iter()
-            .any(|f| has_script_call(&ext.edges, &make_id(&["run.sh"]), &make_id(&[*f])));
+            .any(|f| has_invokes(&ext.edges, &make_id(&["run.sh"]), &make_id(&[*f])));
         assert_eq!(got, want_edge, "{cmd:?}: edge={got} want {want_edge}");
     }
 }
@@ -202,7 +218,7 @@ fn test_bash_php_dash_e_keeps_edge() {
     write_script(&root, "e1.sh", "#!/bin/bash\nphp -e s.php\n");
     let ext = resolve_files(&root, &["s.php", "e1.sh"]);
     assert!(
-        has_script_call(&ext.edges, &make_id(&["e1.sh"]), &make_id(&["s.php"])),
+        has_invokes(&ext.edges, &make_id(&["e1.sh"]), &make_id(&["s.php"])),
         "e1.sh: lost edge to s.php"
     );
 }
