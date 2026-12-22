@@ -221,3 +221,34 @@ fn test_kotlin_interface_dispatch() {
         &[],
     );
 }
+
+/// #366: `x.m()` where `x` is a parameter, a local or a field of the class, typed by its declared
+/// type (upstream 0.9.126 `_java_method_receiver_types`, `_java_type_chain_leaf`).
+#[test]
+fn test_java_method_receiver_type_table() {
+    let src = "class Alpha {\n Alpha self() { return this; }\n void a1() {}\n}\nclass Beta {\n void b1() {}\n}\nclass Box {\n Alpha f;\n Beta g;\n void param(Alpha p) { p.a1(); }\n void local() { Alpha x = null; x.a1(); }\n void field() { f.a1(); }\n void thisField() { this.f.self().a1(); }\n void chain(Alpha p) { p.self().a1(); }\n void shadowField(Beta f) { f.b1(); }\n void conflict() { if (true) { Alpha y = null; y.a1(); } else { Beta y = null; y.b1(); } }\n void localVsField() { Alpha g = null; g.a1(); }\n void forEach(java.util.List<Alpha> xs) { for (Alpha z : xs) { z.a1(); } }\n void lambda() { java.util.function.Consumer<Alpha> c = (w) -> w.a1(); Alpha w = null; w.a1(); }\n void untyped() { var v = new Alpha(); v.a1(); }\n void anon(Alpha q) { new Runnable() { public void run() { q.a1(); } }; }\n}\n";
+    check(
+        &[("Box.java", src)],
+        &[
+            ["Box.param()", "calls", "Alpha.a1()"],
+            ["Box.local()", "calls", "Alpha.a1()"],
+            ["Box.field()", "calls", "Alpha.a1()"],
+            ["Box.thisField()", "calls", "Alpha.self()"],
+            ["Box.thisField()", "calls", "Alpha.a1()"],
+            ["Box.chain()", "calls", "Alpha.self()"],
+            ["Box.chain()", "calls", "Alpha.a1()"],
+            ["Box.shadowField()", "calls", "Beta.b1()"],
+        ],
+        &[
+            ["Box.shadowField()", "calls", "Alpha.a1()"],
+            ["Box.conflict()", "calls", "Alpha.a1()"],
+            ["Box.conflict()", "calls", "Beta.b1()"],
+            ["Box.localVsField()", "calls", "Alpha.a1()"],
+            ["Box.forEach()", "calls", "Alpha.a1()"],
+            ["Box.lambda()", "calls", "Alpha.a1()"],
+            ["Box.untyped()", "calls", "Alpha.a1()"],
+            ["Box.anon()", "calls", "Alpha.a1()"],
+            ["run()", "calls", "Alpha.a1()"],
+        ],
+    );
+}

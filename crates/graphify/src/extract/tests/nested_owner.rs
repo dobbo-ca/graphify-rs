@@ -137,9 +137,9 @@ fn test_java_nested_declarations_keep_owners_in_one_file() {
 #[test]
 fn test_java_qualified_nested_receiver_with_competing_type() {
     for expr in [
-        // Upstream's `Item.Builder b = new Item.Builder(); b.setEnabled(true);` is left out: Go
-        // has no table of local types for Java, so a call on a local binds to nothing.
         "new Item.Builder().size(1).setEnabled(true);",
+        // #366: a local typed by the nested type.
+        "Item.Builder b = new Item.Builder(); b.setEnabled(true);",
         "((Item.Builder)new Item.Builder()).setEnabled(true);",
         "Factory.create().size(1).setEnabled(true);",
     ] {
@@ -523,4 +523,36 @@ fn test_csharp_nested_calls_across_files_paths_and_typed_receivers() {
             "right_builder_make EXTRACTED"
         ]
     );
+}
+
+/// #493: a parameter, a field or a local typed by a nested type binds through its owner.
+#[test]
+fn test_java_receivers_typed_by_a_nested_type() {
+    for body in [
+        "void run(Item.Builder b) { b.size(1).setEnabled(true); }",
+        "Item.Builder f; void run() { f.setEnabled(true); }",
+        "void run() { Item.Builder c = null; c.setEnabled(true); }",
+    ] {
+        let loader = format!("class Loader {{\n {body}\n}}\n");
+        let (item, other) = (jtype("Item"), jtype("Other"));
+        for srcs in [
+            [
+                ("Other.java", other.as_str()),
+                ("Item.java", item.as_str()),
+                ("Loader.java", loader.as_str()),
+            ],
+            [
+                ("Loader.java", loader.as_str()),
+                ("Item.java", item.as_str()),
+                ("Other.java", other.as_str()),
+            ],
+        ] {
+            let (nodes, edges) = run(&srcs);
+            let got: Vec<_> = run_targets(&nodes, &edges)
+                .into_iter()
+                .map(|t| t.0)
+                .collect();
+            assert_eq!(got, ["Item.java"], "{body}");
+        }
+    }
 }

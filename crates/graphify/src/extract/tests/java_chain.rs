@@ -172,17 +172,17 @@ fn test_java_chain_untyped_link_stays_unlinked() {
     );
 }
 
-// Upstream types this from the field; no local type table here yet.
+// #366: the root is typed from the field.
 #[test]
-fn test_java_chain_lowercase_root_unlinked() {
+fn test_java_chain_lowercase_root_typed_by_field() {
     want_edges(
         &srcs_of(&[(
             "Services.java",
             "class Gateway { void charge() {} Gateway create() { return this; } }\n\
              class Checkout { Gateway factory; void chained() { factory.create().charge(); } }\n",
         )]),
-        &[],
         &[("Checkout.chained()", "calls", "Gateway.charge()")],
+        &[],
     );
 }
 
