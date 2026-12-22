@@ -257,6 +257,26 @@ fn test_check_shrink_allows_rebuild_in_place() {
     );
 }
 
+// D-244: a derived node with a file's path (a Terraform directory anchor) must not make a file
+// that failed to process read as rebuilt.
+#[test]
+fn test_check_shrink_skipped_source_shared_with_a_derived_node() {
+    let block = node("block", "svc/main.tf");
+    let anchor = node("anchor", "svc/main.tf");
+    let mut dirs = Vec::new();
+    let path = seed(&mut dirs, &[&block, &anchor]);
+    let root = TempDir::new();
+    root.write("svc/main.tf", b"x");
+    let r = check(
+        &path,
+        &graph_with(&[&anchor]),
+        &["svc/main.tf"],
+        &root,
+        false,
+    );
+    assert!(matches!(r, Err(Error::GraphShrink(_))), "{r:?}");
+}
+
 #[test]
 fn test_to_json_empty_and_absent_target_writes() {
     let comm = BTreeMap::new();

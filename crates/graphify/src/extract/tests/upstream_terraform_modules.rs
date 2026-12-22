@@ -402,6 +402,29 @@ fn test_conditional_source_caller_completes_no_null_label() {
     assert_eq!(computed(&format!("{literal}{conditional}")), "");
 }
 
+/// D-244: an anchor never takes the id of a node a file already made.
+#[test]
+fn test_anchor_id_never_overwrites_a_block_node() {
+    let ext = run(&[
+        (
+            "tfmodule/main.tf",
+            "module \"label\" { source = \"acme/x/aws\" }\n",
+        ),
+        ("module/label/main.tf", "variable \"a\" {}\n"),
+    ]);
+    let block = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "module.label")
+        .unwrap();
+    let anchor = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == "Terraform module: module/label")
+        .unwrap();
+    assert_ne!(block.id, anchor.id);
+}
+
 /// D-244: a registry source spelled as a scanned directory is still a concept node.
 #[test]
 fn test_registry_source_never_reaches_a_directory_anchor() {

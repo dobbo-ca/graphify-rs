@@ -1636,11 +1636,18 @@ pub fn resolve_parts(
     for dir in tf_dirs.keys() {
         *folded.entry(make_id(&["tfmodule", dir])).or_default() += 1;
     }
+    // An anchor never overwrites a node a file made (a directory named `tfmodule`).
+    let taken: HashSet<String> = nodes
+        .iter()
+        .flatten()
+        .chain(&out_nodes)
+        .map(|n| n.id.clone())
+        .collect();
     let mut anchors: HashMap<&str, String> = HashMap::new();
     let mut anchor_ids: HashSet<String> = HashSet::new();
     for (dir, members) in &tf_dirs {
         let mut dir_id = make_id(&["tfmodule", dir]);
-        if folded[&dir_id] > 1 {
+        if folded[&dir_id] > 1 || taken.contains(&dir_id) {
             dir_id = salt_id(&dir_id, dir);
         }
         out_nodes.push(Node {

@@ -619,9 +619,11 @@ impl ShrinkGuard {
             if g.node(&n.id).is_some() {
                 continue; // node survived
             }
-            if n.source_file.is_empty() || current_sources.contains(n.source_file.as_str()) {
-                continue; // derived node, or source rebuilt in place: not an eviction
+            if n.source_file.is_empty() {
+                continue; // derived node: not an eviction
             }
+            // Before `current_sources`: a derived node can carry the path of a file that
+            // failed (a Terraform directory anchor, D-244).
             if skipped.contains(&n.source_file) {
                 return Err(Error::GraphShrink(format!(
                     "{ERR_GRAPH_SHRINK}: existing has {} nodes, new has {new_n} (net -{}); a lost node belongs to {}, which failed to process this run; pass --force to override",
@@ -629,6 +631,9 @@ impl ShrinkGuard {
                     existing.len() - new_n,
                     n.source_file
                 )));
+            }
+            if current_sources.contains(n.source_file.as_str()) {
+                continue; // source rebuilt in place
             }
             // Only a real file on disk is eviction evidence. A synthetic node whose SourceFile
             // names a directory (e.g. a Terraform local-module reference) is not an extractable
