@@ -34,6 +34,8 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
             in_err: false,
+            py_scope: Vec::new(),
+            py_scoped: HashSet::new(),
         };
 
         for i in 0..root.child_count() {
@@ -43,7 +45,9 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         }
         // The names a module-level def, class or from-import of the file binds.
         for d in &p.b.res.defs {
-            if d.id == p.b.id(&[&d.name]) {
+            // D-235: `id` claims the module-level spelling of the name, which a nested member
+            // must not take from a module's `_name`.
+            if !d.nested && d.id == p.b.id(&[&d.name]) {
                 p.py_own.insert(d.name.clone());
             }
         }
@@ -71,6 +75,14 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
 /// edge.
 pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 
+/// D-235: the mark on a receiver typed by a class nested in the class of the caller; the resolver
+/// binds it to that class's method or to nothing.
+pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
+
+/// D-235: the mark on a receiver whose first name the function around the call binds without a
+/// type, or to a module by `import m`: it is not the class of that name.
+pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
+
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
 /// below it alone: `func` and the body are those of the function around. `outer` is the function
 /// a def is made in, which runs its defaults; `local` marks a method of a class made in a
@@ -78,6 +90,8 @@ pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 #[derive(Clone)]
 struct PyScope {
     id: String,
+    /// D-235: `id` as the names spell it, before a salt.
+    plain: String,
     /// Go `fn`.
     func: String,
     outer: String,
@@ -112,6 +126,11 @@ struct Py<'t> {
     js_linked: HashSet<(String, String)>,
     /// D-202: inside an `ERROR` node.
     in_err: bool,
+    /// D-235: the nested classes (true) and the imports (false) each class body around the walk has
+    /// so far, innermost last. A name in a class body sees those of that body alone.
+    py_scope: Vec<HashMap<String, bool>>,
+    /// D-235: the nested classes an annotation of a method sees, by the start of its def.
+    py_scoped: HashSet<(u32, String)>,
 }
 
 impl<'t> Py<'t> {
@@ -132,11 +151,11 @@ impl<'t> Py<'t> {
         match n.kind() {
             "decorated_definition" => match n.child_by_field_name("definition") {
                 Some(d) if d.kind() == "function_definition" => self.py_func(d, Some(n), src),
-                Some(d) if d.kind() == "class_definition" => self.py_class(d, Some(n), src),
+                Some(d) if d.kind() == "class_definition" => self.py_class(d, Some(n), None, src),
                 _ => {}
             },
             "function_definition" => self.py_func(n, None, src),
-            "class_definition" => self.py_class(n, None, src),
+            "class_definition" => self.py_class(n, None, None, src),
             // D-202: upstream's generic walk goes into an `ERROR` node (`engine.py:12596`). A class
             // found there has methods labelled `.name()` as upstream writes them (no `labels differ`).
             "ERROR" => {
@@ -271,15 +290,7 @@ impl<'t> Py<'t> {
                 self.py_statement(n, src);
                 return;
             }
-            "if_statement" | "elif_clause" => {
-                let mut cond = n.child_by_field_name("condition");
-                if let Some(c) = cond.filter(|c| c.kind() == "attribute") {
-                    cond = c.child_by_field_name("attribute");
-                }
-                guard = cond.is_some_and(|c| {
-                    c.kind() == "identifier" && node_text(c, src) == "TYPE_CHECKING"
-                });
-            }
+            "if_statement" | "elif_clause" => guard = py_type_checking(n, src),
             _ => {}
         }
         for i in 0..n.child_count() {
@@ -317,22 +328,80 @@ impl<'t> Py<'t> {
         self.b.def(&id, name, name, line(n));
     }
 
-    /// Go `pyClass`: takes the decorated_definition around n, or `None`.
-    fn py_class(&mut self, n: Node<'t>, deco: Option<Node<'t>>, src: &[u8]) {
+    /// Go `pyClass`: takes the decorated_definition around n, or `None`. `owner` is the class
+    /// whose body holds n (D-235).
+    fn py_class(&mut self, n: Node<'t>, deco: Option<Node<'t>>, owner: Option<&str>, src: &[u8]) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
         }
-        let class_id = self.b.id(&[&name]);
-        self.b.def(&class_id, &name, &name, line(n));
+        let class_id = if let Some(owner) = owner {
+            self.py_member(owner, &name, &name, Relation::CONTAINS, true, line(n))
+        } else {
+            let id = self.b.id(&[&name]);
+            self.b.def(&id, &name, &name, line(n));
+            id
+        };
         self.py_decorators(&class_id, deco, src);
         self.py_superclasses(&class_id, n, src);
+        if let Some(s) = self.py_scope.last_mut() {
+            s.insert(name.clone(), true);
+        }
 
-        let Some(body) = n.child_by_field_name("body") else {
-            return;
-        };
-        for i in 0..body.child_count() {
-            let Some(mut m) = body.child(i) else { continue };
+        if let Some(body) = n.child_by_field_name("body") {
+            self.py_scope.push(HashMap::new());
+            self.py_members(body, &class_id, &name, owner.is_some(), src);
+            self.py_scope.pop();
+        }
+    }
+
+    /// The node, the edge from `owner` and the definition of a class member; its id.
+    fn py_member(
+        &mut self,
+        owner: &str,
+        name: &str,
+        label: &str,
+        relation: Relation,
+        nested: bool,
+        loc: Loc,
+    ) -> String {
+        let id = self.b.child_id(owner, name);
+        self.b.add_node(&id, label, loc);
+        self.b.res.edges.push(Edge {
+            source: owner.to_string(),
+            target: id.clone(),
+            relation,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.b.src,
+            source_location: loc,
+            ..Edge::default()
+        });
+        self.b.res.defs.push(Def {
+            id: id.clone(),
+            name: name.to_string(),
+            file: self.b.file.clone(),
+            nested,
+            ..Def::default()
+        });
+        id
+    }
+
+    /// The members of the class `class_id` in `block`: its body, or (D-235) an
+    /// `if`/`try`/`with`/`for`/`while`/`match` of it. `nested`: the class is itself nested, or
+    /// `block` is not its body.
+    fn py_members(
+        &mut self,
+        block: Node<'t>,
+        class_id: &str,
+        name: &str,
+        nested: bool,
+        src: &[u8],
+    ) {
+        let in_body = (block.parent()).is_some_and(|p| p.kind() == "class_definition");
+        for i in 0..block.child_count() {
+            let Some(mut m) = block.child(i) else {
+                continue;
+            };
             let mut mdeco = None;
             if m.kind() == "decorated_definition" {
                 mdeco = Some(m);
@@ -341,36 +410,50 @@ impl<'t> Py<'t> {
                 };
                 m = d;
             }
-            if m.kind() != "function_definition" {
-                py_import_names(m, src, &mut |local, val| {
-                    py_in_func_alias(&mut self.b, local, val, line(m))
-                });
-                continue;
+            match m.kind() {
+                "function_definition" => {}
+                "class_definition" => {
+                    self.py_class(m, mdeco, Some(class_id), src);
+                    continue;
+                }
+                "import_statement" | "import_from_statement" => {
+                    py_import_names(m, src, &mut |local, val| {
+                        py_in_func_alias(&mut self.b, local, val, line(m));
+                        if let Some(s) = self.py_scope.last_mut() {
+                            s.insert(local.to_string(), false);
+                        }
+                    });
+                    continue;
+                }
+                "expression_statement" => continue,
+                k => {
+                    let was = self.in_err;
+                    self.in_err |= k == "ERROR";
+                    self.py_members(m, class_id, name, true, src);
+                    self.in_err = was;
+                    continue;
+                }
             }
             let mname = field_text(m, "name", src);
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.child_id(&class_id, &mname);
-            let owner = if self.in_err { "" } else { &name };
-            self.b
-                .add_node(&mid, &format!("{owner}.{mname}()"), line(m));
-            self.b.res.edges.push(Edge {
-                source: class_id.clone(),
-                target: mid.clone(),
-                relation: Relation::METHOD,
-                confidence: Confidence::EXTRACTED,
-                source_file: self.b.src,
-                source_location: line(m),
-                ..Edge::default()
-            });
-            self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.b.file.clone(),
-                ..Def::default()
-            });
+            let owner = if self.in_err { "" } else { name };
+            let label = format!("{owner}.{mname}()");
+            let (plain, stub) = if in_body {
+                (None, false)
+            } else {
+                py_conditional(m, &mname, src)
+            };
+            let loc = line(plain.unwrap_or(m));
+            let mid = self.py_member(class_id, &mname, &label, Relation::METHOD, nested, loc);
+            if let Some(d) = self.b.res.defs.last_mut() {
+                d.is_abstract = stub;
+            }
             self.py_refs(&mid, m, mdeco, src);
+            for (t, _) in (self.py_scope.last().into_iter().flatten()).filter(|x| *x.1) {
+                self.py_scoped.insert((m.start_byte(), t.clone()));
+            }
             if mdeco.is_some_and(|d| py_is_property(d, src)) {
                 self.b.res.py_props.push(mid.clone());
             }
@@ -395,6 +478,9 @@ impl<'t> Py<'t> {
                         "aliased_import" => {
                             if let Some(name) = c.child_by_field_name("name") {
                                 self.b.imp_typed(&node_text(name, src), line(n), type_only);
+                                if let Some(imp) = self.b.res.imps.last_mut() {
+                                    imp.binds = vec![field_text(c, "alias", src)];
+                                }
                             }
                         }
                         _ => {}
@@ -494,7 +580,7 @@ impl<'t> Py<'t> {
         let mut types: HashMap<String, String> = HashMap::new();
         // D-137: the typed fields of the class around, and the call of a def that returns a class.
         let fields = self.py_class_fields(func, src);
-        let ret = |f: Node<'_>| py_call_ret(func, f, src);
+        let ret = |f: Node<'_>| py_call_ret(func, f, src, &self.py_scoped);
         // name -> the byte ranges of the def or lambda that bind it
         let mut bound: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         // the defs and lambdas around the node walked, innermost last
@@ -523,6 +609,7 @@ impl<'t> Py<'t> {
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
             id: caller_id.to_string(),
+            plain: self.b.unsalted(caller_id),
             func: caller_id.to_string(),
             outer: String::new(),
             end: func.end_byte(),
@@ -532,7 +619,7 @@ impl<'t> Py<'t> {
         }];
         let mask = *PY_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
-            py_local_typer(c, &mut types, src, &ret);
+            py_local_typer(c, &mut types, src, &ret, &self.py_scoped);
             while scopes.len() > 1 && c.start_byte() >= scopes[scopes.len() - 1].end {
                 scopes.pop();
             }
@@ -581,8 +668,10 @@ impl<'t> Py<'t> {
                 };
                 let mut sc = inn.clone();
                 sc.id = make_id(&[&inn.id, &name]);
+                sc.plain = make_id(&[&inn.plain, &name]);
                 sc.end = c.end_byte();
                 if c.kind() == "function_definition" {
+                    super::idsalt::note(&sc.plain, "", "");
                     // ponytail: one more part keeps the def off the id of a
                     // module-level def or method `outer_name`; a def of that
                     // longer name still collides.
@@ -685,13 +774,14 @@ impl<'t> Py<'t> {
             }
             true
         });
+        let is_bound = |name: &str, at: u32| {
+            let r = bound.get(name);
+            r.is_some_and(|r| r.iter().any(|&(lo, hi)| lo <= at && at < hi))
+        };
         // imported is what name names by an import no other binding hides: one inside the
         // caller or a function around it before one of the module.
         let imported = |caller: &str, name: &str, at: u32| -> (String, bool) {
-            if bound
-                .get(name)
-                .is_some_and(|r| r.iter().any(|&(lo, hi)| lo <= at && at < hi))
-            {
+            if is_bound(name, at) {
                 return (String::new(), false);
             }
             for s in py_chain(&parent, caller) {
@@ -780,7 +870,11 @@ impl<'t> Py<'t> {
                     .filter(|t| !t.is_empty())
                 {
                     // D-137: `self.repo.m()` with `repo` bound to one class.
-                    recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
+                    recv = if t.starts_with(PY_NESTED_RECV) {
+                        t.clone()
+                    } else {
+                        format!("{TS_TYPED_RECV}{t}\0{recv}")
+                    };
                     typed = true;
                 } else if let Some(t) = self
                     .py_singletons
@@ -790,6 +884,12 @@ impl<'t> Py<'t> {
                 {
                     typed = true;
                     recv.clone_from(t);
+                } else if !is_self_recv(&recv) {
+                    let first = recv.split('.').next().unwrap_or("");
+                    let (val, in_fn) = imported(&c.caller, first, c.at);
+                    if is_bound(first, c.at) || in_fn && !val.contains(':') {
+                        recv.insert_str(0, PY_LOCAL_RECV);
+                    }
                 }
                 if c.prop {
                     // Only a receiver typed as a call's is; `self` is, but not for a field the
@@ -827,8 +927,10 @@ impl<'t> Py<'t> {
             }
             // Only a plain name gets a stub when no definition binds it.
             if arg.kind() == "identifier" {
+                let before = self.b.res.type_refs.len();
                 self.b
                     .ref_(class_id, &node_text(arg, src), "inherits", false, line(n));
+                self.py_qual(before, arg, src);
                 continue;
             }
             let before = self.b.res.type_refs.len();
@@ -838,7 +940,7 @@ impl<'t> Py<'t> {
                 "inherits",
                 line(n),
             );
-            py_qual(&mut self.b, before, arg, src);
+            self.py_qual(before, arg, src);
         }
     }
 
@@ -871,7 +973,7 @@ impl<'t> Py<'t> {
                 {
                     let before = self.b.res.type_refs.len();
                     self.b.ref_(id, &name, "references", false, loc);
-                    py_qual(&mut self.b, before, n, src);
+                    self.py_qual(before, n, src);
                 }
                 return;
             }
@@ -922,7 +1024,7 @@ impl<'t> Py<'t> {
             if !PY_DECO_SKIP.contains(&*name) {
                 let before = self.b.res.type_refs.len();
                 self.b.ref_(id, &name, "references", true, line(d));
-                py_qual(&mut self.b, before, attr, src);
+                self.py_qual(before, attr, src);
             }
         }
     }
@@ -995,7 +1097,11 @@ fn py_walk_docstrings(b: &mut Builder, n: Node<'_>, parent_id: &str, src: &[u8])
                 let name = field_text(n, "name", src);
                 let body = n.child_by_field_name("body");
                 if let Some(body) = body.filter(|_| !name.is_empty()) {
-                    let nid = b.id(&[&name]);
+                    let nid = if parent_id == b.file_id {
+                        b.id(&[&name])
+                    } else {
+                        b.child_id(parent_id, &name)
+                    };
                     if let Some((text, ln)) = py_docstring(Some(body), src) {
                         b.add_rationale(&text, ln, &nid);
                     }
@@ -1206,12 +1312,15 @@ static PY_CLASS_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r
 /// Go `pyLocalTyper` (`python.go:259`), as a function of the node: run over every node of a
 /// function, it maps the locals to their class in `types`, from a parameter annotation
 /// (`c: Client`) or a constructor binding (`c = Client()`). A local also bound by anything else
-/// (assignment, unpacking, for, with, except, `:=`) maps to "".
+/// (assignment, unpacking, for, with, except, `:=`) maps to "". A parameter annotation in `scoped`
+/// names a nested class of the class around: its class has the mark [`PY_NESTED_RECV`] (D-235), as
+/// has one that `ret` finds so.
 fn py_local_typer(
     c: Node<'_>,
     types: &mut HashMap<String, String>,
     src: &[u8],
     ret: &dyn Fn(Node<'_>) -> String,
+    scoped: &HashSet<(u32, String)>,
 ) {
     let mut name: Option<Node<'_>> = None;
     match c.kind() {
@@ -1248,15 +1357,21 @@ fn py_local_typer(
             }
         }
     }
-    if !PY_CLASS_NAME.match_string(&typ) {
+    if !PY_CLASS_NAME.match_string(typ.strip_prefix(PY_NESTED_RECV).unwrap_or(&typ)) {
         typ = String::new();
+    } else if matches!(c.kind(), "typed_parameter" | "typed_default_parameter")
+        && let Some(f) = c.parent().and_then(|p| p.parent())
+        && scoped.contains(&(f.start_byte(), typ.clone()))
+    {
+        typ.insert_str(0, PY_NESTED_RECV);
     }
     bind_type(types, &node_text(name, src), &typ);
 }
 
 /// D-137: the class a call of `f` returns, from the return annotation of the one def of that
-/// name: a module-level def for `f()`, a method of the class around `func` for `self.f()`.
-fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8]) -> String {
+/// name: a module-level def for `f()`, a method of the class around `func` for `self.f()`. A class
+/// `scoped` gives the def is marked as in [`py_local_typer`].
+fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &HashSet<(u32, String)>) -> String {
     let (name, scope) = match f.kind() {
         "identifier" => {
             let mut top = func;
@@ -1292,11 +1407,12 @@ fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8]) -> String {
             d = x;
         }
         if d.kind() == "function_definition" && field_text(d, "name", src) == name {
-            found.push(field_text(d, "return_type", src));
+            found.push((d.start_byte(), field_text(d, "return_type", src)));
         }
     }
     match found.as_slice() {
-        [t] if PY_CLASS_NAME.match_string(t) => t.clone(),
+        [d] if scoped.contains(d) => format!("{PY_NESTED_RECV}{}", d.1),
+        [(_, t)] if PY_CLASS_NAME.match_string(t) => t.clone(),
         _ => String::new(),
     }
 }
@@ -1377,6 +1493,31 @@ fn py_singletons(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
 }
 
 impl Py<'_> {
+    /// Go `pyQual`: marks the type reference added since `before` as qualified when n is `q.Name`,
+    /// `q.Name[...]` or `q.Name(...)`, and (D-235) as scoped when its first name is a class or an
+    /// import of the class body that holds n.
+    fn py_qual(&mut self, before: usize, n: Node<'_>, src: &[u8]) {
+        let n = match n.kind() {
+            "subscript" => n.child_by_field_name("value"),
+            "call" => n.child_by_field_name("function"),
+            _ => Some(n),
+        };
+        let Some(t) = self.b.res.type_refs.get_mut(before) else {
+            return;
+        };
+        if let Some(o) = n
+            .filter(|n| n.kind() == "attribute")
+            .and_then(|n| n.child_by_field_name("object"))
+        {
+            t.qual = node_text(o, src).into_owned();
+        }
+        let first = t.qual.split('.').next().filter(|f| !f.is_empty());
+        t.scoped = self
+            .py_scope
+            .last()
+            .is_some_and(|s| s.contains_key(first.unwrap_or(&t.name)));
+    }
+
     /// D-137: the `self.x` fields the methods of the class around `func` give one class each
     /// (an annotation, `Ctor()`, or a parameter an annotation types); `""` for a field they
     /// bind to anything else or to two classes. `func` outside a class has none.
@@ -1408,7 +1549,7 @@ impl Py<'_> {
             }
             // The method's locals as py_local_typer types them: a name bound twice is "".
             let mut params: HashMap<String, String> = HashMap::new();
-            let ret = |f: Node<'_>| py_call_ret(m, f, src);
+            let ret = |f: Node<'_>| py_call_ret(m, f, src, &self.py_scoped);
             for part in ["parameters", "body"] {
                 super::builder::walk(m.child_by_field_name(part), |c| {
                     if matches!(
@@ -1417,7 +1558,7 @@ impl Py<'_> {
                     ) {
                         return false;
                     }
-                    py_local_typer(c, &mut params, src, &ret);
+                    py_local_typer(c, &mut params, src, &ret, &self.py_scoped);
                     true
                 });
             }
@@ -1456,7 +1597,8 @@ impl Py<'_> {
                         _ => {}
                     }
                 }
-                if multi || !PY_CLASS_NAME.match_string(&typ) {
+                let class = typ.strip_prefix(PY_NESTED_RECV).unwrap_or(&typ);
+                if multi || !PY_CLASS_NAME.match_string(class) {
                     typ = String::new();
                 }
                 for t in targets {
@@ -1697,6 +1839,58 @@ fn py_chain<'a>(
     std::iter::successors(Some(start), move |s| parent.get(*s).map(String::as_str))
 }
 
+/// Whether the `if_statement` or `elif_clause` n is `if TYPE_CHECKING:` or `<x>.TYPE_CHECKING`.
+fn py_type_checking(n: Node<'_>, src: &[u8]) -> bool {
+    let mut cond = n.child_by_field_name("condition");
+    if let Some(c) = cond.filter(|c| c.kind() == "attribute") {
+        cond = c.child_by_field_name("attribute");
+    }
+    cond.is_some_and(|c| c.kind() == "identifier" && node_text(c, src) == "TYPE_CHECKING")
+}
+
+/// Whether the `if` n tests a name that every module-level assignment sets to `False` or `0`.
+fn py_off_flag(n: Node<'_>, src: &[u8]) -> bool {
+    let Some(c) = n.child_by_field_name("condition") else {
+        return false;
+    };
+    if c.kind() != "identifier" {
+        return false;
+    }
+    let mut root = n;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let flag = node_text(c, src);
+    let mut off = (0..root.named_child_count())
+        .filter_map(|i| root.named_child(i)?.named_child(0))
+        .filter(|a| a.kind() == "assignment" && field_text(*a, "left", src) == flag)
+        .map(|a| matches!(field_text(a, "right", src).as_str(), "False" | "0"))
+        .peekable();
+    off.peek().is_some() && off.all(|v| v)
+}
+
+/// D-235: for the def `m` under a block of a class body: the first def `name` that the body itself
+/// holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of the body,
+/// or under an `if` of a name that the module sets to `False`.
+fn py_conditional<'t>(m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>, bool) {
+    let (mut at, mut stub) = (m, false);
+    while let Some(p) = at.parent() {
+        if p.kind() == "class_definition" {
+            let body = (0..at.child_count()).filter_map(|i| at.child(i));
+            let def = body
+                .map(|d| d.child_by_field_name("definition").unwrap_or(d))
+                .find(|d| d.kind() == "function_definition" && field_text(*d, "name", src) == name);
+            return (def, stub);
+        }
+        stub |= matches!(p.kind(), "if_statement" | "elif_clause")
+            && p.child_by_field_name("consequence")
+                .is_some_and(|c| c.start_byte() == at.start_byte())
+            && (py_type_checking(p, src) || py_off_flag(p, src));
+        at = p;
+    }
+    (None, stub)
+}
+
 /// Whether `recv` is a key of Go `selfRecv` (`resolve.go:1187`): a receiver that names the
 /// caller's own instance or type, or its parent.
 fn is_self_recv(recv: &str) -> bool {
@@ -1888,28 +2082,6 @@ pub(crate) fn set(names: &[&'static str]) -> HashSet<&'static str> {
     names.iter().copied().collect()
 }
 
-/// Go `pyQual`: marks the type reference added since `before` as qualified when n is `q.Name`,
-/// `q.Name[...]` or `q.Name(...)`.
-fn py_qual(b: &mut Builder, before: usize, n: Node<'_>, src: &[u8]) {
-    let n = match n.kind() {
-        "subscript" => n.child_by_field_name("value"),
-        "call" => n.child_by_field_name("function"),
-        _ => Some(n),
-    };
-    let Some(n) = n.filter(|n| n.kind() == "attribute") else {
-        return;
-    };
-    if b.res.type_refs.len() == before {
-        return;
-    }
-    let Some(o) = n.child_by_field_name("object") else {
-        return;
-    };
-    if let Some(last) = b.res.type_refs.last_mut() {
-        last.qual = node_text(o, src).into_owned();
-    }
-}
-
 /// Go `pyTypeVarNames`: the module-level names bound by `T = TypeVar(...)`, ParamSpec or
 /// TypeVarTuple.
 fn py_type_var_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
@@ -1987,6 +2159,10 @@ mod pycalls_tests;
 #[cfg(test)]
 #[path = "tests/python_nested.rs"]
 mod python_nested_tests;
+
+#[cfg(test)]
+#[path = "tests/python_nested_class.rs"]
+mod python_nested_class_tests;
 
 #[cfg(test)]
 #[path = "tests/python.rs"]

@@ -154,7 +154,6 @@ impl Builder {
     /// declaration (`_x`/`x`, `Run`/`run`, `Foo.bar`/`foo_bar`) gets `plain` + a hash of its
     /// spelling (upstream `DeclIdRegistry`). The same spelling again is the same id.
     pub(crate) fn claim(&self, plain: String, raw: &str) -> String {
-        super::idsalt::note(&plain, raw);
         let id = match self.claims.borrow_mut().entry(plain.clone()) {
             // The pre-scan gave the plain id to another spelling (public over underscore).
             Entry::Vacant(_) if super::idsalt::preferred(&plain).is_some_and(|p| p != raw) => {
@@ -162,13 +161,23 @@ impl Builder {
             }
             Entry::Vacant(v) => {
                 v.insert(raw.to_string());
-                plain
+                plain.clone()
             }
-            Entry::Occupied(o) if o.get() == raw => plain,
+            Entry::Occupied(o) if o.get() == raw => plain.clone(),
             Entry::Occupied(_) => salt_id(&plain, raw),
         };
+        super::idsalt::note(&plain, raw, &id);
         self.raws.borrow_mut().insert(id.clone(), raw.to_string());
         id
+    }
+
+    /// The id a claimed `id` has without a salt.
+    pub(crate) fn unsalted(&self, id: &str) -> String {
+        let raws = self.raws.borrow();
+        raws.get(id).map_or_else(
+            || id.to_string(),
+            |raw| self.plain_id(&raw.split('\0').collect::<Vec<_>>()),
+        )
     }
 
     /// The id of the member `name` of the declaration `owner_id` (a member of a salted owner is

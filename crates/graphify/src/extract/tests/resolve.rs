@@ -556,6 +556,7 @@ fn test_self_target_cyclic_inherits() {
             &HashMap::new(),
             &supers,
             &HashSet::new(),
+            [&HashSet::new(); 2],
         );
         let _ = tx.send(got);
     });

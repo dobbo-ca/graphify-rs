@@ -516,8 +516,7 @@ fn test_bare_function_survives_with_path_qualified_evidence() {
     assert!(r.refs(&doc("notes.md")).is_empty());
 }
 
-// pins Go v0.12.0 (no edge: Go's Python extractor reads no class nested in a class, so `Inner`
-// is no definition); upstream 0.9.107 binds it -> P3
+// D-235 (#341): a class nested in a class is a definition, as upstream; Go reads none.
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_nested_class_resolves_standalone() {
@@ -525,7 +524,7 @@ fn test_nested_class_resolves_standalone() {
         ("tree.py", "class Outer:\n    class Inner:\n        pass\n"),
         ("notes.md", "# Notes\n\nUse `Inner`.\n"),
     ]);
-    assert!(r.refs(&doc("notes.md")).is_empty());
+    assert!(r.refs(&doc("notes.md")).contains("tree_py_outer_inner"));
 }
 
 // nogrammar test (ihc.17): needs resolve
