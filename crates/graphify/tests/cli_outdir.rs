@@ -9,6 +9,7 @@
 mod common;
 
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{TempDir, ok_in, read, run_in, s, write};
 
@@ -243,11 +244,21 @@ fn test_watch_tick_idle_after_redirect() {
     );
 }
 
-// D-243 (#331): with a shared GRAPHIFY_OUT, a scan root that is not the graph's tree deletes
-// nothing, whatever `.graphify_root` says.
+// D-243 (#331): with a shared GRAPHIFY_OUT, `update` scans the tree the graph was built from,
+// whatever the scan root and `.graphify_root` say.
 #[test]
 fn test_update_wrong_root_keeps_graph() {
-    for marker in ["keep", ".", "link", "none", "/nonexistent", "sub", "grown"] {
+    for marker in [
+        "keep",
+        ".",
+        "link",
+        "none",
+        "/nonexistent",
+        "sub",
+        "other",
+        "grown",
+        "nested",
+    ] {
         let base = TempDir::new();
         let (repo, out) = (base.join("repo"), base.join("out"));
         let sub = repo.join("sub");
@@ -264,35 +275,35 @@ fn test_update_wrong_root_keeps_graph() {
             }
             "none" => std::fs::remove_file(&root).expect("rm marker"),
             "sub" => write(&root, s(&sub)),
+            // another project
+            "other" => {
+                base.write("other/o.go", "package o\n\nfunc Other() {}\n");
+                write(&root, s(&base.join("other")));
+            }
             // the partial scan is bigger than the old graph
             "grown" => {
                 write(&root, ".");
                 let many: String = (0..20).map(|i| format!("func F{i}() {{}}\n")).collect();
                 base.write("repo/sub/c.go", &format!("package b\n\n{many}"));
             }
+            // the marker is good and `sub` has a graph of its own
+            "nested" => {
+                ok_in(&sub, &["build", "."], &[("GRAPHIFY_OUT", "")]);
+            }
             m => write(&root, m),
         }
-        // The marker may redirect to the repo or not; only the "keep" one can.
-        let before = read(&out.join("graph.json"));
         let r = ok_in(&repo, &["update", "sub"], &env);
         let after = read(&out.join("graph.json"));
         assert!(
-            after.contains("\"Alpha()\""),
-            "marker={marker}: Alpha deleted: {}",
+            after.contains("\"Alpha()\"") && after.contains("\"Beta()\""),
+            "marker={marker}: {}\n{after}",
             r.stderr
         );
-        if marker != "keep" {
-            assert_eq!(before, after, "marker={marker}");
-            assert!(
-                r.stderr.contains("--force"),
-                "marker={marker}: {}",
-                r.stderr
-            );
-        }
     }
 }
 
-// D-243: a subdirectory that shares a file name with the tree around it is not that tree.
+// D-243: a subdirectory that shares a file name with the tree around it is not that tree; the
+// update of it is an update of the tree.
 #[test]
 fn test_update_new_subdir_with_shared_name_keeps_graph() {
     for marker in [".", "none"] {
@@ -309,20 +320,20 @@ fn test_update_new_subdir_with_shared_name_keeps_graph() {
         }
         base.write("repo/newpkg/README.md", "# Pkg\n");
         base.write("repo/newpkg/n.go", "package n\n\nfunc New() {}\n");
-        let before = read(&out.join("graph.json"));
         let r = ok_in(&repo, &["update", "newpkg"], &env);
-        assert_eq!(
-            before,
-            read(&out.join("graph.json")),
-            "marker={marker}: {}",
-            r.stderr
-        );
+        let g = read(&out.join("graph.json"));
+        for f in ["README.md", "a.go", "sub/b.go", "newpkg/n.go"] {
+            assert!(
+                g.contains(&format!("\"{f}\"")),
+                "marker={marker}: no {f}: {}\n{g}",
+                r.stderr
+            );
+        }
     }
 }
 
-// D-243: `update` with no path falls back to the parent of the output dir when the marker is
-// unusable; a tree that holds few of the graph's files deletes none of them, also when it
-// shares a file name and the run starts outside the graph's tree.
+// D-243: `update` with no path and an unusable marker finds the graph's tree from inside it and
+// stops from outside it, whatever the parent of the output dir holds.
 #[test]
 fn test_update_bad_marker_unrelated_fallback_keeps_graph() {
     for (cwd, readme) in [
@@ -344,14 +355,169 @@ fn test_update_bad_marker_unrelated_fallback_keeps_graph() {
         let env = [("GRAPHIFY_OUT", s(&out))];
         ok_in(&repo, &["build", "."], &env);
         write(&out.join(".graphify_root"), "/nonexistent");
-        let r = ok_in(&base.join(cwd), &["update"], &env);
+        let before = read(&out.join("graph.json"));
+        let r = run_in(&base.join(cwd), &["update"], &env);
         let g = read(&out.join("graph.json"));
+        let want = if cwd == "repo" { 0 } else { 1 };
+        assert_eq!(
+            r.code,
+            Some(want),
+            "cwd={cwd} readme={readme}: {}",
+            r.stderr
+        );
+        if cwd == "away" {
+            assert_eq!(before, g, "readme={readme}");
+        }
         assert!(
             g.contains("\"Alpha()\"") && g.contains("\"Beta()\""),
             "cwd={cwd} readme={readme}: {}\n{g}",
             r.stderr
         );
     }
+}
+
+fn set_mtime(path: &Path, t: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(t))
+        .expect("set mtime");
+}
+
+// D-243: a moved repo is found by its unchanged files.
+#[test]
+fn test_update_moved_repo_applies_deletion() {
+    let base = TempDir::new();
+    let (repo, moved, out) = (base.join("repo"), base.join("moved"), base.join("out"));
+    base.write("repo/a.go", "package a\n\nfunc Gone() {}\n");
+    base.write("repo/k.go", "package a\n\nfunc Kept() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    std::fs::rename(&repo, &moved).expect("mv");
+    std::fs::remove_file(moved.join("a.go")).expect("rm a.go");
+    let r = ok_in(&moved, &["update"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(
+        !g.contains("\"Gone()\"") && g.contains("\"Kept()\""),
+        "{}\n{g}",
+        r.stderr
+    );
+}
+
+// D-243: a stat index written by another version still tells which tree the graph is of.
+#[test]
+fn test_update_old_stamp_applies_deletion() {
+    let base = TempDir::new();
+    let (repo, out) = (base.join("repo"), base.join("out"));
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    base.write("repo/gone.go", "package a\n\nfunc Gone() {}\n");
+    base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    let stat = out.join(".graphify_stat.json");
+    let text = read(&stat);
+    let (_, files) = text.split_once(r#"","files""#).expect("stamped index");
+    write(&stat, &format!(r#"{{"v":"0.9.0","files"{files}"#));
+    write(&out.join(".graphify_root"), ".");
+    std::fs::remove_file(repo.join("gone.go")).expect("rm gone.go");
+    let r = ok_in(&repo, &["update", "sub"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(
+        !g.contains("\"Gone()\"") && g.contains("\"Alpha()\"") && g.contains("\"Beta()\""),
+        "{}\n{g}",
+        r.stderr
+    );
+}
+
+// D-243: with every file touched and no absolute marker nothing identifies the tree; one
+// `build` does, and a deletion applies again.
+#[test]
+fn test_update_every_file_touched_needs_one_build() {
+    let base = TempDir::new();
+    let (repo, out) = (base.join("repo"), base.join("out"));
+    base.write("repo/a.go", "package a\n\nfunc Gone() {}\n");
+    base.write("repo/k.go", "package a\n\nfunc Kept() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    write(&out.join(".graphify_root"), ".");
+    for f in ["a.go", "k.go"] {
+        set_mtime(
+            &repo.join(f),
+            UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+        );
+    }
+    let before = read(&out.join("graph.json"));
+    let r = run_in(&repo, &["update"], &env);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("graphify build") && r.stderr.contains("--force"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(before, read(&out.join("graph.json")));
+    ok_in(&repo, &["build", "."], &env);
+    std::fs::remove_file(repo.join("a.go")).expect("rm a.go");
+    let r = ok_in(&repo, &["update"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(
+        !g.contains("\"Gone()\"") && g.contains("\"Kept()\""),
+        "{}\n{g}",
+        r.stderr
+    );
+}
+
+// D-243: of two directories with an indexed file unchanged, the outer one is scanned.
+#[test]
+fn test_update_scans_outermost_matching_tree() {
+    let base = TempDir::new();
+    let (repo, out) = (base.join("repo"), base.join("out"));
+    let init = base.write("repo/__init__.py", "def init():\n    pass\n");
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    let copy = base.write("repo/sub/__init__.py", "def init():\n    pass\n");
+    let mtime = std::fs::metadata(&init).and_then(|m| m.modified());
+    set_mtime(&copy, mtime.expect("mtime"));
+    let r = ok_in(&repo, &["update", "sub"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(g.contains("\"Alpha()\""), "{}\n{g}", r.stderr);
+}
+
+// D-243: an unrelated tree stops `update`; `--force` replaces the graph.
+#[test]
+fn test_update_unrelated_tree_needs_force() {
+    let base = TempDir::new();
+    let (repo, away, out) = (base.join("repo"), base.join("away"), base.join("out"));
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    base.write("away/u.go", "package u\n\nfunc Foreign() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    let before = read(&out.join("graph.json"));
+    let r = run_in(&away, &["update", "."], &env);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert_eq!(before, read(&out.join("graph.json")));
+    ok_in(&away, &["update", ".", "--force"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(
+        g.contains("\"Foreign()\"") && !g.contains("\"Alpha()\""),
+        "{g}"
+    );
+}
+
+// D-243: files above the git work tree do not widen the scan out of it.
+#[test]
+fn test_update_tree_match_stays_inside_git_work_tree() {
+    let base = TempDir::new();
+    let (repo, out) = (base.join("repo"), base.join("out"));
+    base.write("a.go", "package a\n\nfunc Outer() {}\n");
+    base.write("repo/b.go", "package b\n\nfunc Beta() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(base.path(), &["build", "."], &env);
+    common::git(&repo, &["init"]);
+    let before = read(&out.join("graph.json"));
+    let r = run_in(&repo, &["update", "."], &env);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert_eq!(before, read(&out.join("graph.json")));
 }
 
 // D-243: a real deletion is applied, also where a directory above holds a file of that name.
@@ -413,14 +579,23 @@ fn test_update_real_deletion_applies_same_name_dirs() {
 
 // D-243: a rename of every file, a parent directory holding the old name.
 #[test]
-fn test_update_rename_default_out_applies() {
-    let base = TempDir::new();
-    let dir = base.join("repo");
-    base.write("main.go", "package a\n\nfunc Outer() {}\n");
-    base.write("repo/main.go", "package a\n\nfunc Moved() {}\n");
-    ok_in(&dir, &["build", "."], &[]);
-    std::fs::rename(dir.join("main.go"), dir.join("app.go")).expect("mv");
-    let r = ok_in(&dir, &["update"], &[]);
-    let g = read(&dir.join("graphify-out/graph.json"));
-    assert!(g.contains("\"app.go\""), "{}\n{g}", r.stderr);
+fn test_update_rename_every_file_applies() {
+    for shared_out in [true, false] {
+        let base = TempDir::new();
+        let (out, dir) = (base.join("out"), base.join("repo"));
+        base.write("main.go", "package a\n\nfunc Outer() {}\n");
+        base.write("repo/main.go", "package a\n\nfunc Moved() {}\n");
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        let env: &[_] = if shared_out { &env } else { &[] };
+        ok_in(&dir, &["build", "."], env);
+        std::fs::rename(dir.join("main.go"), dir.join("app.go")).expect("mv");
+        let r = ok_in(&dir, &["update"], env);
+        let out = if shared_out {
+            out
+        } else {
+            dir.join("graphify-out")
+        };
+        let g = read(&out.join("graph.json"));
+        assert!(g.contains("\"app.go\""), "{shared_out}: {}\n{g}", r.stderr);
+    }
 }

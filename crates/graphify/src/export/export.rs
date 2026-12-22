@@ -651,51 +651,6 @@ impl ShrinkGuard {
         }
         Ok(())
     }
-
-    /// D-243: for an output dir that scan roots can share (`GRAPHIFY_OUT`), refuses when `root`
-    /// may not be the tree the old graph was built from, however the node counts compare. That
-    /// is when a node would be lost and either a directory around `root` or the cwd has its file
-    /// and more of the old graph's files than `root`, or `root` has less than half of them and
-    /// `marked` (an absolute `.graphify_root` names it) is false.
-    pub fn check_root(&self, g: &Graph, root: &str, marked: bool) -> Result<(), Error> {
-        let (Ok(root), Ok(cwd)) = (fs::canonicalize(root), std::env::current_dir()) else {
-            return Ok(());
-        };
-        let old = || self.nodes.iter().filter(|n| !n.source_file.is_empty());
-        let lost: BTreeSet<&str> = old()
-            .filter(|n| g.node(&n.id).is_none() && !root.join(&n.source_file).is_file())
-            .map(|n| n.source_file.as_str())
-            .collect();
-        if lost.is_empty() {
-            return Ok(());
-        }
-        let files: BTreeSet<&str> = old().map(|n| n.source_file.as_str()).collect();
-        let held = |dir: &Path| files.iter().filter(|f| dir.join(f).is_file()).count();
-        let here = held(&root);
-        let refuse = |why: String| {
-            Err(Error::GraphShrink(format!(
-                "{ERR_GRAPH_SHRINK}: {} is not the tree the graph was built from: {why}, or pass --force to override",
-                root.display()
-            )))
-        };
-        for dir in root.ancestors().chain(cwd.ancestors()) {
-            if let Some(file) = lost.iter().find(|f| dir.join(f).is_file())
-                && held(dir) > here
-            {
-                return refuse(format!(
-                    "a lost node belongs to {file}, which is a file under {}; update that directory",
-                    dir.display()
-                ));
-            }
-        }
-        if !marked && here * 2 < files.len() {
-            return refuse(format!(
-                "it has {here} of the graph's {} files and .graphify_root does not name it; run build on the graph's tree",
-                files.len()
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Go `ReadShrinkGuard` (`export.go:355`). Go reads on a goroutine while the caller builds the

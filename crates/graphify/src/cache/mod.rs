@@ -5,8 +5,8 @@ mod cache;
 
 pub use cache::{
     Cache, Entry, Error, FILE_NAME, Output, STAT_FILE_NAME, StatEntry, StatIndex, hash_bytes,
-    hash_file, load, load_stat, load_stat_out, save, save_drain, save_stat, stale, stamp,
-    stat_fresh,
+    hash_file, load, load_stat, load_stat_any, load_stat_out, save, save_drain, save_stat, stale,
+    stamp, stat_fresh,
 };
 
 #[cfg(test)]

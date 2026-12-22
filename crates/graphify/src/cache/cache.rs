@@ -453,6 +453,16 @@ pub fn load_stat(path: &Path, stamp: &str) -> StatIndex {
     load_stat_out(path, stamp).0
 }
 
+/// [`load_stat`] whatever stamp wrote the file (D-243): an upgrade must not lose which tree a
+/// graph was built from.
+pub fn load_stat_any(path: &Path) -> StatIndex {
+    let mut f = StatFile::default();
+    match fs::read(path) {
+        Ok(data) if unmarshal_into(&data, &mut f).is_ok() => f.files.unwrap_or_default(),
+        _ => StatIndex::new(),
+    }
+}
+
 /// Go `cache.LoadStatOut` (cache.go:394): [`load_stat`] plus the recorded [`Output`], `None`
 /// when absent.
 pub fn load_stat_out(path: &Path, stamp: &str) -> (StatIndex, Option<Output>) {

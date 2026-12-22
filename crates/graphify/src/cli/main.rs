@@ -596,18 +596,8 @@ pub(crate) fn write_outputs(
 
     // Anti-shrink guard first, before any output is written: on a refused shrink every output
     // is left as it is, so graphify-out stays consistent.
-    // D-243: without GRAPHIFY_OUT the graph is in the root's own out directory.
-    let check_root = |guard: &export::ShrinkGuard| {
-        if getenv("GRAPHIFY_OUT").is_empty() {
-            return Ok(());
-        }
-        let rec = read_root_marker(&join(&[&out_dir, ROOT_FILE_NAME]));
-        let marked = is_abs(&rec) && fs::canonicalize(&rec).ok() == fs::canonicalize(root).ok();
-        guard.check_root(&g, root, marked)
-    };
     if let Some(guard) = &guard
-        && let Err(e) = check_root(guard)
-            .and_then(|()| guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned]))
+        && let Err(e) = guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned])
     {
         drop_cache(&mut saved);
         // A shrink/unverifiable refusal is a fail-safe, not a build failure.
@@ -691,7 +681,7 @@ pub(crate) fn write_outputs(
 }
 
 /// Go `envForce`: `GRAPHIFY_FORCE` set to 1, true or yes (any case, spaces trimmed).
-fn env_force() -> bool {
+pub(super) fn env_force() -> bool {
     matches!(
         gostd::strings::to_lower(trim_space(&getenv("GRAPHIFY_FORCE"))).as_str(),
         "1" | "true" | "yes"
@@ -953,8 +943,75 @@ impl Manifests {
     }
 }
 
+/// D-243: the tree to scan over the graph in `GRAPHIFY_OUT`, which scan roots can share: the
+/// one it was built from, told by an indexed file that is unchanged there, else by an absolute
+/// `.graphify_root`. Names alone never count.
+fn shared_root(out: &str, target: &str, root_set: bool) -> Result<String, Error> {
+    let Ok(here) = fs::canonicalize(target) else {
+        return Ok(target.to_string()); // the walk reports it
+    };
+    let index = cache::load_stat_any(Path::new(&join(&[out, cache::STAT_FILE_NAME])));
+    let indexed = |d: &Path| {
+        index.iter().any(|(f, e)| {
+            let p = d.join(f);
+            e.size > 0
+                && fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == e.size as u64)
+                && cache::hash_file(&p, &StatEntry::default(), false)
+                    .is_some_and(|(h, now, _)| h == e.hash && now.mtime_ns == e.mtime_ns)
+        })
+    };
+    // A graph shipped in a clone must not widen the scan above it.
+    let top = git_toplevel(&path_str(&here)).map(PathBuf::from);
+    let inside = |d: &Path| top.as_ref().is_none_or(|t| d.starts_with(t));
+    let base = (!root_set)
+        .then(|| fs::canonicalize(dir(out)).ok())
+        .flatten();
+    let rec = read_root_marker(&join(&[out, ROOT_FILE_NAME]));
+    let marked = is_abs(&rec)
+        .then(|| fs::canonicalize(&rec).ok())
+        .flatten()
+        .filter(|r| r.is_dir());
+    // The outermost: scanning a tree around the right one loses nothing, one inside it does.
+    let up = here.ancestors().filter(|d| *d == here || inside(d));
+    let found = base
+        .as_deref()
+        .into_iter()
+        .chain(up)
+        .filter(|d| indexed(d))
+        .last()
+        .or_else(|| {
+            marked
+                .as_deref()
+                .filter(|r| r.starts_with(&here) || here.starts_with(r) && inside(r))
+        });
+    match found {
+        Some(d) if d == here => Ok(target.to_string()), // keeps the report title
+        Some(d) if marked.as_deref() == Some(d) => Ok(rec),
+        Some(d) => Ok(path_str(d)),
+        None => Err(Error::Msg(format!(
+            "cannot tell that {} was built from {} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it",
+            join(&[out, "graph.json"]),
+            path_str(&here),
+            quote(rec.as_bytes()),
+        ))),
+    }
+}
+
 /// Go `updateRoot`: the tree `update` really scans (`watch` polls the same root).
-pub(crate) fn update_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Error> {
+pub(crate) fn update_root(
+    root: &str,
+    root_set: bool,
+    force: bool,
+    stderr: Out<'_>,
+) -> Result<String, Error> {
+    // D-243: first, so that a `graphify-out` of the target's own does not skip it.
+    let out = getenv("GRAPHIFY_OUT");
+    if !out.is_empty() && fs::metadata(join(&[&out, "graph.json"])).is_ok() {
+        match shared_root(&out, if root_set { root } else { "." }, root_set) {
+            Err(_) if force => {}
+            r => return r,
+        }
+    }
     if !root_set {
         // No explicit target: update the graph the read commands would load.
         let sr = scan_root(stderr)?;
@@ -1017,7 +1074,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (opts, _) = parse_build_opts_partial(args);
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
-    let root = update_root(&opts.root, opts.root_set, stderr)?;
+    let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
     // Started here so the walk and the cache load hide it.
     let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
     let mut manifests = start_manifests(&root, no_manifests);
