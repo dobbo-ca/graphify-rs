@@ -2749,6 +2749,8 @@ impl<'a> Binder<'a, '_> {
         let corpus = self.py.corpus;
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let imported = ImportedSet::new(self.imp_targets);
+        let no_targets = HashMap::new();
+        let not_imported = ImportedSet::new(&no_targets);
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
@@ -2764,6 +2766,14 @@ impl<'a> Binder<'a, '_> {
             let default_objs: OnceCell<HashMap<String, HashMap<String, String>>> = OnceCell::new();
             // graphify-rs-0gc.2: `ns.f()` through `import * as ns` or `const ns = require('./m')`.
             let modules: OnceCell<HashMap<String, String>> = OnceCell::new();
+            // D-240: what a JS/TS file imports from outside the corpus, and its calls of a
+            // parameter.
+            let outside: OnceCell<HashSet<String>> = OnceCell::new();
+            let params: HashSet<usize> = r
+                .js_param_calls
+                .iter()
+                .filter_map(|i| i.parse().ok())
+                .collect();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| {
@@ -2951,6 +2961,19 @@ impl<'a> Binder<'a, '_> {
                 if is_new {
                     c.recv.clear();
                 }
+                // D-240: an imported file is no evidence for a bare call of such a name.
+                let foreign = c.recv.is_empty()
+                    && langfamily::of(&r.file) == "jsts"
+                    && (params.contains(&i)
+                        || outside
+                            .get_or_init(|| {
+                                self.jm
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .outside(r)
+                            })
+                            .contains(&c.callee));
+                let imported = if foreign { &not_imported } else { &imported };
                 // The package qualifier of a receiver the Go walk typed.
                 let go_typed = typed_recv.get(&i).copied();
                 let (sup, mut is_self) = match self_recv(&c.recv) {
@@ -3657,7 +3680,7 @@ impl<'a> Binder<'a, '_> {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
                     } else if tgt.is_empty() {
-                        tgt = disambiguate(&all, &r.file, id_file, &imported);
+                        tgt = disambiguate(&all, &r.file, id_file, imported);
                         if all.is_empty()
                             && !c.recv.is_empty()
                             && !local_recv

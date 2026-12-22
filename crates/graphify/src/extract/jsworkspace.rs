@@ -64,11 +64,22 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for (ws, globs) in &roots {
         out.push(format!("{ws}\t\t\t"));
+        // A `!` glob takes its directories out again.
+        let not: Vec<String> = globs
+            .iter()
+            .filter_map(|g| g.strip_prefix('!'))
+            .map(|g| path::join(&[ws, g]))
+            .collect();
         for glob in globs.iter().filter(|g| !g.starts_with('!')) {
             let glob = path::join(&[ws, glob]);
             let glob: Vec<&str> = glob.split('/').collect();
             for (dir, name, text) in &pkgs {
-                if glob_dir(&glob, &dir.split('/').collect::<Vec<_>>()) {
+                let segs: Vec<&str> = dir.split('/').collect();
+                if glob_dir(&glob, &segs)
+                    && !not
+                        .iter()
+                        .any(|g| glob_dir(&g.split('/').collect::<Vec<_>>(), &segs))
+                {
                     out.push(format!("{ws}\t{dir}\t{name}\t{text}"));
                 }
             }

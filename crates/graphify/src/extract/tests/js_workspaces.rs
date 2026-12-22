@@ -124,16 +124,28 @@ fn pnpm_workspace_wins_over_package_json() {
             ("package.json", r#"{"workspaces":["nothing/*"]}"#),
             (
                 "pnpm-workspace.yaml",
-                "packages:\n  - 'packages/*' # all\n  - '!**/test/**'\n",
+                "packages:\n  - 'packages/**' # all\n  - '!**/fixtures/**'\n",
             ),
+            // Excluded by the `!` glob.
+            (
+                "packages/app/fixtures/react/package.json",
+                r#"{"name":"react"}"#,
+            ),
+            ("packages/app/fixtures/react/index.ts", HELLO),
             (
                 "packages/lib/package.json",
                 r#"{"name":"lib","module":"esm.ts"}"#,
             ),
             ("packages/lib/esm.ts", HELLO),
-            ("packages/app/main.ts", "import { hello } from \"lib\";"),
+            (
+                "packages/app/main.ts",
+                "import { hello } from \"lib\";\nimport \"react\";",
+            ),
         ],
-        &["packages/app/main.ts:main.ts imports_from packages/lib/esm.ts:esm.ts"],
+        &[
+            "packages/app/main.ts:main.ts imports_from packages/lib/esm.ts:esm.ts",
+            "packages/app/main.ts:main.ts imports_from :ref_react",
+        ],
     );
 }
 
@@ -227,4 +239,73 @@ fn a_specifier_a_tsconfig_path_matches_is_left_to_the_alias() {
             "app/main.ts:main.ts imports_from packages/lib/index.ts:index.ts",
         ],
     );
+}
+
+#[test]
+fn a_name_from_outside_or_a_parameter_gets_no_imported_file_tie_break() {
+    let got = edges(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("packages/lib/package.json", r#"{"name":"@w/lib"}"#),
+        (
+            "packages/lib/index.ts",
+            "export function helper(){}\nexport function expect(){}\n\
+             export function Panel(){}\nexport class Client {}",
+        ),
+        (
+            "packages/oth/index.ts",
+            "export function expect(){}\nexport function Panel(){}\nexport class Client {}",
+        ),
+        (
+            "packages/app/main.ts",
+            "import { helper } from '@w/lib';\nimport { expect } from 'vitest';\n\
+             import Client from 'http';\n\
+             export function t(){ expect(helper) }\n\
+             export function n(){ new Client() }",
+        ),
+        (
+            "packages/app/param.tsx",
+            "import { helper } from '@w/lib';\n\
+             export function plain(expect){ expect() }\n\
+             export function typed({ a: expect = 1 }: any){ [1].map(() => expect()) }\n\
+             export const arrow = expect => expect();\n\
+             export function jsx({ Panel }){ return <Panel/> }\n\
+             export function ctor(...[Client]){ new Client() }",
+        ),
+        // A name in a parameter's type or default binds nothing: the tie-break stands.
+        (
+            "packages/app/bare.ts",
+            "import { helper } from '@w/lib';\n\
+             export function bare(cb: (expect: string) => void, x = expect){ expect() }",
+        ),
+    ]);
+    let calls: Vec<&String> = got.iter().filter(|e| e.contains(" calls ")).collect();
+    assert_eq!(
+        calls,
+        ["packages/app/bare.ts:bare() calls packages/lib/index.ts:expect()"],
+        "{got:#?}"
+    );
+}
+
+#[test]
+fn a_named_re_export_from_outside_hides_the_star() {
+    for barrel in [
+        "export * from '@q/core';\nexport { Client } from 'external';",
+        "import { Client } from 'external';\nexport * from '@q/core';\nexport { Client };",
+    ] {
+        let got = edges(&[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/core/package.json", r#"{"name":"@q/core"}"#),
+            ("packages/core/index.ts", "export class Client {}"),
+            ("packages/solid/index.ts", barrel),
+            (
+                "packages/solid/use.ts",
+                "import { Client } from './index';\nexport function t(){ new Client(); }",
+            ),
+        ]);
+        assert!(
+            !got.iter()
+                .any(|e| e.starts_with("packages/solid/use.ts") && e.ends_with(":Client")),
+            "{barrel}: {got:#?}"
+        );
+    }
 }

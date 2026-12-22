@@ -93,13 +93,11 @@ impl<'a> JsMods<'a> {
                 if !im.export {
                     continue;
                 }
-                let t = m.targets(im);
-                if t.is_empty() {
-                    continue;
-                }
-                if im.names.is_empty() {
+                // D-240: "" for a module with no corpus file, whose names still hide `export *`.
+                let target = m.targets(im).first().cloned().unwrap_or_default();
+                if im.names.is_empty() && !target.is_empty() {
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target: target.clone(),
                         ..JsRe::default()
                     });
                 }
@@ -107,7 +105,7 @@ impl<'a> JsMods<'a> {
                     let (name, as_) = n.split_once(" as ").unwrap_or((n, ""));
                     let as_ = if as_.is_empty() { name } else { as_ };
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target: target.clone(),
                         name: name.to_string(),
                         as_: as_.to_string(),
                     });
@@ -150,14 +148,14 @@ impl<'a> JsMods<'a> {
                         continue;
                     }
                     let t = self.targets(im);
-                    if t.is_empty() {
-                        continue;
-                    }
                     self.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target: t.first().cloned().unwrap_or_default(),
                         name: name.to_string(),
                         as_: as_.to_string(),
                     });
+                    if t.is_empty() {
+                        continue;
+                    }
                     let mut ex = im.clone();
                     ex.export = true;
                     ex.names = Vec::new();
@@ -205,7 +203,7 @@ impl<'a> JsMods<'a> {
                 re.name.as_str()
             };
             let id = self.find(&re.target, from, seen);
-            if !id.is_empty() {
+            if !id.is_empty() || re.target.is_empty() {
                 return id;
             }
         }
@@ -239,6 +237,20 @@ impl<'a> JsMods<'a> {
                 }
             }
         }
+    }
+
+    /// D-240: the local names `r` imports from a specifier with no corpus file.
+    pub(crate) fn outside(&self, r: &Result) -> HashSet<String> {
+        r.imps
+            .iter()
+            .filter(|im| !im.export && !im.type_only && self.targets(im).is_empty())
+            .flat_map(|im| &im.names)
+            .map(|n| {
+                n.split_once(" as ")
+                    .map_or(n.as_str(), |(_, l)| l)
+                    .to_string()
+            })
+            .collect()
     }
 
     /// Go `edges`: the imports and re_exports edges of the JS/TS files. `of` is the `fileMemo`

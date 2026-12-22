@@ -2229,6 +2229,15 @@ impl Js {
             return;
         }
         self.b.call(&body.caller_id, &name, line(c));
+        self.js_param_call(c, &name, src);
+    }
+
+    /// D-240: marks the call just recorded, at `c`, when its callee `name` is a parameter.
+    fn js_param_call(&mut self, c: Node<'_>, name: &str, src: &[u8]) {
+        if js_is_param(c, name, src) {
+            let at = self.b.res.calls.len() - 1;
+            self.b.res.js_param_calls.push(at.to_string());
+        }
     }
 
     /// Go `jsCall`: records the call site `c`, a call_expression or new_expression, for the
@@ -2300,6 +2309,7 @@ impl Js {
                     // contains edge already links the pair
                     if *caller_id != self.b.file_id || !self.js_file_owns(&name) {
                         self.b.call_recv(caller_id, &name, JS_NEW_RECV, line(c));
+                        self.js_param_call(c, &name, src);
                     }
                     return;
                 }
@@ -2308,6 +2318,7 @@ impl Js {
                     return;
                 }
                 self.b.call(caller_id, &name, line(c));
+                self.js_param_call(c, &name, src);
             }
             "member_expression" => {
                 if let Some(p) = f.child_by_field_name("property")
@@ -2885,6 +2896,37 @@ fn js_import_spec(args: Node<'_>, src: &[u8]) -> String {
         }
     }
     String::new()
+}
+
+/// Whether a function around `n` has a parameter that binds `name`.
+fn js_is_param(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    std::iter::successors(n.parent(), |a| a.parent()).any(|a| {
+        ["parameters", "parameter"].iter().any(|f| {
+            a.child_by_field_name(f)
+                .is_some_and(|p| js_pattern_binds(p, name, src))
+        })
+    })
+}
+
+/// Whether the parameter pattern `p` binds `name`; a default value or a type does not.
+fn js_pattern_binds(p: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let field = match p.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            return node_text(p, src) == name;
+        }
+        "required_parameter" | "optional_parameter" => "pattern",
+        "assignment_pattern" | "object_assignment_pattern" => "left",
+        "pair_pattern" => "value",
+        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
+            return (0..p.named_child_count()).any(|i| {
+                p.named_child(i)
+                    .is_some_and(|c| js_pattern_binds(c, name, src))
+            });
+        }
+        _ => return false,
+    };
+    p.child_by_field_name(field)
+        .is_some_and(|c| js_pattern_binds(c, name, src))
 }
 
 /// Go `jsTypeOnlyImport`: whether an import or re-export statement is a whole-statement
