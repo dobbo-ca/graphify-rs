@@ -326,7 +326,9 @@ impl Builder {
             });
         }
         self.scala_signature(&mid, m, skip, src);
-        self.scala_calls(m.child_by_field_name("body"), &mid, !nested, src);
+        // #506: a nested method's calls go to the resolver too; nested_calls takes back the
+        // ones a sibling binds.
+        self.scala_calls(m.child_by_field_name("body"), &mid, true, src);
     }
 
     /// A Scala 3 `extension (r: T) def m`: `m` belongs to `T` when this file declares `T`, else
