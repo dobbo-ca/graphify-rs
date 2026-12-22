@@ -116,3 +116,78 @@ fn test_generic_and_non_generic_partials_not_merged() {
     foos.sort();
     assert_eq!(foos, [vec!["Foo.A()", "Foo.C()"], vec!["Foo.B()"]]);
 }
+
+const DECOY: &str = "namespace App { public class Decoy { public void Alpha() {} } }\n";
+
+/// The methods of each node labelled `label`, sorted.
+fn owned(ext: &Extraction, label: &str) -> Vec<Vec<String>> {
+    let mut v: Vec<Vec<String>> = ids(ext, label)
+        .iter()
+        .map(|id| methods_of(ext, id))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn test_cross_half_unqualified_call_beats_a_same_named_method_elsewhere() {
+    let ext = run(&[("FooPartA.cs", A), ("FooPartB.cs", B), ("Decoy.cs", DECOY)]);
+    assert!(has_edge(&ext, "Foo.Beta()", "calls", "Foo.Alpha()"));
+    assert!(!has_edge(&ext, "Foo.Beta()", "calls", "Decoy.Alpha()"));
+}
+
+#[test]
+fn each_form_calls_its_own_designer_method() {
+    let form = |n: &str| {
+        format!(
+            "namespace App {{ public partial class {n} {{ public {n}() {{ InitializeComponent(); }} }} }}\n"
+        )
+    };
+    let designer = |n: &str| {
+        format!(
+            "namespace App {{ public partial class {n} {{ private void InitializeComponent() {{}} }} }}\n"
+        )
+    };
+    let (f1, d1, f2, d2) = (form("F1"), designer("F1"), form("F2"), designer("F2"));
+    let ext = run(&[
+        ("F1.cs", &f1),
+        ("F1.Designer.cs", &d1),
+        ("F2.cs", &f2),
+        ("F2.Designer.cs", &d2),
+    ]);
+    for (a, b) in [("F1", "F2"), ("F2", "F1")] {
+        let ctor = format!("{a}.{a}()");
+        assert!(has_edge(
+            &ext,
+            &ctor,
+            "calls",
+            &format!("{a}.InitializeComponent()")
+        ));
+        assert!(!has_edge(
+            &ext,
+            &ctor,
+            "calls",
+            &format!("{b}.InitializeComponent()")
+        ));
+    }
+}
+
+#[test]
+fn an_own_method_the_arguments_do_not_fit_leaves_the_base_overload() {
+    let ext = run(&[
+        (
+            "LoggerBase.cs",
+            "namespace App { public class LoggerBase { public void Write(string a, string b) {} } }\n",
+        ),
+        (
+            "Svc.cs",
+            "namespace App { public partial class Svc : LoggerBase { public void Run() { Write(\"a\", \"b\"); } } }\n",
+        ),
+        (
+            "Svc.Write.cs",
+            "namespace App { public partial class Svc { public void Write(string a) {} } }\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "Svc.Run()", "calls", "LoggerBase.Write()"));
+    assert!(!has_edge(&ext, "Svc.Run()", "calls", "Svc.Write()"));
+}

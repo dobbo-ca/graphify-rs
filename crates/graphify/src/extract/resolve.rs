@@ -3750,6 +3750,14 @@ impl<'a> Binder<'a, '_> {
                         if let Some(k) = self.cs.by_arity(&all, n) {
                             all = Cow::Owned(k);
                         }
+                        // D-252: no method in the file, so the caller's own type, whose other
+                        // halves declare it, comes before a namesake elsewhere.
+                        if here.is_empty() {
+                            let own = self.cs.own(text(owner, &c.caller_id), &c.callee, n);
+                            if own.len() == 1 {
+                                all = Cow::Owned(own);
+                            }
+                        }
                     }
                     // graphify-rs-0gc.26 (D-125): `crate::util::tool()`, `b::c::deep()`: the free
                     // functions of the caller's crate that sit on the qualifier, right to left up
