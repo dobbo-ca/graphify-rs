@@ -1588,11 +1588,11 @@ pub(crate) fn resolve_java_chains(
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
-    // A Rust const is not a type.
+    // A Rust const is not a type; a nested Python class (D-235) is no rival of a Java one.
     let consts: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.defs)
-        .filter(|d| d.value && d.name.is_empty())
+        .filter(|d| d.value && d.name.is_empty() || d.nested && d.file.ends_with(".py"))
         .map(|d| d.id.as_str())
         .collect();
     for r in results {

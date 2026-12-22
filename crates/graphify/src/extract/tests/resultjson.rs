@@ -94,6 +94,7 @@ fn full() -> Result {
                 qual: s(6),
                 arg: true,
                 bare: true,
+                scoped: true,
             },
             TypeRef {
                 from_id: s(7),
@@ -116,6 +117,7 @@ fn full() -> Result {
                 export: true,
                 dynamic: 2,
                 names: vec![s(5), s(6)],
+                binds: vec![s(9)],
                 ..Imp::default()
             },
             Imp {

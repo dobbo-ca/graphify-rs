@@ -82,6 +82,9 @@ impl Result {
             if t.bare {
                 b.extend_from_slice(br#","Bare":true"#);
             }
+            if t.scoped {
+                b.extend_from_slice(br#","Scoped":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;
@@ -107,6 +110,10 @@ impl Result {
             }
             b.extend_from_slice(br#","Names":"#);
             strings(b, &i.names);
+            if !i.binds.is_empty() {
+                b.extend_from_slice(br#","Binds":"#);
+                strings(b, &i.binds);
+            }
             if i.from_import {
                 b.extend_from_slice(br#","FromImport":true"#);
             }

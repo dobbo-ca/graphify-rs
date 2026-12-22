@@ -29,7 +29,9 @@ pub struct Def {
     pub export: bool,
     /// A Rust trait method: `f()` and `module::f()` never call it.
     pub trait_method: bool,
-    /// A Rust type declared inside an inline `mod`: a `crate::m::T` path does not name it.
+    /// A Rust type declared inside an inline `mod`: a `crate::m::T` path does not name it. Python
+    /// (D-235): a class nested in a class, its methods, and a method under a class-body `if`: no
+    /// name alone reaches it.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
     pub mods: String,
@@ -115,6 +117,9 @@ pub struct TypeRef {
     pub arg: bool,
     /// A C# stub shared by every file under the bare name's id.
     pub bare: bool,
+    /// Python (D-235): the name, or the first one of `qual`, is a class nested in the class that
+    /// holds `from_id`.
+    pub scoped: bool,
 }
 
 gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
@@ -128,6 +133,7 @@ gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
     qual => "Qual" omitempty,
     arg => "Arg" omitempty,
     bare => "Bare" omitempty,
+    scoped => "Scoped" omitempty,
 });
 
 /// Go `Imp.Dyn` values: a file's dynamic import, a function's deferred import.
@@ -147,8 +153,8 @@ pub struct Imp {
     /// Go `Dyn`: JS/TS `import(Spec)` ([`DYN_IMPORT`], [`DYN_DEFERRED`]).
     pub dynamic: u8,
     pub names: Vec<String>,
-    /// Rust only: the names a `use` binds that `names` leaves out, a `self` item of a list and an
-    /// `as` alias (D-125).
+    /// Rust: the names a `use` binds that `names` leaves out, a `self` item of a list and an `as`
+    /// alias (D-125). Python: the alias of `import m as x` (D-235).
     pub binds: Vec<String>,
     /// Python only: a `from m import ...` statement (upstream `imports_from`, not `imports`).
     pub from_import: bool,
