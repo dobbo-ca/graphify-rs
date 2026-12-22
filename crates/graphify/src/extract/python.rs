@@ -80,7 +80,7 @@ pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 
 /// D-235: the mark on a receiver whose first name the function around the call binds without a
-/// type: it is not the class of that name.
+/// type, or to a module by `import m`: it is not the class of that name.
 pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
 
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
@@ -290,15 +290,7 @@ impl<'t> Py<'t> {
                 self.py_statement(n, src);
                 return;
             }
-            "if_statement" | "elif_clause" => {
-                let mut cond = n.child_by_field_name("condition");
-                if let Some(c) = cond.filter(|c| c.kind() == "attribute") {
-                    cond = c.child_by_field_name("attribute");
-                }
-                guard = cond.is_some_and(|c| {
-                    c.kind() == "identifier" && node_text(c, src) == "TYPE_CHECKING"
-                });
-            }
+            "if_statement" | "elif_clause" => guard = py_type_checking(n, src),
             _ => {}
         }
         for i in 0..n.child_count() {
@@ -405,6 +397,7 @@ impl<'t> Py<'t> {
         nested: bool,
         src: &[u8],
     ) {
+        let in_body = (block.parent()).is_some_and(|p| p.kind() == "class_definition");
         for i in 0..block.child_count() {
             let Some(mut m) = block.child(i) else {
                 continue;
@@ -447,7 +440,16 @@ impl<'t> Py<'t> {
             }
             let owner = if self.in_err { "" } else { name };
             let label = format!("{owner}.{mname}()");
-            let mid = self.py_member(class_id, &mname, &label, Relation::METHOD, nested, line(m));
+            let (plain, stub) = if in_body {
+                (None, false)
+            } else {
+                py_conditional(m, &mname, src)
+            };
+            let loc = line(plain.unwrap_or(m));
+            let mid = self.py_member(class_id, &mname, &label, Relation::METHOD, nested, loc);
+            if let Some(d) = self.b.res.defs.last_mut() {
+                d.is_abstract = stub;
+            }
             self.py_refs(&mid, m, mdeco, src);
             for (t, _) in (self.py_scope.last().into_iter().flatten()).filter(|x| *x.1) {
                 self.py_scoped.insert((m.start_byte(), t.clone()));
@@ -882,10 +884,12 @@ impl<'t> Py<'t> {
                 {
                     typed = true;
                     recv.clone_from(t);
-                } else if !is_self_recv(&recv)
-                    && is_bound(recv.split('.').next().unwrap_or(""), c.at)
-                {
-                    recv.insert_str(0, PY_LOCAL_RECV);
+                } else if !is_self_recv(&recv) {
+                    let first = recv.split('.').next().unwrap_or("");
+                    let (val, in_fn) = imported(&c.caller, first, c.at);
+                    if is_bound(first, c.at) || in_fn && !val.contains(':') {
+                        recv.insert_str(0, PY_LOCAL_RECV);
+                    }
                 }
                 if c.prop {
                     // Only a receiver typed as a call's is; `self` is, but not for a field the
@@ -1833,6 +1837,36 @@ fn py_chain<'a>(
     start: &'a str,
 ) -> impl Iterator<Item = &'a str> {
     std::iter::successors(Some(start), move |s| parent.get(*s).map(String::as_str))
+}
+
+/// Whether the `if_statement` or `elif_clause` n is `if TYPE_CHECKING:` or `<x>.TYPE_CHECKING`.
+fn py_type_checking(n: Node<'_>, src: &[u8]) -> bool {
+    let mut cond = n.child_by_field_name("condition");
+    if let Some(c) = cond.filter(|c| c.kind() == "attribute") {
+        cond = c.child_by_field_name("attribute");
+    }
+    cond.is_some_and(|c| c.kind() == "identifier" && node_text(c, src) == "TYPE_CHECKING")
+}
+
+/// D-235: for the def `m` under a block of a class body: the first def `name` that the body itself
+/// holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of the body.
+fn py_conditional<'t>(m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>, bool) {
+    let (mut at, mut stub) = (m, false);
+    while let Some(p) = at.parent() {
+        if p.kind() == "class_definition" {
+            let body = (0..at.child_count()).filter_map(|i| at.child(i));
+            let def = body
+                .map(|d| d.child_by_field_name("definition").unwrap_or(d))
+                .find(|d| d.kind() == "function_definition" && field_text(*d, "name", src) == name);
+            return (def, stub);
+        }
+        stub |= matches!(p.kind(), "if_statement" | "elif_clause")
+            && p.child_by_field_name("consequence")
+                .is_some_and(|c| c.start_byte() == at.start_byte())
+            && py_type_checking(p, src);
+        at = p;
+    }
+    (None, stub)
 }
 
 /// Whether `recv` is a key of Go `selfRecv` (`resolve.go:1187`): a receiver that names the

@@ -21,7 +21,7 @@ pub struct Def {
     pub name: String,
     pub file: String,
     pub owner: String,
-    /// Go `Abstract`: a bodiless declaration.
+    /// Go `Abstract`: a bodiless declaration. Python (D-235): a method under `if TYPE_CHECKING:`.
     pub is_abstract: bool,
     /// Go `Value`: a const, no markdown span names it.
     pub value: bool,

@@ -2049,3 +2049,375 @@ class P:
     ]);
     g.lacks(&["b_py_p_go calls loc_py_open"]);
 }
+
+// j1, j3, j4, j5 (meson `DynamicLinker._apply_prefix`): the ordinary method of one base wins over
+// a conditional one, or a nested class, of a sibling base.
+#[test]
+fn test_ordinary_member_wins_a_tie_of_bases() {
+    let g = graph(&[
+        (
+            "a.py",
+            "class Linker:
+    def _prefix(self, a): return [a]
+    @property
+    def size(self): return 1
+    def Conf(self): return 1
+class Mixin:
+    if X:
+        def _prefix(self, a): return a
+        @property
+        def size(self): return 2
+    class Conf: pass
+class L(Mixin, Linker):
+    def go(self): return self._prefix(1)
+    def up(self): return super()._prefix(1)
+    def read(self): return self.size
+    def conf(self): return self.Conf()
+class Other:
+    if X:
+        def _prefix(self, a): return a
+class Tie(Mixin, Other):
+    def go(self): return self._prefix(1)
+",
+        ),
+        (
+            "b.py",
+            "from a import Mixin
+class V(Mixin):
+    def go(self): return self._prefix(1)
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_l_go calls a_py_linker_prefix",
+        "a_py_l_up calls a_py_linker_prefix",
+        "a_py_l_read references a_py_linker_size",
+        "a_py_l_conf calls a_py_linker_conf",
+        "b_py_v_go calls a_py_mixin_prefix",
+    ]);
+    assert!(g.from("a_py_tie_go", &["calls"]).is_empty());
+}
+
+// j2: a def under `if TYPE_CHECKING:` is not there at run time.
+#[test]
+fn test_type_checking_stub_never_beats_an_inherited_method() {
+    let g = graph(&[(
+        "a.py",
+        "import typing as T
+from typing import TYPE_CHECKING
+class Base:
+    def run(self): return 1
+class K(Base):
+    if TYPE_CHECKING:
+        def run(self) -> int: ...
+    def go(self): return self.run()
+class S(K):
+    def go(self): return self.run()
+class M:
+    if sys.version_info > (3, 9):
+        pass
+    elif T.TYPE_CHECKING:
+        def only(self) -> int: ...
+        def both(self) -> int: ...
+    else:
+        def both(self): return 1
+    def go(self): return self.only()
+class N(Base2):
+    def both(self): return 2
+class R(M, Base):
+    if not TYPE_CHECKING:
+        def run(self): return 2
+    def go(self): return self.run()
+    def go2(self): return self.both()
+def f(k: K, m: M): return k.run(), m.only()
+",
+    )]);
+    let calls: Vec<&String> = g.edges.iter().filter(|e| e.contains(" calls ")).collect();
+    assert_eq!(
+        calls,
+        [
+            "a_py_f calls a_py_base_run",
+            "a_py_f calls a_py_m_only",
+            "a_py_k_go calls a_py_base_run",
+            "a_py_m_go calls a_py_m_only",
+            "a_py_r_go calls a_py_r_run",
+            "a_py_r_go2 calls a_py_m_both",
+            "a_py_s_go calls a_py_base_run",
+        ]
+    );
+}
+
+const YAML: &str = "class Loader:\n    def go(self): pass\n";
+
+// c5, f3, c4, b2: two module-level imports of one name that reach different targets.
+#[test]
+fn test_name_of_two_imports_names_nothing() {
+    let user = "class A(Y.Loader):
+    def m(self): self.go()
+def f(l: Y.Loader): pass
+class K:
+    class In(Y.Loader): pass
+";
+    let run = |imports: &str| {
+        let src = format!("{imports}{user}");
+        graph(&[
+            ("a.py", &src),
+            ("yaml2.py", YAML),
+            ("vend/__init__.py", ""),
+            ("vend/yaml2.py", YAML),
+            (
+                "hub.py",
+                "try:
+    from yaml2 import Loader
+except ImportError:
+    from vend.yaml2 import Loader
+",
+            ),
+        ])
+    };
+    let targets = |g: &Graph| {
+        ["a_py_a", "a_py_f", "a_py_k_in"].map(|s| {
+            let e = g.from(s, &["inherits", "references"]);
+            let target = e.first().and_then(|e| e.rsplit(' ').next());
+            target.unwrap_or_default().to_string()
+        })
+    };
+    let real = "yaml2_py_loader".to_string();
+    // The binding by name of a top-level reference knows the module `import m` names.
+    for imports in [
+        "try:\n    import yaml2 as Y\nexcept ImportError:\n    from vend import yaml2 as Y\n",
+        "try:\n    import yaml2 as Y\nexcept ImportError:\n    import vend.yaml2 as Y\n",
+        "import yaml2 as Y\nimport vend.yaml2 as Y\n",
+    ] {
+        let g = run(imports);
+        let vend: Vec<&String> = (g.edges.iter())
+            .filter(|e| e.starts_with("a_py_") && e.contains("vend_yaml2_py_loader"))
+            .collect();
+        assert!(vend.is_empty(), "{imports}: {vend:?}");
+        assert_eq!(targets(&g)[2], "", "{imports}");
+    }
+    for imports in [
+        "if X:\n    from vend import yaml2 as Y\nelse:\n    import yaml2 as Y\n",
+        "import hub as Y\n",
+    ] {
+        assert_eq!(targets(&run(imports))[2], "", "{imports}");
+    }
+    // One of them is outside the corpus, or both reach one target.
+    for imports in [
+        "try:\n    import ext as Y\nexcept ImportError:\n    import yaml2 as Y\n",
+        "try:\n    from ext import y as Y\nexcept ImportError:\n    import yaml2 as Y\n",
+        "try:\n    import yaml2 as Y\nexcept ImportError:\n    from ext import y as Y\n",
+        "import yaml2 as Y\nimport yaml2 as Y\n",
+    ] {
+        assert_eq!(
+            targets(&run(imports)),
+            [&real; 3].map(Clone::clone),
+            "{imports}"
+        );
+    }
+}
+
+// c5: `import yaml2`, or its vendored copy: the graph before D-235 had the first.
+#[test]
+fn test_vendored_fallback_import_keeps_the_binding_by_name() {
+    for second in ["from vend import yaml2", "import vend.yaml2 as yaml2"] {
+        let src = format!(
+            "try:
+    import yaml2
+except ImportError:
+    {second}
+class A(yaml2.Loader):
+    def m(self): self.go()
+"
+        );
+        let g = graph(&[
+            ("a.py", &src),
+            ("yaml2.py", YAML),
+            ("vend/__init__.py", ""),
+            ("vend/yaml2.py", YAML),
+        ]);
+        g.lacks(&[
+            "a_py_a inherits vend_yaml2_py_loader",
+            "a_py_a_m calls vend_yaml2_py_loader_go",
+        ]);
+        if second.starts_with("from") {
+            g.has(&[
+                "a_py_a inherits yaml2_py_loader",
+                "a_py_a_m calls yaml2_py_loader_go",
+            ]);
+        }
+    }
+}
+
+// h1, h3, h4, b8: star imports that give different definitions, and a private name.
+#[test]
+fn test_star_imports_that_disagree_name_nothing() {
+    let t = "class T: pass\nclass _P: pass\n";
+    let g = graph(&[
+        ("m1.py", t),
+        ("m3.py", "class U: pass\nclass _Q: pass\n"),
+        (
+            "hub/__init__.py",
+            "from m1 import *\nfrom .m2 import *\nfrom m3 import *\n",
+        ),
+        ("hub/m2.py", t),
+        (
+            "hub/a.py",
+            "import hub
+class A(hub.T): pass
+def f(t: hub.T): pass
+class K:
+    class In(hub.T): pass
+    class Ok(hub.U): pass
+    class Priv(hub._Q): pass
+",
+        ),
+        ("m2.py", t),
+        (
+            "b.py",
+            "from m1 import *
+from m2 import *
+class K:
+    class In(T): pass
+",
+        ),
+    ]);
+    g.has(&[
+        "hub_a_py_k_ok inherits m3_py_u",
+        "b_py_k_in inherits b_py_t",
+    ]);
+    g.lacks(&[
+        "hub_a_py_a inherits m1_py_t",
+        "hub_a_py_f references m1_py_t",
+    ]);
+    for s in ["hub_a_py_k_in", "hub_a_py_k_priv"] {
+        assert!(g.from(s, &["inherits"]).is_empty(), "{s}");
+    }
+    // h3: the graph before D-235 bound the one of the package.
+    let g = graph(&[
+        ("m1.py", t),
+        ("hub/__init__.py", "from m1 import *\nfrom .m2 import *\n"),
+        ("hub/m2.py", t),
+        (
+            "hub/a.py",
+            "import hub\nclass A(hub.T): pass\ndef f(t: hub.T): pass\n",
+        ),
+    ]);
+    g.has(&[
+        "hub_a_py_a inherits hub_m2_py_t",
+        "hub_a_py_f references hub_m2_py_t",
+    ]);
+}
+
+// a1, a2, q10: a base that is a builtin, and a call through a module outside the corpus.
+#[test]
+fn test_nested_member_binds_no_namesake_of_an_external_name() {
+    let g = graph(&[
+        ("loc.py", "def str(x): return x\n"),
+        (
+            "dt.py",
+            "class time:\n    def strftime(self): pass\nclass Message: pass\n",
+        ),
+        (
+            "a.py",
+            "import email.message
+import time
+class K:
+    class In(str):
+        def info(self): return email.message.Message()
+    if X:
+        def c(self): return time.strftime()
+    def m(self): return time.strftime()
+class Z:
+    def m(self): return time.strftime()
+    if X:
+        def c(self): return time.strftime()
+",
+        ),
+    ]);
+    // An ordinary def keeps the guess it had.
+    g.has(&[
+        "a_py_k_in inherits a_py_str",
+        "a_py_k_m calls dt_py_time_strftime",
+        "a_py_z_m calls dt_py_time_strftime",
+    ]);
+    for s in ["a_py_k_in_info", "a_py_k_c", "a_py_z_c"] {
+        let calls = g.from(s, &["calls"]);
+        assert!(!calls.iter().any(|e| e.contains("dt_py")), "{calls:?}");
+    }
+}
+
+// a3 (aiohttp `ClientSession.ws_connect`): the def of the class body is the one shown.
+#[test]
+fn test_unconditional_def_sets_the_location() {
+    let g = graph(&[(
+        "a.py",
+        "class S:
+    if TYPE_CHECKING:
+        @overload
+        def go(self, o: int) -> int: ...
+    def go(self, o): return 1
+    def go(self, o, p): return 1
+    class In:
+        if X:
+            def m(self): return 1
+        def m(self): return 1
+    if X:
+        def go(self): return 1
+        def c(self): return 1
+    else:
+        def c(self): return 2
+",
+    )]);
+    let nodes = g.nodes("a.py").join("\n");
+    for want in [
+        "a_py_s_go S.go() L5",
+        "a_py_s_in_m In.m() L10",
+        "a_py_s_c S.c() L13",
+    ] {
+        assert!(nodes.contains(want), "{want}: {nodes}");
+    }
+    let lines = |id: &str| -> BTreeSet<String> {
+        let edges = g.ext.edges.iter().filter(|e| e.target == id);
+        edges.map(|e| e.source_location.to_string()).collect()
+    };
+    assert_eq!(lines("a_py_s_in_m"), BTreeSet::from(["L10".to_string()]));
+    assert!(!lines("a_py_s_go").contains("L4"));
+}
+
+// k1: `import client` in the function binds the name to a module.
+#[test]
+fn test_conditional_method_and_a_module_of_the_class_name() {
+    let g = graph(&[
+        (
+            "a.py",
+            "class client:
+    if 1:
+        def send(self): pass
+def f():
+    import client
+    client.send()
+def g():
+    import x.y as client
+    def h(): client.send()
+def i():
+    import client.sub
+    client.send()
+def ok():
+    client.send()
+",
+        ),
+        (
+            "b.py",
+            "def ok():\n    from a import client\n    client.send()\n",
+        ),
+    ]);
+    let calls: Vec<&String> = g.edges.iter().filter(|e| e.contains(" calls ")).collect();
+    assert_eq!(
+        calls,
+        [
+            "a_py_ok calls a_py_client_send",
+            "b_py_ok calls a_py_client_send"
+        ]
+    );
+}
