@@ -1751,11 +1751,6 @@ const SENSITIVE_HOLDS: &[(&str, &str, bool)] = &[
     ),
     (
         "test_sensitive_design_token_source_files_indexed",
-        "app/lib/theme/shell_tokens.dart",
-        false,
-    ),
-    (
-        "test_sensitive_design_token_source_files_indexed",
         "src/design/tokens.ts",
         false,
     ),
@@ -1804,75 +1799,103 @@ const SENSITIVE_HOLDS: &[(&str, &str, bool)] = &[
         "deploy/credentials/.env.example",
         true,
     ),
-];
-
-/// The `_is_sensitive` cases where upstream asserts the opposite, with Go's value.
-const SENSITIVE_PINNED: &[(&str, &str, bool)] = &[
-    // pins Go v0.12.0 (false: no `token` keyword); upstream 0.9.107 emits true -> P3
-    ("test_sensitive_flags_api_token_txt", "api_token.txt", false),
+    // D-222 (#362): token(s) and service_account keywords, .tfvars, last-extension stem.
+    ("test_sensitive_flags_api_token_txt", "api_token.txt", true),
     (
         "test_sensitive_flags_oauth_token_json",
         "oauth_token.json",
-        false,
+        true,
     ),
     (
         "test_sensitive_still_flags_data_secret_stores",
         "oauth_token.json",
-        false,
+        true,
     ),
-    ("test_sensitive_flags_token_txt", "token.txt", false),
+    ("test_sensitive_flags_token_txt", "token.txt", true),
     (
         "test_sensitive_token_config_yaml",
         "token_config.yaml",
-        false,
+        true,
     ),
     (
         "test_sensitive_flags_keyword_at_end_of_long_name",
         "github-personal-access-token.txt",
-        false,
+        true,
     ),
-    ("test_sensitive_flags_dotfile_token", ".token", false),
-    (
-        "test_sensitive_flags_plural_tokens_txt",
-        "tokens.txt",
-        false,
-    ),
+    ("test_sensitive_flags_dotfile_token", ".token", true),
+    ("test_sensitive_flags_plural_tokens_txt", "tokens.txt", true),
     (
         "test_sensitive_bare_plural_tokens_still_flagged_outside_prose",
         "tokens.txt",
-        false,
+        true,
     ),
     (
         "test_sensitive_bare_plural_tokens_still_flagged_outside_prose",
         "tokens.json",
-        false,
+        true,
     ),
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         "token.md",
-        false,
+        true,
     ),
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         "token.txt",
-        false,
+        true,
     ),
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         "api_token.json",
-        false,
+        true,
     ),
     (
         "test_sensitive_bare_keyword_prose_still_dropped",
         "token.rst",
-        false,
+        true,
     ),
-    // pins Go v0.12.0 (false: no service-account, .npmrc, .pypirc or secring rule); upstream 0.9.107 emits true -> P3
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         "service-account.json",
+        true,
+    ),
+    ("D-222: .tfvars is secret-prone", "secrets.tfvars", true),
+    ("D-222: .tfvars is secret-prone", "ok.tfvars", false),
+    (
+        "D-222: keyword at the end of a stem",
+        "service.account.json",
+        true,
+    ),
+    ("D-222: keyword at the end of a stem", "my.token.json", true),
+    (
+        "D-222: dots split words",
+        "token.economics.notes.json",
         false,
     ),
+    (
+        "D-222: dots split words",
+        "docs/password.policy.notes.md",
+        false,
+    ),
+    ("D-222: bare plural tokens in prose", "TOKENS.md", false),
+    ("D-222: service_account source", "service_account.py", false),
+    (
+        "D-222: service account, one word",
+        "serviceaccount.yaml",
+        true,
+    ),
+];
+
+/// The `_is_sensitive` cases where upstream asserts the opposite, with Go's value.
+const SENSITIVE_PINNED: &[(&str, &str, bool)] = &[
+    // D-222: Rust collects no `.dart`, so it is no source file here and the `tokens` keyword
+    // drops it; upstream (a Dart extractor) keeps it. Either way it is not extracted.
+    (
+        "test_sensitive_design_token_source_files_indexed",
+        "app/lib/theme/shell_tokens.dart",
+        true,
+    ),
+    // pins Go v0.12.0 (false: no .npmrc, .pypirc or secring rule); upstream 0.9.107 emits true -> P3
     (
         "test_sensitive_filter_still_excludes_real_secrets",
         ".npmrc",

@@ -78,14 +78,26 @@ fn is_prose_note(name: &str) -> bool {
     if ![".md", ".markdown", ".rst", ".org", ".adoc", ".tex"].contains(&ext.as_str()) {
         return false;
     }
-    let stem = &name[..name.len() - ext.len()];
-    let stem = match stem.trim_start_matches('.') {
+    let stem = py_stem(name);
+    // D-222: a bare plural `tokens` (TOKENS.md) is a design-token note, not a dump.
+    stem.eq_ignore_ascii_case("tokens")
+        || !GENERIC_KEYWORD_PATTERNS.iter().any(|p| {
+            p.find_string_index(stem)
+                .is_some_and(|(a, b)| a == 0 && b == stem.len())
+        })
+}
+
+/// Upstream `Path(name).stem.lstrip('.') or Path(name).stem`: the name minus its last extension
+/// (leading dots are not one), then its leading dots dropped unless nothing is left.
+fn py_stem(name: &str) -> &str {
+    let t = name.trim_start_matches('.');
+    let stem = t
+        .rfind('.')
+        .map_or(name, |i| &name[..name.len() - (t.len() - i)]);
+    match stem.trim_start_matches('.') {
         "" => stem,
         t => t,
-    };
-    !GENERIC_KEYWORD_PATTERN
-        .find_string_index(stem)
-        .is_some_and(|(a, b)| a == 0 && b == stem.len())
+    }
 }
 
 /// A file name as Go holds it, made a Rust string (plan R3, D-008): each byte that Go's
@@ -741,32 +753,38 @@ const SECRET_PRONE_DATA_EXTS: &[&str] = &[
     ".properties",
     ".env",
     ".txt",
+    // D-222: Terraform's values store.
+    ".tfvars",
 ];
 
 /// Go `documentExts`: supported extensions upstream classifies as documents, not code.
 const DOCUMENT_EXTS: &[&str] = &[".md", ".mdx", ".markdown", ".skill"];
 
-/// Go `genericKeywordPattern`.
-static GENERIC_KEYWORD_PATTERN: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"(?i)(?:credential|secret|passwd|password|private_key)s?")
+/// Upstream `_GENERIC_KEYWORD_PATTERNS` without their lookarounds (D-222: Go has only the
+/// first).
+static GENERIC_KEYWORD_PATTERNS: LazyLock<[Regexp; 3]> = LazyLock::new(|| {
+    [
+        Regexp::must_compile(r"(?i)(?:credential|secret|passwd|password|private_key)s?"),
+        Regexp::must_compile(r"(?i)tokens?"),
+        Regexp::must_compile(r"(?i)service[._-]?account"),
+    ]
 });
 
-/// Go `wordSplit`.
-static WORD_SPLIT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"[-_\s]+"));
+/// Upstream `_WORD_SPLIT` (D-222: Go's has no `.`).
+static WORD_SPLIT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"[-_\s.]+"));
 
 /// Go `genericKeywordHit`: whether a generic secret keyword is load-bearing in the file name (it
 /// ends the stem, or the stem has at most two words). The lookarounds of upstream are checked by
 /// hand on ASCII bytes.
 fn generic_keyword_hit(name: &str) -> bool {
-    // Stem = name up to the first dot, ignoring leading dots.
-    let stem = name
-        .trim_start_matches('.')
-        .split('.')
-        .next()
-        .unwrap_or_default();
+    // D-222: stem = name minus its last extension, as upstream (Go cuts at the first dot).
+    let stem = py_stem(name);
     let sb = stem.as_bytes();
     let mut hit = false;
-    for (start, end) in GENERIC_KEYWORD_PATTERN.find_all_string_index(stem, -1) {
+    for (start, end) in GENERIC_KEYWORD_PATTERNS
+        .iter()
+        .flat_map(|p| p.find_all_string_index(stem, -1))
+    {
         if start > 0 && sb[start - 1].is_ascii_alphanumeric() {
             continue;
         }
