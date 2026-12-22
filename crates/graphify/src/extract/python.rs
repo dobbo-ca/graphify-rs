@@ -31,6 +31,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
+            py_tops: Vec::new(),
             py_singletons: py_singletons(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
@@ -71,6 +72,8 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             );
             p.py_calls(func, &id, !dyn_ && !method, src);
         }
+        // After py_calls, which adds the aliases of function-level imports.
+        p.py_uses(src);
         py_rationale(&mut p.b, root, src);
         py_fixture_shadows(root, "", src, &mut p.b.res.py_fixtures);
         p.b.res
@@ -130,6 +133,8 @@ struct Py<'t> {
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
+    /// D-248: each module-level def and class with its id.
+    py_tops: Vec<(Node<'t>, String)>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
@@ -324,6 +329,7 @@ impl<'t> Py<'t> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.py_refs(&id, n, deco, src);
+        self.py_tops.push((n, id.clone()));
         self.py_bodies.push(PyBody {
             func: n,
             id,
@@ -355,6 +361,7 @@ impl<'t> Py<'t> {
         } else {
             let id = self.b.id(&[&name]);
             self.b.def(&id, &name, &name, line(n));
+            self.py_tops.push((n, id.clone()));
             id
         };
         self.py_decorators(&class_id, deco, src);
@@ -572,6 +579,73 @@ impl<'t> Py<'t> {
                 loc,
                 ..ImportAlias::default()
             });
+        }
+    }
+
+    /// D-248 (upstream `_resolve_cross_file_imports`): a `uses` reference from each module-level
+    /// def or class to each from-imported name its code mentions; the resolver binds it.
+    // ponytail: the names a def binds are one flat scope for it and all defs inside it; add
+    // scopes if a repo shows a use lost to a same-named parameter of another method.
+    fn py_uses(&mut self, src: &[u8]) {
+        let names: HashSet<String> = (self.b.res.import_aliases.iter())
+            .filter(|a| !a.imported.starts_with('_'))
+            .map(|a| a.local.clone())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        for (top, id) in std::mem::take(&mut self.py_tops) {
+            let mut bound = HashSet::new();
+            let mut mentions: Vec<(String, Loc)> = Vec::new();
+            super::builder::walk(Some(top), |c| {
+                match c.kind() {
+                    "import_statement" | "import_from_statement" => return false,
+                    "identifier" => {
+                        let skip = c.parent().is_some_and(|p| {
+                            let field = match p.kind() {
+                                "attribute" => "attribute",
+                                "keyword_argument" => "name",
+                                _ => return false,
+                            };
+                            p.child_by_field_name(field) == Some(c)
+                        });
+                        let name = node_text(c, src);
+                        if !skip && names.contains(&*name) {
+                            mentions.push((name.into_owned(), line(c)));
+                        }
+                    }
+                    "function_definition" | "class_definition" if c != top => {
+                        py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
+                    }
+                    "parameters" | "lambda_parameters" => {
+                        for i in 0..c.named_child_count() {
+                            let Some(p) = c.named_child(i) else { continue };
+                            let name = match p.child_by_field_name("name") {
+                                Some(name) => Some(name),
+                                None if p.kind() == "typed_parameter" => p.named_child(0),
+                                None => Some(p),
+                            };
+                            py_plain_targets(name, src, &mut bound);
+                        }
+                    }
+                    "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                        py_plain_targets(c.child_by_field_name("left"), src, &mut bound);
+                    }
+                    "named_expression" => {
+                        py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
+                    }
+                    "as_pattern" | "except_clause" => {
+                        py_plain_targets(c.child_by_field_name("alias"), src, &mut bound);
+                    }
+                    _ => {}
+                }
+                true
+            });
+            for (name, loc) in mentions {
+                if bound.insert(name.clone()) {
+                    self.b.ref_(&id, &name, "uses", false, loc);
+                }
+            }
         }
     }
 
