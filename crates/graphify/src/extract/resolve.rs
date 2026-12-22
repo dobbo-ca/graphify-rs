@@ -43,6 +43,7 @@ use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, r
 pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
+    headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
 }
 
 impl std::ops::Deref for Corpus {
@@ -95,6 +96,21 @@ impl Corpus {
                     idx.entry(comps[i + 1..].join("/"))
                         .or_default()
                         .push((f.clone(), true));
+                }
+            }
+            idx
+        })
+    }
+
+    /// Lowercased base name -> the C/C++ headers of that name. Built on the first include miss.
+    fn headers(&self) -> &HashMap<String, Vec<String>> {
+        self.headers.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            for f in &self.files {
+                if is_c_header(&to_lower(path::ext(f))) {
+                    idx.entry(to_lower(&path::base(f)))
+                        .or_default()
+                        .push(f.clone());
                 }
             }
             idx
@@ -5231,9 +5247,50 @@ pub(crate) fn import_targets(
                     return vec![t];
                 }
             }
+            // D-238: a quoted or `<dir/x.h>` include that is not beside the includer.
+            let ext = to_lower(path::ext(from));
+            if (is_c_source(&ext) || is_c_header(&ext)) && (im.rel || im.spec.contains('/')) {
+                add(&mut out, resolve_c_header(from, &im.spec, corpus));
+            }
         }
     }
     out
+}
+
+/// D-238, upstream `_resolve_c_include_edges`: the header whose path ends in `spec`, exact case
+/// before any case; of several, the one sharing the most leading directories with `from`, and ""
+/// on a tie.
+fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
+    let spec = spec.replace('\\', "/");
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+        return String::new();
+    }
+    let Some(named) = corpus.headers().get(&to_lower(&path::base(&spec))) else {
+        return String::new();
+    };
+    let ends = |f: &str, s: &str| {
+        f.strip_suffix(s)
+            .is_some_and(|d| d.is_empty() || d.ends_with('/'))
+    };
+    let mut hits: Vec<&String> = named.iter().filter(|f| ends(f, &spec)).collect();
+    if hits.is_empty() {
+        let low = to_lower(&spec);
+        hits = named.iter().filter(|f| ends(&to_lower(f), &low)).collect();
+    }
+    let dir = path::dir(from);
+    let shared = |f: &str| {
+        let d = path::dir(f);
+        dir.split('/')
+            .zip(d.split('/'))
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let best = hits.iter().map(|f| shared(f)).max();
+    hits.retain(|f| Some(shared(f)) == best);
+    match hits[..] {
+        [f] => f.clone(),
+        _ => String::new(),
+    }
 }
 
 /// A Java or Kotlin file (graphify-rs-0gc.24).

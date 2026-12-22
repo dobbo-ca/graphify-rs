@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extract::{file, kinds, resolve};
+use crate::idutil::make_id;
 use crate::model::Extraction;
-use crate::testutil::testdata;
+use crate::testutil::{TempDir, testdata};
 
 /// Go `File` on each file of `testdata/extract/<proj>`, then `Resolve` (GOMAXPROCS workers).
 fn extract_proj(proj: &str, files: &[&str]) -> Extraction {
@@ -100,4 +101,74 @@ fn test_extract_c_smoke() {
         labels,
         ["server.c", "Server", "Server.start()", "boot()", "run()"]
     );
+}
+
+/// D-238 (#335): an include missed beside the includer binds the header its path is a suffix of.
+#[test]
+fn include_binds_a_header_by_path_suffix_d238() {
+    kinds::register_kinds();
+    let tree: &[(&str, &str)] = &[
+        ("include/util.h", "void helper(void) {}\n"),
+        ("other/misc.h", "void helper(void) {}\n"),
+        ("include/liba/bus.h", "\n"),
+        ("include/liba/pub.hpp", "\n"),
+        ("include/conf.h", "\n"),
+        ("include/cased.h", "\n"),
+        ("lib/only.c", "\n"),
+        ("a/dup.h", "\n"),
+        ("b/dup.h", "\n"),
+        ("near.h", "\n"),
+        ("x/inc/near.h", "\n"),
+        (
+            "x/src/main.c",
+            "#include \"util.h\"\n#include \"liba/bus.h\"\n#include <conf.h>\n\
+             #include \"only.h\"\n#include <only.h>\n#include \"dup.h\"\n#include \"near.h\"\n\
+             #include \"Cased.h\"\nvoid go(void) { helper(); }\n",
+        ),
+        ("x/src/m.cpp", "#include <liba/pub.hpp>\n"),
+    ];
+    let root = TempDir::new();
+    for (f, src) in tree {
+        root.write(f, src.as_bytes());
+    }
+    let results: Vec<_> = tree
+        .iter()
+        .map(|(f, _)| file(root.path(), f).unwrap_or_else(|e| panic!("File({f}): {e}")))
+        .collect();
+    let files: Vec<String> = tree.iter().map(|(f, _)| f.to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+
+    let id = |f: &str| make_id(&[f]);
+    let bound = |from: &str| -> BTreeSet<&str> {
+        let from = id(from);
+        tree.iter()
+            .map(|(f, _)| *f)
+            .filter(|f| {
+                ext.edges.iter().any(|e| {
+                    e.relation.as_str() == "imports" && e.source == from && e.target == id(f)
+                })
+            })
+            .collect()
+    };
+    assert_eq!(
+        bound("x/src/main.c"),
+        BTreeSet::from([
+            "include/util.h",
+            "include/liba/bus.h",
+            "include/cased.h",
+            "x/inc/near.h",
+        ])
+    );
+    assert_eq!(
+        bound("x/src/m.cpp"),
+        BTreeSet::from(["include/liba/pub.hpp"])
+    );
+    // The resolved include also picks the callee out of the two headers that define it.
+    let calls: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(calls, [make_id(&["include/util.h", "helper"])]);
 }
