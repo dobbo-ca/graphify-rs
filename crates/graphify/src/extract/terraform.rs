@@ -6,6 +6,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
 use arborist_grammars::hcl;
+use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
@@ -15,6 +16,7 @@ use super::nulllabel::{
     SegState, classify_list, classify_scalar, compose_id, expr_var_name, null_label_inputs,
     string_lit_text,
 };
+use super::resolve::is_local_source;
 use crate::idutil::make_id;
 use crate::model::{self, Confidence, Edge, File, Loc, Relation, file_of};
 use crate::security::sanitize_label;
@@ -201,6 +203,23 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                             a.kind() == "attribute" && tf_child(*a, "identifier", src) == "source"
                         })
                     });
+                    let mut opaque = Vec::new();
+                    if let Some(a) = source_attr.filter(|a| !is_plain_string(*a)) {
+                        walk(Some(a), |n| {
+                            if n.kind() == "string_lit" {
+                                let lit = node_text(n, src);
+                                let lit = lit.trim_matches('"');
+                                if is_local_source(lit) {
+                                    let dir = path::join(&[&path::dir(rel), lit]);
+                                    opaque.push(path::clean(&dir));
+                                }
+                            }
+                            true
+                        });
+                        if opaque.is_empty() {
+                            opaque.push(String::new());
+                        }
+                    }
                     if let Some(source_attr) = source_attr.filter(|a| is_plain_string(*a))
                         && !s.is_empty()
                     {
@@ -220,6 +239,9 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         dir: t.scope.clone(),
                         args,
                         arg_var_refs,
+                        label: labels[0].clone(),
+                        file: rel.to_string(),
+                        opaque,
                     });
                     if is_null_label(&s) {
                         t.res.null_labels.push(NullLabelRef {

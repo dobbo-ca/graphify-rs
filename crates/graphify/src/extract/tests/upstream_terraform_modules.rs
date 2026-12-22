@@ -430,6 +430,71 @@ fn test_shared_block_id_completes_no_null_label() {
     assert_eq!(names, ["", ""]);
 }
 
+/// A wrapper's null-label named from its caller's `name`, and the names the run computed.
+const WRAPPER: &str =
+    "module \"this\" {\n  source = \"cloudposse/label/null\"\n  name = var.name\n}\n";
+
+fn names(ext: &Extraction) -> Vec<&str> {
+    ext.nodes
+        .iter()
+        .map(|n| n.computed_name.as_str())
+        .filter(|n| !n.is_empty() && !n.contains('{'))
+        .collect()
+}
+
+/// D-244: a call whose source is not a plain literal may still reach a wrapper, so the wrapper
+/// is not single-caller: each local literal in the expression blocks its directory, and an
+/// expression with none blocks every directory.
+#[test]
+fn test_non_literal_source_completes_no_null_label() {
+    let one = "module \"a\" {\n  source = \"./wrap\"\n  name = \"one\"\n}\n";
+    let ext = run(&[("main.tf", one), ("wrap/main.tf", WRAPPER)]);
+    assert_eq!(names(&ext), ["one"]);
+    for source in [
+        "var.x ? \"./wrap\" : \"acme/wrap/aws\"",
+        "true ? \"./other\" : \"./wrap\"",
+        "var.x",
+        "\"./${var.m}\"",
+    ] {
+        let two = format!("module \"b\" {{\n  source = {source}\n  name = \"two\"\n}}\n");
+        let ext = run(&[
+            ("main.tf", one),
+            ("two.tf", &two),
+            ("wrap/main.tf", WRAPPER),
+        ]);
+        assert!(names(&ext).is_empty(), "{source}: {:?}", names(&ext));
+        assert!(
+            targets(&ext, "module.b", "module_source").is_empty(),
+            "{source}"
+        );
+    }
+}
+
+/// D-244: a block split over a file and its override files is one invocation, the override's
+/// arguments winning, whichever file sorts first.
+#[test]
+fn test_override_file_is_the_same_invocation() {
+    let base = "module \"a\" {\n  source = \"./wrap\"\n  name = \"one\"\n}\n";
+    for file in ["a_override.tf", "override.tf", "z_override.tf"] {
+        for (body, want) in [
+            ("count = 1", "one"),
+            ("name = \"two\"", "two"),
+            ("source = \"./wrap\"", "one"),
+        ] {
+            let over = format!("module \"a\" {{\n  {body}\n}}\n");
+            let ext = run(&[(file, &over), ("main.tf", base), ("wrap/main.tf", WRAPPER)]);
+            assert_eq!(names(&ext), [want], "{file} {body}");
+        }
+    }
+    // The wrapper's null-label split the same way.
+    let ext = run(&[
+        ("main.tf", base),
+        ("wrap/a_override.tf", "module \"this\" {\n  count = 1\n}\n"),
+        ("wrap/main.tf", WRAPPER),
+    ]);
+    assert_eq!(names(&ext), ["one"]);
+}
+
 /// D-244: a registry source spelled as a scanned directory is still a concept node.
 #[test]
 fn test_registry_source_never_reaches_a_directory_anchor() {

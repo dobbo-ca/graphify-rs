@@ -5324,7 +5324,7 @@ fn py_file_is_module(file: &str, spec: &str) -> bool {
 }
 
 /// Go `isLocalSource`: a Terraform module source that is a local path.
-fn is_local_source(s: &str) -> bool {
+pub(super) fn is_local_source(s: &str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
 }
 

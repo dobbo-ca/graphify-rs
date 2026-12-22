@@ -156,6 +156,9 @@ fn full() -> Result {
                 dir: s(2),
                 args: BTreeMap::from([(s(3), SegVal::default()), (s(4), SegVal::default())]),
                 arg_var_refs: BTreeMap::from([(s(5), s(6)), (s(7), s(8))]),
+                label: s(9),
+                file: s(10),
+                opaque: vec![s(11), String::new()],
             },
             ModInvoke {
                 node_id: s(9),

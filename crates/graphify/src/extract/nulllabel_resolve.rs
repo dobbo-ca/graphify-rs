@@ -3,7 +3,7 @@
 //! `resolve.go` calls one function of this file, `resolveNullLabels` (`resolve.go:1036`): it is
 //! shared API, its signature proposed here (see [`resolve_null_labels`]). The rest are helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::extract::{LabelInputs, ModInvoke, NullLabelRef, Result, SegVal};
 use super::nulllabel::{LABEL_SCALARS, SegState, compose_id};
@@ -33,12 +33,31 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
         return;
     }
     // Index invocations by their module node id. Folding directories (`a-b`, `a_b`) share block
-    // ids, so one id can hold several (D-244).
-    let mut inv_by_node: BTreeMap<&str, Vec<&ModInvoke>> = BTreeMap::new();
-    for r in results {
-        for m in &r.mod_invokes {
-            inv_by_node.entry(&m.node_id).or_default().push(m);
+    // ids, so one id can hold several (D-244). A block split over override files is one
+    // invocation: same directory and label, override files applied last.
+    let mut blocks: Vec<&ModInvoke> = results.iter().flat_map(|r| &r.mod_invokes).collect();
+    blocks.sort_by_key(|m| (is_override(&m.file), &m.file));
+    let mut merged: BTreeMap<(&str, &str, &str), ModInvoke> = BTreeMap::new();
+    for m in &blocks {
+        let into = merged
+            .entry((&m.node_id, &m.dir, &m.label))
+            .or_insert_with(|| ModInvoke {
+                node_id: m.node_id.clone(),
+                dir: m.dir.clone(),
+                ..ModInvoke::default()
+            });
+        for (k, v) in &m.args {
+            into.arg_var_refs.remove(k);
+            into.args.insert(k.clone(), v.clone());
         }
+        for (k, v) in &m.arg_var_refs {
+            into.args.remove(k);
+            into.arg_var_refs.insert(k.clone(), v.clone());
+        }
+    }
+    let mut inv_by_node: BTreeMap<&str, Vec<&ModInvoke>> = BTreeMap::new();
+    for m in merged.values() {
+        inv_by_node.entry(&m.node_id).or_default().push(m);
     }
 
     // node_label maps a node id to its label (the last node of an id wins, as Go's map).
@@ -51,6 +70,8 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
     // module-source pass's `module_source` edges into directory anchors (D-244).
     let mut callers_by_dir: CallersByDir<'_> = BTreeMap::new();
     let module_source = rel("module_source");
+    // Each override file that repeats `source` adds an edge for the same block.
+    let mut counted: BTreeSet<(&str, &str)> = BTreeSet::new();
     for e in &out.edges {
         if e.relation != module_source {
             continue;
@@ -63,12 +84,24 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
         };
         // All of a shared id's invocations: the directory then has several callers, so nothing
         // is completed from a guess at which one the edge is.
-        if let Some(ms) = inv_by_node.get(e.source.as_str()) {
+        if let Some(ms) = inv_by_node.get(e.source.as_str())
+            && counted.insert((&e.source, &e.target))
+        {
             callers_by_dir
                 .entry(dir.to_string())
                 .or_default()
                 .extend(ms);
         }
+    }
+
+    // A source that is not a plain literal has no edge but may still be a caller (D-244): the
+    // directories it may reach are not single-caller, so nothing is completed from theirs.
+    for dir in blocks.iter().flat_map(|m| &m.opaque) {
+        if dir.is_empty() {
+            callers_by_dir.clear();
+            break;
+        }
+        callers_by_dir.remove(dir);
     }
 
     // Index null-label refs (by node) so a `module.Y.context` reference can inherit from
@@ -118,6 +151,12 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
             set_computed(out, &nl.node_id, &after);
         }
     }
+}
+
+/// Whether Terraform loads `file` as an override file, after the others.
+fn is_override(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    name == "override.tf" || name.ends_with("_override.tf")
 }
 
 /// Go `resolveOneNullLabel`: a copy of `nl.inputs` with var-ref and context fields filled in
