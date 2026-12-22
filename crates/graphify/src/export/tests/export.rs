@@ -846,6 +846,45 @@ fn link_source_location_strips_flag_bits() {
     assert_eq!(links[0].source_location, line(12));
 }
 
+/// D-228 (#351): graph.json carries `type_only: true` on a type-only import link (upstream
+/// writes every edge attribute), and only there; loading the graph back keeps the flag.
+#[test]
+fn link_carries_type_only_d228() {
+    let mk = |t: &str, type_only: bool| {
+        let mut e = Edge {
+            source: "a".to_string(),
+            target: t.to_string(),
+            relation: Relation::IMPORTS_FROM,
+            confidence: Confidence::EXTRACTED,
+            source_location: line(1),
+            ..Edge::default()
+        };
+        e.set_type_only(type_only);
+        e
+    };
+    let mut g = Graph::new();
+    for id in ["a", "b", "c"] {
+        g.add_node(node(id, &format!("{id}.ts")));
+    }
+    g.add_edge(mk("b", true));
+    g.add_edge(mk("c", false));
+    let dir = TempDir::new();
+    let path = dir.join("graph.json");
+    to_json_at(&g, &BTreeMap::new(), &path, "c1", false).expect("ToJSON");
+    let text = fs::read_to_string(&path).expect("read");
+    assert_eq!(text.matches("\"type_only\"").count(), 1, "{text}");
+    let back = crate::query::load(&path).expect("load");
+    let flag = |t: &str| {
+        back.links
+            .iter()
+            .find(|l| l.target == t || l.source == t)
+            .expect("link")
+            .type_only
+    };
+    assert!(flag("b"), "{text}");
+    assert!(!flag("c"), "{text}");
+}
+
 /// Upstream `test_to_json_declares_multigraph_when_original_links_have_parallel_edges` (D-116):
 /// a calls pair in opposite directions, and a second relation on one pair, are parallel in the
 /// undirected graph.json; distinct pairs are not.
