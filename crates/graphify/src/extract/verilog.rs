@@ -115,6 +115,26 @@ impl Builder {
                         }
                     }
                 }
+                // D-227: `import pkg::*;` imports from the package, from the module or the file
+                // (upstream `extractors/verilog.py:341-351`). The resolver binds the name to the
+                // package of the corpus or leaves a stub.
+                "package_import_declaration" => {
+                    let from = if module.is_empty() {
+                        self.file_id.clone()
+                    } else {
+                        module.clone()
+                    };
+                    for i in 0..n.named_child_count() {
+                        if let Some(item) = n.named_child(i)
+                            && item.kind() == "package_import_item"
+                        {
+                            let text = node_text(item, src);
+                            let pkg = trim_space(text.split("::").next().unwrap_or_default());
+                            self.ref_(&from, pkg, "imports_from", false, line(n));
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             for i in (0..n.child_count()).rev() {
