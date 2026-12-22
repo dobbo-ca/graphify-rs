@@ -277,3 +277,32 @@ fn test_property_inherited_from_a_base_in_another_file() {
         "{got:?}"
     );
 }
+
+/// A property read binds in whichever worker's run holds the reading file.
+#[test]
+fn test_property_read_does_not_depend_on_the_worker_split() {
+    let srcs = [
+        (
+            "model.py",
+            "class Response:\n    @property\n    def status(self): return code()\n\ndef code(): return 200\n",
+        ),
+        (
+            "log.py",
+            "from model import Response\n\ndef fmt(response: Response): return response.status\n",
+        ),
+    ];
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(p, s)| file_from_bytes(p, s.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(p, _)| (*p).to_string()).collect();
+    let n = |workers| {
+        resolve(&results, &files, workers)
+            .edges
+            .iter()
+            .filter(|e| e.relation == Relation::REFERENCES || e.relation == Relation::CALLS)
+            .count()
+    };
+    assert!(n(1) > 1);
+    assert_eq!(n(1), n(8));
+}
