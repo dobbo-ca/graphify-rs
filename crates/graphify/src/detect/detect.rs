@@ -49,11 +49,13 @@ pub fn is_sensitive(rel: &str) -> bool {
     let name = parts[parts.len() - 1];
     // Parents only: a root file named "credentials" is handled by name patterns. D-223: names
     // fold case, and source under an ambiguous dir (secrets/) falls through to the name checks.
-    let parents: Vec<String> = parts[..parts.len() - 1]
-        .iter()
-        .map(|p| p.to_lowercase())
-        .collect();
-    let under = |dirs: &[&str]| parents.iter().any(|p| dirs.contains(&p.as_str()));
+    // ASCII folding is enough: no non-ASCII letter lowercases into these names.
+    let parents = &parts[..parts.len() - 1];
+    let under = |dirs: &[&str]| {
+        parents
+            .iter()
+            .any(|p| dirs.iter().any(|d| p.eq_ignore_ascii_case(d)))
+    };
     if under(CREDENTIAL_STORE_DIRS)
         || (under(AMBIGUOUS_SENSITIVE_DIRS) && !is_graphable_source(name))
     {
