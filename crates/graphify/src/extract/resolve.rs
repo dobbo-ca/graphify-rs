@@ -544,11 +544,11 @@ pub fn resolve_parts(
                 let mut found = resolve_c_header(im, &corpus);
                 if found.is_empty() {
                     found = workspace_target(im, &corpus);
-                    // A JSON file without a node would lose the edge: the stub stays.
-                    if found.ends_with(".json")
-                        && !results
-                            .iter()
-                            .any(|r| r.nodes.iter().any(|n| n.source_file == found))
+                    // A file with no node of its id (JSON, YAML, Markdown) would lose the
+                    // edge: the stub stays.
+                    let id = make_id(&[&found]);
+                    if !found.is_empty()
+                        && !results.iter().any(|r| r.nodes.iter().any(|n| n.id == id))
                     {
                         found.clear();
                     }

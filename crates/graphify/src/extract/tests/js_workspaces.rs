@@ -438,6 +438,8 @@ fn resolving_a_package_takes_no_edge_away() {
             "export class C { m(){} }\nexport function run(){}",
         ),
         ("packages/x/data.json", "{\"a\":[1,2]}"),
+        ("packages/x/api.yaml", "a: 1\n"),
+        ("app/y.ts", "import y from '@w/x/api.yaml';"),
         (
             "app/a.ts",
             "import { C } from '@w/x';\nimport { run } from '../packages/x/c';\nimport d from '@w/x/data.json';\nbeforeAll(() => { const c = new C(); run(); });",
@@ -450,6 +452,10 @@ fn resolving_a_package_takes_no_edge_away() {
     assert!(
         got.iter()
             .any(|e| e == "app/a.ts:a.ts imports_from :ref_w_x"),
+        "{got:#?}"
+    );
+    assert!(
+        got.contains("app/y.ts:y.ts imports_from :ref_w_x"),
         "{got:#?}"
     );
 }
