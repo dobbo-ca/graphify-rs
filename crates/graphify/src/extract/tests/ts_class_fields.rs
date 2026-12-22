@@ -228,3 +228,34 @@ fn ts_constructor_assignment_is_no_field() {
         assert!(labels(f, src).is_empty(), "{f}");
     }
 }
+
+// #320: the JavaScript grammar reads no Flow. Where it loses its place, a field's `property` can
+// be a type or a statement keyword: no node. A name it still reads stays one.
+#[test]
+fn js_misparsed_field_is_no_node() {
+    for src in [
+        "class V { a: number = 1; b: string; static s: ?T; }\n",
+        "class V { static major: number = 1000; }\n",
+        "class V {\n  __log: LogFunction;\n  #free: number;\n  m: Map<string,\n    Pojo>;\n  u:\n    | 'x'\n    | 'y';\n}\n",
+        "class V {\n  f() {}\n  return null;\n}\n",
+        "class V {\n  f() {}\n  return proxy;\n}\n",
+        "class V {\n  f() {}\n  return;\n}\n",
+        "class V {\n  f() {}\n  const x = 1;\n  let y;\n}\n",
+        "class V {\n  f() {}\n  const view = a ? b : c;\n  this._records.set(id, view);\n}\n",
+    ] {
+        assert!(labels("src/a.js", src).is_empty(), "{src}");
+    }
+    let src = "class V {\n  ok = 1\n  _r: ?() => void = null;\n  q = 2 // why:\n  r = 3;\n}\n";
+    let want: Vec<(String, String)> = ["ok", "_r", "q", "r"]
+        .map(|f| ("V".into(), format!("V.{f}")))
+        .into();
+    assert_eq!(labels("src/a.js", src), want);
+}
+
+// #320: a quoted method name is the same name as `this.x`.
+#[test]
+fn js_quoted_method_name_is_no_field() {
+    let src = "class A { 'quoted'() {} 'qf' = () => {}; constructor() { this.quoted = 1; this.qf = 1; } }\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}

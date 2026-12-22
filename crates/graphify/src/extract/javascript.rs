@@ -1136,14 +1136,16 @@ impl Js {
     /// [`Js::flush_field_nodes`]. A field with a function value is a method already.
     fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
         let mut found: Vec<Node<'_>> = Vec::new();
-        for i in 0..body.named_child_count() {
-            let Some(m) = body.named_child(i) else {
+        // Every child: a missing `;` is no named one.
+        for i in 0..body.child_count() {
+            let Some(m) = body.child(i) else {
                 continue;
             };
             match m.kind() {
                 // The JavaScript grammar says `field_definition` and `property`.
                 "public_field_definition" | "field_definition"
-                    if !m.child_by_field_name("value").is_some_and(js_func_value) =>
+                    if !m.child_by_field_name("value").is_some_and(js_func_value)
+                        && !(m.kind() == "field_definition" && js_field_garbled(body, i, src)) =>
                 {
                     found.extend(
                         m.child_by_field_name("name")
@@ -2422,6 +2424,43 @@ fn js_rebinds_this(n: Node<'_>) -> bool {
     )
 }
 
+/// Whether the JavaScript grammar lost its place at the `field_definition` that is child `i` of
+/// the class body, so its `property` may be a Flow type or a statement keyword (#320).
+fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
+    let Some(m) = body.child(i) else {
+        return false;
+    };
+    let code = |j: u32| body.child(j).filter(|c| c.kind() != "comment");
+    let prev = (0..i).rev().find_map(code);
+    let next = (i + 1..body.child_count()).find_map(code);
+    // An ERROR that is a type annotation after the name leaves the name right.
+    let annotation = |e: Node<'_>| node_text(e, src).starts_with([':', '?', '!']);
+    let property = m.child_by_field_name("property");
+    let name = property.map(|p| p.start_byte());
+    // A bare `return;` spilled from a method body is valid as a field: take it for the spill.
+    if m.child_by_field_name("value").is_none()
+        && property.is_some_and(|p| node_text(p, src) == "return")
+    {
+        return true;
+    }
+    (0..m.child_count())
+        .filter_map(|j| m.child(j))
+        .any(|e| e.kind() == "ERROR" && (Some(e.start_byte()) < name || !annotation(e)))
+        || prev.is_some_and(|p| {
+            p.is_missing()
+                || p.kind() == "ERROR"
+                    && (p.end_position().row == m.start_position().row
+                        || node_text(p, src)
+                            .ends_with([':', '?', '|', '&', '<', ',', '=', '.', '(', '{']))
+        })
+        || next.is_some_and(|n| {
+            n.is_missing()
+                || n.kind() == "ERROR"
+                    && n.start_position().row == m.end_position().row
+                    && !annotation(n)
+        })
+}
+
 /// The `x` of each `this.x = v` in the constructor of a JavaScript class body (#320). A name the
 /// class has as a method or accessor, or gives a function value anywhere, is left out.
 fn js_ctor_fields<'t>(body: Node<'t>, src: &[u8]) -> Vec<Node<'t>> {
@@ -2434,14 +2473,14 @@ fn js_ctor_fields<'t>(body: Node<'t>, src: &[u8]) -> Vec<Node<'t>> {
         if m.kind() == "field_definition"
             && m.child_by_field_name("value").is_some_and(js_func_value)
         {
-            funcs.insert(field_text(m, "property", src));
+            funcs.insert(unquote(&field_text(m, "property", src)));
         }
         if m.kind() != "method_definition" {
             continue;
         }
         let mname = field_text(m, "name", src);
         let ctor = mname == "constructor";
-        funcs.insert(mname);
+        funcs.insert(unquote(&mname));
         walk(m.child_by_field_name("body"), |c| {
             if js_rebinds_this(c) {
                 return false;
