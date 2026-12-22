@@ -1118,3 +1118,34 @@ fn smoke_extract_hcl_sources() {
         );
     }
 }
+
+/// #330: secrets without a key signal are redacted (a flag's value, a name/value pair named
+/// `*_PW`, a literal in a function call), and a value of references only is never redacted,
+/// whatever its names (`var.enable_auth ? 1 : 0`, `aws_security_group.auth["x"].id`).
+#[test]
+fn test_terraform_keyword_free_secrets_and_benign_references() {
+    let src = br#"resource "aws_instance" "web" {
+  args  = ["--pw", "hunter4secret", "--verbose", "on"]
+  count = var.enable_auth ? 1 : 0
+  sg    = aws_security_group.auth["x"].id
+  env   = jsonencode([{ name = "DB_PW", value = "s3cr3tval" }])
+  blob  = base64encode("hunter5secret")
+  ami   = "ami-123"
+}
+"#;
+    let res = extract_bytes("main.tf", src);
+    let by_label = by_label(&res.nodes);
+    let got = by_label["aws_instance.web"];
+    for (k, v) in got {
+        for leak in ["hunter4", "s3cr3t", "hunter5"] {
+            assert!(!v.contains(leak), "{k} leaks: {v:?}");
+        }
+    }
+    assert_eq!(
+        get(got, "args"),
+        format!("--pw, {REDACTED_VALUE}, --verbose, on")
+    );
+    assert_eq!(get(got, "count"), "var.enable_auth ? 1 : 0");
+    assert_eq!(get(got, "sg"), r#"aws_security_group.auth["x"].id"#);
+    assert_eq!(get(got, "ami"), "ami-123");
+}

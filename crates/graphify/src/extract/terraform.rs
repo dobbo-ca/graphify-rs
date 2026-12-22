@@ -279,10 +279,10 @@ const MAX_ATTRIBUTES: usize = 100;
 const MAX_LIST_ITEMS: usize = 50;
 
 /// Go `sensitiveKeyRe` (`terraform.go:197`): attribute keys whose VALUE must never reach
-/// graph.json.
+/// graph.json. #330: also `pw` as a word (`DB_PW`, `--pw`).
 static SENSITIVE_KEY_RE: LazyLock<Regexp> = LazyLock::new(|| {
     Regexp::must_compile(
-        r"(?i)(password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|client[-_]?secret|connection[-_]?string|sas[-_]?token|auth|bearer|passphrase)",
+        r"(?i)(password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|client[-_]?secret|connection[-_]?string|sas[-_]?token|auth|bearer|passphrase|(?:^|[^a-z])pw(?:[^a-z]|$))",
     )
 });
 
@@ -294,8 +294,21 @@ static URL_CRED_RE: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"://[^/@\s]*:[^@\s]+@"));
 
 /// Go `bareRefRe` (`terraform.go:205`): a plain reference (var.x, data.a.b.id), never a secret.
-static BARE_REF_RE: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"^[A-Za-z_][\w.\[\]*-]*$"));
+/// #330: an index may be a quoted key (`aws_security_group.auth["x"].id`).
+static BARE_REF_RE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(r#"^[A-Za-z_][\w.*-]*(?:\[(?:"[^"\\]*"|[\w*]*)\][\w.*-]*)*$"#)
+});
+
+/// #330: a string that reads as a secret: a secret name in it and not a plain reference or a
+/// command-line flag (`--pw` stays; the value after it is redacted).
+fn secret_like(t: &str) -> bool {
+    SENSITIVE_KEY_RE.match_string(t) && !BARE_REF_RE.match_string(t) && !is_flag(t)
+}
+
+/// #330: a command-line flag with no value of its own (`--pw`, `-p`).
+fn is_flag(t: &str) -> bool {
+    t.starts_with('-') && !t.contains(['=', ' ', '\t'])
+}
 
 /// Go `scriptKeys`: bootstrap-script attributes, dropped outright.
 const SCRIPT_KEYS: [&str; 5] = [
@@ -385,9 +398,7 @@ fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
     match cur.kind() {
         "string_lit" => {
             let t = string_lit_text(cur, src);
-            if URL_CRED_RE.match_string(&t)
-                || (SENSITIVE_KEY_RE.match_string(&t) && !BARE_REF_RE.match_string(&t))
-            {
+            if URL_CRED_RE.match_string(&t) || secret_like(&t) {
                 return REDACTED_VALUE.to_string();
             }
             sanitize_label(&t)
@@ -395,6 +406,8 @@ fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
         "object" => String::new(),
         "tuple" => {
             let mut items: Vec<String> = Vec::new();
+            // #330: the item after a flag that names a secret (`--pw`).
+            let mut after_flag = false;
             let mut i = 0;
             while i < cur.named_child_count() && items.len() < MAX_LIST_ITEMS {
                 let el = cur.named_child(i);
@@ -405,9 +418,11 @@ fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
                 };
                 let mut v = attr_value(Some(el), src);
                 if !v.is_empty() {
-                    if SENSITIVE_KEY_RE.match_string(&v) && !BARE_REF_RE.match_string(&v) {
+                    let flag = is_flag(&v) && SENSITIVE_KEY_RE.match_string(&v);
+                    if after_flag || secret_like(&v) {
                         v = REDACTED_VALUE.to_string();
                     }
+                    after_flag = flag;
                     items.push(v);
                 }
             }
@@ -416,7 +431,11 @@ fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
         _ => {
             let text = node_text(cur, src);
             let raw = trim_space(&text);
-            if !BARE_REF_RE.match_string(raw)
+            // #330: with no string literal in it, an expression holds only references, numbers
+            // and operators (`var.enable_auth ? 1 : 0`): no secret, whatever its names.
+            let literal = raw.contains('"') || raw.contains("<<");
+            if literal
+                && !BARE_REF_RE.match_string(raw)
                 && (SENSITIVE_KEY_RE.match_string(raw) || URL_CRED_RE.match_string(raw))
             {
                 return REDACTED_VALUE.to_string();
