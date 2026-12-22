@@ -295,7 +295,8 @@ impl Rb {
             .filter_map(|i| body.child(i))
             .filter(|c| {
                 c.kind() == "singleton_class"
-                    && c.child_by_field_name("value").is_some_and(|v| v.kind() == "self")
+                    && c.child_by_field_name("value")
+                        .is_some_and(|v| v.kind() == "self")
             })
             .filter_map(|c| c.child_by_field_name("body"));
         for b in std::iter::once(body).chain(sing) {
