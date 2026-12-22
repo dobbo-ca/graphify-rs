@@ -191,6 +191,7 @@ fn full() -> Result {
             },
         ],
         go_mods: BTreeMap::from([(s(1), s(2)), (s(3), s(4))]),
+        js_workspaces: vec![".\t\t\t".to_string()],
         default: s(13),
         default_members: Vec::new(),
         exports: vec![s(14), s(15)],

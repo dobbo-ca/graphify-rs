@@ -727,6 +727,9 @@ const PACKAGE_MANIFEST_FILES: &[&str] = &[
     // D-173: upstream's `apm.yml`, not in Go.
     "apm.yml",
     "apm.yaml",
+    // D-240: the JS workspaces, not in Go.
+    "package.json",
+    "pnpm-workspace.yaml",
 ];
 
 /// Upstream `_CREDENTIAL_STORE_DIRS`: any file under one is skipped.
@@ -1219,7 +1222,7 @@ pub fn collect_files(root: &Path) -> Result<Vec<String>, Error> {
 }
 
 /// Go `CollectManifests`: the package manifests (`pyproject.toml`, `Cargo.toml`, `go.mod`,
-/// `pom.xml`) under `root`, with the skip and ignore rules of `collect_files`.
+/// `pom.xml`, `package.json`, `pnpm-workspace.yaml`) under `root`, with the skip and ignore rules of `collect_files`.
 pub fn collect_manifests(root: &Path) -> Result<Vec<String>, Error> {
     let env = &Env::process().physical();
     let root = &walk_root(root, env);

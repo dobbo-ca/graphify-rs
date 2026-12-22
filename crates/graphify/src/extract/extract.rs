@@ -373,6 +373,8 @@ pub struct Result {
     pub md_refs: Vec<MdRef>,
     /// A go.mod's directory to its module path (manifest pass only).
     pub go_mods: BTreeMap<String, String>,
+    /// D-240: the JS workspaces (manifest pass only), the lines of `jsworkspace::members`.
+    pub js_workspaces: Vec<String>,
     /// Go `Default`: the local name a JS/TS file exports as its default.
     pub default: String,
     /// graphify-rs-0gc.41: the node ids of the methods of an anonymous `export default {..}`.
@@ -441,6 +443,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     import_aliases => "ImportAliases",
     md_refs => "MDRefs",
     go_mods => "GoMods",
+    js_workspaces => "JsWorkspaces" omitempty,
     default => "Default" omitempty,
     default_members => "DefaultMembers" omitempty,
     exports => "Exports" omitempty,

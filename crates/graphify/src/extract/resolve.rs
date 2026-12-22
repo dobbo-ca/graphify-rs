@@ -30,6 +30,7 @@ use super::java::{
 };
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
+use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::RbConsts;
@@ -45,6 +46,7 @@ pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    workspaces: Workspaces,
 }
 
 impl std::ops::Deref for Corpus {
@@ -204,7 +206,10 @@ pub fn resolve_parts(
     if let Some(fixed) = java_without_later(results, &jlater) {
         return resolve_parts(&fixed, files, workers);
     }
-    let corpus: Corpus = files.iter().cloned().collect();
+    let mut corpus: Corpus = files.iter().cloned().collect();
+    for line in results.iter().flat_map(|r| &r.js_workspaces) {
+        corpus.workspaces.add(line);
+    }
     let rs_crates = RsCrates::new(results, &corpus);
 
     let mut quals = def_qualifiers(results);
@@ -5459,28 +5464,37 @@ pub(crate) fn import_targets(
                 spec.push_str(".rb");
             }
             if let Some(base) = rel_base(&im.file, &spec) {
-                // TypeScript names the output file: `./x.js` is x.ts on disk.
-                if js_like(&im.file) && !corpus.contains(&base) {
-                    let tos: &[&str] = match path::ext(&base) {
-                        ".js" => &[".ts", ".tsx"],
-                        ".jsx" => &[".tsx"],
-                        _ => &[],
-                    };
-                    for to in tos {
-                        let t = format!("{}{to}", no_ext(&base));
-                        if corpus.contains(&t) {
-                            return vec![t];
-                        }
-                    }
-                }
-                let t = resolve_module_path(&base, corpus);
+                let t = resolve_js_path(&base, &im.file, corpus);
                 if !t.is_empty() {
                     return vec![t];
                 }
+            } else if js_like(&im.file) {
+                // D-240: a workspace package by name.
+                add(&mut out, corpus.workspaces.resolve(from, &spec, corpus));
             }
         }
     }
     out
+}
+
+/// [`resolve_module_path`] for an import of `from`: in JS/TS, a missing `.js` or `.jsx` file
+/// first names its TypeScript source.
+pub(super) fn resolve_js_path(base: &str, from: &str, corpus: &Corpus) -> String {
+    // TypeScript names the output file: `./x.js` is x.ts on disk.
+    if js_like(from) && !corpus.contains(base) {
+        let tos: &[&str] = match path::ext(base) {
+            ".js" => &[".ts", ".tsx"],
+            ".jsx" => &[".tsx"],
+            _ => &[],
+        };
+        for to in tos {
+            let t = format!("{}{to}", no_ext(base));
+            if corpus.contains(&t) {
+                return t;
+            }
+        }
+    }
+    resolve_module_path(base, corpus)
 }
 
 /// D-238, upstream `_resolve_c_include_edges`: for a quoted or `<dir/x.h>` include of a C/C++

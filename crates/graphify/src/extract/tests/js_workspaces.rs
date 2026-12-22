@@ -1,0 +1,158 @@
+//! D-240 (#352): an import of a JS workspace package by its name resolves to the package's file.
+
+use std::collections::BTreeSet;
+
+use crate::detect::collect_manifests;
+use crate::extract::{file_from_bytes, introspect_manifests, resolve};
+use crate::testutil::TempDir;
+
+/// The `imports_from` and `calls` edges of the corpus `files`, as `file:label relation
+/// file:label` (a sourceless target has an empty file).
+fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
+    let dir = TempDir::new();
+    for (rel, src) in files {
+        dir.write(rel, src.as_bytes());
+    }
+    let manifests = collect_manifests(dir.path()).expect("manifests");
+    let sources: Vec<&(&str, &str)> = files.iter().filter(|(f, _)| f.ends_with(".ts")).collect();
+    let mut results: Vec<_> = sources
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    results.push(introspect_manifests(dir.path(), &manifests));
+    let names: Vec<String> = sources.iter().map(|(f, _)| (*f).to_string()).collect();
+    let ext = resolve(&results, &names, 1);
+    let at = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| format!("{}:{}", n.source_file, n.label))
+            .unwrap_or_default()
+    };
+    ext.edges
+        .iter()
+        .filter(|e| matches!(e.relation.as_str(), "imports_from" | "calls"))
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                at(&e.source),
+                e.relation.as_str(),
+                at(&e.target)
+            )
+        })
+        .collect()
+}
+
+fn assert_edges(files: &[(&str, &str)], want: &[&str]) {
+    let got = edges(files);
+    for w in want {
+        assert!(got.contains(*w), "missing {w:?}; got {got:#?}");
+    }
+}
+
+const HELLO: &str = "export function hello(){}";
+
+#[test]
+fn main_entry_binds_the_named_package_not_a_namesake() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*","apps/*"]}"#),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"@acme/lib","main":"src/entry.ts"}"#,
+            ),
+            ("packages/lib/src/entry.ts", HELLO),
+            (
+                "packages/other/package.json",
+                r#"{"name":"@acme/other","main":"src/entry.ts"}"#,
+            ),
+            ("packages/other/src/entry.ts", HELLO),
+            (
+                "apps/web/main.ts",
+                "import { hello } from \"@acme/lib\"; export function run(){ return hello(); }",
+            ),
+        ],
+        &[
+            "apps/web/main.ts:main.ts imports_from packages/lib/src/entry.ts:entry.ts",
+            "apps/web/main.ts:run() calls packages/lib/src/entry.ts:hello()",
+        ],
+    );
+}
+
+#[test]
+fn exports_conditions_wildcard_and_source_twins() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":{"packages":["libs/**"]}}"#),
+            (
+                "libs/deep/a/package.json",
+                r#"{"name":"a","exports":{
+                    ".":{"types":"./dist/index.d.ts","import":"./dist/index.js"},
+                    "./feature":{"import":"./dist/feature.js"},
+                    "./*":"./src/general/*.ts",
+                    "./ui/*":{"default":"./src/widgets/*.ts"},
+                    "./evil":"../../../main.ts"}}"#,
+            ),
+            ("libs/deep/a/src/index.ts", HELLO),
+            ("libs/deep/a/src/feature.ts", HELLO),
+            ("libs/deep/a/src/widgets/button.ts", HELLO),
+            ("libs/deep/a/src/general/misc.ts", HELLO),
+            (
+                "main.ts",
+                "import \"a\";\nimport \"a/feature\";\nimport \"a/ui/button\";\n\
+                 import \"a/misc\";\nimport \"a/evil\";\nimport \"a/src/feature.js\";",
+            ),
+        ],
+        &[
+            "main.ts:main.ts imports_from libs/deep/a/src/index.ts:index.ts",
+            "main.ts:main.ts imports_from libs/deep/a/src/feature.ts:feature.ts",
+            "main.ts:main.ts imports_from libs/deep/a/src/widgets/button.ts:button.ts",
+            "main.ts:main.ts imports_from libs/deep/a/src/general/misc.ts:misc.ts",
+            // The escaping target is dropped and no file stands at `a/evil`: still external.
+            "main.ts:main.ts imports_from :ref_a",
+        ],
+    );
+}
+
+#[test]
+fn pnpm_workspace_wins_over_package_json() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["nothing/*"]}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packages:\n  - 'packages/*' # all\n  - '!**/test/**'\n",
+            ),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"lib","module":"esm.ts"}"#,
+            ),
+            ("packages/lib/esm.ts", HELLO),
+            ("packages/app/main.ts", "import { hello } from \"lib\";"),
+        ],
+        &["packages/app/main.ts:main.ts imports_from packages/lib/esm.ts:esm.ts"],
+    );
+}
+
+#[test]
+fn only_members_of_the_nearest_workspace_resolve() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"lib"}"#),
+            ("packages/lib/index.ts", HELLO),
+            // Not matched by a workspace glob.
+            ("examples/x/package.json", r#"{"name":"x"}"#),
+            ("examples/x/index.ts", HELLO),
+            // A workspace of its own, without `lib`.
+            ("sub/package.json", r#"{"workspaces":[]}"#),
+            ("sub/main.ts", "import \"lib\";"),
+            ("main.ts", "import \"x\";\nimport \"lib\";"),
+        ],
+        &[
+            "main.ts:main.ts imports_from packages/lib/index.ts:index.ts",
+            "main.ts:main.ts imports_from :ref_x",
+            "sub/main.ts:main.ts imports_from :ref_lib",
+        ],
+    );
+}
