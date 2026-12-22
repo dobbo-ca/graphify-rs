@@ -242,3 +242,100 @@ fn test_watch_tick_idle_after_redirect() {
         r.stdout
     );
 }
+
+// D-243 (#331): with a shared GRAPHIFY_OUT, a scan root that is not the graph's tree deletes
+// nothing, whatever `.graphify_root` says.
+#[test]
+fn test_update_wrong_root_keeps_graph() {
+    for marker in ["keep", ".", "link", "none", "/nonexistent", "sub", "grown"] {
+        let base = TempDir::new();
+        let (repo, out) = (base.join("repo"), base.join("out"));
+        let sub = repo.join("sub");
+        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        ok_in(&repo, &["build", "."], &env);
+        let root = out.join(".graphify_root");
+        match marker {
+            "keep" => {}
+            "link" => {
+                std::os::unix::fs::symlink(&repo, base.join("link")).expect("symlink");
+                write(&root, s(&base.join("link")));
+            }
+            "none" => std::fs::remove_file(&root).expect("rm marker"),
+            "sub" => write(&root, s(&sub)),
+            // the partial scan is bigger than the old graph
+            "grown" => {
+                write(&root, ".");
+                let many: String = (0..20).map(|i| format!("func F{i}() {{}}\n")).collect();
+                base.write("repo/sub/c.go", &format!("package b\n\n{many}"));
+            }
+            m => write(&root, m),
+        }
+        // The marker may redirect to the repo or not; only the "keep" one can.
+        let before = read(&out.join("graph.json"));
+        let r = ok_in(&repo, &["update", "sub"], &env);
+        let after = read(&out.join("graph.json"));
+        assert!(
+            after.contains("\"Alpha()\""),
+            "marker={marker}: Alpha deleted: {}",
+            r.stderr
+        );
+        if marker != "keep" {
+            assert_eq!(before, after, "marker={marker}");
+            assert!(
+                r.stderr.contains("--force"),
+                "marker={marker}: {}",
+                r.stderr
+            );
+        }
+    }
+}
+
+// D-243: `update` with no path falls back to the parent of the output dir when the marker is
+// unusable; a tree that holds none of the graph's files deletes none of them.
+#[test]
+fn test_update_bad_marker_unrelated_fallback_keeps_graph() {
+    let base = TempDir::new();
+    let (repo, out) = (base.join("repo"), base.join("shared/out"));
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    base.write("repo/b.go", "package a\n\nfunc Beta() {}\n");
+    base.write("shared/u.go", "package u\n\nfunc Foreign() {}\n");
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    write(&out.join(".graphify_root"), "/nonexistent");
+    ok_in(&repo, &["update"], &env);
+    let g = read(&out.join("graph.json"));
+    assert!(g.contains("\"Alpha()\"") && g.contains("\"Beta()\""), "{g}");
+}
+
+// D-243: a real deletion is applied, also where a directory above holds a file of that name.
+#[test]
+fn test_update_real_deletion_applies() {
+    for (scan, marker) in [
+        ("repo", "."),
+        ("repo", "/nonexistent"),
+        ("repo/sub", "keep"),
+    ] {
+        let base = TempDir::new();
+        let out = base.join("out");
+        let dir = base.join(scan);
+        base.write("a.go", "package a\n\nfunc Outer() {}\n");
+        base.write("repo/a.go", "package a\n\nfunc Outer() {}\n");
+        base.write(&format!("{scan}/a.go"), "package a\n\nfunc Gone() {}\n");
+        base.write(&format!("{scan}/k.go"), "package a\n\nfunc Kept() {}\n");
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        ok_in(&dir, &["build", "."], &env);
+        if marker != "keep" {
+            write(&out.join(".graphify_root"), marker);
+        }
+        std::fs::remove_file(dir.join("a.go")).expect("rm a.go");
+        let r = ok_in(&dir, &["update", s(&dir)], &env);
+        let g = read(&out.join("graph.json"));
+        assert!(
+            !g.contains("\"Gone()\"") && g.contains("\"Kept()\""),
+            "{scan} marker={marker}: {}\n{g}",
+            r.stderr
+        );
+    }
+}

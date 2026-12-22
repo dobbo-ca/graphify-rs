@@ -651,6 +651,42 @@ impl ShrinkGuard {
         }
         Ok(())
     }
+
+    /// D-243: refuses when `root` is not the tree the old graph was built from, however the
+    /// node counts compare. A lost node is no deletion when its file is not under `root` but is
+    /// under a directory around `root` or the cwd, and the old graph either names files of
+    /// `root` by their path from that directory or has no file under `root` at all.
+    pub fn check_root(&self, g: &Graph, root: &str) -> Result<(), Error> {
+        let (Ok(root), Ok(cwd)) = (fs::canonicalize(root), std::env::current_dir()) else {
+            return Ok(());
+        };
+        let here = |n: &OldNode| !n.source_file.is_empty() && root.join(&n.source_file).is_file();
+        let anchored = self.nodes.iter().any(here);
+        let lost: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.source_file.is_empty() && g.node(&n.id).is_none() && !here(n))
+            .map(|n| n.source_file.as_str())
+            .collect();
+        for file in lost {
+            let wider = root.ancestors().chain(cwd.ancestors()).find(|dir| {
+                dir.join(file).is_file()
+                    && (!anchored
+                        || root.strip_prefix(dir).is_ok_and(|p| {
+                            let p = format!("{}/", p.display());
+                            self.nodes.iter().any(|n| n.source_file.starts_with(&p))
+                        }))
+            });
+            if let Some(dir) = wider {
+                return Err(Error::GraphShrink(format!(
+                    "{ERR_GRAPH_SHRINK}: {} is not the tree the graph was built from: a lost node belongs to {file}, which is a file under {}; update that directory, or pass --force to override",
+                    root.display(),
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Go `ReadShrinkGuard` (`export.go:355`). Go reads on a goroutine while the caller builds the
