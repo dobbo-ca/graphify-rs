@@ -347,3 +347,21 @@ fn test_extract_python_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+/// #343: a def or class under a module-level if, try, for or with gets a node the file contains,
+/// as upstream 0.9.126.
+#[test]
+fn test_python_defs_under_module_level_blocks() {
+    crate::extract::kinds::register_kinds();
+    let edges = crate::extract::tests::util::extract_all(&[(
+        "a.py",
+        "import os\nif os.name:\n    def f():\n        pass\ntry:\n    class C:\n        pass\nexcept Exception:\n    pass\nfor i in []:\n    def g():\n        pass\nwith open('x') as fh:\n    def h():\n        pass\n",
+    )]);
+    let mut got: Vec<&str> = edges
+        .iter()
+        .filter(|(s, r, _)| s == "a.py" && r == "contains")
+        .map(|(_, _, t)| t.as_str())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["C", "f()", "g()", "h()"], "{edges:?}");
+}

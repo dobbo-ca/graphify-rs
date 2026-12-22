@@ -388,3 +388,21 @@ fn type_parameter_and_generic_field_types() {
         "{edges:?}"
     );
 }
+
+/// #344: a method with its own type parameters (Go 1.27) does not stop extraction of the rest of
+/// the file. Like upstream 0.9.126, the method itself gets no node.
+#[test]
+fn generic_method_keeps_the_rest_of_the_file() {
+    kinds::register_kinds();
+    let edges = extract_all(&[(
+        "p/a.go",
+        "package p\n\ntype S struct{}\n\nfunc (s *S) Get[T any](x T) T { return x }\n\ntype After struct{}\n\nfunc Later() {}\n",
+    )]);
+    let mut got: Vec<&str> = edges
+        .iter()
+        .filter(|(s, r, _)| s == "a.go" && r == "contains")
+        .map(|(_, _, t)| t.as_str())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["After", "Later()", "S"], "{edges:?}");
+}
