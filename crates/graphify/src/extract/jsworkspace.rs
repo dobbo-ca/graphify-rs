@@ -233,28 +233,10 @@ impl Workspaces {
     /// Source wins over build output and over a `.d.ts` the entry did not name.
     /// "" too when the nearest tsconfig/jsconfig of `from` has a `paths` pattern for `spec`.
     pub(super) fn resolve(&self, from: &str, spec: &str, corpus: &Corpus) -> String {
-        let mut at = path::dir(from);
-        let pkgs = loop {
-            if let Some(pkgs) = self.roots.get(&at) {
-                break pkgs;
-            }
-            if at == "." || at == "/" {
-                return String::new();
-            }
-            at = path::dir(&at);
-        };
         if self.aliased(from, spec, true) {
             return String::new();
         }
-        let Some((dir, manifest, sub)) = pkgs.iter().find_map(|(name, (dir, manifest))| {
-            let rest = spec.strip_prefix(name.as_str())?;
-            let sub = if rest.is_empty() {
-                rest
-            } else {
-                rest.strip_prefix('/')?
-            };
-            Some((dir, manifest, sub))
-        }) else {
+        let Some((dir, manifest, sub)) = self.member(from, spec) else {
             return String::new();
         };
         let (mut build, mut decl) = (String::new(), String::new());
@@ -276,6 +258,34 @@ impl Workspaces {
             }
         }
         if build.is_empty() { decl } else { build }
+    }
+
+    /// The member of the nearest workspace above `from` that `spec` names: its directory, its
+    /// package.json and the subpath.
+    pub(super) fn member<'a, 's>(
+        &'a self,
+        from: &str,
+        spec: &'s str,
+    ) -> Option<(&'a String, &'a Value, &'s str)> {
+        let mut at = path::dir(from);
+        let pkgs = loop {
+            if let Some(pkgs) = self.roots.get(&at) {
+                break pkgs;
+            }
+            if at == "." || at == "/" {
+                return None;
+            }
+            at = path::dir(&at);
+        };
+        pkgs.iter().find_map(|(name, (dir, manifest))| {
+            let rest = spec.strip_prefix(name.as_str())?;
+            let sub = if rest.is_empty() {
+                rest
+            } else {
+                rest.strip_prefix('/')?
+            };
+            Some((dir, manifest, sub))
+        })
     }
 
     /// Whether a `paths` pattern of the nearest config of `from` matches `spec`; a bare `*`

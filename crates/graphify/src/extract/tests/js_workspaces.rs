@@ -277,11 +277,20 @@ fn a_name_from_outside_or_a_parameter_gets_no_imported_file_tie_break() {
             "import { helper } from '@w/lib';\n\
              export function bare(cb: (expect: string) => void, x = expect){ expect() }",
         ),
+        // A member's specifier that names no file still comes from the corpus.
+        (
+            "packages/app/sub.ts",
+            "import { helper } from '../lib/index';\nimport { expect } from '@w/lib/internal';\n\
+             export function s(){ expect() }",
+        ),
     ]);
     let calls: Vec<&String> = got.iter().filter(|e| e.contains(" calls ")).collect();
     assert_eq!(
         calls,
-        ["packages/app/bare.ts:bare() calls packages/lib/index.ts:expect()"],
+        [
+            "packages/app/bare.ts:bare() calls packages/lib/index.ts:expect()",
+            "packages/app/sub.ts:s() calls packages/lib/index.ts:expect()",
+        ],
         "{got:#?}"
     );
 }

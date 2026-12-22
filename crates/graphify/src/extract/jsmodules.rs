@@ -240,7 +240,8 @@ impl<'a> JsMods<'a> {
     }
 
     /// D-240: the local names `r` imports from a specifier with no corpus file. Not from a `#`
-    /// subpath import or a `paths` alias: those name a file that is not looked for (#392).
+    /// subpath import, a `paths` alias or a workspace member: those name a file of the corpus
+    /// that was not found.
     pub(crate) fn outside(&self, r: &Result) -> HashSet<String> {
         r.imps
             .iter()
@@ -249,6 +250,7 @@ impl<'a> JsMods<'a> {
                     && !im.type_only
                     && !im.spec.starts_with('#')
                     && !self.corpus.workspaces.aliased(&r.file, &im.spec, false)
+                    && self.corpus.workspaces.member(&r.file, &im.spec).is_none()
                     && self.targets(im).is_empty()
             })
             .flat_map(|im| &im.names)
