@@ -1848,8 +1848,30 @@ fn py_type_checking(n: Node<'_>, src: &[u8]) -> bool {
     cond.is_some_and(|c| c.kind() == "identifier" && node_text(c, src) == "TYPE_CHECKING")
 }
 
+/// Whether the `if` n tests a name that every module-level assignment sets to `False` or `0`.
+fn py_off_flag(n: Node<'_>, src: &[u8]) -> bool {
+    let Some(c) = n.child_by_field_name("condition") else {
+        return false;
+    };
+    if c.kind() != "identifier" {
+        return false;
+    }
+    let mut root = n;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let flag = node_text(c, src);
+    let mut off = (0..root.named_child_count())
+        .filter_map(|i| root.named_child(i)?.named_child(0))
+        .filter(|a| a.kind() == "assignment" && field_text(*a, "left", src) == flag)
+        .map(|a| matches!(field_text(a, "right", src).as_str(), "False" | "0"))
+        .peekable();
+    off.peek().is_some() && off.all(|v| v)
+}
+
 /// D-235: for the def `m` under a block of a class body: the first def `name` that the body itself
-/// holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of the body.
+/// holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of the body,
+/// or under an `if` of a name that the module sets to `False`.
 fn py_conditional<'t>(m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>, bool) {
     let (mut at, mut stub) = (m, false);
     while let Some(p) = at.parent() {
@@ -1863,7 +1885,7 @@ fn py_conditional<'t>(m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>,
         stub |= matches!(p.kind(), "if_statement" | "elif_clause")
             && p.child_by_field_name("consequence")
                 .is_some_and(|c| c.start_byte() == at.start_byte())
-            && py_type_checking(p, src);
+            && (py_type_checking(p, src) || py_off_flag(p, src));
         at = p;
     }
     (None, stub)

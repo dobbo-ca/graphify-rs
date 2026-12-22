@@ -2891,7 +2891,8 @@ impl Binder<'_, '_> {
                     {
                         let free = |id: &str| text(owner, id).is_empty();
                         // Dropping methods must not make a name unique that they made ambiguous
-                        // for an ordinary caller, which binds only its own file's function then.
+                        // for an ordinary caller. This is stricter than `disambiguate`, which can
+                        // still give an ordinary caller the function of an imported file.
                         if !here.iter().any(|id| free(id)) && !all.iter().all(|id| free(id)) {
                             here = Cow::Borrowed(&[]);
                             all = Cow::Borrowed(&[]);

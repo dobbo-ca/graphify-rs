@@ -2590,3 +2590,29 @@ class P:
         g.edges
     );
 }
+
+// h1: matplotlib `Bbox.invalidate` under `if DEBUG:` with `DEBUG = False`.
+#[test]
+fn test_def_under_a_false_flag_never_beats_an_inherited_method() {
+    let g = graph(&[(
+        "a.py",
+        "DEBUG = False
+ON = False
+ON = True
+class Node:
+    def invalidate(self): pass
+    def show(self): pass
+class Bbox(Node):
+    if DEBUG:
+        def invalidate(self): pass
+    if ON:
+        def show(self): pass
+    def set(self): self.invalidate()
+    def put(self): self.show()
+",
+    )]);
+    g.has(&[
+        "a_py_bbox_set calls a_py_node_invalidate",
+        "a_py_bbox_put calls a_py_bbox_show",
+    ]);
+}
