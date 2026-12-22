@@ -193,7 +193,10 @@ impl<'a> JsMods<'a> {
         if !own.is_empty() && !ids.is_empty() {
             return ids[0].clone();
         }
-        for re in self.reex.get(file).map_or(&[][..], Vec::as_slice) {
+        // D-240: a named re-export wins over `export *`, in whatever order they are written.
+        let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
+        let named = reex.iter().filter(|re| !re.as_.is_empty());
+        for re in named.chain(reex.iter().filter(|re| re.as_.is_empty())) {
             let from = if re.as_.is_empty() && name != "default" {
                 name
             } else if re.as_ != name {
@@ -339,14 +342,15 @@ impl<'a> JsMods<'a> {
     }
 
     /// Go `aliases`: maps (file, local name) to the definition of every name a file imports: a
-    /// barrel can export it under a name no definition has.
+    /// barrel can export it under a name no definition has. D-240: not an `import type`, which
+    /// binds no value a call can name.
     pub(crate) fn aliases(&mut self) -> HashMap<[String; 2], String> {
         let mut out = HashMap::new();
         let results = self.results;
         for r in results {
             if js_like(&r.file) {
                 self.each(r, &mut |im, local, id, _| {
-                    if !im.export && !id.is_empty() {
+                    if !im.export && !im.type_only && !id.is_empty() {
                         out.insert([r.file.clone(), local.to_string()], id.to_string());
                     }
                 });

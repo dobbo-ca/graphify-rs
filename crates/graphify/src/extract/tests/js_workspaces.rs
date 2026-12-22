@@ -6,7 +6,7 @@ use crate::detect::collect_manifests;
 use crate::extract::{file_from_bytes, introspect_manifests, resolve};
 use crate::testutil::TempDir;
 
-/// The `imports_from` and `calls` edges of the corpus `files`, as `file:label relation
+/// The `imports`, `imports_from` and `calls` edges of the corpus `files`, as `file:label relation
 /// file:label` (a sourceless target has an empty file).
 fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
     let dir = TempDir::new();
@@ -14,7 +14,10 @@ fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
         dir.write(rel, src.as_bytes());
     }
     let manifests = collect_manifests(dir.path()).expect("manifests");
-    let sources: Vec<&(&str, &str)> = files.iter().filter(|(f, _)| f.ends_with(".ts")).collect();
+    let sources: Vec<&(&str, &str)> = files
+        .iter()
+        .filter(|(f, _)| f.ends_with(".ts") || f.ends_with(".tsx"))
+        .collect();
     let mut results: Vec<_> = sources
         .iter()
         .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
@@ -31,7 +34,7 @@ fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
     };
     ext.edges
         .iter()
-        .filter(|e| matches!(e.relation.as_str(), "imports_from" | "calls"))
+        .filter(|e| matches!(e.relation.as_str(), "imports" | "imports_from" | "calls"))
         .map(|e| {
             format!(
                 "{} {} {}",
@@ -154,5 +157,47 @@ fn only_members_of_the_nearest_workspace_resolve() {
             "main.ts:main.ts imports_from :ref_x",
             "sub/main.ts:main.ts imports_from :ref_lib",
         ],
+    );
+}
+
+#[test]
+fn explicit_re_export_wins_over_an_earlier_star() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/core/package.json", r#"{"name":"@q/core"}"#),
+            ("packages/core/index.ts", "export class Client {}"),
+            (
+                "packages/solid/index.ts",
+                "export * from '@q/core';\nexport { Client } from './client';",
+            ),
+            ("packages/solid/client.ts", "export class Client {}"),
+            (
+                "packages/solid/use.ts",
+                "import { Client } from './index';\nexport function t(){ new Client(); }",
+            ),
+        ],
+        &[
+            "packages/solid/use.ts:use.ts imports packages/solid/client.ts:Client",
+            "packages/solid/use.ts:t() calls packages/solid/client.ts:Client",
+        ],
+    );
+}
+
+#[test]
+fn a_type_only_import_is_no_call_target() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/core/package.json", r#"{"name":"@q/core"}"#),
+            ("packages/core/index.ts", "export class Query {}"),
+            ("packages/react/index.ts", "export * from '@q/core';"),
+            (
+                "packages/react/use.tsx",
+                "import type { Query } from './index';\n\
+                 it('x', () => {\n  function Query(){ return null }\n  function Page(){ return <Query />; }\n});",
+            ),
+        ],
+        &["packages/react/use.tsx:Page() calls packages/react/use.tsx:Query()"],
     );
 }
