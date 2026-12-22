@@ -1208,7 +1208,13 @@ pub fn resolve_parts(
         .filter(|d| node(&d.id) == Some(false))
         .map(|d| d.id.clone())
         .collect();
+    // Built from every file: a run holds only some, and the file of a property can be in another.
+    let py_props: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| r.py_props.iter().map(String::as_str))
+        .collect();
     let binder = Binder {
+        py_props: &py_props,
         abs_go: &abs_go,
         go_fields: &go_fields,
         ts_fields: &ts_fields,
@@ -2344,6 +2350,8 @@ struct Binder<'a, 'j> {
     rs_trait_method: &'a HashSet<String>,
     rs_crates: &'a RsCrates,
     jm: &'a Mutex<JsMods<'j>>,
+    /// The ids of every Python `@property` of the corpus.
+    py_props: &'a HashSet<&'a str>,
 }
 
 impl Binder<'_, '_> {
@@ -2370,10 +2378,6 @@ impl Binder<'_, '_> {
         let mut bare_rs: HashMap<String, Vec<String>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<String>>> = HashMap::new();
         let mut csm = CsMemo::default();
-        let py_props: HashSet<&str> = results
-            .iter()
-            .flat_map(|r| r.py_props.iter().map(String::as_str))
-            .collect();
         for r in results {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
@@ -3285,7 +3289,7 @@ impl Binder<'_, '_> {
                 }
                 if tgt.is_empty()
                     || tgt == c.caller_id
-                    || (prop && !py_props.contains(tgt.as_str()))
+                    || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
                 {
