@@ -8,8 +8,6 @@
 //! Not ported:
 //! - member_calls: the five preprocessor tests (`test_preprocessor_*`): Go has no directive blanking.
 //! - member_chain_calls: the two constructor tests: Go makes no node for a constructor.
-//! - var_call_return_type: the four tests that expect `var x = R.M<A>()` typed from M's return type
-//!   (Go leaves it untyped, byx.46).
 //! - generic_callsites: the two tests that expect a bare `Get<int>()` call edge (Go records only the
 //!   type arguments of an unqualified generic call).
 //! - call_site_generic_args: the exactly-once count of `IZeta` (Go's resolve keeps both edges and
@@ -987,10 +985,7 @@ fn test_untyped_chain_never_binds_to_a_same_file_method() {
 }
 
 // ---- test_csharp_var_call_return_type.py ----
-// The four tests that expect `var x = ServiceFactory.M<A>()` to type x from M's return type
-// (generic_factory_same_file, generic_factory_cross_file, non_generic_return_type,
-// generic_list_return_type) are not ported: Go leaves such a `var` untyped. The negative ones
-// below hold in Go because the `var` is never typed.
+// D-232: `var x = R.M<A>()` is typed from M's declared return type, as upstream (#364).
 
 pub(super) const LIB: &str = "namespace Demo\n{\n\
     public interface IReport { string Build(string name); }\n\
@@ -1023,14 +1018,40 @@ fn consumer(body: &str) -> Calls {
 const RUN: &str = "Consumer.Run()[Consumer.cs]";
 const SPIN: &str = "Widget.Spin()[Lib.cs]";
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3
+#[test]
+fn test_generic_factory_same_file() {
+    let src = format!(
+        "{LIB}namespace Demo\n{{\n    public class Consumer {{ public void Run(object scope) {{ var report = ServiceFactory.Get<IReport>(scope); report.Build(\"daily\"); }} }}\n}}\n"
+    );
+    let c = calls(&run(&[("Lib.cs", &src)]));
+    assert_call(&c, "Consumer.Run()[Lib.cs]", "IReport.Build()[Lib.cs]");
+    refute_call(&c, "Consumer.Run()[Lib.cs]", "Report.Build()[Lib.cs]");
+}
+
+#[test]
+fn test_generic_factory_cross_file() {
+    let c = consumer("var report = ServiceFactory.Get<IReport>(scope); report.Build(\"daily\");");
+    assert_call(&c, RUN, "IReport.Build()[Lib.cs]");
+}
+
+#[test]
+fn test_non_generic_return_type() {
+    let c = consumer("var w = ServiceFactory.Make(); w.Spin();");
+    assert_call(&c, RUN, SPIN);
+}
+
+#[test]
+fn test_generic_list_return_type() {
+    let c = consumer("var items = ServiceFactory.CreateList<Item>(); items.Add(null);");
+    assert_call(&c, RUN, "List.Add()[Lib.cs]");
+}
+
 #[test]
 fn test_ambiguous_overload_no_edge() {
     let c = consumer("var w = ServiceFactory.Pick(1); w.Spin();");
     refute_call(&c, RUN, SPIN);
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_missing_declaration_no_edge() {
     let c = consumer(
@@ -1039,14 +1060,12 @@ fn test_missing_declaration_no_edge() {
     refute_call(&c, RUN, SPIN);
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_inferred_generic_no_edge() {
     let c = consumer("var w = ServiceFactory.Infer(new Widget()); w.Spin();");
     refute_call(&c, RUN, SPIN);
 }
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3
 #[test]
 fn test_class_type_parameter_return_no_edge() {
     let c = consumer("var box = new Box<Widget>(); var w = box.Value(); w.Spin();");

@@ -582,7 +582,8 @@ namespace Three {
             "Crowd.Sibling()[Crowd.cs] -> Agent[Model.cs] INFERRED 0.85",
             "Crowd.Sibling()[Crowd.cs] -> Decoy.Step()[Model.cs] INFERRED 0.85",
             "Crowd.Sibling()[Crowd.cs] -> Decoy[Model.cs] INFERRED 0.85",
-            // No type for var u = Make() (byx.46).
+            // D-232: var u = Make() is typed by Make's return type.
+            "Crowd.Untyped()[Crowd.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
             "Crowd.Untyped()[Crowd.cs] -> Crowd.Make()[Crowd.cs] INFERRED 0.85",
         ],

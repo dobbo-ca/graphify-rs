@@ -625,6 +625,11 @@ impl Ex<'_> {
             );
             self.decls[di].methods.push(mname.clone());
             self.cs_shape_code(di, '#', &mid, m.child_by_field_name("parameters"));
+            let ret = cs_return_info(m, &tps, src);
+            self.b
+                .res
+                .cs_nested
+                .push(format!("R {type_id} {mname} {ret}"));
             let mtps = cs_type_params(m, &tps, src);
             // D-102: `static R M(this X x, ...)` extends X; the `@id/X` code tells the resolver.
             if let Some(x) = cs_this_type(m, &mtps, src) {
@@ -916,6 +921,11 @@ impl Ex<'_> {
                     .res
                     .cs_nested
                     .push(format!("M {type_id} {mname} {mid}"));
+                let ret = cs_return_info(m, &tps, src);
+                self.b
+                    .res
+                    .cs_nested
+                    .push(format!("R {type_id} {mname} {ret}"));
             }
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
@@ -1173,7 +1183,7 @@ fn cs_recv(
                 }
                 "identifier" => {
                     let t = type_at(&node_text(inner, src), at);
-                    if !t.is_empty() {
+                    if !t.is_empty() && !t.starts_with('%') {
                         return format!("?{t} {}", node_text(f, src));
                     }
                 }
@@ -1244,6 +1254,9 @@ fn cs_named(name: &str, at: u32, type_at: &mut dyn FnMut(&str, u32) -> String) -
         return String::new();
     }
     let u = type_at(name, at);
+    if u.starts_with('%') {
+        return format!("?{u}");
+    }
     if !first_is_upper(name) {
         if u.is_empty() {
             return String::new();
@@ -1416,7 +1429,6 @@ fn cs_scope_of<'f>(
                             continue;
                         }
                         let mut typ = declared.clone();
-                        // ponytail: var v = M() untyped (byx.46)
                         for g in kids(d) {
                             if !typ.is_empty() {
                                 break;
@@ -1424,6 +1436,8 @@ fn cs_scope_of<'f>(
                             if g.kind() == "object_creation_expression" {
                                 typ = cs_local_type(g.child_by_field_name("type"), src);
                             } else if g.kind() == "invocation_expression" {
+                                // #364: typed by the return type of the method it calls.
+                                typ = cs_deferred_call(g, src);
                                 break;
                             } else if let Some(segs) = cs_path(g, src).filter(|v| v.len() > 1) {
                                 // D-142: `var m = T.P;` is typed by the path, once its head is
@@ -1514,6 +1528,35 @@ fn cs_scope_of<'f>(
     }
     for bs in s.binds.values_mut() {
         bs.sort_by_key(|d| d.lo);
+    }
+    // #364: `var v = x.M()` reads `x` as its type here: a typed value by its type, an untyped
+    // Pascal-case name as a type, else nothing (upstream `receiver_call`).
+    let mut calls: Vec<(String, usize, String)> = Vec::new();
+    for (k, bs) in &s.binds {
+        for (i, d) in bs.iter().enumerate() {
+            let Some((recv, rest)) = d.typ.strip_prefix('%').and_then(|c| c.split_once('|')) else {
+                continue;
+            };
+            if recv.is_empty() || recv == "this" {
+                continue;
+            }
+            let t = s.type_at(recv, d.lo);
+            let t = match t.strip_prefix("@^") {
+                Some(p) => p.split_once('|').map_or("", |x| x.1).to_string(),
+                None => t,
+            };
+            let typ = if !t.is_empty() && !t.starts_with(['@', '%']) && !t.contains(' ') {
+                format!("%{t}|{rest}")
+            } else if t.is_empty() && first_is_upper(recv) {
+                continue;
+            } else {
+                String::new()
+            };
+            calls.push((k.clone(), i, typ));
+        }
+    }
+    for (k, i, t) in calls {
+        s.binds.get_mut(&k).unwrap()[i].typ = t;
     }
     // D-142: `var a = x.P;` with `x` a typed value is read as `x`'s type and its member `P`.
     let mut typed: Vec<(String, usize, String)> = Vec::new();
@@ -1619,6 +1662,79 @@ fn cs_type_name(n: Option<Node<'_>>, src: &[u8]) -> (String, bool, String, bool)
         }
     }
     (String::new(), false, String::new(), false)
+}
+
+/// A type as a receiver names it: `N.T` when written qualified, else `T`.
+fn cs_type_text(n: Option<Node<'_>>, src: &[u8]) -> String {
+    let (tail, q, prefix) = cs_read_type_name(n, src);
+    if q && !prefix.is_empty() {
+        format!("{prefix}.{tail}")
+    } else {
+        tail
+    }
+}
+
+/// #364: `count ret` of a method, for `var v = M()`: the number of its own type parameters, and
+/// its return type as a receiver names it, `#i` for its i-th type parameter, "" when it names no
+/// class (a type parameter of the enclosing types). Upstream `_csharp_return_info`.
+fn cs_return_info(m: Node<'_>, class_tps: &HashSet<String>, src: &[u8]) -> String {
+    let tps: Vec<String> = kids(m)
+        .filter(|l| l.kind() == "type_parameter_list")
+        .flat_map(named)
+        .filter_map(|p| named(p).find(|i| i.kind() == "identifier"))
+        .map(|i| node_text(i, src).into_owned())
+        .collect();
+    let r = m.child_by_field_name("returns");
+    let mut ret = cs_type_text(r, src);
+    if let Some(i) = tps.iter().position(|t| *t == ret) {
+        ret = if r.is_some_and(|r| r.kind() == "identifier") {
+            format!("#{i}")
+        } else {
+            String::new()
+        };
+    } else if class_tps.contains(&ret) {
+        ret.clear();
+    }
+    format!("{} {ret}", tps.len())
+}
+
+/// #364: `%recv|M|A,B` for `var v = recv.M<A, B>(...)`, where `recv` is "", `this` or an
+/// identifier; "" for any other call. Upstream `_csharp_deferred_call`.
+fn cs_deferred_call(inv: Node<'_>, src: &[u8]) -> String {
+    let Some(mut f) = inv.child_by_field_name("function") else {
+        return String::new();
+    };
+    let mut recv = String::new();
+    if f.kind() == "member_access_expression" {
+        let (Some(inner), Some(name)) = (
+            f.child_by_field_name("expression"),
+            f.child_by_field_name("name"),
+        ) else {
+            return String::new();
+        };
+        match inner.kind() {
+            "this" | "this_expression" => recv = "this".to_string(),
+            "identifier" => recv = node_text(inner, src).into_owned(),
+            _ => return String::new(),
+        }
+        f = name;
+    }
+    let (name, args): (String, Vec<String>) = match f.kind() {
+        "identifier" => (node_text(f, src).into_owned(), Vec::new()),
+        "generic_name" => {
+            let Some(id) = kids(f).find(|c| c.kind() == "identifier") else {
+                return String::new();
+            };
+            let args = kids(f)
+                .filter(|c| c.kind() == "type_argument_list")
+                .flat_map(named)
+                .map(|a| cs_type_text(Some(a), src))
+                .collect();
+            (node_text(id, src).into_owned(), args)
+        }
+        _ => return String::new(),
+    };
+    format!("%{recv}|{name}|{}", args.join(","))
 }
 
 /// Go `csRecvType`: the type `t` names when a receiver of it can own a method: Pascal case.
