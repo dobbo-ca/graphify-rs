@@ -1,0 +1,425 @@
+//! `graphify claude install|uninstall` (#354, D-250): the cases of upstream
+//! `test_settings_merge.py`, `test_install_hook_identity.py` and `test_install_roundtrip.py` that
+//! apply. Every run has `HOME`, `CLAUDE_CONFIG_DIR` and the cwd inside a TempDir.
+
+mod common;
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use common::{Run, TempDir, graphify, write};
+
+const OURS: &str = r#"{"matcher":"Bash|Grep","hooks":[{"type":"command","command":"graphify hook-guard search","timeout":10}]}"#;
+
+/// A fixture: `home`, `home/.claude` (the config dir) and `proj`.
+struct Fx(TempDir);
+
+impl Fx {
+    fn new() -> Fx {
+        let t = TempDir::new();
+        std::fs::create_dir_all(t.join("home/.claude")).expect("home");
+        std::fs::create_dir_all(t.join("proj")).expect("proj");
+        Fx(t)
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.p("proj/.claude/settings.json")
+    }
+
+    fn run_at(&self, cwd: &str, config: &str, args: &[&str]) -> Run {
+        let out = graphify(args)
+            .current_dir(self.p(cwd))
+            .env("HOME", self.p("home"))
+            .env("CLAUDE_CONFIG_DIR", self.p(config))
+            .env_remove("GRAPHIFY_OUT")
+            .output()
+            .expect("run graphify");
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8(out.stdout).expect("stdout is UTF-8"),
+            stderr: String::from_utf8(out.stderr).expect("stderr is UTF-8"),
+        }
+    }
+
+    fn claude(&self, sub: &str) -> Run {
+        let r = self.run_at("proj", "home/.claude", &["claude", sub]);
+        assert_eq!(r.code, Some(0), "claude {sub}: {:?}", r.stderr);
+        r
+    }
+}
+
+/// The number of entries of a directory; their order does not matter.
+#[allow(clippy::disallowed_methods)]
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).expect("dir").count()
+}
+
+fn get(p: &Path) -> Option<Vec<u8>> {
+    std::fs::read(p).ok()
+}
+
+fn text(p: &Path) -> String {
+    common::read(p)
+}
+
+fn valid_json(p: &Path) -> bool {
+    let b = std::fs::read(p).expect("read settings");
+    gostd::json::valid(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b))
+}
+
+#[test]
+fn install_then_uninstall_returns_every_byte() {
+    let settings: &[Option<&str>] = &[
+        None,
+        Some("{}"),
+        Some("{}\n"),
+        Some("{\n}\n"),
+        Some("{\"hooks\":{}}"),
+        Some("{\"hooks\": {\n  }}\n"),
+        Some("{\"hooks\":{\"PreToolUse\":[]}}\n"),
+        Some("{\n  \"hooks\": {\n    \"PreToolUse\": [\n    ]\n  }\n}\n"),
+        Some("{\n    \"theme\": \"dark\",\n    \"model\": \"x\"\n}\n"),
+        Some("{\r\n  \"theme\": \"dark\",\r\n  \"hooks\": {\r\n    \"Stop\": []\r\n  }\r\n}\r\n"),
+        Some("\u{feff}{\n\t\"name\": \"café \\u00e9 — 日本\"\n}\n"),
+        Some("{\"big\": 12345678901234567890, \"z\": 1, \"a\": 2}"),
+        // A user hook in a group with our matcher.
+        Some(
+            "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash|Grep\",\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"echo mine\"}\n        ]\n      }\n    ]\n  }\n}\n",
+        ),
+        // A user hook naming graphify-out/ (upstream deletes it).
+        Some(
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"[ -f graphify-out/graph.json ] && echo my-own-hook"}]}]}}"#,
+        ),
+    ];
+    let md: &[Option<&str>] = &[
+        None,
+        Some("# Mine\n\n- a rule\n"),
+        Some("# Mine\n\n\n"),
+        Some("no newline at the end"),
+        Some("\u{feff}# café\r\n\r\ntext\r\n"),
+        Some("\u{feff}# x"),
+    ];
+    for (i, s) in settings.iter().enumerate() {
+        let m = md[i % md.len()];
+        let f = Fx::new();
+        if let Some(s) = s {
+            write(&f.settings(), s);
+        }
+        if let Some(m) = m {
+            write(&f.p("proj/CLAUDE.md"), m);
+        }
+        f.claude("install");
+        let installed = text(&f.settings());
+        assert!(valid_json(&f.settings()), "case {i}: {installed}");
+        assert_eq!(installed.matches("graphify hook-guard search").count(), 1);
+        let claude = text(&f.p("proj/CLAUDE.md"));
+        assert!(claude.contains("## graphify"), "case {i}: {claude:?}");
+
+        f.claude("install");
+        assert_eq!(text(&f.settings()), installed, "case {i}: second install");
+        assert_eq!(text(&f.p("proj/CLAUDE.md")), claude, "case {i}");
+
+        f.claude("uninstall");
+        assert_eq!(
+            get(&f.settings()),
+            s.map(|s| s.as_bytes().to_vec()),
+            "case {i}: settings.json; installed was {installed:?}"
+        );
+        assert_eq!(
+            get(&f.p("proj/CLAUDE.md")),
+            m.map(|m| m.as_bytes().to_vec()),
+            "case {i}: CLAUDE.md"
+        );
+        if s.is_none() {
+            assert!(!f.p("proj/.claude").exists(), "case {i}");
+        }
+    }
+    for m in md {
+        let f = Fx::new();
+        if let Some(m) = m {
+            write(&f.p("proj/CLAUDE.md"), m);
+        }
+        f.claude("install");
+        f.claude("uninstall");
+        assert_eq!(
+            get(&f.p("proj/CLAUDE.md")),
+            m.map(|m| m.as_bytes().to_vec()),
+            "{m:?}"
+        );
+    }
+}
+
+#[test]
+fn install_splices_and_keeps_every_other_byte() {
+    let f = Fx::new();
+    let before = "{\n    \"z\": 12345678901234567890,\n    \"hooks\": {\n        \"PreToolUse\": [\n            {\"matcher\": \"Edit\", \"hooks\": []}\n        ]\n    }\n}\n";
+    write(&f.settings(), before);
+    f.claude("install");
+    let at = before.find("\n            {").expect("group");
+    let want = format!("{}\n            {OURS},{}", &before[..at], &before[at..]);
+    assert_eq!(text(&f.settings()), want);
+}
+
+#[test]
+fn symlinked_files_stay_links_and_modes_stay() {
+    let f = Fx::new();
+    write(&f.p("dot/settings.json"), "{\n  \"a\": 1\n}\n");
+    write(&f.p("dot/CLAUDE.md"), "");
+    std::fs::set_permissions(f.p("dot/settings.json"), PermissionsExt::from_mode(0o600))
+        .expect("chmod");
+    std::fs::create_dir_all(f.p("proj/.claude")).expect("dir");
+    symlink(f.p("dot/settings.json"), f.settings()).expect("link");
+    symlink(f.p("dot/CLAUDE.md"), f.p("proj/CLAUDE.md")).expect("link");
+    for sub in ["install", "uninstall"] {
+        f.claude(sub);
+        for p in [f.settings(), f.p("proj/CLAUDE.md")] {
+            let m = std::fs::symlink_metadata(&p).expect("meta");
+            assert!(m.file_type().is_symlink(), "{sub}: {}", p.display());
+        }
+        let mode = std::fs::metadata(f.p("dot/settings.json"))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(text(&f.p("dot/settings.json")), "{\n  \"a\": 1\n}\n");
+    assert_eq!(text(&f.p("dot/CLAUDE.md")), "");
+}
+
+#[test]
+fn a_linked_instructions_file_is_emptied_not_left_dangling() {
+    let f = Fx::new();
+    write(&f.p("proj/AGENTS.md"), "");
+    symlink(f.p("proj/AGENTS.md"), f.p("proj/CLAUDE.md")).expect("link");
+    f.claude("install");
+    f.claude("uninstall");
+    assert_eq!(text(&f.p("proj/CLAUDE.md")), "");
+}
+
+#[test]
+fn uninstall_removes_only_our_entries() {
+    let f = Fx::new();
+    let keep = [
+        r#"{"type":"command","command":"[ -f graphify-out/graph.json ] && graphify hook-guard search"}"#,
+        r#"{"type":"command","command":"~/.claude/hooks/graphify-nudge.sh"}"#,
+        r#"{"type":"command","command":"my-graphify hook-guard search"}"#,
+        r#"{"type":"command","command":"graphify update ."}"#,
+        r#"{"type":"prompt","command":"graphify hook-guard search"}"#,
+        r#""a plain string""#,
+    ];
+    write(
+        &f.settings(),
+        &format!(
+            r#"{{"hooks":{{"PreToolUse":["x",{{"matcher":"Read","hooks":[{{"type":"command","command":"\"/a b/graphify\" hook-guard read"}},{},{{"type":"command","command":"/usr/bin/graphify hook-guard search"}}]}},{OURS}],"SessionStart":[{{"matcher":"compact","hooks":[{{"type":"command","command":"graphify hook-guard compact"}}]}}]}}}}"#,
+            keep.join(",")
+        ),
+    );
+    f.claude("uninstall");
+    let after = text(&f.settings());
+    assert_eq!(
+        after,
+        format!(
+            r#"{{"hooks":{{"PreToolUse":["x",{{"matcher":"Read","hooks":[{}]}}]}}}}"#,
+            keep.join(",")
+        )
+    );
+}
+
+#[test]
+fn uninstall_keeps_what_the_user_added_later() {
+    let f = Fx::new();
+    write(&f.p("proj/CLAUDE.md"), "# Mine\n");
+    f.claude("install");
+    let ours = r#"{"type":"command","command":"graphify hook-guard search","timeout":10}"#;
+    let s = text(&f.settings()).replace(ours, &format!("{ours},{{\"command\":\"mine\"}}"));
+    std::fs::write(f.settings(), s).expect("edit");
+    let md = text(&f.p("proj/CLAUDE.md")) + "my later note\n";
+    std::fs::write(f.p("proj/CLAUDE.md"), md).expect("edit");
+    f.claude("uninstall");
+    let s = text(&f.settings());
+    assert!(s.contains("\"mine\"") && !s.contains("hook-guard"), "{s}");
+    assert_eq!(text(&f.p("proj/CLAUDE.md")), "# Mine\nmy later note\n");
+}
+
+#[test]
+fn a_graphify_section_it_did_not_write_is_left_alone() {
+    let f = Fx::new();
+    let md = "## graphify\n\nmy own words\n";
+    write(&f.p("proj/CLAUDE.md"), md);
+    for sub in ["install", "uninstall"] {
+        let r = f.claude(sub);
+        assert!(r.stdout.contains("left as is"), "{}", r.stdout);
+        assert_eq!(text(&f.p("proj/CLAUDE.md")), md);
+    }
+}
+
+#[test]
+fn instructions_file_follows_claude_code() {
+    // AGENTS.md when no CLAUDE.md-style file blocks it.
+    let f = Fx::new();
+    write(&f.p("proj/AGENTS.md"), "# agents\n");
+    write(&f.p("home/.claude/CLAUDE.md"), "user memory\n");
+    f.claude("install");
+    let md = text(&f.p("proj/AGENTS.md"));
+    assert!(md.contains("`graphify ask \"<question>\"`"), "{md}");
+    assert!(!md.contains("query \"<question>\"") && !md.contains("wiki"));
+    assert!(!f.p("proj/CLAUDE.md").exists());
+    f.claude("uninstall");
+    assert_eq!(text(&f.p("proj/AGENTS.md")), "# agents\n");
+
+    for blocker in [
+        "CLAUDE.md",
+        "proj/CLAUDE.local.md",
+        "proj/.claude/CLAUDE.md",
+    ] {
+        let f = Fx::new();
+        write(&f.p("proj/AGENTS.md"), "# agents\n");
+        write(&f.p(blocker), "x\n");
+        f.claude("install");
+        assert_eq!(text(&f.p("proj/AGENTS.md")), "# agents\n", "{blocker}");
+        let target = match blocker {
+            "proj/.claude/CLAUDE.md" => blocker,
+            _ => "proj/CLAUDE.md",
+        };
+        assert!(text(&f.p(target)).contains("## graphify"), "{blocker}");
+    }
+}
+
+#[test]
+fn a_refusal_changes_nothing() {
+    let bad = [
+        "",
+        "{ not json",
+        "{\n  // jsonc\n  \"a\": 1\n}\n",
+        "{\"a\": 1,}",
+        "[]",
+        "\"x\"",
+        "{\"hooks\": \"oops\"}",
+        "{\"hooks\": []}",
+        "{\"hooks\": {\"PreToolUse\": {}}}",
+        "{\"hooks\": {\"Stop\": 1}}",
+        "{\"hooks\": {}, \"h\\u006foks\": {}}",
+        "{\"hooks\": {\"PreToolUse\": [], \"PreToolUse\": []}}",
+    ];
+    for s in bad {
+        for sub in ["install", "uninstall"] {
+            let f = Fx::new();
+            write(&f.settings(), s);
+            let md = "# Mine\n\n## graphify\n";
+            write(&f.p("proj/AGENTS.md"), md);
+            let r = f.run_at("proj", "home/.claude", &["claude", sub]);
+            assert_eq!(r.code, Some(1), "{sub} {s:?}: {}", r.stdout);
+            assert!(r.stderr.contains("settings.json"), "{}", r.stderr);
+            assert_eq!(text(&f.settings()), s);
+            assert_eq!(text(&f.p("proj/AGENTS.md")), md);
+            assert!(!f.p("proj/CLAUDE.md").exists());
+            let n = entries(&f.p("proj/.claude"));
+            assert_eq!(n, 1, "{sub} {s:?}");
+        }
+    }
+}
+
+#[test]
+fn the_user_global_config_is_never_touched() {
+    let global = "{\"a\":1}\n";
+    let refused = |f: &Fx, cwd: &str, config: &str| {
+        for sub in ["install", "uninstall"] {
+            let r = f.run_at(cwd, config, &["claude", sub]);
+            assert_eq!(r.code, Some(1), "{cwd} {config} {sub}: {}", r.stdout);
+            assert!(r.stderr.contains("user-global"), "{}", r.stderr);
+        }
+    };
+
+    // Run from $HOME, with CLAUDE_CONFIG_DIR elsewhere.
+    let f = Fx::new();
+    write(&f.p("home/.claude/settings.json"), global);
+    refused(&f, "home", "cfg");
+    assert_eq!(text(&f.p("home/.claude/settings.json")), global);
+    assert!(!f.p("home/CLAUDE.md").exists());
+    // From inside the config directory.
+    refused(&f, "home/.claude", "cfg");
+    assert!(!f.p("home/.claude/CLAUDE.md").exists());
+    assert!(!f.p("home/.claude/.claude").exists());
+
+    // $CLAUDE_CONFIG_DIR is <cwd>/.claude, not yet made.
+    let f = Fx::new();
+    refused(&f, "proj", "proj/.claude");
+    assert!(!f.p("proj/.claude").exists() && !f.p("proj/CLAUDE.md").exists());
+
+    // <cwd>/.claude links to the config directory.
+    let f = Fx::new();
+    write(&f.p("cfg/settings.json"), global);
+    symlink(f.p("cfg"), f.p("proj/.claude")).expect("link");
+    refused(&f, "proj", "cfg");
+    assert_eq!(text(&f.p("cfg/settings.json")), global);
+
+    // A project file links to a global one.
+    for (link, target) in [
+        ("proj/.claude/settings.json", "home/.claude/settings.json"),
+        ("proj/CLAUDE.md", "home/.claude/CLAUDE.md"),
+    ] {
+        let f = Fx::new();
+        write(&f.p(target), global);
+        std::fs::create_dir_all(f.p("proj/.claude")).expect("dir");
+        symlink(f.p(target), f.p(link)).expect("link");
+        refused(&f, "proj", "cfg");
+        assert_eq!(text(&f.p(target)), global, "{link}");
+    }
+
+    // A dangling link is refused: its target is unknown.
+    let f = Fx::new();
+    std::fs::create_dir_all(f.p("proj/.claude")).expect("dir");
+    symlink(f.p("nowhere"), f.settings()).expect("link");
+    let r = f.run_at("proj", "home/.claude", &["claude", "install"]);
+    assert_eq!(r.code, Some(1), "{}", r.stdout);
+    assert!(!f.p("nowhere").exists() && !f.p("proj/CLAUDE.md").exists());
+}
+
+#[test]
+fn the_backup_is_written_once() {
+    let f = Fx::new();
+    let bak = f.p("proj/.claude/settings.json.graphify-bak");
+    f.claude("install");
+    assert!(!bak.exists(), "no backup of a file that did not exist");
+    let f = Fx::new();
+    let bak2 = f.p("proj/.claude/settings.json.graphify-bak");
+    write(&f.settings(), "{\"a\":1}");
+    f.claude("install");
+    assert_eq!(text(&bak2), "{\"a\":1}");
+    f.claude("uninstall");
+    write(&f.settings(), "{\"a\":2}");
+    f.claude("install");
+    f.claude("uninstall");
+    assert_eq!(text(&bak2), "{\"a\":1}");
+}
+
+#[test]
+fn usage_errors_write_nothing() {
+    let f = Fx::new();
+    for args in [
+        &["claude"][..],
+        &["claude", "x"],
+        &["claude", "install", "--project"],
+    ] {
+        let r = f.run_at("proj", "home/.claude", args);
+        assert_eq!(r.code, Some(1), "{args:?}");
+        assert!(r.stderr.contains("usage: graphify claude"), "{}", r.stderr);
+    }
+    assert_eq!(entries(&f.p("proj")), 0);
+}
+
+#[test]
+fn install_skill_honours_claude_config_dir() {
+    let f = Fx::new();
+    let r = f.run_at("proj", "cfg", &["install"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(f.p("cfg/skills/graphify/SKILL.md").is_file());
+    assert!(!f.p("home/.claude/skills").exists());
+    let r = f.run_at("proj", "cfg", &["install", "--uninstall"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!f.p("cfg/skills/graphify").exists());
+}

@@ -1,5 +1,5 @@
 //! Port of `install_test.go` (2 tests), then the upstream case of `test_install.py` that holds for
-//! graphify-go v0.12.0. Go's `t.Setenv("HOME", home)` is `install_in(home, ..)`: no test touches
+//! graphify-go v0.12.0. Go's `t.Setenv("HOME", home)` is `install_in(home/.claude, ..)`: no test touches
 //! the real `$HOME`.
 
 use super::install_in;
@@ -18,7 +18,7 @@ fn test_install_skill_idempotent_and_uninstall() {
 
     for _ in 0..2 {
         // re-running is a no-op
-        must("install", install_in(home.path(), &[], &mut out));
+        must("install", install_in(&home.join(".claude"), &[], &mut out));
         let got = std::fs::read_to_string(&dest)
             .unwrap_or_else(|e| panic!("read {}: {e}", dest.display()));
         assert!(
@@ -30,7 +30,7 @@ fn test_install_skill_idempotent_and_uninstall() {
 
     must(
         "uninstall",
-        install_in(home.path(), &args(&["--uninstall"]), &mut out),
+        install_in(&home.join(".claude"), &args(&["--uninstall"]), &mut out),
     );
     let dir = dest.parent().unwrap();
     assert!(!dir.exists(), "skill dir still present after uninstall");
@@ -43,7 +43,7 @@ fn test_install_rejects_unknown_args() {
     let home = TempDir::new();
     let mut out = Vec::<u8>::new();
     assert!(
-        install_in(home.path(), &args(&["--nope"]), &mut out).is_err(),
+        install_in(&home.join(".claude"), &args(&["--nope"]), &mut out).is_err(),
         "expected error for unknown arg"
     );
 }
@@ -55,7 +55,7 @@ fn test_install_default_claude() {
     let home = TempDir::new();
     must(
         "install",
-        install_in(home.path(), &[], &mut Vec::<u8>::new()),
+        install_in(&home.join(".claude"), &[], &mut Vec::<u8>::new()),
     );
     assert!(dest(&home).exists());
 }
@@ -70,7 +70,7 @@ fn test_install_does_not_write_through_symlink() {
     std::fs::write(&victim, "keep").unwrap();
     std::os::unix::fs::symlink(&victim, &dest).unwrap();
     let mut out = Vec::<u8>::new();
-    must("install", install_in(home.path(), &[], &mut out));
+    must("install", install_in(&home.join(".claude"), &[], &mut out));
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     assert!(
         !std::fs::symlink_metadata(&dest)

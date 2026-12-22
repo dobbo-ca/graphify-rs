@@ -11,6 +11,7 @@ macro_rules! w {
     };
 }
 
+mod claude;
 mod githead;
 mod gitref;
 mod hook_guard;
@@ -129,6 +130,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"hook" => maintenance::cmd_hook(rest, stdout, stderr),
         b"hook-guard" => hook_guard::cmd_hook_guard(rest, stdout),
         b"install" => install::cmd_install(rest, stdout, stderr),
+        b"claude" => claude::cmd_claude(rest, stdout),
         // D-112: a lone --help/-h prints usage (Go reads it as the pattern/question/node).
         b"query" | b"ask" | b"explain" if matches!(rest, [a] if a == "--help" || a == "-h") => {
             usage(stdout)
@@ -197,7 +199,8 @@ usage:
   graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)
   graphify hook <install|uninstall|status> [path]  manage git hooks that update the graph after commits
   graphify hook-guard search   Claude Code PreToolUse hook: reads the tool call on stdin and points a code search at the graph; always exits 0
-  graphify install [--uninstall]  copy the graphify skill into ~/.claude/skills (Claude Code)
+  graphify install [--uninstall]  copy the graphify skill into ~/.claude/skills (Claude Code; $CLAUDE_CONFIG_DIR/skills when set)
+  graphify claude <install|uninstall>  add the search hook to ./.claude/settings.json and a ## graphify section to ./CLAUDE.md (this project only)
   graphify query <pattern>     find nodes by name (regex, case-insensitive) [--no-docs --no-tests]; exit 4 when nothing matches
   graphify ask "<question>"    NL retrieval: relevant subgraph as text [--dfs --budget N --context REL --graph path]
   graphify explain <node>      show a node and its neighbours [--graph path]
