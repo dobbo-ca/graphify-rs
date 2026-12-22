@@ -381,118 +381,25 @@ fn test_folding_directory_names_keep_their_own_anchor() {
     );
 }
 
-/// D-244: folding directories share their blocks' ids, so a block of either is not told apart:
-/// nothing is completed from it, or for it.
+/// D-244: a source that is not a plain literal has no edge but is still a null-label caller, so
+/// the directory it reaches has two and no name is taken from either.
 #[test]
-fn test_shared_block_id_completes_no_null_label() {
+fn test_conditional_source_caller_completes_no_null_label() {
     let wrapper = "module \"this\" {\n  source = \"cloudposse/label/null\"\n  name = var.name\n}\n";
-    let inner = |to: &str, name: &str| {
-        format!("module \"inner\" {{\n  source = \"../{to}\"\n  name = \"{name}\"\n}}\n")
-    };
-    let call = |m: &str, to: &str, name: &str| {
-        format!("module \"{m}\" {{\n  source = \"./{to}\"\n  name = \"{name}\"\n}}\n")
-    };
-    let computed = |ext: &Extraction, dir: &str| {
+    let literal = "module \"a\" {\n  source = \"./label\"\n  name = \"one\"\n}\n";
+    let conditional =
+        "module \"b\" {\n  source = var.x ? \"./label\" : \"./label\"\n  name = \"two\"\n}\n";
+    let computed = |main: &str| {
+        let ext = run(&[("main.tf", main), ("label/main.tf", wrapper)]);
         ext.nodes
             .iter()
-            .find(|n| n.source_file == format!("{dir}/main.tf") && !n.computed_name.is_empty())
+            .find(|n| n.label == "module.this [null-label]")
             .map(|n| n.computed_name.clone())
+            .unwrap()
     };
-
-    // The shared block is the caller: `a` must not take `wrap_x`'s argument, and `b`, which a
-    // second block also calls, must not be taken for single-caller.
-    let (to_a, to_b) = (inner("a", "one"), inner("b", "two"));
-    let direct = call("direct", "b", "three");
-    let ext = run(&[
-        ("main.tf", &direct),
-        ("a/main.tf", wrapper),
-        ("b/main.tf", &wrapper.replace("this", "other")),
-        ("wrap-x/main.tf", &to_a),
-        ("wrap_x/main.tf", &to_b),
-    ]);
-    for dir in ["a", "b"] {
-        assert_eq!(computed(&ext, dir), None, "{dir}");
-    }
-
-    // The shared block is the null-label: one node stands for both, so no name is exact.
-    let calls = call("x", "wrap-x", "one");
-    let ext = run(&[
-        ("main.tf", &calls),
-        ("wrap-x/main.tf", wrapper),
-        ("wrap_x/main.tf", wrapper),
-    ]);
-    let names: Vec<&str> = ext
-        .nodes
-        .iter()
-        .filter(|n| n.label == "module.this [null-label]")
-        .map(|n| n.computed_name.as_str())
-        .collect();
-    assert_eq!(names, ["", ""]);
-}
-
-/// A wrapper's null-label named from its caller's `name`, and the names the run computed.
-const WRAPPER: &str =
-    "module \"this\" {\n  source = \"cloudposse/label/null\"\n  name = var.name\n}\n";
-
-fn names(ext: &Extraction) -> Vec<&str> {
-    ext.nodes
-        .iter()
-        .map(|n| n.computed_name.as_str())
-        .filter(|n| !n.is_empty() && !n.contains('{'))
-        .collect()
-}
-
-/// D-244: a call whose source is not a plain literal may still reach a wrapper, so the wrapper
-/// is not single-caller: each local literal in the expression blocks its directory, and an
-/// expression with none blocks every directory.
-#[test]
-fn test_non_literal_source_completes_no_null_label() {
-    let one = "module \"a\" {\n  source = \"./wrap\"\n  name = \"one\"\n}\n";
-    let ext = run(&[("main.tf", one), ("wrap/main.tf", WRAPPER)]);
-    assert_eq!(names(&ext), ["one"]);
-    for source in [
-        "var.x ? \"./wrap\" : \"acme/wrap/aws\"",
-        "true ? \"./other\" : \"./wrap\"",
-        "var.x",
-        "\"./${var.m}\"",
-    ] {
-        let two = format!("module \"b\" {{\n  source = {source}\n  name = \"two\"\n}}\n");
-        let ext = run(&[
-            ("main.tf", one),
-            ("two.tf", &two),
-            ("wrap/main.tf", WRAPPER),
-        ]);
-        assert!(names(&ext).is_empty(), "{source}: {:?}", names(&ext));
-        assert!(
-            targets(&ext, "module.b", "module_source").is_empty(),
-            "{source}"
-        );
-    }
-}
-
-/// D-244: a block split over a file and its override files is one invocation, the override's
-/// arguments winning, whichever file sorts first.
-#[test]
-fn test_override_file_is_the_same_invocation() {
-    let base = "module \"a\" {\n  source = \"./wrap\"\n  name = \"one\"\n}\n";
-    for file in ["a_override.tf", "override.tf", "z_override.tf"] {
-        for (body, want) in [
-            ("count = 1", "one"),
-            ("name = \"two\"", "two"),
-            ("source = \"./wrap\"", "one"),
-        ] {
-            let over = format!("module \"a\" {{\n  {body}\n}}\n");
-            let ext = run(&[(file, &over), ("main.tf", base), ("wrap/main.tf", WRAPPER)]);
-            assert_eq!(names(&ext), [want], "{file} {body}");
-        }
-    }
-    // The wrapper's null-label split the same way.
-    let ext = run(&[
-        ("main.tf", base),
-        ("wrap/a_override.tf", "module \"this\" {\n  count = 1\n}\n"),
-        ("wrap/main.tf", WRAPPER),
-    ]);
-    assert_eq!(names(&ext), ["one"]);
+    assert_eq!(computed(literal), "one");
+    // As Go, the conditional's first literal counts, so the wrapper has two callers.
+    assert_eq!(computed(&format!("{literal}{conditional}")), "");
 }
 
 /// D-244: a registry source spelled as a scanned directory is still a concept node.

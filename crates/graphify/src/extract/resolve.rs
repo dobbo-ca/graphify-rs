@@ -1664,12 +1664,29 @@ pub fn resolve_parts(
         anchors.insert(dir, dir_id);
     }
     let mut mod_seen: HashSet<String> = HashSet::new();
+    // The null-label wrapper chain keeps Go's caller relation, which is wider than the edges:
+    // every module call with a source, literal or not, local or not, is a caller of its cleaned
+    // source, labelled with the first spelling seen for that id.
+    let mut mod_dirs: HashMap<String, String> = HashMap::new();
+    let mut callers: Vec<(&str, String)> = Vec::new();
     for r in results {
         for m in &r.mod_refs {
             let target = &m.source;
-            if is_local_source(&m.source) {
+            let local = is_local_source(target);
+            let dir = if local {
+                path::clean(&path::join(&[&path::dir(&m.file), target]))
+            } else {
+                target.clone()
+            };
+            let called = mod_dirs
+                .entry(make_id(&["tfmodule", &dir]))
+                .or_insert_with(|| dir.clone());
+            callers.push((&m.from_id, called.clone()));
+            if !m.plain {
+                continue;
+            }
+            if local {
                 // An absolute path, or a directory the corpus has no `.tf` file in, gives nothing.
-                let dir = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
                 if !m.source.starts_with('/')
                     && let Some(anchor) = anchors.get(dir.as_str())
                 {
@@ -1717,7 +1734,7 @@ pub fn resolve_parts(
     // Stage C: complete partial null-label ids; it writes to the nodes, so it gets a joined copy.
     if results.iter().any(|r| !r.null_labels.is_empty()) {
         let mut out = join(std::mem::take(&mut nodes), std::mem::take(&mut edges));
-        resolve_null_labels(results, &mut out);
+        resolve_null_labels(results, &callers, &mut out);
         nodes = vec![out.nodes];
         edges = vec![out.edges];
     }
@@ -5324,7 +5341,7 @@ fn py_file_is_module(file: &str, spec: &str) -> bool {
 }
 
 /// Go `isLocalSource`: a Terraform module source that is a local path.
-pub(super) fn is_local_source(s: &str) -> bool {
+fn is_local_source(s: &str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
 }
 

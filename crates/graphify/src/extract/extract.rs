@@ -246,6 +246,8 @@ pub struct ModRef {
     pub source: String,
     pub file: String,
     pub loc: Loc,
+    /// `source` is a plain quoted literal: the only kind that makes an edge (D-244).
+    pub plain: bool,
 }
 
 gostd::json_fields!(decode ModRef, "extract.ModRef", {
@@ -253,6 +255,7 @@ gostd::json_fields!(decode ModRef, "extract.ModRef", {
     source => "Source",
     file => "File",
     loc => "Loc",
+    plain => "Plain" omitempty,
 });
 
 /// Go `labelInputs` (`nulllabel.go:25`). Its fields are unexported in Go, so its JSON is `{}`
@@ -324,13 +327,6 @@ pub struct ModInvoke {
     pub dir: String,
     pub args: BTreeMap<String, SegVal>,
     pub arg_var_refs: BTreeMap<String, String>,
-    /// D-244: the block label and its file, which tell one block split over override files
-    /// from blocks that only share an id.
-    pub label: String,
-    pub file: String,
-    /// D-244: the directories a `source` that is not a plain literal may reach (its local
-    /// literals), "" for one with none, which may reach any.
-    pub opaque: Vec<String>,
 }
 
 gostd::json_fields!(decode ModInvoke, "extract.ModInvoke", {
@@ -338,9 +334,6 @@ gostd::json_fields!(decode ModInvoke, "extract.ModInvoke", {
     dir => "Dir",
     args => "Args",
     arg_var_refs => "ArgVarRefs",
-    label => "Label" omitempty,
-    file => "File" omitempty,
-    opaque => "Opaque" omitempty,
 });
 
 /// Go `extract.MDRef` (`markdown.go`).

@@ -783,6 +783,7 @@ fn test_resolve_markdown_edges_after_module_refs() {
                 from_id: "M".to_string(),
                 file: "main.tf".to_string(),
                 source: "acme/vpc/aws".to_string(),
+                plain: true,
                 ..ModRef::default()
             }],
             ..Result::default()
