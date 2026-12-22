@@ -14,7 +14,9 @@ This conflicts with `graphify-go`: both install a `graphify` binary. Or download
 
 ## Claude Code search hook
 
-`graphify hook-guard search` points an agent's code search (Grep, or `grep`/`rg`/`find` in Bash) at the graph. It never changes your code or settings, never blocks, and speaks at most 5 times per agent (`GRAPHIFY_HOOK_NUDGE_CAP`; no cap if the counter directory is a symlink). To use it, add this entry to `hooks.PreToolUse` in your `.claude/settings.json`; add `graphify-out/cache/` to `.gitignore` if you commit `graphify-out`.
+Run `graphify claude install` inside a project to add the hook to its `.claude/settings.json` and a `## graphify` section to its `CLAUDE.md` (or the `AGENTS.md` Claude Code reads); `graphify claude uninstall` takes both out. Nothing outside the project is edited: a file that a link leads out of the project, or into `$CLAUDE_CONFIG_DIR` or `~/.claude`, is refused and nothing changes.
+
+`graphify hook-guard search` points an agent's code search (Grep, or `grep`/`rg`/`find` in Bash) at the graph. It never changes your code or settings, never blocks, and speaks at most 5 times per agent (`GRAPHIFY_HOOK_NUDGE_CAP`; no cap if the counter directory is a symlink). To add only the hook by hand, put this entry in `hooks.PreToolUse` in your `.claude/settings.json`; add `graphify-out/cache/` to `.gitignore` if you commit `graphify-out`.
 
 ```json
 {"matcher":"Bash|Grep","hooks":[{"type":"command","command":"graphify hook-guard search","timeout":10}]}

@@ -13,12 +13,16 @@ use crate::fsutil;
 /// Go `cmdInstall`.
 pub fn cmd_install(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     usage(args)?;
+    // D-251: $CLAUDE_CONFIG_DIR, where Claude Code then reads skills, as upstream 0.9.126.
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return install_in(Path::new(&dir), args, stdout);
+    }
     // Go `os.UserHomeDir` on unix.
     let home = std::env::var_os("HOME").unwrap_or_default();
     if home.is_empty() {
         return Err(Error::Msg("$HOME is not defined".to_string()));
     }
-    install_in(Path::new(&home), args, stdout)
+    install_in(&Path::new(&home).join(".claude"), args, stdout)
 }
 
 /// Go `cmdInstall`'s argument check.
@@ -31,14 +35,15 @@ fn usage(args: &[OsString]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Go `cmdInstall` with `os.UserHomeDir()` replaced by `home`, so a test can give it a TempDir
+/// Go `cmdInstall` with the Claude directory given, so a test can give it a TempDir
 /// (Go's `t.Setenv("HOME", ...)`; `std::env::set_var` is unsafe in edition 2024).
-/// `cmd_install` is this with `$HOME`; the usage check comes before any write.
-fn install_in(home: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
+/// `cmd_install` is this with `$CLAUDE_CONFIG_DIR` or `$HOME/.claude`; the usage check comes
+/// before any write.
+fn install_in(claude: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     usage(args)?;
     // Go `skillPath`.
-    let home = go_lossy(home.as_os_str().as_encoded_bytes());
-    let path = join(&[&home, ".claude", "skills", "graphify", "SKILL.md"]);
+    let claude = go_lossy(claude.as_os_str().as_encoded_bytes());
+    let path = join(&[&claude, "skills", "graphify", "SKILL.md"]);
     let skill_dir = dir(&path);
     if !args.is_empty() {
         remove_all(&skill_dir)?;
