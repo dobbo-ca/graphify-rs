@@ -57,3 +57,41 @@ after.all();
         res.imps
     );
 }
+
+/// #367 (D-224): a bare call to an upstream builtin global (`parseInt`, `print`) binds to another
+/// file's definition only through an import; a same-file definition still binds (it shadows the
+/// builtin, upstream drops that edge too and is not copied).
+#[test]
+fn bare_builtin_global_binds_cross_file_only_through_an_import() {
+    crate::extract::kinds::register_kinds();
+    let edges = crate::extract::tests::util::extract_all(&[
+        (
+            "a.js",
+            "function print(){}\nfunction parseInt(){}\nfunction f(){ print(); parseInt('1'); helper(); }\n",
+        ),
+        (
+            "b.js",
+            "function helper(){}\nfunction g(){ parseInt('2'); print(); }\n",
+        ),
+        (
+            "c.js",
+            "import {parseInt} from './a.js';\nfunction h(){ parseInt('3'); }\n",
+        ),
+    ]);
+    let mut calls: Vec<String> = edges
+        .iter()
+        .filter(|(_, r, _)| r == "calls")
+        .map(|(s, _, t)| format!("{s} -> {t}"))
+        .collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "f() -> helper()",
+            "f() -> parseInt()",
+            "f() -> print()",
+            "h() -> parseInt()",
+        ],
+        "{edges:?}"
+    );
+}
