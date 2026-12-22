@@ -627,6 +627,7 @@ pub(crate) fn write_outputs(
         (res, joined(md.join()))
     });
     let json_sig = sig_of(Path::new(&graph_path));
+    let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     if res.is_ok() {
         res = fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg);
@@ -1483,6 +1484,9 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         ex.node.file_type,
         loc_of(&ex.node)
     )?;
+    if let Some(line) = crate::reflect::explain_line(&g.path, &ex.node.id) {
+        w!(stdout, "{line}\n")?;
+    }
     for line in if all {
         explain_lines_cap(&ex.neighbors, usize::MAX)
     } else {

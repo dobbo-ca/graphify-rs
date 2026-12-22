@@ -187,7 +187,7 @@ fn hook_script_quotes_exe_path() {
     // `\x01`.
     let exe = "/tmp/a b\"/é\x01/graphify";
     assert!(exe.contains('\u{1}'), "the input holds a real 0x01 byte");
-    let want = r#"exec "/tmp/a b\"/é\x01/graphify" update"#;
+    let want = r#""/tmp/a b\"/é\x01/graphify" update"#;
     assert!(
         !want.contains('\u{1}'),
         "the expected text holds the four characters \\x01, not a 0x01 byte"

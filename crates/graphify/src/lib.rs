@@ -17,6 +17,7 @@ pub mod idutil;
 pub mod langfamily;
 pub mod model;
 pub mod query;
+pub mod reflect;
 pub mod report;
 pub mod security;
 pub mod semantic;

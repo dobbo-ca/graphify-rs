@@ -119,7 +119,12 @@ pub(crate) fn out_fp_with(
     for (e, n) in &walk.skipped_exts {
         let _ = writeln!(h, "{}={n}", q(e.as_str()));
     }
-    for n in ["graph.json", "GRAPH_REPORT.md", cache::FILE_NAME] {
+    for n in [
+        "graph.json",
+        "GRAPH_REPORT.md",
+        cache::FILE_NAME,
+        crate::reflect::SIDECAR,
+    ] {
         match fs::metadata(join(&[&out, n])) {
             Ok(fi) => h.push_str(&size_mtime(&fi, ' ')),
             Err(_) => h.push_str("missing"),

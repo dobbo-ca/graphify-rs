@@ -14,7 +14,7 @@ use super::{Error, Out};
 use crate::detect::go_lossy;
 
 /// Go `memoryDirPath`: where the Q&A docs go, relative to the working directory.
-const MEMORY_DIR_PATH: &str = "graphify-out/memory";
+pub(crate) const MEMORY_DIR_PATH: &str = "graphify-out/memory";
 
 const USAGE: &str = "usage: graphify save-result --question Q (--answer A | --answer-file F) [--memory-dir D] [--type T] [--nodes N...] [--outcome useful|dead_end|corrected] [--correction TEXT]";
 
@@ -193,7 +193,7 @@ fn save_result(
 }
 
 /// Howard Hinnant's `civil_from_days`: the UTC `(year, month, day)` of a day count since 1970.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

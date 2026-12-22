@@ -44,6 +44,10 @@ fi
 [ -n \"$_gfy_root\" ] || _gfy_root=$(git rev-parse --show-toplevel)
 ";
 
+/// Upstream `hooks.py` (#356): after the rebuild, refresh LESSONS.md when saved outcomes exist.
+const REFLECT_SNIPPET: &str =
+    " && cd \"$_gfy_root\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && ";
+
 /// Go `managedGitHooks`.
 const MANAGED_GIT_HOOKS: [&str; 3] = ["post-commit", "post-merge", "post-checkout"];
 
@@ -285,8 +289,8 @@ fn hook_script(h: &str, self_: &str) -> String {
     // so derive the root from the git dir first: the parent of a primary `.git`, the dirname of a
     // linked worktree's `gitdir` file, else git's own answer.
     let body = format!(
-        "{ROOT_SNIPPET}exec {} update \"$_gfy_root\" >/dev/null 2>&1 || true\n",
-        quote(self_.as_bytes())
+        "{ROOT_SNIPPET}{exe} update \"$_gfy_root\" >/dev/null 2>&1{REFLECT_SNIPPET}{exe} reflect >/dev/null 2>&1 || true\n",
+        exe = quote(self_.as_bytes())
     );
     if h == "post-checkout" {
         return format!("#!/bin/sh\n{HOOK_MARKER}\n{POST_CHECKOUT_GUARDS}{body}");

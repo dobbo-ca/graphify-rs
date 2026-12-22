@@ -971,6 +971,7 @@ fn subgraph_to_text(
     ordered.extend(rest);
 
     let mut lines = Vec::new();
+    let overlay = crate::reflect::load_overlay(&g.path, None);
     for id in ordered {
         let (mut label, mut src, mut loc, mut comm) = (id, "", "", String::new());
         if let Some(nd) = g.node(id) {
@@ -980,8 +981,15 @@ fn subgraph_to_text(
                 comm = c.to_string();
             }
         }
+        let learning = match overlay.get(id) {
+            Some(e) if !e.status.is_empty() => {
+                let stale = if e.stale { ":stale" } else { "" };
+                format!(" learning={}{stale}", e.status)
+            }
+            _ => String::new(),
+        };
         lines.push(format!(
-            "NODE {} [src={} loc={} community={}]",
+            "NODE {} [src={} loc={} community={}{learning}]",
             sanitize_label(label),
             sanitize_label(src),
             sanitize_label(loc),
