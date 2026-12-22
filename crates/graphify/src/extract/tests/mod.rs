@@ -56,6 +56,7 @@ mod python_builtins_aliases;
 mod python_import_guided;
 mod python_imports;
 mod python_pep420_src;
+mod python_uses;
 mod rationale_label;
 mod rationale_scan;
 mod razor_apex;

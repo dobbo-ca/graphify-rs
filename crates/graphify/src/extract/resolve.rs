@@ -661,6 +661,9 @@ pub fn resolve_parts(
 
     // Inheritance: a declared supertype name binds the way a call does.
     let mut inherit: Vec<Edge> = Vec::new();
+    // D-248: added last, to the pairs that no other edge links.
+    let mut py_uses: Vec<Edge> = Vec::new();
+    let mut py_use_mods: HashMap<Key2, String> = HashMap::new();
     let imported = ImportedSet::new(&imp_targets);
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     let mut open_super: HashSet<String> = HashSet::new();
@@ -773,6 +776,32 @@ pub fn resolve_parts(
                         target: tgt,
                         relation: rel(&t.relation),
                         confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&t.file),
+                        source_location: t.loc,
+                        ..Edge::default()
+                    });
+                }
+                continue;
+            }
+            // D-248: the one imported class or constant of another file; never a stub.
+            if t.relation == "uses" && t.file.ends_with(".py") {
+                let mut hits: Vec<String> = (t.qual.split(' '))
+                    .filter_map(|from| from.split_once(':'))
+                    .filter(|(_, name)| !name.starts_with('_'))
+                    .map(|(spec, name)| py.symbol(&r.file, spec, name, &mut py_use_mods))
+                    .filter(|id| {
+                        classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
+                    })
+                    .collect();
+                hits.sort_by(Ord::cmp);
+                hits.dedup();
+                if let [tgt] = hits.as_slice() {
+                    py_uses.push(Edge {
+                        source: t.from_id.clone(),
+                        target: tgt.clone(),
+                        relation: rel(&t.relation),
+                        confidence: Confidence::INFERRED,
+                        confidence_score: 0.95,
                         source_file: file_of(&t.file),
                         source_location: t.loc,
                         ..Edge::default()
@@ -1570,6 +1599,14 @@ pub fn resolve_parts(
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
     edges.push(rs_syms);
+    // D-248 (upstream build.py): a specific relation on the pair wins over `uses`.
+    if !py_uses.is_empty() {
+        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
+            .map(|e| (e.source.as_str(), e.target.as_str()))
+            .collect();
+        py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
+        edges.push(py_uses);
+    }
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {

@@ -31,6 +31,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
+            py_tops: Vec::new(),
             py_singletons: py_singletons(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
@@ -71,6 +72,8 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             );
             p.py_calls(func, &id, !dyn_ && !method, src);
         }
+        // After py_calls, which adds the aliases of function-level imports.
+        p.py_uses(root, src);
         py_rationale(&mut p.b, root, src);
         py_fixture_shadows(root, "", src, &mut p.b.res.py_fixtures);
         p.b.res
@@ -130,6 +133,8 @@ struct Py<'t> {
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
+    /// D-248: each module-level def and class with its id.
+    py_tops: Vec<(Node<'t>, String)>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
@@ -324,6 +329,7 @@ impl<'t> Py<'t> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.py_refs(&id, n, deco, src);
+        self.py_tops.push((n, id.clone()));
         self.py_bodies.push(PyBody {
             func: n,
             id,
@@ -355,6 +361,7 @@ impl<'t> Py<'t> {
         } else {
             let id = self.b.id(&[&name]);
             self.b.def(&id, &name, &name, line(n));
+            self.py_tops.push((n, id.clone()));
             id
         };
         self.py_decorators(&class_id, deco, src);
@@ -572,6 +579,111 @@ impl<'t> Py<'t> {
                 loc,
                 ..ImportAlias::default()
             });
+        }
+    }
+
+    /// D-248 (upstream `_resolve_cross_file_imports`): a `uses` reference from each module-level
+    /// def or class to each from-imported name its code mentions; `qual` holds the imports that
+    /// may bind it there, each as "module:name", and the resolver picks.
+    // ponytail: the names a def binds or imports are one flat scope for it and all defs inside
+    // it; add scopes if a repo shows a use lost to another method of the same class.
+    fn py_uses(&mut self, root: Node<'t>, src: &[u8]) {
+        if self.b.res.import_aliases.is_empty() {
+            return;
+        }
+        let rebound = py_module_rebound(root, src);
+        let mut module: HashMap<String, Vec<String>> = HashMap::new();
+        for a in &self.b.res.import_aliases {
+            if !a.in_func && !rebound.contains(&a.local) {
+                let from = module.entry(a.local.clone()).or_default();
+                from.push(format!("{}:{}", a.spec, a.imported));
+            }
+        }
+        for (top, id) in std::mem::take(&mut self.py_tops) {
+            let mut bound = HashSet::new();
+            let mut local: HashMap<String, Vec<String>> = HashMap::new();
+            let mut mentions: Vec<(String, Loc)> = Vec::new();
+            super::builder::walk(Some(top), |c| {
+                match c.kind() {
+                    "import_statement" | "import_from_statement" => {
+                        py_import_names(c, src, &mut |name, val| {
+                            if c.kind() == "import_statement" {
+                                bound.insert(name.to_string());
+                            } else {
+                                local.entry(name.to_string()).or_default().push(val.into());
+                            }
+                        });
+                        return false;
+                    }
+                    "identifier" => {
+                        let skip = c.parent().is_some_and(|p| {
+                            let field = match p.kind() {
+                                "attribute" => "attribute",
+                                "keyword_argument" => "name",
+                                _ => return false,
+                            };
+                            p.child_by_field_name(field) == Some(c)
+                        });
+                        if !skip {
+                            mentions.push((node_text(c, src).into_owned(), line(c)));
+                        }
+                    }
+                    "function_definition" | "class_definition" => {
+                        py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
+                    }
+                    "parameters" | "lambda_parameters" => {
+                        for i in 0..c.named_child_count() {
+                            let Some(p) = c.named_child(i) else { continue };
+                            let name = match p.child_by_field_name("name") {
+                                Some(name) => Some(name),
+                                None if p.kind() == "typed_parameter" => p.named_child(0),
+                                None => Some(p),
+                            };
+                            py_plain_targets(name, src, &mut bound);
+                        }
+                    }
+                    "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                        py_plain_targets(c.child_by_field_name("left"), src, &mut bound);
+                    }
+                    "named_expression" => {
+                        py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
+                    }
+                    "as_pattern" | "except_clause" => {
+                        py_plain_targets(c.child_by_field_name("alias"), src, &mut bound);
+                    }
+                    "splat_pattern" => py_plain_targets(Some(c), src, &mut bound),
+                    // The N of `case [x] as N:` has no field.
+                    "case_pattern" => {
+                        for i in 0..c.named_child_count() {
+                            let Some(a) = c.named_child(i).filter(|a| a.kind() == "as_pattern")
+                            else {
+                                continue;
+                            };
+                            let last = a.named_child(a.named_child_count().saturating_sub(1));
+                            py_plain_targets(last, src, &mut bound);
+                        }
+                    }
+                    // `case N:` captures N; `case N.x:` and `case N():` read it.
+                    "dotted_name" if c.named_child_count() == 1 => {
+                        let kind = c.parent().map_or("", |p| p.kind());
+                        if matches!(kind, "case_pattern" | "keyword_pattern" | "dict_pattern") {
+                            py_plain_targets(c.named_child(0), src, &mut bound);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            });
+            for (name, loc) in mentions {
+                // An import of the def's own hides the module's.
+                let Some(from) = local.get(&name).or_else(|| module.get(&name)) else {
+                    continue;
+                };
+                if bound.insert(name.clone()) {
+                    let from = from.join(" ");
+                    self.b.ref_q(&id, &name, "uses", &from, loc);
+                }
+            }
         }
     }
 
@@ -1567,6 +1679,51 @@ fn py_reassigned(func: Node<'_>, name: &str, src: &[u8]) -> bool {
         !matches!(c.kind(), "function_definition" | "class_definition")
     });
     found
+}
+
+/// D-248: the names a module-level statement assigns. An assignment in a `try` that imports the
+/// name is its fallback, not a rebind.
+fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    super::builder::walk(Some(root), |c| {
+        match c.kind() {
+            "lambda" => return false,
+            "assignment"
+            | "augmented_assignment"
+            | "for_statement"
+            | "function_definition"
+            | "class_definition" => {
+                // `N: T` binds nothing.
+                if c.kind() == "assignment" && c.child_by_field_name("right").is_none() {
+                    return true;
+                }
+                let mut names = HashSet::new();
+                let def = matches!(c.kind(), "function_definition" | "class_definition");
+                let target = c.child_by_field_name(if def { "name" } else { "left" });
+                py_plain_targets(target, src, &mut names);
+                let mut at = c.parent();
+                while let Some(p) = at {
+                    if p.kind() == "try_statement" {
+                        super::builder::walk(Some(p), |i| {
+                            py_import_names(i, src, &mut |name, val| {
+                                if val.contains(':') {
+                                    names.remove(name);
+                                }
+                            });
+                            true
+                        });
+                    }
+                    at = p.parent();
+                }
+                out.extend(names);
+                // What a body binds is its own.
+                return !def;
+            }
+            _ => {}
+        }
+        true
+    });
+    out
 }
 
 /// The plain names a binding target binds: `x.a = ...` and `x[0] = ...` bind none.
