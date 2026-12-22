@@ -17,7 +17,7 @@ use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// Go `csCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -559,8 +559,7 @@ impl Ex<'_> {
                     if pname.is_empty() {
                         continue;
                     }
-                    let pid =
-                        self.cs_member(&type_id, &name, &pname, &pname, m, Relation::CONTAINS);
+                    let pid = self.cs_member(&type_id, &name, &pname, &pname, m, rel("defines"));
                     let mtps = cs_type_params(m, &tps, src);
                     self.cs_calls(m, &pid, &fields, &mtps);
                     continue;
@@ -902,7 +901,7 @@ impl Ex<'_> {
                     if !pname.is_empty() {
                         let pid = self.b.child_id(&type_id, &pname);
                         self.b.add_node(&pid, &pname, line(m));
-                        self.cs_contains(&type_id, &pid, m, Relation::CONTAINS);
+                        self.cs_contains(&type_id, &pid, m, rel("defines"));
                         self.cs_nested_calls(m, &pid, &path);
                         self.cs_calls(m, &pid, &HashMap::new(), &tps);
                     }
@@ -951,7 +950,7 @@ impl Ex<'_> {
         }
     }
 
-    /// A `contains` (a type) or `method` (D-167: a member) edge from `from` to `to`, declared at `at`.
+    /// A `contains` (a type), `defines` (a property) or `method` (D-167: a member) edge from `from` to `to`, declared at `at`.
     fn cs_contains(&mut self, from: &str, to: &str, at: Node<'_>, relation: Relation) {
         self.b.res.edges.push(Edge {
             source: from.to_string(),
@@ -964,8 +963,8 @@ impl Ex<'_> {
         });
     }
 
-    /// A type member's node and its `rel` edge from the type: `method` for methods, operators and
-    /// constructors, `contains` for properties and indexers (D-167).
+    /// A type member's node and its edge from the type: `method` for methods, operators and
+    /// constructors, `defines` for properties and indexers (D-167, #340).
     fn cs_member(
         &mut self,
         type_id: &str,
@@ -973,7 +972,7 @@ impl Ex<'_> {
         mname: &str,
         label: &str,
         m: Node<'_>,
-        rel: Relation,
+        relation: Relation,
     ) -> String {
         let ps = if m.kind() == "parameter_list" {
             Some(m)
@@ -989,7 +988,7 @@ impl Ex<'_> {
         }
         let mid = self.cs_overload_id(tname, mname, sig);
         // D-203: upstream labels a property or indexer by its bare name (`B`, `this[]`).
-        let full = if rel == Relation::CONTAINS {
+        let full = if relation != Relation::METHOD {
             label.to_string()
         } else {
             format!("{tname}.{label}")
@@ -998,7 +997,7 @@ impl Ex<'_> {
         self.b.res.edges.push(Edge {
             source: type_id.to_string(),
             target: mid.clone(),
-            relation: rel,
+            relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
             source_location: line(m),

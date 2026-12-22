@@ -175,6 +175,30 @@ fn test_verilog_module_subroutines_d200() {
     }
 }
 
+/// #340: the file `defines` a module; a package, interface or program stays `contains` (upstream
+/// has no node for them).
+#[test]
+fn test_verilog_file_defines_module() {
+    kinds::register_kinds();
+    let src = b"module top;\nendmodule\npackage p;\nendpackage\ninterface i;\nendinterface\nprogram g;\nendprogram\n";
+    let res = super::extract_verilog("m.sv", src).expect("parse budget");
+    for (want, rel) in [
+        ("top", "defines"),
+        ("p", "contains"),
+        ("i", "contains"),
+        ("g", "contains"),
+    ] {
+        let id = &res.nodes.iter().find(|n| n.label == want).expect(want).id;
+        let got: Vec<&str> = res
+            .edges
+            .iter()
+            .filter(|e| &e.target == id)
+            .map(|e| e.relation.as_str())
+            .collect();
+        assert_eq!(got, [rel], "{want}");
+    }
+}
+
 /// D-200: a bare markdown span naming a SystemVerilog class method (owner not cited) or top-level task still needs
 /// evidence to bind, as it did when their labels ended in `()`.
 #[test]

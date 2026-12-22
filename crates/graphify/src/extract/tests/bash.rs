@@ -41,10 +41,10 @@ fn test_extract_bash() {
         })
     };
 
-    // File contains its function definition.
+    // File defines its function (#340).
     assert!(
-        has("math.sh", "contains", "add()"),
-        "expected math.sh --contains--> add()"
+        has("math.sh", "defines", "add()"),
+        "expected math.sh --defines--> add()"
     );
     // Same-file call: double -> add.
     assert!(

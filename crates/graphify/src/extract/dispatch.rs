@@ -9,7 +9,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::resolve::contains;
-use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of};
+use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of, rel};
 
 /// Go `resolveCSharpDispatch` (`dispatch.go:27`): links a C# interface's method to the
 /// implementing method when the interface has exactly one implementer owning exactly one
@@ -82,7 +82,10 @@ fn resolve_dispatch(
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
             implementers.entry(&e.target).or_default().insert(&e.source);
-        } else if (e.relation == Relation::CONTAINS || e.relation == Relation::METHOD)
+        // `defines`: a C# property (#340).
+        } else if (e.relation == Relation::CONTAINS
+            || e.relation == Relation::METHOD
+            || e.relation == rel("defines"))
             && !later.contains(&e.target)
         {
             let Some(m) = node.get(e.target.as_str()) else {
