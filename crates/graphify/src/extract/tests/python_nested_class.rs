@@ -2421,3 +2421,172 @@ def ok():
         ]
     );
 }
+
+// p1, p2: an import and a fallback class of one name are two targets; the name decides.
+#[test]
+fn test_import_and_fallback_class_of_one_name() {
+    let conn = (
+        "pkg/conn.py",
+        "class SSHConnection:\n    def start(self): pass\n",
+    );
+    for a in [
+        "if crypto:
+    from pkg import conn
+else:
+    class conn:
+        class SSHConnection:
+            pass
+class T(conn.SSHConnection):
+    def go(self): self.start()
+",
+        "class conn:
+    class SSHConnection:
+        pass
+try:
+    from pkg import conn
+except ImportError:
+    pass
+class T(conn.SSHConnection):
+    def go(self): self.start()
+",
+    ] {
+        let g = graph(&[("pkg/__init__.py", ""), conn, ("a.py", a)]);
+        g.has(&[
+            "a_py_t inherits pkg_conn_py_sshconnection",
+            "a_py_t_go calls pkg_conn_py_sshconnection_start",
+        ]);
+        g.lacks(&["a_py_t inherits a_py_conn_sshconnection"]);
+    }
+}
+
+// p4: the same with a plain import.
+#[test]
+fn test_plain_import_and_fallback_class_of_one_name() {
+    let g = graph(&[
+        (
+            "conn.py",
+            "class SSHConnection:\n    def start(self): pass\n",
+        ),
+        (
+            "a.py",
+            "try:
+    import conn
+except ImportError:
+    class conn:
+        class SSHConnection:
+            pass
+class T(conn.SSHConnection):
+    def go(self): self.start()
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_t inherits conn_py_sshconnection",
+        "a_py_t_go calls conn_py_sshconnection_start",
+    ]);
+    g.lacks(&["a_py_t inherits a_py_conn_sshconnection"]);
+}
+
+// q3: the pair is in another module.
+#[test]
+fn test_import_and_fallback_class_through_another_module() {
+    let g = graph(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/conn.py", "class C:\n    def start(self): pass\n"),
+        (
+            "compat.py",
+            "try:
+    from pkg import conn
+except ImportError:
+    class conn:
+        class C: pass
+",
+        ),
+        (
+            "a.py",
+            "import compat
+from compat import conn
+class T(conn.C):
+    def go(self): self.start()
+class U(compat.conn.C):
+    def go(self): self.start()
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_t inherits pkg_conn_py_c",
+        "a_py_u inherits pkg_conn_py_c",
+        "a_py_t_go calls pkg_conn_py_c_start",
+        "a_py_u_go calls pkg_conn_py_c_start",
+    ]);
+}
+
+// p9, p11: dropping the method must not leave the function as the only candidate.
+#[test]
+fn test_bare_call_in_a_nested_member_of_an_ambiguous_name() {
+    let g = graph(&[
+        (
+            "operators.py",
+            "class Operators:
+    def op(self, s): pass
+def op(a, b): pass
+",
+        ),
+        (
+            "a.py",
+            "class P:
+    class Comparator:
+        def operate(self, op, other):
+            return op(self, other)
+    if 1:
+        def reverse(self):
+            op = self.x
+            return op(1, 2)
+    def operate(self, op, other):
+        return op(self, other)
+",
+        ),
+    ]);
+    for s in [
+        "a_py_p_comparator_operate",
+        "a_py_p_reverse",
+        "a_py_p_operate",
+    ] {
+        assert!(g.from(s, &["calls"]).is_empty(), "{s}: {:#?}", g.edges);
+    }
+}
+
+// p8: a bare name imported from outside the corpus is no namesake of the corpus.
+#[test]
+fn test_bare_external_call_in_a_nested_member() {
+    let g = graph(&[
+        ("utils/__init__.py", ""),
+        ("utils/collections.py", "class OrderedDict:\n    pass\n"),
+        ("other.py", "def deque(): pass\n"),
+        (
+            "a.py",
+            "from collections import OrderedDict, deque
+class P:
+    class Info:
+        def __init__(self):
+            OrderedDict()
+            deque()
+            def inner(): OrderedDict()
+    if 1:
+        def c(self):
+            OrderedDict()
+            deque()
+",
+        ),
+    ]);
+    for s in ["a_py_p_info_init", "a_py_p_c"] {
+        assert!(g.from(s, &["calls"]).is_empty(), "{s}: {:#?}", g.edges);
+    }
+    assert!(
+        !g.edges
+            .iter()
+            .any(|e| e.contains(" calls utils_collections") || e.contains(" calls other_py")),
+        "{:#?}",
+        g.edges
+    );
+}

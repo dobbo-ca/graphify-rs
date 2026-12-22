@@ -2806,19 +2806,7 @@ impl Binder<'_, '_> {
                 }
                 // A Python def inside a method closes over the method's self. Such a def is
                 // no definition of the corpus.
-                let self_def = || {
-                    let mut slf = c.caller_id.as_str();
-                    let mut k = 0;
-                    while path::ext(&r.file) == ".py"
-                        && !slf.is_empty()
-                        && text(id_file, slf).is_empty()
-                        && k < 16
-                    {
-                        slf = text(owner, slf);
-                        k += 1;
-                    }
-                    slf
-                };
+                let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
                 if !tgt.is_empty() {
                 } else if let Some(name) = scoped {
@@ -2902,8 +2890,15 @@ impl Binder<'_, '_> {
                         && self.nested.contains(self_def())
                     {
                         let free = |id: &str| text(owner, id).is_empty();
-                        here = Cow::Owned(keep(&here, free));
-                        all = Cow::Owned(keep(&all, free));
+                        // Dropping methods must not make a name unique that they made ambiguous
+                        // for an ordinary caller, which binds only its own file's function then.
+                        if !here.iter().any(|id| free(id)) && !all.iter().all(|id| free(id)) {
+                            here = Cow::Borrowed(&[]);
+                            all = Cow::Borrowed(&[]);
+                        } else {
+                            here = Cow::Owned(keep(&here, free));
+                            all = Cow::Owned(keep(&all, free));
+                        }
                     }
                     // The candidates of a Rust `module::f()`, before any narrowing.
                     let rs_cands: Vec<String> = if module_path && langfamily::of(&r.file) == "rust"
@@ -4556,16 +4551,20 @@ impl Py<'_> {
         let own = keep(ids2(self.local, file, name), |id| {
             text(self.owner, id).is_empty()
         });
-        if !own.is_empty() || !seen.insert(key.clone()) {
-            return match own.as_slice() {
-                [id] => PyName::Def(id.clone()),
-                _ => PyName::Unknown,
-            };
+        let def = match own.as_slice() {
+            [] => None,
+            [id] => Some(PyName::Def(id.clone())),
+            _ => Some(PyName::Unknown),
+        };
+        if !seen.insert(key.clone()) {
+            return def.unwrap_or(PyName::Unknown);
         }
-        if let Some(as_) = self.reexports.get(&key) {
+        if def.is_some() || self.reexports.contains_key(&key) {
+            // A definition and an import of one name (`except ImportError: class conn`) must agree.
+            let as_ = self.reexports.get(&key).into_iter().flatten();
+            let from = as_.map(|a| self.imported(file, a, seen));
             let plain = self.plain(file, &[name]).into_iter().map(|(n, _)| n);
-            let from = as_.iter().map(|a| self.imported(file, a, seen));
-            return agreed(from.chain(plain).collect());
+            return agreed(def.into_iter().chain(from).chain(plain).collect());
         }
         if path::base(file) == "__init__.py"
             && let Some(f) = self.module(file, &format!(".{name}"))
@@ -4662,7 +4661,10 @@ impl Py<'_> {
         let name = segs[0];
         let mut rest = 1;
         let mut cur = first.unwrap_or_else(|| self.attr(&r.file, name, &mut HashSet::new()));
-        if cur == PyName::Unknown && !self.reexports.contains_key(&k2(&r.file, name)) {
+        let own = ids2(self.local, &r.file, name)
+            .iter()
+            .any(|id| text(self.owner, id).is_empty());
+        if cur == PyName::Unknown && !own && !self.reexports.contains_key(&k2(&r.file, name)) {
             let plain = self.plain(&r.file, segs);
             if !plain.is_empty() {
                 rest = plain.iter().map(|(_, k)| *k).max().unwrap_or(1);
@@ -4726,6 +4728,26 @@ impl Py<'_> {
     }
 }
 
+/// The definition of the corpus that a call of `caller` in `r` is made in: a Python def inside a
+/// method is none, so its method.
+fn py_self_def<'a>(
+    r: &Result,
+    mut caller: &'a str,
+    id_file: &HashMap<String, String>,
+    owner: &'a HashMap<String, String>,
+) -> &'a str {
+    let mut k = 0;
+    while path::ext(&r.file) == ".py"
+        && !caller.is_empty()
+        && text(id_file, caller).is_empty()
+        && k < 16
+    {
+        caller = text(owner, caller);
+        k += 1;
+    }
+    caller
+}
+
 /// Go `resolveImportGuided`: EXTRACTED calls edges for Python calls backed by explicit
 /// `from M import N [as L]` evidence, and the call sites it bound.
 fn resolve_import_guided(
@@ -4784,6 +4806,16 @@ fn resolve_import_guided(
             let Some(&a) = aliases.get(c.callee.as_str()) else {
                 continue;
             };
+            // D-235: in a nested member a name from outside the corpus binds nothing, neither
+            // by its module stem here nor by the alias index later.
+            if py
+                .nested
+                .contains(py_self_def(r, &c.caller_id, id_file, py.owner))
+                && py.external(r, &c.callee)
+            {
+                resolved.insert((c.caller_id.clone(), c.callee.clone(), c.loc));
+                continue;
+            }
             // The call walk binds the callee to an import inside the function, or to this one by
             // the path of its module: both go before the stem.
             let cm = r.call_mods.get(i).map_or("", String::as_str);
