@@ -793,7 +793,8 @@ def h(): return 1
     ]);
 }
 
-// r1, v1, r2: NEGATIVE. A qualifier that is a class and does not resolve binds no namesake.
+// r1, v1, r2: NEGATIVE. In a nested member a qualifier that does not resolve binds no namesake; a
+// top-level reference keeps the binding by name it had.
 #[test]
 fn test_unresolved_class_qualifier_binds_no_namesake() {
     let g = graph(&[
@@ -838,18 +839,20 @@ class T(A.Meta): pass
     for id in [
         "v_py_s_inner",
         "v_py_s_inner_go",
-        "v_py_stop",
-        "v_py_stop_go",
-        "c_py_top",
         "c_py_m_setup",
         "c_py_m_low",
         "r2_py_b_meta",
         "r2_py_b_meta_z",
-        "r2_py_t",
     ] {
         let got = g.from(id, &["inherits", "calls", "references"]);
         assert!(got.is_empty(), "{got:?}");
     }
+    g.has(&[
+        "v_py_stop inherits v_py_config",
+        "v_py_stop_go calls v_py_config_load",
+        "c_py_top inherits d_py_setup",
+        "r2_py_t inherits r2_py_meta",
+    ]);
 }
 
 // The module of a top-level reference keeps today's binding by name.
@@ -947,7 +950,8 @@ fn test_module_ids_stay_plain_beside_nested_members() {
 def _config(): return 1
 ";
     let b = "class S:
-    class Config: pass
+    class Config:
+        \"\"\"A docstring that is long enough to be a rationale node.\"\"\"
     if 1:
         def helper(self): return 1
 def _config(): return 1
@@ -1491,8 +1495,8 @@ class C(BaseModel.Config): pass
         "v_py_f references pkg_m_py_base_args",
         "v_py_q inherits pkg_m_py_base_args",
         "v_py_q_q calls pkg_m_py_base_args_go",
+        "v_py_c inherits other_py_config",
     ]);
-    assert!(g.from("v_py_c", &["inherits"]).is_empty());
 }
 
 // A name the class body assigns or imports, or `Cls.X = Y`, is no nested class: the name decides.
@@ -1797,7 +1801,8 @@ class K:
         "a_py_k3_in_go calls other_py_base_s",
         "a_py_z inherits other_py_base",
         "x_py_k_in inherits x_py_base",
-        "x_py_k_m references x_py_base",
+        // the reference of a top-level class's method is bound by name, as before
+        "x_py_k_m references other_py_base",
     ]);
 }
 
@@ -1846,4 +1851,201 @@ class Outer:
         g.from("c_py_outer_m", &["calls"]),
         ["c_py_outer_m calls c_py_outer_mk"]
     );
+}
+
+// m1_src_alias, q3, q4: a top-level reference whose path finds no class keeps its edge by name.
+#[test]
+fn test_top_level_reference_with_a_failed_path_binds_by_name() {
+    let g = graph(&[
+        ("src/mypkg/__init__.py", "from .core import Outer, DB\n"),
+        (
+            "src/mypkg/core.py",
+            "class Config:
+    def load(self): pass
+class Outer:
+    Config = Config
+class Model:
+    def save(self): pass
+DB = make()
+",
+        ),
+        (
+            "tests/t.py",
+            "from mypkg import Outer, DB
+from mypkg.core import Outer as O2
+def f(c: Outer.Config): c.load()
+def g(c: O2.Config): c.load()
+class U(DB.Model):
+    def go(self): self.save()
+class V(Outer.Config):
+    def go(self): self.load()
+",
+        ),
+    ]);
+    g.has(&[
+        "tests_t_py_f references src_mypkg_core_py_config",
+        "tests_t_py_g references src_mypkg_core_py_config",
+        "tests_t_py_u inherits src_mypkg_core_py_model",
+        "tests_t_py_u_go calls src_mypkg_core_py_model_save",
+        "tests_t_py_v inherits src_mypkg_core_py_config",
+        "tests_t_py_v_go calls src_mypkg_core_py_config_load",
+    ]);
+    let g = graph(&[
+        (
+            "schemas.py",
+            "class UserOut:
+    def dump(self): pass
+class UserIn:
+    def load(self): pass
+",
+        ),
+        (
+            "views.py",
+            "import schemas
+class UserView:
+    Schemas = schemas
+    def get(self) -> Schemas.UserOut: pass
+    def post(self, body: Schemas.UserIn): body.load()
+",
+        ),
+        ("models.py", "class Row:\n    def save(self): pass\n"),
+        (
+            "base.py",
+            "from models import Row
+class BaseRepo:
+    Model = Row
+    Row = Row
+",
+        ),
+        (
+            "repo.py",
+            "from base import BaseRepo
+class Repo(BaseRepo):
+    pass
+def f(r: Repo.Row): r.save()
+class X(Repo.Row):
+    def go(self): self.save()
+",
+        ),
+    ]);
+    g.has(&[
+        "views_py_userview_get references schemas_py_userout",
+        "views_py_userview_post references schemas_py_userin",
+        "repo_py_f references models_py_row",
+        "repo_py_x inherits models_py_row",
+        "repo_py_x_go calls models_py_row_save",
+    ]);
+}
+
+// n9b: a def in a function keeps its plain id beside a nested class.
+#[test]
+fn test_nested_class_moves_no_local_def() {
+    let g = graph(&[(
+        "a.py",
+        "class X:
+    class Y_Z:
+        def go(self): return 1
+def x_y():
+    def z(): return 1
+    return z()
+class P:
+    class Q:
+        def R(self): return 1
+    class Q_R:
+        def go(self): return 1
+    def q(self):
+        def r(): return 1
+        return r()
+",
+    )]);
+    g.has(&[
+        "a_py_x_y contains a_py_x_y_z",
+        "a_py_p_q contains a_py_p_q_r",
+    ]);
+    let labels = g.nodes("a.py").join("\n");
+    for want in ["a_py_x_y_z z() L5", "a_py_p_q_r r() L13"] {
+        assert!(labels.contains(want), "{want}: {labels}");
+    }
+}
+
+// m10_cond: a name the calling function binds is not the class of that name.
+#[test]
+fn test_conditional_method_and_a_local_of_the_class_name() {
+    let g = graph(&[(
+        "a.py",
+        "class client:
+    if 1:
+        def send(self): pass
+def f(client): client.send()
+def g():
+    client = mk()
+    client.send()
+def h():
+    for client in x: client.send()
+def i(client):
+    def j(): client.send()
+def k(): return [client.send() for client in x]
+def ok(x: client): client.send()
+",
+    )]);
+    let calls: Vec<&String> = g.edges.iter().filter(|e| e.contains(" calls ")).collect();
+    assert_eq!(calls, ["a_py_ok calls a_py_client_send"]);
+}
+
+// jinja2 `nodes.Template`: a path that finds a class wins over a namesake of the file.
+#[test]
+fn test_top_level_reference_binds_the_class_its_path_finds() {
+    let g = graph(&[
+        ("j/__init__.py", ""),
+        ("j/nodes.py", "class Template: pass\n"),
+        (
+            "j/env.py",
+            "from . import nodes
+class Template: pass
+def f(t: nodes.Template): return t
+",
+        ),
+        (
+            "j/ext.py",
+            "from . import nodes\ndef f(t: nodes.Template): return t\n",
+        ),
+    ]);
+    for f in ["env", "ext"] {
+        assert_eq!(
+            g.from(&format!("j_{f}_py_f"), &["references"]),
+            [format!("j_{f}_py_f references j_nodes_py_template")]
+        );
+    }
+}
+
+// `Path._copy_from_file` of pathlib, a known limit: behind a star import a bare builtin call binds a namesake of
+// the corpus, in a conditional def as in any other.
+#[test]
+fn test_builtin_call_behind_a_star_import() {
+    let g = graph(&[
+        ("loc.py", "def open(x): return x\n"),
+        (
+            "a.py",
+            "from os import *
+class P:
+    def go(self): return open(self)
+    def redef(self): return 1
+    if X:
+        def redef(self): return open(self)
+",
+        ),
+        (
+            "b.py",
+            "import os
+class P:
+    if X:
+        def go(self): return open(self)
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_p_go calls loc_py_open",
+        "a_py_p_redef calls loc_py_open",
+    ]);
+    g.lacks(&["b_py_p_go calls loc_py_open"]);
 }

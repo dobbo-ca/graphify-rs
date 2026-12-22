@@ -43,7 +43,6 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
                 p.py_statement(n, src);
             }
         }
-        p.py_module_attrs(root, src);
         // The names a module-level def, class or from-import of the file binds.
         for d in &p.b.res.defs {
             // D-235: `id` claims the module-level spelling of the name, which a nested member
@@ -80,6 +79,10 @@ pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 /// binds it to that class's method or to nothing.
 pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 
+/// D-235: the mark on a receiver whose first name the function around the call binds without a
+/// type: it is not the class of that name.
+pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
+
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
 /// below it alone: `func` and the body are those of the function around. `outer` is the function
 /// a def is made in, which runs its defaults; `local` marks a method of a class made in a
@@ -87,6 +90,8 @@ pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 #[derive(Clone)]
 struct PyScope {
     id: String,
+    /// D-235: `id` as the names spell it, before a salt.
+    plain: String,
     /// Go `fn`.
     func: String,
     outer: String,
@@ -421,19 +426,13 @@ impl<'t> Py<'t> {
                 "import_statement" | "import_from_statement" => {
                     py_import_names(m, src, &mut |local, val| {
                         py_in_func_alias(&mut self.b, local, val, line(m));
-                        self.b.res.py_attrs.push(format!("{class_id}\0{local}"));
                         if let Some(s) = self.py_scope.last_mut() {
                             s.insert(local.to_string(), false);
                         }
                     });
                     continue;
                 }
-                "expression_statement" => {
-                    let mut names = HashSet::new();
-                    py_binds(m, src, false, &mut names);
-                    self.py_attrs(class_id, names);
-                    continue;
-                }
+                "expression_statement" => continue,
                 k => {
                     let was = self.in_err;
                     self.in_err |= k == "ERROR";
@@ -608,6 +607,7 @@ impl<'t> Py<'t> {
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
             id: caller_id.to_string(),
+            plain: self.b.unsalted(caller_id),
             func: caller_id.to_string(),
             outer: String::new(),
             end: func.end_byte(),
@@ -666,8 +666,10 @@ impl<'t> Py<'t> {
                 };
                 let mut sc = inn.clone();
                 sc.id = make_id(&[&inn.id, &name]);
+                sc.plain = make_id(&[&inn.plain, &name]);
                 sc.end = c.end_byte();
                 if c.kind() == "function_definition" {
+                    super::idsalt::note(&sc.plain, "", "");
                     // ponytail: one more part keeps the def off the id of a
                     // module-level def or method `outer_name`; a def of that
                     // longer name still collides.
@@ -770,13 +772,14 @@ impl<'t> Py<'t> {
             }
             true
         });
+        let is_bound = |name: &str, at: u32| {
+            let r = bound.get(name);
+            r.is_some_and(|r| r.iter().any(|&(lo, hi)| lo <= at && at < hi))
+        };
         // imported is what name names by an import no other binding hides: one inside the
         // caller or a function around it before one of the module.
         let imported = |caller: &str, name: &str, at: u32| -> (String, bool) {
-            if bound
-                .get(name)
-                .is_some_and(|r| r.iter().any(|&(lo, hi)| lo <= at && at < hi))
-            {
+            if is_bound(name, at) {
                 return (String::new(), false);
             }
             for s in py_chain(&parent, caller) {
@@ -879,6 +882,10 @@ impl<'t> Py<'t> {
                 {
                     typed = true;
                     recv.clone_from(t);
+                } else if !is_self_recv(&recv)
+                    && is_bound(recv.split('.').next().unwrap_or(""), c.at)
+                {
+                    recv.insert_str(0, PY_LOCAL_RECV);
                 }
                 if c.prop {
                     // Only a receiver typed as a call's is; `self` is, but not for a field the
@@ -1481,12 +1488,6 @@ fn py_singletons(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     typ
 }
 
-/// Whether a name is spelled like a class.
-pub(crate) fn py_class_like(s: &str) -> bool {
-    let first = s.trim_start_matches('_').chars().next();
-    first.is_some_and(gostd::unicode::is_upper)
-}
-
 impl Py<'_> {
     /// Go `pyQual`: marks the type reference added since `before` as qualified when n is `q.Name`,
     /// `q.Name[...]` or `q.Name(...)`, and (D-235) as scoped when its first name is a class or an
@@ -1511,39 +1512,6 @@ impl Py<'_> {
             .py_scope
             .last()
             .is_some_and(|s| s.contains_key(first.unwrap_or(&t.name)));
-    }
-
-    /// D-235: records the names an assignment binds in the class or module `owner`.
-    fn py_attrs(&mut self, owner: &str, names: HashSet<String>) {
-        let mut names: Vec<String> = names.into_iter().collect();
-        names.sort();
-        let attrs = names.into_iter().map(|n| format!("{owner}\0{n}"));
-        self.b.res.py_attrs.extend(attrs);
-    }
-
-    /// D-235: the module's variables spelled like a class (`DB = make()`), and the name of every
-    /// `Cls.X = Y` of the file under `Cls`: the class can be of another file.
-    fn py_module_attrs(&mut self, root: Node<'_>, src: &[u8]) {
-        let mut names = HashSet::new();
-        py_binds(root, src, false, &mut names);
-        names.retain(|n| py_class_like(n));
-        let file_id = self.b.file_id.clone();
-        self.py_attrs(&file_id, names);
-        let mask = *PY_BIND_KINDS.get().expect("register_kinds");
-        walk_kinds(Some(root), mask, |c| {
-            let left = c.child_by_field_name("left");
-            if c.kind() == "assignment"
-                && let Some(l) = left.filter(|l| l.kind() == "attribute")
-            {
-                let class = field_text(l, "object", src);
-                let class = class.rsplit('.').next().unwrap_or("");
-                if py_class_like(class) {
-                    let attr = format!("{class}\0{}", field_text(l, "attribute", src));
-                    self.b.res.py_attrs.push(attr);
-                }
-            }
-            true
-        });
     }
 
     /// D-137: the `self.x` fields the methods of the class around `func` give one class each

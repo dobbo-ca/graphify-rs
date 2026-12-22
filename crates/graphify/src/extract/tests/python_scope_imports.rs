@@ -40,11 +40,11 @@ fn test_py_param_shadow_stays_in_its_scope() {
     );
     let got = calls(src);
     let want = [
-        ("getcwd", "os", ""),
+        ("getcwd", "\0pl:os", ""),
         ("listdir", "os", "os"),
-        ("walk", "os", ""),
+        ("walk", "\0pl:os", ""),
         ("stat", "os", "os"),
-        ("chdir", "os", ""),
+        ("chdir", "\0pl:os", ""),
         ("mkdir", "os", "os"),
     ];
     assert_eq!(got.len(), want.len(), "calls = {got:?}\nwant {want:?}");

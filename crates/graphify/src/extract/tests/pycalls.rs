@@ -48,18 +48,18 @@ fn test_py_calls_one_walk() {
     }
     // make() in the parameter list is not a call of the body; late is bound
     // twice with different types so it stays untyped; json is rebound by the
-    // for loop so it is no longer the module.
+    // for loop so it is no longer the module. `\0pl:` marks the two (D-235).
     let want = [
         ("go", "Client", "", "L8"),
         ("send", "Client", "", "L9"),
         ("getcwd", "os", "os", "L10"),
-        ("dumps", "json", "", "L11"),
+        ("dumps", "\0pl:json", "", "L11"),
         ("plain", "", "", "L12"),
-        ("close", "late", "", "L13"),
+        ("close", "\0pl:late", "", "L13"),
         ("Client", "", "", "L14"),
         ("Client", "", "", "L15"),
         ("other", "", "", "L16"),
-        ("loads", "json", "", "L18"),
+        ("loads", "\0pl:json", "", "L18"),
         ("ping", "Client", "", "L20"),
     ];
     assert_eq!(got.len(), want.len(), "calls = {got:?}\nwant {want:?}");

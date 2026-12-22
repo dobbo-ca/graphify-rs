@@ -171,6 +171,15 @@ impl Builder {
         id
     }
 
+    /// The id a claimed `id` has without a salt.
+    pub(crate) fn unsalted(&self, id: &str) -> String {
+        let raws = self.raws.borrow();
+        raws.get(id).map_or_else(
+            || id.to_string(),
+            |raw| self.plain_id(&raw.split('\0').collect::<Vec<_>>()),
+        )
+    }
+
     /// The id of the member `name` of the declaration `owner_id` (a member of a salted owner is
     /// keyed under the salted id, as upstream does).
     pub(crate) fn child_id(&self, owner_id: &str, name: &str) -> String {

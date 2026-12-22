@@ -170,7 +170,7 @@ thread_local! {
 }
 
 /// [`Builder::claim`](super::builder::Builder::claim) tells the first pass what it claimed
-/// and the id it gave.
+/// and the id it gave. An empty `raw` is a Python def in a function, which claims no id (D-235).
 pub(crate) fn note(plain: &str, raw: &str, id: &str) {
     SCAN.with(|s| {
         if let Some(r) = s.borrow_mut().record.as_mut() {
@@ -234,7 +234,11 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .filter(|(_, v)| v.len() > 1)
         .filter_map(|(plain, v)| {
             let old: Vec<&str> = v.iter().copied().filter(|raw| !in_nested(raw)).collect();
-            let v = if old.is_empty() { v } else { old };
+            let mut v = if old.is_empty() { v } else { old };
+            // A def in a function takes the id before a nested class alone.
+            if v.len() > 1 {
+                v.retain(|raw| !raw.is_empty());
+            }
             let public = |raw: &&str| {
                 let name = raw.rsplit('\0').next().unwrap_or(*raw);
                 if go {
