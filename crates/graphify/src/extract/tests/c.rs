@@ -119,13 +119,21 @@ fn include_binds_a_header_by_path_suffix_d238() {
         ("b/dup.h", "\n"),
         ("near.h", "\n"),
         ("x/inc/near.h", "\n"),
+        ("compat/sys/param.h", "\n"),
+        ("compat/linux/types.h", "\n"),
+        ("compat/asm-generic/io.h", "\n"),
+        ("compat/netinet/in.h", "\n"),
         (
             "x/src/main.c",
             "#include \"util.h\"\n#include \"liba/bus.h\"\n#include <conf.h>\n\
              #include \"only.h\"\n#include <only.h>\n#include \"dup.h\"\n#include \"near.h\"\n\
              #include \"Cased.h\"\nvoid go(void) { helper(); }\n",
         ),
-        ("x/src/m.cpp", "#include <liba/pub.hpp>\n"),
+        (
+            "x/src/m.cpp",
+            "#include <liba/pub.hpp>\n#include <sys/param.h>\n#include <asm-generic/io.h>\n\
+             #include <netinet/in.h>\n#include \"linux/types.h\"\n",
+        ),
     ];
     let root = TempDir::new();
     for (f, src) in tree {
@@ -159,68 +167,89 @@ fn include_binds_a_header_by_path_suffix_d238() {
             "x/inc/near.h",
         ])
     );
+    // An angle include under a system directory keeps its stub; the quoted spelling binds.
     assert_eq!(
         bound("x/src/m.cpp"),
-        BTreeSet::from(["include/liba/pub.hpp"])
+        BTreeSet::from(["compat/linux/types.h", "include/liba/pub.hpp"])
     );
-    // The resolved include also picks the callee out of the two headers that define it.
-    let calls: Vec<&str> = ext
-        .edges
-        .iter()
-        .filter(|e| e.relation.as_str() == "calls")
-        .map(|e| e.target.as_str())
-        .collect();
-    assert_eq!(calls, [make_id(&["include/util.h", "helper"])]);
+    // The header gets the import edge only: it picks no callee out of the two that define it.
+    let calls = ext.edges.iter().filter(|e| e.relation.as_str() == "calls");
+    assert_eq!(calls.count(), 0);
 }
 
-/// D-238: a header found by path suffix picks no callee where the caller's own file defines one of
-/// that name, and a root-relative include keeps the file at that path.
+/// D-238: a header found by path suffix is evidence for no call or reference: every other edge
+/// is the one an include of no corpus file gives.
 #[test]
-fn include_by_suffix_does_not_outrank_the_own_file_d238() {
+fn include_by_suffix_changes_no_other_edge_d238() {
     kinds::register_kinds();
     let tree: &[(&str, &str)] = &[
         (
-            "include/core/filter.h",
-            "namespace core { inline int RunCall(int x) { return x; } }\ninline int idx() { return 0; }\n",
+            "include/pkg/status.h",
+            "#include \"pkg/impl/status.h\"\n#include \"pkg/impl/config.h\"\n",
         ),
         (
-            "test/chain_test.cc",
-            "#include \"core/filter.h\"\nclass ChainTest { int RunCall(int d) { return d; } };\n\
-             TEST_F(ChainTest, Empty) { RunCall(1); }\n",
+            "include/pkg/impl/status.h",
+            "class Status { public: Status(int c) {} };\n",
         ),
         (
-            "test/base.cc",
-            "#include \"core/filter.h\"\nclass A { int idx() { return 1; } };\n\
-             class B { int idx() { return 2; } };\nclass C : public A { void go() { idx(); } };\n",
+            "include/pkg/impl/config.h",
+            "namespace util { typedef int Status; }\n",
         ),
-        ("src/util/log.h", "\n"),
-        ("tests/src/util/log.h", "\n"),
-        ("tests/unit/m.c", "#include \"src/util/log.h\"\n"),
+        (
+            "include/pkg/impl/serialize.h",
+            "#include \"pkg/status.h\"\n#include \"pkg/impl/config.h\"\n\
+             inline Status go() { return Status(1); }\n",
+        ),
+        (
+            "include/hook.h",
+            "struct hook_opt { int n; };\nvoid hook_opt(struct hook_opt *o);\n\
+             class Base { public: void run() {} };\n\
+             class writer { public: void print(int x) {} };\n",
+        ),
+        (
+            "src/hook.c",
+            "#include \"hook.h\"\nvoid hook_opt(struct hook_opt *o) {}\n",
+        ),
+        (
+            "src/use.c",
+            "#include \"hook.h\"\nvoid go(void) { hook_opt(0); }\n",
+        ),
+        (
+            "test/t.cc",
+            "#include \"hook.h\"\nclass D : public Base { void f(Base *b) { fmt::print(1); run(); b->run(); } };\n",
+        ),
+        ("other/base.h", "class Base { public: void run() {} };\n"),
     ];
-    let root = TempDir::new();
-    for (f, src) in tree {
-        root.write(f, src.as_bytes());
-    }
-    let results: Vec<_> = tree
-        .iter()
-        .map(|(f, _)| file(root.path(), f).unwrap_or_else(|e| panic!("File({f}): {e}")))
-        .collect();
-    let files: Vec<String> = tree.iter().map(|(f, _)| f.to_string()).collect();
-    let ext = resolve(&results, &files, 1);
-
-    let header = make_id(&["include/core/filter.h"]);
-    let into_header: Vec<(&str, &str)> = ext
-        .edges
-        .iter()
-        .filter(|e| e.relation.as_str() == "calls" && e.target.starts_with(&header))
-        .map(|e| (e.source.as_str(), e.target.as_str()))
-        .collect();
-    assert!(into_header.is_empty(), "{into_header:?}");
-    let includes: Vec<&str> = ext
-        .edges
-        .iter()
-        .filter(|e| e.relation.as_str() == "imports" && e.source == make_id(&["tests/unit/m.c"]))
-        .map(|e| e.target.as_str())
-        .collect();
-    assert_eq!(includes, [make_id(&["src/util/log.h"])]);
+    // Every include renamed to a header the corpus lacks is the corpus main reads.
+    let edges = |missing: bool| -> Vec<(String, String, String)> {
+        let root = TempDir::new();
+        for (f, src) in tree {
+            let src = if missing {
+                src.replace(".h\"", ".gone.h\"")
+            } else {
+                src.to_string()
+            };
+            root.write(f, src.as_bytes());
+        }
+        let results: Vec<_> = tree
+            .iter()
+            .map(|(f, _)| file(root.path(), f).unwrap_or_else(|e| panic!("File({f}): {e}")))
+            .collect();
+        let files: Vec<String> = tree.iter().map(|(f, _)| f.to_string()).collect();
+        let mut out: Vec<_> = resolve(&results, &files, 1)
+            .edges
+            .iter()
+            .filter(|e| !e.relation.as_str().starts_with("imports"))
+            .map(|e| {
+                (
+                    e.source.clone(),
+                    e.relation.as_str().to_string(),
+                    e.target.clone(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(edges(false), edges(true));
 }

@@ -502,8 +502,6 @@ pub fn resolve_parts(
     // The corpus files of each import, the per-file lists the calls read, and which imports
     // are external.
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    // D-238: the same without the headers a C/C++ include finds by path suffix.
-    let mut near_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
@@ -514,7 +512,7 @@ pub fn resolve_parts(
         for im in &r.imps {
             let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
             // Only the Go import edge reaches test files (D-175); the call evidence does not.
-            let te = if im.file.ends_with(".go") {
+            let mut te = if im.file.ends_with(".go") {
                 import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
             } else {
                 t.clone()
@@ -529,13 +527,13 @@ pub fn resolve_parts(
                     .entry(im.file.clone())
                     .or_default()
                     .push(t.clone());
-                if (im.rel || im.spec.starts_with('.'))
-                    && t[..] == [path::join(&[&path::dir(&im.file), &im.spec])]
-                {
-                    near_targets
-                        .entry(im.file.clone())
-                        .or_default()
-                        .push(t.clone());
+            }
+            // D-238: a header found by path suffix gets the import edge and nothing else: it is
+            // set after `external` and `imp_targets`, which the calls read.
+            if te.is_empty() {
+                let header = resolve_c_header(im, &corpus);
+                if !header.is_empty() {
+                    te.push(header);
                 }
             }
             per.push(te);
@@ -1363,7 +1361,6 @@ pub fn resolve_parts(
         supers: &supers,
         open_super: &open_super,
         imp_targets: &imp_targets,
-        near_targets: &near_targets,
         external: &external,
         cs: &cs,
         cpp: &cpp,
@@ -2464,7 +2461,6 @@ struct Binder<'a, 'j> {
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
-    near_targets: &'a HashMap<String, Vec<Vec<String>>>,
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
     cpp: &'a CppTypes,
@@ -2576,7 +2572,6 @@ impl Binder<'_, '_> {
         let corpus = self.py.corpus;
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let imported = ImportedSet::new(self.imp_targets);
-        let near = ImportedSet::new(self.near_targets);
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
@@ -3033,12 +3028,6 @@ impl Binder<'_, '_> {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
-                    // D-238: a C/C++ file that defines the callee takes no evidence from a header
-                    // its include only finds by path suffix.
-                    let own_c = !here.is_empty() && {
-                        let ext = to_lower(path::ext(&r.file));
-                        is_c_source(&ext) || is_c_header(&ext)
-                    };
                     // D-235: a bare call in a nested member names no method: nothing else holds
                     // back the guess, as its own name is no candidate.
                     if c.recv.is_empty()
@@ -3474,8 +3463,7 @@ impl Binder<'_, '_> {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
                     } else if tgt.is_empty() {
-                        let evidence = if own_c { &near } else { &imported };
-                        tgt = disambiguate(&all, &r.file, id_file, evidence);
+                        tgt = disambiguate(&all, &r.file, id_file, &imported);
                         if all.is_empty()
                             && !c.recv.is_empty()
                             && !local_recv
@@ -5278,21 +5266,34 @@ pub(crate) fn import_targets(
                     return vec![t];
                 }
             }
-            // D-238: a quoted or `<dir/x.h>` include that is not beside the includer.
-            let ext = to_lower(path::ext(from));
-            if (is_c_source(&ext) || is_c_header(&ext)) && (im.rel || im.spec.contains('/')) {
-                add(&mut out, resolve_c_header(from, &im.spec, corpus));
-            }
         }
     }
     out
 }
 
-/// D-238, upstream `_resolve_c_include_edges`: the header whose path ends in `spec`, exact case
-/// before any case; of several, the one sharing the most leading directories with `from`, and ""
-/// on a tie. A `spec` with a `/` that is a header's whole path names that one.
-fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
-    let spec = spec.replace('\\', "/");
+/// D-238, upstream `_resolve_c_include_edges`: for a quoted or `<dir/x.h>` include of a C/C++
+/// file, the header whose path ends in the spec, exact case before any case; of several, the one
+/// sharing the most leading directories with the includer, and "" on a tie. A spec with a `/`
+/// that is a header's whole path names that one. An angle include under a system directory
+/// names none.
+fn resolve_c_header(im: &Imp, corpus: &Corpus) -> String {
+    const SYSTEM: [&str; 7] = [
+        "sys/",
+        "linux/",
+        "asm/",
+        "asm-generic/",
+        "net/",
+        "netinet/",
+        "arpa/",
+    ];
+    let ext = to_lower(path::ext(&im.file));
+    if !(is_c_source(&ext) || is_c_header(&ext))
+        || !(im.rel || im.spec.contains('/'))
+        || (!im.rel && SYSTEM.iter().any(|d| im.spec.starts_with(d)))
+    {
+        return String::new();
+    }
+    let spec = im.spec.replace('\\', "/");
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
         return String::new();
     }
@@ -5311,7 +5312,7 @@ fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
         let low = to_lower(&spec);
         hits = named.iter().filter(|f| ends(&to_lower(f), &low)).collect();
     }
-    let dir = path::dir(from);
+    let dir = path::dir(&im.file);
     let shared = |f: &str| {
         let d = path::dir(f);
         dir.split('/')

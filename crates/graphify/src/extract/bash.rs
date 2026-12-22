@@ -73,7 +73,9 @@ fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut set = HashSet::new();
     n.preorder(|c| {
         match c.kind() {
-            "variable_assignment" if !bash_own_dir(&field_text(c, "value", src)) => {
+            "variable_assignment"
+                if !(bash_own_dir(&field_text(c, "value", src)) && bash_pwd_after_cd(c, src)) =>
+            {
                 set.insert(field_text(c, "name", src));
             }
             "for_statement" => {
@@ -118,6 +120,28 @@ fn bash_own_dir(value: &str) -> bool {
         && v.matches("cd ").count() <= 1
         && (v.contains("$0") || v.contains("BASH_SOURCE"))
         && !v.replace("/dev/null", "").contains('/')
+}
+
+/// D-238: every command of `n` that follows its `cd` is a `pwd` with flags only.
+fn bash_pwd_after_cd(n: Node<'_>, src: &[u8]) -> bool {
+    let mut cd_end = None;
+    let mut ok = true;
+    n.preorder(|c| {
+        if c.kind() == "command" {
+            match cd_end {
+                None if field_text(c, "name", src) == "cd" => cd_end = Some(c.end_byte()),
+                // one inside the `cd`'s own argument is not after it
+                Some(end) if c.start_byte() >= end => {
+                    let text = node_text(c, src);
+                    let mut words = gostd::strings::fields(&text).into_iter();
+                    ok &= words.next() == Some("pwd") && words.all(|w| w.starts_with('-'));
+                }
+                _ => {}
+            }
+        }
+        true
+    });
+    ok
 }
 
 /// `s` split after its leading variable name.

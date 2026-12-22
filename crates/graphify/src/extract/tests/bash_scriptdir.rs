@@ -276,6 +276,10 @@ fn test_source_of_a_variable_the_file_sets_makes_no_edge_d238() {
         r#"ROOT="$(cd "$(dirname "$0")" && cd .. && pwd)""#,
         r#"D="$(dirname "$0")"; ROOT="$D/..""#,
         r#"ROOT=$(pwd)"#,
+        r#"ROOT="$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)""#,
+        r#"ROOT="$(cd "$(dirname "$BASH_SOURCE")" && find_root)""#,
+        r#"ROOT="$(cd "$(dirname "$0")"; pushd .. >/dev/null; pwd)""#,
+        r#"ROOT="$(cd "$(dirname "$0")" && pwd | xargs dirname)""#,
     ] {
         let src = format!("{set}\nfoo() {{ source \"$ROOT/lib/common.sh\"; common; }}\n");
         root.write("scripts/x.sh", src.as_bytes());
@@ -297,6 +301,7 @@ fn test_source_of_a_variable_the_file_sets_makes_no_edge_d238() {
         r#"ROOT="$(cd "$(dirname "$0")"; pwd)""#,
         r#"ROOT="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd -P)""#,
         r#"ROOT="$(dirname "$(readlink -f "$BASH_SOURCE")")""#,
+        r#"ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" >/dev/null && pwd -P 2>/dev/null)""#,
         r#"[ -n "${ROOT:-}" ]"#,
     ] {
         let src = format!("{set}\nsource \"$ROOT/lib/common.sh\"\n");
