@@ -544,6 +544,14 @@ pub fn resolve_parts(
                 let mut found = resolve_c_header(im, &corpus);
                 if found.is_empty() {
                     found = workspace_target(im, &corpus);
+                    // A JSON file without a node would lose the edge: the stub stays.
+                    if found.ends_with(".json")
+                        && !results
+                            .iter()
+                            .any(|r| r.nodes.iter().any(|n| n.source_file == found))
+                    {
+                        found.clear();
+                    }
                 }
                 if !found.is_empty() {
                     te.push(found);
@@ -3796,7 +3804,12 @@ impl<'a> Binder<'a, '_> {
                         || (cross
                             && ((!sym_bound(&tgt) && !imported.has(&r.file, text(id_file, &tgt)))
                                 || self.refd.contains(&k2(&c.caller_id, &tgt))))
-                        || (c.caller_id == make_id(&[&r.file]) && sym_bound(&tgt))
+                        // A top-level `new` of an imported class draws no call. A target
+                        // that only other evidence gave stays.
+                        || (c.caller_id == make_id(&[&r.file])
+                            && (sym_imp(&tgt)
+                                || (ws_call == Some(tgt.as_str())
+                                    && !imported.has(&r.file, text(id_file, &tgt)))))
                     {
                         tgt.clear();
                     }

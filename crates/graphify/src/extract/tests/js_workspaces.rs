@@ -424,3 +424,32 @@ fn a_named_re_export_from_outside_hides_the_star() {
         );
     }
 }
+
+// A top-level `new` keeps the call that the same file gave it through a relative import; a JSON
+// file without a node keeps the import's stub.
+#[test]
+fn resolving_a_package_takes_no_edge_away() {
+    let got = edges(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("packages/x/package.json", r#"{"name":"@w/x"}"#),
+        ("packages/x/index.ts", "export * from './c';"),
+        (
+            "packages/x/c.ts",
+            "export class C { m(){} }\nexport function run(){}",
+        ),
+        ("packages/x/data.json", "{\"a\":[1,2]}"),
+        (
+            "app/a.ts",
+            "import { C } from '@w/x';\nimport { run } from '../packages/x/c';\nimport d from '@w/x/data.json';\nbeforeAll(() => { const c = new C(); run(); });",
+        ),
+    ]);
+    assert!(
+        got.contains("app/a.ts:a.ts calls packages/x/c.ts:C"),
+        "{got:#?}"
+    );
+    assert!(
+        got.iter()
+            .any(|e| e == "app/a.ts:a.ts imports_from :ref_w_x"),
+        "{got:#?}"
+    );
+}
