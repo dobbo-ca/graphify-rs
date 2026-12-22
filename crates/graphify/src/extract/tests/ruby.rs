@@ -384,7 +384,7 @@ fn test_ambiguous_constant_receiver_emits_no_edge() {
     );
 }
 
-// pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 emits none for `extend self` either -> P3
+// D-231: upstream emits no mixes_in edge for `extend self` or a variable argument
 // ruby test (ihc.33): needs resolve
 #[test]
 fn test_extend_self_and_nonconstant_args_emit_no_mixin() {
@@ -395,7 +395,7 @@ fn test_extend_self_and_nonconstant_args_emit_no_mixin() {
     assert!(mix.is_empty(), "{mix:?}");
 }
 
-// pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 emits none for an undefined module either -> P3
+// D-231: upstream emits no mixes_in edge for an undefined module
 // ruby test (ihc.33): needs resolve
 #[test]
 fn test_include_of_undefined_or_ambiguous_module_emits_no_edge() {
@@ -408,7 +408,7 @@ fn test_include_of_undefined_or_ambiguous_module_emits_no_edge() {
     );
 }
 
-// pins Go v0.12.0 (holds because Go emits no mixes_in edge); upstream 0.9.107 refuses `extend ActiveSupport::Concern` for a local `Concern` -> P3
+// D-231: upstream refuses `extend ActiveSupport::Concern` for a local `Concern`
 // ruby test (ihc.33): needs resolve
 #[test]
 fn test_qualified_external_mixin_does_not_bind_to_local() {
@@ -425,6 +425,38 @@ fn test_qualified_external_mixin_does_not_bind_to_local() {
     let mix = pairs(&ext, "mixes_in");
     assert!(!mix.contains(&("Post".to_string(), "Concern".to_string())));
     assert!(mix.is_empty(), "{mix:?}");
+}
+
+// D-231: `include`/`extend`/`prepend` of a corpus module is a mixes_in edge, resolved
+// lexically (innermost scope first, `::` pins top level), else by a unique last segment.
+#[test]
+fn test_mixins_resolve_lexically_d231() {
+    let ext = run(&[
+        (
+            "a.rb",
+            "module Outer\n  module Greet; end\n  class Foo\n    include Greet\n    include ::Top\n    class << self\n      include Sing\n    end\n  end\nend\nmodule Top; end\nmodule Sing; end\nmodule Dup; end\nclass Bar\n  include Outer::Greet\n  include Dup\n  extend Comparable\n  prepend A::B\nend\n",
+        ),
+        ("b.rb", "class Dup; end\nclass Baz\n  include Greet\nend\n"),
+    ]);
+    let mix: Vec<(String, String)> = pairs(&ext, "mixes_in").into_iter().collect();
+    let want: Vec<(String, String)> = [
+        ("Bar", "Outer::Greet"),
+        ("Baz", "Outer::Greet"),
+        ("Outer::Foo", "Outer::Greet"),
+        ("Outer::Foo", "Sing"),
+        ("Outer::Foo", "Top"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    assert_eq!(mix, want);
+    let edges: Vec<&Edge> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "mixes_in")
+        .collect();
+    assert_eq!(edges.len(), want.len());
+    assert!(edges.iter().all(|e| e.confidence == Confidence::EXTRACTED));
 }
 
 // D-040: `foo`, `foo!`, `foo?` and `foo=` are four nodes (Go: one id, the first declared names it).

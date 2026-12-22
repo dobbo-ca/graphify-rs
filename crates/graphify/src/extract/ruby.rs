@@ -5,7 +5,7 @@
 //!
 //! Go keeps `rubyMethods` on its one `builder`; here it is a field of [`Rb`], beside a `Builder`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -15,7 +15,9 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::first_named;
+use crate::langfamily;
 use crate::model::{Confidence, Edge, Relation};
+use gostd::strings::to_lower;
 
 /// Go `rubyMethodKinds` (`ruby.go:168`): the mask of `method`.
 static RUBY_METHOD_KINDS: OnceLock<u32> = OnceLock::new();
@@ -287,6 +289,36 @@ impl Rb {
         let Some(body) = ruby_body(n) else {
             return;
         };
+        // D-231: `include`/`extend`/`prepend <Const>` in the body, or in its `class << self`, mixes
+        // the module in; resolve binds the full path lexically, as upstream.
+        let sing = (0..body.child_count())
+            .filter_map(|i| body.child(i))
+            .filter(|c| {
+                c.kind() == "singleton_class"
+                    && c.child_by_field_name("value").is_some_and(|v| v.kind() == "self")
+            })
+            .filter_map(|c| c.child_by_field_name("body"));
+        for b in std::iter::once(body).chain(sing) {
+            for s in (0..b.child_count()).filter_map(|i| b.child(i)) {
+                if s.kind() != "call"
+                    || s.child_by_field_name("receiver").is_some()
+                    || !s.child_by_field_name("method").is_some_and(|m| {
+                        matches!(&*node_text(m, src), "include" | "extend" | "prepend")
+                    })
+                {
+                    continue;
+                }
+                let Some(args) = s.child_by_field_name("arguments") else {
+                    continue;
+                };
+                for a in (0..args.child_count()).filter_map(|i| args.child(i)) {
+                    if matches!(a.kind(), "constant" | "scope_resolution") {
+                        self.b
+                            .type_ref(&type_id, &node_text(a, src), "mixes_in", line(s));
+                    }
+                }
+            }
+        }
         let depth = self.ns.len();
         self.ns.extend(segments);
         for i in 0..body.child_count() {
@@ -420,6 +452,96 @@ fn ruby_require(
     }
     if !caller_id.is_empty() {
         ruby_record_call(b, n, caller_id, ruby_methods, src);
+    }
+}
+
+/// D-231: the Ruby classes and modules of the corpus by their `::` path (upstream
+/// `fq_label_map` / `last_segment_map`), for `include`/`extend`/`prepend`.
+#[derive(Default)]
+pub(crate) struct RbConsts {
+    label: HashMap<String, String>,
+    fq: HashMap<Vec<String>, Vec<String>>,
+    last: HashMap<String, Vec<String>>,
+    /// (source, target) of every edge of a Ruby file: upstream draws no mixin over one.
+    pairs: HashSet<(String, String)>,
+}
+
+/// Upstream `_segment_path`: the lower-case `::` segments of a name.
+fn rb_segments(s: &str) -> Vec<String> {
+    s.split("::")
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(to_lower)
+        .collect()
+}
+
+impl RbConsts {
+    pub(crate) fn new(results: &[Result]) -> Self {
+        let mut c = RbConsts::default();
+        for r in results.iter().filter(|r| langfamily::of(&r.file) == "ruby") {
+            for e in &r.edges {
+                c.pairs.insert((e.source.clone(), e.target.clone()));
+            }
+            // Upstream `_BARE_CONST_RE`: `A::B`, each segment a capitalised constant.
+            let is_const = |l: &str| {
+                l.split("::").all(|s| {
+                    s.starts_with(|ch: char| ch.is_ascii_uppercase())
+                        && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                })
+            };
+            for n in r.nodes.iter().filter(|n| is_const(&n.label)) {
+                let segs = rb_segments(&n.label);
+                let Some(last) = segs.last() else {
+                    continue;
+                };
+                c.label.insert(n.id.clone(), n.label.clone());
+                let v = c.last.entry(last.clone()).or_default();
+                if !v.contains(&n.id) {
+                    v.push(n.id.clone());
+                }
+                let v = c.fq.entry(segs).or_default();
+                if !v.contains(&n.id) {
+                    v.push(n.id.clone());
+                }
+            }
+        }
+        c
+    }
+
+    /// The module `name` mixed into `from`: under each enclosing scope of `from`, innermost
+    /// first, then top level (`::Name` only there); else the one corpus module with that last
+    /// segment, for a bare name. A tie at any step binds nothing.
+    pub(crate) fn mixin(&mut self, from: &str, name: &str) -> Option<String> {
+        let absolute = name.starts_with("::");
+        let refs = rb_segments(name);
+        let scope = if absolute {
+            Vec::new()
+        } else {
+            rb_segments(self.label.get(from).map_or("", String::as_str))
+        };
+        let mut tgt = None;
+        for i in (0..=scope.len()).rev() {
+            let key: Vec<String> = scope[..i].iter().chain(&refs).cloned().collect();
+            match self.fq.get(&key).map_or(&[][..], Vec::as_slice) {
+                [one] => {
+                    tgt = Some(one.clone());
+                    break;
+                }
+                [] => {}
+                _ => break,
+            }
+        }
+        if tgt.is_none()
+            && !absolute
+            && let [one] = refs.as_slice()
+            && let Some([id]) = self.last.get(one).map(Vec::as_slice)
+        {
+            tgt = Some(id.clone());
+        }
+        let tgt = tgt.filter(|t| t != from)?;
+        self.pairs
+            .insert((from.to_string(), tgt.clone()))
+            .then_some(tgt)
     }
 }
 
