@@ -13,7 +13,7 @@ use crate::fsutil;
 /// Go `cmdInstall`.
 pub fn cmd_install(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     usage(args)?;
-    // D-250: $CLAUDE_CONFIG_DIR, where Claude Code then reads skills, as upstream 0.9.126.
+    // D-251: $CLAUDE_CONFIG_DIR, where Claude Code then reads skills, as upstream 0.9.126.
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return install_in(Path::new(&dir), args, stdout);
     }

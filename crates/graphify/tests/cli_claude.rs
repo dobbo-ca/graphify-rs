@@ -1,4 +1,4 @@
-//! `graphify claude install|uninstall` (#354, D-250): the cases of upstream
+//! `graphify claude install|uninstall` (#354, D-251): the cases of upstream
 //! `test_settings_merge.py`, `test_install_hook_identity.py` and `test_install_roundtrip.py` that
 //! apply. Every run has `HOME`, `CLAUDE_CONFIG_DIR` and the cwd inside a TempDir.
 
@@ -167,27 +167,30 @@ fn install_splices_and_keeps_every_other_byte() {
 #[test]
 fn symlinked_files_stay_links_and_modes_stay() {
     let f = Fx::new();
-    write(&f.p("dot/settings.json"), "{\n  \"a\": 1\n}\n");
-    write(&f.p("dot/CLAUDE.md"), "");
-    std::fs::set_permissions(f.p("dot/settings.json"), PermissionsExt::from_mode(0o600))
-        .expect("chmod");
+    write(&f.p("proj/dot/settings.json"), "{\n  \"a\": 1\n}\n");
+    write(&f.p("proj/dot/CLAUDE.md"), "");
+    std::fs::set_permissions(
+        f.p("proj/dot/settings.json"),
+        PermissionsExt::from_mode(0o600),
+    )
+    .expect("chmod");
     std::fs::create_dir_all(f.p("proj/.claude")).expect("dir");
-    symlink(f.p("dot/settings.json"), f.settings()).expect("link");
-    symlink(f.p("dot/CLAUDE.md"), f.p("proj/CLAUDE.md")).expect("link");
+    symlink(f.p("proj/dot/settings.json"), f.settings()).expect("link");
+    symlink(f.p("proj/dot/CLAUDE.md"), f.p("proj/CLAUDE.md")).expect("link");
     for sub in ["install", "uninstall"] {
         f.claude(sub);
         for p in [f.settings(), f.p("proj/CLAUDE.md")] {
             let m = std::fs::symlink_metadata(&p).expect("meta");
             assert!(m.file_type().is_symlink(), "{sub}: {}", p.display());
         }
-        let mode = std::fs::metadata(f.p("dot/settings.json"))
+        let mode = std::fs::metadata(f.p("proj/dot/settings.json"))
             .expect("meta")
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    assert_eq!(text(&f.p("dot/settings.json")), "{\n  \"a\": 1\n}\n");
-    assert_eq!(text(&f.p("dot/CLAUDE.md")), "");
+    assert_eq!(text(&f.p("proj/dot/settings.json")), "{\n  \"a\": 1\n}\n");
+    assert_eq!(text(&f.p("proj/dot/CLAUDE.md")), "");
 }
 
 #[test]
@@ -210,11 +213,22 @@ fn uninstall_removes_only_our_entries() {
         r#"{"type":"command","command":"graphify update ."}"#,
         r#"{"type":"prompt","command":"graphify hook-guard search"}"#,
         r#""a plain string""#,
+        r#"{"type":"command","command":"graphify hook-guard search && ./my-audit.sh"}"#,
+        r#"{"type":"command","command":"graphify hook-guard search; ./my-audit.sh"}"#,
+        r#"{"type":"command","command":"graphify hook-guard search | tee -a my.log"}"#,
+        r#"{"type":"command","command":"graphify hook-guard search>log"}"#,
+        r#"{"type":"command","command":"graphify hook-guard search\n./my-audit.sh"}"#,
+        r#"{"type":"command","command":"graphify hook-guard search --strict extra"}"#,
+        r#"{"type":"command","command":"x;/graphify hook-guard search"}"#,
+        r#"{"type":"command","command":"A=/graphify hook-guard search"}"#,
+        r#"{"type":"command","command":"\"$(x)/graphify\" hook-guard search"}"#,
+        r#"{"type":"command","command":"\"graphify\"hook-guard search"}"#,
+        r#"{"type":"command","command":"graphify hook-guard read"}"#,
     ];
     write(
         &f.settings(),
         &format!(
-            r#"{{"hooks":{{"PreToolUse":["x",{{"matcher":"Read","hooks":[{{"type":"command","command":"\"/a b/graphify\" hook-guard read"}},{},{{"type":"command","command":"/usr/bin/graphify hook-guard search"}}]}},{OURS}],"SessionStart":[{{"matcher":"compact","hooks":[{{"type":"command","command":"graphify hook-guard compact"}}]}}]}}}}"#,
+            r#"{{"hooks":{{"PreToolUse":["x",{{"matcher":"Read","hooks":[{{"type":"command","command":"\"/a b/graphify\" hook-guard search --strict"}},{},{{"type":"command","command":"/usr/bin/graphify hook-guard search"}}]}},{OURS}],"SessionStart":[{{"matcher":"compact","hooks":[{{"type":"command","command":"graphify hook-guard search"}}]}}]}}}}"#,
             keep.join(",")
         ),
     );
@@ -304,6 +318,7 @@ fn a_refusal_changes_nothing() {
         "{\"hooks\": {\"Stop\": 1}}",
         "{\"hooks\": {}, \"h\\u006foks\": {}}",
         "{\"hooks\": {\"PreToolUse\": [], \"PreToolUse\": []}}",
+        "{\"hooks\": {\"PreToolUse\": [{\"hooks\": [], \"hooks\": [{\"type\": \"command\", \"command\": \"graphify hook-guard search\"}]}]}}",
     ];
     for s in bad {
         for sub in ["install", "uninstall"] {
@@ -422,4 +437,162 @@ fn install_skill_honours_claude_config_dir() {
     let r = f.run_at("proj", "cfg", &["install", "--uninstall"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(!f.p("cfg/skills/graphify").exists());
+}
+
+/// Seeded xorshift: the same files on every run.
+#[test]
+fn any_line_endings_round_trip() {
+    const PARTS: [&str; 9] = ["a", "é", " ", "# h", "\r", "\n", "\r\n", "\n\n", "\u{feff}"];
+    let mut seed = 0x354_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut cases: Vec<String> = [
+        "",
+        "a\r\nb\n",
+        "a\r\nb\n\n",
+        "a\nb\r",
+        "\n",
+        "\r",
+        "\u{feff}",
+    ]
+    .map(String::from)
+    .to_vec();
+    for _ in 0..300 {
+        cases.push((0..next(9)).map(|_| PARTS[next(9) as usize]).collect());
+    }
+    let f = Fx::new();
+    for (i, m) in cases.iter().enumerate() {
+        let md = f.p(["proj/CLAUDE.md", "proj/AGENTS.md"][i % 2]);
+        std::fs::write(&md, m).expect("write");
+        f.claude("install");
+        assert!(text(&md).contains("## graphify"), "case {i}: {m:?}");
+        f.claude("uninstall");
+        assert_eq!(get(&md), Some(m.as_bytes().to_vec()), "case {i}: {m:?}");
+        std::fs::remove_file(&md).expect("remove");
+    }
+}
+
+/// Exit 1, `real` named, and every file as it was.
+fn refused_naming(f: &Fx, cwd: &str, sub: &str, real: &str, files: &[&str]) {
+    let before: Vec<_> = files.iter().map(|p| get(&f.p(p))).collect();
+    let r = f.run_at(cwd, "home/.claude", &["claude", sub]);
+    assert_eq!(r.code, Some(1), "{sub} {real}: {}", r.stdout);
+    let real = std::fs::canonicalize(f.p(real)).expect("real");
+    assert!(
+        r.stderr.contains(real.to_str().expect("UTF-8")),
+        "{sub}: {} lacks {}",
+        r.stderr,
+        real.display()
+    );
+    let after: Vec<_> = files.iter().map(|p| get(&f.p(p))).collect();
+    assert_eq!(before, after, "{sub}");
+}
+
+#[test]
+fn a_link_out_of_the_project_is_refused() {
+    for (link, to, target) in [
+        ("proj/CLAUDE.md", "home/.zshrc", "home/.zshrc"),
+        ("proj/AGENTS.md", "other.md", "other.md"),
+        ("proj/.claude/settings.json", "other.json", "other.json"),
+        ("proj/.claude", "other", "other"),
+        // Anywhere under the config directory.
+        (
+            "proj/CLAUDE.md",
+            "home/.claude/rules/x.md",
+            "home/.claude/rules/x.md",
+        ),
+        (
+            "proj/.claude/settings.json",
+            "home/.claude/a/s.json",
+            "home/.claude/a/s.json",
+        ),
+        ("proj/.claude", "home/.claude/sub", "home/.claude/sub"),
+    ] {
+        for sub in ["install", "uninstall"] {
+            // Uninstall never asks for a settings.json.
+            let f = Fx::new();
+            if link == "proj/.claude" {
+                std::fs::create_dir_all(f.p(to)).expect("dir");
+            } else {
+                write(&f.p(to), "{}\n");
+                std::fs::create_dir_all(f.p(link).parent().expect("parent")).expect("dir");
+            }
+            symlink(f.p(to), f.p(link)).expect("link");
+            refused_naming(&f, "proj", sub, target, &[to]);
+            assert!(!f.p("proj/.claude/settings.json.graphify-bak").exists());
+            if link == "proj/.claude" {
+                assert_eq!(entries(&f.p(to)), 0);
+            }
+        }
+    }
+
+    // A relative link out, as a repository would commit it.
+    let f = Fx::new();
+    write(&f.p("home/.zshrc"), "export A=1\n");
+    symlink("../home/.zshrc", f.p("proj/CLAUDE.md")).expect("link");
+    refused_naming(&f, "proj", "install", "home/.zshrc", &["home/.zshrc"]);
+    assert!(!f.p("proj/.claude").exists());
+
+    // The global CLAUDE.md is a link to a dotfiles AGENTS.md, and the run is there.
+    let f = Fx::new();
+    write(&f.p("home/dotfiles/AGENTS.md"), "global\n");
+    symlink(
+        f.p("home/dotfiles/AGENTS.md"),
+        f.p("home/.claude/CLAUDE.md"),
+    )
+    .expect("link");
+    for sub in ["install", "uninstall"] {
+        refused_naming(
+            &f,
+            "home/dotfiles",
+            sub,
+            "home/dotfiles/AGENTS.md",
+            &["home/dotfiles/AGENTS.md"],
+        );
+    }
+}
+
+#[test]
+fn a_relative_config_dir_is_resolved_against_the_cwd() {
+    for config in [".claude", "x/../.claude", "./.claude/"] {
+        let f = Fx::new();
+        let out = graphify(&["claude", "install"])
+            .current_dir(f.p("proj"))
+            .env("HOME", f.p("home"))
+            .env("CLAUDE_CONFIG_DIR", config)
+            .output()
+            .expect("run graphify");
+        assert_eq!(out.status.code(), Some(1), "{config}");
+        assert_eq!(entries(&f.p("proj")), 0, "{config}");
+    }
+}
+
+#[test]
+fn an_unwritable_target_leaves_both_alone() {
+    let mode = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
+    };
+    // (what is made read-only, its mode, the mode to restore)
+    for (path, ro, rw) in [
+        ("proj", 0o555, 0o755),
+        ("proj/.claude", 0o555, 0o755),
+        ("proj/CLAUDE.md", 0o444, 0o644),
+        ("proj/.claude/settings.json", 0o444, 0o644),
+    ] {
+        let f = Fx::new();
+        write(&f.settings(), "{}");
+        write(&f.p("proj/CLAUDE.md"), "# Mine\n");
+        mode(&f.p(path), ro);
+        let r = f.run_at("proj", "home/.claude", &["claude", "install"]);
+        mode(&f.p(path), rw);
+        assert_eq!(r.code, Some(1), "{path}: {}", r.stdout);
+        assert_eq!(text(&f.settings()), "{}", "{path}");
+        assert_eq!(text(&f.p("proj/CLAUDE.md")), "# Mine\n", "{path}");
+        assert_eq!(entries(&f.p("proj/.claude")), 1, "{path}");
+        assert_eq!(entries(&f.p("proj")), 2, "{path}");
+    }
 }

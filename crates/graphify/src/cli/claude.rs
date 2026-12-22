@@ -1,4 +1,4 @@
-//! `graphify claude install|uninstall` (#354, D-250): the search hook in the current project's
+//! `graphify claude install|uninstall` (#354, D-251): the search hook in the current project's
 //! `.claude/settings.json` and a `## graphify` section in its instructions file. Upstream 0.9.126
 //! `install.py` `claude_install`. The settings file is spliced, never re-encoded: every byte
 //! outside our own entry stays.
@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use gostd::json::{DecodeState, Unmarshal, unmarshal_into, valid};
 use gostd::strings::trim_space;
@@ -44,27 +44,25 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         .filter(|h| !h.is_empty())
         .ok_or_else(|| msg("$HOME is not defined"))?;
     let mut configs = vec![Path::new(&home).join(".claude")];
+    // A relative directory is against the cwd.
     configs.extend(
         std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|d| !d.is_empty())
-            .map(PathBuf::from),
+            .map(|d| cwd.join(d)),
     );
+    for c in &mut configs {
+        *c = resolve(c).map_err(|e| path_error("resolve", c, &e))?;
+    }
 
     // Everything is read, checked and computed before the first write, so a refusal changes
     // nothing. settings.json is written first, the instructions file last.
     let claude_dir = cwd.join(".claude");
-    if configs
-        .iter()
-        .any(|c| same(&claude_dir, c) || same(&cwd, c))
-    {
-        return Err(global(&claude_dir));
-    }
-    let settings = File::open(claude_dir.join("settings.json"), &configs)?;
+    let settings = File::open(claude_dir.join("settings.json"), &cwd, &configs)?;
     let new_settings = edit_settings(&settings, install)?;
 
     let mut docs = Vec::new();
     if install {
-        let md = File::open(instructions_file(&cwd, &configs), &configs)?;
+        let md = File::open(instructions_file(&cwd, &configs), &cwd, &configs)?;
         let old = md.data.clone().unwrap_or_default();
         if has_section(&old) {
             w!(
@@ -73,7 +71,8 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
                 md.path.display()
             )?;
         } else {
-            docs.push((md, Some(add_section(&old))));
+            let new = add_section(md.data.as_deref());
+            docs.push((md, Some(new)));
         }
     } else {
         for name in [
@@ -87,7 +86,7 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
             if !cwd.join(name).is_file() {
                 continue;
             }
-            let md = File::open(cwd.join(name), &configs)?;
+            let md = File::open(cwd.join(name), &cwd, &configs)?;
             // Two names can be one file: the first one does the work.
             if docs
                 .iter()
@@ -97,9 +96,10 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
             }
             let old = md.data.clone().unwrap_or_default();
             match remove_section(&old) {
-                // A file that held only our section goes; a link stays and is emptied.
+                // A file that held only our section goes; a link stays and is emptied, and so
+                // does a file that was empty before (no final newline, see `add_section`).
                 Some(new) => {
-                    let keep = !new.is_empty() || md.path.is_symlink();
+                    let keep = !new.is_empty() || md.path.is_symlink() || !old.ends_with(b"\n");
                     docs.push((md, keep.then_some(new)));
                 }
                 None if has_section(&old) => w!(
@@ -110,6 +110,14 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
                 None => {}
             }
         }
+    }
+
+    // Both targets can be written, or neither is.
+    if new_settings.is_some() {
+        settings.writable()?;
+    }
+    for (md, _) in &docs {
+        md.writable()?;
     }
 
     match new_settings {
@@ -136,13 +144,6 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn global(path: &Path) -> Error {
-    msg(format!(
-        "{} is the user-global Claude configuration; run this inside a project (nothing changed)",
-        path.display()
-    ))
-}
-
 /// Whether two paths name one file or directory, links followed; either may not exist yet.
 fn same(a: &Path, b: &Path) -> bool {
     fn id(p: &Path) -> (Option<(u64, u64)>, PathBuf) {
@@ -160,6 +161,30 @@ fn same(a: &Path, b: &Path) -> bool {
     id(a) == id(b)
 }
 
+/// `p` with every link followed; the part that does not exist is kept as written. A dangling
+/// link is an error: its target is unknown.
+fn resolve(p: &Path) -> io::Result<PathBuf> {
+    let mut real = PathBuf::new();
+    for c in p.components() {
+        if c == Component::ParentDir {
+            real.pop();
+            continue;
+        }
+        real.push(c);
+        match fs::symlink_metadata(&real) {
+            Ok(_) => real = fs::canonicalize(&real)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(real)
+}
+
+/// Whether `p` is `dir` or anywhere below it.
+fn inside(p: &Path, dir: &Path) -> bool {
+    p.ancestors().any(|a| same(a, dir))
+}
+
 /// A project file: the name it was asked by, the file its links lead to, and what is there.
 struct File {
     path: PathBuf,
@@ -169,20 +194,33 @@ struct File {
 }
 
 impl File {
-    /// Refuses a file that leads into a `configs` directory, or a link with no target.
-    fn open(path: PathBuf, configs: &[PathBuf]) -> Result<File, Error> {
-        let real = match fs::symlink_metadata(&path) {
-            Ok(_) => fs::canonicalize(&path).map_err(|e| path_error("resolve", &path, &e))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => path.clone(),
-            Err(e) => return Err(path_error("lstat", &path, &e)),
-        };
-        let parent = real.parent().unwrap_or(&real);
-        let name = path.file_name().unwrap_or_default();
-        if configs
-            .iter()
-            .any(|c| same(parent, c) || same(&real, &c.join(name)))
-        {
-            return Err(global(&path));
+    /// Refuses a file, or a directory holding its name, that leads out of the `project` or
+    /// into a `configs` directory.
+    fn open(path: PathBuf, project: &Path, configs: &[PathBuf]) -> Result<File, Error> {
+        let fail = |e: io::Error| path_error("resolve", &path, &e);
+        let real = resolve(&path).map_err(fail)?;
+        // The backup is written, and a file removed, beside the name.
+        let dir = resolve(path.parent().unwrap_or(project)).map_err(fail)?;
+        for at in [&real, &dir] {
+            // A global file can itself be a link to a file of another name.
+            let global = configs.iter().any(|c| {
+                inside(at, c)
+                    || ["settings.json", "CLAUDE.md", "AGENTS.md"]
+                        .iter()
+                        .any(|n| same(at, &c.join(n)))
+            });
+            let why = if global {
+                "the user-global Claude configuration; run this inside a project"
+            } else if !inside(at, project) {
+                "outside this project"
+            } else {
+                continue;
+            };
+            return Err(msg(format!(
+                "{} leads to {}, which is {why} (nothing changed)",
+                path.display(),
+                at.display()
+            )));
         }
         let (data, mode) = match fs::read(&real) {
             Ok(d) => {
@@ -198,6 +236,27 @@ impl File {
             data,
             mode,
         })
+    }
+
+    /// Fails when the file is read-only or its directory takes no new file.
+    fn writable(&self) -> Result<(), Error> {
+        let fail = |e: io::Error| path_error("write", &self.path, &e);
+        if self.data.is_some() {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&self.real)
+                .map_err(fail)?;
+        }
+        let Some(dir) = self.real.ancestors().skip(1).find(|d| d.is_dir()) else {
+            return Ok(());
+        };
+        let probe = dir.join(format!(".graphify-probe-{}", std::process::id()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|_| fs::remove_file(&probe))
+            .map_err(fail)
     }
 
     fn write(&self, data: &[u8]) -> Result<(), Error> {
@@ -257,7 +316,7 @@ fn edit_settings(f: &File, install: bool) -> Result<Option<Option<Vec<u8>>>, Err
     let mut body = data[bom..].to_vec();
     let mut found = parse(&body).map_err(refuse)?;
     if install {
-        if found.ours(&body, &["PreToolUse"], true).is_some() {
+        if found.ours(&body, &["PreToolUse"]).is_some() {
             return Ok(None);
         }
         body = add_entry(&body, &found);
@@ -266,7 +325,7 @@ fn edit_settings(f: &File, install: bool) -> Result<Option<Option<Vec<u8>>>, Err
             return Ok(Some(None));
         }
         let mut changed = false;
-        while let Some(levels) = found.ours(&body, &["PreToolUse", "SessionStart"], false) {
+        while let Some(levels) = found.ours(&body, &["PreToolUse", "SessionStart"]) {
             body.drain(cut(&body, &levels));
             found = parse(&body).map_err(refuse)?;
             changed = true;
@@ -375,6 +434,16 @@ fn parse(b: &[u8]) -> Result<Settings, &'static str> {
     if hooks.values.iter().any(|v| b[v.start] != b'[') {
         return Err("a hook event is not an array");
     }
+    let twice = |group: Node| group.names.iter().filter(|n| *n == "hooks").count() > 1;
+    if hooks
+        .values
+        .iter()
+        .filter_map(|v| node(b, v.clone()))
+        .flat_map(|list| list.values)
+        .any(|v| node(b, v).is_some_and(twice))
+    {
+        return Err("\"hooks\" appears twice in a matcher group");
+    }
     Ok(Settings {
         root,
         hooks: Some(hooks),
@@ -385,8 +454,8 @@ fn parse(b: &[u8]) -> Result<Settings, &'static str> {
 type Levels = Vec<(Node, usize)>;
 
 impl Settings {
-    /// The path to the first entry of ours under `events`; with `search`, a search guard only.
-    fn ours(&self, b: &[u8], events: &[&str], search: bool) -> Option<Levels> {
+    /// The path to the first entry of ours under `events`.
+    fn ours(&self, b: &[u8], events: &[&str]) -> Option<Levels> {
         let hooks = self.hooks.as_ref()?;
         for event in events {
             let Some(e) = hooks.get(event) else { continue };
@@ -402,9 +471,10 @@ impl Settings {
                 else {
                     continue;
                 };
-                let found = list.values.iter().position(|v| {
-                    node(b, v.clone()).is_some_and(|entry| is_ours(b, &entry, search))
-                });
+                let found = list
+                    .values
+                    .iter()
+                    .position(|v| node(b, v.clone()).is_some_and(|entry| is_ours(b, &entry)));
                 if let Some(i) = found {
                     let root = node(b, self.root.at.clone())?;
                     let h = root.get("hooks")?;
@@ -417,8 +487,9 @@ impl Settings {
     }
 }
 
-/// A `"type": "command"` entry whose command runs `graphify hook-guard`.
-fn is_ours(b: &[u8], entry: &Node, search: bool) -> bool {
+/// A `"type": "command"` entry whose whole command is `graphify hook-guard search [--strict]`.
+/// Anything more (a shell operator, another word) may be the user's, so it is not ours.
+fn is_ours(b: &[u8], entry: &Node) -> bool {
     let string = |name: &str| {
         let v = &b[entry.values[entry.get(name)?].clone()];
         gostd::json::unmarshal::<String>(v).ok()
@@ -431,14 +502,25 @@ fn is_ours(b: &[u8], entry: &Node, search: bool) -> bool {
     };
     let command = trim_space(&command);
     let (exe, rest) = match command.chars().next() {
-        Some(q @ ('"' | '\'')) => command[1..].split_once(q),
-        _ => command.split_once([' ', '\t']),
+        Some(q @ ('"' | '\'')) => command[1..]
+            .split_once(q)
+            // Double quotes still expand.
+            .filter(|(exe, rest)| {
+                rest.starts_with([' ', '\t']) && (q == '\'' || !exe.contains(['$', '`', '\\']))
+            }),
+        _ => command.split_once([' ', '\t']).filter(|(exe, _)| {
+            !exe.contains([
+                ';', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\'', '\\', '\n', '\r', '=', '#',
+            ])
+        }),
     }
     .unwrap_or_default();
-    let mut words = rest.split([' ', '\t']).filter(|w| !w.is_empty());
+    let words: Vec<&str> = rest.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
     exe.rsplit('/').next() == Some("graphify")
-        && words.next() == Some("hook-guard")
-        && (!search || words.next() == Some("search"))
+        && matches!(
+            words[..],
+            ["hook-guard", "search"] | ["hook-guard", "search", "--strict"]
+        )
 }
 
 fn is_ws(c: u8) -> bool {
@@ -544,54 +626,62 @@ fn has_section(data: &[u8]) -> bool {
         .any(|l| std::str::from_utf8(l).is_ok_and(|l| trim_space(l) == "## graphify"))
 }
 
-/// The line ending of `data` and [`SECTION`] with it.
-fn section_for(data: &[u8]) -> (&'static str, String) {
-    if data.windows(2).any(|w| w == b"\r\n") {
-        ("\r\n", SECTION.replace('\n', "\r\n"))
+/// The file with the section appended after a blank line. A file with no final newline gets
+/// none after the section either, which tells [`remove_section`] to take both newlines back; an
+/// existing empty file gets the section alone without one, which tells uninstall to keep it.
+fn add_section(old: Option<&[u8]>) -> Vec<u8> {
+    let data = old.unwrap_or_default();
+    let nl = if data.windows(2).any(|w| w == b"\r\n") {
+        "\r\n"
     } else {
-        ("\n", SECTION.to_string())
-    }
-}
-
-/// `data` with the section appended after a blank line. A file with no final newline gets none
-/// after the section either, which tells [`remove_section`] to take both newlines back.
-fn add_section(data: &[u8]) -> Vec<u8> {
-    let (nl, section) = section_for(data);
+        "\n"
+    };
+    let section = SECTION.replace('\n', nl);
+    let short = &section.as_bytes()[..section.len() - nl.len()];
     let mut new = data.to_vec();
-    if data.is_empty() || data == BOM {
+    if old.is_some_and(<[u8]>::is_empty) {
+        new.extend_from_slice(short);
+    } else if data.is_empty() || data == BOM {
         new.extend_from_slice(section.as_bytes());
     } else if data.ends_with(b"\n") {
         new.extend_from_slice(nl.as_bytes());
         new.extend_from_slice(section.as_bytes());
     } else {
         new.extend_from_slice(nl.repeat(2).as_bytes());
-        new.extend_from_slice(&section.as_bytes()[..section.len() - nl.len()]);
+        new.extend_from_slice(short);
     }
     new
 }
 
-/// `data` without the section exactly as [`add_section`] wrote it, or `None`.
+/// `data` without the section exactly as [`add_section`] wrote it, or `None`. Either line
+/// ending is tried: the file's own may have changed with what was added to it.
 fn remove_section(data: &[u8]) -> Option<Vec<u8>> {
-    let (nl, section) = section_for(data);
-    let full = section.as_bytes();
     let line_start = |at: usize| at == 0 || data[at - 1] == b'\n' || data[..at] == *BOM;
-    let cut = match data
-        .windows(full.len())
-        .enumerate()
-        .find(|(at, w)| *w == full && line_start(*at))
-    {
-        Some((at, _)) => {
-            let blank = data[..at].ends_with(nl.repeat(2).as_bytes());
-            at - if blank { nl.len() } else { 0 }..at + full.len()
+    for nl in ["\r\n", "\n"] {
+        let section = SECTION.replace('\n', nl);
+        let full = section.as_bytes();
+        if let Some((at, _)) = data
+            .windows(full.len())
+            .enumerate()
+            .find(|(at, w)| *w == full && line_start(*at))
+        {
+            // The blank line before is ours when a whole line is left without it.
+            let keep = match data[..at].strip_suffix(nl.as_bytes()) {
+                Some(before) if before.ends_with(b"\n") => before.len(),
+                _ => at,
+            };
+            let mut new = data.to_vec();
+            new.drain(keep..at + full.len());
+            return Some(new);
         }
-        None => {
-            let mut tail = nl.repeat(2).into_bytes();
-            tail.extend_from_slice(&full[..full.len() - nl.len()]);
-            data.strip_suffix(tail.as_slice())?;
-            data.len() - tail.len()..data.len()
+        if let Some(before) = data.strip_suffix(&full[..full.len() - nl.len()]) {
+            if before.is_empty() {
+                return Some(Vec::new());
+            }
+            if let Some(before) = before.strip_suffix(nl.repeat(2).as_bytes()) {
+                return Some(before.to_vec());
+            }
         }
-    };
-    let mut new = data.to_vec();
-    new.drain(cut);
-    Some(new)
+    }
+    None
 }
