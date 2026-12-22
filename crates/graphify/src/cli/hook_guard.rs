@@ -420,8 +420,17 @@ fn nudge_allowed(payload: &std::collections::BTreeMap<String, Value>, out: &Path
             .parse::<i64>()
             .unwrap_or(0)
     });
-    let dir = out.join("cache").join("hook_sessions");
+    let cache = out.join("cache");
+    let dir = cache.join("hook_sessions");
     let marker = dir.join(format!("{key}.nudges"));
+    // The out directory is repository content: a committed link or FIFO there is never followed.
+    if escapes(out)
+        || cache.is_symlink()
+        || dir.is_symlink()
+        || fs::symlink_metadata(&marker).is_ok_and(|m| !m.is_file())
+    {
+        return true;
+    }
     let count = fs::read_to_string(&marker)
         .ok()
         .and_then(|s| trim_space(&s).parse::<i64>().ok())
@@ -438,16 +447,27 @@ fn nudge_allowed(payload: &std::collections::BTreeMap<String, Value>, out: &Path
     true
 }
 
+/// Whether `out` is a symlink that leaves the directory holding it.
+fn escapes(out: &Path) -> bool {
+    if !out.is_symlink() {
+        return false;
+    }
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty());
+    !fs::canonicalize(parent.unwrap_or(Path::new(".")))
+        .is_ok_and(|p| fs::canonicalize(out).is_ok_and(|o| o.starts_with(p)))
+}
+
 #[allow(clippy::disallowed_methods)] // read_dir: every old file goes, in any order
 fn remove_old_counters(dir: &Path) {
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(86400)) else {
         return;
     };
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t < cutoff)
+        // `metadata` here does not follow a symlink, so only regular files pass.
+        if entry.path().extension().is_some_and(|e| e == "nudges")
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < cutoff))
         {
             let _ = fs::remove_file(entry.path());
         }
@@ -537,7 +557,10 @@ fn hint_text(value: &str, cap: usize) -> String {
     let clean: String = value
         .chars()
         .map(|c| {
-            if c.is_ascii_control() || c == '`' {
+            // Controls, and the bidi and zero-width characters that hide or reorder text.
+            let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
+                || matches!(c, '\u{2060}'..='\u{2069}' | '\u{feff}');
+            if c.is_control() || hidden || c == '`' {
                 ' '
             } else {
                 c
@@ -587,7 +610,13 @@ fn hint(graph: &Path, terms: &[String]) -> String {
         return String::new();
     };
     // An exact label is a search term plus "." or "()", safe to quote. `query` is a regex.
-    let command = if partial {
+    // `explain` refuses a label that two nodes share.
+    let shared =
+        g.0.iter()
+            .filter(|n| n.label == first.label)
+            .nth(1)
+            .is_some();
+    let command = if partial || shared {
         format!("graphify query \"{}\"", terms.join("|"))
     } else {
         format!("graphify explain \"{}\"", first.label)

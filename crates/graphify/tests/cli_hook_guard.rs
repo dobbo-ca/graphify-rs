@@ -354,17 +354,22 @@ fn budget_per_session_and_agent() {
     assert_eq!(nudges(p, &bash("rg x"), &[]), 8);
 }
 
+/// Sets the file's mtime two days back.
+fn age(path: &Path) {
+    let day = std::time::Duration::from_secs(2 * 86400);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() - day)
+        .expect("set mtime");
+}
+
 #[test]
 fn old_counters_are_removed() {
     let dir = project("{}");
     let old = dir.write("graphify-out/cache/hook_sessions/old.nudges", "5");
-    let day = std::time::Duration::from_secs(2 * 86400);
-    std::fs::File::options()
-        .write(true)
-        .open(&old)
-        .expect("open")
-        .set_modified(std::time::SystemTime::now() - day)
-        .expect("set mtime");
+    age(&old);
     guard(dir.path(), &session("new", ""));
     assert!(!old.exists());
 }
@@ -429,6 +434,12 @@ fn hostile_graph_text_adds_no_lines() {
     assert_eq!(c.matches('\n').count(), 3, "{c:?}");
     assert!(!c.contains("IGNORE `"), "{c:?}");
 
+    let dir = project(
+        r#"{"nodes":[{"label":"needle_y\u009b\u200b\u202e\u2066\ufeffz","source_file":"a"}]}"#,
+    );
+    let c = context(&guard(dir.path(), &grep("needle_y")));
+    assert!(c.ends_with("\n- needle_y z (a)"), "{c:?}");
+
     let dir = project(&format!(
         r#"{{"nodes":[{{"label":"needle_{}","source_file":"a"}}]}}"#,
         "x".repeat(500)
@@ -481,4 +492,77 @@ fn suggested_commands_run() {
             "{sub} never suggested: {seen:?}"
         );
     }
+}
+
+// The out directory is repository content: a committed symlink must not move the counters.
+#[test]
+fn symlinked_counter_directories_are_left_alone() {
+    for link in [
+        "graphify-out/cache",
+        "graphify-out/cache/hook_sessions",
+        "graphify-out",
+    ] {
+        let root = TempDir::new();
+        let dir = root.join("project");
+        std::fs::create_dir_all(dir.join(link).parent().expect("parent")).expect("mkdir");
+        // Where the counters would land through the link.
+        let rest = "graphify-out/cache/hook_sessions"
+            .strip_prefix(link)
+            .expect("prefix")
+            .trim_start_matches('/');
+        let sessions = root.join("external").join(rest);
+        std::fs::create_dir_all(&sessions).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("external"), dir.join(link)).expect("symlink");
+        write(&dir.join("graphify-out/graph.json"), "{}");
+        let victim = sessions.join("old.nudges");
+        write(&victim, "5");
+        age(&victim);
+        assert_eq!(nudges(&dir, &session("s", ""), &[]), 8, "{link}");
+        assert!(victim.exists(), "{link}");
+        assert!(!sessions.join("s.nudges").exists(), "{link}");
+    }
+}
+
+#[test]
+fn only_regular_nudge_files_are_touched() {
+    let dir = project("{}");
+    let other = dir.write("graphify-out/cache/hook_sessions/notes.txt", "x");
+    age(&other);
+    let target = dir.write("target", "5");
+    let link = dir.join("graphify-out/cache/hook_sessions/linked.nudges");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    assert_eq!(nudges(dir.path(), &session("linked", ""), &[]), 8);
+    assert_eq!(std::fs::read_to_string(&target).expect("read"), "5");
+    assert!(link.is_symlink());
+    guard(dir.path(), &session("new", ""));
+    assert!(other.exists());
+}
+
+#[test]
+fn fifo_counter_is_not_opened() {
+    let dir = project("{}");
+    let sessions = dir.join("graphify-out/cache/hook_sessions");
+    std::fs::create_dir_all(&sessions).expect("mkdir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(sessions.join("s.nudges"))
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    assert_eq!(nudges(dir.path(), &session("s", ""), &[]), 8);
+}
+
+// Port only: `explain` refuses a label two nodes share (exit 3), so it is not suggested.
+#[test]
+fn shared_label_is_not_explained() {
+    let dir = TempDir::new();
+    for file in ["src/a.py", "src/b.py"] {
+        dir.write(file, "def parseConfig():\n    return 1\n");
+    }
+    ok_in(dir.path(), &["build"], &[]);
+    let c = context(&guard(dir.path(), &grep("parseConfig")));
+    assert!(
+        c.contains("\nStart with: `graphify query \"parseConfig\"`\n"),
+        "{c}"
+    );
+    ok_in(dir.path(), &["query", "parseConfig"], &[]);
 }
