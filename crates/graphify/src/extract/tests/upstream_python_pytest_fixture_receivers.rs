@@ -544,3 +544,109 @@ fn test_inherited_and_nested_class_methods() {
         check(ret, RUN, &[sub, ("tests/conftest.py", &conftest)], &[want]);
     }
 }
+
+#[test]
+fn test_a_nearer_binding_that_is_no_known_fixture_hides_the_farther_one() {
+    for bind in [
+        "@pytest.yield_fixture\ndef runner():\n    yield Other()",
+        "import pytest as pt\n\n@pt.fixture\ndef runner():\n    return Other()",
+        "from pytest import fixture as fx\n\n@fx\ndef runner():\n    return Other()",
+        "@async_fixture\nasync def runner():\n    return Other()",
+        "runner = pytest.fixture(make)",
+        "runner = mk(Other)",
+        "if True:\n    runner: object = lambda_fixture('x')",
+    ] {
+        let test = format!("import pytest\nfrom app.other import Other\n\n{bind}\n\n{RUN}");
+        check(bind, &test, &[], &[]);
+    }
+    for bind in [
+        "    runner = pytest.fixture(make)\n",
+        "    @pytest.yield_fixture\n    def runner(self):\n        yield 1\n",
+    ] {
+        let test = format!(
+            "import pytest\n\nclass TestA:\n{bind}\n    def test_run(self, runner):\n        runner.invoke(None)\n"
+        );
+        let got = calls(&[TESTING, OTHER, CONFTEST], &[("tests/test_cli.py", &test)]);
+        let found = invokes(&got, "tests_test_cli_py_testa_test_run");
+        assert!(found.is_empty(), "{bind}: {got:#?}");
+    }
+    // A plain def and a call inside a function bind no fixture.
+    let test = format!("def runner():\n    pass\n\ndef make():\n    runner = mk()\n\n{RUN}");
+    check("plain def", &test, &[], &[CLI]);
+}
+
+#[test]
+fn test_a_parametrize_mark_held_in_a_variable_is_read() {
+    let mark = "runners = pytest.mark.parametrize('runner', [1])\n";
+    for body in [
+        "@runners\ndef test_run(runner):\n    runner.invoke(None)\n",
+        "pytestmark = [runners]\n\ndef test_run(runner):\n    runner.invoke(None)\n",
+    ] {
+        check(body, &format!("import pytest\n{mark}\n{body}"), &[], &[]);
+    }
+    let in_class = format!(
+        "import pytest\n\nclass TestA:\n    {mark}\n    @runners\n    def test_run(self, runner):\n        runner.invoke(None)\n"
+    );
+    let got = calls(
+        &[TESTING, OTHER, CONFTEST],
+        &[("tests/test_cli.py", &in_class)],
+    );
+    let found = invokes(&got, "tests_test_cli_py_testa_test_run");
+    assert!(found.is_empty(), "{got:#?}");
+    // A held mark that the test does not take.
+    check(
+        "not taken",
+        &format!("import pytest\n{mark}\n{RUN}"),
+        &[],
+        &[CLI],
+    );
+}
+
+#[test]
+fn test_class_bases_that_may_come_first_in_resolution_order_give_no_edge() {
+    let of = |name: &str, base: &str, class: &str| {
+        format!(
+            "class {name}{base}:\n    @pytest.fixture\n    def runner(self):\n        return {class}()\n\n"
+        )
+    };
+    let head = "import pytest\nfrom app.other import Other\nfrom app.testing import CliRunner\n\n";
+    let test = "    def test_run(self, runner):\n        runner.invoke(None)\n";
+    let got = |classes: String| {
+        let src = format!("{head}{classes}class TestT(A, B):\n{test}");
+        let got = calls(&[TESTING, OTHER], &[("tests/test_cli.py", &src)]);
+        invokes(&got, "tests_test_cli_py_testt_test_run")
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    // Python takes C's: TestT, A, C, B.
+    let mro = of("C", "", "CliRunner") + "class A(C):\n    pass\n\n" + &of("B", "", "Other");
+    assert!(got(mro).is_empty());
+    // A override of its own base is first whatever the order.
+    let linear = of("B", "", "Other") + &of("A", "(B)", "CliRunner");
+    assert_eq!(got(linear), [CLI]);
+}
+
+#[test]
+fn test_an_imported_fixture_hides_under_its_name_and_a_reassigned_class_is_untyped() {
+    let fix = (
+        "app/fx.py",
+        "import pytest\n\n@pytest.fixture(name='runner')\ndef r2():\n    return make()\n",
+    );
+    let test = format!("from app.fx import r2\n{RUN}");
+    check("imported name=", &test, &[fix], &[]);
+    let test = format!("from app.fx import other\n{RUN}");
+    check("another name", &test, &[fix], &[CLI]);
+    fixture(
+        "reassigned",
+        &format!("{IMP}\nCliRunner = object"),
+        "def runner():\n    return CliRunner()",
+        &[],
+    );
+    fixture(
+        "reassigned, annotated",
+        &format!("{IMP}\nif True:\n    CliRunner = object"),
+        "def runner() -> CliRunner:\n    pass",
+        &[],
+    );
+}

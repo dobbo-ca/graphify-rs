@@ -72,6 +72,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             p.py_calls(func, &id, !dyn_ && !method, src);
         }
         py_rationale(&mut p.b, root, src);
+        py_fixture_shadows(root, "", src, &mut p.b.res.py_fixtures);
         p.b.res
     })
 }
@@ -142,7 +143,8 @@ struct Py<'t> {
     py_scope: Vec<HashMap<String, bool>>,
     /// D-235: the nested classes an annotation of a method sees, by the start of its def.
     py_scoped: HashSet<(u32, String)>,
-    /// D-236: the `pytestmark` values of a test module, each with the module or class it marks.
+    /// D-236: the assignments of a test module to `pytestmark` or to a `parametrize` mark, each
+    /// with the module or class around it.
     py_marks: Vec<(Node<'t>, Node<'t>)>,
 }
 
@@ -362,6 +364,7 @@ impl<'t> Py<'t> {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
+            py_fixture_shadows(body, &class_id, src, &mut self.b.res.py_fixtures);
             self.py_scope.push(HashMap::new());
             self.py_members(body, &class_id, &name, owner.is_some(), src);
             self.py_scope.pop();
@@ -597,8 +600,17 @@ impl<'t> Py<'t> {
             fix_params = py_fixture_params(func, &self.py_marks, src);
         }
         if let Some(name) = fixture {
-            let typ = py_fixture_type(func, src, &self.py_scoped);
-            let record = format!("{caller_id}\t{name}\t{typ}");
+            let mut typ = py_fixture_type(func, src, &self.py_scoped);
+            let first = typ.split('.').next().unwrap_or("");
+            if !typ.is_empty() && py_reassigned(func, first, src) {
+                typ.clear();
+            }
+            let mut record = format!("{caller_id}\t{name}\t{typ}");
+            // an import of a `name=` fixture names its def
+            let def = field_text(func, "name", src);
+            if def != name {
+                record = format!("{record}\t{def}");
+            }
             self.b.res.py_fixtures.push(record);
         }
         fn within(c: Node<'_>, of: Option<Node<'_>>) -> bool {
@@ -1515,6 +1527,44 @@ fn py_fixture_name(func: Node<'_>, src: &[u8]) -> Option<String> {
     })
 }
 
+/// D-236: what `block`, the body of a module (`scope` "") or class, binds that is no fixture the
+/// extractor knows: a def under a decorator, or `name = call()`. Each hides a farther fixture of
+/// that name; recorded as `scope\tname`.
+fn py_fixture_shadows(block: Node<'_>, scope: &str, src: &[u8], out: &mut Vec<String>) {
+    super::builder::walk(Some(block), |c| {
+        let name = match c.kind() {
+            "function_definition" => (py_decorator_exprs(c).next().is_some()
+                && py_fixture_name(c, src).is_none())
+            .then(|| c.child_by_field_name("name"))
+            .flatten(),
+            "assignment" => (c.child_by_field_name("right"))
+                .filter(|r| r.kind() == "call")
+                .and_then(|_| c.child_by_field_name("left"))
+                .filter(|l| l.kind() == "identifier"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            out.push(format!("{scope}\t{}", node_text(n, src)));
+        }
+        !matches!(c.kind(), "function_definition" | "class_definition")
+    });
+}
+
+/// D-236: whether the module around `func` assigns `name`: it is then not the class imported
+/// under that name.
+fn py_reassigned(func: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut root = func;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let mut found = false;
+    super::builder::walk(Some(root), |c| {
+        found |= c.kind() == "assignment" && field_text(c, "left", src) == name;
+        !matches!(c.kind(), "function_definition" | "class_definition")
+    });
+    found
+}
+
 /// The plain names a binding target binds: `x.a = ...` and `x[0] = ...` bind none.
 fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
     let Some(t) = t else { return };
@@ -1574,11 +1624,15 @@ fn py_plain_params(func: Node<'_>, src: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// D-236: the `pytestmark = ...` values outside the defs, each with the module or class around it.
+/// D-236: the `pytestmark = ...` and `... = ...parametrize(...)` assignments outside the defs,
+/// each with the module or class around it.
 fn py_pytestmarks<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
     let mut out = Vec::new();
     super::builder::walk(Some(root), |c| {
-        if c.kind() == "assignment" && field_text(c, "left", src) == "pytestmark" {
+        if c.kind() == "assignment"
+            && (field_text(c, "left", src) == "pytestmark"
+                || field_text(c, "right", src).contains("parametrize"))
+        {
             let mut scope = c;
             while let Some(p) = scope.parent() {
                 scope = p;
@@ -1586,7 +1640,7 @@ fn py_pytestmarks<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
                     break;
                 }
             }
-            out.extend(c.child_by_field_name("right").map(|r| (scope, r)));
+            out.push((scope, c));
         }
         c.kind() != "function_definition"
     });
@@ -1598,7 +1652,7 @@ fn py_pytestmarks<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
 /// ponytail: `pytest_generate_tests` and hypothesis `@given` are not read.
 fn py_fixture_params(
     func: Node<'_>,
-    pytestmarks: &[(Node<'_>, Node<'_>)],
+    assigns: &[(Node<'_>, Node<'_>)],
     src: &[u8],
 ) -> HashSet<String> {
     // The decorators of the def and of the classes around it, and their `pytestmark`s.
@@ -1610,11 +1664,28 @@ fn py_fixture_params(
         }
         at = n.parent();
     }
+    let named = |name: &str| {
+        let name = name.to_string();
+        (assigns.iter())
+            .filter(move |(_, a)| field_text(*a, "left", src) == name)
+            .filter_map(|&(s, a)| Some((s, a.child_by_field_name("right")?)))
+    };
     marks.extend(
-        (pytestmarks.iter())
+        named("pytestmark")
             .filter(|(s, _)| s.start_byte() <= func.start_byte() && func.end_byte() <= s.end_byte())
-            .map(|&(_, m)| m),
+            .map(|(_, m)| m),
     );
+    // a mark held in a variable of the module
+    let mut held: Vec<Node<'_>> = Vec::new();
+    for &m in &marks {
+        super::builder::walk(Some(m), |c| {
+            if c.kind() == "identifier" {
+                held.extend(named(&node_text(c, src)).map(|(_, v)| v));
+            }
+            true
+        });
+    }
+    marks.extend(held);
     let mut patched = 0;
     let mut given: HashSet<String> = HashSet::new();
     let mut unread = false;

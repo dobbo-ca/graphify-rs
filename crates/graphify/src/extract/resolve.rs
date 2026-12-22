@@ -1281,12 +1281,19 @@ pub fn resolve_parts(
         .flat_map(|r| r.py_props.iter().map(String::as_str))
         .collect();
     // D-236: (module file or class id, fixture name) -> the fixture's id and the class it gives,
-    // or "". Built from every file, as above. The last definition of a name wins.
+    // or "". Built from every file, as above. The last definition of a name wins. A `name=`
+    // fixture is also under (scope, "\t" + its def) -> its id and fixture name.
     let mut py_fixtures: HashMap<Key2, (&str, String)> = HashMap::new();
     for r in results {
         for f in &r.py_fixtures {
-            let mut p = f.splitn(3, '\t');
-            let (Some(id), Some(name), Some(typ)) = (p.next(), p.next(), p.next()) else {
+            let mut p = f.splitn(4, '\t');
+            let (Some(id), Some(name)) = (p.next(), p.next()) else {
+                continue;
+            };
+            // `scope\tname`: a binding that is no known fixture; it never replaces one.
+            let Some(typ) = p.next() else {
+                let scope = Some(id).filter(|o| !o.is_empty()).unwrap_or(&r.file);
+                (py_fixtures.entry(k2(scope, name))).or_insert(("", String::new()));
                 continue;
             };
             let class = if typ.is_empty() {
@@ -1295,7 +1302,12 @@ pub fn resolve_parts(
                 py.class_of(r, typ)
             };
             let scope = Some(text(&owner, id)).filter(|o| !o.is_empty());
-            py_fixtures.insert(k2(scope.unwrap_or(&r.file), name), (id, class));
+            let scope = scope.unwrap_or(&r.file);
+            py_fixtures.insert(k2(scope, name), (id, class));
+            // the def of a `name=` fixture, for an import of it
+            if let Some(def) = p.next() {
+                py_fixtures.insert(k2(scope, &format!("\t{def}")), (id, name.to_string()));
+            }
         }
     }
     let binder = Binder {
@@ -2454,22 +2466,31 @@ impl Binder<'_, '_> {
     fn py_fixture(&self, r: &Result, caller: &str, name: &str) -> String {
         let at =
             |scope: &str| (self.py_fixtures.get(&k2(scope, name))).filter(|(id, _)| *id != caller);
-        let mut level = vec![text(self.owner, caller)];
-        let mut seen: HashSet<&str> = level.iter().copied().collect();
-        while !level.is_empty() {
-            let mut hits = level.iter().filter_map(|c| at(c));
-            if let Some((_, class)) = hits.next() {
-                // Bases that disagree: not read in resolution order.
-                return if hits.all(|(_, c)| c == class) {
-                    class.clone()
-                } else {
-                    String::new()
-                };
+        // The class and its bases, nearest first.
+        let bases = |class| {
+            let mut all: Vec<&str> = vec![class];
+            let mut i = 0;
+            while i < all.len() {
+                for p in ids(self.supers, all[i]) {
+                    if !all.contains(&p.as_str()) {
+                        all.push(p);
+                    }
+                }
+                i += 1;
             }
-            level = (level.iter().flat_map(|c| ids(self.supers, c)))
-                .map(String::as_str)
-                .filter(|p| seen.insert(p))
-                .collect();
+            all
+        };
+        let classes: Vec<&str> = bases(text(self.owner, caller));
+        let mut hits = (classes.iter()).filter_map(|&c| Some((c, &at(c)?.1)));
+        if let Some((near, class)) = hits.next() {
+            // Another class is safe only in a base of `near`, which comes first whatever the
+            // resolution order is.
+            let over = bases(near);
+            return if hits.all(|(c, other)| other == class || over.contains(&c)) {
+                class.clone()
+            } else {
+                String::new()
+            };
         }
         let mut file = r.file.clone();
         let mut dir = path::dir(&r.file);
@@ -2477,15 +2498,22 @@ impl Binder<'_, '_> {
             if let Some((_, class)) = at(&file) {
                 return class.clone();
             }
-            // An imported fixture, by name or by star, is not followed: it hides the farther
-            // ones.
-            let star = self.py.imps.get(file.as_str()).is_some_and(|imps| {
-                (imps.iter())
-                    .filter(|im| im.from_import && im.names.is_empty())
-                    .filter_map(|im| self.py.module(&file, &im.spec))
-                    .any(|f| self.py_fixtures.contains_key(&k2(&f, name)))
+            // An imported fixture, by name, by star or by the def of its `name=`, is not
+            // followed: it hides the farther ones.
+            let imported = self.py.imps.get(file.as_str()).is_some_and(|imps| {
+                (imps.iter()).filter(|im| im.from_import).any(|im| {
+                    self.py.module(&file, &im.spec).is_some_and(|f| {
+                        if im.names.is_empty() {
+                            return self.py_fixtures.contains_key(&k2(&f, name));
+                        }
+                        im.names.iter().any(|n| {
+                            (self.py_fixtures.get(&k2(&f, &format!("\t{n}"))))
+                                .is_some_and(|(_, fixture)| fixture == name)
+                        })
+                    })
+                })
             });
-            if star || self.py.reexports.contains_key(&k2(&file, name)) {
+            if imported || self.py.reexports.contains_key(&k2(&file, name)) {
                 return String::new();
             }
             let conftest = |d: &str| match d {
