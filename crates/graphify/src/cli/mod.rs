@@ -19,6 +19,7 @@ pub mod main;
 pub mod maintenance;
 mod outfp;
 mod prof;
+mod reflect;
 pub mod save_result;
 mod section;
 mod semantic;
@@ -156,6 +157,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         // Go `cmdServe` (`serve.go`): plan Task 22.
         b"serve" => serve::cmd_serve(rest, stdout, stderr),
         b"save-result" => save_result::cmd_save_result(rest, stdout, stderr),
+        b"reflect" => reflect::cmd_reflect(rest, stdout),
         b"-h" | b"--help" | b"help" => usage(stdout),
         other => Err(Error::Msg(format!(
             "unknown command {}",
@@ -217,6 +219,7 @@ usage:
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, or okf [--graph path]
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
+  graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify version             print version"#
     )
 }
