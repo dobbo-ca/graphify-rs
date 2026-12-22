@@ -659,6 +659,7 @@ static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// object/method calls (`x.f()`) are recorded by the invoked name.
 fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
     let Some(body_node) = body else { return };
+    let table = java_receiver_table(body_node, src);
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
     walk_kinds(body, mask, |c| {
         if let Some(name) = c.child_by_field_name("name") {
@@ -669,13 +670,18 @@ fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u
                 return true;
             }
             let mut recv = recv_text(Some(c), Some(name), src);
-            if let Some(obj) = c.child_by_field_name("object") {
+            if let Some(obj) = c.child_by_field_name("object")
+                && !java_in_nested_type(c, body_node)
+            {
                 let k = obj.kind();
-                if k != "identifier"
-                    && k != "this"
+                if k == "identifier" {
+                    // #366: a parameter, local or field typed by its declaration.
+                    if let Some(t) = table.get(&*node_text(obj, src)) {
+                        recv = format!("#{t}");
+                    }
+                } else if k != "this"
                     && k != "super"
-                    && !java_in_nested_type(c, body_node)
-                    && let (chain, true) = java_chain(Some(obj), src, 0)
+                    && let (chain, true) = java_chain(Some(obj), &table, src, 0)
                 {
                     recv = format!("#{chain}");
                 }
@@ -796,8 +802,13 @@ fn java_in_nested_type(c: Node<'_>, body: Node<'_>) -> bool {
     false
 }
 
-/// Go `javaChain`: encodes root then ".call" per link.
-fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
+/// Go `javaChain`: encodes root then ".call" per link. #366: a root named in `table` is its type.
+fn java_chain(
+    n: Option<Node<'_>>,
+    table: &HashMap<String, String>,
+    src: &[u8],
+    depth: i32,
+) -> (String, bool) {
     let Some(n) = n else {
         return (String::new(), false);
     };
@@ -807,7 +818,7 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
     match n.kind() {
         "parenthesized_expression" => {
             if n.named_child_count() == 1 {
-                return java_chain(n.named_child(0), src, depth + 1);
+                return java_chain(n.named_child(0), table, src, depth + 1);
             }
         }
         "object_creation_expression" | "cast_expression" => {
@@ -820,17 +831,27 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
             if let (Some(o), Some(f)) = (
                 n.child_by_field_name("object"),
                 n.child_by_field_name("field"),
-            ) && o.kind() == "identifier"
-                && let (root, true) = java_chain(Some(o), src, depth + 1)
-            {
-                return (format!("{root}.{}", node_text(f, src)), true);
+            ) {
+                // #366: `this.f`, a field of the class.
+                if o.kind() == "this" {
+                    let t = table.get(&format!("this.{}", node_text(f, src)));
+                    return t.map_or((String::new(), false), |t| (t.clone(), true));
+                }
+                if o.kind() == "identifier"
+                    && !table.contains_key(&*node_text(o, src))
+                    && let (root, true) = java_chain(Some(o), table, src, depth + 1)
+                {
+                    return (format!("{root}.{}", node_text(f, src)), true);
+                }
             }
             return (String::new(), false);
         }
         "this" | "super" => return (n.kind().to_string(), true),
         "identifier" => {
-            // Untyped without a local type table.
             let t = node_text(n, src).into_owned();
+            if let Some(typed) = table.get(&t) {
+                return (typed.clone(), true);
+            }
             let upper = t.chars().next().is_some_and(gostd::unicode::is_upper);
             return (t, upper);
         }
@@ -840,7 +861,7 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
             };
             let mut inner = String::new();
             if let Some(obj) = n.child_by_field_name("object") {
-                let (s, ok) = java_chain(Some(obj), src, depth + 1);
+                let (s, ok) = java_chain(Some(obj), table, src, depth + 1);
                 if !ok {
                     return (String::new(), false);
                 }
@@ -851,6 +872,133 @@ fn java_chain(n: Option<Node<'_>>, src: &[u8], depth: i32) -> (String, bool) {
         _ => {}
     }
     (String::new(), false)
+}
+
+/// #366: upstream `_java_method_receiver_types`: the declared type of each name a receiver can be
+/// in the method of `body`. The fields of its class come first (also as `this.f`), then its
+/// parameters, locals and typed lambda parameters shadow them. A name bound to two types, or a
+/// local or lambda parameter that differs from the field it shadows, is dropped: a call keeps no
+/// lexical scope. ponytail: fields of the class itself only; upstream also takes the fields of
+/// in-repo bases (`_fields_up_chain`) and an unbound name as an inherited field.
+fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let method = body.parent();
+    if let Some(owner) = method.and_then(|m| m.parent()) {
+        for i in 0..owner.named_child_count() {
+            let Some(f) = owner.named_child(i) else {
+                continue;
+            };
+            if !matches!(f.kind(), "field_declaration" | "constant_declaration") {
+                continue;
+            }
+            let t = java_recv_type(f.child_by_field_name("type"), src);
+            if t.is_empty() {
+                continue;
+            }
+            for name in java_declarator_names(f, src) {
+                fields.insert(name, t.clone());
+            }
+        }
+    }
+    let mut own: HashMap<String, String> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    fn bind(own: &mut HashMap<String, String>, amb: &mut HashSet<String>, name: String, t: String) {
+        if t.is_empty() || amb.contains(&name) {
+            return;
+        }
+        if own.get(&name).is_some_and(|prev| *prev != t) {
+            own.remove(&name);
+            amb.insert(name);
+        } else {
+            own.insert(name, t);
+        }
+    }
+    if let Some(ps) = method.and_then(|m| m.child_by_field_name("parameters")) {
+        for i in 0..ps.named_child_count() {
+            if let Some(p) = ps.named_child(i).filter(|p| p.kind() == "formal_parameter") {
+                let t = java_recv_type(p.child_by_field_name("type"), src);
+                bind(&mut own, &mut ambiguous, field_text(p, "name", src), t);
+            }
+        }
+    }
+    let mut stack: Vec<Node<'_>> = (0..body.child_count())
+        .filter_map(|i| body.child(i))
+        .collect();
+    while let Some(n) = stack.pop() {
+        let mut locals = Vec::new();
+        match n.kind() {
+            "class_declaration"
+            | "class_body"
+            | "interface_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "annotation_type_declaration" => continue,
+            "lambda_expression" => locals = java_lambda_params(n, src),
+            "local_variable_declaration" => {
+                let t = java_recv_type(n.child_by_field_name("type"), src);
+                locals = java_declarator_names(n, src)
+                    .into_iter()
+                    .map(|name| (name, t.clone()))
+                    .collect();
+            }
+            _ => {}
+        }
+        let lambda = n.kind() == "lambda_expression";
+        for (name, t) in locals {
+            // A local that differs from the field it shadows, or an untyped lambda parameter.
+            if (lambda && t.is_empty()) || fields.get(&name).is_some_and(|f| *f != t) {
+                own.remove(&name);
+                ambiguous.insert(name);
+            } else {
+                bind(&mut own, &mut ambiguous, name, t);
+            }
+        }
+        stack.extend((0..n.child_count()).filter_map(|i| n.child(i)));
+    }
+    let mut table: HashMap<String, String> = fields
+        .iter()
+        .map(|(k, v)| (format!("this.{k}"), v.clone()))
+        .collect();
+    table.extend(fields);
+    table.extend(own);
+    for name in &ambiguous {
+        table.remove(name);
+    }
+    table
+}
+
+/// The names of the `variable_declarator`s of a declaration.
+fn java_declarator_names(d: Node<'_>, src: &[u8]) -> Vec<String> {
+    (0..d.named_child_count())
+        .filter_map(|i| d.named_child(i))
+        .filter(|c| c.kind() == "variable_declarator")
+        .map(|c| field_text(c, "name", src))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Upstream `_java_lambda_parameters`: each parameter of a lambda and its declared type (empty
+/// when untyped).
+fn java_lambda_params(l: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
+    let Some(ps) = l.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let kids = || (0..ps.named_child_count()).filter_map(|i| ps.named_child(i));
+    match ps.kind() {
+        "identifier" => vec![(node_text(ps, src).into_owned(), String::new())],
+        "inferred_parameters" => kids()
+            .filter(|c| c.kind() == "identifier")
+            .map(|c| (node_text(c, src).into_owned(), String::new()))
+            .collect(),
+        _ => kids()
+            .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
+            .map(|p| {
+                let t = java_recv_type(p.child_by_field_name("type"), src);
+                (field_text(p, "name", src), t)
+            })
+            .filter(|(n, _)| !n.is_empty())
+            .collect(),
+    }
 }
 
 /// Go `javaRecvType`: names a resolvable declared type.
