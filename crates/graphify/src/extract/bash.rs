@@ -22,12 +22,13 @@ pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
         // Collect all function names first so a command that invokes a script is not
         // mistaken for one, and a forward-defined function still shadows a runner.
         let funcs = collect_bash_funcs(root, src);
+        let set = collect_bash_sets(root, src);
         // D-184: upstream's entry node `<name> script` (`extractors/bash.py:389-393`).
         let entry = format!("{}__entry", b.file_id);
         let label = format!("{} script", gostd::filepath::base(rel));
         b.add_node(&entry, &label, model_line(1));
         b.contains(&entry, model_line(1));
-        bash_items(&mut b, root, src, &funcs);
+        bash_items(&mut b, root, src, &funcs, &set);
         b.res
     })
 }
@@ -64,11 +65,104 @@ fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
     funcs
 }
 
+/// D-238: the variables the file may point away from the script's own directory: assigned
+/// anything but a spelling of it, a `for`, a bare `local`/`declare`, `unset`, or a non-empty
+/// `${V:=d}` / `${V:-d}` default.
+// ponytail: `read V` and `printf -v V` are not seen.
+fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    n.preorder(|c| {
+        match c.kind() {
+            "variable_assignment"
+                if !(bash_own_dir(&field_text(c, "value", src)) && bash_pwd_after_cd(c, src)) =>
+            {
+                set.insert(field_text(c, "name", src));
+            }
+            "for_statement" => {
+                set.insert(field_text(c, "variable", src));
+            }
+            // `export V` and `readonly V` leave the value.
+            "declaration_command" | "unset_command"
+                if !node_text(c, src).starts_with(['e', 'r']) =>
+            {
+                let mut kids: Vec<Node<'_>> = Vec::new();
+                c.children(&mut kids);
+                for k in kids {
+                    if matches!(k.kind(), "variable_name" | "word") {
+                        set.insert(node_text(k, src).into_owned());
+                    }
+                }
+            }
+            "expansion" => {
+                let t = node_text(c, src);
+                if let Some(t) = t.strip_prefix("${") {
+                    let (name, op) = bash_var_name(t);
+                    let op = op.strip_prefix(':').unwrap_or(op);
+                    if op.strip_prefix(['=', '-']).is_some_and(|d| d != "}") {
+                        set.insert(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    set
+}
+
+/// D-238: `value` is one substitution that names the script's own directory, in a spelling
+/// `script_dir_path` may not read (`cd --`, `; pwd`, `pwd -P`, `readlink -f`).
+fn bash_own_dir(value: &str) -> bool {
+    let v = unquote(value);
+    v.starts_with("$(")
+        && v.ends_with(')')
+        && v.matches("dirname ").count() == 1
+        && v.matches("cd ").count() <= 1
+        && (v.contains("$0") || v.contains("BASH_SOURCE"))
+        && !v.replace("/dev/null", "").contains('/')
+}
+
+/// D-238: every command of `n` that follows its `cd` is a `pwd` with flags only.
+fn bash_pwd_after_cd(n: Node<'_>, src: &[u8]) -> bool {
+    let mut cd_end = None;
+    let mut ok = true;
+    n.preorder(|c| {
+        if c.kind() == "command" {
+            match cd_end {
+                None if field_text(c, "name", src) == "cd" => cd_end = Some(c.end_byte()),
+                // one inside the `cd`'s own argument is not after it
+                Some(end) if c.start_byte() >= end => {
+                    let text = node_text(c, src);
+                    let mut words = gostd::strings::fields(&text).into_iter();
+                    ok &= words.next() == Some("pwd") && words.all(|w| w.starts_with('-'));
+                }
+                _ => {}
+            }
+        }
+        true
+    });
+    ok
+}
+
+/// `s` split after its leading variable name.
+fn bash_var_name(s: &str) -> (&str, &str) {
+    s.split_at(
+        s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(s.len()),
+    )
+}
+
 /// Go `bashItems`, with `bashFunc` folded in and the recursion on tree depth made a stack:
 /// walks the statements directly under `n`. A caller is the id of the enclosing function
 /// (`""` at file scope). Source/`.` commands always record an import; other commands record a
 /// call only inside a function. Control-flow wrappers are descended so nested commands show.
-fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>) {
+fn bash_items(
+    b: &mut Builder,
+    n: Node<'_>,
+    src: &[u8],
+    funcs: &HashSet<String>,
+    set: &HashSet<String>,
+) {
     // callers[0] is file scope; each stack entry is a statement with its caller's index.
     let mut callers: Vec<String> = vec![String::new()];
     let mut stack: Vec<(Node<'_>, usize)> = Vec::new();
@@ -141,7 +235,7 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
                 }
             }
             "command" => {
-                bash_command(b, c, src, &callers[caller], funcs, &vars);
+                bash_command(b, c, src, &callers[caller], funcs, &vars, set);
                 // D-145: a `$(fn)` in an argument runs fn; one as the command name does not.
                 let name = c.child_by_field_name("name");
                 buf.clear();
@@ -180,6 +274,7 @@ fn bash_command(
     caller_id: &str,
     funcs: &HashSet<String>,
     vars: &HashMap<String, String>,
+    set: &HashSet<String>,
 ) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
@@ -194,15 +289,24 @@ fn bash_command(
             Some(p) => p,
             None => unquote(&raw).to_string(),
         };
+        // D-238: a `$VAR` path on a variable the file sets to something not read above is not
+        // guessed to be beside the script.
+        let unknown = spec
+            .split('$')
+            .skip(1)
+            .any(|v| set.contains(bash_var_name(v.trim_start_matches('{')).0));
         // D-107: a spec that leaves the scan root is dropped, not bound.
-        if !spec.is_empty() && !leaves_root(&b.file, &spec) {
+        if !spec.is_empty() && !unknown && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
-            // `bash.py:786-798`: a bare name that binds no file is `imports` of its id.
-            if !spec.starts_with(['.', '/'])
-                && !spec.contains('$')
-                && let Some(im) = b.res.imps.last_mut()
-            {
-                im.up = vec![spec];
+            // `bash.py:786-798`: a bare name that binds no file is `imports` of its id; D-238: a
+            // `$VAR` path that binds no file is no edge at all (an empty name).
+            if let Some(im) = b.res.imps.last_mut() {
+                im.from_import = true;
+                if spec.contains('$') {
+                    im.up = vec![String::new()];
+                } else if !spec.starts_with(['.', '/']) {
+                    im.up = vec![spec];
+                }
             }
         }
         return;

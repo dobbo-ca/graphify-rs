@@ -156,7 +156,8 @@ pub struct Imp {
     /// Rust: the names a `use` binds that `names` leaves out, a `self` item of a list and an `as`
     /// alias (D-125). Python: the alias of `import m as x` (D-235).
     pub binds: Vec<String>,
-    /// Python only: a `from m import ...` statement (upstream `imports_from`, not `imports`).
+    /// Python: a `from m import ...` statement (upstream `imports_from`, not `imports`). Bash: a
+    /// `source` (D-238), which tells it from another language's extensionless script.
     pub from_import: bool,
     /// The module names upstream 0.9.126 mints an edge to for this import (D-181), where `spec`
     /// is not enough to derive them (Rust `use`, C# `using`, Lua `require`). A single empty

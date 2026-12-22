@@ -43,6 +43,7 @@ use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, r
 pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
+    headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
 }
 
 impl std::ops::Deref for Corpus {
@@ -95,6 +96,21 @@ impl Corpus {
                     idx.entry(comps[i + 1..].join("/"))
                         .or_default()
                         .push((f.clone(), true));
+                }
+            }
+            idx
+        })
+    }
+
+    /// Lowercased base name -> the C/C++ headers of that name. Built on the first include miss.
+    fn headers(&self) -> &HashMap<String, Vec<String>> {
+        self.headers.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            for f in &self.files {
+                if is_c_header(&to_lower(path::ext(f))) {
+                    idx.entry(to_lower(&path::base(f)))
+                        .or_default()
+                        .push(f.clone());
                 }
             }
             idx
@@ -496,7 +512,7 @@ pub fn resolve_parts(
         for im in &r.imps {
             let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
             // Only the Go import edge reaches test files (D-175); the call evidence does not.
-            let te = if im.file.ends_with(".go") {
+            let mut te = if im.file.ends_with(".go") {
                 import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
             } else {
                 t.clone()
@@ -511,6 +527,14 @@ pub fn resolve_parts(
                     .entry(im.file.clone())
                     .or_default()
                     .push(t.clone());
+            }
+            // D-238: a header found by path suffix gets the import edge and nothing else: it is
+            // set after `external` and `imp_targets`, which the calls read.
+            if te.is_empty() {
+                let header = resolve_c_header(im, &corpus);
+                if !header.is_empty() {
+                    te.push(header);
+                }
             }
             per.push(te);
         }
@@ -5201,6 +5225,17 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
+        // D-238: a shell `source` (`from_import`) of a bare name (`up` is the name) or of a `$VAR`
+        // path (`up` is empty) names the file beside the script, when there is one.
+        ".sh" | ".bash" | ""
+            if im.from_import
+                && im
+                    .up
+                    .first()
+                    .is_some_and(|u| *u == im.spec || im.spec.contains('$')) =>
+        {
+            add(&mut out, resolve_beside_script(from, &im.spec, corpus));
+        }
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
@@ -5234,6 +5269,92 @@ pub(crate) fn import_targets(
         }
     }
     out
+}
+
+/// D-238, upstream `_resolve_c_include_edges`: for a quoted or `<dir/x.h>` include of a C/C++
+/// file, the header whose path ends in the spec, exact case before any case; of several, the one
+/// sharing the most leading directories with the includer, and "" on a tie. A spec with a `/`
+/// that is a header's whole path names that one. An angle include under a system directory
+/// names none.
+fn resolve_c_header(im: &Imp, corpus: &Corpus) -> String {
+    const SYSTEM: [&str; 7] = [
+        "sys/",
+        "linux/",
+        "asm/",
+        "asm-generic/",
+        "net/",
+        "netinet/",
+        "arpa/",
+    ];
+    let ext = to_lower(path::ext(&im.file));
+    if !(is_c_source(&ext) || is_c_header(&ext))
+        || !(im.rel || im.spec.contains('/'))
+        || (!im.rel && SYSTEM.iter().any(|d| im.spec.starts_with(d)))
+    {
+        return String::new();
+    }
+    let spec = im.spec.replace('\\', "/");
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+        return String::new();
+    }
+    let Some(named) = corpus.headers().get(&to_lower(&path::base(&spec))) else {
+        return String::new();
+    };
+    let ends = |f: &str, s: &str| {
+        f.strip_suffix(s)
+            .is_some_and(|d| d.is_empty() || d.ends_with('/'))
+    };
+    // A header at the scan root keeps the target main gave it, bare name or not.
+    if named.contains(&spec) {
+        return spec;
+    }
+    let mut hits: Vec<&String> = named.iter().filter(|f| ends(f, &spec)).collect();
+    if hits.is_empty() {
+        let low = to_lower(&spec);
+        hits = named.iter().filter(|f| ends(&to_lower(f), &low)).collect();
+    }
+    let dir = path::dir(&im.file);
+    let shared = |f: &str| {
+        let d = path::dir(f);
+        dir.split('/')
+            .zip(d.split('/'))
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let best = hits.iter().map(|f| shared(f)).max();
+    hits.retain(|f| Some(shared(f)) == best);
+    match hits[..] {
+        [f] => f.clone(),
+        _ => String::new(),
+    }
+}
+
+/// D-238, upstream `bash.py:714-790`: the corpus file at `spec`, leading `$VAR` / `${VAR}`
+/// expansions dropped, under the script's directory; "" when the rest still expands or, after an
+/// expansion, climbs with `..`.
+fn resolve_beside_script(from: &str, spec: &str, corpus: &Corpus) -> String {
+    let mut tail = spec;
+    while let Some(r) = tail.strip_prefix('$') {
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let after = match r.strip_prefix('{') {
+            Some(braced) => braced.split_once('}').map(|x| x.1),
+            None if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => {
+                Some(r.trim_start_matches(name))
+            }
+            None => None,
+        };
+        let Some(after) = after else { break };
+        tail = after.trim_start_matches('/');
+    }
+    if tail.contains('$') || (tail != spec && tail.split('/').any(|s| s == "..")) {
+        return String::new();
+    }
+    let t = path::join(&[&path::dir(from), tail]);
+    if corpus.contains(&t) {
+        t
+    } else {
+        String::new()
+    }
 }
 
 /// A Java or Kotlin file (graphify-rs-0gc.24).
