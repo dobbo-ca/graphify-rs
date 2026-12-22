@@ -46,7 +46,7 @@ fi
 
 /// Upstream `hooks.py` (#356): after the rebuild, refresh LESSONS.md when saved outcomes exist.
 const REFLECT_SNIPPET: &str =
-    " && cd \"$_gfy_root\" && ls \"${GRAPHIFY_OUT:-graphify-out}\"/memory/*.md >/dev/null 2>&1 && ";
+    " && cd \"$_gfy_root\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && ";
 
 /// Go `managedGitHooks`.
 const MANAGED_GIT_HOOKS: [&str; 3] = ["post-commit", "post-merge", "post-checkout"];

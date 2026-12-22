@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{Run, TempDir, run_in, write};
+use common::{Run, TempDir, git, ok_in, run_in, s, write};
 
 fn go(cwd: &Path, args: &[&str]) -> Run {
     let r = run_in(cwd, args, &[]);
@@ -181,4 +181,79 @@ fn reflect_without_graph_or_memory() {
         "{md}"
     );
     assert!(!dir.join("graphify-out/.graphify_learning.json").exists());
+}
+
+#[test]
+fn reflect_with_graphify_out_reads_what_save_result_wrote() {
+    let dir = TempDir::new();
+    let cwd = dir.path();
+    let env = [("GRAPHIFY_OUT", "gout")];
+    let go = |args: &[&str]| ok_in(cwd, args, &env);
+    write(&dir.join("m.py"), "def Foo():\n    pass\n");
+    go(&["build", "."]);
+    for (q, outcome) in [("q1", "useful"), ("q2", "useful"), ("q3", "dead_end")] {
+        go(&[
+            "save-result",
+            "--question",
+            q,
+            "--answer",
+            "a",
+            "--outcome",
+            outcome,
+            "--nodes",
+            "Foo()",
+        ]);
+    }
+    let r = go(&["reflect"]);
+    assert_eq!(
+        r.stdout,
+        "Reflected 3 memories (2 useful, 1 dead ends, 0 corrected) -> gout/reflections/LESSONS.md\n"
+    );
+    let r = go(&["explain", "Foo()"]);
+    assert!(r.stdout.contains("\n  Lesson: "), "{}", r.stdout);
+    write(&dir.join("m.py"), "def Foo():\n    return 1\n");
+    go(&["update", "."]);
+    let report = read(&dir, "gout/GRAPH_REPORT.md");
+    assert!(report.contains("- \"q3\" -> `Foo()`"), "{report}");
+    git(cwd, &["init", "-q"]);
+    go(&["hook", "install"]);
+    let hook = read(&dir, ".git/hooks/post-commit");
+    assert!(hook.contains("ls graphify-out/memory/*.md"), "{hook}");
+}
+
+#[test]
+fn update_marks_stale_against_the_tree_it_scanned() {
+    let dir = TempDir::new();
+    let cwd = dir.path();
+    let src = "def Foo():\n    pass\n";
+    write(&dir.join("m.py"), src);
+    go(cwd, &["build", "."]);
+    for q in ["q1", "q2"] {
+        go(
+            cwd,
+            &[
+                "save-result",
+                "--question",
+                q,
+                "--answer",
+                "a",
+                "--outcome",
+                "useful",
+                "--nodes",
+                "Foo()",
+            ],
+        );
+    }
+    go(cwd, &["reflect"]);
+    // A copied project: the marker still names the tree it was copied from.
+    let old = TempDir::new();
+    write(&old.join("m.py"), src);
+    write(
+        &dir.join("graphify-out/.graphify_root"),
+        &format!("{}\n", s(old.path())),
+    );
+    write(&dir.join("m.py"), "def Foo():\n    return 1\n");
+    go(cwd, &["update", "."]);
+    let report = read(&dir, "graphify-out/GRAPH_REPORT.md");
+    assert!(report.contains(" _(code changed — re-verify)_"), "{report}");
 }

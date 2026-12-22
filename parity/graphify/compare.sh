@@ -108,12 +108,15 @@ fi
 # hook files
 # D-117: the Rust hooks resolve the root with a ROOT_SNIPPET and run `update "$_gfy_root"`; strip the
 # snippet and restore Go's `$(git rev-parse --show-toplevel)` before the byte comparison
+# D-245: the Rust hooks run `reflect` after the update, so the update is not `exec`ed; strip the
+# reflect suffix and restore Go's `exec `
 if has hook; then
   hk=$(mktemp -d)
   cp -R "$rs/hook" "$hk/hook"
   for f in post-commit post-merge post-checkout; do
     [ -f "$hk/hook/$f" ] || continue
-    sed -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
+    sed -e 's/^\(.* update "\$_gfy_root" .*\) && cd "\$_gfy_root" && ls .* reflect >\/dev\/null 2>&1/exec \1/' \
+      -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
       -e 's/"\$_gfy_root"/"$(git rev-parse --show-toplevel)"/' "$hk/hook/$f" > "$hk/hook/$f.n" && mv "$hk/hook/$f.n" "$hk/hook/$f"
   done
   diff -r "$go/hook" "$hk/hook" || bad hook

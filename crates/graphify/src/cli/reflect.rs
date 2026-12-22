@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use gostd::filepath::join;
 
 use super::main::out_dir_for;
+use super::save_result::MEMORY_DIR_PATH;
 use super::{Error, Out, msg};
 use crate::detect::go_lossy;
 use crate::reflect::{Options, fresh, reflect};
@@ -17,7 +18,8 @@ pub fn cmd_reflect(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     let out_dir = out_dir_for(".");
     let graph = join(&[&out_dir, "graph.json"]);
     let mut o = Options {
-        memory_dir: PathBuf::from(join(&[&out_dir, "memory"])),
+        // Where `save-result` writes, whatever GRAPHIFY_OUT says (D-245).
+        memory_dir: MEMORY_DIR_PATH.into(),
         out: PathBuf::from(join(&[&out_dir, "reflections", "LESSONS.md"])),
         graph: std::fs::metadata(&graph).is_ok().then(|| graph.into()),
         half_life_days: 30.0,

@@ -13,6 +13,7 @@ use gostd::json::{Value, marshal_indent, unmarshal};
 use gostd::strings::trim_space;
 
 use crate::cache::hash_bytes;
+use crate::cli::save_result::MEMORY_DIR_PATH;
 use crate::query;
 use crate::security::sanitize_label;
 
@@ -540,7 +541,7 @@ fn overlay(all: &Bucket, min: usize, nodes: &[query::Node], graph: &Path) -> Val
                     ])
                 })
                 .collect();
-            let fingerprint = source_path(&node.source_file, graph)
+            let fingerprint = source_path(&node.source_file, graph, None)
                 .and_then(|p| fs::read(p).ok())
                 .map_or_else(String::new, |b| hash_bytes(&b));
             let mut entry = object([
@@ -575,9 +576,9 @@ fn overlay(all: &Bucket, min: usize, nodes: &[query::Node], graph: &Path) -> Val
     ])
 }
 
-/// The file a node's `source_file` names: under the root `.graphify_root` records, beside or
-/// above the out directory, or under the working directory.
-fn source_path(src: &str, graph: &Path) -> Option<PathBuf> {
+/// The file a node's `source_file` names: under `root`, else the one `.graphify_root` records,
+/// beside or above the out directory, or under the working directory.
+fn source_path(src: &str, graph: &Path, root: Option<&Path>) -> Option<PathBuf> {
     if src.is_empty() {
         return None;
     }
@@ -594,7 +595,9 @@ fn source_path(src: &str, graph: &Path) -> Option<PathBuf> {
     if out.file_name() == out_name.file_name() {
         roots.reverse();
     }
-    if !recorded.is_empty() {
+    if let Some(root) = root {
+        roots.insert(0, root);
+    } else if !recorded.is_empty() {
         roots.insert(0, Path::new(recorded));
     }
     roots.push(Path::new(""));
@@ -612,8 +615,9 @@ pub struct Lesson {
     pub stale: bool,
 }
 
-/// The overlay beside `graph`, by node id; empty when there is none or it is unreadable.
-pub fn load_overlay(graph: &Path) -> BTreeMap<String, Lesson> {
+/// The overlay beside `graph`, by node id; empty when there is none or it is unreadable. `root`
+/// is the scanned tree, when the caller knows it better than `.graphify_root` does.
+pub fn load_overlay(graph: &Path, root: Option<&Path>) -> BTreeMap<String, Lesson> {
     let mut out = BTreeMap::new();
     let Ok(data) = fs::read(graph.with_file_name(SIDECAR)) else {
         return out;
@@ -636,7 +640,7 @@ pub fn load_overlay(graph: &Path) -> BTreeMap<String, Lesson> {
         };
         let src = string("source_file");
         let stale = !src.is_empty()
-            && source_path(src, graph)
+            && source_path(src, graph, root)
                 .and_then(|p| fs::read(p).ok())
                 .is_none_or(|b| hash_bytes(&b) != string("code_fingerprint"));
         out.insert(
@@ -667,7 +671,7 @@ fn py_float(f: f64) -> String {
 
 /// The `Lesson:` line `explain` prints under the node, without the newline.
 pub fn explain_line(graph: &Path, id: &str) -> Option<String> {
-    let e = load_overlay(graph).remove(id)?;
+    let e = load_overlay(graph, None).remove(id)?;
     let (uses, score) = (e.uses, py_float(e.score));
     let mut line = match e.status.as_str() {
         "contested" => format!("  Lesson: contested (useful {uses} / dead-end {})", e.neg),
@@ -684,9 +688,9 @@ pub fn explain_line(graph: &Path, id: &str) -> Option<String> {
 }
 
 /// GRAPH_REPORT.md's `## Work-memory lessons`: the preferred sources of the overlay and the dead
-/// ends of the memory docs beside `graph`. Empty without either.
-pub fn report_section(graph: &Path) -> String {
-    let overlay = load_overlay(graph);
+/// ends of the memory docs under `root`, the scanned tree. Empty without either.
+pub fn report_section(graph: &Path, root: &Path) -> String {
+    let overlay = load_overlay(graph, Some(root));
     let mut preferred: Vec<(&String, &Lesson)> = overlay
         .iter()
         .filter(|(_, e)| e.status == "preferred")
@@ -694,7 +698,7 @@ pub fn report_section(graph: &Path) -> String {
     preferred
         .sort_by(|a, b| (b.1.uses.cmp(&a.1.uses)).then_with(|| b.1.score.total_cmp(&a.1.score)));
     let mut all = Bucket::default();
-    for doc in load_docs(&graph.with_file_name("memory")) {
+    for doc in load_docs(&root.join(MEMORY_DIR_PATH)) {
         let mut seen = BTreeSet::new();
         let nodes: Vec<String> = doc
             .nodes

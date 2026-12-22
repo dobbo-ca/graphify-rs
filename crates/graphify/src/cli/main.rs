@@ -627,7 +627,7 @@ pub(crate) fn write_outputs(
         (res, joined(md.join()))
     });
     let json_sig = sig_of(Path::new(&graph_path));
-    let md = md + &crate::reflect::report_section(Path::new(&graph_path));
+    let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     if res.is_ok() {
         res = fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg);

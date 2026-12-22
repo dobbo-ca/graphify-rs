@@ -971,7 +971,7 @@ fn subgraph_to_text(
     ordered.extend(rest);
 
     let mut lines = Vec::new();
-    let overlay = crate::reflect::load_overlay(&g.path);
+    let overlay = crate::reflect::load_overlay(&g.path, None);
     for id in ordered {
         let (mut label, mut src, mut loc, mut comm) = (id, "", "", String::new());
         if let Some(nd) = g.node(id) {
