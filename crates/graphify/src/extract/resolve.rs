@@ -3192,6 +3192,18 @@ impl Binder<'_, '_> {
                 {
                     tgt.clear();
                 }
+                // D-224: a bare JS/TS call to a builtin global (`parseInt()`) names the builtin,
+                // not another file's definition of that name, unless an import binds it.
+                if c.recv.is_empty()
+                    && !tgt.is_empty()
+                    && langfamily::of(&r.file) == "jsts"
+                    && MD_BUILTIN_GLOBALS.contains(&c.callee.as_str())
+                    && text(id_file, &tgt) != r.file
+                    && !sym_imp(&tgt)
+                    && !imported.has(&r.file, text(id_file, &tgt))
+                {
+                    tgt.clear();
+                }
                 // new needs import evidence
                 if is_new && !tgt.is_empty() {
                     let nf = text(self.new_file, &tgt);
@@ -3315,7 +3327,8 @@ static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
 /// Go `mdCodeSep`: splits a qualified code span into its segments.
 static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\.|\\"));
 
-/// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds.
+/// Upstream `_LANGUAGE_BUILTIN_GLOBALS` (`extractors/base.py`): names a bare code span never binds,
+/// and a bare JS/TS call binds in another file only through an import (D-224).
 pub(crate) const MD_BUILTIN_GLOBALS: &[&str] = &[
     "String",
     "Number",
