@@ -1002,7 +1002,8 @@ pub fn resolve_parts(
                 && (t.qual.is_empty() || rs_crates.reach(&t.file, &t.qual, &corpus).is_empty());
             let confidence = if by_name {
                 Confidence::INFERRED
-            } else if js || is_ref || jvm_id.is_some() {
+            } else if js || is_ref || jvm_id.is_some() || t.relation == "requires" {
+                // D-226: a Scala self-type names its required types, as upstream.
                 Confidence::EXTRACTED
             } else {
                 Confidence::INFERRED

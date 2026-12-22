@@ -452,31 +452,58 @@ class SelfTypeWithExtends extends BaseTrait {
 }
 "#;
 
+/// D-226 (#358): `self: A with B =>` gives `requires` EXTRACTED from the type to each type it
+/// names, at the self-type's line, as upstream 0.9.126; refinement members name nothing.
+fn requires_of<'a>(ext: &'a Extraction, src: &str) -> Vec<&'a str> {
+    let mut got = targets_from(ext, src, "requires");
+    got.sort();
+    got
+}
+
+#[test]
+fn test_self_type_requires_edges() {
+    let ext = run(&[("SelfTypes.scala", SELF_TYPE_SRC)]);
+    assert_eq!(requires_of(&ext, "SimpleSelfType"), ["HasConfig"]);
+    assert_eq!(
+        requires_of(&ext, "CompoundSelfType"),
+        ["Database", "Loggable"]
+    );
+    assert_eq!(requires_of(&ext, "RefinedSelfType"), ["Loggable"]);
+    assert_eq!(requires_of(&ext, "SelfTypeWithExtends"), ["Loggable"]);
+    assert!(has_edge(
+        &ext,
+        "SelfTypeWithExtends",
+        "inherits",
+        "BaseTrait"
+    ));
+    let e = ext
+        .edges
+        .iter()
+        .find(|e| e.relation.as_str() == "requires" && e.source == find(&ext, "CompoundSelfType"))
+        .expect("requires edge");
+    assert_eq!(e.confidence, crate::model::Confidence::EXTRACTED);
+    assert_eq!(e.source_location, crate::model::line(13));
+}
+
 #[test]
 fn test_self_type_binder_only_emits_no_requires_edge() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3
-    // Go reads no `self_type`: no `requires` edge anywhere.
     let ext = run(&[("SelfTypes.scala", SELF_TYPE_SRC)]);
     assert!(targets_from(&ext, "BinderOnlySelfType", "requires").is_empty());
 }
 
 #[test]
 fn test_class_without_self_type_emits_no_requires_edge() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3
     let ext = run(&[("SelfTypes.scala", SELF_TYPE_SRC)]);
     assert!(targets_from(&ext, "NoSelfType", "requires").is_empty());
 }
 
 #[test]
-fn test_requires_edges_carry_no_context() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3
-    // Upstream: every `requires` edge has no `context`. Go has neither `requires` edges nor
-    // a `context`.
-    let ext = run(&[("SelfTypes.scala", SELF_TYPE_SRC)]);
-    assert!(
-        !ext.edges.iter().any(|e| e.relation.as_str() == "requires"),
-        "a `requires` edge"
-    );
+fn test_self_type_skips_the_enclosing_type() {
+    let ext = run(&[(
+        "a.scala",
+        "trait Ext\ntrait Self1 { self: Self1 with Ext => }\n",
+    )]);
+    assert_eq!(requires_of(&ext, "Self1"), ["Ext"]);
 }
 
 // ---- test_scala_top_level_binding.py ----

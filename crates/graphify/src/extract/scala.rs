@@ -157,6 +157,14 @@ impl Builder {
                 "val_definition" | "var_definition" => {
                     self.scala_type_refs(&type_id, m.child_by_field_name("type"), &skip, src);
                 }
+                // D-226, upstream #2052: `self: A with B =>` requires A and B (not the type
+                // itself); a bare `self =>` names nothing.
+                "self_type" => {
+                    let mut own = skip.clone();
+                    own.insert(name.clone());
+                    let t = m.named_child(1);
+                    self.scala_type_refs_as(&type_id, t, &own, "requires", src);
+                }
                 "type_definition" => {
                     // `type F[A] = Map[A, B]`: A is the alias's own parameter.
                     let own = scala_type_params(m, &skip, src);
@@ -541,6 +549,18 @@ impl Builder {
         skip: &HashSet<String>,
         src: &[u8],
     ) {
+        self.scala_type_refs_as(id, t, skip, "references", src);
+    }
+
+    /// [`Self::scala_type_refs`] with another relation.
+    fn scala_type_refs_as(
+        &mut self,
+        id: &str,
+        t: Option<Node<'_>>,
+        skip: &HashSet<String>,
+        relation: &str,
+        src: &[u8],
+    ) {
         let Some(t) = t else { return };
         let mut stack = vec![t];
         while let Some(t) = stack.pop() {
@@ -548,7 +568,7 @@ impl Builder {
                 "type_identifier" => {
                     let name = node_text(t, src);
                     if !skip.contains(&*name) {
-                        self.ref_(id, &name, "references", false, line(t));
+                        self.ref_(id, &name, relation, false, line(t));
                     }
                 }
                 "generic_type" => {
