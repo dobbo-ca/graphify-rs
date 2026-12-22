@@ -698,7 +698,11 @@ impl<'t> Py<'t> {
                     }
                     // A method of a local class is no name of the scope around it. Two names
                     // of one id (`_f`, `f`) both reach its node.
-                    parent.insert(sc.id.clone(), inn.func.clone());
+                    // `make_id` drops `_`: an inner `_` has the id of the def around
+                    // it, and a node must not be its own parent.
+                    if sc.id != inn.func {
+                        parent.insert(sc.id.clone(), inn.func.clone());
+                    }
                     if inn.id == inn.func {
                         nested.insert((inn.func.clone(), name), sc.id.clone());
                     }
