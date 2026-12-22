@@ -532,6 +532,34 @@ fn test_java_anonymous_class_bare_call_argument_count() {
     );
 }
 
+// guava `Sets.SetView`: a base that is a member type in scope is that one, not a namesake, and
+// takes the call its anonymous class's method of the name cannot.
+#[test]
+fn test_java_anonymous_class_member_base_overload() {
+    let (_, edges) = util::resolve_src(&[
+        (
+            "Sets.java",
+            "class Sets {\n\
+                 \x20   abstract static class View<E> {\n\
+                 \x20       static int size(Object o) { return 0; }\n\
+                 \x20       abstract int size();\n\
+                 \x20   }\n\
+                 \x20   static void union(Object a) { new View<String>() { int size() { return size(a); } }; }\n\
+                 }\n",
+        ),
+        (
+            "View.java",
+            "class View { static int size(Object o) { return 1; } }\n",
+        ),
+    ]);
+    let targets: Vec<&String> = edges
+        .iter()
+        .filter(|e| e[0] == "Sets.java:View<String>.size()" && e[1] == "calls")
+        .map(|e| &e[2])
+        .collect();
+    assert_eq!(targets, ["Sets.java:View.size()"], "{edges:?}");
+}
+
 // Nor does it take an overload anywhere in the corpus to read the counts.
 #[test]
 fn test_java_anonymous_class_bare_call_no_overload() {

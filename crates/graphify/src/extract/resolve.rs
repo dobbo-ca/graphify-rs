@@ -15,6 +15,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower, trim_space};
 
+use super::builder::base_type_name;
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
@@ -787,6 +788,13 @@ pub fn resolve_parts(
             let mut tgt = String::new();
             let mut stub_only = false;
             let mut go_ahead = false;
+            // D-242: "-", an anonymous class's base that is a member type in scope.
+            if t.relation == JAVA_ANON_BASE && name == "-" {
+                if let Some(id) = java_member_base(r, &t.from_id) {
+                    supers.entry(t.from_id.clone()).or_default().push(id);
+                }
+                continue;
+            }
             let own = ids2(&local, &t.file, &name);
             // A function of this file already walked when the reference was.
             let own_fn = npos
@@ -2487,6 +2495,36 @@ fn java_foreign(label: &str, imps: &[Imp], pkg: &str) -> bool {
     // `q` is the package, an outer class under it, or, not imported, a class written as `Outer`.
     let outer = q.strip_prefix(pkg).and_then(|s| s.strip_prefix('.'));
     !(q == pkg || outer.is_some_and(upper) || imp.is_none() && upper(q))
+}
+
+/// D-242: the member type that the anonymous class `anon` of `r` names: the innermost of that name
+/// declared by a type around it.
+fn java_member_base(r: &Result, anon: &str) -> Option<String> {
+    let label = |id: &str| r.nodes.iter().find(|n| n.id == id).map(|n| &n.label);
+    let name = base_type_name(label(anon)?);
+    let around = |id: &&str| {
+        r.edges
+            .iter()
+            .find(|e| {
+                e.target == *id && matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
+            })
+            .map(|e| e.source.as_str())
+    };
+    let anons: HashSet<&str> = (r.type_refs.iter())
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str())
+        .collect();
+    std::iter::successors(around(&anon), around)
+        .take(64)
+        .find_map(|k| {
+            r.edges.iter().find(|e| {
+                e.source == k
+                    && e.relation == Relation::CONTAINS
+                    && !anons.contains(e.target.as_str())
+                    && label(&e.target).is_some_and(|l| *l == name)
+            })
+        })
+        .map(|e| e.target.clone())
 }
 
 /// D-242: the Java anonymous classes.
