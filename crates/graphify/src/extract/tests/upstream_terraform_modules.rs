@@ -381,6 +381,55 @@ fn test_folding_directory_names_keep_their_own_anchor() {
     );
 }
 
+/// D-244: folding directories share their blocks' ids, so a block of either is not told apart:
+/// nothing is completed from it, or for it.
+#[test]
+fn test_shared_block_id_completes_no_null_label() {
+    let wrapper = "module \"this\" {\n  source = \"cloudposse/label/null\"\n  name = var.name\n}\n";
+    let inner = |to: &str, name: &str| {
+        format!("module \"inner\" {{\n  source = \"../{to}\"\n  name = \"{name}\"\n}}\n")
+    };
+    let call = |m: &str, to: &str, name: &str| {
+        format!("module \"{m}\" {{\n  source = \"./{to}\"\n  name = \"{name}\"\n}}\n")
+    };
+    let computed = |ext: &Extraction, dir: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.source_file == format!("{dir}/main.tf") && !n.computed_name.is_empty())
+            .map(|n| n.computed_name.clone())
+    };
+
+    // The shared block is the caller: `a` must not take `wrap_x`'s argument, and `b`, which a
+    // second block also calls, must not be taken for single-caller.
+    let (to_a, to_b) = (inner("a", "one"), inner("b", "two"));
+    let direct = call("direct", "b", "three");
+    let ext = run(&[
+        ("main.tf", &direct),
+        ("a/main.tf", wrapper),
+        ("b/main.tf", &wrapper.replace("this", "other")),
+        ("wrap-x/main.tf", &to_a),
+        ("wrap_x/main.tf", &to_b),
+    ]);
+    for dir in ["a", "b"] {
+        assert_eq!(computed(&ext, dir), None, "{dir}");
+    }
+
+    // The shared block is the null-label: one node stands for both, so no name is exact.
+    let calls = call("x", "wrap-x", "one");
+    let ext = run(&[
+        ("main.tf", &calls),
+        ("wrap-x/main.tf", wrapper),
+        ("wrap_x/main.tf", wrapper),
+    ]);
+    let names: Vec<&str> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.label == "module.this [null-label]")
+        .map(|n| n.computed_name.as_str())
+        .collect();
+    assert_eq!(names, ["", ""]);
+}
+
 /// D-244: a registry source spelled as a scanned directory is still a concept node.
 #[test]
 fn test_registry_source_never_reaches_a_directory_anchor() {

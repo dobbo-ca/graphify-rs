@@ -32,11 +32,12 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
     if !results.iter().any(|r| !r.null_labels.is_empty()) {
         return;
     }
-    // Index invocations by their module node id.
-    let mut inv_by_node: BTreeMap<&str, &ModInvoke> = BTreeMap::new();
+    // Index invocations by their module node id. Folding directories (`a-b`, `a_b`) share block
+    // ids, so one id can hold several (D-244).
+    let mut inv_by_node: BTreeMap<&str, Vec<&ModInvoke>> = BTreeMap::new();
     for r in results {
         for m in &r.mod_invokes {
-            inv_by_node.insert(&m.node_id, m);
+            inv_by_node.entry(&m.node_id).or_default().push(m);
         }
     }
 
@@ -60,8 +61,13 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
         else {
             continue;
         };
-        if let Some(m) = inv_by_node.get(e.source.as_str()) {
-            callers_by_dir.entry(dir.to_string()).or_default().push(*m);
+        // All of a shared id's invocations: the directory then has several callers, so nothing
+        // is completed from a guess at which one the edge is.
+        if let Some(ms) = inv_by_node.get(e.source.as_str()) {
+            callers_by_dir
+                .entry(dir.to_string())
+                .or_default()
+                .extend(ms);
         }
     }
 
@@ -85,6 +91,13 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
 
     for r in results {
         for nl in &r.null_labels {
+            // One node stands for several blocks: a completed name could be another's.
+            if inv_by_node
+                .get(nl.node_id.as_str())
+                .is_some_and(|ms| ms.len() > 1)
+            {
+                continue;
+            }
             let before = compose_id(&nl.inputs);
             let before_exact =
                 !before.is_empty() && !before.contains('{') && !before.ends_with("(partial)");
