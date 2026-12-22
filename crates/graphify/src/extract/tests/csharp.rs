@@ -70,6 +70,10 @@ fn test_cs_property_defines_keeps_owner() {
     let ext = resolve(&[r], &["c.cs".to_string()], 1);
     assert!(has_edge(&ext, "P", "calls", "C.Run()"));
     assert!(has_edge(&ext, "R", "dispatches_to", "R"));
+    // The extension is compared without case.
+    let up = "class E {\n  int Q { get { this.Go(); return 1; } }\n  void Go() {}\n}\nclass F {\n  void Go() {}\n}\n";
+    let ext = run(&[("A.CS", up), ("low.cs", "class L {}\n")]);
+    assert!(has_edge(&ext, "Q", "calls", "E.Go()"));
 }
 
 #[test]

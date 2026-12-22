@@ -4199,7 +4199,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
         for e in &r.edges {
             // A C# property's `defines` edge owns it too (#340); no other file's does.
             if matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
-                || (r.file.ends_with(".cs") && e.relation == rel("defines"))
+                || (equal_fold(path::ext(&r.file), ".cs") && e.relation == rel("defines"))
             {
                 owner.insert(e.target.clone(), e.source.clone());
             }
