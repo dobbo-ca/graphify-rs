@@ -193,6 +193,8 @@ struct Js {
     /// Class id, class name, field name, natural id and line of each field, until
     /// [`Js::flush_field_nodes`].
     js_field_pending: Vec<(String, String, String, String, Loc)>,
+    /// The file is parsed with the JavaScript grammar.
+    js_plain: bool,
     /// graphify-rs-a9n.15: receivers bound by `new T()`.
     js_news: JsNews,
     /// The ids of method nodes an interface signature made. A class method with the same id
@@ -238,6 +240,7 @@ fn extract_js_typed(
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
+            js_plain: std::ptr::eq(lang, arborist_grammars::javascript::language()),
             js_news: JsNews::build(root, src),
             js_iface_ids: HashSet::new(),
             js_iface_pending: Vec::new(),
@@ -1138,10 +1141,14 @@ impl Js {
                 continue;
             };
             match m.kind() {
-                "public_field_definition"
+                // The JavaScript grammar says `field_definition` and `property`.
+                "public_field_definition" | "field_definition"
                     if !m.child_by_field_name("value").is_some_and(js_func_value) =>
                 {
-                    found.extend(m.child_by_field_name("name"));
+                    found.extend(
+                        m.child_by_field_name("name")
+                            .or_else(|| m.child_by_field_name("property")),
+                    );
                 }
                 "method_definition" if field_text(m, "name", src) == "constructor" => {
                     let Some(ps) = m.child_by_field_name("parameters") else {
@@ -1159,6 +1166,10 @@ impl Js {
                 }
                 _ => {}
             }
+        }
+        // Last, so a declared field keeps its declaration's line.
+        if self.js_plain {
+            found.extend(js_ctor_fields(body, src));
         }
         for nn in found {
             // A string key loses its quotes; a computed or numeric key is no field name.
@@ -2395,6 +2406,66 @@ fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
+/// Whether `this` inside `n` is no longer that of the enclosing method.
+fn js_rebinds_this(n: Node<'_>) -> bool {
+    matches!(
+        n.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "function"
+            | "generator_function"
+            | "method_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+    )
+}
+
+/// The `x` of each `this.x = v` in the constructor of a JavaScript class body (#320). A name the
+/// class has as a method or accessor, or gives a function value anywhere, is left out.
+fn js_ctor_fields<'t>(body: Node<'t>, src: &[u8]) -> Vec<Node<'t>> {
+    let mut found: Vec<Node<'t>> = Vec::new();
+    let mut funcs: HashSet<String> = HashSet::new();
+    for i in 0..body.named_child_count() {
+        let Some(m) = body.named_child(i) else {
+            continue;
+        };
+        if m.kind() == "field_definition"
+            && m.child_by_field_name("value").is_some_and(js_func_value)
+        {
+            funcs.insert(field_text(m, "property", src));
+        }
+        if m.kind() != "method_definition" {
+            continue;
+        }
+        let mname = field_text(m, "name", src);
+        let ctor = mname == "constructor";
+        funcs.insert(mname);
+        walk(m.child_by_field_name("body"), |c| {
+            if js_rebinds_this(c) {
+                return false;
+            }
+            if c.kind() == "assignment_expression"
+                && let Some(l) = c.child_by_field_name("left")
+                && l.kind() == "member_expression"
+                && l.child_by_field_name("object")
+                    .is_some_and(|o| o.kind() == "this")
+                && let Some(p) = l.child_by_field_name("property")
+            {
+                if c.child_by_field_name("right").is_some_and(js_func_value) {
+                    funcs.insert(node_text(p, src).into_owned());
+                } else if ctor {
+                    found.push(p);
+                }
+            }
+            true
+        });
+    }
+    found.retain(|p| !funcs.contains(node_text(*p, src).as_ref()));
+    found
+}
+
 /// Field types of one class body, in upstream's tiers: declared (type, else `= new T()`), then
 /// constructor parameter properties, then `this.x = new T()` in the constructor, then in other
 /// methods (a `get`/`set` accessor types its name as a declaration; `this.x = p` takes the type
@@ -2475,18 +2546,7 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
                 }
                 // `this` is the class's only outside nested functions, methods and classes.
                 walk(m.child_by_field_name("body"), |c| {
-                    if matches!(
-                        c.kind(),
-                        "function_declaration"
-                            | "generator_function_declaration"
-                            | "function_expression"
-                            | "function"
-                            | "generator_function"
-                            | "method_definition"
-                            | "class_declaration"
-                            | "abstract_class_declaration"
-                            | "class"
-                    ) {
+                    if js_rebinds_this(c) {
                         return false;
                     }
                     if c.kind() == "assignment_expression"

@@ -164,3 +164,67 @@ fn field_steps_aside_more_than_once() {
     let r = file_from_bytes("src/a.ts", b"class A { x() {} x = 2; x_field() {} }\n");
     assert!(r.nodes.iter().any(|n| n.label == "A.x"), "{:?}", r.nodes);
 }
+
+// #320 (D-239): the JavaScript grammar's `field_definition`, its name in `property`.
+#[test]
+fn js_class_fields_are_nodes() {
+    let src = "class A { workers = 4; #private = 1; static s = 2; 'q-key' = 1; [k] = 1; 42 = 2; h = () => {}; run() {} }\n";
+    let want: Vec<(String, String)> = ["workers", "#private", "s", "q-key"]
+        .map(|f| ("A".into(), format!("A.{f}")))
+        .into();
+    for f in ["src/a.js", "src/a.jsx", "src/a.mjs", "src/a.cjs"] {
+        assert_eq!(labels(f, src), want, "{f}");
+    }
+    let vue = format!("<script>\n{src}</script>\n");
+    assert_eq!(labels("src/a.vue", &vue), want);
+}
+
+// #320: in plain JS the constructor's `this.x = v` is a field too; a method, accessor or
+// function name is not, and neither is a `this` of another function.
+#[test]
+fn js_constructor_assignments_are_fields() {
+    crate::extract::kinds::register_kinds();
+    let src = "class A {
+  constructor(v) {
+    this.x = v;
+    this.decl = v;
+    this._n = 0;
+    if (v) { this.y = 1; }
+    v.on(() => { this.arrow = 1; });
+    this.cb = () => {};
+    this.run = this.run.bind(this);
+    this.late = null;
+    this.h = null;
+    function f() { this.own = 1; }
+    other.no = 1;
+  }
+  decl = 0;
+  h = () => {};
+  get n() { return this._n; }
+  run() { this.elsewhere = 1; }
+  start() { this.late = () => {}; }
+}
+function Old(v) { this.q = v; }
+";
+    let want: Vec<(String, String)> = ["decl", "x", "_n", "y", "arrow"]
+        .map(|f| ("A".into(), format!("A.{f}")))
+        .into();
+    assert_eq!(labels("src/a.js", src), want);
+    // A declared field stays on its declaration's line.
+    let r = file_from_bytes("src/a.js", src.as_bytes());
+    let line = |l: &str| {
+        let n = r.nodes.iter().find(|n| n.label == l).unwrap();
+        n.source_location.to_string()
+    };
+    assert_eq!(line("A.decl"), "L15");
+    assert_eq!(line("A.x"), "L3");
+}
+
+// #320: TypeScript declares its fields, so an assignment alone makes none.
+#[test]
+fn ts_constructor_assignment_is_no_field() {
+    let src = "class B extends A { constructor(v) { super(); this.x = v; } }\n";
+    for f in ["src/b.ts", "src/b.tsx"] {
+        assert!(labels(f, src).is_empty(), "{f}");
+    }
+}
