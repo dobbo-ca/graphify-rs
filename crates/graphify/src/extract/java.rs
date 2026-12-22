@@ -17,7 +17,12 @@ use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
 use super::resolve::{MD_BUILTIN_GLOBALS, contains, keep};
+use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation, file_of};
+
+/// D-242: the relation of the reference from an anonymous class to the type after its `new`. The
+/// resolver takes it as the class's base and makes no edge; it also marks the node as anonymous.
+pub(crate) const JAVA_ANON_BASE: &str = "java_anon_base";
 
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
@@ -34,24 +39,16 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
                 b.res.java_rets.push(format!("{} {}", d.id, t));
             }
         }
-        // Upstream's nested and anonymous types shadow namesakes.
+        // Upstream's nested types that have no node shadow namesakes.
         let mut seen: HashSet<String> = HashSet::new();
         let mask = *JAVA_SHADOW_KINDS.get().expect("register_kinds");
         walk_kinds(Some(root), mask, |n| {
-            let mut name = String::new();
-            if n.kind() != "object_creation_expression" {
-                if n.parent().is_some_and(|p| p.kind() != "program") && !java_has_node(n) {
-                    name = field_text(n, "name", src);
+            if n.parent().is_some_and(|p| p.kind() != "program") && !java_has_node(n) {
+                let name = field_text(n, "name", src);
+                if !name.is_empty() && !seen.contains(&name) {
+                    b.res.java_rets.push(format!(" {name}"));
+                    seen.insert(name);
                 }
-            } else if let Some(t) = n.child_by_field_name("type")
-                && t.kind() == "type_identifier"
-                && child_by_kind(n, "class_body").is_some()
-            {
-                name = node_text(t, src).into_owned();
-            }
-            if !name.is_empty() && !seen.contains(&name) {
-                b.res.java_rets.push(format!(" {name}"));
-                seen.insert(name);
             }
             true
         });
@@ -71,7 +68,7 @@ fn java_walk(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
             | "enum_declaration"
             | "record_declaration"
             | "annotation_type_declaration" => java_type(b, rets, c, None, src),
-            "method_declaration" | "constructor_declaration" => java_function(b, c, src),
+            "method_declaration" | "constructor_declaration" => java_function(b, rets, c, src),
             "import_declaration" => java_import(b, c, src),
             "package_declaration" if n.kind() == "program" => b.res.go_pkg = jvm_package(c, src),
             _ => java_walk(b, rets, c, src),
@@ -81,16 +78,18 @@ fn java_walk(b: &mut Builder, rets: &mut HashMap<String, String>, n: Node<'_>, s
 
 /// A method outside any type (see [`java_walk`]): `name()` under the file, with its calls and the
 /// types of its parameters, return and annotations.
-fn java_function(b: &mut Builder, m: Node<'_>, src: &[u8]) {
+fn java_function(b: &mut Builder, rets: &mut HashMap<String, String>, m: Node<'_>, src: &[u8]) {
     let name = field_text(m, "name", src);
     if name.is_empty() {
         return;
     }
     let id = b.id(&[&name]);
     b.def(&id, &name, &format!("{name}()"), line(m));
-    java_calls(b, m.child_by_field_name("body"), &id, src);
-    let refs = b.res.type_refs.len();
     let skip = java_type_params(m, src, &HashSet::new());
+    let anon = java_anon_classes(m.child_by_field_name("body"));
+    java_calls(b, m.child_by_field_name("body"), &id, &anon, src);
+    java_anon(b, rets, &id, &anon, &skip, src);
+    let refs = b.res.type_refs.len();
     if let Some(ps) = m.child_by_field_name("parameters") {
         for i in 0..ps.named_child_count() {
             if let Some(p) = ps.named_child(i) {
@@ -196,51 +195,58 @@ fn java_type(
         java_record_components(b, &type_id, n, &skip, src);
     }
 
-    let Some(body) = n.child_by_field_name("body") else {
-        return;
-    };
+    if let Some(body) = n.child_by_field_name("body") {
+        java_body(b, rets, &type_id, &name, n, body, &skip, src);
+    }
+}
+
+/// The members of the `body` of the type or anonymous class `owner`.
+#[allow(clippy::too_many_arguments)]
+fn java_body(
+    b: &mut Builder,
+    rets: &mut HashMap<String, String>,
+    type_id: &str,
+    name: &str,
+    owner: Node<'_>,
+    body: Node<'_>,
+    skip: &HashSet<String>,
+    src: &[u8],
+) {
     for i in 0..body.child_count() {
         let Some(m) = body.child(i) else { continue };
         match m.kind() {
             "method_declaration" | "constructor_declaration" => {
-                java_member(b, rets, &type_id, &name, m, &skip, src)
+                java_member(b, rets, type_id, name, m, skip, src)
             }
             "field_declaration" => {
-                java_field_types(b, &type_id, m, src);
-                java_lombok_getters(b, rets, &type_id, &name, n, m, src);
-                java_type_refs(
-                    b,
-                    &type_id,
-                    m.child_by_field_name("type"),
-                    &skip,
-                    false,
-                    src,
-                )
+                java_field_types(b, type_id, m, src);
+                java_lombok_getters(b, rets, type_id, name, owner, m, src);
+                java_type_refs(b, type_id, m.child_by_field_name("type"), skip, false, src)
             }
             "annotation_type_element_declaration" => {
-                java_type_refs(b, &type_id, m.child_by_field_name("type"), &skip, true, src)
+                java_type_refs(b, type_id, m.child_by_field_name("type"), skip, true, src)
             }
             "class_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "record_declaration"
             | "annotation_type_declaration" => {
-                java_type(b, rets, m, Some((&type_id, &name, &skip)), src)
+                java_type(b, rets, m, Some((type_id, name, skip)), src)
             }
-            "enum_constant" => java_enum_constant(b, rets, &type_id, m, src),
+            "enum_constant" => java_enum_constant(b, rets, type_id, m, src),
             "enum_body_declarations" => {
                 for j in 0..m.named_child_count() {
                     let Some(f) = m.named_child(j) else { continue };
                     match f.kind() {
                         // Upstream labels an enum's methods `.name()`, with no type before the dot.
                         "method_declaration" | "constructor_declaration" => {
-                            java_member(b, rets, &type_id, "", f, &skip, src)
+                            java_member(b, rets, type_id, "", f, skip, src)
                         }
                         "field_declaration" => java_type_refs(
                             b,
-                            &type_id,
+                            type_id,
                             f.child_by_field_name("type"),
-                            &skip,
+                            skip,
                             false,
                             src,
                         ),
@@ -249,7 +255,7 @@ fn java_type(
                         | "enum_declaration"
                         | "record_declaration"
                         | "annotation_type_declaration" => {
-                            java_type(b, rets, f, Some((&type_id, &name, &skip)), src)
+                            java_type(b, rets, f, Some((type_id, name, skip)), src)
                         }
                         _ => {}
                     }
@@ -422,6 +428,7 @@ fn java_lombok_getters(
             continue;
         }
         rets.insert(format!("{gid}\0"), "0".to_string());
+        b.res.java_ovl.push(format!("a {gid} 0"));
         b.add_node(&gid, &format!("{type_name}.{getter}()"), line(f));
         b.res.edges.push(Edge {
             source: type_id.to_string(),
@@ -479,6 +486,8 @@ fn java_member(
         mid = b.child_id(owner_id, &format!("{mname}({sig})"));
         b.res.java_ovl.push(format!("m {first} {mid} {arity}"));
         first_id = Some(first);
+    } else {
+        b.res.java_ovl.push(format!("a {mid} {arity}"));
     }
     rets.insert(format!("{mid}\0"), arity);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
@@ -497,7 +506,8 @@ fn java_member(
         file: b.file.clone(),
         ..Def::default()
     });
-    java_calls(b, m.child_by_field_name("body"), &mid, src);
+    let anon = java_anon_classes(m.child_by_field_name("body"));
+    java_calls(b, m.child_by_field_name("body"), &mid, &anon, src);
     if m.kind() == "method_declaration" {
         // Chain links type the first overload: it keeps agreement or clears.
         let ret = java_recv_type(m.child_by_field_name("type"), src);
@@ -526,6 +536,97 @@ fn java_member(
     }
     java_type_refs(b, &mid, m.child_by_field_name("type"), &skip, false, src);
     java_annotations(b, &mid, m, &skip, src);
+    java_anon(b, rets, &mid, &anon, &skip, src);
+}
+
+/// The outermost anonymous classes of a method body, in source order. Upstream stops at a nested
+/// method and at a lambda.
+fn java_anon_classes(body: Option<Node<'_>>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Node<'_>> = body.into_iter().collect();
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "method_declaration" | "lambda_expression" => {}
+            "object_creation_expression" if child_by_kind(n, "class_body").is_some() => out.push(n),
+            _ => stack.extend((0..n.child_count()).rev().filter_map(|i| n.child(i))),
+        }
+    }
+    out
+}
+
+/// The spans, in source order, of the methods and constructors that [`java_body`] reads under the
+/// anonymous class body `n`. Its other calls (field initialisers, initialiser blocks) have no
+/// member to take them and stay the enclosing method's, as upstream.
+fn java_member_spans(n: Node<'_>, out: &mut Vec<std::ops::Range<u32>>) {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        match c.kind() {
+            "method_declaration" | "constructor_declaration" => {
+                out.push(c.start_byte()..c.end_byte())
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+            | "class_body"
+            | "interface_body"
+            | "enum_body"
+            | "enum_body_declarations"
+            | "enum_constant" => java_member_spans(c, out),
+            _ => {}
+        }
+    }
+}
+
+/// #368 (D-242): a node for each anonymous class of the method `method_id`, as upstream 0.9.126:
+/// labelled with the type after `new`, contained by the method, no inherits or implements edge.
+/// Its defs are `nested`: no name alone reaches them.
+fn java_anon(
+    b: &mut Builder,
+    rets: &mut HashMap<String, String>,
+    method_id: &str,
+    anon: &[Node<'_>],
+    skip: &HashSet<String>,
+    src: &[u8],
+) {
+    for &n in anon {
+        let (Some(t), Some(body)) = (
+            n.child_by_field_name("type"),
+            child_by_kind(n, "class_body"),
+        ) else {
+            continue;
+        };
+        let text = node_text(t, src);
+        let label = gostd::strings::trim_space(&text);
+        let loc = line(n);
+        // A second one of the same type on the same line gets a salted id.
+        let id = b.claim(
+            make_id(&[method_id, &format!("object:{label}"), &loc.to_string()]),
+            &format!("{method_id}\0{}", n.start_byte()),
+        );
+        b.add_node(&id, label, loc);
+        b.res.edges.push(Edge {
+            source: method_id.to_string(),
+            target: id.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: b.src,
+            source_location: loc,
+            ..Edge::default()
+        });
+        // A member type in scope has no def: "-" binds no namesake of it, and marks the node.
+        let base = base_type_name(label);
+        let base = if skip.contains(&base) { "-" } else { &base };
+        b.type_ref(&id, base, JAVA_ANON_BASE, loc);
+        let defs = b.res.defs.len();
+        let mut skip = skip.clone();
+        java_nested_types(n, src, &mut skip);
+        java_body(b, rets, &id, label, n, body, &skip, src);
+        for d in &mut b.res.defs[defs..] {
+            d.nested = true;
+        }
+    }
 }
 
 /// The type node of a `spread_parameter`: its first child that is not modifiers or the name.
@@ -656,12 +757,27 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `javaCalls`: walks a method body and records each invocation. Both direct calls (`f()`) and
-/// object/method calls (`x.f()`) are recorded by the invoked name.
-fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+/// object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
+/// and of their member types belong to those (see [`java_member_spans`]).
+fn java_calls(
+    b: &mut Builder,
+    body: Option<Node<'_>>,
+    caller_id: &str,
+    anon: &[Node<'_>],
+    src: &[u8],
+) {
     let Some(body_node) = body else { return };
     let table = java_receiver_table(body_node, src);
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
+    let mut skip = Vec::new();
+    for body in anon.iter().filter_map(|n| child_by_kind(*n, "class_body")) {
+        java_member_spans(body, &mut skip);
+    }
     walk_kinds(body, mask, |c| {
+        let i = skip.partition_point(|r| r.end <= c.start_byte());
+        if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
+            return true;
+        }
         if let Some(name) = c.child_by_field_name("name") {
             // Upstream binds no bare call to a builtin global's name (`set(x)`, `max(a, b)`).
             if c.child_by_field_name("object").is_none()
@@ -690,10 +806,21 @@ fn java_calls(b: &mut Builder, body: Option<Node<'_>>, caller_id: &str, src: &[u
             b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
             // D-128: the argument count picks the overload.
             if b.res.calls.len() > n {
-                let argc = c
-                    .child_by_field_name("arguments")
-                    .map_or(0, |a| a.named_child_count());
+                let args = c.child_by_field_name("arguments");
+                let argc = args.map_or(0, |a| a.named_child_count());
                 b.res.java_ovl.push(format!("c {n} {argc}"));
+                // D-242: a comment is a named child too; `k` is the count without them.
+                let comments = args.map_or(0, |a| {
+                    (0..a.named_child_count())
+                        .filter_map(|i| a.named_child(i))
+                        .filter(|x| x.kind().ends_with("comment"))
+                        .count()
+                });
+                if comments > 0 {
+                    b.res
+                        .java_ovl
+                        .push(format!("k {n} {}", argc - comments as u32));
+                }
             }
         }
         true
@@ -724,14 +851,33 @@ pub(crate) fn java_overloads(results: &[Result]) -> Overloads {
     out
 }
 
-pub(crate) fn java_argc(r: &Result) -> HashMap<usize, usize> {
+/// D-242: method id (the first of an overload group) -> the parameter count and varargs of each of
+/// its overloads.
+pub(crate) fn java_arities(results: &[Result]) -> HashMap<String, Vec<(usize, bool)>> {
+    let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+    for s in results.iter().flat_map(|r| &r.java_ovl) {
+        let p: Vec<&str> = s.split(' ').collect();
+        if let ["a", id, a] | ["m", id, _, a] = p[..] {
+            let n = a.trim_end_matches('+').parse().unwrap_or(0);
+            out.entry(id.to_string())
+                .or_default()
+                .push((n, a.ends_with('+')));
+        }
+    }
+    out
+}
+
+pub(crate) fn java_argc(r: &Result, tag: &str) -> HashMap<usize, usize> {
     r.java_ovl
         .iter()
         .filter_map(|s| {
             let mut p = s.split(' ');
-            let (Some("c"), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
+            let (Some(t), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
                 return None;
             };
+            if t != tag {
+                return None;
+            }
             Some((i.parse().ok()?, n.parse().ok()?))
         })
         .collect()
@@ -1316,7 +1462,9 @@ pub(super) fn java_builtin() -> &'static HashSet<&'static str> {
 /// Go `javaNestedTypes`: adds the names of the types nested in `n` to `out`. They have no node,
 /// so a ref to one must not bind to a namesake elsewhere.
 fn java_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    if let Some(body) = n.child_by_field_name("body") {
+    // An anonymous class's body is a plain child.
+    let body = n.child_by_field_name("body");
+    if let Some(body) = body.or_else(|| child_by_kind(n, "class_body")) {
         for i in 0..body.named_child_count() {
             let Some(c) = body.named_child(i) else {
                 continue;
@@ -1540,7 +1688,7 @@ pub(crate) fn resolve_java_chains(
         let argc = if ovl.is_empty() {
             HashMap::new()
         } else {
-            java_argc(r)
+            java_argc(r, "c")
         };
         for (i, n) in r.calls.iter().enumerate() {
             if r.call_text[n.recv as usize].starts_with('#') {
@@ -1588,12 +1736,19 @@ pub(crate) fn resolve_java_chains(
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
-    // A Rust const is not a type; a nested Python class (D-235) is no rival of a Java one.
+    // A Rust const is not a type; a nested Python class (D-235) is no rival of a Java one; nor is
+    // an anonymous class (D-242), labelled with its base.
+    let anon = results
+        .iter()
+        .flat_map(|r| &r.type_refs)
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str());
     let consts: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.defs)
         .filter(|d| d.value && d.name.is_empty() || d.nested && d.file.ends_with(".py"))
         .map(|d| d.id.as_str())
+        .chain(anon)
         .collect();
     for r in results {
         for n in &r.nodes {
@@ -1898,7 +2053,6 @@ pub(super) fn register_kinds() {
         "enum_declaration",
         "record_declaration",
         "annotation_type_declaration",
-        "object_creation_expression",
     ]));
     let _ = JAVA_CALL_KINDS.set(l.kind_mask(&["method_invocation"]));
 }

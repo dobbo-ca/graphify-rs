@@ -15,6 +15,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower, trim_space};
 
+use super::builder::base_type_name;
 use super::cpp_resolve::{CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
@@ -24,8 +25,8 @@ use super::extract::{
     DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef,
 };
 use super::java::{
-    Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
-    resolve_java_chains,
+    JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
+    java_without_later, resolve_java_chains,
 };
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
@@ -287,15 +288,18 @@ pub fn resolve_parts(
         for r in results {
             for d in &r.defs {
                 let key = k2(&d.file, &d.name);
-                if d.nested && d.file.ends_with(".py") {
+                // D-242: nor does one reach the members of a Java anonymous class.
+                if d.nested && (d.file.ends_with(".py") || d.file.ends_with(".java")) {
                     id_file.insert(d.id.clone(), d.file.clone());
                     nested.insert(d.id.clone());
                     if d.is_abstract {
                         py_stubs.insert(d.id.clone());
                     }
-                    let v = inner.entry(d.name.clone()).or_default();
-                    if !contains(v, &d.id) {
-                        v.push(d.id.clone());
+                    if d.file.ends_with(".py") {
+                        let v = inner.entry(d.name.clone()).or_default();
+                        if !contains(v, &d.id) {
+                            v.push(d.id.clone());
+                        }
                     }
                     continue;
                 }
@@ -784,6 +788,13 @@ pub fn resolve_parts(
             let mut tgt = String::new();
             let mut stub_only = false;
             let mut go_ahead = false;
+            // D-242: "-", an anonymous class's base that is a member type in scope.
+            if t.relation == JAVA_ANON_BASE && name == "-" {
+                if let Some(id) = java_member_base(r, &t.from_id) {
+                    supers.entry(t.from_id.clone()).or_default().push(id);
+                }
+                continue;
+            }
             let own = ids2(&local, &t.file, &name);
             // A function of this file already walked when the reference was.
             let own_fn = npos
@@ -945,6 +956,15 @@ pub fn resolve_parts(
                         .iter()
                         .flat_map(|r| r.rust_only.iter().map(String::as_str))
                         .collect();
+                    // D-242: a Java anonymous class, or a member type of one, is no type here.
+                    // A type's `contains` edge comes before those of its members.
+                    let mut java_anon = anon_ids(results);
+                    for e in results.iter().flat_map(|r| &r.edges) {
+                        if e.relation == Relation::CONTAINS && java_anon.contains(e.source.as_str())
+                        {
+                            java_anon.insert(&e.target);
+                        }
+                    }
                     let mut m: HashMap<String, Vec<&str>> = HashMap::new();
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
@@ -958,6 +978,7 @@ pub fn resolve_parts(
                             || cpp.is_folded_forward(&n.id)
                             || rust_only.contains(n.id.as_str())
                             || nested.contains(&n.id) && n.source_file.ends_with(".py")
+                            || java_anon.contains(n.id.as_str())
                         {
                             continue;
                         }
@@ -1093,6 +1114,21 @@ pub fn resolve_parts(
                         ..Node::default()
                     });
                 }
+            } else if t.relation == JAVA_ANON_BASE {
+                // D-242: an anonymous class's base is searched for its calls; no edge. A `T` of
+                // another package is outside the corpus.
+                let file = text(&id_file, &tgt);
+                let label = r.nodes.iter().find(|n| n.id == t.from_id);
+                if is_jvm(file)
+                    && label.is_some_and(|n| {
+                        let pkg = go_pkg_of.get(file).map_or("", String::as_str);
+                        java_foreign(&n.label, &r.imps, pkg)
+                    })
+                {
+                    continue;
+                }
+                supers.entry(t.from_id.clone()).or_default().push(tgt);
+                continue;
             } else {
                 bound = true;
                 if t.relation == "inherits" {
@@ -1335,7 +1371,15 @@ pub fn resolve_parts(
             }
         }
     }
+    let anon = anon_ids(results);
+    let arities = if anon.is_empty() {
+        HashMap::new()
+    } else {
+        java_arities(results)
+    };
     let binder = Binder {
+        anon: &anon,
+        arities: &arities,
         py_fixtures: &py_fixtures,
         py_props: &py_props,
         abs_go: &abs_go,
@@ -2432,8 +2476,73 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
     cands.into_iter().filter(|f| corpus.contains(f)).collect()
 }
 
+/// D-242: whether `label`, the type written after `new`, names a package other than `pkg`, that of
+/// the corpus class of the name, itself or through the single-type import of its first segment.
+fn java_foreign(label: &str, imps: &[Imp], pkg: &str) -> bool {
+    let upper = |s: &str| s.starts_with(gostd::unicode::is_upper);
+    let written = label.split('<').next().unwrap_or_default();
+    let head = written.split('.').next().unwrap_or_default();
+    let imp = imps
+        .iter()
+        .find(|im| im.spec.rsplit('.').next() == Some(head));
+    let full = match imp {
+        Some(im) => format!("{}{}", im.spec, &written[head.len()..]),
+        None => written.to_string(),
+    };
+    let Some((q, _)) = full.rsplit_once('.') else {
+        return false;
+    };
+    // `q` is the package, an outer class under it, or, not imported, a class written as `Outer`.
+    let outer = q.strip_prefix(pkg).and_then(|s| s.strip_prefix('.'));
+    !(q == pkg || outer.is_some_and(upper) || imp.is_none() && upper(q))
+}
+
+/// D-242: the member type that the anonymous class `anon` of `r` names: the innermost of that name
+/// declared by a type around it.
+fn java_member_base(r: &Result, anon: &str) -> Option<String> {
+    let label = |id: &str| r.nodes.iter().find(|n| n.id == id).map(|n| &n.label);
+    let name = base_type_name(label(anon)?);
+    let around = |id: &&str| {
+        r.edges
+            .iter()
+            .find(|e| {
+                e.target == *id && matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
+            })
+            .map(|e| e.source.as_str())
+    };
+    let anons: HashSet<&str> = (r.type_refs.iter())
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str())
+        .collect();
+    std::iter::successors(around(&anon), around)
+        .take(64)
+        .find_map(|k| {
+            r.edges.iter().find(|e| {
+                e.source == k
+                    && e.relation == Relation::CONTAINS
+                    && !anons.contains(e.target.as_str())
+                    && label(&e.target).is_some_and(|l| *l == name)
+            })
+        })
+        .map(|e| e.target.clone())
+}
+
+/// D-242: the Java anonymous classes.
+fn anon_ids(results: &[Result]) -> HashSet<&str> {
+    results
+        .iter()
+        .flat_map(|r| &r.type_refs)
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str())
+        .collect()
+}
+
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
+    /// D-242: the Java anonymous classes.
+    anon: &'a HashSet<&'a str>,
+    /// D-242: see [`java_arities`]; empty without an anonymous class.
+    arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
@@ -2484,7 +2593,70 @@ struct Binder<'a, 'j> {
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
 }
 
-impl Binder<'_, '_> {
+impl<'a> Binder<'a, '_> {
+    /// D-242: the class around the class `k`; for an anonymous one, the class of its method.
+    fn class_around(&self, k: &str) -> &'a str {
+        let owner: &'a HashMap<String, String> = self.owner;
+        let o = text(owner, k);
+        if self.anon.contains(k) {
+            text(owner, o)
+        } else {
+            o
+        }
+    }
+
+    /// D-242: `k`, or the class that declares the method around it when `k` is anonymous.
+    fn named_class<'k>(&self, mut k: &'k str) -> &'k str
+    where
+        'a: 'k,
+    {
+        while self.anon.contains(k) {
+            k = self.class_around(k);
+        }
+        k
+    }
+
+    /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
+    /// else of the class around its method, and so on outward. A class whose methods of the name
+    /// do not take `argc` arguments is passed over. `None` outside one, or when none of them has
+    /// the name; `Some("")`, no edge, when none of the methods of the name fits.
+    fn anon_call(&self, caller: &str, name: &str, argc: Option<usize>) -> Option<String> {
+        if self.anon.is_empty() {
+            return None;
+        }
+        let around = |k: &&str| Some(self.class_around(k)).filter(|o| !o.is_empty());
+        let first = Some(text(self.owner, caller)).filter(|o| !o.is_empty());
+        // Bounded so ids that own each other can't hang.
+        let chain: Vec<&str> = std::iter::successors(first, around).take(64).collect();
+        if !chain.iter().any(|k| self.anon.contains(k)) {
+            return None;
+        }
+        let find = |fits: &dyn Fn(&str) -> bool| {
+            chain
+                .iter()
+                .map(|k| {
+                    self_target_where(
+                        k,
+                        name,
+                        false,
+                        self.methods,
+                        self.supers,
+                        self.open_super,
+                        [self.nested, self.stubs],
+                        fits,
+                    )
+                })
+                .find(|t| !t.is_empty())
+        };
+        // A method with no recorded arity (of another language) fits.
+        let fits = |id: &str| {
+            argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
+                (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
+            })
+        };
+        find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
+    }
+
     /// D-236: the class of the fixture `name` that `caller`, a test or fixture of `r`, is given,
     /// or "". The nearest wins: the caller's class and its bases, its module, then `conftest.py`
     /// from its directory up. A fixture is not its own parameter.
@@ -2598,10 +2770,15 @@ impl Binder<'_, '_> {
                     })
                     .contains(id)
             };
-            let jargc = if self.jovl.is_empty() {
+            let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
-                java_argc(r)
+                java_argc(r, "c")
+            };
+            let uncommented = if self.arities.is_empty() {
+                HashMap::new()
+            } else {
+                java_argc(r, "k")
             };
             let typed_recv: HashMap<usize, &str> = r
                 .go_typed
@@ -2952,9 +3129,18 @@ impl Binder<'_, '_> {
                 // no definition of the corpus.
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
+                let anon_argc = uncommented.get(&i).or_else(|| jargc.get(&i)).copied();
+                let lexical = if c.recv.is_empty() {
+                    self.anon_call(&c.caller_id, &c.callee, anon_argc)
+                } else {
+                    None
+                };
+                let in_anon = lexical.is_some();
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
+                } else if let Some(id) = lexical {
+                    tgt = id;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -3175,8 +3361,11 @@ impl Binder<'_, '_> {
                     }
                     if c.recv.is_empty()
                         && matches!(path::ext(&r.file), ".java" | ".kt" | ".kts")
-                        && let Some(chain) =
-                            open_jvm_chain(text(owner, &c.caller_id), self.supers, self.open_super)
+                        && let Some(chain) = open_jvm_chain(
+                            self.named_class(text(owner, &c.caller_id)),
+                            self.supers,
+                            self.open_super,
+                        )
                     {
                         // graphify-rs-0gc.25 (D-106): a bare call in a class with a base outside
                         // the corpus may name a method of that base: it binds only to a free
@@ -3574,7 +3763,12 @@ impl Binder<'_, '_> {
                     continue;
                 }
                 if !tgt.is_empty() {
-                    tgt = java_pick(self.jovl, &tgt, jargc.get(&i).copied());
+                    let argc = if in_anon {
+                        anon_argc
+                    } else {
+                        jargc.get(&i).copied()
+                    };
+                    tgt = java_pick(self.jovl, &tgt, argc);
                 }
                 if tgt.is_empty()
                     || tgt == c.caller_id
@@ -4376,7 +4570,25 @@ pub(crate) fn self_target(
     methods: &HashMap<String, Vec<String>>,
     supers: &HashMap<String, Vec<String>>,
     open_super: &HashSet<String>,
+    sets: [&HashSet<String>; 2],
+) -> String {
+    let fits = |_: &str| true;
+    self_target_where(
+        cls, name, super_call, methods, supers, open_super, sets, &fits,
+    )
+}
+
+/// [`self_target`] over the methods `fits` holds for.
+#[allow(clippy::too_many_arguments)]
+fn self_target_where(
+    cls: &str,
+    name: &str,
+    super_call: bool,
+    methods: &HashMap<String, Vec<String>>,
+    supers: &HashMap<String, Vec<String>>,
+    open_super: &HashSet<String>,
     [nested, stubs]: [&HashSet<String>; 2],
+    fits: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut level: Vec<&str> = vec![cls];
     // Each class once, or a cyclic chain fans out per level.
@@ -4388,7 +4600,7 @@ pub(crate) fn self_target(
         let mut hits: Vec<String> = Vec::new();
         for c in &level {
             for id in ids(methods, &format!("{c}\x00{name}")) {
-                if !contains(&hits, id) {
+                if !contains(&hits, id) && fits(id) {
                     hits.push(id.clone());
                 }
             }
