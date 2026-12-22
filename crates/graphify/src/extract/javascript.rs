@@ -679,13 +679,10 @@ impl Js {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
                 self.js_require_names(n, src);
                 // D-181: upstream reads only `const x = require('m')` and `require('m').y`.
-                // D-247: one in a function is the function's import (`engine.py:13183-13189`).
-                if let Some(im) = self.b.res.imps.last_mut() {
-                    if !js_require_declared(n) {
-                        im.up = vec![String::new()];
-                    } else if !caller.is_empty() {
-                        im.file_id = caller;
-                    }
+                if !js_require_declared(n)
+                    && let Some(im) = self.b.res.imps.last_mut()
+                {
+                    im.up = vec![String::new()];
                 }
             }
         } else if f.kind() == "import" {

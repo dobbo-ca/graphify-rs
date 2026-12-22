@@ -1856,8 +1856,7 @@ fn import_edges<'r>(
             let mut fh = HashSet::new();
             for (im, ts) in r.imps.iter().zip(tg) {
                 if im.dynamic == DYN_IMPORT
-                    // a function's own deferred import() or require() is not the file's
-                    || im.file_id != make_id(&[&im.file])
+                    || (im.dynamic == DYN_DEFERRED && im.file_id != make_id(&[&im.file]))
                     || (im.dynamic == 0 && js_self_fallback(im, ts))
                 {
                     continue;
