@@ -943,58 +943,31 @@ impl Manifests {
     }
 }
 
-/// D-243: the tree to scan over the graph in `GRAPHIFY_OUT`, which scan roots can share: the
-/// one it was built from, told by an indexed file that is unchanged there, else by an absolute
-/// `.graphify_root`. Names alone never count.
-fn shared_root(out: &str, target: &str, root_set: bool) -> Result<String, Error> {
-    let Ok(here) = fs::canonicalize(target) else {
-        return Ok(target.to_string()); // the walk reports it
+/// D-243: whether scanning `root` can replace the graph in `GRAPHIFY_OUT`: an absolute
+/// `.graphify_root` names it or a directory inside it, `GRAPHIFY_OUT` is directly inside the
+/// `target` asked for, or an indexed file is unchanged there. Names alone never count.
+fn is_graph_tree(out: &str, root: &str, target: &str) -> bool {
+    let Ok(here) = fs::canonicalize(root) else {
+        return true; // the walk reports it
     };
-    let index = cache::load_stat_any(Path::new(&join(&[out, cache::STAT_FILE_NAME])));
-    let indexed = |d: &Path| {
-        index.iter().any(|(f, e)| {
-            let p = d.join(f);
+    let rec = read_root_marker(&join(&[out, ROOT_FILE_NAME]));
+    if is_abs(&rec) && fs::canonicalize(&rec).is_ok_and(|r| r.starts_with(&here)) {
+        return true;
+    }
+    if fs::canonicalize(target).is_ok_and(|t| t == here)
+        && fs::canonicalize(dir(out)).is_ok_and(|d| d == here)
+    {
+        return true;
+    }
+    cache::load_stat_any(Path::new(&join(&[out, cache::STAT_FILE_NAME])))
+        .iter()
+        .any(|(f, e)| {
+            let p = here.join(f);
             e.size > 0
                 && fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == e.size as u64)
                 && cache::hash_file(&p, &StatEntry::default(), false)
                     .is_some_and(|(h, now, _)| h == e.hash && now.mtime_ns == e.mtime_ns)
         })
-    };
-    // A graph shipped in a clone must not widen the scan above it.
-    let top = git_toplevel(&path_str(&here)).map(PathBuf::from);
-    let inside = |d: &Path| top.as_ref().is_none_or(|t| d.starts_with(t));
-    let base = (!root_set)
-        .then(|| fs::canonicalize(dir(out)).ok())
-        .flatten();
-    let rec = read_root_marker(&join(&[out, ROOT_FILE_NAME]));
-    let marked = is_abs(&rec)
-        .then(|| fs::canonicalize(&rec).ok())
-        .flatten()
-        .filter(|r| r.is_dir());
-    // The outermost: scanning a tree around the right one loses nothing, one inside it does.
-    let up = here.ancestors().filter(|d| *d == here || inside(d));
-    let found = base
-        .as_deref()
-        .into_iter()
-        .chain(up)
-        .filter(|d| indexed(d))
-        .last()
-        .or_else(|| {
-            marked
-                .as_deref()
-                .filter(|r| r.starts_with(&here) || here.starts_with(r) && inside(r))
-        });
-    match found {
-        Some(d) if d == here => Ok(target.to_string()), // keeps the report title
-        Some(d) if marked.as_deref() == Some(d) => Ok(rec),
-        Some(d) => Ok(path_str(d)),
-        None => Err(Error::Msg(format!(
-            "cannot tell that {} was built from {} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it",
-            join(&[out, "graph.json"]),
-            path_str(&here),
-            quote(rec.as_bytes()),
-        ))),
-    }
 }
 
 /// Go `updateRoot`: the tree `update` really scans (`watch` polls the same root).
@@ -1004,14 +977,30 @@ pub(crate) fn update_root(
     force: bool,
     stderr: Out<'_>,
 ) -> Result<String, Error> {
-    // D-243: first, so that a `graphify-out` of the target's own does not skip it.
+    let picked = pick_root(root, root_set, stderr)?;
+    // D-243: scan roots can share `GRAPHIFY_OUT`, and a wrong one would delete its graph.
     let out = getenv("GRAPHIFY_OUT");
-    if !out.is_empty() && fs::metadata(join(&[&out, "graph.json"])).is_ok() {
-        match shared_root(&out, if root_set { root } else { "." }, root_set) {
-            Err(_) if force => {}
-            r => return r,
-        }
+    let target = if root_set { root } else { "." };
+    if out.is_empty()
+        || fs::metadata(join(&[&out, "graph.json"])).is_err()
+        || is_graph_tree(&out, &picked, target)
+    {
+        return Ok(picked);
     }
+    if force {
+        // A forced bare update replaces the graph with the cwd, not with what holds the output.
+        return Ok(if root_set { picked } else { ".".to_string() });
+    }
+    Err(Error::Msg(format!(
+        "cannot tell that {} was built from {} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it",
+        join(&[&out, "graph.json"]),
+        abs(Path::new(&picked)).map_or_else(|_| picked.clone(), |p| path_str(&p)),
+        quote(read_root_marker(&join(&[&out, ROOT_FILE_NAME])).as_bytes()),
+    )))
+}
+
+/// The root Go picks, before the D-243 check.
+fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Error> {
     if !root_set {
         // No explicit target: update the graph the read commands would load.
         let sr = scan_root(stderr)?;
