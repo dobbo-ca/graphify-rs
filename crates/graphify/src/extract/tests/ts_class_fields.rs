@@ -295,3 +295,12 @@ fn js_field_after_a_spilled_statement_is_no_node() {
         assert_eq!(labels("src/a.js", &src), want, "{spill}");
     }
 }
+
+// #320: the real body read into the heritage, so a later block is taken for the body (parcel's
+// NodeResolver.js).
+#[test]
+fn js_body_swallowed_by_the_heritage_has_no_fields() {
+    let src = "class N extends R<T> {\n  resolve(id) {\n    if (id) {\n      id = f(id);\n    }\n  }\n}\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}

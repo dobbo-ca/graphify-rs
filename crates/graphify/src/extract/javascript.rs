@@ -1137,10 +1137,17 @@ impl Js {
     fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
         // After a parse error before the JavaScript grammar's class body, the body can be the braces
         // of a later statement.
+        // The grammar can also read a Flow `extends Base<T> {` with its real body into the heritage.
         if self.js_plain
-            && body
-                .parent()
-                .is_some_and(|c| child_by_kind(c, "ERROR").is_some())
+            && body.parent().is_some_and(|c| {
+                child_by_kind(c, "ERROR").is_some()
+                    || child_by_kind(c, "class_heritage").is_some_and(|h| {
+                        let h = node_text(h, src);
+                        h.split('>')
+                            .skip(1)
+                            .any(|t| gostd::strings::trim_space(t).starts_with('{'))
+                    })
+            })
         {
             return;
         }
