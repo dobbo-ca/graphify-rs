@@ -30,7 +30,7 @@ use super::java::{
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
-use super::python::{PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
+use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::RbConsts;
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::{make_id, salt_id};
@@ -1280,7 +1280,26 @@ pub fn resolve_parts(
         .iter()
         .flat_map(|r| r.py_props.iter().map(String::as_str))
         .collect();
+    // D-236: (module file or class id, fixture name) -> the fixture's id and the class it gives,
+    // or "". Built from every file, as above. The last definition of a name wins.
+    let mut py_fixtures: HashMap<Key2, (&str, String)> = HashMap::new();
+    for r in results {
+        for f in &r.py_fixtures {
+            let mut p = f.splitn(3, '\t');
+            let (Some(id), Some(name), Some(typ)) = (p.next(), p.next(), p.next()) else {
+                continue;
+            };
+            let class = if typ.is_empty() {
+                String::new()
+            } else {
+                py.class_of(r, typ)
+            };
+            let scope = Some(text(&owner, id)).filter(|o| !o.is_empty());
+            py_fixtures.insert(k2(scope.unwrap_or(&r.file), name), (id, class));
+        }
+    }
     let binder = Binder {
+        py_fixtures: &py_fixtures,
         py_props: &py_props,
         abs_go: &abs_go,
         go_fields: &go_fields,
@@ -2425,9 +2444,65 @@ struct Binder<'a, 'j> {
     jm: &'a Mutex<JsMods<'j>>,
     /// The ids of every Python `@property` of the corpus.
     py_props: &'a HashSet<&'a str>,
+    py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
 }
 
 impl Binder<'_, '_> {
+    /// D-236: the class of the fixture `name` that `caller`, a test or fixture of `r`, is given,
+    /// or "". The nearest wins: the caller's class and its bases, its module, then `conftest.py`
+    /// from its directory up. A fixture is not its own parameter.
+    fn py_fixture(&self, r: &Result, caller: &str, name: &str) -> String {
+        let at =
+            |scope: &str| (self.py_fixtures.get(&k2(scope, name))).filter(|(id, _)| *id != caller);
+        let mut level = vec![text(self.owner, caller)];
+        let mut seen: HashSet<&str> = level.iter().copied().collect();
+        while !level.is_empty() {
+            let mut hits = level.iter().filter_map(|c| at(c));
+            if let Some((_, class)) = hits.next() {
+                // Bases that disagree: not read in resolution order.
+                return if hits.all(|(_, c)| c == class) {
+                    class.clone()
+                } else {
+                    String::new()
+                };
+            }
+            level = (level.iter().flat_map(|c| ids(self.supers, c)))
+                .map(String::as_str)
+                .filter(|p| seen.insert(p))
+                .collect();
+        }
+        let mut file = r.file.clone();
+        let mut dir = path::dir(&r.file);
+        loop {
+            if let Some((_, class)) = at(&file) {
+                return class.clone();
+            }
+            // An imported fixture, by name or by star, is not followed: it hides the farther
+            // ones.
+            let star = self.py.imps.get(file.as_str()).is_some_and(|imps| {
+                (imps.iter())
+                    .filter(|im| im.from_import && im.names.is_empty())
+                    .filter_map(|im| self.py.module(&file, &im.spec))
+                    .any(|f| self.py_fixtures.contains_key(&k2(&f, name)))
+            });
+            if star || self.py.reexports.contains_key(&k2(&file, name)) {
+                return String::new();
+            }
+            let conftest = |d: &str| match d {
+                "." => "conftest.py".to_string(),
+                d => format!("{d}/conftest.py"),
+            };
+            if file == conftest(&dir) {
+                let up = path::dir(&dir);
+                if up == dir {
+                    return String::new();
+                }
+                dir = up;
+            }
+            file = conftest(&dir);
+        }
+    }
+
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
     fn bind(&self, results: &[Result]) -> Vec<Vec<Edge>> {
         fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
@@ -2496,9 +2571,25 @@ impl Binder<'_, '_> {
                     c.recv.drain(..PY_PROP_RECV.len());
                 }
                 // D-235: a local with no type.
-                let local_recv = c.recv.starts_with(PY_LOCAL_RECV);
+                let mut local_recv = c.recv.starts_with(PY_LOCAL_RECV);
                 if local_recv {
                     c.recv.drain(..PY_LOCAL_RECV.len());
+                }
+                // D-236: a parameter a fixture may fill; a local to everything else here.
+                let mut fixture = String::new();
+                if c.recv.starts_with(PY_FIXTURE_RECV) {
+                    c.recv.drain(..PY_FIXTURE_RECV.len());
+                    local_recv = true;
+                    let class = self.py_fixture(r, &c.caller_id, &c.recv);
+                    fixture = self_target(
+                        &class,
+                        &c.callee,
+                        false,
+                        self.typed_methods,
+                        self.supers,
+                        self.open_super,
+                        [self.nested, self.stubs],
+                    );
                 }
                 // D-235: a receiver typed by a class nested in the caller's.
                 let scoped = c.recv.strip_prefix(PY_NESTED_RECV).map(str::to_string);
@@ -2809,6 +2900,8 @@ impl Binder<'_, '_> {
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
                 if !tgt.is_empty() {
+                } else if !fixture.is_empty() {
+                    tgt = fixture;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(

@@ -155,6 +155,11 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     for m in &mut r.imps {
         fix(&mut m.file_id);
     }
+    for f in &mut r.py_fixtures {
+        if let Some(rest) = f.strip_prefix(old).filter(|x| x.starts_with('\t')) {
+            *f = format!("{new}{rest}");
+        }
+    }
 }
 
 /// D-040 pre-scan: the spelling that takes each plain id of the file being extracted. The
