@@ -54,6 +54,10 @@ struct Diff {
     key: String,
     relation: String,
     files: Vec<String>,
+    /// The node id, or both edge endpoints.
+    ids: Vec<String>,
+    /// Node labels (both sides for a change); empty for edges.
+    labels: Vec<String>,
     detail: String,
 }
 
@@ -65,6 +69,8 @@ struct Rule {
     kind: Option<Kind>,
     relation: Option<String>,
     source_file: Option<String>,
+    node_id: Option<String>,
+    label: Option<String>,
     /// Go id (whole-id regex) and the Rust id template (`$1`, `${name}`).
     rename: Option<(Regexp, String)>,
 }
@@ -83,7 +89,13 @@ impl Rule {
                 .source_file
                 .as_ref()
                 .is_none_or(|g| d.files.iter().any(|f| glob(g, f)))
+            && any_glob(&self.node_id, &d.ids)
+            && any_glob(&self.label, &d.labels)
     }
+}
+
+fn any_glob(pat: &Option<String>, of: &[String]) -> bool {
+    pat.as_ref().is_none_or(|g| of.iter().any(|s| glob(g, s)))
 }
 
 /// `*` matches any run of characters (`/` included), `?` one character.
@@ -113,13 +125,15 @@ fn glob(pat: &str, s: &str) -> bool {
     i == p.len()
 }
 
-const RULE_KEYS: [&str; 8] = [
+const RULE_KEYS: [&str; 10] = [
     "id",
     "corpus",
     "op",
     "kind",
     "relation",
     "source_file",
+    "node_id",
+    "label",
     "rename_from",
     "rename_to",
 ];
@@ -183,7 +197,13 @@ fn parse_rule(n: usize, t: &toml::Table) -> Result<Rule, String> {
         _ => return Err(at("rename_from and rename_to go together".into())),
     };
     if rename.is_some() {
-        if op.is_some() || kind.is_some() || relation.is_some() || t.contains_key("source_file") {
+        if op.is_some()
+            || kind.is_some()
+            || relation.is_some()
+            || ["source_file", "node_id", "label"]
+                .iter()
+                .any(|k| t.contains_key(*k))
+        {
             return Err(at(
                 "a rename rule takes only id, corpus, rename_from, rename_to".into(),
             ));
@@ -196,6 +216,9 @@ fn parse_rule(n: usize, t: &toml::Table) -> Result<Rule, String> {
     if relation.is_some() && kind == Some(Kind::Node) {
         return Err(at("relation applies to edges only".into()));
     }
+    if t.contains_key("label") && kind == Some(Kind::Edge) {
+        return Err(at("label applies to nodes only".into()));
+    }
     Ok(Rule {
         id,
         corpus: get("corpus")?,
@@ -203,6 +226,8 @@ fn parse_rule(n: usize, t: &toml::Table) -> Result<Rule, String> {
         kind,
         relation,
         source_file: get("source_file")?,
+        node_id: get("node_id")?,
+        label: get("label")?,
         rename,
     })
 }
@@ -289,12 +314,14 @@ fn diff_nodes(go: &Graph, rs: &Graph, out: &mut Vec<Diff>) {
     }
     let (a, b) = (by_id(go), by_id(rs));
     let ids: BTreeSet<_> = a.keys().chain(b.keys()).copied().collect();
-    let mk = |op, key: &str, files: Vec<String>, detail: String| Diff {
+    let mk = |op, key: &str, files: Vec<String>, labels: Vec<String>, detail: String| Diff {
         op,
         kind: Kind::Node,
         key: key.to_string(),
         relation: String::new(),
         files,
+        ids: vec![key.to_string()],
+        labels,
         detail,
     };
     for id in ids {
@@ -303,12 +330,14 @@ fn diff_nodes(go: &Graph, rs: &Graph, out: &mut Vec<Diff>) {
                 Op::Remove,
                 id,
                 vec![x.source_file.clone()],
+                vec![x.label.clone()],
                 x.label.clone(),
             )),
             (None, Some(y)) => out.push(mk(
                 Op::Add,
                 id,
                 vec![y.source_file.clone()],
+                vec![y.label.clone()],
                 y.label.clone(),
             )),
             (Some(x), Some(y)) if x != y => {
@@ -327,6 +356,7 @@ fn diff_nodes(go: &Graph, rs: &Graph, out: &mut Vec<Diff>) {
                     Op::Change,
                     id,
                     vec![x.source_file.clone(), y.source_file.clone()],
+                    vec![x.label.clone(), y.label.clone()],
                     d.join(", "),
                 ));
             }
@@ -370,6 +400,8 @@ fn diff_edges(go: &Graph, rs: &Graph, out: &mut Vec<Diff>) {
             key: format!("{} -> {}", k.0, k.1),
             relation: k.2.clone(),
             files,
+            ids: vec![k.0.clone(), k.1.clone()],
+            labels: Vec::new(),
             detail,
         };
         let shown =
@@ -847,6 +879,31 @@ source_file = "src/*.py"
         // a rule for the wrong op matches nothing: both edges fail and the rule is unused
         let wrong = allow.replace("\"add\"", "\"remove\"");
         assert_eq!(check(&wrong, go, rs), (2, vec!["D-100".into()]));
+    }
+
+    #[test]
+    fn rule_matches_node_id_and_label_globs() {
+        let go = graph(vec![node("a", "A", "x.py")], vec![]);
+        let rs = graph(
+            vec![
+                node("a", "A", "x.py"),
+                node("x_red", "RED", "x.py"),
+                node("x_blue", "BLUE", "x.py"),
+            ],
+            vec![
+                edge("a", "x_red", "uses", "x.py"),
+                edge("a", "x_blue", "uses", "x.py"),
+            ],
+        );
+        // node_id names the node, or either end of an edge: the blue node and edge still fail
+        let by_id = "[[rule]]\nid = \"D-1\"\nop = \"add\"\nkind = \"node\"\nnode_id = \"*_red\"\n\
+                     [[rule]]\nid = \"D-2\"\nop = \"add\"\nkind = \"edge\"\nnode_id = \"*_red\"\n";
+        assert_eq!(check(by_id, go.clone(), rs.clone()), (2, vec![]));
+        let by_label = "[[rule]]\nid = \"D-3\"\nop = \"add\"\nkind = \"node\"\nlabel = \"B*\"\n";
+        assert_eq!(check(by_label, go, rs), (3, vec![]));
+        // a label rule on edges is refused, as relation on nodes is
+        let bad = "[[rule]]\nid = \"D\"\nop = \"add\"\nkind = \"edge\"\nlabel = \"x\"\n";
+        assert!(parse_rules(bad.as_bytes()).is_err());
     }
 
     #[test]

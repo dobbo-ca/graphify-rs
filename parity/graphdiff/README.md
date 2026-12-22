@@ -38,6 +38,8 @@ Only `[[rule]]` tables. An unknown key, a missing field or a bad value is an err
 | `kind` | required | `node` or `edge` |
 | `relation` | optional | edges only: exact relation |
 | `source_file` | optional | glob on the difference's `source_file` (a `change` matches if either side matches). `*` matches any run of characters, `/` included; `?` one character |
+| `node_id` | optional | glob on the node id; for an edge, on either endpoint |
+| `label` | optional | nodes only: glob on the node label (a `change` matches if either side matches) |
 | `corpus` | optional | corpus name; without it the rule applies to every corpus |
 
 A difference matches a rule when every key the rule has matches it.
