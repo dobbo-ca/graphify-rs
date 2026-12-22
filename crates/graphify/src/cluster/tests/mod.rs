@@ -6,6 +6,7 @@ use crate::model::{Edge, Graph, Node, Relation};
 
 mod cluster;
 pub(crate) mod gorand;
+mod hublabels;
 mod louvain;
 
 fn strs(v: &[&str]) -> Vec<String> {

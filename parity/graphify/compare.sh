@@ -92,15 +92,17 @@ if has build; then
   has export || ex="$ex --exclude=graph.graphml --exclude=graph.dot --exclude=graph.nodes.csv --exclude=graph.edges.csv --exclude=okf"
   # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
   mg='^  "multigraph": '
+  # D-241: graph.json nodes carry `community_name`, which Go does not write
+  cn='^      "community_name": '
   # D-178: corpus upstream is not compared (see skip above). D-179: nor are the output trees of
   # curl, ggo, gositter and redis, whose colliding .md basenames take a parent-folder label in
   # graph.json and GRAPH_REPORT.md; graphdiff and its D-179 rules gate those graphs. Their
   # transcripts are still compared.
   # shellcheck disable=SC2086
-  diff -r -I "$mg" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
+  diff -r -I "$mg" -I "$cn" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
   # D-008: graph.json only
   g=corpus/nonutf8/graph.json
-  diff -a -I "$mg" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
+  diff -a -I "$mg" -I "$cn" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
 fi
 
 # hook files

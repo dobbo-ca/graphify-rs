@@ -106,6 +106,8 @@ pub struct Node {
     pub source_location: String,
     /// Go `*int`: `None` for a missing or `null` community.
     pub community: Option<i64>,
+    /// The community's hub label (#353); empty in an older graph.json.
+    pub community_name: String,
     pub norm_label: String,
     pub computed_name: String,
     pub attributes: BTreeMap<String, String>,
@@ -118,6 +120,7 @@ gostd::json_fields!(decode Node, "query.Node", {
     source_file => "source_file",
     source_location => "source_location",
     community => "community",
+    community_name => "community_name",
     norm_label => "norm_label",
     computed_name => "computed_name",
     attributes => "attributes",

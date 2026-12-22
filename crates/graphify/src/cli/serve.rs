@@ -344,7 +344,11 @@ impl McpServer {
             Err(e) => return explain_error(label, &e),
         };
         let n = &ex.node;
-        let comm = n.community.map_or_else(String::new, |c| c.to_string());
+        let comm = if n.community_name.is_empty() {
+            n.community.map_or_else(String::new, |c| c.to_string())
+        } else {
+            n.community_name.clone()
+        };
         [
             format!("Node: {}", sanitize_label(label_or_id(n))),
             format!("  ID: {}", sanitize_label(&n.id)),
@@ -414,7 +418,16 @@ impl McpServer {
                 format!("  {} [{}]", sanitize_label(label), sanitize_label(src))
             })
             .collect();
-        let header = format!("Community {cid} ({} nodes):", nodes.len());
+        // Upstream `_community_header`: the first member's name, unless it is the placeholder.
+        let mut header = format!("Community {cid}");
+        let first = &self.ctx.communities[&cid][0];
+        if let Some(n) = self.ctx.g.nodes.iter().find(|n| n.id == *first) {
+            let name = sanitize_label(&n.community_name);
+            if !name.is_empty() && name != header {
+                header = format!("{header} — {name}");
+            }
+        }
+        let header = format!("{header} ({} nodes):", nodes.len());
         budget_lines(&header, &items, arg_token_budget(args))
     }
 

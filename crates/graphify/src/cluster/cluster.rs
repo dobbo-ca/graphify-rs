@@ -1,6 +1,9 @@
 //! Port of `cluster.go`: Louvain, oversized-community split, and stable community ids.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+
+use gostd::strings::trim_space;
 
 use super::louvain::modularize;
 use crate::model::Graph;
@@ -92,6 +95,32 @@ fn reindex_by_size(mut groups: Vec<Vec<String>>) -> BTreeMap<i64, Vec<String>> {
         .into_iter()
         .enumerate()
         .map(|(i, g)| (i as i64, g))
+        .collect()
+}
+
+/// Upstream `label_communities_by_hub` (cluster.py:458, #353): each community is named after its
+/// highest-degree member (ties: lowest id), a trailing `()` removed; `Community N` if nameless.
+pub fn label_communities_by_hub(
+    g: &Graph,
+    communities: &BTreeMap<i64, Vec<String>>,
+) -> BTreeMap<i64, String> {
+    communities
+        .iter()
+        .map(|(&cid, nodes)| {
+            let hub = nodes
+                .iter()
+                .filter_map(|id| g.node(id))
+                .min_by_key(|n| (Reverse(g.degree(&n.id)), &n.id));
+            let label = hub.map_or("", |n| {
+                let l = if n.label.is_empty() { &n.id } else { &n.label };
+                trim_space(l)
+            });
+            let name = match label.strip_suffix("()").unwrap_or(label) {
+                "" => format!("Community {cid}"),
+                l => l.to_string(),
+            };
+            (cid, name)
+        })
         .collect()
 }
 
