@@ -652,6 +652,36 @@ fn test_js_require_in_a_function_is_its_own() {
     );
 }
 
+// A require() a function owns is no file-level import, so it does not hide the file's
+// dynamic_import.
+#[test]
+fn test_js_require_in_a_function_keeps_the_file_dynamic_import() {
+    crate::extract::kinds::register_kinds();
+    let lazy = "function lazy() { const h = require('./helper'); return h; }\n";
+    for top in [
+        "import('./helper').then(h => h.go());\n",
+        "/** @type {import('./helper')} */\nlet x;\n",
+        "const L = React.lazy(() => import('./helper'));\n",
+    ] {
+        let src = format!("{top}{lazy}");
+        let got = edge_set(
+            &[
+                ("helper.js", "module.exports = 1;\n"),
+                ("top.js", src.as_str()),
+            ],
+            &["imports_from", "dynamic_import"],
+        );
+        check_edges(
+            &got,
+            &[
+                "top.js:top.js dynamic_import helper.js:helper.js",
+                "top.js:lazy() imports_from helper.js:helper.js",
+            ],
+            &[],
+        );
+    }
+}
+
 // An external module imported statically still gets the file's dynamic_import.
 #[test]
 fn test_js_dynamic_import_external_behind_static() {
