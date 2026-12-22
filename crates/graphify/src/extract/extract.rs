@@ -604,7 +604,8 @@ pub(crate) fn is_cpp_header(src: &[u8]) -> bool {
 }
 
 /// Go `toUTF8`: valid UTF-8 is kept; UTF-16 with a byte-order mark is decoded (an unpaired
-/// surrogate becomes U+FFFD, an odd last byte is dropped); anything else is read as latin-1.
+/// surrogate becomes U+FFFD, an odd last byte is dropped); anything else keeps its valid UTF-8
+/// sequences and reads each invalid byte as latin-1 (#328: Go read the whole file as latin-1).
 pub(crate) fn to_utf8(src: &[u8]) -> Cow<'_, [u8]> {
     if std::str::from_utf8(src).is_ok() {
         return Cow::Borrowed(src);
@@ -623,10 +624,10 @@ pub(crate) fn to_utf8(src: &[u8]) -> Cow<'_, [u8]> {
             .collect();
         return Cow::Owned(s.into_bytes());
     }
-    Cow::Owned(
-        src.iter()
-            .map(|&b| char::from(b))
-            .collect::<String>()
-            .into_bytes(),
-    )
+    let mut out = String::with_capacity(src.len() + 16);
+    for chunk in src.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|&b| char::from(b)));
+    }
+    Cow::Owned(out.into_bytes())
 }

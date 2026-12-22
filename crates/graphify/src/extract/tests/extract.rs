@@ -95,7 +95,7 @@ fn test_file_from_bytes_non_utf8() {
 /// surrogate is U+FFFD, an odd trailing byte is dropped); anything else is latin-1.
 #[test]
 fn to_utf8_cases() {
-    const CASES: [(&str, &[u8], &str); 6] = [
+    const CASES: [(&str, &[u8], &str); 7] = [
         (
             "valid kept",
             "h\u{e9}llo \u{1f600}".as_bytes(),
@@ -120,6 +120,12 @@ fn to_utf8_cases() {
         ),
         ("utf-16be", b"\xfe\xff\x00\x61\x00\x62", "ab"),
         ("latin-1", b"caf\xe9", "caf\u{e9}"),
+        (
+            // #328: one stray byte is read as latin-1, the valid sequences stay.
+            "utf-8 with a stray byte",
+            b"# \xff\ndef gr\xc3\xb6\xc3\x9fe(): pass",
+            "# \u{ff}\ndef gr\u{f6}\u{df}e(): pass",
+        ),
     ];
     for (name, input, want) in CASES {
         let got = to_utf8(input);
