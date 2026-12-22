@@ -1,8 +1,8 @@
-== curl: upstream 16052 nodes 33842 edges, rs 17041 nodes 34792 edges
+== curl: upstream 16052 nodes 33842 edges, rs 17041 nodes 34794 edges
 nodes only in upstream: 2, only in rs: 991
 labels differ: 595
 edges per relation (only in upstream / only in rs):
-  calls: 117 / 290
+  calls: 115 / 290
   contains: 19 / 688
   defines: 21 / 0
   imports: 1388 / 1476
