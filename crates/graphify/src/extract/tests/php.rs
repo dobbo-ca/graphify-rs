@@ -1048,9 +1048,8 @@ fn test_static_call_resolves_to_the_actual_method_not_the_class() {
     assert!(!has_edge(&ext, "Caller.run()", "calls", "Baz"));
 }
 
-// test_php_receiver_member_calls.py: Go types no receiver (no property, parameter or `new`
-// binding), and a receiver binds only to a method qualified by the receiver's last name
-// (`$greeter` -> `greeter`, which is not `Greeter`). The negative cases hold for that reason.
+// test_php_receiver_member_calls.py: the negative cases. D-234 types a receiver from a property,
+// a parameter or a `new` binding (positive cases at the end of this file).
 
 const GREETER: &str = "<?php\nclass Greeter {\n    public function greet(): void {}\n}\n";
 
@@ -1061,7 +1060,7 @@ fn greet_edge(ext: &Extraction) -> bool {
         .any(|(s, t)| s.contains("run") && t.ends_with(".greet()"))
 }
 
-// pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 also resolves a typed receiver and refuses the untyped one -> P3
+// D-234: an untyped receiver stays unresolved, as upstream
 // php test (ihc.34): needs resolve
 #[test]
 fn test_an_untyped_parameter_resolves_to_nothing() {
@@ -1076,7 +1075,7 @@ fn test_an_untyped_parameter_resolves_to_nothing() {
     assert!(!greet_edge(&ext), "{:?}", pairs(&ext, "calls"));
 }
 
-// pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 resolves a single declared type and refuses a union -> P3
+// D-234: a union names no one class, as upstream
 // php test (ihc.34): needs resolve
 #[test]
 fn test_a_union_typed_receiver_resolves_to_nothing() {
@@ -1095,7 +1094,7 @@ fn test_a_union_typed_receiver_resolves_to_nothing() {
     assert!(!greet_edge(&ext), "{:?}", pairs(&ext, "calls"));
 }
 
-// pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 types the first link of a chain and refuses a longer one -> P3
+// D-234: a longer chain stays unresolved, as upstream
 // php test (ihc.34): needs resolve
 #[test]
 fn test_a_longer_chain_resolves_to_nothing() {
@@ -1110,7 +1109,7 @@ fn test_a_longer_chain_resolves_to_nothing() {
     assert!(!greet_edge(&ext), "{:?}", pairs(&ext, "calls"));
 }
 
-// pins Go v0.12.0 (holds because Go types no receiver); upstream 0.9.107 refuses to guess between two classes of one name -> P3
+// D-234: two classes of one name bind neither, as upstream
 // php test (ihc.34): needs resolve
 #[test]
 fn test_two_classes_of_the_same_name_resolve_to_neither() {
@@ -2271,4 +2270,127 @@ fn test_php_a_repeat_call_keeps_both_lines() {
         calls_to(&ext, "Caller.run()", "Helper.format()"),
         ["L4", "L5"]
     );
+}
+
+// ---- upstream test_php_receiver_member_calls.py (D-234, #347) ----
+// The positive cases; the negative ones are above. Not ported: the `unresolved_calls` metadata
+// of the other-language case (no such metadata here).
+
+/// The `calls` edge from `App.<caller>()` to `<class>.greet()`, if any.
+fn greet<'a>(ext: &'a Extraction, caller: &str, class: &str) -> Option<&'a Edge> {
+    find_edge(
+        ext,
+        &format!("App.{caller}()"),
+        "calls",
+        &format!("{class}.greet()"),
+    )
+}
+
+fn app(body: &str) -> String {
+    format!("<?php\nclass App {{\n{body}\n}}\n")
+}
+
+#[test]
+fn test_a_typed_property_types_the_receiver() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "App.php",
+            &app(
+                "    private Greeter $greeter;\n    public function run(): void { $this->greeter->greet(); }",
+            ),
+        ),
+    ]);
+    let e = greet(&ext, "run", "Greeter").expect("edge");
+    assert_eq!(e.confidence, Confidence::INFERRED);
+}
+
+#[test]
+fn test_a_promoted_constructor_parameter_types_the_receiver() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "App.php",
+            &app(
+                "    public function __construct(private Greeter $greeter) {}\n    public function run(): void { $this->greeter->greet(); }",
+            ),
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_some());
+}
+
+#[test]
+fn test_a_typed_parameter_types_the_receiver() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "App.php",
+            &app("    public function run(Greeter $greeter): void { $greeter->greet(); }"),
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_some());
+}
+
+#[test]
+fn test_a_new_binding_types_an_unannotated_local() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "App.php",
+            &app(
+                "    public function run(): void {\n        $greeter = new Greeter();\n        $greeter->greet();\n    }",
+            ),
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_some());
+}
+
+#[test]
+fn test_a_nullable_property_type_still_names_one_class() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "App.php",
+            &app(
+                "    private ?Greeter $greeter = null;\n    public function run(): void { $this->greeter->greet(); }",
+            ),
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_some());
+}
+
+#[test]
+fn test_the_first_binding_of_a_name_wins() {
+    let ext = run(&[
+        ("Greeter.php", GREETER),
+        (
+            "Other.php",
+            "<?php\nclass Other {\n    public function greet(): void {}\n}\n",
+        ),
+        (
+            "App.php",
+            &app(
+                "    private Greeter $greeter;\n    public function run(): void { $this->greeter->greet(); }\n    public function other(Other $greeter): void { $greeter->greet(); }",
+            ),
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_some());
+    assert!(greet(&ext, "run", "Other").is_none());
+}
+
+#[test]
+fn test_a_class_from_another_language_never_answers_a_php_receiver() {
+    let ext = run(&[
+        (
+            "App.php",
+            &app(
+                "    private Greeter $greeter;\n    public function run(): void { $this->greeter->greet(); }",
+            ),
+        ),
+        (
+            "Greeter.java",
+            "public class Greeter { public void greet() {} }\n",
+        ),
+    ]);
+    assert!(greet(&ext, "run", "Greeter").is_none());
 }

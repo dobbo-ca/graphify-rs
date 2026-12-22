@@ -12,6 +12,7 @@ use gostd::strings::to_lower;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
+use super::javascript::TS_TYPED_RECV;
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// Per-file state of the closure and constant passes (B45, B46).
@@ -22,6 +23,9 @@ struct Cx {
     /// `Scope::MEMBER` accesses: (source id, scope class name, line). Resolved against the
     /// file's own types once the whole file is read.
     consts: Vec<(String, String, Loc)>,
+    /// #347: the class a receiver name (`$g`, `$this->g`) is written down as, first in the file
+    /// wins (upstream `_php_receiver_type_table`).
+    recv_types: HashMap<String, String>,
 }
 
 /// Go `extractPHP`: `None` when the parse budget stops the parse (see `builder`).
@@ -29,6 +33,7 @@ pub(crate) fn extract_php(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::php::language(), |root| {
         let mut b = Builder::new(rel);
         let mut cx = Cx::default();
+        php_recv_types(root, &mut cx.recv_types, src);
         php_items(&mut b, &mut cx, root, src);
         php_const_edges(&mut b, cx);
         b.res
@@ -420,6 +425,13 @@ fn php_calls(
                     if !owner.is_empty() && matches!(recv.as_str(), "$this" | "self" | "static") {
                         recv = owner.to_string();
                     }
+                    // #347: `$g->m()` or `$this->g->m()` with `g` written down as one class.
+                    if c.kind() != "scoped_call_expression"
+                        && let Some(t) = php_recv_key(c.child_by_field_name("object"), src)
+                            .and_then(|k| cx.recv_types.get(&k))
+                    {
+                        recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
+                    }
                     b.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                 }
             }
@@ -427,6 +439,105 @@ fn php_calls(
         }
         true
     });
+}
+
+/// #347: the receiver-type table: a typed property, a promoted constructor parameter, a typed
+/// parameter, and `$g = new Greeter()`. One class only: `?T` is `T`; a union, an intersection or
+/// a primitive names none. Flat over the file, first in document order wins.
+fn php_recv_types(root: Node<'_>, table: &mut HashMap<String, String>, src: &[u8]) {
+    let var = |n: Option<Node<'_>>| {
+        n.filter(|n| n.kind() == "variable_name")
+            .and_then(|n| kids(n).find(|c| c.kind() == "name"))
+            .map(|c| node_text(c, src).into_owned())
+    };
+    let class = |n: Node<'_>| {
+        let n = if n.kind() == "optional_type" {
+            kids(n).find(|c| c.is_named())?
+        } else {
+            n
+        };
+        if n.kind() != "named_type" {
+            return None;
+        }
+        kids(n)
+            .find(|c| matches!(c.kind(), "name" | "qualified_name"))
+            .map(|c| php_tail(&node_text(c, src)))
+    };
+    let declared = |n: Node<'_>| kids(n).find_map(&class);
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "property_declaration" => {
+                if let Some(t) = declared(n) {
+                    for e in kids(n).filter(|e| e.kind() == "property_element") {
+                        if let Some(v) = var(kids(e).find(|c| c.kind() == "variable_name")) {
+                            table.entry(v).or_insert_with(|| t.clone());
+                        }
+                    }
+                }
+            }
+            "property_promotion_parameter" | "simple_parameter" => {
+                if let (Some(v), Some(t)) = (
+                    var(kids(n).find(|c| c.kind() == "variable_name")),
+                    declared(n),
+                ) {
+                    table.entry(v).or_insert(t);
+                }
+            }
+            "assignment_expression" => {
+                if let Some(r) = n
+                    .child_by_field_name("right")
+                    .filter(|r| r.kind() == "object_creation_expression")
+                    && let (Some(v), Some(t)) = (
+                        var(n.child_by_field_name("left")),
+                        kids(r)
+                            .find(|c| matches!(c.kind(), "name" | "qualified_name"))
+                            .map(|c| php_tail(&node_text(c, src))),
+                    )
+                {
+                    table.entry(v).or_insert(t);
+                }
+            }
+            _ => {}
+        }
+        let at = stack.len();
+        stack.extend(kids(n));
+        stack[at..].reverse();
+    }
+}
+
+/// The children of `n`.
+fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    (0..n.child_count()).filter_map(move |i| n.child(i))
+}
+
+/// The last segment of a PHP name: `Greeter` for `App\Greeter`.
+fn php_tail(s: &str) -> String {
+    s.rsplit('\\').next().unwrap_or(s).to_string()
+}
+
+/// #347: the table key of a receiver: `g` for `$g` and for `$this->g`; `None` for a longer chain
+/// or any other receiver.
+fn php_recv_key(o: Option<Node<'_>>, src: &[u8]) -> Option<String> {
+    let name = |n: Node<'_>| {
+        kids(n)
+            .find(|c| c.kind() == "name")
+            .map(|c| node_text(c, src).into_owned())
+    };
+    let o = o?;
+    match o.kind() {
+        "variable_name" => name(o).filter(|v| v != "this"),
+        "member_access_expression" => {
+            let inner = o.child_by_field_name("object")?;
+            if inner.kind() != "variable_name" || name(inner)? != "this" {
+                return None;
+            }
+            o.child_by_field_name("name")
+                .filter(|n| n.kind() == "name")
+                .map(|n| node_text(n, src).into_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Go `phpName`: the simple callee name for a function call target, taking the trailing segment

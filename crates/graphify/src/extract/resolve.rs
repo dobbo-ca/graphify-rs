@@ -2652,6 +2652,14 @@ impl Binder<'_, '_> {
                                 || imported.has(typed_file, text(id_file, id))
                         });
                     }
+                    // #347, D-234: PHP has no import of a class; its one class of the corpus
+                    // by that name, as upstream.
+                    // ponytail: the name matches by case, upstream folds it.
+                    if cls.is_empty() && langfamily::of(&r.file) == "php" {
+                        cls = keep(ids(self.global, typed), |id| {
+                            langfamily::of(text(id_file, id)) == "php"
+                        });
+                    }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
                         let files = rs_module_files(&r.file, hint, corpus);
