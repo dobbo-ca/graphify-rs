@@ -194,19 +194,21 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     let id = t.def_node(&addr, &label, loc, &computed);
                     owner = id.clone();
                     t.refs_from(&id, bbody, true);
-                    if !s.is_empty() {
-                        // D-244: the edge is at the `source` attribute's line.
-                        let source_attr = bbody.and_then(|bb| {
-                            (0..bb.child_count()).filter_map(|i| bb.child(i)).find(|a| {
-                                a.kind() == "attribute"
-                                    && tf_child(*a, "identifier", src) == "source"
-                            })
-                        });
+                    // D-244: only a plain quoted literal is a source, and the edge is at
+                    // the `source` attribute's line.
+                    let source_attr = bbody.and_then(|bb| {
+                        (0..bb.child_count()).filter_map(|i| bb.child(i)).find(|a| {
+                            a.kind() == "attribute" && tf_child(*a, "identifier", src) == "source"
+                        })
+                    });
+                    if let Some(source_attr) = source_attr.filter(|a| is_plain_string(*a))
+                        && !s.is_empty()
+                    {
                         t.res.mod_refs.push(ModRef {
                             from_id: id.clone(),
                             source: s.clone(),
                             file: rel.to_string(),
-                            loc: source_attr.map_or(loc, line),
+                            loc: line(source_attr),
                         });
                     }
                     // Stage C carry: capture every invocation's args so a local wrapper chain
@@ -383,6 +385,19 @@ fn attr_value_node(a: Node<'_>) -> Option<Node<'_>> {
     (1..a.named_child_count())
         .filter_map(|i| a.named_child(i))
         .find(|c| c.kind() != "comment")
+}
+
+/// Whether an attribute's value is a quoted literal and nothing more (no operator, conditional,
+/// call or heredoc).
+fn is_plain_string(a: Node<'_>) -> bool {
+    let mut cur = attr_value_node(a);
+    while let Some(c) = cur {
+        if !matches!(c.kind(), "expression" | "literal_value") || c.named_child_count() != 1 {
+            return c.kind() == "string_lit";
+        }
+        cur = c.named_child(0);
+    }
+    false
 }
 
 /// Go `attrValue`: a literal string as its text, a literal tuple as its elements joined by

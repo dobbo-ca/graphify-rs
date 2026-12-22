@@ -79,8 +79,15 @@ fn test_affected_module_source() {
 ],
 "hyperedges":[]}"#,
     );
-    let res = affected(&g, &files(&["mod/main.tf"]), &AffectedOptions::default());
-    assert!(impacted(&res).contains("module_m"), "{:?}", res.impacted);
+    // The anchor's own file, its directory, and any other `.tf` file of the directory.
+    for seed in ["mod/main.tf", "mod", "mod/variables.tf"] {
+        let res = affected(&g, &files(&[seed]), &AffectedOptions::default());
+        assert!(impacted(&res).contains("module_m"), "{seed} {:?}", res);
+    }
+    for seed in ["mod/README.md", "mod/sub/x.tf"] {
+        let res = affected(&g, &files(&[seed]), &AffectedOptions::default());
+        assert!(res.changed.is_empty(), "{seed} {:?}", res);
+    }
 }
 
 #[test]

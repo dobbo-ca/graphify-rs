@@ -1631,20 +1631,25 @@ pub fn resolve_parts(
     for f in files.iter().filter(|f| f.ends_with(".tf")) {
         tf_dirs.entry(path::dir(f)).or_default().push(f);
     }
-    let mut mod_seen: HashSet<String> = HashSet::new();
+    // Directories whose names fold to one id (`a-b`, `a_b`) each take a salted anchor id.
+    let mut folded: HashMap<String, usize> = HashMap::new();
+    for dir in tf_dirs.keys() {
+        *folded.entry(make_id(&["tfmodule", dir])).or_default() += 1;
+    }
+    let mut anchors: HashMap<&str, String> = HashMap::new();
+    let mut anchor_ids: HashSet<String> = HashSet::new();
     for (dir, members) in &tf_dirs {
-        let dir_id = make_id(&["tfmodule", dir]);
-        // Two directories whose names fold to one id (`a-b`, `a_b`) share the anchor, as their
-        // blocks share ids.
-        if mod_seen.insert(dir_id.clone()) {
-            out_nodes.push(Node {
-                id: dir_id.clone(),
-                label: format!("Terraform module: {dir}"),
-                file_type: "code".to_string(),
-                source_file: members.iter().min().map_or("", |f| f).to_string(),
-                ..Node::default()
-            });
+        let mut dir_id = make_id(&["tfmodule", dir]);
+        if folded[&dir_id] > 1 {
+            dir_id = salt_id(&dir_id, dir);
         }
+        out_nodes.push(Node {
+            id: dir_id.clone(),
+            label: format!("Terraform module: {dir}"),
+            file_type: "code".to_string(),
+            source_file: members.iter().min().map_or("", |f| f).to_string(),
+            ..Node::default()
+        });
         for f in members {
             out_edges.push(Edge {
                 source: dir_id.clone(),
@@ -1655,17 +1660,22 @@ pub fn resolve_parts(
                 ..Edge::default()
             });
         }
+        anchor_ids.insert(dir_id.clone());
+        anchors.insert(dir, dir_id);
     }
+    let mut mod_seen: HashSet<String> = HashSet::new();
     for r in results {
         for m in &r.mod_refs {
             let target = &m.source;
             if is_local_source(&m.source) {
                 // An absolute path, or a directory the corpus has no `.tf` file in, gives nothing.
                 let dir = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
-                if !m.source.starts_with('/') && tf_dirs.contains_key(&dir) {
+                if !m.source.starts_with('/')
+                    && let Some(anchor) = anchors.get(dir.as_str())
+                {
                     out_edges.push(Edge {
                         source: m.from_id.clone(),
-                        target: make_id(&["tfmodule", &dir]),
+                        target: anchor.clone(),
                         relation: crate::model::rel("module_source"),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&m.file),
@@ -1675,7 +1685,11 @@ pub fn resolve_parts(
                 }
                 continue;
             }
-            let ext_id = make_id(&["tfmodule", target]);
+            let mut ext_id = make_id(&["tfmodule", target]);
+            // A source spelled as a scanned directory must not be its anchor.
+            if anchor_ids.contains(&ext_id) {
+                ext_id = make_id(&["tfsource", target]);
+            }
             if mod_seen.insert(ext_id.clone()) {
                 out_nodes.push(Node {
                     id: ext_id.clone(),

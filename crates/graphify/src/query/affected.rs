@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use gostd::filepath::{abs, is_abs};
+use gostd::filepath::{abs, dir, is_abs};
 
 use super::query::{Graph, Node};
 use crate::detect::go_lossy;
@@ -82,7 +82,13 @@ pub fn affected_seeds(
     let mut changed_set: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<(&str, i64)> = VecDeque::new();
     for n in &g.nodes {
+        // D-244: a Terraform module anchor is also changed by its directory or any `.tf` file in it.
+        let in_module = n.label.strip_prefix("Terraform module: ").is_some_and(|d| {
+            want.iter()
+                .any(|f| f == d || (f.ends_with(".tf") && dir(f) == d))
+        });
         if seed_ids.contains(&n.id)
+            || in_module
             || (!n.source_file.is_empty() && want.contains(&normalize_seed(&n.source_file)))
         {
             changed_set.insert(n.id.as_str());

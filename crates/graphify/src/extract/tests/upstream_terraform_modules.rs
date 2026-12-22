@@ -247,7 +247,7 @@ fn test_multiple_calls_share_one_module_and_cycles_are_finite() {
 /// Upstream's `test_unresolved_sources_do_not_create_topology` cases: the `source` expression of
 /// a module in `env/main.tf` (`app/main.tf` is in the corpus), and the labels the `references`
 /// edges of `module.app` reach (the concept nodes of D-244).
-const UNRESOLVED_SOURCES: [(&str, &[&str]); 6] = [
+const UNRESOLVED_SOURCES: [(&str, &[&str]); 8] = [
     ("\"hashicorp/consul/aws\"", &["hashicorp/consul/aws"]),
     (
         "\"git::https://example.com/module.git//sub?ref=v1\"",
@@ -260,8 +260,11 @@ const UNRESOLVED_SOURCES: [(&str, &[&str]); 6] = [
     ("\"../missing\"", &[]),
     ("\"../${var.name}\"", &[]),
     ("var.source", &[]),
+    ("\"../app\" + \"suffix\"", &[]),
+    ("var.x ? \"../app\" : \"../app2\"", &[]),
 ];
 
+// Only a plain quoted literal is a source, as upstream.
 #[test]
 fn test_unresolved_sources_do_not_create_topology() {
     for (source, want) in UNRESOLVED_SOURCES {
@@ -336,4 +339,60 @@ module "escaped" { source = "./$${literal}" }
         BTreeSet::from(["Terraform module: app".to_string()])
     );
     assert!(targets(&ext, "module.escaped", "module_source").is_empty());
+}
+
+/// D-244: directories whose names fold to one id (`my_label`, `my-label`) keep an anchor each,
+/// so a call reaches the directory it names and only that one is completed from its caller.
+#[test]
+fn test_folding_directory_names_keep_their_own_anchor() {
+    let label = |name: &str| {
+        format!(
+            "module \"{name}\" {{\n  source = \"cloudposse/label/null\"\n  namespace = var.ns\n  stage = var.st\n  name = \"app\"\n}}\n"
+        )
+    };
+    let (this, that) = (label("this"), label("that"));
+    let ext = run(&[
+        (
+            "main.tf",
+            "module \"a\" {\n  source = \"./my_label\"\n  ns = \"acme\"\n  st = \"prod\"\n}\n",
+        ),
+        ("my-label/main.tf", &that),
+        ("my_label/main.tf", &this),
+    ]);
+    assert_eq!(
+        targets(&ext, "module.a", "module_source"),
+        BTreeSet::from(["Terraform module: my_label".to_string()])
+    );
+    assert!(
+        ext.nodes
+            .iter()
+            .any(|n| n.label == "Terraform module: my-label")
+    );
+    let computed = |addr: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.label == format!("{addr} [null-label]"))
+            .map(|n| n.computed_name.clone())
+    };
+    assert_eq!(computed("module.this").as_deref(), Some("acme-prod-app"));
+    assert_eq!(
+        computed("module.that").as_deref(),
+        Some("{namespace}-{stage}-app (partial)")
+    );
+}
+
+/// D-244: a registry source spelled as a scanned directory is still a concept node.
+#[test]
+fn test_registry_source_never_reaches_a_directory_anchor() {
+    let ext = run(&[
+        (
+            "main.tf",
+            "module \"r\" { source = \"hashicorp/consul/aws\" }\n",
+        ),
+        ("hashicorp/consul/aws/main.tf", "variable \"x\" {}"),
+    ]);
+    assert_eq!(
+        targets(&ext, "module.r", "references"),
+        BTreeSet::from(["hashicorp/consul/aws".to_string()])
+    );
 }
