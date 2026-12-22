@@ -556,3 +556,37 @@ fn test_java_receivers_typed_by_a_nested_type() {
         }
     }
 }
+
+/// #493: a C++ parameter, pointer, local or field typed by a nested type (`Left::Builder`)
+/// binds to the method of that owner's nested type, not to a namesake's (upstream: INFERRED).
+#[test]
+fn test_cpp_receivers_typed_by_a_nested_type() {
+    let types = "struct Left {\n struct Builder {\n  void make() {}\n };\n};\nstruct Right {\n struct Builder {\n  void make() {}\n };\n};\n";
+    for (body, caller, want) in [
+        ("void run() { Left::Builder b; b.make(); }", "run()", "L3"),
+        ("void run(Right::Builder& r) { r.make(); }", "run()", "L8"),
+        ("void run(Left::Builder* p) { p->make(); }", "run()", "L3"),
+        (
+            "struct Holder {\n Right::Builder f;\n void run() { f.make(); }\n};",
+            "Holder.run()",
+            "L8",
+        ),
+    ] {
+        let src = format!("{types}{body}\n");
+        let (nodes, edges) = run(&[("t.cpp", &src)]);
+        let label = |id: &str| nodes.iter().find(|n| n.id == id);
+        let got: Vec<_> = edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .filter_map(|e| {
+                let (s, t) = (label(&e.source)?, label(&e.target)?);
+                (s.label == caller).then(|| (t.label.clone(), t.source_location.clone()))
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [("Builder.make()".to_string(), want.to_string())],
+            "{body}"
+        );
+    }
+}

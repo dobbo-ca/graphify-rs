@@ -1063,7 +1063,19 @@ impl Cpp {
         let name = match t.kind() {
             "type_identifier" => node_text(t, src).into_owned(),
             "qualified_identifier" => {
-                return self.cpp_decl_type(t.child_by_field_name("name"), src);
+                let inner = self.cpp_decl_type(t.child_by_field_name("name"), src);
+                // #493: the qualifier stays (`Left::Builder`); the resolver drops it unless two
+                // classes share the name.
+                return match t.child_by_field_name("scope") {
+                    Some(sc)
+                        if !inner.is_empty()
+                            && !inner.starts_with('~')
+                            && matches!(sc.kind(), "namespace_identifier" | "type_identifier") =>
+                    {
+                        format!("{}::{inner}", node_text(sc, src))
+                    }
+                    _ => inner,
+                };
             }
             "struct_specifier" | "class_specifier" | "union_specifier" => {
                 cpp_name_text(t.child_by_field_name("name"), src)

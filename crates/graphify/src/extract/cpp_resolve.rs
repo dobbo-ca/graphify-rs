@@ -77,6 +77,10 @@ pub(crate) struct CppTypes {
     /// D-150: `(forward declaration id, definition id)` of each class forward declaration the
     /// definition's file reaches through unconditional quoted includes: see `prove_forwards`.
     forwards: Vec<(String, String)>,
+    /// #493: each nested class's owner path (`Left::Builder`) to its node ids.
+    nested: HashMap<String, Vec<String>>,
+    /// #493: `(class id, method name)` to the method nodes of a nested class.
+    nested_methods: HashMap<(String, String), Vec<String>>,
 }
 
 /// `(file, id, class, name, sig)` of a method declaration, or `(file, id, qualifier, name, sig)`
@@ -341,11 +345,90 @@ impl CppTypes {
                 }
             }
         }
+        x.nested_types(results);
         x.folds = x.prove_folds(&decls, &defs);
         if !fwds.is_empty() {
             x.forwards = prove_forwards(&include_closure(results, &cond), &fwds, &heads);
         }
         x
+    }
+
+    /// #493: the owner paths of the nested classes (a class a class contains) and their methods.
+    fn nested_types(&mut self, results: &[Result]) {
+        let mut parent: HashMap<&str, &str> = HashMap::new();
+        let mut label: HashMap<&str, &str> = HashMap::new();
+        let mut methods: Vec<(&str, &str)> = Vec::new();
+        for r in results.iter().filter(|r| !r.cpp_types.is_empty()) {
+            let file_node = r.nodes.first().map_or("", |n| n.id.as_str());
+            for n in &r.nodes {
+                label.insert(&n.id, &n.label);
+            }
+            for e in &r.edges {
+                if e.relation == Relation::CONTAINS && e.source != file_node {
+                    parent.insert(&e.target, &e.source);
+                } else if e.relation == Relation::METHOD {
+                    methods.push((&e.source, &e.target));
+                }
+            }
+        }
+        for (class, m) in methods {
+            if !parent.contains_key(class) {
+                continue;
+            }
+            let lab = label.get(class).copied().unwrap_or("");
+            let Some(name) = label
+                .get(m)
+                .and_then(|l| l.strip_prefix(lab))
+                .and_then(|l| l.strip_prefix('.'))
+                .and_then(|l| l.strip_suffix("()"))
+            else {
+                continue;
+            };
+            self.nested_methods
+                .entry((class.to_string(), name.to_string()))
+                .or_default()
+                .push(m.to_string());
+            let mut path = vec![lab];
+            let mut cur = class;
+            while let Some(p) = parent.get(cur).filter(|_| path.len() < 64) {
+                path.push(label.get(p).copied().unwrap_or(""));
+                cur = p;
+            }
+            path.reverse();
+            let ids = self.nested.entry(path.join("::")).or_default();
+            if !ids.iter().any(|i| i == class) {
+                ids.push(class.to_string());
+            }
+        }
+    }
+
+    /// #493: the one method `name` of the nested class a qualified receiver type names
+    /// (`Left::Builder`, or `ns::Left::Builder` with a namespace no node stands for).
+    pub(crate) fn nested_method(&self, ty: &str, name: &str) -> Option<&str> {
+        let mut classes = self
+            .nested
+            .iter()
+            .filter(|(p, _)| ty == p.as_str() || ty.ends_with(&format!("::{p}")))
+            .flat_map(|(_, ids)| ids);
+        let class = classes.next()?;
+        if classes.next().is_some() {
+            return None;
+        }
+        match &self
+            .nested_methods
+            .get(&(class.clone(), name.to_string()))?[..]
+        {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// #493: a qualified type is its last segment, unless two classes share that name.
+    fn unqualified<'a>(&self, t: &'a str) -> &'a str {
+        match t.rsplit_once("::") {
+            Some((_, last)) if !self.classes.get(last).is_some_and(|d| d.len() > 1) => last,
+            _ => t,
+        }
     }
 
     /// B12: the out-of-line definitions that are the one definition of the one declaration of a
@@ -735,7 +818,7 @@ impl CppTypes {
     /// ambiguous, cyclic, too deep, or a smart pointer to a smart pointer.
     fn expand(&self, t: &str) -> String {
         let mut smart = t.starts_with('~');
-        let mut n = t.strip_prefix('~').unwrap_or(t);
+        let mut n = self.unqualified(t.strip_prefix('~').unwrap_or(t));
         for _ in 0..64 {
             if self.classes.contains_key(n) {
                 break;
@@ -746,7 +829,7 @@ impl CppTypes {
                 return String::new();
             }
             smart |= inner.is_some();
-            n = inner.unwrap_or(a);
+            n = self.unqualified(inner.unwrap_or(a));
         }
         // Still an alias: a cycle, or a chain too deep.
         if self.alias.contains_key(n) && !self.classes.contains_key(n) {
