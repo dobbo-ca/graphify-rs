@@ -1135,17 +1135,41 @@ impl Js {
     /// Keeps each data field and constructor parameter property of a class for
     /// [`Js::flush_field_nodes`]. A field with a function value is a method already.
     fn js_field_nodes(&mut self, class_id: &str, class: &str, body: Node<'_>, src: &[u8]) {
+        // After a parse error before the JavaScript grammar's class body, the body can be the braces
+        // of a later statement.
+        if self.js_plain
+            && body
+                .parent()
+                .is_some_and(|c| child_by_kind(c, "ERROR").is_some())
+        {
+            return;
+        }
         let mut found: Vec<Node<'_>> = Vec::new();
+        // A statement spilled out of a method body is in the class body: a later `field_definition`
+        // can be an assignment to a local.
+        let mut spilled = false;
         // Every child: a missing `;` is no named one.
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else {
                 continue;
             };
+            spilled |= match m.kind() {
+                "field_definition" => matches!(
+                    field_text(m, "property", src).as_str(),
+                    "const" | "let" | "var" | "return"
+                ),
+                "method_definition" => matches!(
+                    field_text(m, "name", src).as_str(),
+                    "if" | "for" | "while" | "switch"
+                ),
+                _ => false,
+            };
             match m.kind() {
                 // The JavaScript grammar says `field_definition` and `property`.
                 "public_field_definition" | "field_definition"
                     if !m.child_by_field_name("value").is_some_and(js_func_value)
-                        && !(m.kind() == "field_definition" && js_field_garbled(body, i, src)) =>
+                        && !(m.kind() == "field_definition"
+                            && (spilled || js_field_garbled(body, i, src))) =>
                 {
                     found.extend(
                         m.child_by_field_name("name")
@@ -2432,7 +2456,10 @@ fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
     };
     let code = |j: u32| body.child(j).filter(|c| c.kind() != "comment");
     let prev = (0..i).rev().find_map(code);
-    let next = (i + 1..body.child_count()).find_map(code);
+    let mut after = (i + 1..body.child_count()).filter_map(code);
+    let (next, second) = (after.next(), after.next());
+    // A missing `;` shows a split line only when the members on both sides of it share a row.
+    let one_row = |a: Node<'_>, b: Node<'_>| a.end_position().row == b.start_position().row;
     // An ERROR that is a type annotation after the name leaves the name right.
     let annotation = |e: Node<'_>| node_text(e, src).starts_with([':', '?', '!']);
     let property = m.child_by_field_name("property");
@@ -2447,14 +2474,14 @@ fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
         .filter_map(|j| m.child(j))
         .any(|e| e.kind() == "ERROR" && (Some(e.start_byte()) < name || !annotation(e)))
         || prev.is_some_and(|p| {
-            p.is_missing()
+            p.is_missing() && one_row(p, m)
                 || p.kind() == "ERROR"
                     && (p.end_position().row == m.start_position().row
                         || node_text(p, src)
                             .ends_with([':', '?', '|', '&', '<', ',', '=', '.', '(', '{']))
         })
         || next.is_some_and(|n| {
-            n.is_missing()
+            n.is_missing() && second.is_some_and(|s| one_row(m, s))
                 || n.kind() == "ERROR"
                     && n.start_position().row == m.end_position().row
                     && !annotation(n)

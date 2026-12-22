@@ -259,3 +259,39 @@ fn js_quoted_method_name_is_no_field() {
     let d = labels("src/a.js", src);
     assert!(d.is_empty(), "{d:?}");
 }
+
+// #320: a missing `;` shows a split line only where the next member is on the same row.
+#[test]
+fn js_missing_semicolon_across_rows_keeps_the_field() {
+    for member in ["[Symbol.iterator] () {}", "*gen () {}", "[k] = null"] {
+        let src = format!("class A {{\n  a = 1\n  b\n  {member}\n}}\n");
+        let want: Vec<(String, String)> = ["a", "b"].map(|f| ("A".into(), format!("A.{f}"))).into();
+        assert_eq!(labels("src/a.js", &src), want, "{member}");
+    }
+}
+
+// #320: after a parse error in the heritage, the braces of a later statement can be read as the
+// class body (cut down from nuclide's ProcessTreeNode.js).
+#[test]
+fn js_body_after_a_heritage_error_has_no_fields() {
+    let src = "class P extends R<Props, State> {\n  _f: ?AtomInput;\n  }\n    const {service} = this.props;\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+// #320: once a statement has spilled into the class body, a later `field_definition` can be an
+// assignment to a local.
+#[test]
+fn js_field_after_a_spilled_statement_is_no_node() {
+    for spill in [
+        "const x = 1;",
+        "let x;",
+        "return x;",
+        "if (x) {}",
+        "for (;;) {}",
+    ] {
+        let src = format!("class V {{\n  a = 1;\n  f() {{}}\n  {spill}\n  d = b - c;\n}}\n");
+        let want: Vec<(String, String)> = vec![("V".into(), "V.a".into())];
+        assert_eq!(labels("src/a.js", &src), want, "{spill}");
+    }
+}
