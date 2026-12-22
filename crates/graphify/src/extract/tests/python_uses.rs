@@ -205,3 +205,115 @@ fn affected_reaches_an_except_clause() {
         res.impacted
     );
 }
+
+#[test]
+fn a_defs_own_name_is_no_mention() {
+    for def in [
+        "    def ApiError():\n        pass\n",
+        "    class Response:\n        pass\n",
+    ] {
+        let name = if def.contains("class") {
+            "Response"
+        } else {
+            "ApiError"
+        };
+        let src = format!("try:\n    from models import {name}\nexcept ImportError:\n{def}");
+        assert_eq!(
+            uses(&[("models.py", MODELS), ("app.py", &src)]),
+            set(&[]),
+            "{src}"
+        );
+    }
+    let src = "from models import Response\nclass Response:\n    pass\n";
+    assert_eq!(uses(&[("models.py", MODELS), ("app.py", src)]), set(&[]));
+}
+
+#[test]
+fn a_function_local_import_stays_in_its_def() {
+    let got = uses(&[
+        ("models.py", MODELS),
+        ("other.py", "class Response:\n    pass\n"),
+        (
+            "app.py",
+            concat!(
+                "from models import Response\n",
+                "def local():\n",
+                "    from other import Response as R\n",
+                "    from models import ApiError\n",
+                "    return R, ApiError\n",
+                "def elsewhere():\n",
+                "    return R, ApiError\n",
+                "def module_one():\n",
+                "    return Response.code\n",
+                "def own():\n",
+                "    from other import Response\n",
+                "    return Response.code\n",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        got,
+        set(&[
+            "app.py:local() other.py:Response",
+            "app.py:local() models.py:ApiError",
+            "app.py:module_one() models.py:Response",
+            "app.py:own() other.py:Response",
+        ])
+    );
+}
+
+#[test]
+fn a_shadowed_name_makes_no_edge() {
+    for body in [
+        "import Response\n    return Response.code",
+        "import a.b as Response\n    return Response.code",
+        "from ext import Response\n    return Response.code",
+        "match x:\n        case Response:\n            return Response",
+        "match x:\n        case [*Response]:\n            return Response",
+        "match x:\n        case {**Response}:\n            return Response",
+        "match x:\n        case P(code=Response):\n            return Response",
+        "match x:\n        case [1] as Response:\n            return Response",
+    ] {
+        let src = format!("from models import Response\ndef f(x):\n    {body}\n");
+        assert_eq!(
+            uses(&[("models.py", MODELS), ("app.py", &src)]),
+            set(&[]),
+            "{src}"
+        );
+    }
+    // A class or value pattern is a use.
+    for body in ["case Response():", "case Response.code:"] {
+        let src = format!(
+            "from models import Response\ndef f(x):\n    match x:\n        {body}\n            pass\n"
+        );
+        assert_eq!(
+            uses(&[("models.py", MODELS), ("app.py", &src)]),
+            set(&["app.py:f() models.py:Response"]),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_module_rebind_makes_no_edge_but_a_fallback_does() {
+    let f = "def f():\n    return Response.code\n";
+    for head in [
+        "from models import Response\nResponse = object\n",
+        "from models import Response\nif X:\n    Response = None\n",
+        "from models import Response\ntry:\n    import y\nexcept ImportError:\n    Response = None\n",
+    ] {
+        let src = format!("{head}{f}");
+        assert_eq!(
+            uses(&[("models.py", MODELS), ("app.py", &src)]),
+            set(&[]),
+            "{src}"
+        );
+    }
+    let src = format!(
+        "try:\n    from models import Response\nexcept ImportError:\n    Response = None\n{f}"
+    );
+    assert_eq!(
+        uses(&[("models.py", MODELS), ("app.py", &src)]),
+        set(&["app.py:f() models.py:Response"])
+    );
+}

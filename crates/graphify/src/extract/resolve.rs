@@ -785,13 +785,15 @@ pub fn resolve_parts(
             }
             // D-248: the one imported class or constant of another file; never a stub.
             if t.relation == "uses" && t.file.ends_with(".py") {
-                let mut hits: Vec<String> = (r.import_aliases.iter())
-                    .filter(|a| a.local == t.name)
-                    .map(|a| py.symbol(&r.file, &a.spec, &a.imported, &mut py_use_mods))
+                let mut hits: Vec<String> = (t.qual.split(' '))
+                    .filter_map(|from| from.split_once(':'))
+                    .filter(|(_, name)| !name.starts_with('_'))
+                    .map(|(spec, name)| py.symbol(&r.file, spec, name, &mut py_use_mods))
                     .filter(|id| {
                         classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
                     })
                     .collect();
+                hits.sort_by(Ord::cmp);
                 hits.dedup();
                 if let [tgt] = hits.as_slice() {
                     py_uses.push(Edge {
