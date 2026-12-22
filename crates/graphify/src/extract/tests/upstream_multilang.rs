@@ -1,4 +1,4 @@
-//! graphify v0.9.107 `test_multilang.py` (98 test functions): none ported.
+//! graphify v0.9.107 `test_multilang.py` (98 test functions): the two Go embedding cases are in `references.rs` (`test_go_embedding`), the rest are not ported.
 //!
 //! Not ported, every case, for this reason: it is upstream's multi-language extraction test file; each case needs a trace through graphify-go's extractors and through `resolve.go`, which is not done in this PR.
 //!
@@ -19,8 +19,6 @@
 //! - `test_go_import_edges_have_import_context`
 //! - `test_go_call_edges_have_call_context`
 //! - `test_go_no_dangling_edges`
-//! - `test_go_embeds_struct_field`
-//! - `test_go_interface_embedding_emits_embeds`
 //! - `test_go_struct_named_field_emits_field_context`
 //! - `test_go_method_parameter_return_contexts`
 //! - `test_go_method_declaration_emits_refs_only_when_name_present`

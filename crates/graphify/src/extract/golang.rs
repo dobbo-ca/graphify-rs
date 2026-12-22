@@ -259,8 +259,8 @@ impl Builder {
                         if f.kind() != "field_declaration" {
                             return f.kind() == "field_declaration_list";
                         }
-                        // An unnamed field embeds its type (graphify-go-vi5.11) and
-                        // references only that type's arguments.
+                        // An unnamed field embeds its type (D-237) and references that
+                        // type's arguments.
                         if f.child_by_field_name("name").is_some() {
                             let ft = go_field_type(f.child_by_field_name("type"), src, pkgs);
                             if !ft.is_empty() && !skip.contains(ft.as_str()) {
@@ -283,6 +283,8 @@ impl Builder {
                                 pkgs,
                             );
                         } else {
+                            let ft = f.child_by_field_name("type");
+                            self.go_embed(&id, ft, &skip, src, line(f), pkgs);
                             self.go_type_args(&id, f, &skip, src, pkgs);
                         }
                         false
@@ -300,6 +302,7 @@ impl Builder {
                         {
                             self.go_refs(&id, Some(e), &skip, src, line(e), pkgs);
                         } else {
+                            self.go_embed(&id, e.named_child(0), &skip, src, line(e), pkgs);
                             self.go_type_args(&id, e, &skip, src, pkgs);
                         }
                     }
@@ -576,6 +579,31 @@ impl Builder {
             ..Def::default()
         });
         self.go_signature(&mid, m, skip, src, pkgs);
+    }
+
+    /// D-237: an `embeds` edge from id to the embedded type t, without its type arguments.
+    fn go_embed(
+        &mut self,
+        id: &str,
+        t: Option<Node<'_>>,
+        skip: &HashSet<String>,
+        src: &[u8],
+        loc: Loc,
+        pkgs: &HashMap<String, String>,
+    ) {
+        let t = t.map(|t| match t.kind() {
+            "generic_type" => t.child_by_field_name("type").unwrap_or(t),
+            _ => t,
+        });
+        // `*T`, `[]T` and other literals are type sets: their names stay `references`.
+        let named = t.is_some_and(|t| matches!(t.kind(), "type_identifier" | "qualified_type"));
+        let before = self.res.type_refs.len();
+        self.go_refs(id, t, skip, src, loc, pkgs);
+        if named {
+            for r in &mut self.res.type_refs[before..] {
+                r.relation = "embeds".to_string();
+            }
+        }
     }
 
     /// Go `goTypeArgs` records the types in the type arguments under n.

@@ -727,7 +727,8 @@ pub fn resolve_parts(
                 }
                 continue;
             }
-            let is_ref = t.relation == "references";
+            // D-237: a Go embedded type is a type position too.
+            let is_ref = matches!(t.relation.as_str(), "references" | "embeds");
             let name = t.name.clone();
             let ext = to_lower(path::ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
