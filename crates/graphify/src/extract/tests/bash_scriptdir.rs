@@ -88,15 +88,16 @@ fn test_source_via_directory_variable_and_inline_idiom() {
 fn test_unknown_or_reassigned_variable_binds_nothing() {
     let root = TempDir::new();
     root.write("lib/x.sh", b"x() { :; }\n");
+    // D-238: such a path binds only a file beside the script, and `lib/x.sh` is not beside it.
     root.write(
-        "tool.sh",
+        "bin/tool.sh",
         b"D=\"$(dirname \"$0\")\"\nD=\"$OTHER\"\nsource \"$D/lib/x.sh\"\nsource \"$NOPE/lib/x.sh\"\n",
     );
-    let ext = resolve_files(&root, &["tool.sh", "lib/x.sh"]);
+    let ext = resolve_files(&root, &["bin/tool.sh", "lib/x.sh"]);
     assert!(!has(
         &ext.edges,
         "imports_from",
-        &make_id(&["tool.sh"]),
+        &make_id(&["bin/tool.sh"]),
         &make_id(&["lib/x.sh"])
     ));
 }
@@ -191,4 +192,57 @@ fn test_zero_hop_source_binds_sibling_not_root_file() {
             "{f}"
         );
     }
+}
+
+/// D-238 (#335): a bare name is the file beside the script before the root-relative one, and a
+/// `$VAR` path is the file beside the script or nothing.
+#[test]
+fn test_source_binds_the_file_beside_the_script_d238() {
+    let root = TempDir::new();
+    for f in ["util.sh", "bin/util.sh", "bin/lib/x.sh", "shared/y.sh"] {
+        root.write(f, b"f() { :; }\n");
+    }
+    root.write(
+        "bin/run.sh",
+        concat!(
+            "source util.sh\n",
+            "source \"$D/lib/x.sh\"\n",
+            "source shared/y.sh\n",
+            ". \"$NVM_DIR/nvm.sh\"\n",
+            "source \"${D}/../util.sh\"\n",
+            "source \"$1\"\n",
+        )
+        .as_bytes(),
+    );
+    // A shebang script with no extension follows the same rule.
+    root.write("bin/go", b"#!/bin/bash\n. util.sh\n");
+    let fs = [
+        "bin/run.sh",
+        "bin/go",
+        "util.sh",
+        "bin/util.sh",
+        "bin/lib/x.sh",
+        "shared/y.sh",
+    ];
+    let ext = resolve_files(&root, &fs);
+    let imported = |from: &str| -> Vec<String> {
+        let from = make_id(&[from]);
+        let mut to: Vec<String> = ext
+            .edges
+            .iter()
+            .filter(|e| e.source == from && e.relation.as_str().starts_with("imports"))
+            .map(|e| e.target.clone())
+            .collect();
+        to.sort();
+        to
+    };
+    let mut want = ["bin/util.sh", "bin/lib/x.sh", "shared/y.sh"].map(|f| make_id(&[f]));
+    want.sort();
+    assert_eq!(imported("bin/run.sh"), want);
+    assert_eq!(imported("bin/go"), [make_id(&["bin/util.sh"])]);
+    assert!(
+        !ext.nodes.iter().any(|n| n.label.contains('$')),
+        "{:?}",
+        ext.nodes
+    );
 }

@@ -5217,6 +5217,16 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
+        // D-238: a shell `source` of a bare name (`up` is the name) or of a `$VAR` path (`up` is
+        // empty) names the file beside the script, when there is one.
+        ".sh" | ".bash" | ""
+            if im
+                .up
+                .first()
+                .is_some_and(|u| *u == im.spec || im.spec.contains('$')) =>
+        {
+            add(&mut out, resolve_beside_script(from, &im.spec, corpus));
+        }
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
@@ -5290,6 +5300,34 @@ fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
     match hits[..] {
         [f] => f.clone(),
         _ => String::new(),
+    }
+}
+
+/// D-238, upstream `bash.py:714-790`: the corpus file at `spec`, leading `$VAR` / `${VAR}`
+/// expansions dropped, under the script's directory; "" when the rest still expands or, after an
+/// expansion, climbs with `..`.
+fn resolve_beside_script(from: &str, spec: &str, corpus: &Corpus) -> String {
+    let mut tail = spec;
+    while let Some(r) = tail.strip_prefix('$') {
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let after = match r.strip_prefix('{') {
+            Some(braced) => braced.split_once('}').map(|x| x.1),
+            None if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => {
+                Some(r.trim_start_matches(name))
+            }
+            None => None,
+        };
+        let Some(after) = after else { break };
+        tail = after.trim_start_matches('/');
+    }
+    if tail.contains('$') || (tail != spec && tail.split('/').any(|s| s == "..")) {
+        return String::new();
+    }
+    let t = path::join(&[&path::dir(from), tail]);
+    if corpus.contains(&t) {
+        t
+    } else {
+        String::new()
     }
 }
 
