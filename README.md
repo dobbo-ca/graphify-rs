@@ -12,6 +12,14 @@ brew install dobbo-ca/taps/graphify-rs
 
 This conflicts with `graphify-go`: both install a `graphify` binary. Or download `graphify-rs-<version>-<os>-<arch>.tar.gz` (os `darwin` or `linux`, arch `arm64` or `amd64`) from the [releases](https://github.com/dobbo-ca/graphify-rs/releases), check it against the `.sha256` file, and put `graphify` on your PATH. A release is a pushed `vX.Y.Z` tag (`.github/workflows/release.yml`).
 
+## Claude Code search hook
+
+`graphify hook-guard search` points an agent's code search (Grep, or `grep`/`rg`/`find` in Bash) at the graph. It only reads, never blocks, and speaks at most 5 times per agent (`GRAPHIFY_HOOK_NUDGE_CAP`). To use it, add this entry to `hooks.PreToolUse` in your `.claude/settings.json`; add `graphify-out/cache/` to `.gitignore` if you commit `graphify-out`.
+
+```json
+{"matcher":"Bash|Grep","hooks":[{"type":"command","command":"graphify hook-guard search","timeout":10}]}
+```
+
 ## Crates
 
 | Crate | Contents |
