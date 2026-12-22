@@ -164,3 +164,143 @@ fn field_steps_aside_more_than_once() {
     let r = file_from_bytes("src/a.ts", b"class A { x() {} x = 2; x_field() {} }\n");
     assert!(r.nodes.iter().any(|n| n.label == "A.x"), "{:?}", r.nodes);
 }
+
+// #320 (D-239): the JavaScript grammar's `field_definition`, its name in `property`.
+#[test]
+fn js_class_fields_are_nodes() {
+    let src = "class A { workers = 4; #private = 1; static s = 2; 'q-key' = 1; [k] = 1; 42 = 2; h = () => {}; run() {} }\n";
+    let want: Vec<(String, String)> = ["workers", "#private", "s", "q-key"]
+        .map(|f| ("A".into(), format!("A.{f}")))
+        .into();
+    for f in ["src/a.js", "src/a.jsx", "src/a.mjs", "src/a.cjs"] {
+        assert_eq!(labels(f, src), want, "{f}");
+    }
+    let vue = format!("<script>\n{src}</script>\n");
+    assert_eq!(labels("src/a.vue", &vue), want);
+}
+
+// #320: in plain JS the constructor's `this.x = v` is a field too; a method, accessor or
+// function name is not, and neither is a `this` of another function.
+#[test]
+fn js_constructor_assignments_are_fields() {
+    crate::extract::kinds::register_kinds();
+    let src = "class A {
+  constructor(v) {
+    this.x = v;
+    this.decl = v;
+    this._n = 0;
+    if (v) { this.y = 1; }
+    v.on(() => { this.arrow = 1; });
+    this.cb = () => {};
+    this.run = this.run.bind(this);
+    this.late = null;
+    this.h = null;
+    function f() { this.own = 1; }
+    other.no = 1;
+  }
+  decl = 0;
+  h = () => {};
+  get n() { return this._n; }
+  run() { this.elsewhere = 1; }
+  start() { this.late = () => {}; }
+}
+function Old(v) { this.q = v; }
+";
+    let want: Vec<(String, String)> = ["decl", "x", "_n", "y", "arrow"]
+        .map(|f| ("A".into(), format!("A.{f}")))
+        .into();
+    assert_eq!(labels("src/a.js", src), want);
+    // A declared field stays on its declaration's line.
+    let r = file_from_bytes("src/a.js", src.as_bytes());
+    let line = |l: &str| {
+        let n = r.nodes.iter().find(|n| n.label == l).unwrap();
+        n.source_location.to_string()
+    };
+    assert_eq!(line("A.decl"), "L15");
+    assert_eq!(line("A.x"), "L3");
+}
+
+// #320: TypeScript declares its fields, so an assignment alone makes none.
+#[test]
+fn ts_constructor_assignment_is_no_field() {
+    let src = "class B extends A { constructor(v) { super(); this.x = v; } }\n";
+    for f in ["src/b.ts", "src/b.tsx"] {
+        assert!(labels(f, src).is_empty(), "{f}");
+    }
+}
+
+// #320: the JavaScript grammar reads no Flow. Where it loses its place, a field's `property` can
+// be a type or a statement keyword: no node. A name it still reads stays one.
+#[test]
+fn js_misparsed_field_is_no_node() {
+    for src in [
+        "class V { a: number = 1; b: string; static s: ?T; }\n",
+        "class V { static major: number = 1000; }\n",
+        "class V {\n  __log: LogFunction;\n  #free: number;\n  m: Map<string,\n    Pojo>;\n  u:\n    | 'x'\n    | 'y';\n}\n",
+        "class V {\n  f() {}\n  return null;\n}\n",
+        "class V {\n  f() {}\n  return proxy;\n}\n",
+        "class V {\n  f() {}\n  return;\n}\n",
+        "class V {\n  f() {}\n  const x = 1;\n  let y;\n}\n",
+        "class V {\n  f() {}\n  const view = a ? b : c;\n  this._records.set(id, view);\n}\n",
+    ] {
+        assert!(labels("src/a.js", src).is_empty(), "{src}");
+    }
+    let src = "class V {\n  ok = 1\n  _r: ?() => void = null;\n  q = 2 // why:\n  r = 3;\n}\n";
+    let want: Vec<(String, String)> = ["ok", "_r", "q", "r"]
+        .map(|f| ("V".into(), format!("V.{f}")))
+        .into();
+    assert_eq!(labels("src/a.js", src), want);
+}
+
+// #320: a quoted method name is the same name as `this.x`.
+#[test]
+fn js_quoted_method_name_is_no_field() {
+    let src = "class A { 'quoted'() {} 'qf' = () => {}; constructor() { this.quoted = 1; this.qf = 1; } }\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+// #320: a missing `;` shows a split line only where the next member is on the same row.
+#[test]
+fn js_missing_semicolon_across_rows_keeps_the_field() {
+    for member in ["[Symbol.iterator] () {}", "*gen () {}", "[k] = null"] {
+        let src = format!("class A {{\n  a = 1\n  b\n  {member}\n}}\n");
+        let want: Vec<(String, String)> = ["a", "b"].map(|f| ("A".into(), format!("A.{f}"))).into();
+        assert_eq!(labels("src/a.js", &src), want, "{member}");
+    }
+}
+
+// #320: after a parse error in the heritage, the braces of a later statement can be read as the
+// class body (cut down from nuclide's ProcessTreeNode.js).
+#[test]
+fn js_body_after_a_heritage_error_has_no_fields() {
+    let src = "class P extends R<Props, State> {\n  _f: ?AtomInput;\n  }\n    const {service} = this.props;\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+// #320: once a statement has spilled into the class body, a later `field_definition` can be an
+// assignment to a local.
+#[test]
+fn js_field_after_a_spilled_statement_is_no_node() {
+    for spill in [
+        "const x = 1;",
+        "let x;",
+        "return x;",
+        "if (x) {}",
+        "for (;;) {}",
+    ] {
+        let src = format!("class V {{\n  a = 1;\n  f() {{}}\n  {spill}\n  d = b - c;\n}}\n");
+        let want: Vec<(String, String)> = vec![("V".into(), "V.a".into())];
+        assert_eq!(labels("src/a.js", &src), want, "{spill}");
+    }
+}
+
+// #320: the real body read into the heritage, so a later block is taken for the body (parcel's
+// NodeResolver.js).
+#[test]
+fn js_body_swallowed_by_the_heritage_has_no_fields() {
+    let src = "class N extends R<T> {\n  resolve(id) {\n    if (id) {\n      id = f(id);\n    }\n  }\n}\n";
+    let d = labels("src/a.js", src);
+    assert!(d.is_empty(), "{d:?}");
+}
