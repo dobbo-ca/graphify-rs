@@ -17,7 +17,7 @@ use super::golang::field_text;
 use super::lua::first_named;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Relation};
-use gostd::strings::to_lower;
+use gostd::strings::{to_lower, trim_space};
 
 /// Go `rubyMethodKinds` (`ruby.go:168`): the mask of `method`.
 static RUBY_METHOD_KINDS: OnceLock<u32> = OnceLock::new();
@@ -469,7 +469,7 @@ pub(crate) struct RbConsts {
 /// Upstream `_segment_path`: the lower-case `::` segments of a name.
 fn rb_segments(s: &str) -> Vec<String> {
     s.split("::")
-        .map(str::trim)
+        .map(trim_space)
         .filter(|x| !x.is_empty())
         .map(to_lower)
         .collect()
