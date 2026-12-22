@@ -11,23 +11,23 @@ edges per relation (only in upstream / only in rs):
   re_exports: 8 / 0
   references: 42 / 111
   uses: 18 / 0
-== ggo-testdata: upstream 132 nodes 138 edges, rs 151 nodes 156 edges
-nodes only in upstream: 1, only in rs: 20
+== ggo-testdata: upstream 132 nodes 138 edges, rs 153 nodes 159 edges
+nodes only in upstream: 1, only in rs: 22
 labels differ: 15
 edges per relation (only in upstream / only in rs):
   calls: 10 / 3
-  contains: 0 / 15
+  contains: 0 / 18
   defines: 2 / 2
   depends_on: 0 / 1
   imports: 1 / 4
   references: 0 / 6
-== ggo: upstream 2657 nodes 9642 edges, rs 3643 nodes 10721 edges
-nodes only in upstream: 1, only in rs: 987
+== ggo: upstream 2657 nodes 9642 edges, rs 3645 nodes 10724 edges
+nodes only in upstream: 1, only in rs: 989
 labels differ: 361
 edges per relation (only in upstream / only in rs):
   calls: 24 / 235
   case_of: 0 / 21
-  contains: 0 / 288
+  contains: 0 / 291
   defines: 2 / 519
   depends_on: 0 / 31
   imports: 1 / 4
@@ -35,13 +35,13 @@ edges per relation (only in upstream / only in rs):
   invokes: 2 / 3
   method: 2 / 0
   references: 85 / 95
-== gositter: upstream 5858 nodes 11100 edges, rs 16007 nodes 21644 edges
-nodes only in upstream: 68, only in rs: 10217
+== gositter: upstream 5858 nodes 11100 edges, rs 16008 nodes 21715 edges
+nodes only in upstream: 68, only in rs: 10218
 labels differ: 893
 edges per relation (only in upstream / only in rs):
   calls: 136 / 233
   case_of: 7 / 6
-  contains: 24 / 9567
+  contains: 24 / 9638
   defines: 12 / 520
   depends_on: 0 / 64
   imports: 35 / 67
