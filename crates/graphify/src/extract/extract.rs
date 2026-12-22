@@ -258,8 +258,8 @@ gostd::json_fields!(decode ModRef, "extract.ModRef", {
     plain => "Plain" omitempty,
 });
 
-/// Go `labelInputs` (`nulllabel.go:25`). Its fields are unexported in Go, so its JSON is `{}`
-/// and decoding keeps nothing (graphify-rs-ihc.31 fills the fields).
+/// Go `labelInputs` (`nulllabel.go:25`). Its fields are unexported in Go, so Go caches `{}`; they
+/// are written here so that `update` composes what `build` does (#542).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LabelInputs {
     pub(crate) scalars: BTreeMap<String, SegVal>,
@@ -274,37 +274,51 @@ pub struct LabelInputs {
     pub(crate) context_ref: String,
 }
 
-/// Go `segVal` (`nulllabel.go:19`). JSON `{}` as [`LabelInputs`].
+/// Go `segVal` (`nulllabel.go:19`), cached as [`LabelInputs`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SegVal {
     pub(crate) val: String,
     pub(crate) state: SegState,
 }
 
-/// A Go struct with no exported field: `{}` out, any value skipped in.
-macro_rules! empty_go_struct {
-    ($($t:ty => $go:literal),*) => {$(
-        impl Marshal for $t {
-            fn marshal_json(&self, e: &mut EncodeState) -> std::result::Result<(), JsonError> {
-                e.write_raw(b"{}");
-                Ok(())
-            }
-        }
+gostd::json_fields!(decode LabelInputs, "extract.labelInputs", {
+    scalars => "scalars",
+    attrs => "attrs",
+    attr_state => "attrState",
+    delimiter => "delimiter",
+    label_order => "labelOrder",
+    value_case => "valueCase",
+    has_context => "hasContext",
+    unresolved => "unresolved",
+    var_refs => "varRefs",
+    context_ref => "contextRef",
+});
 
-        impl Unmarshal for $t {
-            const GO_TYPE: &'static str = $go;
+gostd::json_fields!(decode SegVal, "extract.segVal", {
+    val => "val",
+    state => "state",
+});
 
-            fn unmarshal_json(
-                &mut self,
-                d: &mut DecodeState<'_>,
-            ) -> std::result::Result<(), JsonError> {
-                d.read_struct(&[], |_, _| Ok(()))
-            }
-        }
-    )*};
+impl Marshal for SegState {
+    fn marshal_json(&self, e: &mut EncodeState) -> std::result::Result<(), JsonError> {
+        (*self as i64).marshal_json(e)
+    }
 }
 
-empty_go_struct!(LabelInputs => "extract.labelInputs", SegVal => "extract.segVal");
+impl Unmarshal for SegState {
+    const GO_TYPE: &'static str = "extract.segState";
+
+    fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> std::result::Result<(), JsonError> {
+        let mut n = *self as i64;
+        n.unmarshal_json(d)?;
+        *self = match n {
+            1 => Self::Known,
+            2 => Self::Empty,
+            _ => Self::Unknown,
+        };
+        Ok(())
+    }
+}
 
 /// Go `extract.NullLabelRef`.
 #[derive(Clone, Debug, Default, PartialEq)]
