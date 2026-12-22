@@ -147,6 +147,8 @@ pub(super) struct JsonLink {
     pub(super) target: String,
     pub(super) relation: String,
     pub(super) confidence: String,
+    /// D-228: a type-only import (Go keeps it in memory only).
+    pub(super) type_only: bool,
     pub(super) deferred: bool,
     pub(super) source_file: String,
     pub(super) source_location: Loc,
@@ -159,6 +161,7 @@ gostd::json_fields!(decode JsonLink, "export.jsonLink", {
     target => "target",
     relation => "relation",
     confidence => "confidence",
+    type_only => "type_only" omitempty,
     deferred => "deferred" omitempty,
     source_file => "source_file" omitempty,
     source_location => "source_location" omitempty,
@@ -473,6 +476,9 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
     append_json_string(b, &l.relation);
     b.extend_from_slice(b",\n      \"confidence\": ");
     append_json_string(b, &l.confidence);
+    if l.type_only {
+        b.extend_from_slice(b",\n      \"type_only\": true");
+    }
     if l.deferred {
         b.extend_from_slice(b",\n      \"deferred\": true");
     }
@@ -528,6 +534,7 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         target: e.target.clone(),
         relation: e.relation.as_str().to_string(),
         confidence: e.confidence.as_str().to_string(),
+        type_only: e.type_only(),
         deferred: e.deferred(),
         source_file: e.source_file.as_str().to_string(),
         source_location: e.loc(),
