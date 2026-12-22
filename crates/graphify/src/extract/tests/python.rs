@@ -362,6 +362,6 @@ fn test_python_defs_under_module_level_blocks() {
         .filter(|(s, r, _)| s == "a.py" && r == "contains")
         .map(|(_, _, t)| t.as_str())
         .collect();
-    got.sort_unstable();
+    got.sort();
     assert_eq!(got, ["C", "f()", "g()", "h()"], "{edges:?}");
 }

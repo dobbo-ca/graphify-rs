@@ -403,6 +403,6 @@ fn generic_method_keeps_the_rest_of_the_file() {
         .filter(|(s, r, _)| s == "a.go" && r == "contains")
         .map(|(_, _, t)| t.as_str())
         .collect();
-    got.sort_unstable();
+    got.sort();
     assert_eq!(got, ["After", "Later()", "S"], "{edges:?}");
 }
