@@ -191,7 +191,6 @@ impl Result {
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
             (r#","JsWorkspaces":"#, &self.js_workspaces),
-            (r#","JsParamCalls":"#, &self.js_param_calls),
             (r#","RustOnly":"#, &self.rust_only),
         ] {
             if !v.is_empty() {

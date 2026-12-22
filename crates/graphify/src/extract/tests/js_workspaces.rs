@@ -6,7 +6,7 @@ use crate::detect::collect_manifests;
 use crate::extract::{file_from_bytes, introspect_manifests, resolve};
 use crate::testutil::TempDir;
 
-/// The `imports`, `imports_from` and `calls` edges of the corpus `files`, as `file:label relation
+/// The `imports`, `imports_from`, `calls`, `references` and `inherits` edges of the corpus `files`, as `file:label relation
 /// file:label` (a sourceless target has an empty file).
 fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
     let dir = TempDir::new();
@@ -16,7 +16,9 @@ fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
     let manifests = collect_manifests(dir.path()).expect("manifests");
     let sources: Vec<&(&str, &str)> = files
         .iter()
-        .filter(|(f, _)| f.ends_with(".ts") || f.ends_with(".tsx"))
+        .filter(|(f, _)| {
+            [".ts", ".tsx", ".js"].iter().any(|e| f.ends_with(e)) && !f.ends_with(".json")
+        })
         .collect();
     let mut results: Vec<_> = sources
         .iter()
@@ -34,7 +36,12 @@ fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
     };
     ext.edges
         .iter()
-        .filter(|e| matches!(e.relation.as_str(), "imports" | "imports_from" | "calls"))
+        .filter(|e| {
+            matches!(
+                e.relation.as_str(),
+                "imports" | "imports_from" | "calls" | "references" | "inherits"
+            )
+        })
         .map(|e| {
             format!(
                 "{} {} {}",
@@ -241,57 +248,156 @@ fn a_specifier_a_tsconfig_path_matches_is_left_to_the_alias() {
     );
 }
 
+/// The `calls` edges of `got`, without their relation.
+fn calls(got: &BTreeSet<String>) -> Vec<String> {
+    got.iter()
+        .filter(|e| e.contains(" calls "))
+        .map(|e| e.replace(" calls ", " > "))
+        .collect()
+}
+
+const NAMES: &str = "export function helper(){}\nexport function expect(){}\n\
+    export function setResponseStatus(){}\nexport function useRouter(){}\n\
+    export function subscribe(){}\nexport class Event {}";
+
+// The storybook `expect`/`useRouter` and nuxt `setResponseStatus` shapes: two packages define
+// the names, so a workspace import of one of them must not pick its package for the others.
 #[test]
-fn a_name_from_outside_or_a_parameter_gets_no_imported_file_tie_break() {
+fn a_workspace_import_is_no_tie_break_for_other_names() {
     let got = edges(&[
         ("package.json", r#"{"workspaces":["packages/*"]}"#),
         ("packages/lib/package.json", r#"{"name":"@w/lib"}"#),
-        (
-            "packages/lib/index.ts",
-            "export function helper(){}\nexport function expect(){}\n\
-             export function Panel(){}\nexport class Client {}",
-        ),
-        (
-            "packages/oth/index.ts",
-            "export function expect(){}\nexport function Panel(){}\nexport class Client {}",
-        ),
+        ("packages/lib/index.ts", NAMES),
+        ("packages/oth/index.ts", NAMES),
         (
             "packages/app/main.ts",
             "import { helper } from '@w/lib';\nimport { expect } from 'vitest';\n\
-             import Client from 'http';\n\
-             export function t(){ expect(helper) }\n\
-             export function n(){ new Client() }",
-        ),
-        (
-            "packages/app/param.tsx",
-            "import { helper } from '@w/lib';\n\
-             export function plain(expect){ expect() }\n\
-             export function typed({ a: expect = 1 }: any){ [1].map(() => expect()) }\n\
-             export const arrow = expect => expect();\n\
-             export function jsx({ Panel }){ return <Panel/> }\n\
-             export function ctor(...[Client]){ new Client() }",
-        ),
-        // A name in a parameter's type or default binds nothing: the tie-break stands.
-        (
-            "packages/app/bare.ts",
-            "import { helper } from '@w/lib';\n\
-             export function bare(cb: (expect: string) => void, x = expect){ expect() }",
-        ),
-        // A member's specifier that names no file still comes from the corpus.
-        (
-            "packages/app/sub.ts",
-            "import { helper } from '../lib/index';\nimport { expect } from '@w/lib/internal';\n\
-             export function s(){ expect() }",
+             import { setResponseStatus } from 'h3';\n\
+             export function t(c){ helper(); expect(1); setResponseStatus(); new Event('x');\n\
+             const subscribe = c.subscribe; subscribe() }\n\
+             export function p(useRouter){ useRouter() }",
         ),
     ]);
-    let calls: Vec<&String> = got.iter().filter(|e| e.contains(" calls ")).collect();
     assert_eq!(
-        calls,
-        [
-            "packages/app/bare.ts:bare() calls packages/lib/index.ts:expect()",
-            "packages/app/sub.ts:s() calls packages/lib/index.ts:expect()",
-        ],
+        calls(&got),
+        ["packages/app/main.ts:t() > packages/lib/index.ts:helper()"],
         "{got:#?}"
+    );
+}
+
+// TryGhost/Ghost: the package exports a const, which has no `allSettled`; the call stays on
+// the class of the receiver's name.
+#[test]
+fn a_required_package_without_the_member_leaves_the_call_as_it_was() {
+    for load in [
+        "const DomainEvents = require('@w/ev');",
+        "import * as DomainEvents from '@w/ev';",
+        "import DomainEvents from '@w/ev';",
+    ] {
+        let main = format!("{load}\nasync function go(){{ await DomainEvents.allSettled(); }}");
+        assert_edges(
+            &[
+                ("package.json", r#"{"workspaces":["packages/*"]}"#),
+                ("packages/ev/package.json", r#"{"name":"@w/ev"}"#),
+                (
+                    "packages/ev/src/index.ts",
+                    "import { domainEvents as DomainEvents } from './ev';\n\
+                     export { DomainEvents, DomainEvents as default };",
+                ),
+                (
+                    "packages/ev/src/ev.ts",
+                    "class DomainEvents { static async allSettled(){} }\n\
+                     export const domainEvents: Api = DomainEvents;",
+                ),
+                ("app/main.js", &main),
+            ],
+            &["app/main.js:go() calls packages/ev/src/ev.ts:DomainEvents.allSettled()"],
+        );
+    }
+}
+
+#[test]
+fn a_name_the_import_takes_is_the_declaration_of_the_package() {
+    const LIB: &str = "export class Client { run(){} static make(){} }\n\
+        export class Base { hop(){} }\nexport interface Shape { area(): void }\n\
+        export function go(){}";
+    let got = edges(&[
+        ("package.json", r#"{"workspaces":["packages/*"]}"#),
+        ("packages/lib/package.json", r#"{"name":"@w/lib"}"#),
+        ("packages/lib/index.ts", LIB),
+        ("packages/oth/index.ts", LIB),
+        (
+            "packages/app/main.ts",
+            "import { Client, Base, Shape, go as start } from '@w/lib';\n\
+             import * as lib from '@w/lib';\n\
+             export class Sub extends Base { f(){ this.hop() } }\n\
+             export function typed(c: Client){ c.run() }\n\
+             export function made(){ new Client() }\n\
+             export function stat(){ Client.make() }\n\
+             export function shape(s: Shape){ s.area() }\n\
+             export function ns(){ lib.go() }\n\
+             export function renamed(){ start() }",
+        ),
+    ]);
+    let app = |from: &str, rel: &str, to: &str| {
+        format!("packages/app/main.ts:{from} {rel} packages/lib/index.ts:{to}")
+    };
+    for want in [
+        app("Sub", "inherits", "Base"),
+        app("Sub.f()", "calls", "Base.hop()"),
+        app("typed()", "calls", "Client.run()"),
+        app("made()", "calls", "Client"),
+        app("stat()", "calls", "Client.make()"),
+        app("shape()", "calls", "Shape.area()"),
+        app("ns()", "calls", "go()"),
+        app("renamed()", "calls", "go()"),
+    ] {
+        assert!(got.contains(&want), "missing {want:?}; got {got:#?}");
+    }
+    assert!(!got.iter().any(|e| e.contains("packages/oth")), "{got:#?}");
+}
+
+#[test]
+fn a_type_of_a_package_without_the_member_leaves_the_call_as_it_was() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/types/package.json", r#"{"name":"@w/types"}"#),
+            (
+                "packages/types/index.ts",
+                "export interface Api { other(): void }",
+            ),
+            ("app/impl.ts", "export class Api { static add(){} }"),
+            (
+                "app/use.ts",
+                "import { Api } from '@w/types';\nexport function f(){ Api.add() }",
+            ),
+        ],
+        &["app/use.ts:f() calls app/impl.ts:Api.add()"],
+    );
+}
+
+#[test]
+fn a_named_re_export_of_a_package_wins_over_an_earlier_star() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/core/package.json", r#"{"name":"@q/core"}"#),
+            ("packages/core/index.ts", "export class Client {}"),
+            (
+                "packages/solid/index.ts",
+                "export * from './client';\nexport { Client } from '@q/core';",
+            ),
+            ("packages/solid/client.ts", "export class Client {}"),
+            (
+                "packages/solid/use.ts",
+                "import { Client } from './index';\nexport function t(){ new Client(); }",
+            ),
+        ],
+        &[
+            "packages/solid/use.ts:use.ts imports packages/core/index.ts:Client",
+            "packages/solid/use.ts:t() calls packages/core/index.ts:Client",
+        ],
     );
 }
 
@@ -317,35 +423,4 @@ fn a_named_re_export_from_outside_hides_the_star() {
             "{barrel}: {got:#?}"
         );
     }
-}
-
-#[test]
-fn an_alias_or_subpath_import_is_not_from_outside() {
-    // No workspace: the `paths` patterns are read all the same.
-    assert_edges(
-        &[
-            (
-                "tsconfig.json",
-                r##"{"compilerOptions":{"paths":{"@app/*":["./lib/*"],"*":["./x/*"]}}}"##,
-            ),
-            (
-                "lib/index.ts",
-                "export function helper(){}\nexport function a(){}\nexport function b(){}",
-            ),
-            (
-                "oth/index.ts",
-                "export function a(){}\nexport function b(){}",
-            ),
-            (
-                "app/main.ts",
-                "import { helper } from '../lib/index';\n\
-                 import { a } from '@app/index';\nimport { b } from '#lib';\n\
-                 export function t(){ a(); b() }",
-            ),
-        ],
-        &[
-            "app/main.ts:t() calls lib/index.ts:a()",
-            "app/main.ts:t() calls lib/index.ts:b()",
-        ],
-    );
 }
