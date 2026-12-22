@@ -106,6 +106,7 @@ where
 /// `os.ReadDir` (os/dir.go:114): the entries sorted by name bytes, and the error, if any. On an
 /// error the entries read before it are returned.
 fn read_dir(path: &Path) -> (Vec<DirEntry>, Option<io::Error>) {
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     let rd = match fs::read_dir(path) {
         Ok(rd) => rd,
         Err(e) => return (Vec::new(), Some(e)),

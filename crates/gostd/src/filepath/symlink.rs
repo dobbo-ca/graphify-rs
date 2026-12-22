@@ -66,7 +66,7 @@ pub fn eval_symlinks(p: &Path) -> io::Result<PathBuf> {
         dest.extend_from_slice(&path[start..end]);
 
         // symlink.go:83 resolve symlink.
-        let fi = fs::symlink_metadata(Path::new(OsStr::from_bytes(&dest)))?;
+        let fi = fs::symlink_metadata(Path::new(OsStr::from_bytes(&dest)))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
         if !fi.file_type().is_symlink() {
             if !fi.is_dir() && end < path.len() {
                 return Err(io::Error::from_raw_os_error(ENOTDIR));
@@ -81,7 +81,7 @@ pub fn eval_symlinks(p: &Path) -> io::Result<PathBuf> {
             // symlink.go:100
             return Err(io::Error::other("EvalSymlinks: too many links"));
         }
-        let link = fs::read_link(Path::new(OsStr::from_bytes(&dest)))?
+        let link = fs::read_link(Path::new(OsStr::from_bytes(&dest)))? // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
             .into_os_string()
             .into_vec();
         let mut next = link.clone();

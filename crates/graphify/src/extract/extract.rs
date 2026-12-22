@@ -477,9 +477,10 @@ impl Result {
 /// Go `extract.File`: reads `root/rel` and extracts it. A read error is Go's `open <path>: ...`.
 pub fn file(root: &Path, rel: &str) -> io::Result<Result> {
     let path = root.join(rel);
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     let src = std::fs::read(&path).map_err(|e| {
         let shown = gostd::filepath::join(&[&*root.to_string_lossy(), rel]);
-        crate::goerr::path_error("open", Path::new(&shown), &e)
+        crate::goerr::path_error("open", Path::new(&shown), &e) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     })?;
     Ok(file_from_bytes(rel, &src))
 }

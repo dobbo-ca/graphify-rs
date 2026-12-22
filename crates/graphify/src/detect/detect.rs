@@ -1178,6 +1178,7 @@ fn walk_tree_in(root: &Path, workers: usize, env: &Env, f: &WalkFn<'_>) -> WalkR
 #[allow(clippy::disallowed_methods)]
 fn read_dir_unsorted(dir: &Path, limit: usize) -> io::Result<(Vec<DirEntry>, Option<io::Error>)> {
     let mut es = Vec::new();
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     for ent in fs::read_dir(dir)? {
         if es.len() == limit {
             break;
