@@ -646,7 +646,7 @@ fn test_csharp_nested_new_and_properties() {
     assert_eq!(out_of(&nodes, &edges, "Outer.Own()", "calls"), ["Slot"]);
     assert_eq!(out_of(&nodes, &edges, "Sub.Derived()", "calls"), ["Slot"]);
     assert!(out_of(&nodes, &edges, "App.Bare()", "calls").is_empty());
-    assert_eq!(out_of(&nodes, &edges, "Inner", "contains"), ["Size"]);
+    assert_eq!(out_of(&nodes, &edges, "Inner", "defines"), ["Size"]);
     assert_eq!(out_of(&nodes, &edges, "Size", "calls"), ["Inner.Run()"]);
 }
 

@@ -128,6 +128,10 @@ fn bash_items(b: &mut Builder, n: Node<'_>, src: &[u8], funcs: &HashSet<String>)
                 }
                 let id = b.id(&[&name]);
                 b.def(&id, &name, &format!("{name}()"), line(c));
+                // #340: upstream `bash.py:820` writes `defines`, not `def`'s `contains`.
+                if let Some(e) = b.res.edges.last_mut() {
+                    e.relation = rel("defines");
+                }
                 if let Some(body) = c.child_by_field_name("body") {
                     callers.push(id);
                     let idx = callers.len() - 1;

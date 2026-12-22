@@ -65,6 +65,13 @@ impl Builder {
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &name, line(n));
+        // #340: upstream `verilog.py:313` writes `defines` for a module; it has no node for an
+        // interface or program, so those keep `def`'s `contains`.
+        if n.kind() == "module_declaration"
+            && let Some(e) = self.res.edges.last_mut()
+        {
+            e.relation = rel("defines");
+        }
         self.verilog_module_subs(n, &id, &name, src);
         self.verilog_calls(Some(n), &id, src);
     }

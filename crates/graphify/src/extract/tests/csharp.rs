@@ -54,10 +54,26 @@ fn test_cs_property_is_not_a_method() {
     let r = extract_csharp("c.cs", src).expect("parse budget");
     let ext = resolve(&[r], &["c.cs".to_string()], 1);
     assert!(has_edge(&ext, "C", "method", "C.M()"));
-    assert!(has_edge(&ext, "C", "contains", "P"));
-    assert!(has_edge(&ext, "C", "contains", "this[]"));
+    assert!(has_edge(&ext, "C", "defines", "P"));
+    assert!(has_edge(&ext, "C", "defines", "this[]"));
     assert!(!has_edge(&ext, "C", "method", "P"));
     assert!(!has_edge(&ext, "C", "method", "this[]"));
+}
+
+/// #340: the `defines` edge still makes the type the property's owner: its body binds a sibling
+/// over a namesake, and an interface property dispatches to the implementer's.
+#[test]
+fn test_cs_property_defines_keeps_owner() {
+    kinds::register_kinds();
+    let src = b"interface IShape { int R { get; } }\nclass C : IShape {\n  public int R => 1;\n  int P { get { this.Run(); return 1; } }\n  void Run() {}\n}\nclass D {\n  void Run() {}\n}\n";
+    let r = extract_csharp("c.cs", src).expect("parse budget");
+    let ext = resolve(&[r], &["c.cs".to_string()], 1);
+    assert!(has_edge(&ext, "P", "calls", "C.Run()"));
+    assert!(has_edge(&ext, "R", "dispatches_to", "R"));
+    // The extension is compared without case.
+    let up = "class E {\n  int Q { get { this.Go(); return 1; } }\n  void Go() {}\n}\nclass F {\n  void Go() {}\n}\n";
+    let ext = run(&[("A.CS", up), ("low.cs", "class L {}\n")]);
+    assert!(has_edge(&ext, "Q", "calls", "E.Go()"));
 }
 
 #[test]
