@@ -338,6 +338,111 @@ fn test_java_anonymous_class_without_node() {
     );
 }
 
+// Only the members of an anonymous class take its calls: one in a field initialiser or an
+// initialiser block (a `{{ }}` map), its own or a member type's, stays the method's.
+#[test]
+fn test_java_anonymous_class_initialiser_calls() {
+    let src = "class A {\n\
+               \x20   void use() {\n\
+               \x20       new HashMap<String, String>() {{ put(\"a\", compute()); }};\n\
+               \x20       new Base() {\n\
+               \x20           int x = field();\n\
+               \x20           { block(); }\n\
+               \x20           void go() { other(); }\n\
+               \x20           class M { int y = memberField(); void mm() { inMember(); } }\n\
+               \x20       };\n\
+               \x20   }\n\
+               \x20   int compute() { return 0; }\n\
+               \x20   int field() { return 0; }\n\
+               \x20   void block() {}\n\
+               \x20   void other() {}\n\
+               \x20   int memberField() { return 0; }\n\
+               \x20   void inMember() {}\n\
+               }\n";
+    want_edges(
+        &srcs_of(&[("A.java", src)]),
+        &[
+            ("A.use()", "calls", "A.compute()"),
+            ("A.use()", "calls", "A.field()"),
+            ("A.use()", "calls", "A.block()"),
+            ("A.use()", "calls", "A.memberField()"),
+            ("Base.go()", "calls", "A.other()"),
+            ("M.mm()", "calls", "A.inMember()"),
+        ],
+        &[
+            ("A.use()", "calls", "A.other()"),
+            ("A.use()", "calls", "A.inMember()"),
+        ],
+    );
+}
+
+// A reference to a member type of the anonymous class is none to a namesake elsewhere.
+#[test]
+fn test_java_anonymous_class_member_type_reference() {
+    want_edges(
+        &srcs_of(&[
+            (
+                "A.java",
+                "class A { void use() { new Item() { class Helper {} void r(Helper h) {} }; } }\n",
+            ),
+            ("Helper.java", "class Helper {}\n"),
+        ]),
+        &[("Item", "method", "Item.r()")],
+        &[("Item.r()", "references", "Helper")],
+    );
+}
+
+// A base that is a member type has no def: its name is not looked up outside.
+#[test]
+fn test_java_anonymous_class_member_base() {
+    let (_, edges) = util::resolve_src(&[
+        (
+            "B.java",
+            "class B { static class Inner { void go() {} } void use() { new Inner() { void x() { go(); } }; } }\n",
+        ),
+        ("Inner.java", "class Inner { void go() {} }\n"),
+    ]);
+    assert!(
+        edges.contains(&[
+            "B.java:Inner.x()".into(),
+            "calls".into(),
+            "B.java:Inner.go()".into()
+        ]),
+        "{edges:?}"
+    );
+}
+
+// An anonymous Java class, and a member type of one, is no rival of a C or C++ type.
+#[test]
+fn test_java_anonymous_class_no_c_type() {
+    let (_, edges) = util::resolve_src(&[
+        ("Runnable.h", "class Runnable { public: void run(); };\n"),
+        ("Task.h", "class Task {};\n"),
+        (
+            "r.cpp",
+            "class Sub : public Runnable {};\n\
+             void start(Runnable *r, Task *t) {}\n",
+        ),
+        (
+            "J.java",
+            "class J { void a() { new Runnable() { class Task {} }; } }\n",
+        ),
+    ]);
+    let has = |s: &str, r: &str, t: &str| edges.contains(&[s.into(), r.into(), t.into()]);
+    assert!(
+        has("r.cpp:Sub", "inherits", "Runnable.h:Runnable"),
+        "{edges:?}"
+    );
+    assert!(
+        has("r.cpp:start()", "references", "Runnable.h:Runnable"),
+        "{edges:?}"
+    );
+    assert!(
+        has("r.cpp:start()", "references", "Task.h:Task"),
+        "{edges:?}"
+    );
+}
+
 // A bare call looks at the anonymous class, then its base, then the enclosing class; nothing
 // outside the body reaches its members by name, and its base stays a unique type.
 #[test]

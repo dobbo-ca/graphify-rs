@@ -948,6 +948,15 @@ pub fn resolve_parts(
                         .iter()
                         .flat_map(|r| r.rust_only.iter().map(String::as_str))
                         .collect();
+                    // D-242: a Java anonymous class, or a member type of one, is no type here.
+                    // A type's `contains` edge comes before those of its members.
+                    let mut java_anon = anon_ids(results);
+                    for e in results.iter().flat_map(|r| &r.edges) {
+                        if e.relation == Relation::CONTAINS && java_anon.contains(e.source.as_str())
+                        {
+                            java_anon.insert(&e.target);
+                        }
+                    }
                     let mut m: HashMap<String, Vec<&str>> = HashMap::new();
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
@@ -961,6 +970,7 @@ pub fn resolve_parts(
                             || cpp.is_folded_forward(&n.id)
                             || rust_only.contains(n.id.as_str())
                             || nested.contains(&n.id) && n.source_file.ends_with(".py")
+                            || java_anon.contains(n.id.as_str())
                         {
                             continue;
                         }
@@ -1342,12 +1352,7 @@ pub fn resolve_parts(
             }
         }
     }
-    let anon: HashSet<&str> = results
-        .iter()
-        .flat_map(|r| &r.type_refs)
-        .filter(|t| t.relation == JAVA_ANON_BASE)
-        .map(|t| t.from_id.as_str())
-        .collect();
+    let anon = anon_ids(results);
     let binder = Binder {
         anon: &anon,
         py_fixtures: &py_fixtures,
@@ -2444,6 +2449,16 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
         vec![format!("{base}.rs"), format!("{base}/mod.rs")]
     };
     cands.into_iter().filter(|f| corpus.contains(f)).collect()
+}
+
+/// D-242: the Java anonymous classes.
+fn anon_ids(results: &[Result]) -> HashSet<&str> {
+    results
+        .iter()
+        .flat_map(|r| &r.type_refs)
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str())
+        .collect()
 }
 
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).

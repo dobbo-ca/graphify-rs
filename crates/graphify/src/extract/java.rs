@@ -551,6 +551,31 @@ fn java_anon_classes(body: Option<Node<'_>>) -> Vec<Node<'_>> {
     out
 }
 
+/// The spans, in source order, of the methods and constructors that [`java_body`] reads under the
+/// anonymous class body `n`. Its other calls (field initialisers, initialiser blocks) have no
+/// member to take them and stay the enclosing method's, as upstream.
+fn java_member_spans(n: Node<'_>, out: &mut Vec<std::ops::Range<u32>>) {
+    for i in 0..n.child_count() {
+        let Some(c) = n.child(i) else { continue };
+        match c.kind() {
+            "method_declaration" | "constructor_declaration" => {
+                out.push(c.start_byte()..c.end_byte())
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+            | "class_body"
+            | "interface_body"
+            | "enum_body"
+            | "enum_body_declarations"
+            | "enum_constant" => java_member_spans(c, out),
+            _ => {}
+        }
+    }
+}
+
 /// #368 (D-242): a node for each anonymous class of the method `method_id`, as upstream 0.9.126:
 /// labelled with the type after `new`, contained by the method, no inherits or implements edge.
 /// Its defs are `nested`: no name alone reaches them.
@@ -587,9 +612,14 @@ fn java_anon(
             source_location: loc,
             ..Edge::default()
         });
-        b.type_ref(&id, &base_type_name(label), JAVA_ANON_BASE, loc);
+        // A member type in scope has no def: "-" binds no namesake of it, and marks the node.
+        let base = base_type_name(label);
+        let base = if skip.contains(&base) { "-" } else { &base };
+        b.type_ref(&id, base, JAVA_ANON_BASE, loc);
         let defs = b.res.defs.len();
-        java_body(b, rets, &id, label, n, body, skip, src);
+        let mut skip = skip.clone();
+        java_nested_types(n, src, &mut skip);
+        java_body(b, rets, &id, label, n, body, &skip, src);
         for d in &mut b.res.defs[defs..] {
             d.nested = true;
         }
@@ -724,8 +754,8 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `javaCalls`: walks a method body and records each invocation. Both direct calls (`f()`) and
-/// object/method calls (`x.f()`) are recorded by the invoked name. Calls in the bodies of `anon`
-/// belong to their methods (see [`java_anon`]).
+/// object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
+/// and of their member types belong to those (see [`java_member_spans`]).
 fn java_calls(
     b: &mut Builder,
     body: Option<Node<'_>>,
@@ -736,11 +766,10 @@ fn java_calls(
     let Some(body_node) = body else { return };
     let table = java_receiver_table(body_node, src);
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
-    let skip: Vec<_> = anon
-        .iter()
-        .filter_map(|n| child_by_kind(*n, "class_body"))
-        .map(|n| n.start_byte()..n.end_byte())
-        .collect();
+    let mut skip = Vec::new();
+    for body in anon.iter().filter_map(|n| child_by_kind(*n, "class_body")) {
+        java_member_spans(body, &mut skip);
+    }
     walk_kinds(body, mask, |c| {
         let i = skip.partition_point(|r| r.end <= c.start_byte());
         if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
@@ -1400,7 +1429,9 @@ pub(super) fn java_builtin() -> &'static HashSet<&'static str> {
 /// Go `javaNestedTypes`: adds the names of the types nested in `n` to `out`. They have no node,
 /// so a ref to one must not bind to a namesake elsewhere.
 fn java_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    if let Some(body) = n.child_by_field_name("body") {
+    // An anonymous class's body is a plain child.
+    let body = n.child_by_field_name("body");
+    if let Some(body) = body.or_else(|| child_by_kind(n, "class_body")) {
         for i in 0..body.named_child_count() {
             let Some(c) = body.named_child(i) else {
                 continue;
