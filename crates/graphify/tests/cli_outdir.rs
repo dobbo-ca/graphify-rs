@@ -487,7 +487,7 @@ fn test_update_second_worktree_needs_one_build() {
     base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
     common::git(&repo, &["init"]);
     common::git(&repo, &["add", "."]);
-    common::git(&repo, &["commit", "-m", "a"]);
+    common::git(&repo, &[&common::COMMIT[..], &["-m", "a"]].concat());
     common::git(&repo, &["worktree", "add", s(&wt)]);
     set_mtime(
         &wt.join("a.go"),
