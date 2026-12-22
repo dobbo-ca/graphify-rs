@@ -24,8 +24,8 @@ use super::extract::{
     DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef,
 };
 use super::java::{
-    Overloads, java_argc, java_later, java_overloads, java_pick, java_without_later,
-    resolve_java_chains,
+    JAVA_ANON_BASE, Overloads, java_argc, java_later, java_overloads, java_pick,
+    java_without_later, resolve_java_chains,
 };
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
@@ -287,15 +287,18 @@ pub fn resolve_parts(
         for r in results {
             for d in &r.defs {
                 let key = k2(&d.file, &d.name);
-                if d.nested && d.file.ends_with(".py") {
+                // D-242: nor does one reach the members of a Java anonymous class.
+                if d.nested && (d.file.ends_with(".py") || d.file.ends_with(".java")) {
                     id_file.insert(d.id.clone(), d.file.clone());
                     nested.insert(d.id.clone());
                     if d.is_abstract {
                         py_stubs.insert(d.id.clone());
                     }
-                    let v = inner.entry(d.name.clone()).or_default();
-                    if !contains(v, &d.id) {
-                        v.push(d.id.clone());
+                    if d.file.ends_with(".py") {
+                        let v = inner.entry(d.name.clone()).or_default();
+                        if !contains(v, &d.id) {
+                            v.push(d.id.clone());
+                        }
                     }
                     continue;
                 }
@@ -1093,6 +1096,10 @@ pub fn resolve_parts(
                         ..Node::default()
                     });
                 }
+            } else if t.relation == JAVA_ANON_BASE {
+                // D-242: an anonymous class's base is searched for its calls; no edge.
+                supers.entry(t.from_id.clone()).or_default().push(tgt);
+                continue;
             } else {
                 bound = true;
                 if t.relation == "inherits" {
@@ -1335,7 +1342,14 @@ pub fn resolve_parts(
             }
         }
     }
+    let anon: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| &r.type_refs)
+        .filter(|t| t.relation == JAVA_ANON_BASE)
+        .map(|t| t.from_id.as_str())
+        .collect();
     let binder = Binder {
+        anon: &anon,
         py_fixtures: &py_fixtures,
         py_props: &py_props,
         abs_go: &abs_go,
@@ -2434,6 +2448,8 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
 
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
+    /// D-242: the Java anonymous classes.
+    anon: &'a HashSet<&'a str>,
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
@@ -2484,7 +2500,60 @@ struct Binder<'a, 'j> {
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
 }
 
-impl Binder<'_, '_> {
+impl<'a> Binder<'a, '_> {
+    /// D-242: the class around the class `k`; for an anonymous one, the class of its method.
+    fn class_around(&self, k: &str) -> &'a str {
+        let owner: &'a HashMap<String, String> = self.owner;
+        let o = text(owner, k);
+        if self.anon.contains(k) {
+            text(owner, o)
+        } else {
+            o
+        }
+    }
+
+    /// D-242: `k`, or the class that declares the method around it when `k` is anonymous.
+    fn named_class<'k>(&self, mut k: &'k str) -> &'k str
+    where
+        'a: 'k,
+    {
+        while self.anon.contains(k) {
+            k = self.class_around(k);
+        }
+        k
+    }
+
+    /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
+    /// else of the class around its method, and so on outward. "" outside one, or when none of
+    /// them has it.
+    fn anon_call(&self, caller: &str, name: &str) -> String {
+        if self.anon.is_empty() {
+            return String::new();
+        }
+        let around = |k: &&str| Some(self.class_around(k)).filter(|o| !o.is_empty());
+        let first = Some(text(self.owner, caller)).filter(|o| !o.is_empty());
+        // Bounded so ids that own each other can't hang.
+        let chain: Vec<&str> = std::iter::successors(first, around).take(64).collect();
+        if !chain.iter().any(|k| self.anon.contains(k)) {
+            return String::new();
+        }
+        chain
+            .iter()
+            .map(|k| {
+                self_target(
+                    k,
+                    name,
+                    false,
+                    self.methods,
+                    self.supers,
+                    self.open_super,
+                    [self.nested, self.stubs],
+                )
+            })
+            .find(|t| !t.is_empty())
+            .unwrap_or_default()
+    }
+
     /// D-236: the class of the fixture `name` that `caller`, a test or fixture of `r`, is given,
     /// or "". The nearest wins: the caller's class and its bases, its module, then `conftest.py`
     /// from its directory up. A fixture is not its own parameter.
@@ -2952,9 +3021,16 @@ impl Binder<'_, '_> {
                 // no definition of the corpus.
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
+                let lexical = if c.recv.is_empty() {
+                    self.anon_call(&c.caller_id, &c.callee)
+                } else {
+                    String::new()
+                };
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
+                } else if !lexical.is_empty() {
+                    tgt = lexical;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -3175,8 +3251,11 @@ impl Binder<'_, '_> {
                     }
                     if c.recv.is_empty()
                         && matches!(path::ext(&r.file), ".java" | ".kt" | ".kts")
-                        && let Some(chain) =
-                            open_jvm_chain(text(owner, &c.caller_id), self.supers, self.open_super)
+                        && let Some(chain) = open_jvm_chain(
+                            self.named_class(text(owner, &c.caller_id)),
+                            self.supers,
+                            self.open_super,
+                        )
                     {
                         // graphify-rs-0gc.25 (D-106): a bare call in a class with a base outside
                         // the corpus may name a method of that base: it binds only to a free

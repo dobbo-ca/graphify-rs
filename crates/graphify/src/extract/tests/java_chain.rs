@@ -276,6 +276,133 @@ fn test_java_chain_in_anonymous_class_unlinked() {
     );
 }
 
+// #368 (D-242): an anonymous class is a node of the method, with its members; a call in its body
+// is that member's, not the method's. No inherits or implements edge, as upstream.
+#[test]
+fn test_java_anonymous_class_nodes() {
+    want_edges(
+        &srcs_of(&[(
+            "A.java",
+            "class A {\n\
+             \x20   void use() {\n\
+             \x20       new Runnable() {\n\
+             \x20           public void run() {\n\
+             \x20               help();\n\
+             \x20               new Comparator<String>() { public int compare() { run(); return 0; } };\n\
+             \x20               class Local {}\n\
+             \x20           }\n\
+             \x20       };\n\
+             \x20   }\n\
+             \x20   void help() {}\n\
+             }\n",
+        )]),
+        &[
+            ("A.use()", "contains", "Runnable"),
+            ("Runnable", "method", "Runnable.run()"),
+            ("Runnable.run()", "calls", "A.help()"),
+            ("Runnable.run()", "contains", "Comparator<String>"),
+            (
+                "Comparator<String>",
+                "method",
+                "Comparator<String>.compare()",
+            ),
+            ("Comparator<String>.compare()", "calls", "Runnable.run()"),
+        ],
+        &[
+            ("A.use()", "calls", "A.help()"),
+            ("A.use()", "calls", "Runnable.run()"),
+            ("Runnable", "implements", "Runnable"),
+            ("Runnable", "inherits", "Runnable"),
+        ],
+    );
+}
+
+// Upstream makes no node inside a lambda or a field initialiser; the lambda's calls stay the
+// method's.
+#[test]
+fn test_java_anonymous_class_without_node() {
+    let src = "class A {\n\
+               \x20   Object f = new Thread() { void g() {} };\n\
+               \x20   void use() { exec(() -> new Thread() { public void run() { help(); } }); }\n\
+               \x20   void help() {}\n\
+               \x20   void exec(Object o) {}\n\
+               }\n";
+    want_edges(
+        &srcs_of(&[("A.java", src)]),
+        &[("A.use()", "calls", "A.help()")],
+        &[
+            ("A.use()", "contains", "Thread"),
+            ("Thread", "method", "Thread.run()"),
+            ("Thread", "method", "Thread.g()"),
+        ],
+    );
+}
+
+// A bare call looks at the anonymous class, then its base, then the enclosing class; nothing
+// outside the body reaches its members by name, and its base stays a unique type.
+#[test]
+fn test_java_anonymous_class_bare_calls() {
+    want_edges(
+        &srcs_of(&[
+            (
+                "Base.java",
+                "class Base { void go() {} void shared() {} void twice() {} }\n",
+            ),
+            (
+                "A.java",
+                "class A {\n\
+                 \x20   void use() {\n\
+                 \x20       new Base() {\n\
+                 \x20           void own() { helper(); shared(); outer(); this.twice(); }\n\
+                 \x20           void sup() { super.go(); this.outer(); }\n\
+                 \x20           void helper() {}\n\
+                 \x20           void only() {}\n\
+                 \x20       };\n\
+                 \x20   }\n\
+                 \x20   void helper() {}\n\
+                 \x20   void shared() {}\n\
+                 \x20   void outer() {}\n\
+                 \x20   void other(Base b) { helper(); only(); b.go(); new Base().shared(); }\n\
+                 }\n",
+            ),
+        ]),
+        &[
+            ("Base.own()", "calls", "Base.helper()"),
+            ("Base.own()", "calls", "Base.shared()"),
+            ("Base.own()", "calls", "A.outer()"),
+            ("Base.own()", "calls", "Base.twice()"),
+            ("Base.sup()", "calls", "Base.go()"),
+            ("A.other()", "calls", "A.helper()"),
+            ("A.other()", "calls", "Base.go()"),
+            ("A.other()", "calls", "Base.shared()"),
+        ],
+        &[
+            ("Base.own()", "calls", "A.helper()"),
+            ("Base.own()", "calls", "A.shared()"),
+            ("Base.sup()", "calls", "A.outer()"),
+            ("A.other()", "calls", "Base.only()"),
+        ],
+    );
+}
+
+// An anonymous class hides no type: a typed receiver of its base still binds in another file.
+#[test]
+fn test_java_anonymous_class_leaves_base_bound() {
+    want_edges(
+        &srcs_of(&[
+            ("Base.java", "class Base { void go() {} }\n"),
+            ("A.java", "class A { void use(Base b) { b.go(); } }\n"),
+            ("T.java", "class T { Object x = new Base() { int n; }; }\n"),
+            (
+                "U.java",
+                "class U { void m() { new Base() { int n; }; } }\n",
+            ),
+        ]),
+        &[("A.use()", "calls", "Base.go()")],
+        &[],
+    );
+}
+
 // An unchanged file comes back from the cache as JSON.
 #[test]
 fn test_java_chain_through_cached_result() {
@@ -311,29 +438,44 @@ fn test_java_chain_through_cached_result() {
     panic!("missing Client.run --calls--> Builder.build after a cache round trip");
 }
 
-// Upstream's nested and anonymous Items make the name ambiguous. D-162: a nested type now has a
-// node, so the file that holds it binds its own `Item` (the label `Item.run()` is the nested
-// one's), while a file that does not hold it still finds the name ambiguous.
+// Upstream's nested Item makes the name ambiguous. D-162: a nested type now has a node, so the
+// file that holds it binds its own `Item` (the label `Item.run()` is the nested one's), while a
+// file that does not hold it still finds the name ambiguous.
 #[test]
 fn test_java_chain_nested_namesake_unlinked() {
-    for shadow in [
-        "class Outer { static class Item { void run() {} } }\n",
-        "class Anon { void a() { new Item() { void run() {} }; } }\n",
-    ] {
-        want_edges(
-            &srcs_of(&[
-                ("Item.java", "class Item { void run() {} }\n"),
-                ("Shadow.java", shadow),
-                ("Use.java", "class Use { void u() { new Item().run(); } }\n"),
-                (
-                    "Own.java",
-                    "class Own { static class Item { void run() {} } void u() { new Item().run(); } }\n",
-                ),
-            ]),
-            &[("Own.u()", "calls", "Item.run()")],
-            &[("Use.u()", "calls", "Item.run()")],
-        );
-    }
+    want_edges(
+        &srcs_of(&[
+            ("Item.java", "class Item { void run() {} }\n"),
+            (
+                "Shadow.java",
+                "class Outer { static class Item { void run() {} } }\n",
+            ),
+            ("Use.java", "class Use { void u() { new Item().run(); } }\n"),
+            (
+                "Own.java",
+                "class Own { static class Item { void run() {} } void u() { new Item().run(); } }\n",
+            ),
+        ]),
+        &[("Own.u()", "calls", "Item.run()")],
+        &[("Use.u()", "calls", "Item.run()")],
+    );
+}
+
+// #368: an anonymous `new Item() {...}` is no rival of the class Item.
+#[test]
+fn test_java_chain_anonymous_namesake_linked() {
+    want_edges(
+        &srcs_of(&[
+            ("Item.java", "class Item { void run() {} }\n"),
+            (
+                "Anon.java",
+                "class Anon { void a() { new Item() { void run() {} }; } }\n",
+            ),
+            ("Use.java", "class Use { void u() { new Item().run(); } }\n"),
+        ]),
+        &[("Use.u()", "calls", "Item.run()")],
+        &[],
+    );
 }
 
 // Upstream binds the nested Builder; D-162 gives it a node, so the chains bind to it (the labels
