@@ -468,6 +468,15 @@ impl CsIndex<'_> {
     /// several), then the parent namespaces, then a name unique in the corpus: "^" when that is a
     /// nested type, which has no node.
     // ponytail: no `using static`; aliases are seen only through types.
+    /// #493: a declared type read from `from`: a type nested in `from` comes before any other
+    /// of that name (C# name lookup), else as `resolve`.
+    fn resolve_type(&self, name: &str, from: &str) -> String {
+        match self.nested_id.get(&format!("{from}\0{name}")) {
+            Some(id) => id.clone(),
+            None => self.resolve(name, from, true),
+        }
+    }
+
     fn resolve(&self, name: &str, from: &str, unique: bool) -> String {
         let in_ns = |name: &str, ns: &str| text(&self.by_ns, &format!("{name}\0{ns}")).to_string();
         let ns = text(&self.ns, from);
@@ -586,9 +595,9 @@ impl CsIndex<'_> {
                 .strip_prefix("@^")
                 .map_or(u, |p| p.split_once('|').map_or("", |x| x.1));
             untyped = u.is_empty();
-            t = self.resolve(u, enc, true);
+            t = self.resolve_type(u, enc);
             if t.is_empty() {
-                t = self.resolve(typ, enc, true);
+                t = self.resolve_type(typ, enc);
             }
             if t.is_empty() || t == "^" {
                 // #493: a type nested in the caller's own type.
@@ -624,7 +633,7 @@ impl CsIndex<'_> {
                 // upstream.
                 t = self.path(p, enc).0;
             } else {
-                t = self.resolve(u, enc, true);
+                t = self.resolve_type(u, enc);
                 if t.is_empty() || t == "^" {
                     // #493: a type nested in the caller's own type.
                     t = self
@@ -637,7 +646,7 @@ impl CsIndex<'_> {
             if !t.is_empty() && t != "^" && chain {
                 let hit = self.lookup(&t, None, f, &self.fields, None);
                 let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-                t = self.resolve(typ, o, true);
+                t = self.resolve_type(typ, o);
             }
         }
         if t.is_empty() || t == "^" {
@@ -780,7 +789,7 @@ impl CsIndex<'_> {
             }
             let hit = self.lookup(&t, None, s, &self.fields, None);
             let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-            t = self.resolve(typ, o, true);
+            t = self.resolve_type(typ, o);
             if t.is_empty() || t == "^" {
                 return none;
             }
@@ -974,6 +983,33 @@ impl CsIndex<'_> {
         prefix: &str,
         enc: &str,
     ) -> (String, Confidence) {
+        // #493: a nested type: by its owner path, or bare from where C# sees it unqualified (the
+        // caller's type or a base of it; upstream also binds it from any other type).
+        let nested = if prefix.is_empty() {
+            let mut hits: Vec<&String> = std::iter::once(enc)
+                .chain(list(self.supers, enc).iter().map(String::as_str))
+                .filter_map(|t| self.nested_id.get(&format!("{t}\0{name}")))
+                .collect();
+            hits.dedup();
+            match hits[..] {
+                [one] => one.clone(),
+                _ => String::new(),
+            }
+        } else {
+            let t = self.path(&format!("{prefix}.{name}"), enc).0;
+            if self.nested_ids.contains(&t) {
+                t
+            } else {
+                String::new()
+            }
+        };
+        if !nested.is_empty() {
+            return (nested, Confidence::EXTRACTED);
+        }
+        // A name nested in a type of the file binds nothing else (Go `csNested`).
+        if prefix.is_empty() && contains(list(&self.nested_in, name), file) {
+            return (String::new(), Confidence::EXTRACTED);
+        }
         let own: &[String] = self
             .local
             .get(&[file.to_string(), name.to_string()])

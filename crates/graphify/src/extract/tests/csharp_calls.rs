@@ -432,9 +432,12 @@ namespace App {
         ],
         want: &[
             // #493: a local typed by a nested type binds to its method, as upstream (Go has no
-            // node for a nested type). `new Slot()` of another type's nested `Slot` stays unbound.
+            // node for a nested type), and `new` of it calls the type. `new Slot()` of another
+            // type's nested `Slot` stays unbound: C# does not see it unqualified there.
             "Outer.Build()[Outer.cs] -> Inner.InM()[Outer.cs] INFERRED 0.85",
+            "Outer.Build()[Outer.cs] -> Inner[Outer.cs] EXTRACTED 1",
             "Setup.Link()[Outer.cs] -> Inner.InM()[Outer.cs] INFERRED 0.85",
+            "Setup.Link()[Outer.cs] -> Inner[Outer.cs] EXTRACTED 1",
         ],
     },
     Case {
@@ -703,7 +706,8 @@ namespace App {
         ],
         want: &[
             "Setup.Link()[Setup.cs] -> Cache[Setup.cs] EXTRACTED 1",
-            // Inner is nested: no Go node.
+            // #493: Inner is nested (no Go node); `new Outer.Inner()` calls it, as upstream.
+            "Setup.Link()[Setup.cs] -> Inner[Setup.cs] EXTRACTED 1",
             "Setup.Link()[Setup.cs] -> Piece[Kit.cs] INFERRED 0.85",
         ],
     },
@@ -754,11 +758,11 @@ public class Other
 "#,
         )],
         want: &[
-            // Outer.Make() names the nested struct; upstream gives it the
-            // top-level type's node.
+            // #493: Outer.Make() names the nested struct (C# lookup finds it first), which has no
+            // Fill, as upstream 0.9.126. Other.Make() keeps the top-level type; upstream binds the
+            // nested struct there too, which C# does not see unqualified.
             "Other.Make()[Use.cs] -> Destination.Fill()[Use.cs] INFERRED 0.85",
             "Other.Make()[Use.cs] -> Destination[Use.cs] EXTRACTED 1",
-            "Outer.Make()[Use.cs] -> Destination.Fill()[Use.cs] INFERRED 0.85",
             "Outer.Make()[Use.cs] -> Destination[Use.cs] EXTRACTED 1",
         ],
     },
@@ -969,7 +973,9 @@ namespace App { public class Shop { public void A() { new Piece(); } public void
 "#,
         )],
         want: &[
-            // Upstream binds nested Inner.Save.
+            // #493: the nested Inner, as upstream: C# lookup finds it before Store and Cache.
+            "Host.M()[A.cs] -> Inner.Save()[A.cs] EXTRACTED 1",
+            "Host.P()[A.cs] -> Inner.Save()[A.cs] EXTRACTED 1",
         ],
     },
     Case {
@@ -1228,10 +1234,12 @@ namespace Lib { public class Item { } }
             ),
         ],
         want: &[
-            "Host.A()[Use.cs] -> Inner.Go()[Lib.cs] INFERRED 0.85",
-            "Host.B()[Use.cs] -> Inner.Go()[Lib.cs] INFERRED 0.85",
-            "Host.C()[Use.cs] -> Inner.Go()[Lib.cs] EXTRACTED 1",
-            "Host.D()[Use.cs] -> Inner.Go()[Lib.cs] INFERRED 0.85",
+            // #493: Host's own nested Inner hides the top-level one, as upstream 0.9.126.
+            "Host.A()[Use.cs] -> Inner.Go()[Use.cs] INFERRED 0.85",
+            "Host.B()[Use.cs] -> Inner.Go()[Use.cs] INFERRED 0.85",
+            "Host.C()[Use.cs] -> Inner.Go()[Use.cs] EXTRACTED 1",
+            "Host.D()[Use.cs] -> Inner.Go()[Use.cs] INFERRED 0.85",
+            "Host.D()[Use.cs] -> Inner[Use.cs] EXTRACTED 1",
         ],
     },
     Case {

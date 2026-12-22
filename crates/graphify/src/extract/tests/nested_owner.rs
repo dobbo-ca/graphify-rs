@@ -514,7 +514,11 @@ fn test_csharp_nested_calls_across_files_paths_and_typed_receivers() {
     };
     assert_eq!(tail(calls("_use_run")), ["left_builder_make INFERRED"]);
     assert_eq!(tail(calls("_use_q")), ["right_builder_make EXTRACTED"]);
-    assert_eq!(tail(calls("_use_l")), ["left_builder_make INFERRED"]);
+    // `var l = new Left.Builder()` also calls the nested type itself.
+    assert_eq!(
+        tail(calls("_use_l")),
+        ["left_builder EXTRACTED", "left_builder_make INFERRED"]
+    );
     assert_eq!(tail(calls("_left_own")), ["left_builder_make EXTRACTED"]);
     assert_eq!(
         tail(calls("_other_go")),
@@ -628,4 +632,20 @@ fn test_scala_receivers_typed_by_a_nested_type() {
             .collect();
         assert_eq!(got, [want], "{body}");
     }
+}
+
+/// #493: `new Outer.Inner()` calls the nested type; a bare `new Slot()` calls it only where C#
+/// sees it unqualified (the owner, its nested types, a derived type), not from another type as
+/// upstream binds it. A nested property is a node with the calls of its body.
+#[test]
+fn test_csharp_nested_new_and_properties() {
+    let outer = "class Outer {\n public class Inner {\n  public void Run() {}\n  public int Size { get { Run(); return 1; } }\n }\n public class Slot {}\n void Own() { var s = new Slot(); }\n}\n";
+    let other = "class Sub : Outer {\n void Derived() { var s = new Slot(); }\n}\nclass App {\n void Go() { var i = new Outer.Inner(); }\n void Bare() { var s = new Slot(); }\n}\n";
+    let (nodes, edges) = run(&[("Outer.cs", outer), ("Other.cs", other)]);
+    assert_eq!(out_of(&nodes, &edges, "App.Go()", "calls"), ["Inner"]);
+    assert_eq!(out_of(&nodes, &edges, "Outer.Own()", "calls"), ["Slot"]);
+    assert_eq!(out_of(&nodes, &edges, "Sub.Derived()", "calls"), ["Slot"]);
+    assert!(out_of(&nodes, &edges, "App.Bare()", "calls").is_empty());
+    assert_eq!(out_of(&nodes, &edges, "Inner", "contains"), ["Size"]);
+    assert_eq!(out_of(&nodes, &edges, "Size", "calls"), ["Inner.Run()"]);
 }

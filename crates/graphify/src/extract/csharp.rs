@@ -688,12 +688,12 @@ impl Ex<'_> {
             .get()
             .expect("kinds::register_kinds not called before extract_csharp");
         let b = &mut self.b;
-        let cs_nested = &self.nested;
         let scope: std::cell::OnceCell<CsScope> = std::cell::OnceCell::new();
         let mut visit = |c: Node<'_>| {
             if c.kind() == "object_creation_expression" {
                 let (tail, _, prefix) = cs_read_type_name(c.child_by_field_name("type"), src);
-                if !tail.is_empty() && !cs_nested.contains(&tail) && !cs_builtin(&tail) {
+                // #493: a nested type too; the binder reads it through its owner.
+                if !tail.is_empty() && !cs_builtin(&tail) {
                     let mut recv = "new".to_string();
                     if !prefix.is_empty() {
                         recv.push(' ');
@@ -878,6 +878,21 @@ impl Ex<'_> {
                 }
                 "constructor_declaration" => name.clone(),
                 "method_declaration" => field_text(m, "name", src),
+                // #493: a property or indexer, as one of a top-level type (D-096, D-203).
+                "property_declaration" | "indexer_declaration" => {
+                    let pname = if m.kind() == "indexer_declaration" {
+                        "this[]".to_string()
+                    } else {
+                        field_text(m, "name", src)
+                    };
+                    if !pname.is_empty() {
+                        let pid = self.b.child_id(&type_id, &pname);
+                        self.b.add_node(&pid, &pname, line(m));
+                        self.cs_contains(&type_id, &pid, m, Relation::CONTAINS);
+                        self.cs_nested_calls(m, &pid, &path);
+                    }
+                    continue;
+                }
                 "enum_member_declaration" => {
                     self.cs_enum_member(&type_id, m);
                     continue;
