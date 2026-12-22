@@ -449,6 +449,8 @@ fn nudge_allowed(payload: &std::collections::BTreeMap<String, Value>, out: &Path
 
 /// Whether `out` is a symlink that leaves the directory holding it.
 fn escapes(out: &Path) -> bool {
+    // Without a trailing `/`, which would make the test follow the link.
+    let out = &out.components().collect::<std::path::PathBuf>();
     if !out.is_symlink() {
         return false;
     }
@@ -558,7 +560,7 @@ fn hint_text(value: &str, cap: usize) -> String {
         .chars()
         .map(|c| {
             // Controls, and the bidi and zero-width characters that hide or reorder text.
-            let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
+            let hidden = matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
                 || matches!(c, '\u{2060}'..='\u{2069}' | '\u{feff}');
             if c.is_control() || hidden || c == '`' {
                 ' '

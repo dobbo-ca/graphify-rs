@@ -517,7 +517,13 @@ fn symlinked_counter_directories_are_left_alone() {
         let victim = sessions.join("old.nudges");
         write(&victim, "5");
         age(&victim);
-        assert_eq!(nudges(&dir, &session("s", ""), &[]), 8, "{link}");
+        // A trailing `/` on GRAPHIFY_OUT must not make the link look like a directory.
+        let env: &[(&str, &str)] = if link == "graphify-out" {
+            &[("GRAPHIFY_OUT", "graphify-out/")]
+        } else {
+            &[]
+        };
+        assert_eq!(nudges(&dir, &session("s", ""), env), 8, "{link}");
         assert!(victim.exists(), "{link}");
         assert!(!sessions.join("s.nudges").exists(), "{link}");
     }
