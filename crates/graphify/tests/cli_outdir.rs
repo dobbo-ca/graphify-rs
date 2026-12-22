@@ -470,8 +470,11 @@ fn test_update_output_spelling_does_not_make_an_owner() {
         } else {
             repo.join(cwd)
         };
-        // From the repo, update `sub`; from `sub`, update itself.\n        let target = if cwd == repo { "sub" } else { "." };\n        let r = run_in(&cwd, &["update", target], &[("GRAPHIFY_OUT", out)]);
-        assert_eq!(r.code, Some(1), "{out}: {}", r.stderr);\n        assert_eq!(before, read(&abs.join("graph.json")), "{out}");
+        // From the repo, update `sub`; from `sub`, update itself.
+        let target = if cwd == repo { "sub" } else { "." };
+        let r = run_in(&cwd, &["update", target], &[("GRAPHIFY_OUT", out)]);
+        assert_eq!(r.code, Some(1), "{out}: {}", r.stderr);
+        assert_eq!(before, read(&abs.join("graph.json")), "{out}");
     }
 }
 
