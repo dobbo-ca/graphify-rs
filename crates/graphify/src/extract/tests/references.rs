@@ -1439,3 +1439,63 @@ fn test_qualified_name_needs_its_qualifier() {
         assert_eq!(got, want, "edge {w:?}: got {got}, want {want}");
     }
 }
+
+// D-237: upstream test_go_struct_embedding_emits_embeds,
+// test_go_interface_embedding_emits_embeds and
+// test_go_interface_type_union_is_not_embedding.
+#[test]
+fn test_go_embedding() {
+    let (_, edges) = resolve_src(&[
+        ("lib/t.go", "package lib\n\ntype Base struct{}\n"),
+        (
+            "app/b.go",
+            "package app\n\ntype Ptr struct{}\n\ntype Gen[T any] struct{}\n",
+        ),
+        (
+            "app/a.go",
+            "package app
+
+import \"io\"
+
+type Arg struct{}
+
+type S struct {
+	*Ptr
+	Gen[Arg]
+	error
+}
+
+type P[T any] struct{ T }
+
+type I interface {
+	io.Reader
+	J
+	comparable
+}
+
+type J interface{}
+
+type U interface{ Arg | ~Ptr }
+",
+        ),
+    ]);
+    let got: Vec<[&str; 3]> = edges
+        .iter()
+        .filter(|e| {
+            e[0].starts_with("app/a.go:") && !matches!(e[1].as_str(), "contains" | "imports_from")
+        })
+        .map(|e| [e[0].as_str(), e[1].as_str(), e[2].as_str()])
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ["app/a.go:I", "embeds", ":io.Reader"],
+            ["app/a.go:I", "embeds", "app/a.go:J"],
+            ["app/a.go:S", "embeds", "app/b.go:Gen"],
+            ["app/a.go:S", "embeds", "app/b.go:Ptr"],
+            ["app/a.go:S", "references", "app/a.go:Arg"],
+            ["app/a.go:U", "references", "app/a.go:Arg"],
+            ["app/a.go:U", "references", "app/b.go:Ptr"],
+        ]
+    );
+}

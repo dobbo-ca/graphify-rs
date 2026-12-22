@@ -1,4 +1,4 @@
-//! graphify v0.9.107 `test_languages.py` (505 test functions): none ported.
+//! graphify v0.9.107 `test_languages.py` (505 test functions): the three Go embedding cases are in `references.rs` (`test_go_embedding`), the rest are not ported.
 //!
 //! Not ported, every case, for this reason: it is upstream's per-language test file; each case needs a trace through graphify-go's extractor of its language and through `resolve.go`, which is not done in this PR. The per-language Go tests are ported with each grammar's extractor (graphify-rs-ihc.24 to ihc.41).
 //!
@@ -199,9 +199,6 @@
 //! - `test_objc_selector_substring_method_exact_match`
 //! - `test_go_receiver_methods_share_type_node`
 //! - `test_go_receiver_uses_pkg_scope`
-//! - `test_go_interface_embedding_emits_embeds`
-//! - `test_go_struct_embedding_emits_embeds`
-//! - `test_go_interface_type_union_is_not_embedding`
 //! - `test_julia_finds_module`
 //! - `test_julia_finds_structs`
 //! - `test_julia_finds_abstract_type`
