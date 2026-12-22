@@ -2398,7 +2398,10 @@ impl Binder<'_, '_> {
                 if argc.is_some() {
                     c.recv.truncate(c.recv.rfind('\u{1}').unwrap_or(0));
                 }
+                // #493: a receiver typed by a nested class its owner names (`Left::Builder`).
+                let mut cpp_nested = None;
                 if let Some(t) = self.cpp.recv(&c.caller_id, &c.recv, &c.callee, c.loc) {
+                    cpp_nested = self.cpp.nested_method(&t, &c.callee);
                     c.recv = t;
                 }
                 if !self.resolved.is_empty()
@@ -2680,6 +2683,8 @@ impl Binder<'_, '_> {
                     }
                 }
                 if !tgt.is_empty() {
+                } else if let Some(id) = cpp_nested.filter(|_| c.recv.contains("::")) {
+                    tgt = id.to_string();
                 } else if let Some(m) = (!c.recv.is_empty() && is_jvm(&r.file))
                     .then(|| self.jvm_imp.get(&k2(&r.file, &c.recv)))
                     .flatten()
