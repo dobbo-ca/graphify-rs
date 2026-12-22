@@ -2735,7 +2735,12 @@ impl<'a> Binder<'a, '_> {
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
-                java_argc(r)
+                java_argc(r, "c")
+            };
+            let uncommented = if self.arities.is_empty() {
+                HashMap::new()
+            } else {
+                java_argc(r, "k")
             };
             let typed_recv: HashMap<usize, &str> = r
                 .go_typed
@@ -3086,11 +3091,13 @@ impl<'a> Binder<'a, '_> {
                 // no definition of the corpus.
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
+                let anon_argc = uncommented.get(&i).or_else(|| jargc.get(&i)).copied();
                 let lexical = if c.recv.is_empty() {
-                    self.anon_call(&c.caller_id, &c.callee, jargc.get(&i).copied())
+                    self.anon_call(&c.caller_id, &c.callee, anon_argc)
                 } else {
                     None
                 };
+                let in_anon = lexical.is_some();
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
@@ -3718,7 +3725,12 @@ impl<'a> Binder<'a, '_> {
                     continue;
                 }
                 if !tgt.is_empty() {
-                    tgt = java_pick(self.jovl, &tgt, jargc.get(&i).copied());
+                    let argc = if in_anon {
+                        anon_argc
+                    } else {
+                        jargc.get(&i).copied()
+                    };
+                    tgt = java_pick(self.jovl, &tgt, argc);
                 }
                 if tgt.is_empty()
                     || tgt == c.caller_id

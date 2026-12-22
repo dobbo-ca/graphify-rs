@@ -806,13 +806,21 @@ fn java_calls(
             b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
             // D-128: the argument count picks the overload.
             if b.res.calls.len() > n {
-                let argc = c.child_by_field_name("arguments").map_or(0, |a| {
+                let args = c.child_by_field_name("arguments");
+                let argc = args.map_or(0, |a| a.named_child_count());
+                b.res.java_ovl.push(format!("c {n} {argc}"));
+                // D-242: a comment is a named child too; `k` is the count without them.
+                let comments = args.map_or(0, |a| {
                     (0..a.named_child_count())
                         .filter_map(|i| a.named_child(i))
-                        .filter(|x| !x.kind().ends_with("comment"))
+                        .filter(|x| x.kind().ends_with("comment"))
                         .count()
                 });
-                b.res.java_ovl.push(format!("c {n} {argc}"));
+                if comments > 0 {
+                    b.res
+                        .java_ovl
+                        .push(format!("k {n} {}", argc - comments as u32));
+                }
             }
         }
         true
@@ -859,14 +867,17 @@ pub(crate) fn java_arities(results: &[Result]) -> HashMap<String, Vec<(usize, bo
     out
 }
 
-pub(crate) fn java_argc(r: &Result) -> HashMap<usize, usize> {
+pub(crate) fn java_argc(r: &Result, tag: &str) -> HashMap<usize, usize> {
     r.java_ovl
         .iter()
         .filter_map(|s| {
             let mut p = s.split(' ');
-            let (Some("c"), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
+            let (Some(t), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
                 return None;
             };
+            if t != tag {
+                return None;
+            }
             Some((i.parse().ok()?, n.parse().ok()?))
         })
         .collect()
@@ -1677,7 +1688,7 @@ pub(crate) fn resolve_java_chains(
         let argc = if ovl.is_empty() {
             HashMap::new()
         } else {
-            java_argc(r)
+            java_argc(r, "c")
         };
         for (i, n) in r.calls.iter().enumerate() {
             if r.call_text[n.recv as usize].starts_with('#') {
