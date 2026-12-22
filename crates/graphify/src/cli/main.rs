@@ -596,9 +596,17 @@ pub(crate) fn write_outputs(
 
     // Anti-shrink guard first, before any output is written: on a refused shrink every output
     // is left as it is, so graphify-out stays consistent.
+    // D-243: without GRAPHIFY_OUT the graph is in the root's own out directory.
+    let check_root = |guard: &export::ShrinkGuard| {
+        if getenv("GRAPHIFY_OUT").is_empty() {
+            return Ok(());
+        }
+        let rec = read_root_marker(&join(&[&out_dir, ROOT_FILE_NAME]));
+        let marked = is_abs(&rec) && fs::canonicalize(&rec).ok() == fs::canonicalize(root).ok();
+        guard.check_root(&g, root, marked)
+    };
     if let Some(guard) = &guard
-        && let Err(e) = guard
-            .check_root(&g, root)
+        && let Err(e) = check_root(guard)
             .and_then(|()| guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned]))
     {
         drop_cache(&mut saved);

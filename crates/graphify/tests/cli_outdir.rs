@@ -292,21 +292,66 @@ fn test_update_wrong_root_keeps_graph() {
     }
 }
 
+// D-243: a subdirectory that shares a file name with the tree around it is not that tree.
+#[test]
+fn test_update_new_subdir_with_shared_name_keeps_graph() {
+    for marker in [".", "none"] {
+        let base = TempDir::new();
+        let (repo, out) = (base.join("repo"), base.join("out"));
+        base.write("repo/README.md", "# Top\n");
+        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        ok_in(&repo, &["build", "."], &env);
+        match marker {
+            "none" => std::fs::remove_file(out.join(".graphify_root")).expect("rm marker"),
+            m => write(&out.join(".graphify_root"), m),
+        }
+        base.write("repo/newpkg/README.md", "# Pkg\n");
+        base.write("repo/newpkg/n.go", "package n\n\nfunc New() {}\n");
+        let before = read(&out.join("graph.json"));
+        let r = ok_in(&repo, &["update", "newpkg"], &env);
+        assert_eq!(
+            before,
+            read(&out.join("graph.json")),
+            "marker={marker}: {}",
+            r.stderr
+        );
+    }
+}
+
 // D-243: `update` with no path falls back to the parent of the output dir when the marker is
-// unusable; a tree that holds none of the graph's files deletes none of them.
+// unusable; a tree that holds few of the graph's files deletes none of them, also when it
+// shares a file name and the run starts outside the graph's tree.
 #[test]
 fn test_update_bad_marker_unrelated_fallback_keeps_graph() {
-    let base = TempDir::new();
-    let (repo, out) = (base.join("repo"), base.join("shared/out"));
-    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
-    base.write("repo/b.go", "package a\n\nfunc Beta() {}\n");
-    base.write("shared/u.go", "package u\n\nfunc Foreign() {}\n");
-    let env = [("GRAPHIFY_OUT", s(&out))];
-    ok_in(&repo, &["build", "."], &env);
-    write(&out.join(".graphify_root"), "/nonexistent");
-    ok_in(&repo, &["update"], &env);
-    let g = read(&out.join("graph.json"));
-    assert!(g.contains("\"Alpha()\"") && g.contains("\"Beta()\""), "{g}");
+    for (cwd, readme) in [
+        ("repo", false),
+        ("repo", true),
+        ("away", false),
+        ("away", true),
+    ] {
+        let base = TempDir::new();
+        let (repo, out) = (base.join("repo"), base.join("shared/out"));
+        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("repo/b.go", "package a\n\nfunc Beta() {}\n");
+        base.write("shared/u.go", "package u\n\nfunc Foreign() {}\n");
+        base.write("away/note.txt", "");
+        if readme {
+            base.write("repo/README.md", "# Repo\n");
+            base.write("shared/README.md", "# Shared\n");
+        }
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        ok_in(&repo, &["build", "."], &env);
+        write(&out.join(".graphify_root"), "/nonexistent");
+        let r = ok_in(&base.join(cwd), &["update"], &env);
+        let g = read(&out.join("graph.json"));
+        assert!(
+            g.contains("\"Alpha()\"") && g.contains("\"Beta()\""),
+            "cwd={cwd} readme={readme}: {}\n{g}",
+            r.stderr
+        );
+    }
 }
 
 // D-243: a real deletion is applied, also where a directory above holds a file of that name.
@@ -338,4 +383,44 @@ fn test_update_real_deletion_applies() {
             r.stderr
         );
     }
+}
+
+// D-243: a directory of the same name inside the scan root (app/app) is not a sign of a wrong
+// root, and without GRAPHIFY_OUT the graph is the scan root's own, so nothing is refused.
+#[test]
+fn test_update_real_deletion_applies_same_name_dirs() {
+    for shared_out in [true, false] {
+        let base = TempDir::new();
+        let (out, dir) = (base.join("out"), base.join("app"));
+        base.write("README.md", "# Outer\n");
+        base.write("app/README.md", "# Gone\n");
+        base.write("app/setup.py", "def setup():\n    pass\n");
+        base.write("app/app/__init__.py", "def kept():\n    pass\n");
+        let env = [("GRAPHIFY_OUT", s(&out))];
+        let env: &[_] = if shared_out { &env } else { &[] };
+        ok_in(&dir, &["build", "."], env);
+        std::fs::remove_file(dir.join("README.md")).expect("rm README.md");
+        let r = ok_in(&dir, &["update"], env);
+        let out = if shared_out {
+            out
+        } else {
+            dir.join("graphify-out")
+        };
+        let g = read(&out.join("graph.json"));
+        assert!(!g.contains("\"Gone\""), "{shared_out}: {}\n{g}", r.stderr);
+    }
+}
+
+// D-243: a rename of every file, a parent directory holding the old name.
+#[test]
+fn test_update_rename_default_out_applies() {
+    let base = TempDir::new();
+    let dir = base.join("repo");
+    base.write("main.go", "package a\n\nfunc Outer() {}\n");
+    base.write("repo/main.go", "package a\n\nfunc Moved() {}\n");
+    ok_in(&dir, &["build", "."], &[]);
+    std::fs::rename(dir.join("main.go"), dir.join("app.go")).expect("mv");
+    let r = ok_in(&dir, &["update"], &[]);
+    let g = read(&dir.join("graphify-out/graph.json"));
+    assert!(g.contains("\"app.go\""), "{}\n{g}", r.stderr);
 }

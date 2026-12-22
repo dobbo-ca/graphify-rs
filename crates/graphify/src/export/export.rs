@@ -652,38 +652,47 @@ impl ShrinkGuard {
         Ok(())
     }
 
-    /// D-243: refuses when `root` is not the tree the old graph was built from, however the
-    /// node counts compare. A lost node is no deletion when its file is not under `root` but is
-    /// under a directory around `root` or the cwd, and the old graph either names files of
-    /// `root` by their path from that directory or has no file under `root` at all.
-    pub fn check_root(&self, g: &Graph, root: &str) -> Result<(), Error> {
+    /// D-243: for an output dir that scan roots can share (`GRAPHIFY_OUT`), refuses when `root`
+    /// may not be the tree the old graph was built from, however the node counts compare. That
+    /// is when a node would be lost and either a directory around `root` or the cwd has its file
+    /// and more of the old graph's files than `root`, or `root` has less than half of them and
+    /// `marked` (an absolute `.graphify_root` names it) is false.
+    pub fn check_root(&self, g: &Graph, root: &str, marked: bool) -> Result<(), Error> {
         let (Ok(root), Ok(cwd)) = (fs::canonicalize(root), std::env::current_dir()) else {
             return Ok(());
         };
-        let here = |n: &OldNode| !n.source_file.is_empty() && root.join(&n.source_file).is_file();
-        let anchored = self.nodes.iter().any(here);
-        let lost: BTreeSet<&str> = self
-            .nodes
-            .iter()
-            .filter(|n| !n.source_file.is_empty() && g.node(&n.id).is_none() && !here(n))
+        let old = || self.nodes.iter().filter(|n| !n.source_file.is_empty());
+        let lost: BTreeSet<&str> = old()
+            .filter(|n| g.node(&n.id).is_none() && !root.join(&n.source_file).is_file())
             .map(|n| n.source_file.as_str())
             .collect();
-        for file in lost {
-            let wider = root.ancestors().chain(cwd.ancestors()).find(|dir| {
-                dir.join(file).is_file()
-                    && (!anchored
-                        || root.strip_prefix(dir).is_ok_and(|p| {
-                            let p = format!("{}/", p.display());
-                            self.nodes.iter().any(|n| n.source_file.starts_with(&p))
-                        }))
-            });
-            if let Some(dir) = wider {
-                return Err(Error::GraphShrink(format!(
-                    "{ERR_GRAPH_SHRINK}: {} is not the tree the graph was built from: a lost node belongs to {file}, which is a file under {}; update that directory, or pass --force to override",
-                    root.display(),
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let files: BTreeSet<&str> = old().map(|n| n.source_file.as_str()).collect();
+        let held = |dir: &Path| files.iter().filter(|f| dir.join(f).is_file()).count();
+        let here = held(&root);
+        let refuse = |why: String| {
+            Err(Error::GraphShrink(format!(
+                "{ERR_GRAPH_SHRINK}: {} is not the tree the graph was built from: {why}, or pass --force to override",
+                root.display()
+            )))
+        };
+        for dir in root.ancestors().chain(cwd.ancestors()) {
+            if let Some(file) = lost.iter().find(|f| dir.join(f).is_file())
+                && held(dir) > here
+            {
+                return refuse(format!(
+                    "a lost node belongs to {file}, which is a file under {}; update that directory",
                     dir.display()
-                )));
+                ));
             }
+        }
+        if !marked && here * 2 < files.len() {
+            return refuse(format!(
+                "it has {here} of the graph's {} files and .graphify_root does not name it; run build on the graph's tree",
+                files.len()
+            ));
         }
         Ok(())
     }
