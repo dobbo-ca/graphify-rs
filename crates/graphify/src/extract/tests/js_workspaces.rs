@@ -201,3 +201,30 @@ fn a_type_only_import_is_no_call_target() {
         &["packages/react/use.tsx:Page() calls packages/react/use.tsx:Query()"],
     );
 }
+
+#[test]
+fn a_specifier_a_tsconfig_path_matches_is_left_to_the_alias() {
+    assert_edges(
+        &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"@a/lib"}"#),
+            ("packages/lib/index.ts", HELLO),
+            ("packages/other/package.json", r#"{"name":"other"}"#),
+            ("packages/other/index.ts", HELLO),
+            (
+                "base.json",
+                "// JSONC\n{\"compilerOptions\": {\"paths\": {\"@a/*\": [\"./x//*\"], /* c */ },},}",
+            ),
+            ("tsconfig.json", r#"{"extends": ["./base"]}"#),
+            ("main.ts", "import \"@a/lib\";\nimport \"other\";"),
+            // The nearest config is the only one read.
+            ("app/jsconfig.json", "{}"),
+            ("app/main.ts", "import \"@a/lib\";"),
+        ],
+        &[
+            "main.ts:main.ts imports_from :ref_a_lib",
+            "main.ts:main.ts imports_from packages/other/index.ts:index.ts",
+            "app/main.ts:main.ts imports_from packages/lib/index.ts:index.ts",
+        ],
+    );
+}

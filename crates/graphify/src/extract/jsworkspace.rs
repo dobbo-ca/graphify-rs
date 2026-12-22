@@ -1,8 +1,9 @@
 //! D-240 (#352): upstream 0.9.126 `extractors/resolution.py` `_resolve_workspace_import`, not in
 //! Go: a JS/TS import of a workspace package by its name binds the package's file. The manifest
-//! pass reads the workspaces (`members`); the resolver matches the imports (`Workspaces`).
+//! pass reads the workspaces (`members`); the resolver matches the imports (`Workspaces`). A
+//! specifier a tsconfig `paths` pattern matches is not bound: aliases are #392.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gostd::filepath::match_pattern;
@@ -19,13 +20,19 @@ const CONDITIONS: [&str; 7] = [
 const BUILD_DIRS: [&str; 5] = ["dist", "build", "target", "out", "dist-protected"];
 
 /// The `js_workspaces` lines of the corpus: `root\t\t\t` per workspace root directory, and
-/// `root\tdir\tname\tpackage.json` per member package. `files` is the manifest list.
+/// `root\tdir\tname\tpackage.json` per member package; with a workspace, also `\tdir\tpattern..`
+/// per tsconfig/jsconfig directory, its `paths` patterns. `files` is the manifest list.
 pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
     let mut pkgs: Vec<(String, String, String)> = Vec::new(); // directory, name, package.json
     let mut roots: BTreeMap<String, Vec<String>> = BTreeMap::new(); // directory -> globs
     let mut pnpm: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut configs: BTreeMap<String, &str> = BTreeMap::new(); // directory -> tsconfig/jsconfig
     for rel in files {
         let base = path::base(rel);
+        // `files` is sorted, so tsconfig.json wins over a jsconfig.json beside it.
+        if base == "tsconfig.json" || base == "jsconfig.json" {
+            configs.insert(path::dir(rel), rel);
+        }
         if base != "package.json" && base != "pnpm-workspace.yaml" {
             continue;
         }
@@ -65,6 +72,80 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
                     out.push(format!("{ws}\t{dir}\t{name}\t{text}"));
                 }
             }
+        }
+    }
+    if !out.is_empty() {
+        for (dir, config) in configs {
+            let mut patterns = Vec::new();
+            paths_patterns(root, config, &mut BTreeSet::new(), &mut patterns);
+            out.push(format!("\t{dir}\t{}", patterns.join("\t")));
+        }
+    }
+    out
+}
+
+/// The `compilerOptions.paths` patterns of the config `rel` and of the files it `extends` (not
+/// of an npm package's config).
+fn paths_patterns(root: &Path, rel: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
+    if !seen.insert(rel.to_string()) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+        return;
+    };
+    let Ok(config) = unmarshal::<Value>(strip_jsonc(&text).as_bytes()) else {
+        return;
+    };
+    if let Some(Value::Object(paths)) =
+        get(&config, "compilerOptions").and_then(|c| get(c, "paths"))
+    {
+        out.extend(paths.keys().cloned());
+    }
+    let extends = match get(&config, "extends") {
+        Some(Value::Array(a)) => a.iter().filter_map(string).collect(),
+        other => other.and_then(string).into_iter().collect::<Vec<_>>(),
+    };
+    for parent in extends {
+        let mut parent = path::join(&[&path::dir(rel), parent]);
+        if !root.join(&parent).is_file() {
+            parent.push_str(".json");
+        }
+        paths_patterns(root, &parent, seen, out);
+    }
+}
+
+/// `text` without the comments and trailing commas of JSONC.
+fn strip_jsonc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else {
+                quoted = c != '"';
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next_if(|&c| c != '\n').is_some() {}
+        } else if c == '/' && chars.next_if_eq(&'*').is_some() {
+            let mut star = false;
+            for c in chars.by_ref() {
+                if star && c == '/' {
+                    break;
+                }
+                star = c == '*';
+            }
+        } else {
+            if c == '}' || c == ']' {
+                let end = out.trim_end_matches([' ', '\t', '\r', '\n']).len();
+                if out[..end].ends_with(',') {
+                    out.remove(end - 1);
+                }
+            }
+            quoted = c == '"';
+            out.push(c);
         }
     }
     out
@@ -109,20 +190,31 @@ fn string(v: &Value) -> Option<&str> {
     }
 }
 
-/// The workspaces by root directory: member name -> (directory, package.json).
+/// The workspaces by root directory (member name -> (directory, package.json)), and the `paths`
+/// patterns by tsconfig/jsconfig directory.
 #[derive(Default)]
-pub(super) struct Workspaces(BTreeMap<String, BTreeMap<String, (String, Value)>>);
+pub(super) struct Workspaces {
+    roots: BTreeMap<String, BTreeMap<String, (String, Value)>>,
+    paths: BTreeMap<String, Vec<String>>,
+}
 
 impl Workspaces {
     /// Adds one line of `members`.
     pub(super) fn add(&mut self, line: &str) {
+        if let Some(config) = line.strip_prefix('\t') {
+            let mut f = config.split('\t');
+            let dir = f.next().unwrap_or_default().to_string();
+            let patterns = f.filter(|p| !p.is_empty()).map(str::to_string).collect();
+            self.paths.insert(dir, patterns);
+            return;
+        }
         let mut f = line.splitn(4, '\t');
         let (Some(root), Some(dir), Some(name), Some(text)) =
             (f.next(), f.next(), f.next(), f.next())
         else {
             return;
         };
-        let pkgs = self.0.entry(root.to_string()).or_default();
+        let pkgs = self.roots.entry(root.to_string()).or_default();
         if let Ok(manifest) = unmarshal::<Value>(text.as_bytes()) {
             pkgs.insert(name.to_string(), (dir.to_string(), manifest));
         }
@@ -130,10 +222,11 @@ impl Workspaces {
 
     /// The corpus file `spec` names in a member of the nearest workspace above `from`, or "".
     /// Source wins over build output and over a `.d.ts` the entry did not name.
+    /// "" too when the nearest tsconfig/jsconfig of `from` has a `paths` pattern for `spec`.
     pub(super) fn resolve(&self, from: &str, spec: &str, corpus: &Corpus) -> String {
         let mut at = path::dir(from);
         let pkgs = loop {
-            if let Some(pkgs) = self.0.get(&at) {
+            if let Some(pkgs) = self.roots.get(&at) {
                 break pkgs;
             }
             if at == "." || at == "/" {
@@ -141,6 +234,9 @@ impl Workspaces {
             }
             at = path::dir(&at);
         };
+        if self.aliased(from, spec) {
+            return String::new();
+        }
         let Some((dir, manifest, sub)) = pkgs.iter().find_map(|(name, (dir, manifest))| {
             let rest = spec.strip_prefix(name.as_str())?;
             let sub = if rest.is_empty() {
@@ -171,6 +267,24 @@ impl Workspaces {
             }
         }
         if build.is_empty() { decl } else { build }
+    }
+
+    fn aliased(&self, from: &str, spec: &str) -> bool {
+        let mut at = path::dir(from);
+        loop {
+            if let Some(patterns) = self.paths.get(&at) {
+                return patterns.iter().any(|p| match p.split_once('*') {
+                    Some((pre, suf)) => spec
+                        .strip_prefix(pre)
+                        .is_some_and(|rest| rest.ends_with(suf)),
+                    None => p == spec,
+                });
+            }
+            if at == "." || at == "/" {
+                return false;
+            }
+            at = path::dir(&at);
+        }
     }
 }
 
