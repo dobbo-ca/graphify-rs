@@ -75,14 +75,14 @@ fn run_all(inputs: &Path, out: &Path) -> std::io::Result<()> {
         let dir = inputs.join(pkg);
         let od = out.join(pkg);
         fs::create_dir_all(&od)?;
-        let mut cases: Vec<_> = fs::read_dir(&dir)?
+        let mut cases: Vec<_> = fs::read_dir(&dir)? // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
             .map(|e| e.map(|e| e.file_name()))
             .collect::<Result<_, _>>()?;
         cases.sort();
         let mut count = 0;
         for case in cases {
             let name = case.to_string_lossy();
-            let data = fs::read(dir.join(&case))?;
+            let data = fs::read(dir.join(&case))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
             for (op, res) in run(&name, &data) {
                 match res {
                     Ok(b) => fs::write(od.join(format!("{name}.{op}.out")), b)?,

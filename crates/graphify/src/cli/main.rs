@@ -297,7 +297,7 @@ impl Drop for BigHeld<'_> {
 
 /// Go `os.ReadFile` with Go's error text (`open <path>: ...` or `read <path>: ...`).
 fn read_file(p: &Path) -> io::Result<Vec<u8>> {
-    let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?;
+    let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     let mut b = Vec::new();
     f.read_to_end(&mut b)
         .map_err(|e| crate::goerr::path_error("read", p, &e))?;
