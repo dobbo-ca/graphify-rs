@@ -28,6 +28,8 @@ pub(super) const DEP_RELATIONS: &[&str] = &[
     "requires",
     "depends_on",
     "inherits_context",
+    // D-244: a Terraform module call to the directory it instantiates.
+    "module_source",
 ];
 
 /// Go `AffectedResult`: the nodes of the changed files and the nodes that depend on them.

@@ -65,6 +65,24 @@ fn test_affected_inherits_context() {
     );
 }
 
+/// D-244: changing the file that owns a Terraform module anchor impacts its callers.
+#[test]
+fn test_affected_module_source() {
+    let g = load_json(
+        r#"{"directed":true,"multigraph":false,"graph":{},
+"nodes":[
+ {"id":"tfmodule_mod","label":"Terraform module: mod","file_type":"code","source_file":"mod/main.tf"},
+ {"id":"module_m","label":"module.m","file_type":"code","source_file":"main.tf","source_location":"L1"}
+],
+"links":[
+ {"source":"module_m","target":"tfmodule_mod","relation":"module_source","confidence":"EXTRACTED"}
+],
+"hyperedges":[]}"#,
+    );
+    let res = affected(&g, &files(&["mod/main.tf"]), &AffectedOptions::default());
+    assert!(impacted(&res).contains("module_m"), "{:?}", res.impacted);
+}
+
 #[test]
 fn test_affected_no_match() {
     let g = load_json(AFFECTED_JSON);

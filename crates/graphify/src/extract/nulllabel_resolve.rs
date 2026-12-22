@@ -9,7 +9,7 @@ use super::extract::{LabelInputs, ModInvoke, NullLabelRef, Result, SegVal};
 use super::nulllabel::{LABEL_SCALARS, SegState, compose_id};
 use super::terraform::LIST_SEP;
 use crate::idutil::make_id;
-use crate::model::{Extraction, Relation};
+use crate::model::{Extraction, rel};
 
 /// Go `maxChainDepth`: how many local wrapper hops a var-ref or context is followed.
 const MAX_CHAIN_DEPTH: usize = 8;
@@ -48,16 +48,19 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
     }
 
     // callers_by_dir maps a wrapper directory to the invocations that called it, from the
-    // module-source pass's `references` edges into tfmodule dir nodes (Label is the dir path).
-    let mut dir_label: BTreeMap<&str, &str> = BTreeMap::new(); // dir-node id -> dir path label
+    // module-source pass's `module_source` edges into directory anchors (D-244).
+    let mut dir_label: BTreeMap<&str, &str> = BTreeMap::new(); // anchor id -> dir path
     for (&id, &label) in &node_label {
-        if make_id(&["tfmodule", label]) == id {
-            dir_label.insert(id, label);
+        if let Some(dir) = label.strip_prefix("Terraform module: ")
+            && make_id(&["tfmodule", dir]) == id
+        {
+            dir_label.insert(id, dir);
         }
     }
     let mut callers_by_dir: CallersByDir<'_> = BTreeMap::new();
+    let module_source = rel("module_source");
     for e in &out.edges {
-        if e.relation != Relation::REFERENCES {
+        if e.relation != module_source {
             continue;
         }
         let Some(dir) = dir_label.get(e.target.as_str()) else {

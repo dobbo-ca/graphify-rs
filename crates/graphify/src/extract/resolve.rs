@@ -1624,54 +1624,58 @@ pub fn resolve_parts(
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
 
-    // Terraform module sources: a local source resolves to the target directory node (made
-    // once, with contains edges to its files); any other source is an external concept node.
-    let mut dir_files: HashMap<String, Vec<String>> = HashMap::new();
-    for f in files {
-        dir_files.entry(path::dir(f)).or_default().push(f.clone());
+    // D-244: each directory with `.tf` files is a `Terraform module: <dir>` anchor that
+    // contains them, and a local module source that names one is a `module_source` edge to it,
+    // as upstream `resolve_terraform_modules`. A non-local source is a concept node.
+    let mut tf_dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for f in files.iter().filter(|f| f.ends_with(".tf")) {
+        tf_dirs.entry(path::dir(f)).or_default().push(f);
     }
     let mut mod_seen: HashSet<String> = HashSet::new();
+    for (dir, members) in &tf_dirs {
+        let dir_id = make_id(&["tfmodule", dir]);
+        // Two directories whose names fold to one id (`a-b`, `a_b`) share the anchor, as their
+        // blocks share ids.
+        if mod_seen.insert(dir_id.clone()) {
+            out_nodes.push(Node {
+                id: dir_id.clone(),
+                label: format!("Terraform module: {dir}"),
+                file_type: "code".to_string(),
+                source_file: members.iter().min().map_or("", |f| f).to_string(),
+                ..Node::default()
+            });
+        }
+        for f in members {
+            out_edges.push(Edge {
+                source: dir_id.clone(),
+                target: make_id(&[f]),
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(f),
+                ..Edge::default()
+            });
+        }
+    }
     for r in results {
         for m in &r.mod_refs {
-            let mut target = m.source.clone();
+            let target = &m.source;
             if is_local_source(&m.source) {
-                target = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
-                if let Some(files_in) = dir_files.get(&target) {
-                    let dir_id = make_id(&["tfmodule", &target]);
-                    if mod_seen.insert(dir_id.clone()) {
-                        out_nodes.push(Node {
-                            id: dir_id.clone(),
-                            label: target.clone(),
-                            file_type: "code".to_string(),
-                            source_file: target.clone(),
-                            source_location: "L1".to_string(),
-                            ..Node::default()
-                        });
-                        for ff in files_in {
-                            out_edges.push(Edge {
-                                source: dir_id.clone(),
-                                target: make_id(&[ff]),
-                                relation: Relation::CONTAINS,
-                                confidence: Confidence::EXTRACTED,
-                                source_file: file_of(&target),
-                                ..Edge::default()
-                            });
-                        }
-                    }
+                // An absolute path, or a directory the corpus has no `.tf` file in, gives nothing.
+                let dir = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
+                if !m.source.starts_with('/') && tf_dirs.contains_key(&dir) {
                     out_edges.push(Edge {
                         source: m.from_id.clone(),
-                        target: dir_id,
-                        relation: Relation::REFERENCES,
+                        target: make_id(&["tfmodule", &dir]),
+                        relation: crate::model::rel("module_source"),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&m.file),
                         source_location: m.loc,
                         ..Edge::default()
                     });
-                    continue;
                 }
-                // A local source outside the corpus stays a concept node of the cleaned path.
+                continue;
             }
-            let ext_id = make_id(&["tfmodule", &target]);
+            let ext_id = make_id(&["tfmodule", target]);
             if mod_seen.insert(ext_id.clone()) {
                 out_nodes.push(Node {
                     id: ext_id.clone(),

@@ -1,12 +1,9 @@
-//! The cases of the upstream graphify v0.9.107 `tests/test_terraform_modules.py` whose assertion
-//! holds for graphify-go v0.12.0 (see the `extract-hcl` block of `parity/README.md`). The sources
-//! are written inline, and upstream's `_extract(root)` is Go's `FileFromBytes` of each file then
-//! `Resolve` over those files. Go gives a module call no `module_source` edge and no
-//! `Terraform module: <dir>` node. `Resolve` writes a `references` edge from the module block to
-//! the directory node of a local source that holds a corpus file (label: the cleaned directory
-//! path, with a `contains` edge to each of its files), and to a concept node (label: the source,
-//! or the cleaned path of a local one the corpus lacks) for any other source. The edge's location
-//! is the module block's line, not its `source` attribute's.
+//! The cases of the upstream graphify v0.9.107 `tests/test_terraform_modules.py` that do not
+//! test Python internals (see the `extract-hcl` block of `parity/README.md`). The sources are
+//! written inline, and upstream's `_extract(root)` is `FileFromBytes` of each file then
+//! `Resolve` over those files. D-244: module calls and `Terraform module: <dir>` nodes are as
+//! upstream. Unlike upstream, a registry, git or URL source also gives a `references` edge to a
+//! concept node labelled with the source.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,9 +40,9 @@ fn has_edge(ext: &Extraction, src: &str, relation: &str, tgt: &str) -> bool {
     })
 }
 
-/// The labels of the nodes the `references` edges of the node labelled `src` reach (an edge to an
+/// The labels of the nodes the `relation` edges of the node labelled `src` reach (an edge to an
 /// id with no node, such as `var.name`, is left out).
-fn ref_targets(ext: &Extraction, src: &str) -> BTreeSet<String> {
+fn targets(ext: &Extraction, src: &str, relation: &str) -> BTreeSet<String> {
     let label = id2label(ext);
     let from: BTreeSet<&str> = ext
         .nodes
@@ -55,7 +52,7 @@ fn ref_targets(ext: &Extraction, src: &str) -> BTreeSet<String> {
         .collect();
     ext.edges
         .iter()
-        .filter(|e| e.relation == Relation::REFERENCES && from.contains(e.source.as_str()))
+        .filter(|e| e.relation.as_str() == relation && from.contains(e.source.as_str()))
         .filter_map(|e| label.get(e.target.as_str()).map(|l| (*l).to_string()))
         .collect()
 }
@@ -69,9 +66,6 @@ fn out_edges(ext: &Extraction, src: &str, relation: Relation) -> usize {
         .count()
 }
 
-// pins Go v0.12.0 (references edges to the directory nodes `applications/app` and `base`, from the
-// module blocks, with the block's line); upstream 0.9.107 emits `module_source` edges to
-// `Terraform module: <dir>` nodes with the `source` attribute's line (`L2`) -> P3
 #[test]
 fn test_environment_application_base_topology_and_source_provenance() {
     let ext = run(&[
@@ -93,47 +87,84 @@ fn test_environment_application_base_topology_and_source_provenance() {
         ),
     ]);
     // env -> application -> base -> the bucket
-    assert!(has_edge(
-        &ext,
-        "module.app",
-        "references",
-        "applications/app"
-    ));
-    assert!(has_edge(&ext, "applications/app", "contains", "main.tf"));
-    assert!(has_edge(&ext, "module.base", "references", "base"));
-    assert!(has_edge(&ext, "base", "contains", "storage.tf"));
+    let (app, base) = (
+        "Terraform module: applications/app",
+        "Terraform module: base",
+    );
+    assert!(has_edge(&ext, "module.app", "module_source", app));
+    assert!(has_edge(&ext, app, "contains", "main.tf"));
+    assert!(has_edge(&ext, app, "contains", "outputs.tf"));
+    assert!(has_edge(&ext, "module.base", "module_source", base));
+    assert!(has_edge(&ext, base, "contains", "storage.tf"));
     assert!(has_edge(
         &ext,
         "storage.tf",
         "contains",
         "aws_s3_bucket.data"
     ));
-    assert!(has_edge(&ext, "applications/app", "contains", "outputs.tf"));
 
     let label = id2label(&ext);
     let edge = ext
         .edges
         .iter()
         .find(|e| {
-            e.relation == Relation::REFERENCES
+            e.relation.as_str() == "module_source"
                 && label.get(e.source.as_str()) == Some(&"module.app")
-                && label.get(e.target.as_str()) == Some(&"applications/app")
+                && label.get(e.target.as_str()) == Some(&app)
         })
-        .expect("module.app --references--> applications/app");
+        .expect("module.app --module_source--> the applications/app anchor");
     assert_eq!(edge.source_file.as_str(), "envs/dev/main.tf");
-    assert_eq!(edge.source_location.to_string(), "L1");
+    assert_eq!(edge.source_location.to_string(), "L2");
     assert_eq!(edge.confidence, Confidence::EXTRACTED);
     let module_edges = ext
         .edges
         .iter()
-        .filter(|e| {
-            e.relation == Relation::REFERENCES
-                && label
-                    .get(e.source.as_str())
-                    .is_some_and(|l| l.starts_with("module."))
-        })
+        .filter(|e| e.relation.as_str() == "module_source")
         .count();
     assert_eq!(module_edges, 2);
+
+    let anchor = ext
+        .nodes
+        .iter()
+        .find(|n| n.label == app)
+        .expect("the applications/app anchor");
+    // The smallest `.tf` file of the directory owns it.
+    assert_eq!(anchor.source_file, "applications/app/main.tf");
+    assert_eq!(anchor.source_location, "");
+    assert_eq!(anchor.file_type, "code");
+}
+
+/// Every directory with a `.tf` file gets an anchor, called or not; a registry source gets no
+/// `module_source` edge; only `.tf` files are contained.
+#[test]
+fn test_every_tf_directory_has_an_anchor() {
+    let ext = run(&[
+        (
+            "main.tf",
+            "module \"m\" { source = \"./mod\" }\nmodule \"r\" { source = \"hashicorp/consul/aws\" }\n",
+        ),
+        ("abs.tf", "module \"abs\" { source = \"/mod\" }\n"),
+        ("mod/main.tf", "variable \"x\" {}"),
+        ("other/main.tf", "variable \"y\" {}"),
+        ("other/terraform.tfvars", "y = 1"),
+    ]);
+    for (dir, tf_files) in [(".", 2), ("mod", 1), ("other", 1)] {
+        let anchor = format!("Terraform module: {dir}");
+        assert_eq!(
+            out_edges(&ext, &anchor, Relation::CONTAINS),
+            tf_files,
+            "{anchor} contains its .tf files only"
+        );
+        assert!(has_edge(&ext, &anchor, "contains", "main.tf"));
+    }
+    assert!(has_edge(
+        &ext,
+        "module.m",
+        "module_source",
+        "Terraform module: mod"
+    ));
+    assert!(targets(&ext, "module.r", "module_source").is_empty());
+    assert!(targets(&ext, "module.abs", "module_source").is_empty());
 }
 
 // Without upstream's `a-b/app` and `a_b/app`: the id of `var.name` is built by `MakeID`, which
@@ -191,10 +222,6 @@ fn test_raw_extractor_scopes_ids_by_full_directory() {
     assert_ne!(ids[0], ids[1]);
 }
 
-// pins Go v0.12.0 (the directory nodes are labelled `child` and `.`, and `module.parent` reaches
-// `.` as the source `../` of `child/main.tf` cleans to the corpus root); upstream 0.9.107 labels
-// them `Terraform module: child` and `Terraform module: .`, counts them as 2 `module` nodes and
-// the `module_source` edges as 3 -> P3
 #[test]
 fn test_multiple_calls_share_one_module_and_cycles_are_finite() {
     let ext = run(&[
@@ -204,22 +231,23 @@ fn test_multiple_calls_share_one_module_and_cycles_are_finite() {
         ),
         ("child/main.tf", "module \"parent\" { source = \"../\" }\n"),
     ]);
-    assert_eq!(ext.nodes.iter().filter(|n| n.label == "child").count(), 1);
-    assert_eq!(ext.nodes.iter().filter(|n| n.label == ".").count(), 1);
-    assert!(has_edge(&ext, "module.a", "references", "child"));
-    assert!(has_edge(&ext, "module.b", "references", "child"));
-    assert!(has_edge(&ext, "module.parent", "references", "."));
+    let (child, root) = ("Terraform module: child", "Terraform module: .");
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == child).count(), 1);
+    assert_eq!(ext.nodes.iter().filter(|n| n.label == root).count(), 1);
+    assert!(has_edge(&ext, "module.a", "module_source", child));
+    assert!(has_edge(&ext, "module.b", "module_source", child));
+    assert!(has_edge(&ext, "module.parent", "module_source", root));
     let module_edges: usize = ["module.a", "module.b", "module.parent"]
         .iter()
-        .map(|m| out_edges(&ext, m, Relation::REFERENCES))
+        .map(|m| out_edges(&ext, m, crate::model::rel("module_source")))
         .sum();
     assert_eq!(module_edges, 3);
 }
 
 /// Upstream's `test_unresolved_sources_do_not_create_topology` cases: the `source` expression of
-/// a module in `env/main.tf` (`app/main.tf` is in the corpus), and the labels Go's `references`
-/// edges of `module.app` reach.
-const UNRESOLVED_SOURCES: [(&str, &[&str]); 7] = [
+/// a module in `env/main.tf` (`app/main.tf` is in the corpus), and the labels the `references`
+/// edges of `module.app` reach (the concept nodes of D-244).
+const UNRESOLVED_SOURCES: [(&str, &[&str]); 6] = [
     ("\"hashicorp/consul/aws\"", &["hashicorp/consul/aws"]),
     (
         "\"git::https://example.com/module.git//sub?ref=v1\"",
@@ -229,18 +257,11 @@ const UNRESOLVED_SOURCES: [(&str, &[&str]); 7] = [
         "\"https://example.com/module.zip\"",
         &["https://example.com/module.zip"],
     ),
-    ("\"../missing\"", &["missing"]),
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (the `references` edge reaches `env_var_name`, which has no node)
+    ("\"../missing\"", &[]),
     ("\"../${var.name}\"", &[]),
     ("var.source", &[]),
-    ("\"../app\" + \"suffix\"", &["app"]),
 ];
 
-// pins Go v0.12.0 (a registry, git or URL source, and a local one the corpus lacks, give a
-// `references` edge to a concept node labelled with the source or the cleaned path; the first
-// string literal is the source, so `"../app" + "suffix"` is `../app` and reaches the directory
-// node `app`; an interpolated source (`"../${var.name}"`) and `var.source` reference an
-// `env_var_*` id with no node, so they give none); upstream 0.9.107 emits no `module_source` edge for any of them -> P3
 #[test]
 fn test_unresolved_sources_do_not_create_topology() {
     for (source, want) in UNRESOLVED_SOURCES {
@@ -250,15 +271,18 @@ fn test_unresolved_sources_do_not_create_topology() {
             ("app/main.tf", "resource \"aws_s3_bucket\" \"data\" {}\n"),
         ]);
         let want: BTreeSet<String> = want.iter().map(|s| (*s).to_string()).collect();
-        assert_eq!(ref_targets(&ext, "module.app"), want, "source {source}");
+        assert_eq!(
+            targets(&ext, "module.app", "references"),
+            want,
+            "source {source}"
+        );
+        assert!(
+            targets(&ext, "module.app", "module_source").is_empty(),
+            "source {source}"
+        );
     }
 }
 
-// pins Go v0.12.0 (a local source is followed into any directory that holds a corpus file, so
-// `hcl` and `vars` are directory nodes with a `contains` edge to `main.hcl` and `main.tfvars`; a
-// source outside the corpus, an excluded directory and one that only has a subdirectory of the
-// corpus are concept nodes of the cleaned path); upstream 0.9.107 follows none of the five
-// -> P3
 #[test]
 fn test_ignored_outside_and_non_tf_targets_are_not_followed() {
     let ext = run(&[
@@ -276,34 +300,22 @@ module "nested" { source = "./nested" }
         ("vars/main.tfvars", "x = 1"),
         ("nested/sub/main.tf", "variable \"x\" {}"),
     ]);
-    for (module, target) in [
-        ("module.outside", "../outside"),
-        ("module.excluded", "excluded"),
-        ("module.hcl", "hcl"),
-        ("module.vars", "vars"),
-        ("module.nested", "nested"),
-    ] {
-        assert_eq!(
-            ref_targets(&ext, module),
-            BTreeSet::from([target.to_string()]),
-            "{module}"
-        );
+    for module in ["outside", "excluded", "hcl", "vars", "nested"] {
+        let module = format!("module.{module}");
+        for relation in ["module_source", "references"] {
+            assert!(
+                targets(&ext, &module, relation).is_empty(),
+                "{module} {relation}"
+            );
+        }
     }
-    assert!(has_edge(&ext, "hcl", "contains", "main.hcl"));
-    assert!(has_edge(&ext, "vars", "contains", "main.tfvars"));
-    for concept in ["../outside", "excluded", "nested"] {
-        assert_eq!(
-            out_edges(&ext, concept, Relation::CONTAINS),
-            0,
-            "{concept} is a concept node and contains nothing"
-        );
+    for label in ["../outside", "excluded", "Terraform module: hcl"] {
+        assert!(ext.nodes.iter().all(|n| n.label != label), "{label}");
     }
 }
 
-// pins Go v0.12.0 (the source text as written: `app` and `$${literal}`, never decoded, so
-// both are concept nodes of the cleaned path, and a `source` inside the `settings` object is not
-// read); upstream 0.9.107 decodes them to `./app` and `./${literal}`, resolves both to their
-// directories, and records `module_source` on the node -> P3
+// pins the source text as written (`$${literal}` is not decoded, so it names no directory);
+// upstream 0.9.107 decodes it to `./${literal}` and reaches that directory
 #[test]
 fn test_source_literals_escapes_and_nested_source_attributes() {
     let ext = run(&[
@@ -320,11 +332,8 @@ module "escaped" { source = "./$${literal}" }
         ("${literal}/main.tf", "variable \"x\" {}"),
     ]);
     assert_eq!(
-        ref_targets(&ext, "module.app"),
-        BTreeSet::from([r"app".to_string()])
+        targets(&ext, "module.app", "module_source"),
+        BTreeSet::from(["Terraform module: app".to_string()])
     );
-    assert_eq!(
-        ref_targets(&ext, "module.escaped"),
-        BTreeSet::from(["$${literal}".to_string()])
-    );
+    assert!(targets(&ext, "module.escaped", "module_source").is_empty());
 }

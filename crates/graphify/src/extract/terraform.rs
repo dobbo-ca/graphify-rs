@@ -195,11 +195,18 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     owner = id.clone();
                     t.refs_from(&id, bbody, true);
                     if !s.is_empty() {
+                        // D-244: the edge is at the `source` attribute's line.
+                        let source_attr = bbody.and_then(|bb| {
+                            (0..bb.child_count()).filter_map(|i| bb.child(i)).find(|a| {
+                                a.kind() == "attribute"
+                                    && tf_child(*a, "identifier", src) == "source"
+                            })
+                        });
                         t.res.mod_refs.push(ModRef {
                             from_id: id.clone(),
                             source: s.clone(),
                             file: rel.to_string(),
-                            loc,
+                            loc: source_attr.map_or(loc, line),
                         });
                     }
                     // Stage C carry: capture every invocation's args so a local wrapper chain

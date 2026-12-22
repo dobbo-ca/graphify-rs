@@ -181,16 +181,20 @@ module "vpc" {
 
     // Local source resolves to the target directory node.
     assert!(
-        labels.contains("modules/proscia"),
+        labels.contains("Terraform module: modules/proscia"),
         "missing directory node for resolved local module source modules/proscia"
     );
     assert!(
-        has("module.p", "references", "modules/proscia"),
-        "expected module.p --references--> modules/proscia (dir node)"
+        has(
+            "module.p",
+            "module_source",
+            "Terraform module: modules/proscia"
+        ),
+        "expected module.p --module_source--> modules/proscia (dir node)"
     );
     // The dir node is navigable into the module's files.
     assert!(
-        has("modules/proscia", "contains", "main.tf"),
+        has("Terraform module: modules/proscia", "contains", "main.tf"),
         "expected modules/proscia --contains--> main.tf"
     );
     // Registry source becomes an external concept node.
