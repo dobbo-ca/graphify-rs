@@ -206,7 +206,7 @@ fn bash_command(
     // A command whose name shadows a defined function is that function, not a
     // program invoking another script: skip the script-invocation edge (#1756).
     if !funcs.contains(&name) {
-        let tgt = script_invocation_target(b, n, &name, src, vars);
+        let (tgt, invokes) = script_invocation_target(b, n, &name, src, vars);
         if !tgt.is_empty() {
             // At file scope, the script's own file node is the caller.
             let caller = if caller_id.is_empty() {
@@ -217,8 +217,17 @@ fn bash_command(
             b.res.edges.push(Edge {
                 source: caller,
                 target: tgt,
-                relation: Relation::CALLS,
-                confidence: Confidence::EXTRACTED,
+                // D-225: a non-shell interpreter `invokes` the script (upstream #3802).
+                relation: if invokes {
+                    rel("invokes")
+                } else {
+                    Relation::CALLS
+                },
+                confidence: if invokes {
+                    Confidence::INFERRED
+                } else {
+                    Confidence::EXTRACTED
+                },
                 weight: 1.0,
                 source_file: b.src,
                 source_location: line(n),
@@ -233,17 +242,24 @@ fn bash_command(
 
 /// Go `scriptInvocationTarget`: the file-node id of a script this command runs, or `""` when
 /// the command is not a static script invocation (a bare `./x.sh`, or a runner `bash x.sh`
-/// with a literal first argument), resolved against the invoking script's directory.
+/// with a literal first argument), resolved against the invoking script's directory. The flag
+/// is set when a non-shell interpreter runs it (D-225: `invokes`, not `calls`).
 fn script_invocation_target(
     b: &Builder,
     n: Node<'_>,
     cmd_name: &str,
     src: &[u8],
     vars: &HashMap<String, String>,
-) -> String {
+) -> (String, bool) {
+    let none = (String::new(), false);
     let Some(name_node) = n.child_by_field_name("name") else {
-        return String::new();
+        return none;
     };
+    // D-225, upstream #3802: a bare `$VAR` command word (`"$PYTHON" x.py`) stands for an
+    // interpreter; `$(...)` and a path (`"$DIR/run.sh" x.py`) do not.
+    let var = unquote(cmd_name);
+    let var_interp = var.starts_with('$') && !var.contains("$(") && !var.contains('/');
+    let invokes = var_interp || is_interpreter(cmd_name);
     let raw = if let Some(p) = script_dir_path(cmd_name, vars, true).filter(|p| p.ends_with(".sh"))
     {
         // D-145: a bare `$(dirname "$0")/x.sh` or `$ROOT/x.sh` in the script's own tree.
@@ -252,27 +268,35 @@ fn script_invocation_target(
         // Bare `./x.sh`: the command name is the script and must be a literal
         // (no $VAR/command-substitution in the name).
         if bash_has_expansion(name_node) {
-            return String::new();
+            return none;
         }
         cmd_name.to_string()
-    } else if is_script_runner(cmd_name) {
+    } else if invokes || is_shell(cmd_name) {
         match first_arg_literal(n, src, cmd_name, vars) {
-            Some(lit) => lit,
-            None => return String::new(),
+            // A variable may stand for any program: only upstream's script extensions count.
+            Some(lit)
+                if !var_interp
+                    || [".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".sh"]
+                        .iter()
+                        .any(|e| lit.ends_with(e)) =>
+            {
+                lit
+            }
+            _ => return none,
         }
     } else {
-        return String::new();
+        return none;
     };
     // A bare command must be a .sh; a runner argument may be any file.
     if gostd::path::ext(&raw).is_empty() {
-        return String::new();
+        return none;
     }
     // An absolute script path would be joined onto the script's own directory: no edge.
     if raw.starts_with('/') || leaves_root(&b.file, &raw) {
-        return String::new();
+        return none;
     }
     let dir = gostd::path::dir(&b.file);
-    make_id(&[&gostd::path::join(&[&dir, &raw])])
+    (make_id(&[&gostd::path::join(&[&dir, &raw])]), invokes)
 }
 
 /// D-107 (GHSA-g6c9-j4vm-mwq4): whether `spec`, taken relative to `file`'s directory, can name a
@@ -291,19 +315,23 @@ fn leaves_root(file: &str, spec: &str) -> bool {
     joined == ".." || joined.starts_with("../")
 }
 
-/// Go `bashScriptRunners`: the interpreters whose first non-flag argument names an invoked
-/// script.
-fn is_script_runner(name: &str) -> bool {
+/// Go `bashScriptRunners`, shell half: a shell whose first non-flag argument is a script it
+/// `calls`.
+fn is_shell(name: &str) -> bool {
+    matches!(name, "bash" | "sh" | "zsh" | "ksh" | "dash")
+}
+
+/// Go `bashScriptRunners`, interpreter half, plus upstream's `python2` and `nodejs`: the first
+/// non-flag argument is a script it `invokes` (D-225). php, deno and bun are Go's; upstream has
+/// none of them, but they do run the file.
+fn is_interpreter(name: &str) -> bool {
     matches!(
         name,
-        "bash"
-            | "sh"
-            | "zsh"
-            | "ksh"
-            | "dash"
-            | "python"
+        "python"
+            | "python2"
             | "python3"
             | "node"
+            | "nodejs"
             | "ruby"
             | "perl"
             | "php"
@@ -417,7 +445,7 @@ fn first_arg_literal(
 fn bash_code_flag(runner: &str, flag: &str) -> bool {
     match runner {
         "bash" | "sh" | "zsh" | "ksh" | "dash" => flag == "-c",
-        "python" | "python3" => flag == "-m" || flag == "-c",
+        "python" | "python2" | "python3" => flag == "-m" || flag == "-c",
         "php" => flag == "-r", // php -e is a debugger flag
         _ => flag == "-e",
     }
