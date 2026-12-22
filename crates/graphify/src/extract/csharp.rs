@@ -890,6 +890,7 @@ impl Ex<'_> {
                         self.b.add_node(&pid, &pname, line(m));
                         self.cs_contains(&type_id, &pid, m, Relation::CONTAINS);
                         self.cs_nested_calls(m, &pid, &path);
+                        self.cs_calls(m, &pid, &HashMap::new(), &tps);
                     }
                     continue;
                 }
@@ -917,6 +918,8 @@ impl Ex<'_> {
                     .push(format!("M {type_id} {mname} {mid}"));
             }
             self.cs_nested_calls(m, &mid, &path);
+            // #506: the calls no nested method binds go to the resolver.
+            self.cs_calls(m, &mid, &HashMap::new(), &tps);
         }
     }
 

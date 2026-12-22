@@ -4,7 +4,9 @@
 //! A nested type has no def, so the call resolver cannot bind to it. The extractor keeps a table
 //! of the file's nested types and their methods and binds each call it can name there once the
 //! file is read. A call it cannot (another file's nested type, a bare name that is no sibling)
-//! is left to the resolver, or dropped for a caller that is itself a nested method.
+//! is left to the resolver. #506 (D-230): a nested member records its calls for the resolver as
+//! any member does; a call bound here is taken back from the resolver, so a sibling still wins
+//! over a namesake of another file.
 
 use std::collections::{HashMap, HashSet};
 
@@ -126,6 +128,7 @@ impl Builder {
     pub(crate) fn flush_nested_calls(&mut self) {
         let pending = std::mem::take(&mut self.nested.pending);
         let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut bound: HashSet<(String, String, Loc)> = HashSet::new();
         for p in pending {
             let Some(tgt) = self
                 .nested
@@ -134,6 +137,7 @@ impl Builder {
             else {
                 continue;
             };
+            bound.insert((p.caller.clone(), p.name.clone(), p.loc));
             if tgt == p.caller || !seen.insert((p.caller.clone(), tgt.clone())) {
                 continue;
             }
@@ -146,6 +150,17 @@ impl Builder {
                 source_location: p.loc,
                 ..Edge::default()
             });
+        }
+        if !bound.is_empty() {
+            let text = &self.res.call_text;
+            let key = |c: &super::extract::Call| {
+                (
+                    text[c.caller_id as usize].clone(),
+                    text[c.callee as usize].clone(),
+                    c.loc,
+                )
+            };
+            self.res.calls.retain(|c| !bound.contains(&key(c)));
         }
     }
 }

@@ -649,3 +649,37 @@ fn test_csharp_nested_new_and_properties() {
     assert_eq!(out_of(&nodes, &edges, "Inner", "contains"), ["Size"]);
     assert_eq!(out_of(&nodes, &edges, "Size", "calls"), ["Inner.Run()"]);
 }
+
+/// #506 (D-230): a call from a nested C# or Scala member that names no nested sibling goes to the
+/// resolver (upstream binds it): `Inner.Run() -> Helper.Assist()`, and from a nested property.
+/// The D-168 guard stays: a sibling still wins over a namesake elsewhere.
+#[test]
+fn test_csharp_scala_nested_member_calls_out() {
+    let (nodes, edges) = run(&[
+        (
+            "Helper.cs",
+            "class Helper {\n public static void Assist() {}\n}\n",
+        ),
+        (
+            "Top.cs",
+            "class Top {\n public class Inner {\n  public void Run() { Helper.Assist(); }\n  public int Size { get { Helper.Assist(); return 1; } }\n }\n}\n",
+        ),
+        (
+            "Helper.scala",
+            "object Helper {\n  def assist(): Unit = {}\n}\n",
+        ),
+        (
+            "Top.scala",
+            "object Top {\n  class Inner {\n    def run(): Unit = { Helper.assist() }\n  }\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        out_of(&nodes, &edges, "Inner.Run()", "calls"),
+        ["Helper.Assist()"]
+    );
+    assert_eq!(out_of(&nodes, &edges, "Size", "calls"), ["Helper.Assist()"]);
+    assert_eq!(
+        out_of(&nodes, &edges, "Inner.run()", "calls"),
+        ["Helper.assist()"]
+    );
+}
