@@ -144,11 +144,13 @@ impl EncodeState {
             escape_html: self.escape_html,
             escape_js: true,
         };
-        append_format(&mut self.buf, json, &o).map_err(|err| Error::Marshaler {
-            go_type: go_type.to_string(),
-            source_func: "MarshalJSON",
-            err: err.to_string(),
-        })
+        append_format(&mut self.buf, json, &o)
+            .map(|_| ())
+            .map_err(|err| Error::Marshaler {
+                go_type: go_type.to_string(),
+                source_func: "MarshalJSON",
+                err: err.to_string(),
+            })
     }
 }
 

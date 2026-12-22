@@ -502,3 +502,19 @@ fn test_fowler() {
         ));
     }
 }
+
+/// Not in Go: the ASCII short cut of a folded literal keeps the two non-ASCII fold partners
+/// (K/U+212A, s/U+017F) and does not match bytes that differ only in bit 0x20.
+#[test]
+fn folded_single_rune() {
+    let k = Regexp::compile("(?i)^k$").expect("compile");
+    for s in ["k", "K", "\u{212a}"] {
+        assert!(k.match_string(s), "{s:?}");
+    }
+    let s = Regexp::compile("(?i)^s$").expect("compile");
+    for t in ["s", "S", "\u{17f}"] {
+        assert!(s.match_string(t), "{t:?}");
+    }
+    let at = Regexp::compile("(?i)^@$").expect("compile");
+    assert!(at.match_string("@") && !at.match_string("`"));
+}

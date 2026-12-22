@@ -347,6 +347,14 @@ impl<'a> DecodeState<'a> {
         &mut self,
         mut f: impl FnMut(&mut DecodeState<'a>, String) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.members(|d, q| f(d, unquote(q)))
+    }
+
+    /// [`read_object`](Self::read_object) with each name as its quoted text.
+    fn members(
+        &mut self,
+        mut f: impl FnMut(&mut DecodeState<'a>, &'a [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         match self.peek() {
             b'{' => self.off += 1,
             b'n' => {
@@ -366,11 +374,11 @@ impl<'a> DecodeState<'a> {
             let start = self.off;
             let end = self.string_end(start);
             self.off = end;
-            let name = unquote(&self.data[start..end]);
+            let data: &'a [u8] = self.data;
             self.ws();
             self.off += 1; // ':'
             self.path.push(Seg::Key(start, end));
-            let r = f(self, name);
+            let r = f(self, &data[start..end]);
             self.path.pop();
             r?;
             let c = self.peek();
@@ -395,11 +403,18 @@ impl<'a> DecodeState<'a> {
         keys: &[&str],
         mut f: impl FnMut(&mut DecodeState<'a>, &str) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.read_object(|d, name| {
+        self.members(|d, q| {
+            // The plain case: the quoted text is the key itself, so nothing is unquoted.
+            let raw = &q[1..q.len() - 1];
             let field = keys
                 .iter()
-                .find(|k| **k != "-" && **k == name.as_str())
-                .or_else(|| keys.iter().find(|k| **k != "-" && equal_fold(&name, k)));
+                .find(|k| **k != "-" && k.as_bytes() == raw)
+                .or_else(|| {
+                    let name = unquote(q);
+                    keys.iter()
+                        .find(|k| **k != "-" && **k == name.as_str())
+                        .or_else(|| keys.iter().find(|k| **k != "-" && equal_fold(&name, k)))
+                });
             match field {
                 Some(k) => f(d, k),
                 None => d.skip_value(),
@@ -849,32 +864,6 @@ const DEEP: usize = 256;
 /// memory is reserved, not committed.
 const DEEP_STACK: usize = 1 << 30;
 
-/// The deepest nesting of `data`, which `check_valid` has accepted (strings are skipped).
-fn max_depth(data: &[u8]) -> usize {
-    let (mut depth, mut max, mut in_str, mut esc) = (0usize, 0, false, false);
-    for &b in data {
-        if in_str {
-            match b {
-                _ if esc => esc = false,
-                b'\\' => esc = true,
-                b'"' => in_str = false,
-                _ => {}
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'[' | b'{' => {
-                depth += 1;
-                max = max.max(depth);
-            }
-            b']' | b'}' => depth -= 1,
-            _ => {}
-        }
-    }
-    max
-}
-
 /// Go `Unmarshal` (`v2_decode.go:110`) into `v`: the whole input is validated first, so a syntax
 /// error wins and nothing is written (`v2/arshal.go:455-464`), then decoded; the first saved
 /// error is returned after decoding finishes. The root name for the error context is `T`'s
@@ -885,8 +874,7 @@ fn max_depth(data: &[u8]) -> usize {
 /// [`DEEP_STACK`] stack, so the recursion never depends on the caller's stack size (a spawned
 /// Rust thread has 2 MiB). A panic in an `Unmarshal` impl still reaches the caller.
 pub fn unmarshal_into<T: Unmarshal + Send>(data: &[u8], v: &mut T) -> Result<(), Error> {
-    check_valid(data)?;
-    if max_depth(data) > DEEP {
+    if check_valid(data)? > DEEP {
         return std::thread::scope(|s| {
             match std::thread::Builder::new()
                 .stack_size(DEEP_STACK)

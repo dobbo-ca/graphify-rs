@@ -9,8 +9,9 @@ pub fn valid(data: &[u8]) -> bool {
 }
 
 /// Go `checkValid` (`v2_scanner.go:27`): `Ok` or the `SyntaxError`, with the decoder's texts
-/// (`jsontext/decode.go`), duplicate names and invalid UTF-8 allowed.
-pub(super) fn check_valid(data: &[u8]) -> Result<(), Error> {
+/// (`jsontext/decode.go`), duplicate names and invalid UTF-8 allowed. `Ok` holds the deepest
+/// nesting of `data`.
+pub(super) fn check_valid(data: &[u8]) -> Result<usize, Error> {
     append_format(
         &mut Vec::new(),
         data,
@@ -27,7 +28,7 @@ pub(super) fn check_valid(data: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::{Error, check_valid};
 
-    fn err(msg: &str, offset: usize) -> Result<(), Error> {
+    fn err(msg: &str, offset: usize) -> Result<usize, Error> {
         Err(Error::Syntax {
             msg: msg.to_string(),
             offset: offset as i64,

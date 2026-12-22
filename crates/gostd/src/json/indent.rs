@@ -62,6 +62,7 @@ pub fn compact(dst: &mut Vec<u8>, src: &[u8], escape_html: bool) -> Result<(), E
             escape_js: escape_html,
         },
     )
+    .map(|_| ())
 }
 
 /// Go `appendIndent` (`v2_indent.go:91`). A prefix or indent with a byte other than space or tab

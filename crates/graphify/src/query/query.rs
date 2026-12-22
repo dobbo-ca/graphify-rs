@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use gostd::json::{self, DecodeState, Error as JsonError, Unmarshal};
 use gostd::regexp::Regexp;
@@ -60,10 +61,10 @@ pub struct Graph {
     /// Go `byID`: node id to its index in `nodes` (the last node with an id wins, as in Go).
     pub(super) by_id: BTreeMap<String, usize>,
     /// Go `adj`: undirected adjacency of every link's endpoints.
-    pub(super) adj: BTreeMap<String, BTreeSet<String>>,
+    pub(super) adj: OnceLock<BTreeMap<String, BTreeSet<String>>>,
     /// Go `edge`: directed (source, target) to the indexes in `links` of its links, in link
     /// order (Go keeps the first; parallel relations are kept for B62, D-121).
-    pub(super) edge: BTreeMap<(String, String), Vec<usize>>,
+    pub(super) edge: OnceLock<BTreeMap<(String, String), Vec<usize>>>,
 }
 
 /// Go's struct decoding of `Graph` (json `nodes`, `links`, `graph`, `built_at_commit`; `Path`
@@ -198,6 +199,15 @@ impl Graph {
     /// Every link from `a` to `b`, in link order.
     fn edges_of(&self, a: &str, b: &str) -> impl Iterator<Item = &Link> {
         self.edge
+            .get_or_init(|| {
+                let mut m: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+                for (i, l) in self.links.iter().enumerate() {
+                    m.entry((l.source.clone(), l.target.clone()))
+                        .or_default()
+                        .push(i);
+                }
+                m
+            })
             .get(&(a.to_string(), b.to_string()))
             .into_iter()
             .flatten()
@@ -409,7 +419,7 @@ impl Graph {
                 break;
             }
             // BTreeSet: already in sort.Strings order.
-            for nb in self.adj.get(cur).into_iter().flatten() {
+            for nb in self.adj().get(cur).into_iter().flatten() {
                 if !undirected && self.edge_of(cur, nb).is_none() {
                     // contains is walkable upward so symbols reach their file (D-167: not method,
                     // as upstream)
@@ -453,20 +463,30 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
 }
 
 impl Graph {
-    /// Builds `by_id`, `adj` and `edge` from `nodes` and `links`.
+    /// Builds `by_id` from `nodes` and drops `adj` and `edge`, which are built again on use.
     fn reindex(&mut self) {
         self.by_id.clear();
-        self.adj.clear();
-        self.edge.clear();
+        self.adj.take();
+        self.edge.take();
         for (i, n) in self.nodes.iter().enumerate() {
             self.by_id.insert(n.id.clone(), i);
         }
-        for (i, l) in self.links.iter().enumerate() {
-            let (s, t) = (l.source.clone(), l.target.clone());
-            self.adj.entry(s.clone()).or_default().insert(t.clone());
-            self.adj.entry(t.clone()).or_default().insert(s.clone());
-            self.edge.entry((s, t)).or_default().push(i);
-        }
+    }
+
+    /// Go `g.adj`, built on first use: `query`, `def` and `callers` never read it.
+    pub(super) fn adj(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        self.adj.get_or_init(|| {
+            let mut m: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for l in &self.links {
+                m.entry(l.source.clone())
+                    .or_default()
+                    .insert(l.target.clone());
+                m.entry(l.target.clone())
+                    .or_default()
+                    .insert(l.source.clone());
+            }
+            m
+        })
     }
 
     /// The graph without the nodes `drop` accepts and the links touching them, so a dropped node
@@ -622,7 +642,7 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             direction: dir.to_string(),
             location,
             file,
-            degree: g.adj.get(other).map_or(0, |s| s.len() as i64),
+            degree: g.adj().get(other).map_or(0, |s| s.len() as i64),
             confidence: conf_tag(l),
             edge_file: l.source_file.clone(),
             edge_location: l.source_location.clone(),
