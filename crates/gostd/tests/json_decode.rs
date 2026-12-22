@@ -2132,3 +2132,30 @@ fn v1_compat_rules() {
         "json: cannot unmarshal number into Go struct field .nodes.1.id of type string"
     );
 }
+
+// ---- Added: struct_key_matching ----
+
+#[derive(Debug, Default, PartialEq)]
+struct IdDash {
+    id: String,
+    skip: String,
+}
+gostd::json_fields!(decode IdDash, "json.IdDash", { id => "id", skip => "-" });
+
+#[test]
+fn struct_key_matching() {
+    // Traced, no Go row: a key is matched after unquoting, exactly or by EqualFold, and a "-"
+    // field takes no key.
+    for doc in [r#"{"\u0069d":"a"}"#, r#"{"\u0049D":"a"}"#, r#"{"Id":"a"}"#] {
+        let got: IdDash = unmarshal(doc.as_bytes()).unwrap();
+        assert_eq!(got.id, "a", "{doc}");
+    }
+    let got: IdDash = unmarshal(br#"{"-":"a"}"#).unwrap();
+    assert_eq!(got, IdDash::default());
+
+    // Both sides of the depth that moves decoding to its own thread. Empty containers count.
+    for n in [256, 257] {
+        let doc = format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(unmarshal::<Value>(doc.as_bytes()).is_ok(), "{n}");
+    }
+}

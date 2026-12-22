@@ -556,7 +556,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
         } else {
             1.0
         };
-        let degree = g.adj.get(&nd.id).map_or(0, BTreeSet::len);
+        let degree = g.adj().get(&nd.id).map_or(0, BTreeSet::len);
         let label_len = label_of(nd).len();
         let mut score = 0.0;
         if !joined.is_empty() {
@@ -718,7 +718,7 @@ pub(super) fn relation_adj<'g>(
     want: Option<&BTreeSet<String>>,
 ) -> (Cow<'g, Adj>, BTreeMap<String, i64>) {
     let mut adj = match want {
-        None => Cow::Borrowed(&g.adj),
+        None => Cow::Borrowed(g.adj()),
         Some(_) => Cow::Owned(Adj::new()),
     };
     let mut deg: BTreeMap<String, i64> = BTreeMap::new();
@@ -754,7 +754,7 @@ fn deg_of(deg: &BTreeMap<String, i64>, id: &str) -> i64 {
 /// Go `hubThreshold`: the p99 of the degrees of every node, floored at 50.
 fn hub_threshold(g: &Graph, deg: &BTreeMap<String, i64>) -> i64 {
     let mut degrees: Vec<i64> = g.by_id.keys().map(|id| deg_of(deg, id)).collect();
-    for id in g.adj.keys() {
+    for id in g.adj().keys() {
         if !g.by_id.contains_key(id) {
             // dangling endpoints are nodes upstream
             degrees.push(deg_of(deg, id));

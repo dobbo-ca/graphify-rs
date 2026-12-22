@@ -52,13 +52,14 @@ type Res<T> = Result<T, SynErr>;
 /// Appends `src` to `dst` reformatted per `o`, Go `jsontext.AppendFormat` (jsontext/value.go:45)
 /// for the encoder and `ReadValue` then `CheckEOF` (v2_scanner.go:27-43) for the decoder. On an
 /// error `dst` is left as it was and the error is Go's legacy `SyntaxError`.
-pub(super) fn append_format(dst: &mut Vec<u8>, src: &[u8], o: &Opts) -> Result<(), Error> {
+pub(super) fn append_format(dst: &mut Vec<u8>, src: &[u8], o: &Opts) -> Result<usize, Error> {
     let orig = dst.len();
     let mut w = Walk {
         src,
         pos: 0,
         dst: &mut *dst,
         o,
+        max_depth: 0,
     };
     // Go `encoderState.WriteValue` (jsontext/encode.go:527-552) and `checkEOF`
     // (jsontext/decode.go:810).
@@ -69,7 +70,8 @@ pub(super) fn append_format(dst: &mut Vec<u8>, src: &[u8], o: &Opts) -> Result<(
             None => Ok(()),
         }
     });
-    r.map_err(|e| {
+    let depth = w.max_depth;
+    r.map(|()| depth).map_err(|e| {
         dst.truncate(orig);
         legacy(src, e)
     })
@@ -80,6 +82,8 @@ struct Walk<'a> {
     pos: usize,
     dst: &'a mut Vec<u8>,
     o: &'a Opts<'a>,
+    /// The deepest nesting seen.
+    max_depth: usize,
 }
 
 impl Walk<'_> {
@@ -108,6 +112,13 @@ impl Walk<'_> {
                 at: "in string".to_string(),
             },
         })
+    }
+
+    /// Appends to the output; the decoder only checks and has none.
+    fn put(&mut self, b: &[u8]) {
+        if !self.o.decoder {
+            self.dst.extend_from_slice(b);
+        }
     }
 
     /// Go `jsonwire.ConsumeWhitespace` (internal/jsonwire/decode.go:33).
@@ -154,7 +165,8 @@ impl Walk<'_> {
                 }
                 c @ (b'{' | b'[') => {
                     let close = c + 2; // '}' or ']'
-                    self.dst.push(c);
+                    self.max_depth = self.max_depth.max(stack.len() + 1);
+                    self.put(&[c]);
                     self.pos += 1;
                     self.ws();
                     if self.peek()? != close {
@@ -165,7 +177,7 @@ impl Walk<'_> {
                         }
                         continue;
                     }
-                    self.dst.push(close);
+                    self.put(&[close]);
                     self.pos += 1;
                 }
                 b'n' => self.literal("null")?,
@@ -183,7 +195,7 @@ impl Walk<'_> {
                 self.ws();
                 match self.peek()? {
                     b',' => {
-                        self.dst.push(b',');
+                        self.put(b",");
                         self.pos += 1;
                         self.newline(stack.len());
                         if close == b'}' {
@@ -195,7 +207,7 @@ impl Walk<'_> {
                     }
                     c if c == close => {
                         self.newline(stack.len() - 1);
-                        self.dst.push(close);
+                        self.put(&[close]);
                         self.pos += 1;
                         stack.pop();
                     }
@@ -226,7 +238,7 @@ impl Walk<'_> {
         if self.peek()? != b':' {
             return self.invalid_char(self.pos, "after object name (expecting ':')");
         }
-        self.dst.push(b':');
+        self.put(b":");
         if self.o.indent.is_some() {
             // Go `InitializeMultiline` turns on `SpaceAfterColon`
             // (internal/jsonopts/options.go:184).
@@ -252,7 +264,7 @@ impl Walk<'_> {
                 fail: Fail::Eof,
             });
         }
-        self.dst.extend_from_slice(lit.as_bytes());
+        self.put(lit.as_bytes());
         self.pos += lit.len();
         Ok(())
     }
@@ -325,7 +337,7 @@ impl Walk<'_> {
     /// Writes the string `s` (quotes included) with the HTML and JS escapes that are on.
     fn write_string(&mut self, s: &[u8]) {
         if !self.o.escape_html && !self.o.escape_js {
-            self.dst.extend_from_slice(s);
+            self.put(s);
             return;
         }
         let (mut last, mut i) = (0, 0);
@@ -406,7 +418,7 @@ impl Walk<'_> {
                 Some(_) => return self.invalid_char(n, "in number (expecting digit)"),
             }
         }
-        self.dst.extend_from_slice(&src[start..n]);
+        self.put(&src[start..n]);
         self.pos = n;
         Ok(())
     }

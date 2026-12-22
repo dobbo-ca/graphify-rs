@@ -342,3 +342,30 @@ fn explain_basename_finds_both_qualified_file_nodes() {
     let err = explain(&g, "models.py").expect_err("two files share the basename");
     assert!(matches!(err, Error::Ambiguous(_)), "err = {err:?}");
 }
+
+#[test]
+fn null_and_empty_links() {
+    for links in ["null", "[]"] {
+        let g = load_str(&format!(
+            r#"{{"nodes":[{{"id":"x_a","label":"a()"}},{{"id":"x_b","label":"b()"}}],"links":{links}}}"#
+        ));
+        let ex = explain(&g, "a()").unwrap_or_else(|e| panic!("{e}"));
+        assert!(ex.neighbors.is_empty(), "{links}: {:?}", ex.neighbors);
+        let r = path_edges(&g, "a()", "b()", 8, true);
+        assert!(r.is_err(), "{links}: {r:?}");
+    }
+}
+
+#[test]
+fn without_nodes_rebuilds_the_lazy_indexes() {
+    let g = load_sample();
+    // Builds `adj` and `edge` on the full graph first.
+    path_edges(&g, "a()", "c()", 8, false).unwrap_or_else(|e| panic!("{e}"));
+    let g = g.without_nodes(|n| n.id == "y_c");
+    let ex = explain(&g, "b()").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        ex.neighbors.len() == 1 && ex.neighbors[0].degree == 1,
+        "neighbors = {:?}",
+        ex.neighbors
+    );
+}

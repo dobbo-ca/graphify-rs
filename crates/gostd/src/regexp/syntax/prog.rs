@@ -147,6 +147,10 @@ impl Inst {
                     return Some(0);
                 }
                 if fold_case(self.arg) {
+                    // Two ASCII runes share a folding orbit only as a case pair.
+                    if r < 0x80 && r0 < 0x80 {
+                        return (r as u8).eq_ignore_ascii_case(&(r0 as u8)).then_some(0);
+                    }
                     let mut r1 = fold_rune(r0);
                     while r1 != r0 {
                         if r == r1 {
