@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
+use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, trim_space};
 
@@ -36,6 +37,11 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             in_err: false,
             py_scope: Vec::new(),
             py_scoped: HashSet::new(),
+            py_marks: if py_is_test_module(rel) {
+                py_pytestmarks(root, src)
+            } else {
+                Vec::new()
+            },
         };
 
         for i in 0..root.child_count() {
@@ -66,6 +72,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             p.py_calls(func, &id, !dyn_ && !method, src);
         }
         py_rationale(&mut p.b, root, src);
+        py_fixture_shadows(root, "", src, &mut p.b.res.py_fixtures);
         p.b.res
     })
 }
@@ -82,6 +89,11 @@ pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 /// D-235: the mark on a receiver whose first name the function around the call binds without a
 /// type, or to a module by `import m`: it is not the class of that name.
 pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
+
+/// D-236: the mark on an untouched, unannotated parameter of a pytest test or fixture; the
+/// resolver binds it through the class the visible fixture of that name gives, else by name as
+/// before.
+pub(crate) const PY_FIXTURE_RECV: &str = "\x00fx:";
 
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
 /// below it alone: `func` and the body are those of the function around. `outer` is the function
@@ -131,6 +143,9 @@ struct Py<'t> {
     py_scope: Vec<HashMap<String, bool>>,
     /// D-235: the nested classes an annotation of a method sees, by the start of its def.
     py_scoped: HashSet<(u32, String)>,
+    /// D-236: the assignments of a test module to `pytestmark` or to a `parametrize` mark, each
+    /// with the module or class around it.
+    py_marks: Vec<(Node<'t>, Node<'t>)>,
 }
 
 impl<'t> Py<'t> {
@@ -349,6 +364,7 @@ impl<'t> Py<'t> {
         }
 
         if let Some(body) = n.child_by_field_name("body") {
+            py_fixture_shadows(body, &class_id, src, &mut self.b.res.py_fixtures);
             self.py_scope.push(HashMap::new());
             self.py_members(body, &class_id, &name, owner.is_some(), src);
             self.py_scope.pop();
@@ -574,6 +590,29 @@ impl<'t> Py<'t> {
             return;
         };
         let params = func.child_by_field_name("parameters");
+        // D-236: a fixture of any module is recorded, for a star import; only the parameters
+        // in a test module are typed.
+        let fixture = py_fixture_name(func, src);
+        let mut fix_params: HashSet<String> = HashSet::new();
+        if py_is_test_module(&self.b.file)
+            && (fixture.is_some() || field_text(func, "name", src).starts_with("test"))
+        {
+            fix_params = py_fixture_params(func, &self.py_marks, src);
+        }
+        if let Some(name) = fixture {
+            let mut typ = py_fixture_type(func, src, &self.py_scoped);
+            let first = typ.split('.').next().unwrap_or("");
+            if !typ.is_empty() && py_reassigned(func, first, src) {
+                typ.clear();
+            }
+            let mut record = format!("{caller_id}\t{name}\t{typ}");
+            // an import of a `name=` fixture names its def
+            let def = field_text(func, "name", src);
+            if def != name {
+                record = format!("{record}\t{def}");
+            }
+            self.b.res.py_fixtures.push(record);
+        }
         fn within(c: Node<'_>, of: Option<Node<'_>>) -> bool {
             of.is_some_and(|of| c.start_byte() >= of.start_byte() && c.end_byte() <= of.end_byte())
         }
@@ -888,6 +927,16 @@ impl<'t> Py<'t> {
                 {
                     typed = true;
                     recv.clone_from(t);
+                } else if !c.prop
+                    && c.caller == caller_id
+                    && fix_params.contains(&recv)
+                    && !mods.contains_key(&(c.caller.clone(), recv.clone()))
+                    // no lambda around the call binds it
+                    && !bound.get(&recv).is_some_and(|r| {
+                        (r.iter()).any(|&(lo, hi)| lo != func.start_byte() && lo <= c.at && c.at < hi)
+                    })
+                {
+                    recv.insert_str(0, PY_FIXTURE_RECV);
                 } else if !is_self_recv(&recv) {
                     let first = recv.split('.').next().unwrap_or("");
                     let (val, in_fn) = imported(&c.caller, first, c.at);
@@ -1313,6 +1362,10 @@ static PY_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// class.
 static PY_CLASS_NAME: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^[A-Z]\w*$"));
 
+/// D-236: [`PY_CLASS_NAME`], by itself or after dotted names (`mod.X`).
+static PY_DOTTED_CLASS: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"^(\w+\.)*[A-Z]\w*$"));
+
 /// Go `pyLocalTyper` (`python.go:259`), as a function of the node: run over every node of a
 /// function, it maps the locals to their class in `types`, from a parameter annotation
 /// (`c: Client`) or a constructor binding (`c = Client()`). A local also bound by anything else
@@ -1417,6 +1470,354 @@ fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &HashSet<(u32, S
     match found.as_slice() {
         [d] if scoped.contains(d) => format!("{PY_NESTED_RECV}{}", d.1),
         [(_, t)] if PY_CLASS_NAME.match_string(t) => t.clone(),
+        _ => String::new(),
+    }
+}
+
+/// D-236: whether pytest collects the file (upstream `_python_is_test_module`).
+fn py_is_test_module(file: &str) -> bool {
+    let base = path::base(file);
+    base == "conftest.py"
+        || base.ends_with("_test.py")
+        || base.starts_with("test_") && base.ends_with(".py")
+}
+
+/// The decorators of the decorated_definition around `n`, each as its expression.
+fn py_decorator_exprs(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let deco = n.parent().filter(|p| p.kind() == "decorated_definition");
+    deco.into_iter().flat_map(|d| {
+        (0..d.named_child_count())
+            .filter_map(move |i| d.named_child(i))
+            .filter(|c| c.kind() == "decorator")
+            .filter_map(|c| c.named_child(0))
+    })
+}
+
+/// The value of the keyword argument `name` of the call `call`.
+fn py_keyword<'t>(call: Node<'t>, name: &str, src: &[u8]) -> Option<Node<'t>> {
+    let args = call.child_by_field_name("arguments")?;
+    (0..args.named_child_count())
+        .filter_map(|i| args.named_child(i))
+        .find(|a| a.kind() == "keyword_argument" && field_text(*a, "name", src) == name)
+        .and_then(|a| a.child_by_field_name("value"))
+}
+
+/// The texts of the string literals under `n`.
+fn py_strings(n: Node<'_>, src: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    super::builder::walk(Some(n), |c| {
+        if c.kind() == "string_content" {
+            out.push(node_text(c, src).into_owned());
+        }
+        true
+    });
+    out
+}
+
+/// D-236: the fixture name `func` defines: its own, or the `name=` of its decorator.
+fn py_fixture_name(func: Node<'_>, src: &[u8]) -> Option<String> {
+    py_decorator_exprs(func).find_map(|e| {
+        let call = Some(e).filter(|e| e.kind() == "call");
+        let f = call.map_or(Some(e), |c| c.child_by_field_name("function"))?;
+        if !matches!(
+            &*node_text(f, src),
+            "pytest.fixture" | "fixture" | "pytest_asyncio.fixture"
+        ) {
+            return None;
+        }
+        let name = call.and_then(|c| py_keyword(c, "name", src));
+        let name = name.and_then(|n| py_strings(n, src).pop());
+        Some(name.unwrap_or_else(|| field_text(func, "name", src)))
+    })
+}
+
+/// D-236: what `block`, the body of a module (`scope` "") or class, binds that is no fixture the
+/// extractor knows: a def under a decorator, or `name = call()`. Each hides a farther fixture of
+/// that name; recorded as `scope\tname`.
+fn py_fixture_shadows(block: Node<'_>, scope: &str, src: &[u8], out: &mut Vec<String>) {
+    super::builder::walk(Some(block), |c| {
+        let name = match c.kind() {
+            "function_definition" => (py_decorator_exprs(c).next().is_some()
+                && py_fixture_name(c, src).is_none())
+            .then(|| c.child_by_field_name("name"))
+            .flatten(),
+            "assignment" => (c.child_by_field_name("right"))
+                .filter(|r| r.kind() == "call")
+                .and_then(|_| c.child_by_field_name("left"))
+                .filter(|l| l.kind() == "identifier"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            out.push(format!("{scope}\t{}", node_text(n, src)));
+        }
+        !matches!(c.kind(), "function_definition" | "class_definition")
+    });
+}
+
+/// D-236: whether the module around `func` assigns `name`: it is then not the class imported
+/// under that name.
+fn py_reassigned(func: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut root = func;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let mut found = false;
+    super::builder::walk(Some(root), |c| {
+        found |= c.kind() == "assignment" && field_text(c, "left", src) == name;
+        !matches!(c.kind(), "function_definition" | "class_definition")
+    });
+    found
+}
+
+/// The plain names a binding target binds: `x.a = ...` and `x[0] = ...` bind none.
+fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
+    let Some(t) = t else { return };
+    match t.kind() {
+        "identifier" => {
+            out.insert(node_text(t, src).into_owned());
+        }
+        "attribute" | "subscript" => {}
+        _ => {
+            for i in 0..t.named_child_count() {
+                py_plain_targets(t.named_child(i), src, out);
+            }
+        }
+    }
+}
+
+/// D-236: the names the body of `func` binds anew in its own scope. Imports are not among them.
+fn py_rebound(func: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    super::builder::walk(func.child_by_field_name("body"), |c| {
+        match c.kind() {
+            "lambda" => return false,
+            "function_definition" => {
+                py_plain_targets(c.child_by_field_name("name"), src, &mut out);
+                super::builder::walk(Some(c), |g| {
+                    if g.kind() == "nonlocal_statement" {
+                        py_plain_targets(Some(g), src, &mut out);
+                    }
+                    true
+                });
+                return false;
+            }
+            "class_definition" => py_plain_targets(c.child_by_field_name("name"), src, &mut out),
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                py_plain_targets(c.child_by_field_name("left"), src, &mut out);
+            }
+            "named_expression" => py_plain_targets(c.child_by_field_name("name"), src, &mut out),
+            "as_pattern" => py_plain_targets(c.child_by_field_name("alias"), src, &mut out),
+            "global_statement" | "nonlocal_statement" | "delete_statement" | "case_pattern" => {
+                py_plain_targets(Some(c), src, &mut out);
+            }
+            _ => {}
+        }
+        true
+    });
+    out
+}
+
+/// The identifier parameters of `func` (no annotation, no default, no star), but self and cls.
+fn py_plain_params(func: Node<'_>, src: &[u8]) -> Vec<String> {
+    let params = func.child_by_field_name("parameters");
+    (0..params.map_or(0, |p| p.named_child_count()))
+        .filter_map(|i| params.and_then(|p| p.named_child(i)))
+        .filter(|p| p.kind() == "identifier")
+        .map(|p| node_text(p, src).into_owned())
+        .filter(|n| n != "self" && n != "cls")
+        .collect()
+}
+
+/// D-236: the `pytestmark = ...` and `... = ...parametrize(...)` assignments outside the defs,
+/// each with the module or class around it.
+fn py_pytestmarks<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
+    let mut out = Vec::new();
+    super::builder::walk(Some(root), |c| {
+        if c.kind() == "assignment"
+            && (field_text(c, "left", src) == "pytestmark"
+                || field_text(c, "right", src).contains("parametrize"))
+        {
+            let mut scope = c;
+            while let Some(p) = scope.parent() {
+                scope = p;
+                if p.kind() == "class_definition" {
+                    break;
+                }
+            }
+            out.push((scope, c));
+        }
+        c.kind() != "function_definition"
+    });
+    out
+}
+
+/// D-236: the parameters of the test or fixture `func` that a fixture of their name fills: not one
+/// the body rebinds, a `parametrize` without `indirect` gives a value, or `@patch` passes a mock.
+/// ponytail: `pytest_generate_tests` and hypothesis `@given` are not read.
+fn py_fixture_params(
+    func: Node<'_>,
+    assigns: &[(Node<'_>, Node<'_>)],
+    src: &[u8],
+) -> HashSet<String> {
+    // The decorators of the def and of the classes around it, and their `pytestmark`s.
+    let mut marks: Vec<Node<'_>> = py_decorator_exprs(func).collect();
+    let mut at = func.parent();
+    while let Some(n) = at {
+        if n.kind() == "class_definition" {
+            marks.extend(py_decorator_exprs(n));
+        }
+        at = n.parent();
+    }
+    let named = |name: &str| {
+        let name = name.to_string();
+        (assigns.iter())
+            .filter(move |(_, a)| field_text(*a, "left", src) == name)
+            .filter_map(|&(s, a)| Some((s, a.child_by_field_name("right")?)))
+    };
+    marks.extend(
+        named("pytestmark")
+            .filter(|(s, _)| s.start_byte() <= func.start_byte() && func.end_byte() <= s.end_byte())
+            .map(|(_, m)| m),
+    );
+    // a mark held in a variable of the module
+    let mut held: Vec<Node<'_>> = Vec::new();
+    for &m in &marks {
+        super::builder::walk(Some(m), |c| {
+            if c.kind() == "identifier" {
+                held.extend(named(&node_text(c, src)).map(|(_, v)| v));
+            }
+            true
+        });
+    }
+    marks.extend(held);
+    let mut patched = 0;
+    let mut given: HashSet<String> = HashSet::new();
+    let mut unread = false;
+    for m in marks {
+        super::builder::walk(Some(m), |c| {
+            if c.kind() != "call" {
+                return true;
+            }
+            let f = field_text(c, "function", src);
+            if f == "patch" || f.ends_with(".patch") || f.ends_with("patch.object") {
+                patched += 1;
+            }
+            if !f.ends_with("parametrize") {
+                return true;
+            }
+            let first = c
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+                .filter(|a| a.kind() != "keyword_argument");
+            let names = first.or_else(|| py_keyword(c, "argnames", src));
+            let indirect = py_keyword(c, "indirect", src);
+            if indirect.is_some_and(|i| i.kind() == "true") {
+                return false;
+            }
+            let indirect = indirect.map_or_else(Vec::new, |i| py_strings(i, src));
+            match names.filter(|n| matches!(n.kind(), "string" | "list" | "tuple")) {
+                Some(n) => given.extend(
+                    (py_strings(n, src).iter())
+                        .flat_map(|s| s.split(','))
+                        .map(|s| trim_space(s).to_string())
+                        .filter(|s| !indirect.contains(s)),
+                ),
+                None => unread = true,
+            }
+            false
+        });
+    }
+    if unread {
+        return HashSet::new();
+    }
+    let rebound = py_rebound(func, src);
+    (py_plain_params(func, src).into_iter())
+        .skip(patched)
+        .filter(|n| !rebound.contains(n) && !given.contains(n))
+        .collect()
+}
+
+/// The class a return annotation names, as upstream `_python_annotation_class`: `X`, `mod.X`, or
+/// that of `Iterator[...]` and its like.
+fn py_annotation_class(n: Node<'_>, src: &[u8]) -> Option<String> {
+    match n.kind() {
+        "type" => py_annotation_class(n.named_child(0)?, src),
+        "identifier" | "attribute" => Some(node_text(n, src).into_owned()),
+        "generic_type" => {
+            let head = node_text(n.named_child(0)?, src);
+            if !matches!(
+                &*head,
+                "Iterator"
+                    | "Iterable"
+                    | "Generator"
+                    | "AsyncIterator"
+                    | "AsyncIterable"
+                    | "AsyncGenerator"
+            ) {
+                return None;
+            }
+            py_annotation_class(n.named_child(1)?.named_child(0)?, src)
+        }
+        _ => None,
+    }
+}
+
+/// D-236: the class the fixture `func` gives, as written (`X`, `mod.X`), or "" when that is not
+/// one class. A return annotation alone decides; else every `return` and `yield` of a value must
+/// name it, as `X()`, `mod.X()` or a local of one class.
+fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &HashSet<(u32, String)>) -> String {
+    let class = |t: &str| PY_DOTTED_CLASS.match_string(t);
+    let first = |t: &str| t.split('.').next().unwrap_or("").to_string();
+    if let Some(ann) = func.child_by_field_name("return_type") {
+        return py_annotation_class(ann, src)
+            .filter(|t| class(t) && !scoped.contains(&(func.start_byte(), first(t))))
+            .unwrap_or_default();
+    }
+    // The locals of the fixture's own scope, as py_local_typer types them; a parameter without
+    // an annotation and a `+=` leave none.
+    let mut types: HashMap<String, String> = HashMap::new();
+    for p in py_plain_params(func, src) {
+        bind_type(&mut types, &p, "");
+    }
+    let ret = |f: Node<'_>| py_call_ret(func, f, src, scoped);
+    let mut returned: Vec<Node<'_>> = Vec::new();
+    let mut from = false;
+    for part in ["parameters", "body"] {
+        super::builder::walk(func.child_by_field_name(part), |c| {
+            match c.kind() {
+                "function_definition" | "class_definition" | "lambda" => return false,
+                "return_statement" => returned.extend(c.named_child(0)),
+                "yield" => {
+                    from |= (0..c.child_count())
+                        .any(|i| c.child(i).is_some_and(|k| k.kind() == "from"));
+                    returned.extend(c.named_child(0));
+                }
+                "augmented_assignment" => {
+                    py_untype(c.child_by_field_name("left"), &mut types, src);
+                }
+                _ => {}
+            }
+            py_local_typer(c, &mut types, src, &ret, scoped);
+            true
+        });
+    }
+    let mut own = py_rebound(func, src);
+    own.extend(py_plain_params(func, src));
+    let mut found: HashSet<String> = HashSet::new();
+    for v in returned {
+        let t = match v.kind() {
+            "call" => Some(field_text(v, "function", src)).filter(|t| !own.contains(&first(t))),
+            "identifier" => types
+                .get(node_text(v, src).as_ref())
+                // a class the fixture defines or assigns is not the module's
+                .filter(|t| !own.contains(*t))
+                .cloned(),
+            _ => None,
+        };
+        found.insert(t.filter(|t| class(t)).unwrap_or_default());
+    }
+    match found.into_iter().collect::<Vec<_>>().as_slice() {
+        [t] if !from => t.clone(),
         _ => String::new(),
     }
 }

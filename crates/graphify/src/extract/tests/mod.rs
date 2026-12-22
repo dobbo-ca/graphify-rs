@@ -92,6 +92,7 @@ mod upstream_owned_type_sources;
 mod upstream_parked_call_site_file;
 mod upstream_phantom_cross_package_call;
 mod upstream_phantom_external_import;
+mod upstream_python_pytest_fixture_receivers;
 mod upstream_python_ring_submodule_import;
 mod upstream_rationale;
 mod upstream_reference_binding_scale;

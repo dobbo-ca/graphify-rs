@@ -407,6 +407,9 @@ pub struct Result {
     pub cpp_types: Vec<String>,
     /// graphify-rs-0gc.59 (D-137): the ids of the Python methods that are a `@property`.
     pub py_props: Vec<String>,
+    /// D-236 (#345): the pytest fixtures of a Python module, as `id\tname\tType` (`Type` as
+    /// written, empty when unknown).
+    pub py_fixtures: Vec<String>,
     /// D-193: what a Pascal file leaves to the corpus (`pascal.rs`), as `u\tmodule id\tline\tunit`
     /// (a `uses` entry), `b\tclass id\tline\tbase` (a base class declared elsewhere) and
     /// `c\tcaller id\tline\tcallee` (a call the file cannot place).
@@ -451,6 +454,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     go_pkg => "GoPkg" omitempty,
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,
+    py_fixtures => "PyFixtures" omitempty,
     pas => "Pas" omitempty,
     over_budget => "OverBudget" omitempty,
     plain_c => "PlainC" omitempty,
