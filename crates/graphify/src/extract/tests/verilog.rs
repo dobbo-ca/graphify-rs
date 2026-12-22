@@ -217,3 +217,48 @@ fn test_verilog_field_of_super_type_adds_no_reference_d200() {
         .collect();
     assert_eq!(rels, ["inherits"]);
 }
+
+/// #357 (D-227): `import pkg::*;` gives `imports_from` from the enclosing module, or from the file
+/// at file scope, to the package (upstream `extractors/verilog.py` `package_import_declaration`).
+/// A package of the corpus is the target; another name is a stub.
+#[test]
+fn test_verilog_package_imports_d227() {
+    kinds::register_kinds();
+    let edges = crate::extract::tests::util::extract_all(&[
+        ("pkg.sv", "package pkg; typedef int t; endpackage\n"),
+        (
+            "top.v",
+            "module sub(input a); endmodule\nmodule top(input a); import pkg::*; sub u0(.a(a)); endmodule\n",
+        ),
+        (
+            "cls.sv",
+            "import pkg::*;\nimport other::x, pkg::t;\nclass Base; endclass\n",
+        ),
+    ]);
+    let mut got: Vec<String> = edges
+        .iter()
+        .filter(|(_, r, _)| r == "imports_from")
+        .map(|(s, _, t)| format!("{s} -> {t}"))
+        .collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(
+        got,
+        ["cls.sv -> other", "cls.sv -> pkg", "top -> pkg"],
+        "{edges:?}"
+    );
+    let mut results = Vec::new();
+    for (f, src) in [
+        ("pkg.sv", "package pkg; endpackage\n"),
+        ("m.sv", "module m; import pkg::*; endmodule\n"),
+    ] {
+        results.push(crate::extract::file_from_bytes(f, src.as_bytes()));
+    }
+    let ext = resolve(&results, &["pkg.sv".into(), "m.sv".into()], 1);
+    let e = ext
+        .edges
+        .iter()
+        .find(|e| e.relation.as_str() == "imports_from")
+        .expect("imports_from");
+    assert_eq!(e.confidence, crate::model::Confidence::EXTRACTED);
+}
