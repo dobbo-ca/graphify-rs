@@ -914,3 +914,11 @@ fn test_python_class_method_is_a_method_edge_not_contains() {
         ],
     );
 }
+
+// #531: `make_id` drops `_`, so an inner `_` has the id of the def around it.
+#[test]
+fn test_python_underscore_def_two_levels_deep_ends() {
+    let src = "def f():\n    def g():\n        def _():\n            x()\n\ndef x():\n    pass\n";
+    let got = py_edges(&[("a.py", src)], &[Relation::CALLS]);
+    assert_eq!(got, vec!["g() -calls-> x()"]);
+}
