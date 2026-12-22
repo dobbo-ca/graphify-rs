@@ -1687,14 +1687,20 @@ fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
     super::builder::walk(Some(root), |c| {
         match c.kind() {
-            "function_definition" | "class_definition" | "lambda" => return false,
-            "assignment" | "augmented_assignment" | "for_statement" => {
+            "lambda" => return false,
+            "assignment"
+            | "augmented_assignment"
+            | "for_statement"
+            | "function_definition"
+            | "class_definition" => {
                 // `N: T` binds nothing.
                 if c.kind() == "assignment" && c.child_by_field_name("right").is_none() {
                     return true;
                 }
                 let mut names = HashSet::new();
-                py_plain_targets(c.child_by_field_name("left"), src, &mut names);
+                let def = matches!(c.kind(), "function_definition" | "class_definition");
+                let target = c.child_by_field_name(if def { "name" } else { "left" });
+                py_plain_targets(target, src, &mut names);
                 let mut at = c.parent();
                 while let Some(p) = at {
                     if p.kind() == "try_statement" {
@@ -1710,6 +1716,8 @@ fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
                     at = p.parent();
                 }
                 out.extend(names);
+                // What a body binds is its own.
+                return !def;
             }
             _ => {}
         }

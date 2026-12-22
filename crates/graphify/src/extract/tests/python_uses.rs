@@ -299,6 +299,8 @@ fn a_module_rebind_makes_no_edge_but_a_fallback_does() {
     let f = "def f():\n    return Response.code\n";
     for head in [
         "from models import Response\nResponse = object\n",
+        "from models import Response\nclass Response(Response):\n    extra = 1\n",
+        "from models import Response\ndef Response():\n    pass\n",
         "from models import Response\nif X:\n    Response = None\n",
         "from models import Response\ntry:\n    import y\nexcept ImportError:\n    Response = None\n",
     ] {
