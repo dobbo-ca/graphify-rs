@@ -129,3 +129,32 @@ fn test_update_rejects_unknown_option_and_export_takes_graph() {
     assert!(out.stdout.starts_with("wrote "), "{:?}", out.stdout);
     assert!(read(&r.join("graphify-out/graph.graphml")).contains("F()"));
 }
+
+// #542: the cached wrapper module keeps its null-label inputs, so an update that re-extracts only
+// the caller composes the same computed_name as a clean build.
+#[test]
+fn test_update_keeps_null_label_computed_name() {
+    let root = TempDir::new();
+    let r = root.path();
+    std::fs::create_dir_all(root.join("modules/label")).expect("mkdir");
+    std::fs::create_dir_all(root.join("root")).expect("mkdir");
+    root.write(
+        "modules/label/main.tf",
+        "variable \"name\" {}\n\nmodule \"this\" {\n  source = \"cloudposse/label/null\"\n  stage  = \"prod\"\n  name   = var.name\n}\n",
+    );
+    let caller = "module \"label\" {\n  source = \"../modules/label\"\n  name   = \"app\"\n}\n";
+    root.write("root/main.tf", caller);
+    let graph = root.join("graphify-out/graph.json");
+    let computed = || {
+        let g = read(&graph);
+        let at = g.find("\"computed_name\":").expect("computed_name");
+        g[at..].split(',').next().unwrap_or("").to_string()
+    };
+    ok_in(r, &["build", s(r)], &[]);
+    let built = computed();
+    assert!(built.contains("\"prod-app\""), "{built}");
+
+    root.write("root/main.tf", &format!("{caller}# touched\n"));
+    ok_in(r, &["update", s(r)], &[]);
+    assert_eq!(computed(), built);
+}

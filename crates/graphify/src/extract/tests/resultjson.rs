@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use gostd::json::unmarshal;
 
+use crate::extract::nulllabel::SegState;
 use crate::extract::{
     Call, Def, Imp, ImportAlias, LabelInputs, MdRef, ModInvoke, ModRef, NullLabelRef, Result,
     SegVal, TypeRef,
@@ -144,7 +145,24 @@ fn full() -> Result {
             NullLabelRef {
                 node_id: s(1),
                 scope: s(2),
-                inputs: LabelInputs::default(),
+                inputs: LabelInputs {
+                    scalars: BTreeMap::from([(
+                        s(3),
+                        SegVal {
+                            val: s(4),
+                            state: SegState::Known,
+                        },
+                    )]),
+                    attrs: vec![s(5)],
+                    attr_state: SegState::Empty,
+                    delimiter: s(6),
+                    label_order: vec![s(7)],
+                    value_case: s(8),
+                    has_context: true,
+                    unresolved: true,
+                    var_refs: BTreeMap::from([(s(9), s(10))]),
+                    context_ref: s(11),
+                },
             },
             NullLabelRef {
                 node_id: s(3),
