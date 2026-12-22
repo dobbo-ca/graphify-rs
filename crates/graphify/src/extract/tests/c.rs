@@ -164,7 +164,8 @@ fn include_binds_a_header_by_path_suffix_d238() {
             "include/util.h",
             "include/liba/bus.h",
             "include/cased.h",
-            "x/inc/near.h",
+            // At the scan root: main's target, not the nearer `x/inc/near.h`.
+            "near.h",
         ])
     );
     // An angle include under a system directory keeps its stub; the quoted spelling binds.

@@ -5304,7 +5304,8 @@ fn resolve_c_header(im: &Imp, corpus: &Corpus) -> String {
         f.strip_suffix(s)
             .is_some_and(|d| d.is_empty() || d.ends_with('/'))
     };
-    if spec.contains('/') && named.contains(&spec) {
+    // A header at the scan root keeps the target main gave it, bare name or not.
+    if named.contains(&spec) {
         return spec;
     }
     let mut hits: Vec<&String> = named.iter().filter(|f| ends(f, &spec)).collect();
