@@ -18,6 +18,8 @@ struct Pending {
     scope: String,
     /// The receiver path (`Outer.Inner` of `Outer.Inner.m()`), empty for a bare or `this` call.
     segs: Vec<String>,
+    /// #493: the methods called on the receiver before `name` (`make` of `x.make().done()`).
+    calls: Vec<String>,
     name: String,
     loc: Loc,
 }
@@ -28,6 +30,8 @@ pub(crate) struct Nested {
     pub(crate) scope: String,
     /// Nested type path (`Left.Builder`) -> method name -> node id.
     types: HashMap<String, HashMap<String, String>>,
+    /// #493: (nested type path, method name) -> the declared return type, as written.
+    rets: HashMap<(String, String), Vec<String>>,
     pending: Vec<Pending>,
 }
 
@@ -43,6 +47,11 @@ impl Nested {
             .insert(name.to_string(), id.to_string());
     }
 
+    /// #493: the declared return type of a nested method.
+    pub(crate) fn add_ret(&mut self, path: &str, name: &str, ret: Vec<String>) {
+        self.rets.insert((path.to_string(), name.to_string()), ret);
+    }
+
     pub(crate) fn call(
         &mut self,
         caller: &str,
@@ -51,10 +60,24 @@ impl Nested {
         name: &str,
         loc: Loc,
     ) {
+        self.call_chain(caller, scope, segs, Vec::new(), name, loc);
+    }
+
+    /// #493: a call of `name` on what `calls`, in turn, return from the receiver `segs`.
+    pub(crate) fn call_chain(
+        &mut self,
+        caller: &str,
+        scope: &str,
+        segs: Vec<String>,
+        calls: Vec<String>,
+        name: &str,
+        loc: Loc,
+    ) {
         self.pending.push(Pending {
             caller: caller.to_string(),
             scope: scope.to_string(),
             segs,
+            calls,
             name: name.to_string(),
             loc,
         });
@@ -63,28 +86,38 @@ impl Nested {
     /// The method `name` of the nested type the receiver `segs` names from `scope`: the nearest
     /// enclosing type that has such a nested type, else a type of that whole path. A path no scope
     /// reaches (a top-level or imported type) binds nothing.
-    fn target(&self, scope: &str, segs: &[String], name: &str) -> Option<&str> {
-        let ty = if segs.is_empty() {
-            self.types.get(scope)
-        } else {
-            let tail = segs.join(".");
-            let mut q = scope;
-            loop {
-                let full = if q.is_empty() {
-                    tail.clone()
-                } else {
-                    format!("{q}.{tail}")
-                };
-                if let Some(t) = self.types.get(&full) {
-                    break Some(t);
-                }
-                if q.is_empty() {
-                    break None;
-                }
-                q = q.rfind('.').map_or("", |i| &q[..i]);
+    /// #493: a call in `calls` first moves to the nested type its method returns, read from
+    /// that method's type outward.
+    fn target(&self, scope: &str, segs: &[String], calls: &[String], name: &str) -> Option<&str> {
+        let mut ty = self.type_path(scope, segs)?;
+        for c in calls {
+            let ret = self.rets.get(&(ty.clone(), c.clone()))?;
+            ty = self.type_path(&ty, ret)?;
+        }
+        self.types.get(&ty)?.get(name).map(String::as_str)
+    }
+
+    /// The nested type path `segs` names from `scope` (`scope` itself when empty).
+    fn type_path(&self, scope: &str, segs: &[String]) -> Option<String> {
+        if segs.is_empty() {
+            return self.types.contains_key(scope).then(|| scope.to_string());
+        }
+        let tail = segs.join(".");
+        let mut q = scope;
+        loop {
+            let full = if q.is_empty() {
+                tail.clone()
+            } else {
+                format!("{q}.{tail}")
+            };
+            if self.types.contains_key(&full) {
+                return Some(full);
             }
-        };
-        ty?.get(name).map(String::as_str)
+            if q.is_empty() {
+                return None;
+            }
+            q = q.rfind('.').map_or("", |i| &q[..i]);
+        }
     }
 }
 
@@ -96,7 +129,7 @@ impl Builder {
         for p in pending {
             let Some(tgt) = self
                 .nested
-                .target(&p.scope, &p.segs, &p.name)
+                .target(&p.scope, &p.segs, &p.calls, &p.name)
                 .map(str::to_string)
             else {
                 continue;

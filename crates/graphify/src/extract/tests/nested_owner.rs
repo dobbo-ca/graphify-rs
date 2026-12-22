@@ -590,3 +590,42 @@ fn test_cpp_receivers_typed_by_a_nested_type() {
         );
     }
 }
+
+/// #493: a Scala parameter or local typed by a nested type, `new Outer.Inner()` and chains
+/// through a nested method's declared return type bind to the method of that owner's type.
+/// Upstream binds by the last name (`Left.Builder` receivers reach `Right.Builder`), which is
+/// not copied.
+#[test]
+fn test_scala_receivers_typed_by_a_nested_type() {
+    let types = "object Left {\n  class Builder {\n    def make(): Builder = this\n    def done(): Unit = {}\n  }\n}\nobject Right {\n  class Builder {\n    def make(): Builder = this\n    def done(): Unit = {}\n  }\n}\n";
+    for (body, want) in [
+        ("def run(b: Left.Builder): Unit = { b.done() }", "L4"),
+        (
+            "def run(): Unit = { val c: Right.Builder = null; c.done() }",
+            "L10",
+        ),
+        (
+            "def run(): Unit = { val d = new Left.Builder(); d.done() }",
+            "L4",
+        ),
+        (
+            "def run(): Unit = { new Left.Builder().make().done() }",
+            "L4",
+        ),
+        ("def run(): Unit = { new Right.Builder().done() }", "L10"),
+    ] {
+        let src = format!("{types}object App {{\n  {body}\n}}\n");
+        let (nodes, edges) = run(&[("T.scala", &src)]);
+        let label = |id: &str| nodes.iter().find(|n| n.id == id);
+        let got: Vec<_> = edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .filter_map(|e| {
+                let (s, t) = (label(&e.source)?, label(&e.target)?);
+                (s.label == "App.run()" && t.label == "Builder.done()")
+                    .then(|| t.source_location.clone())
+            })
+            .collect();
+        assert_eq!(got, [want], "{body}");
+    }
+}

@@ -4,7 +4,7 @@
 //! `scalaBounds` and `scalaTypeRefs`; each is ported with an explicit stack in the same visit
 //! order (plan hazard "Stack depth").
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -293,6 +293,9 @@ impl Builder {
         if nested {
             let scope = self.nested.scope.clone();
             self.nested.add_method(&scope, &mname, &mid);
+            if let Some(ret) = scala_type_segs(m.child_by_field_name("return_type"), src) {
+                self.nested.add_ret(&scope, &mname, ret);
+            }
         }
         self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
@@ -372,6 +375,7 @@ impl Builder {
             return;
         }
         let scope = self.nested.scope.clone();
+        let table = scala_receiver_table(body.and_then(|b| b.parent()), body, src);
         let mask = *SCALA_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
             let Some(mut f) = c.child_by_field_name("function") else {
@@ -395,10 +399,11 @@ impl Builder {
                 "field_expression" => {
                     if let Some(name) = f.child_by_field_name("field") {
                         let recv = recv_text(Some(f), Some(name), src);
-                        let segs = scala_path(f.child_by_field_name("value"), src);
+                        let segs = scala_recv(f.child_by_field_name("value"), &table, src, 0);
                         let name = node_text(name, src);
-                        if let Some(segs) = segs {
-                            self.nested.call(caller_id, &scope, segs, &name, line(c));
+                        if let Some((segs, calls)) = segs {
+                            self.nested
+                                .call_chain(caller_id, &scope, segs, calls, &name, line(c));
                         }
                         if record {
                             self.call_recv(caller_id, &name, &recv, line(c));
@@ -648,6 +653,117 @@ fn scala_path(n: Option<Node<'_>>, src: &[u8]) -> Option<Vec<String>> {
         }
         _ => None,
     }
+}
+
+/// #493: a receiver as the nested binder reads it: a type path and the methods called on it in
+/// turn. A parameter or local typed in `table` is its type, `new T()` is `T`.
+fn scala_recv(
+    n: Option<Node<'_>>,
+    table: &HashMap<String, Vec<String>>,
+    src: &[u8],
+    depth: u32,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let n = n?;
+    if depth > 16 {
+        return None;
+    }
+    match n.kind() {
+        "identifier" => {
+            if let Some(t) = table.get(&*node_text(n, src)) {
+                return Some((t.clone(), Vec::new()));
+            }
+        }
+        "instance_expression" => {
+            let t = (0..n.named_child_count())
+                .filter_map(|i| n.named_child(i))
+                .find(|c| c.kind() != "arguments");
+            return Some((scala_type_segs(t, src)?, Vec::new()));
+        }
+        "parenthesized_expression" if n.named_child_count() == 1 => {
+            return scala_recv(n.named_child(0), table, src, depth + 1);
+        }
+        "call_expression" => {
+            let f = n.child_by_field_name("function")?;
+            return match f.kind() {
+                "identifier" => Some((Vec::new(), vec![node_text(f, src).into_owned()])),
+                "field_expression" => {
+                    let (segs, mut calls) =
+                        scala_recv(f.child_by_field_name("value"), table, src, depth + 1)?;
+                    calls.push(node_text(f.child_by_field_name("field")?, src).into_owned());
+                    Some((segs, calls))
+                }
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+    Some((scala_path(Some(n), src)?, Vec::new()))
+}
+
+/// #493: a type as a path (`Left.Builder`), its type arguments dropped.
+fn scala_type_segs(t: Option<Node<'_>>, src: &[u8]) -> Option<Vec<String>> {
+    let t = t?;
+    match t.kind() {
+        "type_identifier" => Some(vec![node_text(t, src).into_owned()]),
+        "stable_type_identifier" => Some(
+            (0..t.named_child_count())
+                .filter_map(|i| t.named_child(i))
+                .map(|c| node_text(c, src).into_owned())
+                .collect(),
+        ),
+        "generic_type" => scala_type_segs(t.child_by_field_name("type"), src),
+        _ => None,
+    }
+}
+
+/// #493: the declared type of each parameter of `func` and each `val` or `var` of `body`, typed
+/// or `= new T(...)`. A name declared twice with two types is dropped.
+fn scala_receiver_table(
+    func: Option<Node<'_>>,
+    body: Option<Node<'_>>,
+    src: &[u8],
+) -> HashMap<String, Vec<String>> {
+    let mut table: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut bind = |name: String, t: Option<Vec<String>>| {
+        let Some(t) = t else { return };
+        if name.is_empty() || ambiguous.contains(&name) {
+            return;
+        }
+        if table.get(&name).is_some_and(|old| *old != t) {
+            table.remove(&name);
+            ambiguous.insert(name);
+        } else {
+            table.insert(name, t);
+        }
+    };
+    if let Some(ps) = func.and_then(|f| f.child_by_field_name("parameters")) {
+        for p in (0..ps.named_child_count()).filter_map(|i| ps.named_child(i)) {
+            if p.kind() == "parameter" {
+                bind(
+                    field_text(p, "name", src),
+                    scala_type_segs(p.child_by_field_name("type"), src),
+                );
+            }
+        }
+    }
+    let mut stack: Vec<Node<'_>> = body.into_iter().collect();
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "val_definition" | "var_definition")
+            && let Some(pat) = n.child_by_field_name("pattern")
+            && pat.kind() == "identifier"
+        {
+            let t = scala_type_segs(n.child_by_field_name("type"), src).or_else(|| {
+                n.child_by_field_name("value")
+                    .filter(|v| v.kind() == "instance_expression")
+                    .and_then(|v| scala_recv(Some(v), &HashMap::new(), src, 0))
+                    .map(|r| r.0)
+            });
+            bind(node_text(pat, src).into_owned(), t);
+        }
+        stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
+    }
+    table
 }
 
 /// Go `scalaNested` returns the names of the types nested in the template body. They have no
