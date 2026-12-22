@@ -502,6 +502,8 @@ pub fn resolve_parts(
     // The corpus files of each import, the per-file lists the calls read, and which imports
     // are external.
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    // D-238: the same without the headers a C/C++ include finds by path suffix.
+    let mut near_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
@@ -527,6 +529,14 @@ pub fn resolve_parts(
                     .entry(im.file.clone())
                     .or_default()
                     .push(t.clone());
+                if (im.rel || im.spec.starts_with('.'))
+                    && t[..] == [path::join(&[&path::dir(&im.file), &im.spec])]
+                {
+                    near_targets
+                        .entry(im.file.clone())
+                        .or_default()
+                        .push(t.clone());
+                }
             }
             per.push(te);
         }
@@ -1353,6 +1363,7 @@ pub fn resolve_parts(
         supers: &supers,
         open_super: &open_super,
         imp_targets: &imp_targets,
+        near_targets: &near_targets,
         external: &external,
         cs: &cs,
         cpp: &cpp,
@@ -2453,6 +2464,7 @@ struct Binder<'a, 'j> {
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
+    near_targets: &'a HashMap<String, Vec<Vec<String>>>,
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
     cpp: &'a CppTypes,
@@ -2564,6 +2576,7 @@ impl Binder<'_, '_> {
         let corpus = self.py.corpus;
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let imported = ImportedSet::new(self.imp_targets);
+        let near = ImportedSet::new(self.near_targets);
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
@@ -3020,6 +3033,12 @@ impl Binder<'_, '_> {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
+                    // D-238: a C/C++ file that defines the callee takes no evidence from a header
+                    // its include only finds by path suffix.
+                    let own_c = !here.is_empty() && {
+                        let ext = to_lower(path::ext(&r.file));
+                        is_c_source(&ext) || is_c_header(&ext)
+                    };
                     // D-235: a bare call in a nested member names no method: nothing else holds
                     // back the guess, as its own name is no candidate.
                     if c.recv.is_empty()
@@ -3455,7 +3474,8 @@ impl Binder<'_, '_> {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
                     } else if tgt.is_empty() {
-                        tgt = disambiguate(&all, &r.file, id_file, &imported);
+                        let evidence = if own_c { &near } else { &imported };
+                        tgt = disambiguate(&all, &r.file, id_file, evidence);
                         if all.is_empty()
                             && !c.recv.is_empty()
                             && !local_recv
@@ -5217,13 +5237,14 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
-        // D-238: a shell `source` of a bare name (`up` is the name) or of a `$VAR` path (`up` is
-        // empty) names the file beside the script, when there is one.
+        // D-238: a shell `source` (`from_import`) of a bare name (`up` is the name) or of a `$VAR`
+        // path (`up` is empty) names the file beside the script, when there is one.
         ".sh" | ".bash" | ""
-            if im
-                .up
-                .first()
-                .is_some_and(|u| *u == im.spec || im.spec.contains('$')) =>
+            if im.from_import
+                && im
+                    .up
+                    .first()
+                    .is_some_and(|u| *u == im.spec || im.spec.contains('$')) =>
         {
             add(&mut out, resolve_beside_script(from, &im.spec, corpus));
         }
@@ -5269,7 +5290,7 @@ pub(crate) fn import_targets(
 
 /// D-238, upstream `_resolve_c_include_edges`: the header whose path ends in `spec`, exact case
 /// before any case; of several, the one sharing the most leading directories with `from`, and ""
-/// on a tie.
+/// on a tie. A `spec` with a `/` that is a header's whole path names that one.
 fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
     let spec = spec.replace('\\', "/");
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
@@ -5282,6 +5303,9 @@ fn resolve_c_header(from: &str, spec: &str, corpus: &Corpus) -> String {
         f.strip_suffix(s)
             .is_some_and(|d| d.is_empty() || d.ends_with('/'))
     };
+    if spec.contains('/') && named.contains(&spec) {
+        return spec;
+    }
     let mut hits: Vec<&String> = named.iter().filter(|f| ends(f, &spec)).collect();
     if hits.is_empty() {
         let low = to_lower(&spec);

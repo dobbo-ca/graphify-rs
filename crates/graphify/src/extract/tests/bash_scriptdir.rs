@@ -214,11 +214,18 @@ fn test_source_binds_the_file_beside_the_script_d238() {
         )
         .as_bytes(),
     );
-    // A shebang script with no extension follows the same rule.
+    // A shebang script with no extension follows the same rule, a Lua one does not.
     root.write("bin/go", b"#!/bin/bash\n. util.sh\n");
+    root.write(
+        "bin/l",
+        b"#!/usr/bin/env lua\nlocal c = require(\"cjson\")\n",
+    );
+    root.write("bin/cjson", b"#!/usr/bin/env python3\n");
     let fs = [
         "bin/run.sh",
         "bin/go",
+        "bin/l",
+        "bin/cjson",
         "util.sh",
         "bin/util.sh",
         "bin/lib/x.sh",
@@ -240,9 +247,69 @@ fn test_source_binds_the_file_beside_the_script_d238() {
     want.sort();
     assert_eq!(imported("bin/run.sh"), want);
     assert_eq!(imported("bin/go"), [make_id(&["bin/util.sh"])]);
+    assert_eq!(imported("bin/l"), ["cjson"]);
     assert!(
         !ext.nodes.iter().any(|n| n.label.contains('$')),
         "{:?}",
         ext.nodes
     );
+}
+
+/// D-238: a variable the file sets to something not read is no script directory: no guess.
+#[test]
+fn test_source_of_a_variable_the_file_sets_makes_no_edge_d238() {
+    let root = TempDir::new();
+    for f in ["lib/common.sh", "scripts/lib/common.sh"] {
+        root.write(f, b"common() { :; }\n");
+    }
+    for set in [
+        r#"ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)""#,
+        r#"ROOT="$(cd "$(dirname "$0")/.."; pwd)""#,
+        r#"ROOT="$(dirname "$0")/..""#,
+        r#"export ROOT=..; :"#,
+        r#"f() { local ROOT; }"#,
+        r#"unset ROOT"#,
+        r#"for ROOT in a b; do :; done"#,
+        r#": ${ROOT:="$HOME/x"}"#,
+        r#"echo "${ROOT:-/opt}""#,
+        r#"ROOT="$(dirname "$(dirname "$0")")""#,
+        r#"ROOT="$(cd "$(dirname "$0")" && cd .. && pwd)""#,
+        r#"D="$(dirname "$0")"; ROOT="$D/..""#,
+        r#"ROOT=$(pwd)"#,
+    ] {
+        let src = format!("{set}\nfoo() {{ source \"$ROOT/lib/common.sh\"; common; }}\n");
+        root.write("scripts/x.sh", src.as_bytes());
+        let fs = ["scripts/x.sh", "lib/common.sh", "scripts/lib/common.sh"];
+        let ext = resolve_files(&root, &fs);
+        let beside = make_id(&["scripts/lib/common.sh"]);
+        let script = make_id(&["scripts/x.sh"]);
+        assert!(
+            !ext.edges
+                .iter()
+                .any(|e| e.source.starts_with(&script) && e.target.starts_with(&beside)),
+            "{set}: {:?}",
+            ext.edges
+        );
+    }
+    // Other spellings of the script's own directory keep the guess, as does an empty default.
+    for set in [
+        r#"ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"; export ROOT"#,
+        r#"ROOT="$(cd "$(dirname "$0")"; pwd)""#,
+        r#"ROOT="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd -P)""#,
+        r#"ROOT="$(dirname "$(readlink -f "$BASH_SOURCE")")""#,
+        r#"[ -n "${ROOT:-}" ]"#,
+    ] {
+        let src = format!("{set}\nsource \"$ROOT/lib/common.sh\"\n");
+        root.write("scripts/x.sh", src.as_bytes());
+        let ext = resolve_files(&root, &["scripts/x.sh", "scripts/lib/common.sh"]);
+        assert!(
+            has(
+                &ext.edges,
+                "imports_from",
+                &make_id(&["scripts/x.sh"]),
+                &make_id(&["scripts/lib/common.sh"])
+            ),
+            "{set}"
+        );
+    }
 }

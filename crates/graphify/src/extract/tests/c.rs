@@ -172,3 +172,55 @@ fn include_binds_a_header_by_path_suffix_d238() {
         .collect();
     assert_eq!(calls, [make_id(&["include/util.h", "helper"])]);
 }
+
+/// D-238: a header found by path suffix picks no callee where the caller's own file defines one of
+/// that name, and a root-relative include keeps the file at that path.
+#[test]
+fn include_by_suffix_does_not_outrank_the_own_file_d238() {
+    kinds::register_kinds();
+    let tree: &[(&str, &str)] = &[
+        (
+            "include/core/filter.h",
+            "namespace core { inline int RunCall(int x) { return x; } }\ninline int idx() { return 0; }\n",
+        ),
+        (
+            "test/chain_test.cc",
+            "#include \"core/filter.h\"\nclass ChainTest { int RunCall(int d) { return d; } };\n\
+             TEST_F(ChainTest, Empty) { RunCall(1); }\n",
+        ),
+        (
+            "test/base.cc",
+            "#include \"core/filter.h\"\nclass A { int idx() { return 1; } };\n\
+             class B { int idx() { return 2; } };\nclass C : public A { void go() { idx(); } };\n",
+        ),
+        ("src/util/log.h", "\n"),
+        ("tests/src/util/log.h", "\n"),
+        ("tests/unit/m.c", "#include \"src/util/log.h\"\n"),
+    ];
+    let root = TempDir::new();
+    for (f, src) in tree {
+        root.write(f, src.as_bytes());
+    }
+    let results: Vec<_> = tree
+        .iter()
+        .map(|(f, _)| file(root.path(), f).unwrap_or_else(|e| panic!("File({f}): {e}")))
+        .collect();
+    let files: Vec<String> = tree.iter().map(|(f, _)| f.to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+
+    let header = make_id(&["include/core/filter.h"]);
+    let into_header: Vec<(&str, &str)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls" && e.target.starts_with(&header))
+        .map(|e| (e.source.as_str(), e.target.as_str()))
+        .collect();
+    assert!(into_header.is_empty(), "{into_header:?}");
+    let includes: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "imports" && e.source == make_id(&["tests/unit/m.c"]))
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(includes, [make_id(&["src/util/log.h"])]);
+}
