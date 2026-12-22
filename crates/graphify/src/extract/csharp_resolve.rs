@@ -92,6 +92,8 @@ pub(crate) struct CsIndex<'a> {
     ext: HashMap<String, Vec<(String, usize, usize)>>,
     /// D-127: method id -> (fewest, most) arguments it takes; `usize::MAX` for `params`
     sig: HashMap<String, (usize, usize)>,
+    /// #364: type id\0method name -> (type parameters, return type) of each declaration
+    returns: HashMap<String, Vec<(usize, String)>>,
     /// D-127: type id -> its instance constructors, as (id, fewest, most)
     ctors: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
@@ -173,6 +175,7 @@ pub(crate) fn new_cs_index<'a>(
         ext: HashMap::new(),
         sig: HashMap::new(),
         ctors: HashMap::new(),
+        returns: HashMap::new(),
         foreign: OnceLock::new(),
         results,
         test: HashMap::new(),
@@ -331,6 +334,13 @@ pub(crate) fn new_cs_index<'a>(
                 ["T", o, n, id] => {
                     x.nested_id.insert(format!("{o}\0{n}"), id.to_string());
                     x.nested_ids.insert(id.to_string());
+                }
+                ["R", t, n, rest] => {
+                    let (k, ret) = rest.split_once(' ').unwrap_or((rest, ""));
+                    x.returns
+                        .entry(format!("{t}\0{n}"))
+                        .or_default()
+                        .push((k.parse().unwrap_or(0), ret.to_string()));
                 }
                 ["M", t, n, id] => {
                     let ids = x.mkey.entry(format!("{t}\0{}", cs_key(n))).or_default();
@@ -632,6 +642,8 @@ impl CsIndex<'_> {
                 // D-142: a local typed by a path; #493: its declared type is inferred, as
                 // upstream.
                 t = self.path(p, enc).0;
+            } else if let Some(c) = u.strip_prefix('%') {
+                t = self.call_return(c, enc);
             } else {
                 t = self.resolve_type(u, enc);
                 if t.is_empty() || t == "^" {
@@ -661,6 +673,59 @@ impl CsIndex<'_> {
             }
         }
         (hit, conf)
+    }
+
+    /// #364: the type `var v = recv.M<A>()` gives `v` in type `enc`: the declared return type of
+    /// M, when M has one declaration (of as many type parameters as the call gives); its own type
+    /// parameter takes the call's type argument. Upstream `_call_return_type_nid`.
+    fn call_return(&self, c: &str, enc: &str) -> String {
+        let mut p = c.splitn(3, '|');
+        let (Some(recv), Some(m), Some(args)) = (p.next(), p.next(), p.next()) else {
+            return String::new();
+        };
+        let args: Vec<&str> = if args.is_empty() {
+            Vec::new()
+        } else {
+            args.split(',').collect()
+        };
+        let owner = if recv.is_empty() || recv == "this" {
+            enc.to_string()
+        } else {
+            self.type_named(recv, enc)
+        };
+        if owner.is_empty() {
+            return String::new();
+        }
+        let mid = self.lookup(&owner, None, &cs_key(m), &self.mkey, None);
+        let decl = text(self.owner, &mid);
+        let decls: Vec<&(usize, String)> = self
+            .returns
+            .get(&format!("{decl}\0{m}"))
+            .into_iter()
+            .flatten()
+            .filter(|d| args.is_empty() || d.0 == args.len())
+            .collect();
+        let [(_, ret)] = decls[..] else {
+            return String::new();
+        };
+        match ret.strip_prefix('#') {
+            Some(i) => match i.parse::<usize>().ok().and_then(|i| args.get(i)) {
+                Some(a) if !a.is_empty() => self.type_named(a, enc),
+                _ => String::new(),
+            },
+            None if ret.is_empty() => String::new(),
+            None => self.type_named(ret, decl),
+        }
+    }
+
+    /// #364: the type `name` (`T` or `N.T`) names, seen from type `from`; "" for none.
+    fn type_named(&self, name: &str, from: &str) -> String {
+        let t = if name.contains('.') {
+            self.path(name, from).0
+        } else {
+            self.resolve_type(name, from)
+        };
+        if t == "^" { String::new() } else { t }
     }
 
     /// D-142: whether `enc` or a base of it in the corpus has a field or property `name` (a value)
