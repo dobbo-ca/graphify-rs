@@ -28,6 +28,7 @@ mod javascript;
 mod jsmodules;
 mod jsnew;
 mod json;
+mod jsworkspace;
 mod julia;
 pub mod kinds;
 mod kotlin;

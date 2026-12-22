@@ -190,6 +190,7 @@ impl Result {
             (r#","PyFixtures":"#, &self.py_fixtures),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
+            (r#","JsWorkspaces":"#, &self.js_workspaces),
             (r#","RustOnly":"#, &self.rust_only),
         ] {
             if !v.is_empty() {

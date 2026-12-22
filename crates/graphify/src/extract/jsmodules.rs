@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
-use super::resolve::{Corpus, import_targets, type_defs};
+use super::resolve::{Corpus, import_targets, type_defs, workspace_target};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation};
 
@@ -18,6 +18,10 @@ use crate::model::{Confidence, Edge, File, Relation};
 pub(crate) fn js_like(file: &str) -> bool {
     crate::langfamily::of(file) == "jsts"
 }
+
+/// D-240: file -> local name -> what an import binds that name to only through a workspace
+/// package, and whether it is an `import type`.
+pub(crate) type WsNames = HashMap<String, HashMap<String, (String, bool)>>;
 
 /// Go `jsRe`: one `export ... from` of a file, or an export of an imported name: it exports
 /// `name` of `target` as `as_`. Both are empty for `export *`.
@@ -27,6 +31,8 @@ struct JsRe {
     name: String,
     /// Go `as`.
     as_: String,
+    /// D-240: only a workspace names `target`. An empty `target` is a name from no corpus file.
+    ws: bool,
 }
 
 /// Go `jsMods`: resolves what the import and export statements of JS/TS files name.
@@ -47,7 +53,7 @@ pub(crate) struct JsMods<'a> {
     exp: HashMap<String, Vec<Imp>>,
     /// Ids of the value defs (consts) of the JS/TS files: no call target.
     values: HashSet<String>,
-    memo: HashMap<[String; 2], String>,
+    memo: HashMap<([String; 2], bool), String>,
 }
 
 impl<'a> JsMods<'a> {
@@ -93,13 +99,11 @@ impl<'a> JsMods<'a> {
                 if !im.export {
                     continue;
                 }
-                let t = m.targets(im);
-                if t.is_empty() {
-                    continue;
-                }
-                if im.names.is_empty() {
+                let (target, ws) = m.target(im).unwrap_or_default();
+                if im.names.is_empty() && !target.is_empty() {
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target: target.clone(),
+                        ws,
                         ..JsRe::default()
                     });
                 }
@@ -107,9 +111,10 @@ impl<'a> JsMods<'a> {
                     let (name, as_) = n.split_once(" as ").unwrap_or((n, ""));
                     let as_ = if as_.is_empty() { name } else { as_ };
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target: target.clone(),
                         name: name.to_string(),
                         as_: as_.to_string(),
+                        ws,
                     });
                 }
             }
@@ -127,6 +132,15 @@ impl<'a> JsMods<'a> {
             &Default::default(),
             &mut Default::default(),
         )
+    }
+
+    /// D-240: the file `im` names, and whether only its workspace names it.
+    fn target(&self, im: &Imp) -> Option<(String, bool)> {
+        if let Some(t) = self.targets(im).into_iter().next() {
+            return Some((t, false));
+        }
+        let t = workspace_target(im, self.corpus);
+        (!t.is_empty()).then_some((t, true))
     }
 
     /// Go `m.local[[2]string{file, name}]`: nil when there is none.
@@ -149,15 +163,17 @@ impl<'a> JsMods<'a> {
                     if im.export || l != local || name == "*" {
                         continue;
                     }
-                    let t = self.targets(im);
-                    if t.is_empty() {
-                        continue;
-                    }
+                    let (target, ws) = self.target(im).unwrap_or_default();
+                    let found = !target.is_empty();
                     self.reex.entry(r.file.clone()).or_default().push(JsRe {
-                        target: t[0].clone(),
+                        target,
                         name: name.to_string(),
                         as_: as_.to_string(),
+                        ws,
                     });
+                    if !found {
+                        continue;
+                    }
                     let mut ex = im.clone();
                     ex.export = true;
                     ex.names = Vec::new();
@@ -168,20 +184,27 @@ impl<'a> JsMods<'a> {
     }
 
     /// Go `def`: the top-level definition of `name` that `file` exports: its own, else one a
-    /// chain of re-exports leads to. "default" is the file's own default export.
-    pub(crate) fn def(&mut self, file: &str, name: &str) -> String {
-        let key = [file.to_string(), name.to_string()];
+    /// chain of re-exports leads to. "default" is the file's own default export. D-240: `ws`
+    /// also follows the re-exports of workspace packages.
+    pub(crate) fn def(&mut self, file: &str, name: &str, ws: bool) -> String {
+        let key = ([file.to_string(), name.to_string()], ws);
         if let Some(id) = self.memo.get(&key) {
             return id.clone();
         }
-        let id = self.find(file, name, &mut HashSet::new());
+        let id = self.find(file, name, ws, &mut HashSet::new());
         self.memo.insert(key, id.clone());
         id
     }
 
     /// Go `find`: `def` without the memo. `seen` stops a cycle of `export *` barrels.
-    fn find(&self, file: &str, name: &str, seen: &mut HashSet<[String; 2]>) -> String {
-        if !seen.insert([file.to_string(), name.to_string()]) {
+    fn find(
+        &self,
+        file: &str,
+        name: &str,
+        ws: bool,
+        seen: &mut HashSet<([String; 2], bool)>,
+    ) -> String {
+        if !seen.insert(([file.to_string(), name.to_string()], ws)) {
             return String::new();
         }
         let own = if name == "default" {
@@ -193,7 +216,23 @@ impl<'a> JsMods<'a> {
         if !own.is_empty() && !ids.is_empty() {
             return ids[0].clone();
         }
-        for re in self.reex.get(file).map_or(&[][..], Vec::as_slice) {
+        let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
+        // D-240: with the workspaces, a name that no `export {..} from` a package takes is first
+        // what it is without them.
+        if ws && !reex.iter().any(|re| re.ws && re.as_ == name) {
+            let id = self.find(file, name, false, seen);
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        // With them a named re-export is also read before any `export *`.
+        let first = reex.iter().filter(|re| !ws || !re.as_.is_empty());
+        let last = reex.iter().filter(|re| ws && re.as_.is_empty());
+        for re in first.chain(last) {
+            // Without them there is no re-export of a package, nor of a name with no file.
+            if !ws && (re.ws || re.target.is_empty()) {
+                continue;
+            }
             let from = if re.as_.is_empty() && name != "default" {
                 name
             } else if re.as_ != name {
@@ -201,7 +240,11 @@ impl<'a> JsMods<'a> {
             } else {
                 re.name.as_str()
             };
-            let id = self.find(&re.target, from, seen);
+            // A name from outside the corpus hides `export *`.
+            if re.target.is_empty() {
+                return String::new();
+            }
+            let id = self.find(&re.target, from, ws, seen);
             if !id.is_empty() {
                 return id;
             }
@@ -212,17 +255,25 @@ impl<'a> JsMods<'a> {
     /// Go `each`: calls `f` for every name an import or re-export of `r` binds to a definition:
     /// the import (or re-export), the local name, the definition id and the target file. A
     /// re-export of a whole module has no name, so `f` gets an empty id and the target file.
-    pub(crate) fn each(&mut self, r: &Result, f: &mut impl FnMut(&Imp, &str, &str, &str)) {
+    /// D-240: without `ws`, the workspace packages name no file.
+    pub(crate) fn each(
+        &mut self,
+        r: &Result,
+        ws: bool,
+        f: &mut impl FnMut(&Imp, &str, &str, &str),
+    ) {
         for im in &r.imps {
             if !im.export && im.names.is_empty() {
                 continue;
             }
-            let t = self.targets(im);
-            if t.is_empty() {
+            let Some((t, by_ws)) = self.target(im) else {
+                continue;
+            };
+            if by_ws && !ws {
                 continue;
             }
             if im.export {
-                f(im, "", "", &t[0]);
+                f(im, "", "", &t);
             }
             for n in &im.names {
                 let (name, local) = n.split_once(" as ").unwrap_or((n, ""));
@@ -230,9 +281,9 @@ impl<'a> JsMods<'a> {
                 if name == "*" || (im.export && name == "default") {
                     continue;
                 }
-                let id = self.def(&t[0], name);
+                let id = self.def(&t, name, ws);
                 if !id.is_empty() {
-                    f(im, local, &id, &t[0]);
+                    f(im, local, &id, &t);
                 }
             }
         }
@@ -247,7 +298,7 @@ impl<'a> JsMods<'a> {
             if !js_like(&r.file) {
                 continue;
             }
-            self.each(r, &mut |im, _, id, file| {
+            self.each(r, true, &mut |im, _, id, file| {
                 let mut e = Edge {
                     source: im.file_id.clone(),
                     target: id.to_string(),
@@ -268,7 +319,7 @@ impl<'a> JsMods<'a> {
             for im in self.exp.get(&r.file).map_or(&[][..], Vec::as_slice) {
                 out.push(Edge {
                     source: im.file_id.clone(),
-                    target: make_id(&[&self.targets(im)[0]]),
+                    target: make_id(&[&self.target(im).unwrap_or_default().0]),
                     relation: Relation::RE_EXPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: of(&im.file),
@@ -288,8 +339,8 @@ impl<'a> JsMods<'a> {
             let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("default as ")) else {
                 continue;
             };
-            let t = self.targets(im);
-            if let Some(m) = t.first().and_then(|f| self.default_objs.get(f)) {
+            let t = self.target(im);
+            if let Some(m) = t.and_then(|(f, _)| self.default_objs.get(&f)) {
                 out.insert(local.to_string(), m.clone());
             }
         }
@@ -298,15 +349,16 @@ impl<'a> JsMods<'a> {
 
     /// graphify-rs-0gc.2: maps each local name `r` binds to a whole module (`import * as ns`,
     /// `const m = require('./m')`) to the file it names.
-    pub(crate) fn modules(&mut self, r: &Result) -> HashMap<String, String> {
+    pub(crate) fn modules(&mut self, r: &Result, ws: bool) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for im in r.imps.iter().filter(|im| !im.export) {
             let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("* as ")) else {
                 continue;
             };
-            let t = self.targets(im);
-            if let Some(f) = t.first() {
-                out.insert(local.to_string(), f.clone());
+            if let Some((f, by_ws)) = self.target(im)
+                && (ws || !by_ws)
+            {
+                out.insert(local.to_string(), f);
             }
         }
         out
@@ -320,7 +372,7 @@ impl<'a> JsMods<'a> {
     /// graphify-rs-0gc.2: [`def`](Self::def) for a call: "" when the definition is a value (a
     /// const), which no call binds. A class stays callable.
     pub(crate) fn callable(&mut self, file: &str, name: &str) -> String {
-        let id = self.def(file, name);
+        let id = self.def(file, name, true);
         if self.values.contains(&id) {
             return String::new();
         }
@@ -330,7 +382,7 @@ impl<'a> JsMods<'a> {
     /// Go `bound`: maps the local names `r`'s named imports bind to their definitions.
     pub(crate) fn bound(&mut self, r: &Result) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        self.each(r, &mut |im, local, id, _| {
+        self.each(r, false, &mut |im, local, id, _| {
             if !im.export && !id.is_empty() {
                 out.insert(local.to_string(), id.to_string());
             }
@@ -345,12 +397,31 @@ impl<'a> JsMods<'a> {
         let results = self.results;
         for r in results {
             if js_like(&r.file) {
-                self.each(r, &mut |im, local, id, _| {
+                self.each(r, false, &mut |im, local, id, _| {
                     if !im.export && !id.is_empty() {
                         out.insert([r.file.clone(), local.to_string()], id.to_string());
                     }
                 });
             }
+        }
+        out
+    }
+
+    /// D-240: what only a workspace package binds, beside `aliases`, which stays as it is.
+    pub(crate) fn workspace_names(&mut self, aliases: &HashMap<[String; 2], String>) -> WsNames {
+        let mut out = WsNames::new();
+        let results = self.results;
+        for r in results {
+            if !js_like(&r.file) {
+                continue;
+            }
+            self.each(r, true, &mut |im, local, id, _| {
+                let had = aliases.get(&[r.file.clone(), local.to_string()]);
+                if !im.export && !id.is_empty() && had.is_none_or(|h| h != id) {
+                    let of_file = out.entry(r.file.clone()).or_default();
+                    of_file.insert(local.to_string(), (id.to_string(), im.type_only));
+                }
+            });
         }
         out
     }

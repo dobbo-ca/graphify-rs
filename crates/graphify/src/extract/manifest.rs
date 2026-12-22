@@ -1,5 +1,5 @@
 //! Port of `manifest.go`: the package-manifest pass (`pyproject.toml`, `Cargo.toml`, `go.mod`,
-//! `pom.xml`, plus D-173 `apm.yml`). Owner: the extractors-and-CLI stream; filled by graphify-rs-ihc.17.
+//! `pom.xml`, plus D-173 `apm.yml`; D-240 reads the JS workspaces). Owner: the extractors-and-CLI stream; filled by graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -72,6 +72,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
 
     let mut res = Result {
         go_mods,
+        js_workspaces: super::jsworkspace::members(root, &files),
         ..Result::default()
     };
     // Module nodes first, then dependency stubs, for a deterministic node order.

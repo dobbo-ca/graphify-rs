@@ -29,7 +29,8 @@ use super::java::{
     java_without_later, resolve_java_chains,
 };
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
-use super::jsmodules::{JsMods, js_like};
+use super::jsmodules::{JsMods, WsNames, js_like};
+use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::RbConsts;
@@ -45,6 +46,7 @@ pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    pub(super) workspaces: Workspaces,
 }
 
 impl std::ops::Deref for Corpus {
@@ -204,7 +206,10 @@ pub fn resolve_parts(
     if let Some(fixed) = java_without_later(results, &jlater) {
         return resolve_parts(&fixed, files, workers);
     }
-    let corpus: Corpus = files.iter().cloned().collect();
+    let mut corpus: Corpus = files.iter().cloned().collect();
+    for line in results.iter().flat_map(|r| &r.js_workspaces) {
+        corpus.workspaces.add(line);
+    }
     let rs_crates = RsCrates::new(results, &corpus);
 
     let mut quals = def_qualifiers(results);
@@ -534,10 +539,22 @@ pub fn resolve_parts(
             }
             // D-238: a header found by path suffix gets the import edge and nothing else: it is
             // set after `external` and `imp_targets`, which the calls read.
+            // D-240: a workspace package likewise.
             if te.is_empty() {
-                let header = resolve_c_header(im, &corpus);
-                if !header.is_empty() {
-                    te.push(header);
+                let mut found = resolve_c_header(im, &corpus);
+                if found.is_empty() {
+                    found = workspace_target(im, &corpus);
+                    // A file with no node of its id (JSON, YAML, Markdown) would lose the
+                    // edge: the stub stays.
+                    let id = make_id(&[&found]);
+                    if !found.is_empty()
+                        && !results.iter().any(|r| r.nodes.iter().any(|n| n.id == id))
+                    {
+                        found.clear();
+                    }
+                }
+                if !found.is_empty() {
+                    te.push(found);
                 }
             }
             per.push(te);
@@ -652,6 +669,7 @@ pub fn resolve_parts(
     let mut edged_super: HashSet<String> = HashSet::new();
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
     let js_alias = jm.aliases();
+    let ws_names = jm.workspace_names(&js_alias);
     // Every node id, true for a function; made for the first reference.
     let node_fn: OnceCell<HashMap<&str, bool>> = OnceCell::new();
     let node = |id: &str| -> Option<bool> {
@@ -708,7 +726,10 @@ pub fn resolve_parts(
         .collect();
     for r in results {
         let js = !r.type_refs.is_empty() && js_like(&r.file);
-        let bound = if js { jm.bound(r) } else { HashMap::new() };
+        let mut bound = if js { jm.bound(r) } else { HashMap::new() };
+        if js && let Some(names) = ws_names.get(&r.file) {
+            bound.extend(names.iter().map(|(n, (id, _))| (n.clone(), id.clone())));
+        }
         let mut alias: HashMap<&str, Vec<&ImportAlias>> = HashMap::new(); // local name -> imports
         for a in &r.import_aliases {
             // An import inside a function binds no module-level name.
@@ -1409,6 +1430,7 @@ pub fn resolve_parts(
         cs: &cs,
         cpp: &cpp,
         js_alias: &js_alias,
+        ws_names: &ws_names,
         new_ids: &new_ids,
         new_here: &new_here,
         new_file: &new_file,
@@ -2574,6 +2596,7 @@ struct Binder<'a, 'j> {
     cs: &'a CsIndex<'j>,
     cpp: &'a CppTypes,
     js_alias: &'a HashMap<Key2, String>,
+    ws_names: &'a WsNames,
     new_ids: &'a HashMap<String, Vec<String>>,
     new_here: &'a HashMap<Key2, Vec<String>>,
     new_file: &'a HashMap<String, String>,
@@ -2759,6 +2782,7 @@ impl<'a> Binder<'a, '_> {
             let default_objs: OnceCell<HashMap<String, HashMap<String, String>>> = OnceCell::new();
             // graphify-rs-0gc.2: `ns.f()` through `import * as ns` or `const ns = require('./m')`.
             let modules: OnceCell<HashMap<String, String>> = OnceCell::new();
+            let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| {
@@ -2770,6 +2794,7 @@ impl<'a> Binder<'a, '_> {
                     })
                     .contains(id)
             };
+            let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
@@ -2946,6 +2971,13 @@ impl<'a> Binder<'a, '_> {
                 if is_new {
                     c.recv.clear();
                 }
+                // D-240: what only a workspace import binds the callee to; an `import type`
+                // binds no value a call can name.
+                let ws_call = ws_names
+                    .and_then(|m| m.get(&c.callee))
+                    .filter(|(_, type_only)| !type_only)
+                    .map(|(id, _)| id.as_str());
+                let sym_bound = |id: &str| ws_call == Some(id) || sym_imp(id);
                 // The package qualifier of a receiver the Go walk typed.
                 let go_typed = typed_recv.get(&i).copied();
                 let (sup, mut is_self) = match self_recv(&c.recv) {
@@ -3046,6 +3078,24 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                 }
+                // D-240: a receiver that a workspace import names, or types, is that declaration,
+                // when the declaration has the member; else it binds as it did.
+                if tgt.is_empty() && !c.recv.is_empty() {
+                    let ty = if typed.is_empty() { &c.recv } else { &typed };
+                    if let Some((id, _)) = self.ws_names.get(typed_file).and_then(|m| m.get(ty))
+                        && ids2(self.local, typed_file, ty).is_empty()
+                    {
+                        tgt = self_target(
+                            id,
+                            &c.callee,
+                            false,
+                            self.typed_methods,
+                            self.supers,
+                            self.open_super,
+                            [self.nested, self.stubs],
+                        );
+                    }
+                }
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
                     let (hint, typed) = typed.split_once('\x01').unwrap_or(("", &typed));
@@ -3106,14 +3156,28 @@ impl<'a> Binder<'a, '_> {
                                 .jm
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            jm.modules(r)
+                            jm.modules(r, false)
                         })
                         .get(&c.recv)
                 })
                 .flatten();
                 let mut from_mod = false;
+                // D-240: the module of a workspace package binds the members it has; a call of
+                // any other binds as it did.
                 if tgt.is_empty()
-                    && let Some(file) = mod_file
+                    && langfamily::of(&r.file) == "jsts"
+                    && !c.recv.is_empty()
+                    && let Some(file) = mod_file.or_else(|| {
+                        ws_modules
+                            .get_or_init(|| {
+                                let mut jm = self
+                                    .jm
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                jm.modules(r, true)
+                            })
+                            .get(&c.recv)
+                    })
                 {
                     let mut jm = self
                         .jm
@@ -3634,7 +3698,10 @@ impl<'a> Binder<'a, '_> {
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.
                     if c.recv.is_empty() && (!is_new || all.len() <= 1) {
-                        tgt = self.js_alias.get(&lkey).cloned().unwrap_or_default();
+                        tgt = ws_call
+                            .map(str::to_string)
+                            .or_else(|| self.js_alias.get(&lkey).cloned())
+                            .unwrap_or_default();
                         // new binds by class name
                         if is_new
                             && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt)
@@ -3647,7 +3714,10 @@ impl<'a> Binder<'a, '_> {
                     }
                     if tgt.is_empty() && is_new && all.len() > 1 {
                         // no directory tie-break upstream
-                        tgt = unique(&all, sym_imp);
+                        tgt = unique(&all, |id| ws_call == Some(id));
+                        if tgt.is_empty() {
+                            tgt = unique(&all, sym_imp);
+                        }
                         if tgt.is_empty() {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
@@ -3700,10 +3770,11 @@ impl<'a> Binder<'a, '_> {
                 // Never bind a call to a definition in a different language family.
                 let component_alias = langfamily::component(&r.file)
                     && c.recv.is_empty()
-                    && self
-                        .js_alias
-                        .get(&k2(&r.file, &c.callee))
-                        .is_some_and(|a| *a == tgt);
+                    && (ws_call == Some(tgt.as_str())
+                        || self
+                            .js_alias
+                            .get(&k2(&r.file, &c.callee))
+                            .is_some_and(|a| *a == tgt));
                 if !tgt.is_empty()
                     && langfamily::cross(&r.file, text(id_file, &tgt))
                     && !component_alias
@@ -3717,7 +3788,7 @@ impl<'a> Binder<'a, '_> {
                     && langfamily::of(&r.file) == "jsts"
                     && MD_BUILTIN_GLOBALS.contains(&c.callee.as_str())
                     && text(id_file, &tgt) != r.file
-                    && !sym_imp(&tgt)
+                    && !sym_bound(&tgt)
                     && !imported.has(&r.file, text(id_file, &tgt))
                 {
                     tgt.clear();
@@ -3731,9 +3802,14 @@ impl<'a> Binder<'a, '_> {
                         || (nf != r.file
                             && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt))
                         || (cross
-                            && ((!sym_imp(&tgt) && !imported.has(&r.file, text(id_file, &tgt)))
+                            && ((!sym_bound(&tgt) && !imported.has(&r.file, text(id_file, &tgt)))
                                 || self.refd.contains(&k2(&c.caller_id, &tgt))))
-                        || (c.caller_id == make_id(&[&r.file]) && sym_imp(&tgt))
+                        // A top-level `new` of an imported class draws no call. A target
+                        // that only other evidence gave stays.
+                        || (c.caller_id == make_id(&[&r.file])
+                            && (sym_imp(&tgt)
+                                || (ws_call == Some(tgt.as_str())
+                                    && !imported.has(&r.file, text(id_file, &tgt)))))
                     {
                         tgt.clear();
                     }
@@ -5459,21 +5535,7 @@ pub(crate) fn import_targets(
                 spec.push_str(".rb");
             }
             if let Some(base) = rel_base(&im.file, &spec) {
-                // TypeScript names the output file: `./x.js` is x.ts on disk.
-                if js_like(&im.file) && !corpus.contains(&base) {
-                    let tos: &[&str] = match path::ext(&base) {
-                        ".js" => &[".ts", ".tsx"],
-                        ".jsx" => &[".tsx"],
-                        _ => &[],
-                    };
-                    for to in tos {
-                        let t = format!("{}{to}", no_ext(&base));
-                        if corpus.contains(&t) {
-                            return vec![t];
-                        }
-                    }
-                }
-                let t = resolve_module_path(&base, corpus);
+                let t = resolve_js_path(&base, &im.file, corpus);
                 if !t.is_empty() {
                     return vec![t];
                 }
@@ -5481,6 +5543,38 @@ pub(crate) fn import_targets(
         }
     }
     out
+}
+
+/// [`resolve_module_path`] for an import of `from`: in JS/TS, a missing `.js` or `.jsx` file
+/// first names its TypeScript source.
+pub(super) fn resolve_js_path(base: &str, from: &str, corpus: &Corpus) -> String {
+    // TypeScript names the output file: `./x.js` is x.ts on disk.
+    if js_like(from) && !corpus.contains(base) {
+        let tos: &[&str] = match path::ext(base) {
+            ".js" => &[".ts", ".tsx"],
+            ".jsx" => &[".tsx"],
+            _ => &[],
+        };
+        for to in tos {
+            let t = format!("{}{to}", no_ext(base));
+            if corpus.contains(&t) {
+                return t;
+            }
+        }
+    }
+    resolve_module_path(base, corpus)
+}
+
+/// D-240: the file of a workspace package that a JS/TS import names by the package's name, or
+/// "". Not part of [`import_targets`]: it is no tie-break for any name, so only the import edges
+/// and the names the statement itself takes read it.
+pub(crate) fn workspace_target(im: &Imp, corpus: &Corpus) -> String {
+    if !js_like(&im.file) {
+        return String::new();
+    }
+    let spec = js_spec_path(&im.file, &im.spec);
+    let t = corpus.workspaces.resolve(&im.file, spec, corpus);
+    if t == im.file { String::new() } else { t }
 }
 
 /// D-238, upstream `_resolve_c_include_edges`: for a quoted or `<dir/x.h>` include of a C/C++
