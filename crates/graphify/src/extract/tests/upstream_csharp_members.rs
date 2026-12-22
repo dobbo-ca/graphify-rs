@@ -121,8 +121,7 @@ fn test_non_partial_same_name_not_merged() {
 #[test]
 fn test_receiver_qualified_calls_are_not_rebound_to_the_own_type() {
     // The own-type binding is for unqualified calls only: `base.M()` and `Type.M()` keep their
-    // targets. Upstream also merges the two `Engine` halves; Go keeps two `Engine` nodes, and
-    // `Go()` is a method of the second one.
+    // targets. D-233: the two `Engine` halves are one node, as upstream.
     let ext = run(&[
         (
             "Machine.cs",
@@ -151,6 +150,7 @@ fn test_receiver_qualified_calls_are_not_rebound_to_the_own_type() {
     assert!(has_call(&ext, "Engine.Go()", "Valve.Stop()"));
     assert!(!has_call(&ext, "Engine.Go()", "Engine.Reset()"));
     assert!(!has_call(&ext, "Engine.Go()", "Engine.Stop()"));
+    assert_eq!(count_label(&ext, "Engine"), 1);
 }
 
 // ---------------------------------------------------------------------------

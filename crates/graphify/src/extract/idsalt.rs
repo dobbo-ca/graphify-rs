@@ -57,6 +57,73 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
     Some(out)
 }
 
+/// #349, D-233: the halves of a C# `partial` type, one node per file, made one node: the first by
+/// (file, location, id), as upstream `_merge_csharp_partial_class_nodes`. Halves meet by namespace
+/// and name with arity. Each file keeps its `contains` edge, now to the merged node. `None` when
+/// nothing merges.
+/// ponytail: no assembly split (upstream keeps halves under different `.csproj` dirs apart).
+pub(crate) fn merge_cs_partials(results: &[Result]) -> Option<Vec<Result>> {
+    // (file, location, id, result index) of a half
+    type Half<'a> = (&'a str, &'a str, &'a str, usize);
+    // (namespace, name`arity) -> its halves
+    let mut groups: HashMap<(&str, &str), Vec<Half<'_>>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        for p in &r.cs_nested {
+            let ["P", id, ns, path] = p.splitn(4, ' ').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            if let Some(n) = r.nodes.iter().find(|n| n.id == id) {
+                groups.entry((ns, path)).or_default().push((
+                    &n.source_file,
+                    &n.source_location,
+                    &n.id,
+                    i,
+                ));
+            }
+        }
+    }
+    let mut renames: Vec<(usize, &str, &str)> = Vec::new();
+    for halves in groups.values_mut().filter(|h| h.len() > 1) {
+        halves.sort();
+        let canon = halves[0].2;
+        for &(_, _, id, i) in &halves[1..] {
+            if id != canon {
+                renames.push((i, id, canon));
+            }
+        }
+    }
+    if renames.is_empty() {
+        return None;
+    }
+    let mut out = results.to_vec();
+    for (i, old, canon) in renames {
+        let r = &mut out[i];
+        // An edge between two halves would be a self-loop the merge makes: dropped, as upstream.
+        let half = |x: &str| x == old || x == canon;
+        r.edges
+            .retain(|e| !(half(&e.source) && half(&e.target) && e.source != e.target));
+        rename(r, old, canon);
+        for p in &mut r.cs_nested {
+            let mut f: Vec<&str> = p.split(' ').collect();
+            if f.len() > 2 && f[1] == old {
+                f[1] = canon;
+            }
+            if matches!(f[0], "M" | "R" | "T") && f.len() > 1 {
+                *p = f.join(" ");
+            }
+        }
+        for t in &mut r.cs_types {
+            if let Some(rest) = t.strip_prefix(old).filter(|x| x.starts_with(' ')) {
+                *t = format!("{canon}{rest}");
+            }
+        }
+        // The merged node and its definition live in the canonical half's file.
+        r.nodes.retain(|n| n.id != canon);
+        r.defs.retain(|d| d.id != canon);
+    }
+    Some(out)
+}
+
 /// Every id of one file's result that names `old`. ponytail: `call_text` also holds callee
 /// names, so a callee spelled exactly like a colliding id would be renamed too.
 fn rename(r: &mut Result, old: &str, new: &str) {
