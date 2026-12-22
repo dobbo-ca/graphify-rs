@@ -428,6 +428,7 @@ fn java_lombok_getters(
             continue;
         }
         rets.insert(format!("{gid}\0"), "0".to_string());
+        b.res.java_ovl.push(format!("a {gid} 0"));
         b.add_node(&gid, &format!("{type_name}.{getter}()"), line(f));
         b.res.edges.push(Edge {
             source: type_id.to_string(),
@@ -485,6 +486,8 @@ fn java_member(
         mid = b.child_id(owner_id, &format!("{mname}({sig})"));
         b.res.java_ovl.push(format!("m {first} {mid} {arity}"));
         first_id = Some(first);
+    } else {
+        b.res.java_ovl.push(format!("a {mid} {arity}"));
     }
     rets.insert(format!("{mid}\0"), arity);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
@@ -803,9 +806,12 @@ fn java_calls(
             b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
             // D-128: the argument count picks the overload.
             if b.res.calls.len() > n {
-                let argc = c
-                    .child_by_field_name("arguments")
-                    .map_or(0, |a| a.named_child_count());
+                let argc = c.child_by_field_name("arguments").map_or(0, |a| {
+                    (0..a.named_child_count())
+                        .filter_map(|i| a.named_child(i))
+                        .filter(|x| !x.kind().ends_with("comment"))
+                        .count()
+                });
                 b.res.java_ovl.push(format!("c {n} {argc}"));
             }
         }
@@ -832,6 +838,22 @@ pub(crate) fn java_overloads(results: &[Result]) -> Overloads {
                     a.ends_with('+'),
                 ));
             }
+        }
+    }
+    out
+}
+
+/// D-242: method id (the first of an overload group) -> the parameter count and varargs of each of
+/// its overloads.
+pub(crate) fn java_arities(results: &[Result]) -> HashMap<String, Vec<(usize, bool)>> {
+    let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+    for s in results.iter().flat_map(|r| &r.java_ovl) {
+        let p: Vec<&str> = s.split(' ').collect();
+        if let ["a", id, a] | ["m", id, _, a] = p[..] {
+            let n = a.trim_end_matches('+').parse().unwrap_or(0);
+            out.entry(id.to_string())
+                .or_default()
+                .push((n, a.ends_with('+')));
         }
     }
     out

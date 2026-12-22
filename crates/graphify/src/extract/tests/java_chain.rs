@@ -490,6 +490,88 @@ fn test_java_anonymous_class_bare_calls() {
     );
 }
 
+// The argument count is honoured at each level: a class whose methods of the name do not fit is
+// passed over for its base, then the class around it; when nothing fits there is no edge.
+#[test]
+fn test_java_anonymous_class_bare_call_argument_count() {
+    want_edges(
+        &srcs_of(&[
+            (
+                "SV.java",
+                "abstract class SV<E> {\n\
+                 \x20   abstract int minSize();\n\
+                 \x20   static int minSize(Object o) { return 0; }\n\
+                 }\n",
+            ),
+            (
+                "TBase.java",
+                "class TBase { void check(int a, int b) {} }\n",
+            ),
+            (
+                "V.java",
+                "class V extends TBase {\n\
+                 \x20   void union(Object a) {\n\
+                 \x20       new SV<String>() {\n\
+                 \x20           int minSize() { return minSize(a /* first */); }\n\
+                 \x20           void can(int x) { can(); check(1, 2); }\n\
+                 \x20       };\n\
+                 \x20   }\n\
+                 \x20   void check(int a) {}\n\
+                 }\n",
+            ),
+        ]),
+        &[
+            ("SV<String>.minSize()", "calls", "SV.minSize()"),
+            ("SV<String>.can()", "calls", "TBase.check()"),
+        ],
+        &[
+            ("SV<String>.minSize()", "calls", "SV<String>.minSize()"),
+            ("SV<String>.can()", "calls", "SV<String>.can()"),
+            ("SV<String>.can()", "calls", "V.check()"),
+        ],
+    );
+}
+
+// Nor does it take an overload anywhere in the corpus to read the counts.
+#[test]
+fn test_java_anonymous_class_bare_call_no_overload() {
+    want_edges(
+        &srcs_of(&[(
+            "A.java",
+            "class A { void use() { new Object() { void can(int x) {} void go() { can(); } }; } }\n",
+        )]),
+        &[],
+        &[("Object.go()", "calls", "Object.can()")],
+    );
+}
+
+// A base written with a package, or imported from one, that is not the corpus class's is outside
+// the corpus: the call goes to the class around.
+#[test]
+fn test_java_anonymous_class_foreign_base() {
+    crate::extract::kinds::register_kinds();
+    let callback = "package a; public class Callback { public void fail() {} }\n";
+    for (import, new, base) in [
+        ("", "okhttp3.Callback", false),
+        ("import okhttp3.Callback;", "Callback", false),
+        ("import x.Outer;", "Outer.Callback", false),
+        ("", "a.Callback", true),
+        ("import a.Callback;", "Callback", true),
+    ] {
+        let user = format!(
+            "package b; {import}\n\
+             public class Use {{ void enq() {{ new {new}() {{ void on() {{ fail(); }} }}; }} void fail() {{}} }}\n"
+        );
+        let (own, other) = (("Callback.fail()", "Use.fail()"), format!("{new}.on()"));
+        let (yes, no) = if base { own } else { (own.1, own.0) };
+        util::want_edges(
+            &[("a/Callback.java", callback), ("b/Use.java", &user)],
+            &[[&other, "calls", yes]],
+            &[[&other, "calls", no]],
+        );
+    }
+}
+
 // An anonymous class hides no type: a typed receiver of its base still binds in another file.
 #[test]
 fn test_java_anonymous_class_leaves_base_bound() {

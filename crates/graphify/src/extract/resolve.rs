@@ -24,7 +24,7 @@ use super::extract::{
     DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef,
 };
 use super::java::{
-    JAVA_ANON_BASE, Overloads, java_argc, java_later, java_overloads, java_pick,
+    JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_without_later, resolve_java_chains,
 };
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
@@ -1107,7 +1107,18 @@ pub fn resolve_parts(
                     });
                 }
             } else if t.relation == JAVA_ANON_BASE {
-                // D-242: an anonymous class's base is searched for its calls; no edge.
+                // D-242: an anonymous class's base is searched for its calls; no edge. A `T` of
+                // another package is outside the corpus.
+                let file = text(&id_file, &tgt);
+                let label = r.nodes.iter().find(|n| n.id == t.from_id);
+                if is_jvm(file)
+                    && label.is_some_and(|n| {
+                        let pkg = go_pkg_of.get(file).map_or("", String::as_str);
+                        java_foreign(&n.label, &r.imps, pkg)
+                    })
+                {
+                    continue;
+                }
                 supers.entry(t.from_id.clone()).or_default().push(tgt);
                 continue;
             } else {
@@ -1353,8 +1364,14 @@ pub fn resolve_parts(
         }
     }
     let anon = anon_ids(results);
+    let arities = if anon.is_empty() {
+        HashMap::new()
+    } else {
+        java_arities(results)
+    };
     let binder = Binder {
         anon: &anon,
+        arities: &arities,
         py_fixtures: &py_fixtures,
         py_props: &py_props,
         abs_go: &abs_go,
@@ -2451,6 +2468,27 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
     cands.into_iter().filter(|f| corpus.contains(f)).collect()
 }
 
+/// D-242: whether `label`, the type written after `new`, names a package other than `pkg`, that of
+/// the corpus class of the name, itself or through the single-type import of its first segment.
+fn java_foreign(label: &str, imps: &[Imp], pkg: &str) -> bool {
+    let upper = |s: &str| s.starts_with(gostd::unicode::is_upper);
+    let written = label.split('<').next().unwrap_or_default();
+    let head = written.split('.').next().unwrap_or_default();
+    let imp = imps
+        .iter()
+        .find(|im| im.spec.rsplit('.').next() == Some(head));
+    let full = match imp {
+        Some(im) => format!("{}{}", im.spec, &written[head.len()..]),
+        None => written.to_string(),
+    };
+    let Some((q, _)) = full.rsplit_once('.') else {
+        return false;
+    };
+    // `q` is the package, an outer class under it, or, not imported, a class written as `Outer`.
+    let outer = q.strip_prefix(pkg).and_then(|s| s.strip_prefix('.'));
+    !(q == pkg || outer.is_some_and(upper) || imp.is_none() && upper(q))
+}
+
 /// D-242: the Java anonymous classes.
 fn anon_ids(results: &[Result]) -> HashSet<&str> {
     results
@@ -2465,6 +2503,8 @@ fn anon_ids(results: &[Result]) -> HashSet<&str> {
 struct Binder<'a, 'j> {
     /// D-242: the Java anonymous classes.
     anon: &'a HashSet<&'a str>,
+    /// D-242: see [`java_arities`]; empty without an anonymous class.
+    arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
@@ -2539,34 +2579,44 @@ impl<'a> Binder<'a, '_> {
     }
 
     /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
-    /// else of the class around its method, and so on outward. "" outside one, or when none of
-    /// them has it.
-    fn anon_call(&self, caller: &str, name: &str) -> String {
+    /// else of the class around its method, and so on outward. A class whose methods of the name
+    /// do not take `argc` arguments is passed over. `None` outside one, or when none of them has
+    /// the name; `Some("")`, no edge, when none of the methods of the name fits.
+    fn anon_call(&self, caller: &str, name: &str, argc: Option<usize>) -> Option<String> {
         if self.anon.is_empty() {
-            return String::new();
+            return None;
         }
         let around = |k: &&str| Some(self.class_around(k)).filter(|o| !o.is_empty());
         let first = Some(text(self.owner, caller)).filter(|o| !o.is_empty());
         // Bounded so ids that own each other can't hang.
         let chain: Vec<&str> = std::iter::successors(first, around).take(64).collect();
         if !chain.iter().any(|k| self.anon.contains(k)) {
-            return String::new();
+            return None;
         }
-        chain
-            .iter()
-            .map(|k| {
-                self_target(
-                    k,
-                    name,
-                    false,
-                    self.methods,
-                    self.supers,
-                    self.open_super,
-                    [self.nested, self.stubs],
-                )
+        let find = |fits: &dyn Fn(&str) -> bool| {
+            chain
+                .iter()
+                .map(|k| {
+                    self_target_where(
+                        k,
+                        name,
+                        false,
+                        self.methods,
+                        self.supers,
+                        self.open_super,
+                        [self.nested, self.stubs],
+                        fits,
+                    )
+                })
+                .find(|t| !t.is_empty())
+        };
+        // A method with no recorded arity (of another language) fits.
+        let fits = |id: &str| {
+            argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
+                (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
             })
-            .find(|t| !t.is_empty())
-            .unwrap_or_default()
+        };
+        find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
     }
 
     /// D-236: the class of the fixture `name` that `caller`, a test or fixture of `r`, is given,
@@ -2682,7 +2732,7 @@ impl<'a> Binder<'a, '_> {
                     })
                     .contains(id)
             };
-            let jargc = if self.jovl.is_empty() {
+            let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
                 java_argc(r)
@@ -3037,15 +3087,15 @@ impl<'a> Binder<'a, '_> {
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
                 let lexical = if c.recv.is_empty() {
-                    self.anon_call(&c.caller_id, &c.callee)
+                    self.anon_call(&c.caller_id, &c.callee, jargc.get(&i).copied())
                 } else {
-                    String::new()
+                    None
                 };
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
-                } else if !lexical.is_empty() {
-                    tgt = lexical;
+                } else if let Some(id) = lexical {
+                    tgt = id;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -4470,7 +4520,25 @@ pub(crate) fn self_target(
     methods: &HashMap<String, Vec<String>>,
     supers: &HashMap<String, Vec<String>>,
     open_super: &HashSet<String>,
+    sets: [&HashSet<String>; 2],
+) -> String {
+    let fits = |_: &str| true;
+    self_target_where(
+        cls, name, super_call, methods, supers, open_super, sets, &fits,
+    )
+}
+
+/// [`self_target`] over the methods `fits` holds for.
+#[allow(clippy::too_many_arguments)]
+fn self_target_where(
+    cls: &str,
+    name: &str,
+    super_call: bool,
+    methods: &HashMap<String, Vec<String>>,
+    supers: &HashMap<String, Vec<String>>,
+    open_super: &HashSet<String>,
     [nested, stubs]: [&HashSet<String>; 2],
+    fits: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut level: Vec<&str> = vec![cls];
     // Each class once, or a cyclic chain fans out per level.
@@ -4482,7 +4550,7 @@ pub(crate) fn self_target(
         let mut hits: Vec<String> = Vec::new();
         for c in &level {
             for id in ids(methods, &format!("{c}\x00{name}")) {
-                if !contains(&hits, id) {
+                if !contains(&hits, id) && fits(id) {
                     hits.push(id.clone());
                 }
             }
