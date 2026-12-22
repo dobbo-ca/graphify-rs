@@ -187,6 +187,7 @@ impl Result {
             (r#","TsFields":"#, &self.ts_fields),
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),
+            (r#","PyAttrs":"#, &self.py_attrs),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
             (r#","RustOnly":"#, &self.rust_only),

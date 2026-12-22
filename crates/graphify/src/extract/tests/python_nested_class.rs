@@ -146,26 +146,50 @@ fn test_same_name_as_parent_has_distinct_identity() {
     g.has(&["scheduler_py_params contains scheduler_py_params_params"]);
 }
 
-/// The cold extraction read back from its cache form resolves to the same graph; ids and paths
-/// are relative to the scan root, so another checkout has the same input.
+/// Two checkouts give one graph, and so does the extraction read back from its cache form.
 #[test]
 fn test_nested_class_identity_is_stable_across_cache_and_checkout() {
-    let src = "class Outer:
-    class Inner:
-        def go(self): return 1
-    class Kid(Inner): pass
-    def m(self, i: Inner): return i.go()
-import pkg.mod as M
-class T(M.Outer.Inner): pass
+    let user = "import scheduler as S
+from scheduler import Forward
+class T(S.Forward.Params): pass
+def f(p: Forward.Wrapper.Params): return p
+class Outer:
+    Alias = T
+    def m(self): return 1
 ";
-    for s in [SCHEDULER, src] {
-        let cold = results(&[("scheduler.py", s)]);
-        let mut b = Vec::new();
-        cold[0].append_json(&mut b).unwrap();
-
-        let warm: Result = gostd::json::unmarshal(&b).unwrap();
-        assert_eq!(cold[0], warm);
+    let files = ["scheduler.py".to_string(), "user.py".to_string()];
+    let checkout = || -> Vec<Result> {
+        crate::extract::kinds::register_kinds();
+        let root = crate::testutil::TempDir::new();
+        root.write("scheduler.py", SCHEDULER.as_bytes());
+        root.write("user.py", user.as_bytes());
+        let read = |f: &String| crate::extract::extract::file(root.path(), f).unwrap();
+        files.iter().map(read).collect()
+    };
+    let shape = |rs: &[Result]| {
+        let ext = resolve(rs, &files, 1);
+        (format!("{:?}", ext.nodes), format!("{:?}", ext.edges))
+    };
+    let cold = checkout();
+    let warm: Vec<Result> = (cold.iter())
+        .map(|r| {
+            let mut b = Vec::new();
+            r.append_json(&mut b).unwrap();
+            gostd::json::unmarshal(&b).unwrap()
+        })
+        .collect();
+    assert_eq!(cold, warm);
+    let want = shape(&cold);
+    assert_eq!(want, shape(&warm));
+    assert_eq!(want, shape(&checkout()));
+    for id in ["forward_wrapper_params", "forward_params"] {
+        assert!(want.0.contains(&format!("\"scheduler_py_{id}\"")));
     }
+    let g = graph(&[("scheduler.py", SCHEDULER), ("user.py", user)]);
+    g.has(&[
+        "user_py_t inherits scheduler_py_forward_params",
+        "user_py_f references scheduler_py_forward_wrapper_params",
+    ]);
 }
 
 #[test]
@@ -861,9 +885,11 @@ class K:
         (
             "app3.py",
             "import acct.Role
+import Ice
 from nowhere import things as M
 def g(r: acct.Role.Role): return r
 def h(t: M.Thing): return t
+def i(t: Ice.Thing): return t
 ",
         ),
     ]);
@@ -876,6 +902,7 @@ def h(t: M.Thing): return t
         "app2_py_k_m references lib_loose_py_thing",
         "app3_py_g references acct_role_py_role",
         "app3_py_h references lib_loose_py_thing",
+        "app3_py_i references lib_loose_py_thing",
     ]);
 }
 
@@ -1379,5 +1406,444 @@ class T:
             "n references b_py_helper",
             "n references b_py_top",
         ]
+    );
+}
+
+// A capitalised qualifier can be a module: a submodule a package imports, or one a star brings in.
+#[test]
+fn test_capitalised_module_through_a_package() {
+    let g = graph(&[
+        (
+            "pkg/__init__.py",
+            "from .sub import Models\nfrom . import low as Low\n",
+        ),
+        ("pkg/sub/__init__.py", ""),
+        (
+            "pkg/sub/Models.py",
+            "class User:
+    class In: pass
+    def save(self): return 1
+",
+        ),
+        ("pkg/low.py", "class Base: pass\n"),
+        (
+            "m.py",
+            "from pkg import Models, Low
+import pkg
+import pkg as P
+class Admin(Models.User):
+    def go(self): return self.save()
+def f(u: Models.User): return u
+def f2(u: P.Models.User, b: pkg.Low.Base): return u
+class L(Low.Base): pass
+class In2(Models.User.In): pass
+class N:
+    class A(Models.User):
+        def go(self): return self.save()
+",
+        ),
+        (
+            "s.py",
+            "from pkg import *\ndef f(b: Low.Base, i: Models.User.In): return b\n",
+        ),
+    ]);
+    g.has(&[
+        "m_py_admin inherits pkg_sub_models_py_user",
+        "m_py_admin_go calls pkg_sub_models_py_user_save",
+        "m_py_f references pkg_sub_models_py_user",
+        "m_py_f2 references pkg_sub_models_py_user",
+        "m_py_f2 references pkg_low_py_base",
+        "m_py_l inherits pkg_low_py_base",
+        "m_py_in2 inherits pkg_sub_models_py_user_in",
+        "m_py_n_a inherits pkg_sub_models_py_user",
+        "m_py_n_a_go calls pkg_sub_models_py_user_save",
+        "s_py_f references pkg_low_py_base",
+        "s_py_f references pkg_sub_models_py_user_in",
+    ]);
+    g.lacks(&["m_py_f references m_py_user", "s_py_f references s_py_base"]);
+}
+
+// `Outer` comes from a star import.
+#[test]
+fn test_path_through_a_star_import() {
+    let g = graph(&[
+        (
+            "pkg/m.py",
+            "from pydantic import BaseModel
+class Base:
+    class Args:
+        def go(self): return 1
+",
+        ),
+        ("pkg/__init__.py", "from .m import *\n"),
+        ("other.py", "class Config: pass\n"),
+        (
+            "v.py",
+            "from pkg import *
+def f(x: Base.Args): return x
+class Q(Base.Args):
+    def q(self): return self.go()
+class C(BaseModel.Config): pass
+",
+        ),
+    ]);
+    g.has(&[
+        "v_py_f references pkg_m_py_base_args",
+        "v_py_q inherits pkg_m_py_base_args",
+        "v_py_q_q calls pkg_m_py_base_args_go",
+    ]);
+    assert!(g.from("v_py_c", &["inherits"]).is_empty());
+}
+
+// A name the class body assigns or imports, or `Cls.X = Y`, is no nested class: the name decides.
+#[test]
+fn test_class_attribute_alias_keeps_the_binding_by_name() {
+    let g = graph(&[
+        ("lib.py", "class Model:\n    def save(self): return 1\n"),
+        (
+            "a.py",
+            "class Config:
+    def load(self): return 1
+class Outer:
+    Config = Config
+    if 1:
+        from lib import Model
+class NS: pass
+NS.Config = Config
+class Use(Outer.Config):
+    def go(self): return self.load()
+class Use2(NS.Config): pass
+def f(c: Outer.Config, n: Outer.Model): return c
+def f2(c: NS.Config): return c
+@Outer.Config
+def g(): return 1
+",
+        ),
+        (
+            "b.py",
+            "from a import Outer, NS as N
+def f(c: Outer.Config): return c
+def f2(c: N.Config): return c
+",
+        ),
+        (
+            "c.py",
+            "from a import NS
+from lib import Model
+if 1:
+    NS.Model = Model
+def f(c: NS.Model): return c
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_use inherits a_py_config",
+        "a_py_use_go calls a_py_config_load",
+        "a_py_use2 inherits a_py_config",
+        "a_py_f references a_py_config",
+        "a_py_f references lib_py_model",
+        "a_py_f2 references a_py_config",
+        "a_py_g references a_py_config",
+        "b_py_f references a_py_config",
+        "b_py_f2 references a_py_config",
+        "c_py_f references lib_py_model",
+    ]);
+}
+
+// A capitalised variable is no class: `DB.Model` binds by name, as `db.Model` does.
+#[test]
+fn test_capitalised_instance_keeps_the_binding_by_name() {
+    let g = graph(&[
+        (
+            "db.py",
+            "class Model:
+    def save(self): return 1
+DB = make()
+class User(DB.Model):
+    def go(self): self.save()
+def f(u: DB.Model): return u
+if 1:
+    Db2 = make()
+def f2(u: Db2.Model): return u
+",
+        ),
+        (
+            "m.py",
+            "from db import DB
+class User(DB.Model):
+    def go(self): self.save()
+def f(u: DB.Model): return u
+",
+        ),
+    ]);
+    g.has(&[
+        "db_py_user inherits db_py_model",
+        "db_py_user_go calls db_py_model_save",
+        "db_py_f references db_py_model",
+        "db_py_f2 references db_py_model",
+        "m_py_user inherits db_py_model",
+        "m_py_user_go calls db_py_model_save",
+        "m_py_f references db_py_model",
+    ]);
+}
+
+// b1, b4, c3 and networkx `_partition`: a nested member never takes the id of a node that had it.
+#[test]
+fn test_nested_members_move_no_existing_id() {
+    let g = graph(&[(
+        "a.py",
+        "def _outer_worker(): return 1
+class Pool:
+    def _worker(self): return self.Worker()
+    class Worker:
+        def run(self): return 1
+    class Partition: pass
+    def _partition(self): return 1
+    class Job:
+        def go(self): return 1
+        def _go(self): return 2
+    def job(self): return 1
+    def job_go(self): return 1
+    def _run(self): return 1
+    if 1:
+        def run(self): return 1
+    if 1:
+        def Stop(self): return 1
+    def stop(self): return 1
+class Outer:
+    class Worker: pass
+    class Last: pass
+def outer_last(): return 1
+",
+    )]);
+    for want in [
+        "a_py_outer_worker _outer_worker() L1",
+        "a_py_pool_worker Pool._worker() L3",
+        "a_py_pool_partition Pool._partition() L7",
+        "a_py_pool_job Pool.job() L11",
+        "a_py_pool_job_go Pool.job_go() L12",
+        "a_py_pool_run Pool.run() L15",
+        "a_py_pool_stop Pool.stop() L18",
+        "a_py_outer_last outer_last() L22",
+    ] {
+        let nodes = g.nodes("a.py");
+        assert!(nodes.iter().any(|n| n == want), "{want}: {nodes:#?}");
+    }
+    let labels: Vec<String> = (g.nodes("a.py").iter())
+        .filter_map(|n| n.split_once(' ').map(|x| x.1.to_string()))
+        .collect();
+    for want in [
+        "Worker L4",
+        "Partition L6",
+        "Job L8",
+        "Pool._run() L13",
+        "Pool.Stop() L17",
+    ] {
+        assert!(labels.iter().any(|l| l == want), "{want}: {labels:#?}");
+    }
+}
+
+// e1, e2, h4: `close()` in a new caller is no call of another class's method.
+#[test]
+fn test_bare_call_of_a_nested_member_names_no_method() {
+    let g = graph(&[(
+        "a.py",
+        "def free(): return 1
+class Pipe:
+    def close(self): return 1
+    def _close(self, h): return 1
+class Conn:
+    if win:
+        def _close(self, _close=x): _close(self.h)
+        def shut(self):
+            for close in self.cb: close()
+            def cb(): close()
+            return free()
+class Outer:
+    class In:
+        def close(self, close=x): close(self.h)
+        def other(self): close(); return free()
+",
+    )]);
+    let calls: Vec<&String> = (g.edges.iter())
+        .filter(|e| e.contains(" calls ") && e.contains("a_py_pipe"))
+        .collect();
+    assert!(calls.is_empty(), "{calls:?}");
+    g.has(&[
+        "a_py_conn_shut calls a_py_free",
+        "a_py_outer_in_other calls a_py_free",
+    ]);
+}
+
+// d6, c5: a conditional method answers only to a receiver that names its own class.
+#[test]
+fn test_conditional_method_of_another_class_of_that_name() {
+    let g = graph(&[
+        (
+            "a.py",
+            "class Widget:
+    if True:
+        def run(self): return 1
+class client:
+    try:
+        def send(self): return 1
+    finally: pass
+class Queue:
+    if 1:
+        def put(self): return 1
+",
+        ),
+        ("a2.py", "class Widget:\n    def other(self): return 1\n"),
+        ("pkg.py", "from a import Widget\n"),
+        (
+            "b.py",
+            "from a2 import Widget
+import client
+from queue import Queue
+def f(w: Widget): w.run()
+def g(): Widget.run()
+def h():
+    w = Widget()
+    w.run()
+def i(): client.send()
+def j(q: Queue): q.put()
+def k(x): x.client.send()
+",
+        ),
+        (
+            "c.py",
+            "class Widget:
+    def other(self): return 1
+def f(w: Widget): w.run()
+",
+        ),
+        (
+            "d.py",
+            "from ext import Widget\ndef f(w: Widget): w.run()\n",
+        ),
+        ("e.py", "def f(w: Widget): w.run()\n"),
+        (
+            "ok.py",
+            "from pkg import Widget as W
+import a
+def f(w: W): w.run()
+def g(): a.Widget.run()
+def h():
+    from a import Queue
+    q = Queue()
+    q.put()
+",
+        ),
+    ]);
+    let bound: Vec<&str> = (g.edges.iter())
+        .filter(|e| e.contains(" calls a_py_"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        bound,
+        [
+            "ok_py_f calls a_py_widget_run",
+            "ok_py_g calls a_py_widget_run",
+            "ok_py_h calls a_py_queue",
+            "ok_py_h calls a_py_queue_put",
+        ]
+    );
+    g.has(&["b_py_i calls client"]);
+}
+
+// d7a, c7: a name imported in a class body hides the module's in that body.
+#[test]
+fn test_base_imported_in_the_class_body() {
+    let base = "class Base:\n    def s(self): return 1\n";
+    let g = graph(&[
+        ("lib.py", base),
+        ("other.py", base),
+        (
+            "a.py",
+            "from other import Base
+class K:
+    from lib import Base
+    class In(Base):
+        def go(self): self.s()
+    def m(self, b: Base): return b
+class K2:
+    if True:
+        import lib as L
+        from lib import Base
+        class In(Base):
+            def go(self): self.s()
+class K3:
+    class In(Base):
+        def go(self): self.s()
+class Z(Base): pass
+",
+        ),
+        (
+            "x.py",
+            "from other import Base
+class K:
+    from ext import Base
+    class In(Base): pass
+    def m(self, b: Base): return b
+",
+        ),
+    ]);
+    g.has(&[
+        "a_py_k_in inherits lib_py_base",
+        "a_py_k_in_go calls lib_py_base_s",
+        "a_py_k_m references lib_py_base",
+        "a_py_k2_in inherits lib_py_base",
+        "a_py_k3_in inherits other_py_base",
+        "a_py_k3_in_go calls other_py_base_s",
+        "a_py_z inherits other_py_base",
+        "x_py_k_in inherits x_py_base",
+        "x_py_k_m references x_py_base",
+    ]);
+}
+
+// f1, ret_new, ret_top_only: a receiver typed by a return annotation is the nested class meant.
+#[test]
+fn test_receiver_typed_by_a_return_annotation() {
+    let g = graph(&[
+        (
+            "a.py",
+            "class Tag:
+    def go(self): return 1
+class Outer:
+    class Job:
+        class Tag:
+            def go(self): return 2
+        def mk(self) -> Tag: return 1
+        def m(self):
+            x = self.mk()
+            x.go()
+    def top(self) -> Tag: return 1
+    def t(self):
+        x = self.top()
+        x.go()
+",
+        ),
+        (
+            "c.py",
+            "class Outer:
+    class Tag: pass
+    def mk(self) -> Tag: return 1
+    def m(self):
+        x = self.mk()
+        x.go()
+",
+        ),
+    ]);
+    assert_eq!(
+        g.from("a_py_outer_job_m", &["calls"]),
+        [
+            "a_py_outer_job_m calls a_py_outer_job_mk",
+            "a_py_outer_job_m calls a_py_outer_job_tag_go",
+        ]
+    );
+    g.has(&["a_py_outer_t calls a_py_tag_go"]);
+    assert_eq!(
+        g.from("c_py_outer_m", &["calls"]),
+        ["c_py_outer_m calls c_py_outer_mk"]
     );
 }

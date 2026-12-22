@@ -2,7 +2,7 @@
 //! salted id, so `a.js`'s class `Js` and the file `a_js.js` (both `a_js_js`) stay two nodes.
 //! Tests: `src/extract/tests/idsalt.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
 use crate::idutil::salt_id;
@@ -161,7 +161,7 @@ fn rename(r: &mut Result, old: &str, new: &str) {
 /// extractor runs once to record every claim, then again with the winners known.
 #[derive(Default)]
 struct Scan {
-    record: Option<Vec<(String, String)>>,
+    record: Option<Vec<(String, String, String)>>,
     prefer: HashMap<String, String>,
 }
 
@@ -169,11 +169,12 @@ thread_local! {
     static SCAN: std::cell::RefCell<Scan> = std::cell::RefCell::new(Scan::default());
 }
 
-/// [`Builder::claim`](super::builder::Builder::claim) tells the first pass what it claimed.
-pub(crate) fn note(plain: &str, raw: &str) {
+/// [`Builder::claim`](super::builder::Builder::claim) tells the first pass what it claimed
+/// and the id it gave.
+pub(crate) fn note(plain: &str, raw: &str, id: &str) {
     SCAN.with(|s| {
         if let Some(r) = s.borrow_mut().record.as_mut() {
-            r.push((plain.to_string(), raw.to_string()));
+            r.push((plain.to_string(), raw.to_string(), id.to_string()));
         }
     });
 }
@@ -185,7 +186,9 @@ pub(crate) fn preferred(plain: &str) -> Option<String> {
 
 /// Upstream `_python_underscore_salted_nid` / go.py:283: of the spellings that share a plain
 /// id, the single one without a leading underscore (Go: the single exported one) keeps it,
-/// whatever the declaration order; with none or several, the first declared keeps it.
+/// whatever the declaration order; with none or several, the first declared keeps it. D-235: a
+/// nested class of a Python file, and what is declared in it, takes a plain id only when nothing
+/// else of the file spells it; a method under a class-body `if` is never the first declared.
 pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Result> {
     SCAN.with(|s| *s.borrow_mut() = Scan::default());
     SCAN.with(|s| s.borrow_mut().record = Some(Vec::new()));
@@ -194,8 +197,33 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .with(|s| s.borrow_mut().record.take())
         .unwrap_or_default();
     let go = rel.ends_with(".go");
+    // Python: the spellings of the nested classes, and of the conditional methods.
+    let (mut nested, mut cond) = (HashSet::new(), HashSet::new());
+    if let Some(r) = first.as_ref().filter(|_| rel.ends_with(".py")) {
+        let ids = |nested: bool| -> HashSet<&str> {
+            let defs = r.defs.iter().filter(|d| d.nested == nested);
+            defs.map(|d| d.id.as_str()).collect()
+        };
+        let (inner, plain) = (ids(true), ids(false));
+        let fns = r.nodes.iter().filter(|n| n.label.ends_with(')'));
+        let fns: HashSet<&str> = fns.map(|n| n.id.as_str()).collect();
+        for (_, raw, id) in &recorded {
+            if inner.contains(&**id) && !plain.contains(&**id) {
+                let set = if fns.contains(&**id) {
+                    &mut cond
+                } else {
+                    &mut nested
+                };
+                set.insert(raw.as_str());
+            }
+        }
+    }
+    let in_nested = |raw: &str| {
+        let mut ends = raw.match_indices('\0').map(|(i, _)| i).chain([raw.len()]);
+        !nested.is_empty() && ends.any(|i| nested.contains(&raw[..i]))
+    };
     let mut spellings: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (plain, raw) in &recorded {
+    for (plain, raw, _) in &recorded {
         let v = spellings.entry(plain).or_default();
         if !v.contains(&raw.as_str()) {
             v.push(raw);
@@ -205,6 +233,8 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .into_iter()
         .filter(|(_, v)| v.len() > 1)
         .filter_map(|(plain, v)| {
+            let old: Vec<&str> = v.iter().copied().filter(|raw| !in_nested(raw)).collect();
+            let v = if old.is_empty() { v } else { old };
             let public = |raw: &&str| {
                 let name = raw.rsplit('\0').next().unwrap_or(*raw);
                 if go {
@@ -216,6 +246,10 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
             let mut it = v.iter().copied().filter(|raw| public(raw));
             match (it.next(), it.next()) {
                 (Some(one), None) => Some((plain.to_string(), one.to_string())),
+                _ if !nested.is_empty() || !cond.is_empty() => {
+                    let one = v.iter().find(|raw| !cond.contains(*raw)).unwrap_or(&v[0]);
+                    Some((plain.to_string(), (*one).to_string()))
+                }
                 _ => None,
             }
         })

@@ -30,7 +30,7 @@ use super::java::{
 use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, js_like};
 use super::nulllabel_resolve::resolve_null_labels;
-use super::python::{PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
+use super::python::{PY_NESTED_RECV, PY_PROP_RECV, py_class_like, py_spec_stem};
 use super::ruby::RbConsts;
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::{make_id, salt_id};
@@ -521,12 +521,27 @@ pub fn resolve_parts(
     );
 
     // A Python module gives a name it imports to its own importers.
-    let mut reexports: HashMap<Key2, &ImportAlias> = HashMap::new();
+    let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::new();
+    let mut stars: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut classes: HashSet<&str> = HashSet::new();
+    let mut attrs: HashSet<&str> = HashSet::new();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
-                reexports.insert(k2(&r.file, &a.local), a);
+                reexports.entry(k2(&r.file, &a.local)).or_default().push(a);
             }
+        }
+        attrs.extend(r.py_attrs.iter().map(String::as_str));
+        if r.file.ends_with(".py") {
+            for im in r
+                .imps
+                .iter()
+                .filter(|im| im.from_import && im.names.is_empty())
+            {
+                stars.entry(&r.file).or_default().push(&im.spec);
+            }
+            let not_fn = r.nodes.iter().filter(|n| !n.label.ends_with(')'));
+            classes.extend(not_fn.map(|n| n.id.as_str()));
         }
     }
     let py = Py {
@@ -534,6 +549,11 @@ pub fn resolve_parts(
         local: &local,
         owner: &owner,
         reexports: &reexports,
+        methods: &typed_methods,
+        nested: &nested,
+        classes: &classes,
+        stars: &stars,
+        attrs: &attrs,
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -621,13 +641,6 @@ pub fn resolve_parts(
             .copied()
     };
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
-    // D-235: the class `name` nested in the Python class `cls`, or "".
-    let py_nested = |cls: &str, name: &str| {
-        unique(ids(&methods, &format!("{cls}\0{name}")), |id| {
-            nested.contains(id) && is_type(id)
-        })
-    };
-    let mut py_mod: HashMap<Key2, String> = HashMap::new();
     let mut stub_seen: HashSet<String> = HashSet::new();
     let mut stubs: Vec<Node> = Vec::new();
     // D-197: the module nodes a Rust file's `use` declarations make (`use libc::c_int` is `c_int`).
@@ -770,21 +783,7 @@ pub fn resolve_parts(
                 None
             };
             let py_type = if t.file.ends_with(".py") {
-                let as_ = t.qual.split('.').next().filter(|f| !f.is_empty());
-                let as_ = alias.get(as_.unwrap_or(&t.name));
-                py.type_path(
-                    r,
-                    t,
-                    as_.map_or(&[][..], Vec::as_slice),
-                    nested.contains(&t.from_id),
-                    &py_nested,
-                    &|name| {
-                        let own = type_defs(ids2(&local, &t.file, name), name, &id_file);
-                        own.into_iter().find(|id| is_type(id))
-                    },
-                    &is_type,
-                    &mut py_mod,
-                )
+                py.type_path(r, t, nested.contains(&t.from_id))
             } else {
                 None
             };
@@ -2658,6 +2657,7 @@ impl Binder<'_, '_> {
                         let sub = format!("{}.{name}", spec.strip_suffix('.').unwrap_or(spec));
                         let pkg = py_mod.get(&k2(&r.file, spec)).cloned().unwrap_or_default();
                         let a = self.py.reexports.get(&k2(&pkg, name));
+                        let a = a.and_then(|a| a.last());
                         if a.is_none_or(|a| {
                             let m = format!(
                                 "{}.{}",
@@ -2789,7 +2789,7 @@ impl Binder<'_, '_> {
                 }
                 // A Python def inside a method closes over the method's self. Such a def is
                 // no definition of the corpus.
-                let self_class = || {
+                let self_def = || {
                     let mut slf = c.caller_id.as_str();
                     let mut k = 0;
                     while path::ext(&r.file) == ".py"
@@ -2800,14 +2800,12 @@ impl Binder<'_, '_> {
                         slf = text(owner, slf);
                         k += 1;
                     }
-                    text(owner, slf)
+                    slf
                 };
+                let self_class = || text(owner, self_def());
                 if !tgt.is_empty() {
                 } else if let Some(name) = scoped {
-                    let key = format!("{}\0{name}", self_class());
-                    let cls = unique(ids(self.methods, &key), |id| {
-                        self.nested.contains(id) && self.rs_not_fn.contains(id)
-                    });
+                    let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
                         &cls,
                         &c.callee,
@@ -2875,6 +2873,17 @@ impl Binder<'_, '_> {
                     if all.is_empty() || r.file.ends_with(".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
+                    }
+                    // D-235: a bare call in a nested member names no method: nothing else holds
+                    // back the guess, as its own name is no candidate.
+                    if c.recv.is_empty()
+                        && !all.is_empty()
+                        && r.file.ends_with(".py")
+                        && self.nested.contains(self_def())
+                    {
+                        let free = |id: &str| text(owner, id).is_empty();
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Owned(keep(&all, free));
                     }
                     // The candidates of a Rust `module::f()`, before any narrowing.
                     let rs_cands: Vec<String> = if module_path && langfamily::of(&r.file) == "rust"
@@ -3284,16 +3293,14 @@ impl Binder<'_, '_> {
                         tgt = disambiguate(&all, &r.file, id_file, &imported);
                         if all.is_empty() && !c.recv.is_empty() && r.file.ends_with(".py") {
                             // D-235: a method under a class-body `if` of a top-level class.
-                            let q = recv_tail(&c.recv);
-                            let own = keep(ids(self.inner, &c.callee), |id| {
-                                !self.nested.contains(text(owner, id))
-                                    && !self.rs_not_fn.contains(id)
-                                    && self
-                                        .quals
-                                        .get(id)
-                                        .is_some_and(|s| s.own.first().is_some_and(|o| o == q))
-                            });
-                            tgt = disambiguate(&own, &r.file, id_file, &imported);
+                            let own = ids(self.inner, &c.callee);
+                            let own = keep(own, |id| !self.rs_not_fn.contains(id));
+                            if !own.is_empty() {
+                                let cls = self.py.class_of(r, &c.recv);
+                                tgt = unique(&own, |id| {
+                                    text(owner, id) == cls && !self.nested.contains(&cls)
+                                });
+                            }
                         }
                     }
                     if rs_surv && !tgt.is_empty() {
@@ -4388,13 +4395,37 @@ fn stem_name(p: &str) -> String {
     no_ext(&path::base(p)).to_string()
 }
 
+/// D-235: what a dotted Python name is.
+#[derive(Clone, PartialEq)]
+enum PyName {
+    /// A module of the corpus: its file.
+    Module(String),
+    /// A definition of the corpus.
+    Def(String),
+    /// A class of the corpus has no such member.
+    NoMember,
+    /// A name from outside the corpus, or one nothing binds.
+    External,
+    /// A name bound to something this does not follow: a variable, two definitions.
+    Unknown,
+}
+
 /// The texts `pySymbol` and `resolveImportGuided` read.
 #[derive(Clone, Copy)]
 struct Py<'a> {
     corpus: &'a Corpus,
     local: &'a HashMap<Key2, Vec<String>>,
     owner: &'a HashMap<String, String>,
-    reexports: &'a HashMap<Key2, &'a ImportAlias>,
+    /// file, name -> the module-level from-imports of the name, in order
+    reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
+    methods: &'a HashMap<String, Vec<String>>,
+    nested: &'a HashSet<String>,
+    /// D-235: the classes, by id.
+    classes: &'a HashSet<&'a str>,
+    /// D-235: file -> the modules its `from m import *` name.
+    stars: &'a HashMap<&'a str, Vec<&'a str>>,
+    /// D-235: every `Result::py_attrs`.
+    attrs: &'a HashSet<&'a str>,
 }
 
 impl Py<'_> {
@@ -4437,7 +4468,7 @@ impl Py<'_> {
                     hit.to_string()
                 };
             }
-            let Some(a) = self.reexports.get(&k2(&f, &name)) else {
+            let Some(a) = self.reexports.get(&k2(&f, &name)).and_then(|a| a.last()) else {
                 return String::new();
             };
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
@@ -4445,107 +4476,217 @@ impl Py<'_> {
         String::new()
     }
 
-    /// D-235: what the type reference `t` of a Python file names by scope and by path. `Some("")`:
-    /// it names no definition of the corpus; `None`: the binding by name decides.
-    ///
-    /// A name declared in the class body around it is that nested class. The first name of
-    /// `Outer.Inner` is such a class, a type of the file (`own`), a from-import or a module; each
-    /// further one is a class nested in the one before. A path that starts at a class never binds a
-    /// namesake of its last name. `new`: `t` belongs to a nested member, which had no reference
-    /// before D-235, so what does not resolve is left unbound; elsewhere a module qualifier, or a
-    /// lower-case one of unknown origin, keeps the binding by name. `as_`: the from-imports of the
-    /// first name. ponytail: a nested class that `Outer` inherits is not looked up in its bases.
-    #[allow(clippy::too_many_arguments)]
-    fn type_path(
-        &self,
-        r: &Result,
-        t: &TypeRef,
-        as_: &[&ImportAlias],
-        new: bool,
-        nested: &dyn Fn(&str, &str) -> String,
-        own: &dyn Fn(&str) -> Option<String>,
-        is_type: &dyn Fn(&str) -> bool,
-        mods: &mut HashMap<Key2, String>,
-    ) -> Option<String> {
-        let none = Some(String::new());
-        let around = |name: &str| nested(text(self.owner, &t.from_id), name);
-        let join = |a: &ImportAlias| {
-            format!(
-                "{}.{}",
-                a.spec.strip_suffix('.').unwrap_or(&a.spec),
-                a.imported
-            )
-        };
-        let module = |spec: &str| resolve_py_module(&r.file, spec, self.corpus);
-        if t.qual.is_empty() {
-            if t.scoped {
-                return Some(around(&t.name));
-            }
-            // An external import names nothing of the corpus.
-            let external = new
-                && !as_.is_empty()
-                && own(&t.name).is_none()
-                && (as_.iter()).all(|a| module(&a.spec).is_empty() && module(&join(a)).is_empty());
-            return if external { none } else { None };
+    /// D-235: the file of the module `spec` that the file `from` imports.
+    fn module(&self, from: &str, spec: &str) -> Option<String> {
+        Some(resolve_py_module(from, spec, self.corpus)).filter(|f| !f.is_empty())
+    }
+
+    /// D-235: what `name` is in the module `file`: a definition of its own, what it imports, a
+    /// submodule of the package, or a name a star import brings in. `seen` stops a cycle.
+    fn attr(&self, file: &str, name: &str, seen: &mut HashSet<Key2>) -> PyName {
+        let key = k2(file, name);
+        let own = keep(ids2(self.local, file, name), |id| {
+            text(self.owner, id).is_empty()
+        });
+        if !own.is_empty() || !seen.insert(key.clone()) {
+            return match own.as_slice() {
+                [id] => PyName::Def(id.clone()),
+                _ => PyName::Unknown,
+            };
         }
-        let segs: Vec<&str> = t.qual.split('.').chain([t.name.as_str()]).collect();
-        let class_like = |s: &str| {
-            let first = s.trim_start_matches('_').chars().next();
-            first.is_some_and(gostd::unicode::is_upper)
-        };
-        let mut cur = if t.scoped {
-            around(segs[0])
+        if let Some(as_) = self.reexports.get(&key) {
+            return self.imported(file, as_, seen);
+        }
+        if path::base(file) == "__init__.py"
+            && let Some(f) = self.module(file, &format!(".{name}"))
+        {
+            return PyName::Module(f);
+        }
+        (self.stars.get(file).into_iter().flatten())
+            .filter_map(|spec| self.module(file, spec))
+            .map(|f| self.attr(&f, name, seen))
+            .find(|n| *n != PyName::Unknown)
+            .unwrap_or(PyName::Unknown)
+    }
+
+    /// D-235: what the from-imports `as_` of one name of the file `from` bind: the last that finds
+    /// something in the corpus.
+    fn imported(&self, from: &str, as_: &[&ImportAlias], seen: &mut HashSet<Key2>) -> PyName {
+        let mut out = PyName::External;
+        for a in as_.iter().rev() {
+            let file = self.module(from, &a.spec);
+            let hit = file.as_ref().map(|f| self.attr(f, &a.imported, seen));
+            let hit = match hit {
+                Some(PyName::Unknown) | None => {
+                    let stem = a.spec.strip_suffix('.').unwrap_or(&a.spec);
+                    match self.module(from, &format!("{stem}.{}", a.imported)) {
+                        Some(f) => PyName::Module(f),
+                        None if file.is_none() => PyName::External,
+                        None => PyName::Unknown,
+                    }
+                }
+                Some(hit) => hit,
+            };
+            match hit {
+                PyName::External => {}
+                PyName::Unknown => out = hit,
+                _ => return hit,
+            }
+        }
+        out
+    }
+
+    /// D-235: what the imports of `name` in the functions and class bodies of `r` bind, when they
+    /// agree; `None` with no such import.
+    /// ponytail: which body holds an import is not recorded, so two that differ name nothing.
+    fn body_import(&self, r: &Result, name: &str) -> Option<PyName> {
+        let mut found = (r.import_aliases.iter())
+            .filter(|a| a.in_func && a.local == name)
+            .map(|a| self.imported(&r.file, &[a], &mut HashSet::new()));
+        let first = found.next()?;
+        Some(if found.all(|n| n == first) {
+            first
         } else {
-            own(segs[0]).unwrap_or_default()
-        };
-        let mut rest = 1;
-        if cur.is_empty() {
-            cur = (as_.iter().rev())
-                .map(|a| self.symbol(&r.file, &a.spec, &a.imported, mods))
-                .find(|id| !id.is_empty())
-                .unwrap_or_default();
-            if !cur.is_empty() && !is_type(&cur) {
-                return if new { none } else { None };
+            PyName::Unknown
+        })
+    }
+
+    /// D-235: the class `name` nested in the class `cls`, or "".
+    fn nested_in(&self, cls: &str, name: &str) -> String {
+        unique(ids(self.methods, &format!("{cls}\0{name}")), |id| {
+            self.nested.contains(id) && self.classes.contains(id)
+        })
+    }
+
+    /// D-235: what `cur.name` is.
+    fn member(&self, cur: &PyName, name: &str) -> PyName {
+        match cur {
+            PyName::Module(f) => self.attr(f, name, &mut HashSet::new()),
+            PyName::Def(c) if self.classes.contains(c.as_str()) => {
+                let id = self.nested_in(c, name);
+                if !id.is_empty() {
+                    PyName::Def(id)
+                } else if self.attrs.contains(format!("{c}\0{name}").as_str()) {
+                    PyName::Unknown
+                } else {
+                    PyName::NoMember
+                }
             }
+            PyName::Def(_) => PyName::Unknown,
+            cur => cur.clone(),
         }
-        if cur.is_empty() {
+    }
+
+    /// D-235: what the dotted name `segs` is at the module level of `r`. `first` is what its first
+    /// name is when a scope inside the module binds it.
+    fn path(&self, r: &Result, segs: &[&str], first: Option<PyName>) -> PyName {
+        let name = segs[0];
+        let mut rest = 1;
+        let mut cur = first.unwrap_or_else(|| self.attr(&r.file, name, &mut HashSet::new()));
+        if cur == PyName::Unknown && !self.reexports.contains_key(&k2(&r.file, name)) {
             // `import a.b` names a, `import a.b as m` names a.b.
-            let imp = r.imps.iter().rev().filter(|im| !im.from_import);
-            let base = as_.last().map(|a| join(a)).or_else(|| {
-                imp.into_iter().find_map(|im| match im.binds.as_slice() {
-                    [] => (im.spec.split('.').next() == Some(segs[0])).then(|| segs[0].to_string()),
-                    b => contains(b, segs[0]).then(|| im.spec.clone()),
-                })
+            let mut imps = r.imps.iter().rev().filter(|im| !im.from_import);
+            let base = imps.find_map(|im| match im.binds.as_slice() {
+                [] => (im.spec.split('.').next() == Some(name)).then_some(name),
+                b => contains(b, name).then_some(im.spec.as_str()),
             });
-            // The longest prefix that is a module, then the definition in it.
-            let hit = base.as_ref().and_then(|base| {
-                (1..segs.len()).rev().find_map(|k| {
-                    let spec = [&[base.as_str()], &segs[1..k]].concat().join(".");
-                    (!module(&spec).is_empty()).then_some((spec, k))
-                })
-            });
-            // Neither a module nor a definition: a class by its case.
-            let named = as_.last().map_or(segs[0], |a| a.imported.as_str());
-            let class = hit.is_none() && class_like(named) && (base.is_none() || !as_.is_empty());
-            let whole = hit.as_ref().is_some_and(|(_, k)| k + 1 == segs.len());
-            let through = !whole && segs.len() > 2 && class_like(segs[segs.len() - 2]);
-            if let Some((spec, k)) = hit
-                && (new || k + 1 < segs.len())
+            if let Some(base) = base {
+                // The longest prefix that is a module: a namespace package has no file.
+                let hit = (1..=segs.len()).rev().find_map(|k| {
+                    let f = self.module(&r.file, &[&[base], &segs[1..k]].concat().join("."))?;
+                    Some((f, k))
+                });
+                (cur, rest) = hit.map_or((PyName::External, 1), |(f, k)| (PyName::Module(f), k));
+            } else if !self.stars.contains_key(r.file.as_str())
+                && !(self.attrs).contains(format!("{}\0{name}", make_id(&[&r.file])).as_str())
             {
-                cur = self.symbol(&r.file, &spec, segs[k], mods);
-                rest = k + 1;
-            }
-            if cur.is_empty() || !is_type(&cur) {
-                return if new || class || through { none } else { None };
+                cur = PyName::External;
             }
         }
         for s in &segs[rest..] {
-            cur = nested(&cur, s);
-            if cur.is_empty() {
-                return none;
-            }
+            cur = self.member(&cur, s);
         }
-        Some(cur)
+        cur
+    }
+
+    /// D-235: what the type reference `t` of a Python file names by scope and by path. `Some("")`:
+    /// it names no definition of the corpus; `None`: the binding by name decides.
+    ///
+    /// A path through a class that has no such member, or through a class of a module outside the
+    /// corpus, never binds a namesake of its last name. `new`: `t` belongs to a nested member, which
+    /// had no reference before D-235, so what does not resolve is left unbound; elsewhere a member
+    /// of a module and a path through a variable keep the binding by name.
+    /// ponytail: a nested class that `Outer` inherits is not looked up in its bases.
+    fn type_path(&self, r: &Result, t: &TypeRef, new: bool) -> Option<String> {
+        let segs: Vec<&str> = (t.qual.split('.').filter(|s| !s.is_empty()))
+            .chain([t.name.as_str()])
+            .collect();
+        let first = segs[0];
+        let around = Some(self.nested_in(text(self.owner, &t.from_id), first))
+            .filter(|id| t.scoped && !id.is_empty())
+            .map(PyName::Def)
+            .or_else(|| t.scoped.then(|| self.body_import(r, first)).flatten());
+        let scoped = around.is_some();
+        let alias = self.reexports.get(&k2(&r.file, first));
+        let (mut outside, mut assigned) = (false, false);
+        let hit = if segs.len() == 1 {
+            match around {
+                Some(n) => n,
+                // An external import names nothing of the corpus; the binding by name knows the rest.
+                None if new && alias.is_some() => {
+                    Some(self.attr(&r.file, first, &mut HashSet::new()))
+                        .filter(|n| *n == PyName::External)?
+                }
+                None => return None,
+            }
+        } else {
+            let quals = &segs[..segs.len() - 1];
+            let q = self.path(r, quals, around);
+            if !new && matches!(q, PyName::Module(_)) {
+                return None;
+            }
+            // `from ext import BaseModel as B`; the name of a module says nothing.
+            let module = r.imps.iter().filter(|im| !im.from_import).any(|im| {
+                contains(&im.binds, first)
+                    || im.binds.is_empty() && im.spec.split('.').next() == Some(first)
+            });
+            let named = alias.and_then(|a| a.last()).map_or(first, |a| &a.imported);
+            outside = (alias.is_some() || !module) && py_class_like(named)
+                || quals[1..].iter().any(|s| py_class_like(s));
+            // `Cls.X = Y`, by the name of the class.
+            let class = if quals.len() == 1 {
+                named
+            } else {
+                quals[quals.len() - 1]
+            };
+            assigned = !new && self.attrs.contains(format!("{class}\0{}", t.name).as_str());
+            self.member(&q, &t.name)
+        };
+        match hit {
+            PyName::Def(id) if t.deco || self.classes.contains(id.as_str()) => Some(id),
+            PyName::NoMember if !assigned => Some(String::new()),
+            PyName::External if outside || scoped => Some(String::new()),
+            _ if new => Some(String::new()),
+            _ => None,
+        }
+    }
+
+    /// D-235: the class a receiver of `r` names, or "". An import in a function that differs from
+    /// the module's makes it none.
+    fn class_of(&self, r: &Result, recv: &str) -> String {
+        let segs: Vec<&str> = recv.split('.').collect();
+        let mut hit = self.path(r, &segs, None);
+        if let Some(n) = self.body_import(r, segs[0]) {
+            let inner = self.path(r, &segs, Some(n));
+            if matches!(hit, PyName::Def(_)) && inner != hit {
+                return String::new();
+            }
+            hit = inner;
+        }
+        match hit {
+            PyName::Def(id) if self.classes.contains(id.as_str()) => id,
+            _ => String::new(),
+        }
     }
 }
 
