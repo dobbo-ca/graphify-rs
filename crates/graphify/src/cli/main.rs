@@ -943,10 +943,10 @@ impl Manifests {
     }
 }
 
-/// D-243: whether scanning `root` can replace the graph in `GRAPHIFY_OUT`: an absolute
-/// `.graphify_root` names it or a directory inside it, `GRAPHIFY_OUT` is directly inside the
-/// `target` asked for, or an indexed file is unchanged there. Names alone never count.
-fn is_graph_tree(out: &str, root: &str, target: &str) -> bool {
+/// D-243: whether scanning `root` can replace the graph in `GRAPHIFY_OUT`: `root` owns that
+/// directory, an absolute `.graphify_root` names it or a directory inside it, or an indexed
+/// file is unchanged there. Names alone never count.
+fn is_graph_tree(out: &str, root: &str) -> bool {
     let Ok(here) = fs::canonicalize(root) else {
         return true; // the walk reports it
     };
@@ -954,8 +954,8 @@ fn is_graph_tree(out: &str, root: &str, target: &str) -> bool {
     if is_abs(&rec) && fs::canonicalize(&rec).is_ok_and(|r| r.starts_with(&here)) {
         return true;
     }
-    if fs::canonicalize(target).is_ok_and(|t| t == here)
-        && fs::canonicalize(dir(out)).is_ok_and(|d| d == here)
+    if fs::canonicalize(dir(&clean(out))).is_ok_and(|d| d == here)
+        || !is_abs(out) && fs::canonicalize(join(&[root, out])).ok() == fs::canonicalize(out).ok()
     {
         return true;
     }
@@ -980,21 +980,17 @@ pub(crate) fn update_root(
     let picked = pick_root(root, root_set, stderr)?;
     // D-243: scan roots can share `GRAPHIFY_OUT`, and a wrong one would delete its graph.
     let out = getenv("GRAPHIFY_OUT");
-    let target = if root_set { root } else { "." };
-    if out.is_empty()
+    if force
+        || out.is_empty()
         || fs::metadata(join(&[&out, "graph.json"])).is_err()
-        || is_graph_tree(&out, &picked, target)
+        || is_graph_tree(&out, &picked)
     {
         return Ok(picked);
     }
-    if force {
-        // A forced bare update replaces the graph with the cwd, not with what holds the output.
-        return Ok(if root_set { picked } else { ".".to_string() });
-    }
+    let scanned = abs(Path::new(&picked)).map_or_else(|_| picked.clone(), |p| path_str(&p));
     Err(Error::Msg(format!(
-        "cannot tell that {} was built from {} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it",
+        "cannot tell that {} was built from {scanned} ({ROOT_FILE_NAME} records {}); nothing was written. Run `graphify build <root of that tree>` once, or pass --force to replace it with the graph of {scanned}",
         join(&[&out, "graph.json"]),
-        abs(Path::new(&picked)).map_or_else(|_| picked.clone(), |p| path_str(&p)),
         quote(read_root_marker(&join(&[&out, ROOT_FILE_NAME])).as_bytes()),
     )))
 }

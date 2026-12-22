@@ -330,40 +330,106 @@ fn test_update_new_subdir_with_shared_name_keeps_graph() {
     }
 }
 
-// D-243 (#331): `update` with no path and an unusable marker must not scan what holds the
-// output dir; `--force` scans the cwd, not that.
+// D-243: `--force` and `GRAPHIFY_FORCE` only skip the refusal; the root is the one Go picks,
+// never the cwd in its place.
 #[test]
-fn test_update_bad_marker_unrelated_fallback_keeps_graph() {
-    for (cwd, readme) in [
-        ("repo", false),
-        ("repo", true),
-        ("away", false),
-        ("away", true),
-    ] {
+fn test_update_force_scans_the_picked_root() {
+    for by_env in [false, true] {
         let base = TempDir::new();
-        let (repo, out) = (base.join("repo"), base.join("shared/out"));
+        let (repo, out) = (base.join("repo"), base.join("out"));
         base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
-        base.write("shared/u.go", "package u\n\nfunc Foreign() {}\n");
-        base.write("away/w.go", "package w\n\nfunc Away() {}\n");
-        if readme {
-            base.write("repo/README.md", "# Repo\n");
-            base.write("shared/README.md", "# Shared\n");
-        }
+        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        base.write("repo/sub/deep/c.go", "package c\n\nfunc Deep() {}\n");
         let env = [("GRAPHIFY_OUT", s(&out))];
         ok_in(&repo, &["build", "."], &env);
-        write(&out.join(".graphify_root"), "/nonexistent");
+        write(&out.join(".graphify_root"), "repo/sub");
+        for f in ["a.go", "sub/b.go", "sub/deep/c.go"] {
+            set_mtime(
+                &repo.join(f),
+                UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+            );
+        }
+        let cwd = repo.join("sub/deep");
         let before = read(&out.join("graph.json"));
-        let r = run_in(&base.join(cwd), &["update"], &env);
-        assert_eq!(r.code, Some(1), "cwd={cwd} readme={readme}: {}", r.stderr);
-        assert_eq!(before, read(&out.join("graph.json")), "{cwd} {readme}");
-        ok_in(&base.join(cwd), &["update", "--force"], &env);
+        let r = run_in(&cwd, &["update"], &env);
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert_eq!(before, read(&out.join("graph.json")));
+        if by_env {
+            let env = [("GRAPHIFY_OUT", s(&out)), ("GRAPHIFY_FORCE", "1")];
+            ok_in(&cwd, &["update"], &env);
+        } else {
+            ok_in(&cwd, &["update", "--force"], &env);
+        }
         let g = read(&out.join("graph.json"));
-        let want = if cwd == "repo" { "Alpha" } else { "Away" };
         assert!(
-            g.contains(want) && !g.contains("Foreign"),
-            "cwd={cwd} readme={readme}: {g}"
+            g.contains("\"Beta()\"") && g.contains("\"Deep()\"") && !g.contains("\"Alpha()\""),
+            "env={by_env}: {g}"
         );
     }
+}
+
+// D-243: the tree that owns the output directory passes, whatever the cwd and with no other
+// evidence: it holds `GRAPHIFY_OUT`, or `GRAPHIFY_OUT` is that relative path under it.
+#[test]
+fn test_update_tree_owning_the_output_passes() {
+    for (out, cwd, path, marker) in [
+        ("abs", "sub", None, "."),
+        ("abs", "sub", None, "/nonexistent"),
+        ("graphify-out/", "", Some("."), "/nonexistent"),
+        (".cache/graphify", "", Some("."), "/nonexistent"),
+        (".cache/graphify/", "", Some("."), "/nonexistent"),
+    ] {
+        let base = TempDir::new();
+        let repo = base.join("clone");
+        base.write("clone/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("clone/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        let abs = repo.join("graphify-out");
+        let out = if out == "abs" { s(&abs) } else { out };
+        let env = [("GRAPHIFY_OUT", out)];
+        ok_in(&repo, &["build", "."], &env);
+        // `join` keeps an absolute `out` as it is.
+        let out_dir = repo.join(out);
+        write(&out_dir.join(".graphify_root"), marker);
+        for f in ["a.go", "sub/b.go"] {
+            set_mtime(
+                &repo.join(f),
+                UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+            );
+        }
+        let args: Vec<&str> = ["update"].into_iter().chain(path).collect();
+        let r = ok_in(&repo.join(cwd), &args, &env);
+        let g = read(&out_dir.join("graph.json"));
+        assert!(
+            g.contains("\"Alpha()\"") && g.contains("\"Beta()\""),
+            "{out} marker={marker}: {}\n{g}",
+            r.stderr
+        );
+    }
+}
+
+// D-243 Limits: a second git worktree sharing one external `GRAPHIFY_OUT` is refused until
+// one `build`.
+#[test]
+fn test_update_second_worktree_needs_one_build() {
+    let base = TempDir::new();
+    let (repo, wt, out) = (base.join("repo"), base.join("wt"), base.join("shared/out"));
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    common::git(&repo, &["init"]);
+    common::git(&repo, &["add", "."]);
+    common::git(&repo, &["commit", "-m", "a"]);
+    common::git(&repo, &["worktree", "add", s(&wt)]);
+    set_mtime(
+        &wt.join("a.go"),
+        UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
+    let env = [("GRAPHIFY_OUT", s(&out))];
+    ok_in(&repo, &["build", "."], &env);
+    let before = read(&out.join("graph.json"));
+    let r = run_in(&wt, &["update", "."], &env);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert_eq!(before, read(&out.join("graph.json")));
+    ok_in(&wt, &["build", "."], &env);
+    ok_in(&wt, &["update", "."], &env);
 }
 
 // D-243: the check never moves the scan root, and passes every run below.
@@ -517,7 +583,7 @@ fn test_update_every_file_touched_needs_one_build() {
         );
     }
     let before = read(&out.join("graph.json"));
-    let r = run_in(&repo, &["update"], &env);
+    let r = run_in(&repo, &["update", "."], &env);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(
         r.stderr.contains("graphify build") && r.stderr.contains("--force"),
@@ -527,7 +593,7 @@ fn test_update_every_file_touched_needs_one_build() {
     assert_eq!(before, read(&out.join("graph.json")));
     ok_in(&repo, &["build", "."], &env);
     std::fs::remove_file(repo.join("a.go")).expect("rm a.go");
-    let r = ok_in(&repo, &["update"], &env);
+    let r = ok_in(&repo, &["update", "."], &env);
     let g = read(&out.join("graph.json"));
     assert!(
         !g.contains("\"Gone()\"") && g.contains("\"Kept()\""),
