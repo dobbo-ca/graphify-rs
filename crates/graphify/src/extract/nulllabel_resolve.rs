@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use super::extract::{LabelInputs, ModInvoke, NullLabelRef, Result, SegVal};
 use super::nulllabel::{LABEL_SCALARS, SegState, compose_id};
 use super::terraform::LIST_SEP;
-use crate::idutil::make_id;
-use crate::model::{Extraction, Relation};
+use crate::model::Extraction;
 
 /// Go `maxChainDepth`: how many local wrapper hops a var-ref or context is followed.
 const MAX_CHAIN_DEPTH: usize = 8;
@@ -28,7 +27,11 @@ fn scalar(inp: &LabelInputs, k: &str) -> SegVal {
 /// (partial) id untouched, never fabricating an exact id.
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
-pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
+pub(crate) fn resolve_null_labels(
+    results: &[Result],
+    callers: &[(&str, String)],
+    out: &mut Extraction,
+) {
     // Without a null-label the indexes below serve nothing.
     if !results.iter().any(|r| !r.null_labels.is_empty()) {
         return;
@@ -48,26 +51,11 @@ pub(crate) fn resolve_null_labels(results: &[Result], out: &mut Extraction) {
     }
 
     // callers_by_dir maps a wrapper directory to the invocations that called it, from the
-    // module-source pass's `references` edges into tfmodule dir nodes (Label is the dir path).
-    let mut dir_label: BTreeMap<&str, &str> = BTreeMap::new(); // dir-node id -> dir path label
-    for (&id, &label) in &node_label {
-        if make_id(&["tfmodule", label]) == id {
-            dir_label.insert(id, label);
-        }
-    }
+    // module-source pass's (module node id, source directory) pairs.
     let mut callers_by_dir: CallersByDir<'_> = BTreeMap::new();
-    for e in &out.edges {
-        if e.relation != Relation::REFERENCES {
-            continue;
-        }
-        let Some(dir) = dir_label.get(e.target.as_str()) else {
-            continue;
-        };
-        if let Some(m) = inv_by_node.get(e.source.as_str()) {
-            callers_by_dir
-                .entry((*dir).to_string())
-                .or_default()
-                .push(*m);
+    for (from, dir) in callers {
+        if let Some(m) = inv_by_node.get(from) {
+            callers_by_dir.entry(dir.clone()).or_default().push(*m);
         }
     }
 

@@ -1624,54 +1624,96 @@ pub fn resolve_parts(
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
 
-    // Terraform module sources: a local source resolves to the target directory node (made
-    // once, with contains edges to its files); any other source is an external concept node.
-    let mut dir_files: HashMap<String, Vec<String>> = HashMap::new();
-    for f in files {
-        dir_files.entry(path::dir(f)).or_default().push(f.clone());
+    // D-244: each directory with `.tf` files is a `Terraform module: <dir>` anchor that
+    // contains them, and a local module source that names one is a `module_source` edge to it,
+    // as upstream `resolve_terraform_modules`. A non-local source is a concept node.
+    let mut tf_dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for f in files.iter().filter(|f| f.ends_with(".tf")) {
+        tf_dirs.entry(path::dir(f)).or_default().push(f);
+    }
+    // Directories whose names fold to one id (`a-b`, `a_b`) each take a salted anchor id.
+    let mut folded: HashMap<String, usize> = HashMap::new();
+    for dir in tf_dirs.keys() {
+        *folded.entry(make_id(&["tfmodule", dir])).or_default() += 1;
+    }
+    // An anchor never overwrites a node a file made (a directory named `tfmodule`).
+    let taken: HashSet<String> = nodes
+        .iter()
+        .flatten()
+        .chain(&out_nodes)
+        .map(|n| n.id.clone())
+        .collect();
+    let mut anchors: HashMap<&str, String> = HashMap::new();
+    let mut anchor_ids: HashSet<String> = HashSet::new();
+    for (dir, members) in &tf_dirs {
+        let mut dir_id = make_id(&["tfmodule", dir]);
+        if folded[&dir_id] > 1 || taken.contains(&dir_id) {
+            dir_id = salt_id(&dir_id, dir);
+        }
+        out_nodes.push(Node {
+            id: dir_id.clone(),
+            label: format!("Terraform module: {dir}"),
+            file_type: "code".to_string(),
+            source_file: members.iter().min().map_or("", |f| f).to_string(),
+            ..Node::default()
+        });
+        for f in members {
+            out_edges.push(Edge {
+                source: dir_id.clone(),
+                target: make_id(&[f]),
+                relation: Relation::CONTAINS,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(f),
+                ..Edge::default()
+            });
+        }
+        anchor_ids.insert(dir_id.clone());
+        anchors.insert(dir, dir_id);
     }
     let mut mod_seen: HashSet<String> = HashSet::new();
+    // The null-label wrapper chain keeps Go's caller relation, which is wider than the edges:
+    // every module call with a source, literal or not, local or not, is a caller of its cleaned
+    // source, labelled with the first spelling seen for that id.
+    let mut mod_dirs: HashMap<String, String> = HashMap::new();
+    let mut callers: Vec<(&str, String)> = Vec::new();
     for r in results {
         for m in &r.mod_refs {
-            let mut target = m.source.clone();
-            if is_local_source(&m.source) {
-                target = path::clean(&path::join(&[&path::dir(&m.file), &m.source]));
-                if let Some(files_in) = dir_files.get(&target) {
-                    let dir_id = make_id(&["tfmodule", &target]);
-                    if mod_seen.insert(dir_id.clone()) {
-                        out_nodes.push(Node {
-                            id: dir_id.clone(),
-                            label: target.clone(),
-                            file_type: "code".to_string(),
-                            source_file: target.clone(),
-                            source_location: "L1".to_string(),
-                            ..Node::default()
-                        });
-                        for ff in files_in {
-                            out_edges.push(Edge {
-                                source: dir_id.clone(),
-                                target: make_id(&[ff]),
-                                relation: Relation::CONTAINS,
-                                confidence: Confidence::EXTRACTED,
-                                source_file: file_of(&target),
-                                ..Edge::default()
-                            });
-                        }
-                    }
+            let target = &m.source;
+            let local = is_local_source(target);
+            let dir = if local {
+                path::clean(&path::join(&[&path::dir(&m.file), target]))
+            } else {
+                target.clone()
+            };
+            let called = mod_dirs
+                .entry(make_id(&["tfmodule", &dir]))
+                .or_insert_with(|| dir.clone());
+            callers.push((&m.from_id, called.clone()));
+            if !m.plain {
+                continue;
+            }
+            if local {
+                // An absolute path, or a directory the corpus has no `.tf` file in, gives nothing.
+                if !m.source.starts_with('/')
+                    && let Some(anchor) = anchors.get(dir.as_str())
+                {
                     out_edges.push(Edge {
                         source: m.from_id.clone(),
-                        target: dir_id,
-                        relation: Relation::REFERENCES,
+                        target: anchor.clone(),
+                        relation: crate::model::rel("module_source"),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&m.file),
                         source_location: m.loc,
                         ..Edge::default()
                     });
-                    continue;
                 }
-                // A local source outside the corpus stays a concept node of the cleaned path.
+                continue;
             }
-            let ext_id = make_id(&["tfmodule", &target]);
+            let mut ext_id = make_id(&["tfmodule", target]);
+            // A source spelled as a scanned directory must not be its anchor.
+            if anchor_ids.contains(&ext_id) {
+                ext_id = make_id(&["tfsource", target]);
+            }
             if mod_seen.insert(ext_id.clone()) {
                 out_nodes.push(Node {
                     id: ext_id.clone(),
@@ -1699,7 +1741,7 @@ pub fn resolve_parts(
     // Stage C: complete partial null-label ids; it writes to the nodes, so it gets a joined copy.
     if results.iter().any(|r| !r.null_labels.is_empty()) {
         let mut out = join(std::mem::take(&mut nodes), std::mem::take(&mut edges));
-        resolve_null_labels(results, &mut out);
+        resolve_null_labels(results, &callers, &mut out);
         nodes = vec![out.nodes];
         edges = vec![out.edges];
     }

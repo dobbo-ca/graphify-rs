@@ -246,6 +246,8 @@ pub struct ModRef {
     pub source: String,
     pub file: String,
     pub loc: Loc,
+    /// `source` is a plain quoted literal: the only kind that makes an edge (D-244).
+    pub plain: bool,
 }
 
 gostd::json_fields!(decode ModRef, "extract.ModRef", {
@@ -253,6 +255,7 @@ gostd::json_fields!(decode ModRef, "extract.ModRef", {
     source => "Source",
     file => "File",
     loc => "Loc",
+    plain => "Plain" omitempty,
 });
 
 /// Go `labelInputs` (`nulllabel.go:25`). Its fields are unexported in Go, so its JSON is `{}`

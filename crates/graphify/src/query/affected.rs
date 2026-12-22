@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use gostd::filepath::{abs, is_abs};
+use gostd::filepath::{abs, dir, is_abs};
 
 use super::query::{Graph, Node};
 use crate::detect::go_lossy;
+use crate::idutil::{make_id, salt_id};
 
 /// Go `depRelations`: the relations that mean "source depends on target".
 pub(super) const DEP_RELATIONS: &[&str] = &[
@@ -28,6 +29,8 @@ pub(super) const DEP_RELATIONS: &[&str] = &[
     "requires",
     "depends_on",
     "inherits_context",
+    // D-244: a Terraform module call to the directory it instantiates.
+    "module_source",
 ];
 
 /// Go `AffectedResult`: the nodes of the changed files and the nodes that depend on them.
@@ -80,7 +83,18 @@ pub fn affected_seeds(
     let mut changed_set: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<(&str, i64)> = VecDeque::new();
     for n in &g.nodes {
+        // D-244: a Terraform module anchor is also changed by its directory or any `.tf` file in it.
+        // The label alone is not enough (a heading may spell it): the id is the anchor's,
+        // salted when directory names fold.
+        let in_module = n.label.strip_prefix("Terraform module: ").is_some_and(|d| {
+            let id = make_id(&["tfmodule", d]);
+            (n.id == id || n.id == salt_id(&id, d))
+                && want
+                    .iter()
+                    .any(|f| f == d || (f.ends_with(".tf") && dir(f) == d))
+        });
         if seed_ids.contains(&n.id)
+            || in_module
             || (!n.source_file.is_empty() && want.contains(&normalize_seed(&n.source_file)))
         {
             changed_set.insert(n.id.as_str());

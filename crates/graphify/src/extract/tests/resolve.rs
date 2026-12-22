@@ -783,6 +783,7 @@ fn test_resolve_markdown_edges_after_module_refs() {
                 from_id: "M".to_string(),
                 file: "main.tf".to_string(),
                 source: "acme/vpc/aws".to_string(),
+                plain: true,
                 ..ModRef::default()
             }],
             ..Result::default()
@@ -802,7 +803,12 @@ fn test_resolve_markdown_edges_after_module_refs() {
         .iter()
         .map(|e| e.source.clone())
         .collect();
-    assert_eq!(got, vec!["M", "D"], "edge sources {got:?}, want [M D]");
+    // D-244: `tfmodule` is the anchor of the root directory, which holds `main.tf`.
+    assert_eq!(
+        got,
+        vec!["tfmodule", "M", "D"],
+        "edge sources {got:?}, want [tfmodule M D]"
+    );
 }
 
 // TestResolveEdgeFiles checks that an edge Resolve makes names the file and

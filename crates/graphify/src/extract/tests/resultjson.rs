@@ -133,6 +133,7 @@ fn full() -> Result {
                 source: s(2),
                 file: s(3),
                 loc: line(4),
+                plain: true,
             },
             ModRef {
                 from_id: s(5),

@@ -65,6 +65,34 @@ fn test_affected_inherits_context() {
     );
 }
 
+/// D-244: changing the file that owns a Terraform module anchor impacts its callers.
+#[test]
+fn test_affected_module_source() {
+    let g = load_json(
+        r#"{"directed":true,"multigraph":false,"graph":{},
+"nodes":[
+ {"id":"tfmodule_mod","label":"Terraform module: mod","file_type":"code","source_file":"mod/main.tf"},
+ {"id":"module_m","label":"module.m","file_type":"code","source_file":"main.tf","source_location":"L1"},
+ {"id":"readme_terraform_module_mod","label":"Terraform module: mod","file_type":"heading","source_file":"README.md","source_location":"L1"}
+],
+"links":[
+ {"source":"module_m","target":"tfmodule_mod","relation":"module_source","confidence":"EXTRACTED"}
+],
+"hyperedges":[]}"#,
+    );
+    // The anchor's own file, its directory, and any other `.tf` file of the directory.
+    for seed in ["mod/main.tf", "mod", "mod/variables.tf"] {
+        let res = affected(&g, &files(&[seed]), &AffectedOptions::default());
+        assert!(impacted(&res).contains("module_m"), "{seed} {:?}", res);
+        // A heading spelled like the anchor is not one.
+        assert_eq!(ids(&res.changed), ["tfmodule_mod"], "{seed} {:?}", res);
+    }
+    for seed in ["mod/README.md", "mod/sub/x.tf"] {
+        let res = affected(&g, &files(&[seed]), &AffectedOptions::default());
+        assert!(res.changed.is_empty(), "{seed} {:?}", res);
+    }
+}
+
 #[test]
 fn test_affected_no_match() {
     let g = load_json(AFFECTED_JSON);
