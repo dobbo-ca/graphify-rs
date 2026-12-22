@@ -954,14 +954,16 @@ fn is_graph_tree(out: &str, root: &str) -> bool {
     if is_abs(&rec) && fs::canonicalize(&rec).is_ok_and(|r| r.starts_with(&here)) {
         return true;
     }
-    // A relative value with `..` can resolve alike from `root` and the cwd yet lie outside `root`.
-    let owns = fs::canonicalize(dir(&clean(out))).is_ok_and(|d| d == here)
-        || !is_abs(out)
-            && fs::canonicalize(out).is_ok_and(|o| {
-                o != here
-                    && o.starts_with(&here)
-                    && fs::canonicalize(join(&[root, out])).is_ok_and(|r| r == o)
-            });
+    // Resolved before its parent is taken: `..`, `.` and a symlink are not where they look.
+    // A relative value with `..` can also resolve alike from `root` and the cwd yet lie
+    // outside `root`.
+    let owns = fs::canonicalize(clean(out)).is_ok_and(|o| {
+        o.parent() == Some(here.as_path())
+            || !is_abs(out)
+                && o != here
+                && o.starts_with(&here)
+                && fs::canonicalize(join(&[root, out])).is_ok_and(|r| r == o)
+    });
     if owns {
         return true;
     }

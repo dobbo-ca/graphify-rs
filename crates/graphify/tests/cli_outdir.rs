@@ -431,6 +431,50 @@ fn test_update_output_outside_the_root_keeps_graph() {
     }
 }
 
+// D-243: the owner is the parent of the directory `GRAPHIFY_OUT` really is, not of its spelling.
+#[cfg(unix)]
+#[test]
+fn test_update_output_spelling_does_not_make_an_owner() {
+    for (out, cwd) in [
+        ("..", "sub"),
+        ("../", "sub"),
+        (".", ""),
+        ("./", ""),
+        ("link", "sub"),
+    ] {
+        let base = TempDir::new();
+        let repo = base.join("repo");
+        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+        // The graph is in the repo itself (`..`, `.`) or in a directory beside `sub`.
+        let abs = if out == "link" {
+            repo.join("graphify-out")
+        } else {
+            repo.clone()
+        };
+        ok_in(&repo, &["build", "."], &[("GRAPHIFY_OUT", s(&abs))]);
+        if out == "link" {
+            std::os::unix::fs::symlink(&abs, repo.join("sub/link")).expect("symlink");
+        }
+        write(&abs.join(".graphify_root"), "/nonexistent");
+        for f in ["a.go", "sub/b.go"] {
+            set_mtime(
+                &repo.join(f),
+                UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+            );
+        }
+        let before = read(&abs.join("graph.json"));
+        // `.` and `./` name the graph only from inside it.
+        let cwd = if cwd.is_empty() {
+            repo.clone()
+        } else {
+            repo.join(cwd)
+        };
+        // From the repo, update `sub`; from `sub`, update itself.\n        let target = if cwd == repo { "sub" } else { "." };\n        let r = run_in(&cwd, &["update", target], &[("GRAPHIFY_OUT", out)]);
+        assert_eq!(r.code, Some(1), "{out}: {}", r.stderr);\n        assert_eq!(before, read(&abs.join("graph.json")), "{out}");
+    }
+}
+
 // D-243 Limits: a second git worktree sharing one external `GRAPHIFY_OUT` is refused until
 // one `build`.
 #[test]
