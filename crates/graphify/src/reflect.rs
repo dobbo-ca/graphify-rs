@@ -135,14 +135,18 @@ fn parse_doc(text: &str) -> Option<Doc> {
     Some(doc)
 }
 
-/// Every `*.md` of `dir`.
+/// Every `*.md` regular file of `dir`. A symlink can lead out of `dir`, so it is not read.
 #[allow(clippy::disallowed_methods)] // any order: `load_docs` sorts, `fresh` takes the newest
 fn memory_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(dir) = dir.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
     entries
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| p.as_os_str().as_encoded_bytes().ends_with(b".md"))
         .collect()
