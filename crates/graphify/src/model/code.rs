@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal};
 
@@ -11,37 +11,65 @@ use super::jsonenc::append_json_string;
 /// Go `codeTable`: each string gets a number; a number gives back its string. Strings are
 /// leaked to `&'static str`: Go never frees a code either. No cap: a code wraps past 2^29
 /// strings (`Loc`), a table over 10 GB.
-struct CodeTable(RwLock<(HashMap<&'static str, u32>, Vec<&'static str>)>);
+///
+/// #333: `name` takes no lock, because every encoder thread calls it three times per edge.
+/// Block `b` holds the 2^b names of the codes from 2^b - 1 and never moves.
+struct CodeTable {
+    ids: RwLock<HashMap<&'static str, u32>>,
+    names: [OnceLock<Box<[OnceLock<&'static str>]>>; 32],
+}
+
+/// The block of code `id` and its place in it.
+fn slot(id: u32) -> (usize, usize) {
+    let n = u64::from(id) + 1;
+    let b = n.ilog2();
+    (b as usize, (n - (1 << b)) as usize)
+}
 
 impl CodeTable {
     fn new(names: &[&'static str]) -> CodeTable {
-        let ids = names
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| (s, i as u32))
-            .collect();
-        CodeTable(RwLock::new((ids, names.to_vec())))
+        let t = CodeTable {
+            ids: RwLock::default(),
+            names: [const { OnceLock::new() }; 32],
+        };
+        let mut ids = t.ids.write().expect("code table");
+        for &s in names {
+            t.add(&mut ids, s);
+        }
+        drop(ids);
+        t
+    }
+
+    /// Gives `s` the next code. The name is set before the id is in `ids`, so no thread can
+    /// hold a code that `name` does not know.
+    fn add(&self, ids: &mut HashMap<&'static str, u32>, s: &'static str) -> u32 {
+        let id = ids.len() as u32;
+        let (b, i) = slot(id);
+        let block = self.names[b].get_or_init(|| (0..1 << b).map(|_| OnceLock::new()).collect());
+        block[i].set(s).expect("code set once");
+        ids.insert(s, id);
+        id
     }
 
     /// Go `codeTable.code`.
     fn code(&self, s: &str) -> u32 {
-        if let Some(&id) = self.0.read().expect("code table").0.get(s) {
+        if let Some(&id) = self.ids.read().expect("code table").get(s) {
             return id;
         }
-        let mut t = self.0.write().expect("code table");
-        if let Some(&id) = t.0.get(s) {
+        let mut ids = self.ids.write().expect("code table");
+        if let Some(&id) = ids.get(s) {
             return id;
         }
-        let id = t.1.len() as u32;
-        let s: &'static str = Box::leak(s.to_owned().into_boxed_str());
-        t.0.insert(s, id);
-        t.1.push(s);
-        id
+        self.add(&mut ids, Box::leak(s.to_owned().into_boxed_str()))
     }
 
     /// Go `codeTable.name`; panics on a number no string has, as Go's index does.
     fn name(&self, id: u32) -> &'static str {
-        self.0.read().expect("code table").1[id as usize]
+        let (b, i) = slot(id);
+        self.names[b]
+            .get()
+            .and_then(|block| block[i].get())
+            .expect("code with no string")
     }
 }
 
@@ -274,4 +302,29 @@ text_json! {
     // Go `Loc.UnmarshalText` keeps the flag bits: "type_only" may come first (`code.go:179`).
     Loc => "model.Loc", |v, s| Loc((v.0 & LOC_FLAGS) | loc_of(&s).0);
     File => "model.File", |_v, s| file_of(&s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #333: names come back across the block edges, also while other threads add them.
+    #[test]
+    fn code_table_names_round_trip_under_threads() {
+        let t = CodeTable::new(&[""]);
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    for n in 0..200 {
+                        let s = format!("name{n}");
+                        assert_eq!(t.name(t.code(&s)), s);
+                    }
+                });
+            }
+        });
+        assert_eq!(t.name(0), "");
+        let mut codes: Vec<u32> = (0..200).map(|n| t.code(&format!("name{n}"))).collect();
+        codes.sort();
+        assert_eq!(codes, (1..=200).collect::<Vec<_>>());
+    }
 }
