@@ -786,9 +786,8 @@ fn chain(
 }
 
 /// Whether `n` is the file or module `target` names. A `/` in `target` means a full relative
-/// path; a bare name matches an id, a label or a file basename, with or without its extension
-/// (`exact`: only as typed, since `.path` of the external module `os.path` is no extension).
-fn is_target(n: &Node, target: &str, exact: bool) -> bool {
+/// path; a bare name matches an id, a label or a file basename, with or without its extension.
+fn is_target(n: &Node, target: &str) -> bool {
     if target.contains('/') {
         // A path (`py/util`, `./js/app.ts`) or a package (`crypto/sha256`, `@scope/pkg`), which
         // is a node of its own with a label and no file.
@@ -803,7 +802,7 @@ fn is_target(n: &Node, target: &str, exact: bool) -> bool {
             || (!n.source_file.is_empty()
                 && (path_matches(&n.source_file, t) || path_matches(no_ext, t)));
     }
-    let want = [target, if exact { target } else { stem(target) }];
+    let want = [target, stem(target)];
     let bn = base_name(&n.source_file);
     [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
         .iter()
@@ -874,7 +873,7 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
     let ids: HashSet<&str> =
         v.g.nodes
             .iter()
-            .filter(|n| is_target(n, target, !external.is_empty()))
+            .filter(|n| is_target(n, target))
             .map(|n| n.id.as_str())
             .collect();
     if ids.is_empty() && external.is_empty() {

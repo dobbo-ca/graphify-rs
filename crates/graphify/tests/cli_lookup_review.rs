@@ -201,7 +201,8 @@ fn importers_finds_an_external_module_by_its_source_name() {
     for (name, want) in [
         ("encoding/json", "a.go:4"),
         ("testing", "a.go:5"),
-        ("os.path", "p.py:1"),
+        // `os.py` is still found by the stem of `os.path`.
+        ("os.path", "p.py:1\nq.py:3"),
         ("react", "w.ts:1"),
         ("@scope/pkg", "w.ts:2"),
         ("encoding_json", "q.py:1"),
@@ -268,6 +269,24 @@ fn importers_takes_no_external_import_of_another_spelling() {
         assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
     }
     assert_eq!(go(&d, &["importers", "node-test"]).code, Some(4));
+}
+
+/// #555: the external imports of a dotted name add to what its stem finds and hide none of it.
+#[test]
+fn importers_keeps_the_stem_matches_beside_an_external_module() {
+    let d = TempDir::new();
+    d.write("a.py", "from unittest import mock\n");
+    d.write("b.py", "from unittest.mock import X\n");
+    d.write("c.py", "import unittest\n");
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("unittest.mock", "a.py:1\nb.py:1\nc.py:1"),
+        ("unittest", "a.py:1\nc.py:1"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
 }
 
 #[test]
