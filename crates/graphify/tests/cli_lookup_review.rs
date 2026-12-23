@@ -173,6 +173,122 @@ fn importers_finds_a_package_by_path_and_a_file_without_its_extension() {
     assert_eq!(go(&d, &["importers", "no/such/pkg"]).code, Some(4));
 }
 
+/// #555: the stub of an external module is labelled by its id (`go_pkg_encoding_json`), and
+/// `importers` takes the name as the source writes it.
+#[test]
+fn importers_finds_an_external_module_by_its_source_name() {
+    let d = TempDir::new();
+    d.write("go.mod", "module example.com/m\n\ngo 1.21\n");
+    d.write(
+        "a.go",
+        "package m\n\nimport (\n\t\"encoding/json\"\n\t\"testing\"\n)\n\nfunc F(t *testing.T) { json.Marshal(1) }\n",
+    );
+    d.write("p.py", "import os.path\n\ndef testing():\n    pass\n");
+    d.write(
+        "w.ts",
+        "import React from \"react\";\nimport { x } from \"@scope/pkg\";\nexport const k = x(React);\n",
+    );
+    // In-repo files whose id or stem is that of an external name, and their importer.
+    d.write("encoding_json.py", "A = 1\n");
+    d.write("scope_pkg.py", "B = 1\n");
+    d.write("os.py", "C = 1\n");
+    d.write(
+        "q.py",
+        "import encoding_json\nimport scope_pkg\nimport os\n",
+    );
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("encoding/json", "a.go:4"),
+        ("testing", "a.go:5"),
+        // `os.py` is still found by the stem of `os.path`.
+        ("os.path", "p.py:1\nq.py:3"),
+        ("react", "w.ts:1"),
+        ("@scope/pkg", "w.ts:2"),
+        ("encoding_json", "q.py:1"),
+        ("os", "q.py:3"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
+    // A path is no module name, and neither is a name with no letter or digit.
+    for name in ["./react", "/react", "@", "encoding/xml"] {
+        assert_eq!(go(&d, &["importers", name]).code, Some(4), "{name}");
+    }
+}
+
+/// #555: an id folds case and punctuation, so an external module can share the id of another
+/// name. Only an import that spells the name as asked is one of its importers.
+#[test]
+fn importers_takes_no_external_import_of_another_spelling() {
+    let d = TempDir::new();
+    d.write("py/_typing.py", "T = 1\n");
+    d.write(
+        "py/a.py",
+        "from typing import Any\nfrom py._typing import T\n",
+    );
+    d.write("py/b.py", "from typing import Any\n");
+    d.write("py/Queue.py", "Q = 1\n");
+    d.write("py/c.py", "from queue import Queue\n");
+    d.write("src/Events.ts", "export const Events = 1;\n");
+    d.write(
+        "src/a.ts",
+        "import { EventEmitter } from \"events\";\nimport { Events } from \"./Events\";\n",
+    );
+    d.write("src/b.ts", "import { Events } from \"events\";\n");
+    d.write("src/node-http.js", "exports.x = 1;\n");
+    d.write(
+        "src/c.js",
+        "const h = require('node:http');\nconst { x } = require('./node-http');\n",
+    );
+    d.write(
+        "src/d.js",
+        "const h = require('node:http');\nconst t = require('node:test');\nh('node-test');\n",
+    );
+    d.write("src/e.ts", "import {\n  k,\n} from \"@scope/pkg\";\n");
+    d.write("src/f.ts", "import k from \"@scope/pkg/sub\";\n");
+    d.write("j/TypeToken.java", "package j;\nclass TypeToken {}\n");
+    d.write(
+        "j/A.java",
+        "package j;\nimport com.google.common.reflect.TypeToken;\nclass A {}\n",
+    );
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("_typing", "py/a.py:2"),
+        ("typing", "py/a.py:1\npy/b.py:1"),
+        ("Queue", "no importers recorded for 'Queue'"),
+        ("Events", "src/a.ts:2"),
+        ("events", "src/a.ts:1\nsrc/b.ts:1"),
+        ("node-http", "src/c.js:2"),
+        ("node:http", "src/c.js:1\nsrc/d.js:1"),
+        ("@scope/pkg", "src/e.ts:1\nsrc/f.ts:1"),
+        ("TypeToken", "no importers recorded for 'TypeToken'"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
+    assert_eq!(go(&d, &["importers", "node-test"]).code, Some(4));
+}
+
+/// #555: the external imports of a dotted name add to what its stem finds and hide none of it.
+#[test]
+fn importers_keeps_the_stem_matches_beside_an_external_module() {
+    let d = TempDir::new();
+    d.write("a.py", "from unittest import mock\n");
+    d.write("b.py", "from unittest.mock import X\n");
+    d.write("c.py", "import unittest\n");
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("unittest.mock", "a.py:1\nb.py:1\nc.py:1"),
+        ("unittest", "a.py:1\nc.py:1"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
+}
+
 #[test]
 fn a_line_starting_with_a_deref_is_not_a_comment() {
     if !common::rg_usable("a_line_starting_with_a_deref_is_not_a_comment") {
