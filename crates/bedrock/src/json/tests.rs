@@ -24,6 +24,30 @@ fn request_body_golden() {
     );
 }
 
+// The 201 cases of the former live gostd oracle `bedrock-body` (graphify-rs-1kw), marshalled by
+// anthropic-sdk-go v1.51.0 under Go 1.27.4. One line per case: the hex of the input (note path, NUL,
+// note body), a tab, the body. To regenerate: run the oracle-probe workflow, job bedrock-body
+// (parity/probe/bedrock-body), and commit its artifact `request-bodies` as this file.
+#[test]
+fn request_bodies_match_anthropic_sdk_go() {
+    let all = std::fs::read_to_string(testdata("request_bodies.tsv")).expect("read golden");
+    for (n, line) in all.lines().enumerate() {
+        let (hex, want) = line.split_once('\t').expect("input, tab, body");
+        let input: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        let nul = input
+            .iter()
+            .position(|&b| b == 0)
+            .expect("NUL after the path");
+        let file = std::str::from_utf8(&input[..nul]).expect("UTF-8 note path");
+        let got = crate::client::request_body(file, &input[nul + 1..]);
+        assert_eq!(got, want, "case {n}");
+    }
+    assert_eq!(all.lines().count(), 201);
+}
+
 // New: cases from appendString (anthropic-sdk-go v1.51.0 internal/encoding/json/encode.go:1028-1097, escapeHTML on).
 // The SDK ships no encode_test.go; each row below follows one branch of appendString.
 #[test]

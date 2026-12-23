@@ -52,14 +52,5 @@ jobs:
           OUT=/tmp/request_bodies.tsv go test -count=1 -run '^TestBedrockBodyProbe$' -v ./internal/extract
           wc -lc /tmp/request_bodies.tsv
           sha256sum /tmp/request_bodies.tsv
-      # Temporary cross-check: the live oracle must give the same inputs and the same bytes.
-      - run: |
-          cd rs/parity/go/oracle && go build -o /tmp/oracle . && /tmp/oracle -gen /tmp/inputs && /tmp/oracle /tmp/inputs /tmp/go-out >/dev/null
-          for f in golden $(seq -f 'n%03g' 0 199); do
-            printf '%s\t' "$(od -An -v -tx1 "/tmp/inputs/bedrock-body/$f" | tr -d ' \n')"
-            cat "/tmp/go-out/bedrock-body/$f.body.out"
-            echo
-          done > /tmp/oracle.tsv
-          cmp /tmp/oracle.tsv /tmp/request_bodies.tsv && echo 'probe equals the live oracle'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: request-bodies, path: /tmp/request_bodies.tsv, if-no-files-found: error }
