@@ -28,7 +28,22 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
+    if let Some(named) = without_values(g) {
+        let out = ask(&named, question, dfs, depth, token_budget, relations);
+        if out != NO_MATCH {
+            return out;
+        }
+    }
     ask_inner(g, question, dfs, depth, token_budget, relations, None, true)
+}
+
+const NO_MATCH: &str = "No matching nodes found.";
+
+/// D-265: `g` without the Python values, `None` when it has none. `ask` reads this graph first, so
+/// a value takes no seed, score or budget from another node; it reads `g` when nothing matches.
+fn without_values(g: &Graph) -> Option<Graph> {
+    let any = g.nodes.iter().any(Node::is_value);
+    any.then(|| g.without_nodes(Node::is_value))
 }
 
 /// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
@@ -53,6 +68,21 @@ pub fn ask_cli(
     demote_docs: bool,
 ) -> Result<String, Error> {
     if seeds.is_empty() {
+        if let Some(named) = without_values(g) {
+            let out = ask_cli(
+                &named,
+                question,
+                dfs,
+                depth,
+                token_budget,
+                relations,
+                seeds,
+                demote_docs,
+            );
+            if !matches!(&out, Ok(s) if s == NO_MATCH) {
+                return out;
+            }
+        }
         if let Some(e) = name_refusal(g, question) {
             return Err(Error::Ambiguous(e));
         }
@@ -79,8 +109,11 @@ pub fn ask_cli(
     if ids.is_empty() {
         return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
     }
+    // a seed that is a value needs the whole graph
+    let by_value = ids.iter().any(|id| g.node(id).is_some_and(Node::is_value));
+    let named = if by_value { None } else { without_values(g) };
     Ok(ask_inner(
-        g,
+        named.as_ref().unwrap_or(g),
         question,
         dfs,
         depth,
@@ -146,7 +179,7 @@ fn ask_inner(
         }
     };
     if seeds.is_empty() {
-        return "No matching nodes found.".to_string();
+        return NO_MATCH.to_string();
     }
     let want = relation_set(relations);
     let (adj, deg) = relation_adj(g, want.as_ref());
@@ -1106,7 +1139,7 @@ fn py_repr(s: &str) -> String {
 // D-009: Go joins the pairs in map order (ask.go:574); here they are in sorted key order, which
 // changes Go's answer only when a term spans two attributes.
 fn attributes_text(n: &Node) -> String {
-    if n.attributes.is_empty() {
+    if n.attributes.is_empty() || n.is_value() {
         return String::new();
     }
     let parts: Vec<&str> = n

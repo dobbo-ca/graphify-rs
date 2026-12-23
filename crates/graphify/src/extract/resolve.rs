@@ -39,7 +39,7 @@ use super::ruby::RbConsts;
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Extraction, Loc, Node, Relation, file_of, rel};
+use crate::model::{Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, file_of, rel};
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
 /// The `src/` namespace index sits beside the set and is built on the first Python miss.
@@ -1970,7 +1970,44 @@ fn resolve_all(
         super::pascal_resolve::resolve_pascal(results, files, &nodes, &edges);
     nodes.push(pas_nodes);
     edges.push(pas_edges);
+    drop_taken_py_values(&mut nodes, &mut edges);
     (nodes, edges)
+}
+
+/// D-265: takes out a Python variable, field or Enum member whose id a node of another file or a
+/// stub also has (`a.py`'s `b_py` and the file `a/py/b.py`), with its edge: an earlier node never
+/// loses its id to one.
+fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
+    let is_value = |n: &&Node| n.attributes.contains_key(PY_VALUE);
+    let mut file: HashMap<&str, &str> = HashMap::new();
+    let mut lost: HashSet<(String, String)> = HashSet::new();
+    for n in nodes.iter().flatten().filter(is_value) {
+        if file.contains_key(n.id.as_str()) {
+            lost.insert((n.id.clone(), n.source_file.clone()));
+        } else {
+            file.insert(&n.id, &n.source_file);
+        }
+    }
+    if file.is_empty() {
+        return;
+    }
+    for n in nodes.iter().flatten().filter(|n| !is_value(n)) {
+        if let Some(f) = file.get(n.id.as_str()) {
+            lost.insert((n.id.clone(), (*f).to_string()));
+        }
+    }
+    if lost.is_empty() {
+        return;
+    }
+    for ns in nodes {
+        ns.retain(|n| !is_value(&n) || !lost.contains(&(n.id.clone(), n.source_file.clone())));
+    }
+    for es in edges {
+        es.retain(|e| {
+            !matches!(e.relation.as_str(), "contains" | "defines" | "case_of")
+                || !lost.contains(&(e.target.clone(), e.source_file.to_string()))
+        });
+    }
 }
 
 /// The import edges and the external dependency nodes (the goroutine of `resolve.go:175`, run

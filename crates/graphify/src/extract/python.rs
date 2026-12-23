@@ -20,7 +20,7 @@ use super::extract::{Def, INDIRECT_RECV, ImportAlias, Result};
 use super::golang::field_text;
 use super::javascript::TS_TYPED_RECV;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, Relation};
+use crate::model::{Confidence, Edge, Loc, PY_VALUE, Relation, rel};
 
 /// Go `extractPython`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
@@ -32,6 +32,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
             py_tops: Vec::new(),
+            py_classes: Vec::new(),
             py_singletons: py_singletons(root, src),
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
@@ -76,6 +77,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         p.py_uses(root, src);
         py_rationale(&mut p.b, root, src);
         py_fixture_shadows(root, "", src, &mut p.b.res.py_fixtures);
+        p.py_values(root, src);
         p.b.res
     })
 }
@@ -135,6 +137,8 @@ struct Py<'t> {
     py_bodies: Vec<PyBody<'t>>,
     /// D-248: each module-level def and class with its id.
     py_tops: Vec<(Node<'t>, String)>,
+    /// D-265: each class with its id and name.
+    py_classes: Vec<(Node<'t>, String, String)>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
@@ -370,6 +374,7 @@ impl<'t> Py<'t> {
             s.insert(name.clone(), true);
         }
 
+        self.py_classes.push((n, class_id.clone(), name.clone()));
         if let Some(body) = n.child_by_field_name("body") {
             py_fixture_shadows(body, &class_id, src, &mut self.b.res.py_fixtures);
             self.py_scope.push(HashMap::new());
@@ -580,6 +585,77 @@ impl<'t> Py<'t> {
                 ..ImportAlias::default()
             });
         }
+    }
+
+    /// D-265: a node for each module-level variable (`contains` from the file), class field
+    /// (`Class.field`, `defines` from the class) and Enum member (`case_of` from the enum). Last of
+    /// all, so each steps aside for every other node of the file. No `Def`: nothing binds to one.
+    fn py_values(&mut self, root: Node<'t>, src: &[u8]) {
+        // The ids of the stubs the resolver may make for a referenced type.
+        let refs = self.b.res.type_refs.iter();
+        let stubs: HashSet<String> = refs
+            .filter(|t| t.stub && t.relation != "uses")
+            .map(|t| make_id(&[&t.file, &t.name]))
+            .collect();
+        for v in py_scope_values(root, src) {
+            let plain = self.b.plain_id(&[&v.name]);
+            let id = self.py_value_node(plain, &v.name, "var", v.loc, &stubs);
+            self.b.res.rust_only.push(id.clone());
+            self.b.contains(&id, v.loc);
+        }
+        for (n, class_id, class) in std::mem::take(&mut self.py_classes) {
+            let Some(body) = n.child_by_field_name("body") else {
+                continue;
+            };
+            let is_enum = py_is_enum(n, src);
+            for v in py_scope_values(body, src) {
+                let member = is_enum && v.plain && !v.name.starts_with('_');
+                let kind = if member { "member" } else { "field" };
+                let label = format!("{class}.{}", v.name);
+                let plain = make_id(&[&class_id, &v.name]);
+                let id = self.py_value_node(plain, &label, kind, v.loc, &stubs);
+                self.b.res.edges.push(Edge {
+                    source: class_id.clone(),
+                    target: id,
+                    relation: if member {
+                        Relation::CASE_OF
+                    } else {
+                        rel("defines")
+                    },
+                    confidence: Confidence::EXTRACTED,
+                    source_file: self.b.src,
+                    source_location: v.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+
+    /// D-265: the node, marked [`PY_VALUE`], under `plain` or, when that is taken, under `plain`
+    /// with `kind` and a number; its id.
+    fn py_value_node(
+        &mut self,
+        plain: String,
+        label: &str,
+        kind: &str,
+        loc: Loc,
+        stubs: &HashSet<String>,
+    ) -> String {
+        let mut id = plain.clone();
+        let mut n = 1;
+        while self.b.seen.contains(&id) || stubs.contains(&id) {
+            id = match n {
+                1 => make_id(&[&plain, kind]),
+                _ => make_id(&[&plain, kind, &n.to_string()]),
+            };
+            n += 1;
+        }
+        self.b.add_node(&id, label, loc);
+        if let Some(node) = self.b.res.nodes.last_mut() {
+            node.attributes
+                .insert(PY_VALUE.to_string(), kind.to_string());
+        }
+        id
     }
 
     /// D-248 (upstream `_resolve_cross_file_imports`): a `uses` reference from each module-level
@@ -1724,6 +1800,92 @@ fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
         true
     });
     out
+}
+
+/// D-265: a name a module or class body assigns or annotates.
+struct PyValue {
+    name: String,
+    loc: Loc,
+    /// `N = value`, without an annotation: what makes an Enum member.
+    plain: bool,
+}
+
+/// D-265: the names the assignments of `block`, a module or class body, bind, each at its first,
+/// also those under an `if`, `try`, `with`, `for`, `while` or `match`. Not a name a def, class,
+/// type alias or import of `block` binds too, which has its node there, nor a `TypeAlias` or
+/// `NewType` (D-094), nor one of underscores alone. An `ERROR` is not entered: what it holds may
+/// be the body of a function.
+fn py_scope_values(block: Node<'_>, src: &[u8]) -> Vec<PyValue> {
+    let mut out: Vec<PyValue> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut other = HashSet::new();
+    super::builder::walk(Some(block), |c| {
+        match c.kind() {
+            "function_definition" | "class_definition" => {
+                other.insert(field_text(c, "name", src));
+                return false;
+            }
+            "type_alias_statement" => {
+                let left = field_text(c, "left", src);
+                let name = trim_space(left.split('[').next().unwrap_or(""));
+                other.insert(name.to_string());
+                return false;
+            }
+            "import_statement" | "import_from_statement" => {
+                py_import_names(c, src, &mut |name, _| {
+                    other.insert(name.to_string());
+                });
+                return false;
+            }
+            "lambda" | "ERROR" => return false,
+            "assignment" => {
+                let ann = c.child_by_field_name("type");
+                let right = c.child_by_field_name("right");
+                if ann.is_some_and(|t| base_type_name(&node_text(t, src)) == "TypeAlias")
+                    || right.is_some_and(|r| {
+                        r.kind() == "call"
+                            && base_type_name(&field_text(r, "function", src)) == "NewType"
+                    })
+                {
+                    other.insert(field_text(c, "left", src));
+                }
+                super::builder::walk(c.child_by_field_name("left"), |t| {
+                    if t.kind() == "identifier" {
+                        let name = node_text(t, src).into_owned();
+                        if name.bytes().any(|b| b != b'_') && seen.insert(name.clone()) {
+                            out.push(PyValue {
+                                name,
+                                loc: line(t),
+                                plain: ann.is_none(),
+                            });
+                        }
+                    }
+                    !matches!(t.kind(), "attribute" | "subscript")
+                });
+            }
+            _ => {}
+        }
+        true
+    });
+    out.retain(|v| !other.contains(&v.name));
+    out
+}
+
+/// D-265: whether a base of the class `n` is one of the stdlib `enum` module.
+// ponytail: by name alone, and not through an Enum subclass of the corpus: its members are fields.
+fn py_is_enum(n: Node<'_>, src: &[u8]) -> bool {
+    let Some(bases) = n.child_by_field_name("superclasses") else {
+        return false;
+    };
+    (0..bases.named_child_count())
+        .filter_map(|i| bases.named_child(i))
+        .filter(|b| matches!(b.kind(), "identifier" | "attribute"))
+        .any(|b| {
+            matches!(
+                node_text(b, src).rsplit('.').next().unwrap_or(""),
+                "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag" | "ReprEnum"
+            )
+        })
 }
 
 /// The plain names a binding target binds: `x.a = ...` and `x[0] = ...` bind none.
