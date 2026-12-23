@@ -151,6 +151,8 @@ struct JsBody {
     caller_id: String,
     /// Namespaces around the body.
     ns: Vec<String>,
+    /// A method of the object the caller returns: its `this` is not the caller's.
+    returned: bool,
 }
 
 /// An interface method signature waiting for its node: its type refs carry `placeholder` as
@@ -2243,7 +2245,44 @@ impl Js {
     /// Go `jsFnBody`: registers a function body and the functions declared inside it.
     fn js_fn_body(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
         self.js_calls(body, caller_id);
+        self.js_returned_methods(body, caller_id);
         self.js_nested_funcs(body, caller_id, src);
+    }
+
+    /// D-262 (#494): in TS the methods of the object a function returns, by its one `return` or as
+    /// a concise arrow body, call for the function, as arrows in that object do.
+    fn js_returned_methods(&mut self, body: Option<Node<'_>>, caller_id: &str) {
+        let Some(body) = body.filter(|_| !self.js_plain) else {
+            return;
+        };
+        let mut obj = Some(body);
+        if body.kind() == "statement_block" {
+            let mut rets = (0..body.named_child_count())
+                .filter_map(|i| body.named_child(i))
+                .filter(|c| c.kind() == "return_statement");
+            obj = rets.next().and_then(first_named);
+            if rets.next().is_some() {
+                return;
+            }
+        }
+        while let Some(o) = obj.filter(|o| o.kind() == "parenthesized_expression") {
+            obj = first_named(o);
+        }
+        let Some(obj) = obj.filter(|o| o.kind() == "object") else {
+            return;
+        };
+        for i in 0..obj.named_child_count() {
+            if let Some(m) = obj
+                .named_child(i)
+                .filter(|m| m.kind() == "method_definition")
+            {
+                let n = self.js_bodies.len();
+                self.js_calls(m.child_by_field_name("body"), caller_id);
+                for b in &mut self.js_bodies[n..] {
+                    b.returned = true;
+                }
+            }
+        }
     }
 
     /// Go `jsNestedFuncs`: makes a node for each function declared inside `n`, under `parent`;
@@ -2301,6 +2340,7 @@ impl Js {
             end: body.end_byte(),
             caller_id: caller_id.to_string(),
             ns: self.b.js_ns.clone(),
+            returned: false,
         });
     }
 
@@ -2406,6 +2446,7 @@ impl Js {
             "member_expression" => {
                 if let Some(p) = f.child_by_field_name("property")
                     && !is_new
+                    && !(body.returned && js_this_rooted(f))
                 {
                     let mut recv = recv_text(Some(f), Some(p), src);
                     // `s.get()` with `const s = new Store()`: the receiver is the class.
@@ -2756,6 +2797,19 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
         }
     }
     out
+}
+
+/// Whether the member chain `n` (`this.a!.b().c`) starts at `this` or `super`.
+fn js_this_rooted(mut n: Node<'_>) -> bool {
+    while let Some(o) = match n.kind() {
+        "member_expression" | "subscript_expression" => n.child_by_field_name("object"),
+        "call_expression" => n.child_by_field_name("function"),
+        "non_null_expression" | "parenthesized_expression" | "as_expression" => n.named_child(0),
+        _ => None,
+    } {
+        n = o;
+    }
+    matches!(n.kind(), "this" | "super")
 }
 
 /// Reports whether `n`, inside a body starting at `body_start`, sits in a function whose `this`
