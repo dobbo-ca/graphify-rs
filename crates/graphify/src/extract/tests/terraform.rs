@@ -116,7 +116,7 @@ output "o" {}
 }
 
 // Terraform addresses are directory-scoped. Two directories that merely share a
-// base name (e.g. workspaces/scalr-agents and modules/scalr-agents) must NOT
+// base name (e.g. workspaces/agents and modules/agents) must NOT
 // collapse their addresses into one node — that fabricates cross-directory
 // references and drops real nodes. Scope is the full directory path, so the same
 // resource address in different directories yields distinct nodes.
