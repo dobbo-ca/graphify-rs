@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use arborist::Node;
 
 use super::builder::{bind_type, node_text};
-use super::javascript::TS_TYPED_RECV;
+use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
 
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
@@ -300,8 +300,10 @@ impl JsNews {
         if nm.kind() != "identifier" {
             let mut names = Vec::new();
             pattern_names(nm, src, &mut names);
+            let methods = self.destructured(n, nm, src);
             for x in names {
-                self.clear(at, &x);
+                let typ = methods.get(&x).map_or("", String::as_str);
+                bind_type(self.scopes.entry(at).or_default(), &x, typ);
             }
             return;
         }
@@ -345,6 +347,47 @@ impl JsNews {
         bind_type(self.scopes.entry(at).or_default(), &nm, &typ);
     }
 
+    /// D-262 (#494): `const { m, k: n } = o` with `o` of a declared type: `m` and `n` hold
+    /// "type\0o\0key@end" behind [`TS_DESTRUCTURED_RECV`], valid after `end`. A default, a
+    /// nested pattern and a string or computed key hold nothing.
+    fn destructured(&self, n: Node<'_>, pattern: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(o) = n
+            .child_by_field_name("value")
+            .filter(|v| v.kind() == "identifier" && pattern.kind() == "object_pattern")
+        else {
+            return out;
+        };
+        let o = node_text(o, src);
+        let Some(t) = self
+            .lookup(n, &o)
+            .and_then(|t| t.strip_prefix(TS_TYPED_RECV))
+        else {
+            return out;
+        };
+        let recv = format!("{TS_DESTRUCTURED_RECV}{t}\0{o}");
+        for i in 0..pattern.named_child_count() {
+            let Some(p) = pattern.named_child(i) else {
+                continue;
+            };
+            let (key, name) = match p.kind() {
+                "shorthand_property_identifier_pattern" => (Some(p), Some(p)),
+                "pair_pattern" => (
+                    p.child_by_field_name("key")
+                        .filter(|k| k.kind() == "property_identifier"),
+                    p.child_by_field_name("value")
+                        .filter(|v| v.kind() == "identifier"),
+                ),
+                _ => continue,
+            };
+            if let (Some(key), Some(name)) = (key, name) {
+                let typ = format!("{recv}\0{}@{}", node_text(key, src), n.end_byte());
+                out.insert(node_text(name, src).into_owned(), typ);
+            }
+        }
+        out
+    }
+
     /// What `name` holds at `call`: the innermost scope that binds it decides; `None` when that
     /// binding is not one value.
     fn lookup(&self, call: Node<'_>, name: &str) -> Option<&str> {
@@ -367,7 +410,19 @@ impl JsNews {
     /// not bind it to exactly one class.
     pub(super) fn type_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
         self.lookup(call, name)
-            .filter(|t| !t.starts_with('=') && *t != "!fn")
+            .filter(|t| !t.starts_with('=') && *t != "!fn" && !t.starts_with(TS_DESTRUCTURED_RECV))
+    }
+
+    /// The receiver code and the method that `name`, destructured from a typed receiver before
+    /// `call`, holds there.
+    pub(super) fn method_of(&self, call: Node<'_>, name: &str) -> Option<(&str, &str)> {
+        let t = self.lookup(call, name)?;
+        let (recv, key) = t
+            .starts_with(TS_DESTRUCTURED_RECV)
+            .then_some(t)?
+            .rsplit_once('\0')?;
+        let (key, end) = key.rsplit_once('@')?;
+        (end.parse::<u32>().ok()? <= call.start_byte()).then_some((recv, key))
     }
 
     /// The function `name` aliases at `call` (`const h = helper`; a chain was followed to its

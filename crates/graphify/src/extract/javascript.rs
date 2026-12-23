@@ -88,6 +88,10 @@ static JS_NEW_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
 pub(crate) const TS_TYPED_RECV: &str = "\x00ty:";
 
+/// As [`TS_TYPED_RECV`], for a method destructured from the receiver (D-262): the call binds
+/// through the declared type or not at all.
+pub(crate) const TS_DESTRUCTURED_RECV: &str = "\x00td:";
+
 /// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
 /// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
 /// classes the class inherits from (#491).
@@ -2340,6 +2344,10 @@ impl Js {
         match f.kind() {
             "identifier" => {
                 let mut name = node_text(f, src).into_owned();
+                // `const { m } = o; m()` also calls the `m` of o's declared type.
+                if !is_new && let Some((recv, m)) = self.js_news.method_of(c, &name) {
+                    self.b.call_recv(caller_id, m, recv, line(c));
+                }
                 // `const h = helper; h()` calls helper.
                 if !is_new && let Some(a) = self.js_news.alias_of(c, &name) {
                     name = a;

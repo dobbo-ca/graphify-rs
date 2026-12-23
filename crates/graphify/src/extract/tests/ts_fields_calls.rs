@@ -258,3 +258,85 @@ export class P { init(r: RepoA) { this.p = r; } run() { return this.p.save(); } 
     assert!(has(&c, "Set.run()", "RepoA.save()"), "{c:?}");
     assert!(has(&c, "P.run()", "RepoA.save()"), "{c:?}");
 }
+
+const OWNERS: &str = "export class Owner { retire() {} rest() {} }\n\
+    export interface IOwner { retire(): void }\n\
+    export type AOwner = { retire(): void };\n";
+
+/// What `f` of `body`, a file that imports the types of [`OWNERS`], calls.
+fn destructured(body: &str) -> Vec<String> {
+    let src = format!("import {{ Owner, IOwner, AOwner }} from './owner';\n{body}\n");
+    calls(&[("src/owner.ts", OWNERS), ("src/app.ts", &src)])
+        .into_iter()
+        .filter(|e| e.0 == "f()")
+        .map(|e| e.1)
+        .collect()
+}
+
+// D-262 (#494): `const { retire } = owner; retire()` calls what `owner.retire()` does.
+#[test]
+fn destructured_method_binds_through_the_declared_type() {
+    for (body, want) in [
+        (
+            "function f(o: Owner) { const { retire } = o; retire(); }",
+            "Owner.retire()",
+        ),
+        (
+            "function f(o: Owner) { const { rest, retire: finish } = o; finish(); }",
+            "Owner.retire()",
+        ),
+        (
+            "function f(o: Owner) { const { retire } = o; [1].forEach(() => retire()); }",
+            "Owner.retire()",
+        ),
+        (
+            "function f(o: IOwner) { const { retire } = o; retire(); }",
+            "IOwner.retire()",
+        ),
+        (
+            "function f(o: AOwner) { const { retire } = o; retire(); }",
+            "AOwner.retire()",
+        ),
+        (
+            "const o: Owner = make();\nconst { retire } = o;\nfunction f() { retire(); }",
+            "Owner.retire()",
+        ),
+    ] {
+        assert_eq!(destructured(body), [want], "{body}");
+    }
+}
+
+#[test]
+fn destructured_name_that_is_not_the_method_binds_nothing() {
+    for body in [
+        "function f(o: Owner) { let { retire } = o; retire = other; retire(); }",
+        "function f(o: Owner) { retire(); const { retire } = o; }",
+        "function f(o: Owner) { const { retire } = o; [1].map((retire) => retire()); }",
+        "function f(o: Owner) { const { retire = other } = o; retire(); }",
+        "function f(o: Owner) { const { retire: finish = other } = o; finish(); }",
+        "function f(o: Owner) { const { rest: { retire } } = o; retire(); }",
+        "function f(o: Owner) { const { ['retire']: finish } = o; finish(); }",
+        "function f(o: Owner) { const { gone } = o; gone(); }",
+        "function f(o: Owner) { const { retire } = o; retire.retire(); }",
+        "function f(o: Owner) { o = other; const { retire } = o; retire(); }",
+    ] {
+        assert!(destructured(body).is_empty(), "{body}");
+    }
+    // The type comes from outside the corpus.
+    let c = calls(&[
+        ("src/owner.ts", OWNERS),
+        (
+            "src/app.ts",
+            "import { Owner } from 'ext';\nfunction f(o: Owner) { const { retire } = o; retire(); }\n",
+        ),
+    ]);
+    assert!(c.is_empty(), "{c:?}");
+}
+
+// The bare call keeps the edge its name gives it.
+#[test]
+fn destructured_name_keeps_the_edge_to_a_free_function() {
+    let body =
+        "export function retire() {}\nfunction f(o: Owner) { const { retire } = o; retire(); }";
+    assert_eq!(destructured(body), ["Owner.retire()", "retire()"]);
+}

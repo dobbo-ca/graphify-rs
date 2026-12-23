@@ -28,7 +28,7 @@ use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_without_later, resolve_java_chains,
 };
-use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_TYPED_RECV};
+use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
@@ -3095,7 +3095,11 @@ impl<'a> Binder<'a, '_> {
                 let mut conf = Confidence::INFERRED;
                 // `this.field.m()` with a declared field type: bind to that type's `m` below.
                 let mut typed = String::new();
-                if let Some(rest) = c.recv.strip_prefix(TS_TYPED_RECV)
+                let destructured = c.recv.starts_with(TS_DESTRUCTURED_RECV);
+                if let Some(rest) = c
+                    .recv
+                    .strip_prefix(TS_TYPED_RECV)
+                    .or_else(|| c.recv.strip_prefix(TS_DESTRUCTURED_RECV))
                     && let Some((t, orig)) = rest.split_once('\0')
                 {
                     typed = t.to_string();
@@ -3316,6 +3320,9 @@ impl<'a> Binder<'a, '_> {
                     if cls.len() == 1 && hits.len() == 1 {
                         tgt.clone_from(&hits[0]);
                     }
+                }
+                if destructured && tgt.is_empty() {
+                    continue;
                 }
                 // graphify-rs-0gc.2: a receiver that is a whole module binds to a callable
                 // definition the module exports; failing that, only to a non-value of its file.
