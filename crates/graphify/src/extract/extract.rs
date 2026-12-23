@@ -410,6 +410,11 @@ pub struct Result {
     pub go_typed: Vec<String>,
     /// A Go struct's named field and its type, as `Owner field Type`.
     pub go_fields: Vec<String>,
+    /// D-261: a Go call on a plain name the walk left untyped, as `index Type` for a local
+    /// `var x = T{}` and `index ` for a name neither the function nor an import declares.
+    pub go_recvs: Vec<String>,
+    /// D-261: a Go package-level `var` and its type, as `name Type` (empty when unknown).
+    pub go_vars: Vec<String>,
     /// #491: a TS/JS class's typed field, as `Class\tk\tfield\tType` (`k`: `i` instance, `s`
     /// static), for `this.field` calls in a class that inherits it.
     pub ts_fields: Vec<String>,
@@ -470,6 +475,8 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cs_types => "CsTypes" omitempty,
     go_typed => "GoTyped" omitempty,
     go_fields => "GoFields" omitempty,
+    go_recvs => "GoRecvs" omitempty,
+    go_vars => "GoVars" omitempty,
     ts_fields => "TsFields" omitempty,
     cs_nested => "CsNested" omitempty,
     go_ifaces => "GoIfaces" omitempty,

@@ -27,6 +27,7 @@ mod go_iface;
 mod go_iota;
 mod go_pkg_receivers;
 mod go_var_init;
+mod go_var_recv;
 mod gotargets;
 mod gpu_dialects;
 mod groovy;
