@@ -411,8 +411,8 @@ fn generic_method_keeps_the_rest_of_the_file() {
 
 #[test]
 fn call_through_an_interface_field_binds_to_the_interface_method() {
-    // #554: the interface is in a sibling file, or in another package beside a struct whose
-    // name differs only by case; the same name in a third package is no candidate.
+    // #554: the interface is in a sibling file or in another package; the same name in a third
+    // package is no candidate.
     let edges = resolved(&[
         ("go.mod", "example.com/m"),
         ("p/i.go", "package p\ntype Iface interface{ Ping() }\n"),
@@ -422,7 +422,7 @@ fn call_through_an_interface_field_binds_to_the_interface_method() {
         ),
         (
             "lib/l.go",
-            "package lib\ntype Doc interface{ Page(n int) }\ntype doc struct{}\nfunc (d *doc) Page(n int) {}\n",
+            "package lib\ntype Doc interface{ Page(n int) }\n",
         ),
         (
             "z/z.go",
@@ -433,4 +433,29 @@ fn call_through_an_interface_field_binds_to_the_interface_method() {
     assert_eq!(calls_from(&edges, ":S.Page()"), ["lib/l.go:Doc.Page()"]);
     // `io.Reader` is no type of the corpus.
     assert!(calls_from(&edges, ":S.Read()").is_empty(), "{edges:?}");
+}
+
+#[test]
+fn interface_field_beside_a_struct_of_the_same_folded_name_keeps_the_struct_method() {
+    // #554: `Service` and `service` fold to one id. The edge to the concrete method stays, so
+    // `callers`, `chain` and `affected` reach the repository through it.
+    let edges = resolved(&[
+        ("go.mod", "example.com/m"),
+        (
+            "svc/svc.go",
+            "package svc\ntype Service interface{ Create(n string) error }\ntype service struct{ repo Repository }\nfunc (s service) Create(n string) error { return s.repo.Insert(n) }\ntype Repository interface{ Insert(n string) error }\ntype repository struct{}\nfunc (r repository) Insert(n string) error { return nil }\n",
+        ),
+        (
+            "api/api.go",
+            "package api\nimport \"example.com/m/svc\"\ntype resource struct{ service svc.Service }\nfunc (r resource) create() error { return r.service.Create(\"x\") }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, ":resource.create()"),
+        ["svc/svc.go:service.Create()"]
+    );
+    assert_eq!(
+        calls_from(&edges, ":service.Create()"),
+        ["svc/svc.go:repository.Insert()"]
+    );
 }

@@ -3601,22 +3601,6 @@ impl<'a> Binder<'a, '_> {
                         };
                         // A field call (`h.q.Get()`) keeps to the scope of the field's type.
                         let in_scope = |id: &str| scope.has(text(id_file, id), self.go_pkg_of);
-                        // The definition is in the package the receiver's type is declared in.
-                        let at_type = |id: &str| {
-                            let f = text(id_file, id);
-                            match go_typed {
-                                // no qualifier: a type of the package of the caller, the same
-                                // directory and `package` clause (`p_test` is no `p`)
-                                Some("") => {
-                                    let (a, b) =
-                                        (self.go_pkg_of.get(f), self.go_pkg_of.get(&r.file));
-                                    path::dir(f) == path::dir(&r.file) && a.is_some() && a == b
-                                }
-                                Some(_) => contains(pkg, f),
-                                // D-253: a field of a known type
-                                None => !matches!(scope, GoScope::None) && in_scope(id),
-                            }
-                        };
                         // A JS/TS receiver binds by what contains the definition, a path token
                         // only through a module the receiver names.
                         let js_caller = langfamily::of(&r.file) == "jsts" && mod_file.is_none();
@@ -3634,7 +3618,27 @@ impl<'a> Binder<'a, '_> {
                                         || self.go_pkgs.is_empty()
                                         || contains(pkg, text(id_file, id))
                                 })
-                                && self.abs_go.get(id).is_none_or(|o| o == q && at_type(id))
+                                && self.abs_go.get(id).is_none_or(|o| {
+                                    o == q
+                                        // D-253: or a field of a known type, in its scope
+                                        && go_typed.map_or(!matches!(scope, GoScope::None), |p| {
+                                            // no qualifier: a type of the package of the caller,
+                                            // the same directory and `package` clause (`p_test`
+                                            // is no `p`)
+                                            if p.is_empty() {
+                                                let f = text(id_file, id);
+                                                let (a, b) = (
+                                                    self.go_pkg_of.get(f),
+                                                    self.go_pkg_of.get(&r.file),
+                                                );
+                                                path::dir(f) == path::dir(&r.file)
+                                                    && a.is_some()
+                                                    && a == b
+                                            } else {
+                                                contains(pkg, text(id_file, id))
+                                            }
+                                        })
+                                })
                         };
                         here = Cow::Owned(keep(&here, |id| !q.is_empty() && ok(id)));
                         // all depends on the callee alone and can run to thousands of ids, so
@@ -3655,14 +3659,14 @@ impl<'a> Binder<'a, '_> {
                                 })
                                 .as_slice(),
                         );
-                        // D-253: a method the type itself declares wins over one of a type whose
-                        // name folds to the same id (`Doc`, `doc`).
-                        let exact = |id: &str| {
-                            at_type(id) && text(owner, id).rsplit('\0').next() == Some(q)
-                        };
-                        if all.len() > 1 && all.iter().any(|id| exact(id)) {
-                            here = Cow::Owned(keep(&here, exact));
-                            all = Cow::Owned(keep(&all, exact));
+                        // D-253: a field call names the interface method only where no concrete
+                        // method answers (`service.Create` beside `Service.Create`, one folded id).
+                        if go_typed.is_none() && all.iter().any(|id| self.abs_go.contains_key(id)) {
+                            let concrete = |id: &str| !self.abs_go.contains_key(id);
+                            if all.iter().any(|id| concrete(id)) {
+                                here = Cow::Owned(keep(&here, concrete));
+                                all = Cow::Owned(keep(&all, concrete));
+                            }
                         }
                         // D-235: nor does a call in one through a name from outside the corpus.
                         // After `kept`, which the other callers of the file read.
