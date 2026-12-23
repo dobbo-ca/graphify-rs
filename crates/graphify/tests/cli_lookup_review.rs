@@ -173,6 +173,49 @@ fn importers_finds_a_package_by_path_and_a_file_without_its_extension() {
     assert_eq!(go(&d, &["importers", "no/such/pkg"]).code, Some(4));
 }
 
+/// #555: the stub of an external module is labelled by its id (`go_pkg_encoding_json`), and
+/// `importers` takes the name as the source writes it.
+#[test]
+fn importers_finds_an_external_module_by_its_source_name() {
+    let d = TempDir::new();
+    d.write("go.mod", "module example.com/m\n\ngo 1.21\n");
+    d.write(
+        "a.go",
+        "package m\n\nimport (\n\t\"encoding/json\"\n\t\"testing\"\n)\n\nfunc F(t *testing.T) { json.Marshal(1) }\n",
+    );
+    d.write("p.py", "import os.path\n\ndef testing():\n    pass\n");
+    d.write(
+        "w.ts",
+        "import React from \"react\";\nimport { x } from \"@scope/pkg\";\nexport const k = x(React);\n",
+    );
+    // In-repo files whose id or stem is that of an external name, and their importer.
+    d.write("encoding_json.py", "A = 1\n");
+    d.write("scope_pkg.py", "B = 1\n");
+    d.write("os.py", "C = 1\n");
+    d.write(
+        "q.py",
+        "import encoding_json\nimport scope_pkg\nimport os\n",
+    );
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("encoding/json", "a.go:4"),
+        ("testing", "a.go:5"),
+        ("os.path", "p.py:1"),
+        ("react", "w.ts:1"),
+        ("@scope/pkg", "w.ts:2"),
+        ("encoding_json", "q.py:1"),
+        ("os", "q.py:3"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
+    // A path is no module name, and neither is a name with no letter or digit.
+    for name in ["./react", "/react", "@", "encoding/xml"] {
+        assert_eq!(go(&d, &["importers", name]).code, Some(4), "{name}");
+    }
+}
+
 #[test]
 fn a_line_starting_with_a_deref_is_not_a_comment() {
     if !common::rg_usable("a_line_starting_with_a_deref_is_not_a_comment") {

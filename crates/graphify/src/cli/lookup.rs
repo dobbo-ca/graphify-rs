@@ -27,6 +27,7 @@ use super::gitref::{self, Rev};
 use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
 use super::{Error, Out};
 use crate::detect::go_lossy;
+use crate::idutil::make_id;
 use crate::query::{Graph, Link, Node};
 
 pub(crate) const EXIT_AMBIGUOUS: i32 = 3;
@@ -785,8 +786,9 @@ fn chain(
 }
 
 /// Whether `n` is the file or module `target` names. A `/` in `target` means a full relative
-/// path; a bare name matches an id, a label or a file basename, with or without its extension.
-fn is_target(n: &Node, target: &str) -> bool {
+/// path; a bare name matches an id, a label or a file basename, with or without its extension
+/// (`exact`: only as typed, since `.path` of the external module `os.path` is no extension).
+fn is_target(n: &Node, target: &str, exact: bool) -> bool {
     if target.contains('/') {
         // A path (`py/util`, `./js/app.ts`) or a package (`crypto/sha256`, `@scope/pkg`), which
         // is a node of its own with a label and no file.
@@ -801,20 +803,50 @@ fn is_target(n: &Node, target: &str) -> bool {
             || (!n.source_file.is_empty()
                 && (path_matches(&n.source_file, t) || path_matches(no_ext, t)));
     }
-    let want = [target, stem(target)];
+    let want = [target, if exact { target } else { stem(target) }];
     let bn = base_name(&n.source_file);
     [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
         .iter()
         .any(|c| !c.is_empty() && want.contains(c))
 }
 
+/// The ids of the external modules `target` names as the source writes it (`encoding/json`,
+/// `os.path`, `@scope/pkg`). The stub of an external import has no source file and is labelled by
+/// its id: the name's own, with the prefix `go_pkg_` for Go and `ref_` for JS and TS (D-175,
+/// D-181). A node with a source file is never one. An id folds punctuation, so the importing file
+/// must also hold the name as typed when it can be read: `encoding_json` is not `encoding/json`.
+fn external_ids<'a>(v: &View<'a>, target: &str) -> HashSet<&'a str> {
+    let id = make_id(&[target]);
+    if id.is_empty() || target.starts_with(['.', '/']) {
+        return HashSet::new();
+    }
+    let ids = [
+        make_id(&["go", "pkg", target]),
+        make_id(&["ref", target]),
+        id,
+    ];
+    v.g.links
+        .iter()
+        .filter(|l| IMPORTS.contains(&l.relation.as_str()) && ids.contains(&l.target))
+        .filter(|l| {
+            let lines = v.lines(&l.source_file);
+            lines.is_empty() || lines.iter().any(|t| t.contains(target))
+        })
+        .filter_map(|l| v.by_id.get(l.target.as_str()))
+        .filter(|n| n.source_file.is_empty())
+        .map(|n| n.id.as_str())
+        .collect()
+}
+
 fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let ids: HashSet<&str> =
+    let mut ids = external_ids(v, target);
+    let external = !ids.is_empty();
+    ids.extend(
         v.g.nodes
             .iter()
-            .filter(|n| is_target(n, target))
-            .map(|n| n.id.as_str())
-            .collect();
+            .filter(|n| is_target(n, target, external))
+            .map(|n| n.id.as_str()),
+    );
     if ids.is_empty() {
         w!(stderr, "not found: no file or module matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
