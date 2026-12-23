@@ -1,4 +1,4 @@
-//! Port of `terraform.go`. Owner: the gostd stream (graphify-rs-ihc.31).
+//! Port of `terraform.go`. Bead graphify-rs-ihc.31.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};

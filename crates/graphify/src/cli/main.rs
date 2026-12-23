@@ -1,5 +1,5 @@
 //! Port of `main.go`: the command dispatch and the build, update and query-side commands.
-//! Owner: the extractors-and-CLI stream (graphify-rs-ihc.20, plan Task 20). The `cmd_*`
+//! Bead graphify-rs-ihc.20 (plan Task 20). The `cmd_*`
 //! signatures are shared API.
 //!
 //! The query-side commands (`query`, `ask`, `explain`, `path`, `god-nodes`, `affected`, `diff`,

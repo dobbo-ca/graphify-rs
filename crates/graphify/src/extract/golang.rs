@@ -1,4 +1,4 @@
-//! Port of `golang.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.24.
+//! Port of `golang.go`. Filled by graphify-rs-ihc.24.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

@@ -1,6 +1,5 @@
 //! graphify-go `internal/extract/python_import_guided_test.go`. It tests `resolveImportGuided`
-//! (`resolve.go:1441`), so it is ported with the resolve tests (handoff branch
-//! `handoff-py-resolve-tests-9d16`).
+//! (`resolve.go:1441`), so it is ported with the resolve tests.
 
 use crate::extract::{file_from_bytes, resolve};
 use crate::model::{Extraction, Relation};

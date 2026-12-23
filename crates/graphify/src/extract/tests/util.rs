@@ -1,6 +1,6 @@
 //! Shared test helpers of the extract tests: Go's `extractAll` and `wantEdges`
-//! (`inherits_test.go:6-46`), used by the inherits, java_chain, python and resolve tests. Owner:
-//! the extractors-and-CLI stream. Use as `crate::extract::tests::util::{extract_all, want_edges}`.
+//! (`inherits_test.go:6-46`), used by the inherits, java_chain, python and resolve tests.
+//! Use as `crate::extract::tests::util::{extract_all, want_edges}`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

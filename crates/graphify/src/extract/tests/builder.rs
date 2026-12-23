@@ -1,4 +1,4 @@
-//! Added tests for the shared extractor helpers (coordinator review, 2026-11-13).
+//! Added tests for the shared extractor helpers.
 
 use std::borrow::Cow;
 

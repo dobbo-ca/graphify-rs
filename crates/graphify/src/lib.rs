@@ -1,7 +1,7 @@
 //! Code knowledge graph builder. Rust port of graphify-go v0.12.0 (35fcd9e).
 //!
 //! One module per Go package (`cmd/graphify` is [`cli`]); each Go file `x.go` is ported to
-//! `<module>/x.rs`, so the two read side by side. Plan: `docs/superpowers/plans/2026-11-13-p2-graphify.md`.
+//! `<module>/x.rs`, so the two read side by side.
 
 pub mod analyze;
 pub mod cache;

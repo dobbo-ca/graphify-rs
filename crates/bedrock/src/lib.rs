@@ -1,8 +1,7 @@
 //! Bedrock (mantle) Anthropic Messages client: HTTP/1.1, SigV4, credential chain.
 //!
 //! Makes graphify-go's one Bedrock call (internal/semantic/bedrock.go:103) with the same request
-//! body, auth, credential chain, retries and error text. Plan:
-//! docs/superpowers/plans/2026-11-13-bedrock.md.
+//! body, auth, credential chain, retries and error text.
 
 mod client;
 mod creds;

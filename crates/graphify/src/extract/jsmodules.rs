@@ -1,7 +1,7 @@
 //! Port of `jsmodules.go`: resolves what the import and export statements of JS/TS files name.
 //!
 //! Helpers only. The functions `resolve.rs` calls are shared API: their signatures are
-//! stubbed by the extractors-and-CLI stream with the resolve tests PR (graphify-rs-ihc.18).
+//! stubbed with the resolve tests (graphify-rs-ihc.18).
 //!
 //! Go's `edges(fc *fileMemo)` takes the `fileMemo` of `resolve.go:1417`; here it takes the
 //! closure `of` that memo's `of` method is (a path to its `File`), so this file does not

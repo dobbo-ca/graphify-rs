@@ -1,4 +1,4 @@
-//! Port of `verilog.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.41.
+//! Port of `verilog.go`. Filled by graphify-rs-ihc.41.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};

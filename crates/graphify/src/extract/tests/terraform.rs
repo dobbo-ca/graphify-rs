@@ -158,13 +158,13 @@ fn test_extract_terraform_scope_by_full_path() {
 #[test]
 fn test_extract_terraform_module_source() {
     kinds::register_kinds();
-    let files = ["workspaces/ws/main.tf", "modules/proscia/main.tf"];
+    let files = ["workspaces/ws/main.tf", "modules/acme/main.tf"];
     let results = [
         file_from_bytes(
             files[0],
             br#"
 module "p" {
-  source = "../../modules/proscia"
+  source = "../../modules/acme"
 }
 module "vpc" {
   source  = "cloudposse/vpc/aws"
@@ -181,21 +181,21 @@ module "vpc" {
 
     // Local source resolves to the target directory node.
     assert!(
-        labels.contains("Terraform module: modules/proscia"),
-        "missing directory node for resolved local module source modules/proscia"
+        labels.contains("Terraform module: modules/acme"),
+        "missing directory node for resolved local module source modules/acme"
     );
     assert!(
         has(
             "module.p",
             "module_source",
-            "Terraform module: modules/proscia"
+            "Terraform module: modules/acme"
         ),
-        "expected module.p --module_source--> modules/proscia (dir node)"
+        "expected module.p --module_source--> modules/acme (dir node)"
     );
     // The dir node is navigable into the module's files.
     assert!(
-        has("Terraform module: modules/proscia", "contains", "main.tf"),
-        "expected modules/proscia --contains--> main.tf"
+        has("Terraform module: modules/acme", "contains", "main.tf"),
+        "expected modules/acme --contains--> main.tf"
     );
     // Registry source becomes an external concept node.
     assert!(
@@ -507,7 +507,7 @@ output "o" {}
         "workspaces/ws/main.tf",
         r#"
 module "p" {
-  source = "../../modules/proscia"
+  source = "../../modules/acme"
 }
 module "vpc" {
   source  = "cloudposse/vpc/aws"
@@ -515,7 +515,7 @@ module "vpc" {
 }
 "#,
     ),
-    ("modules/proscia/main.tf", r#"resource "aws_x" "y" {}"#),
+    ("modules/acme/main.tf", r#"resource "aws_x" "y" {}"#),
     (
         "main.tf",
         r#"

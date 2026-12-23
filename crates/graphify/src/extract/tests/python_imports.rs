@@ -1,6 +1,5 @@
 //! graphify-go `internal/extract/python_imports_test.go`. It tests `resolvePyModule`
-//! (`resolve.go:1827`) through `Resolve`, so it is ported with the resolve tests (handoff branch
-//! `handoff-py-resolve-tests-9d16`).
+//! (`resolve.go:1827`) through `Resolve`, so it is ported with the resolve tests.
 
 use std::collections::BTreeSet;
 

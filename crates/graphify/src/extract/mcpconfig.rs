@@ -1,4 +1,4 @@
-//! Port of `mcpconfig.go`: MCP server configs. Owner: the extractors-and-CLI stream; filled by
+//! Port of `mcpconfig.go`: MCP server configs. Filled by
 //! graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};

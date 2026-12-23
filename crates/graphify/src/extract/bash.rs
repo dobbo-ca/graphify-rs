@@ -1,4 +1,4 @@
-//! Port of `bash.go`. Owner: the gostd stream; filled by graphify-rs-ihc.35.
+//! Port of `bash.go`. Filled by graphify-rs-ihc.35.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

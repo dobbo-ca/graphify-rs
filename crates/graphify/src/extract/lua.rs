@@ -1,4 +1,4 @@
-//! Port of `lua.go`. Owner: the gostd stream; filled by graphify-rs-ihc.39.
+//! Port of `lua.go`. Filled by graphify-rs-ihc.39.
 //!
 //! Functions, table fields (`function M.f()` / `function M:f()`), requires, and call edges
 //! out of a .lua file. Upstream 0.9.126 (`extractors/engine.py`, `_LUA_CONFIG` in `extract.py`)
@@ -252,7 +252,7 @@ fn lua_require_spec(c: Node<'_>, src: &[u8]) -> String {
     spec
 }
 
-// Shared tree helpers, used by c/golang/java/js/cpp; filled by the runtime stream.
+// Shared tree helpers, used by c/golang/java/js/cpp.
 
 /// Go `childByKind` (`lua.go:223`): the first direct child of `n` with the given kind.
 pub(crate) fn child_by_kind<'t>(n: arborist::Node<'t>, kind: &str) -> Option<arborist::Node<'t>> {

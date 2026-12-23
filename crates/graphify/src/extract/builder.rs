@@ -1,5 +1,5 @@
 //! The shared extractor toolkit of `extract.go:329-623`: the per-file builder and the tree
-//! helpers every language extractor uses. Shared API (owner: the extractors-and-CLI stream).
+//! helpers every language extractor uses. Shared API.
 //!
 //! Go keeps every language's per-file state on one `builder`. Here the builder holds only what
 //! its own methods read; a language's extra state (Go `goPkgs`, `javaRets`, `cppTParams`, ...)

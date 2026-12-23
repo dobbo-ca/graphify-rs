@@ -1,4 +1,4 @@
-//! Port of `scala.go`. Owner: the gostd stream; filled by graphify-rs-ihc.36.
+//! Port of `scala.go`. Filled by graphify-rs-ihc.36.
 //!
 //! Go recurses on input depth in `scalaItem` (braced packages), `scalaNested`, `scalaTypeParams`,
 //! `scalaBounds` and `scalaTypeRefs`; each is ported with an explicit stack in the same visit

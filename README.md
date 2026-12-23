@@ -2,7 +2,7 @@
 
 A pure-Rust port of [graphify-go](https://github.com/dobbo-ca/graphify-go) v0.12.0 (35fcd9e): a code knowledge graph builder. graphify-go is frozen at that commit and is the byte-parity oracle; after parity (tag `go-parity-v0.12.0`) this repo takes the upstream [graphify](https://github.com/Graphify-Labs/graphify) 0.9.107 fixes as recorded divergences (`parity/DIVERGENCES.md`).
 
-Status: P2 done (output parity with graphify-go v0.12.0, tag `go-parity-v0.12.0`); next P3 (upstream backlog), then P4 (speed). Design: `docs/superpowers/specs/2026-11-12-graphify-rs-design.md`.
+Status: P2 done (output parity with graphify-go v0.12.0, tag `go-parity-v0.12.0`); next P3 (upstream backlog), then P4 (speed).
 
 ## Install
 
@@ -42,15 +42,12 @@ No `cc`, `bindgen`, `-sys` crate or FFI to C. `deny.toml` bans `cc`, `cmake`, `b
 | `rustls`, `rustls-graviola` | TLS for the Bedrock client with no C (from P1') |
 | `webpki-roots` | TLS root store for the Bedrock client (from P1'); root certificates under CDLA-Permissive-2.0 (deny.toml exception) |
 
-## Differences from the dobbo-ca/rust-ports conventions
+## Design choices
 
-| Rule | Here | Reason |
-|---|---|---|
-| Repos private | Public | Owner decision, 2026-11-12. |
-| Tracked in the rust-ports checklist | Tracked in this repo's GitHub issues | Owner decision: rust-ports is for image libraries only. |
-| CI on ARC only | GitHub-hosted runners: Linux (BuildKit), plus macOS for darwin test and release jobs (from P2) | Owner decision, 2026-11-24; darwin binaries ship. |
-| Limits / cancel / max_alloc / max_threads | Library crates: yes. CLI: no allocation cap | The CLI reproduces graphify-go, which has neither. |
-| Fuzz targets in the library workspace | `fuzz/` is a separate cargo workspace with its own `Cargo.lock`, outside the root lock and `cargo deny`; it uses `libfuzzer-sys` (as arborist-rs and deflate-rs) | Only `fuzz/` may depend on `libfuzzer-sys`, which builds C++ (the root workspace has no C). |
+| Choice | Reason |
+|---|---|
+| Library crates have limits, cancel, `max_alloc` and `max_threads`; the CLI has no allocation cap | The CLI reproduces graphify-go, which has neither. |
+| `fuzz/` is a separate cargo workspace with its own `Cargo.lock`, outside the root lock and `cargo deny`; it uses `libfuzzer-sys` (as arborist-rs and deflate-rs) | Only `fuzz/` may depend on `libfuzzer-sys`, which builds C++ (the root workspace has no C). |
 
 ## Building
 

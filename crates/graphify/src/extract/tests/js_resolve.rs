@@ -1,4 +1,4 @@
-//! Handoff from the runtime stream (branch `handoff-js-resolve-tests-5e21`): the Go tests of the
+//! The Go tests of the
 //! JS/TS files whose subject is `resolve.go`: `modulepath_test.go`, `javascript_alias_test.go`,
 //! and from `jsts_imports_test.go` and `jsts_parity_test.go` the ones that test `importTargets`, `jsSelfFallback`, `resolveImportGuided`, the `new X()` binding and the
 //! import-edge merge. They parse JS/TS, so they pass with graphify-rs-ihc.26 and resolve

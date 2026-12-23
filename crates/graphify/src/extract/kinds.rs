@@ -5,8 +5,7 @@
 //!
 //! Each language keeps its names and masks in its own file: `<lang>::register_kinds()` names
 //! them in Go's order (package-level vars by file name, then declaration order, then `init()`)
-//! and stores the masks in that file's own `OnceLock`. Owner of this file: the
-//! extractors-and-CLI stream; a language's function belongs to that language's owner.
+//! and stores the masks in that file's own `OnceLock`.
 
 use std::sync::Once;
 
