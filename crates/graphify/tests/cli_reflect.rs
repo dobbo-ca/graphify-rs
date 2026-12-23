@@ -171,6 +171,19 @@ fn reflect_writes_lessons_overlay_and_readers_show_it() {
     assert!(!read(&dir, "l.md").contains("**Tentative**"));
 }
 
+#[cfg(unix)]
+#[test]
+fn reflect_ignores_a_symlinked_memory_doc() {
+    let dir = TempDir::new();
+    memory(&dir, "real", "2999-01-01", "useful", "");
+    let outside = dir.join("outside.md");
+    std::fs::rename(dir.join("graphify-out/memory/real.md"), &outside).unwrap();
+    memory(&dir, "kept", "2999-01-01", "useful", "");
+    std::os::unix::fs::symlink(&outside, dir.join("graphify-out/memory/link.md")).unwrap();
+    let r = go(dir.path(), &["reflect"]);
+    assert!(r.stdout.starts_with("Reflected 1 memories"), "{}", r.stdout);
+}
+
 #[test]
 fn reflect_without_graph_or_memory() {
     let dir = TempDir::new();
