@@ -672,6 +672,85 @@ fn test_c_typedef_reference_with_another_typedef_in_reach_is_a_stub() {
     );
 }
 
+// D-254: an include that names one file of the corpus counts for a typedef too: `<dir/x.h>`, `<x.h>`
+// and a quoted path that is the whole path of a file. Two files, or a header of the C library,
+// leave a stub, and what either may declare still counts against the typedef.
+#[test]
+fn test_c_typedef_reference_through_an_include_of_one_file() {
+    let (_, edges) = resolve_src(&[
+        ("libu/pool.h", "typedef struct pool_s pool_t;\n"),
+        (
+            "libu/pool.c",
+            "#include \"libu/pool.h\"\nstruct pool_s { int n; };\n",
+        ),
+        ("root.h", "typedef struct root_s { int n; } root_t;\n"),
+        ("src/core/core.h", "#include <list.h>\n"),
+        (
+            "src/core/list.h",
+            "typedef struct list_s { int n; } list_t;\ntypedef struct clash_a { int n; } clash_t;\ntypedef struct odd_s { int n; } odd_t;\n",
+        ),
+        // `<twice.h>` can be either file.
+        ("a/twice.h", "typedef struct twice_s { int n; } twice_t;\n"),
+        ("b/twice.h", "typedef struct clash_b { int n; } clash_t;\n"),
+        // `<stdio.h>` is the C library's, not this one.
+        (
+            "compat/stdio.h",
+            "typedef struct my_file { int n; } FILE;\ntypedef struct odd_t { int n; } odd_t;\n",
+        ),
+        // The quoted path names two files.
+        ("cfg.h", "typedef struct cfg_s { int n; } cfg_t;\n"),
+        ("x/cfg.h", "int x;\n"),
+        (
+            "app/use.c",
+            "#include \"libu/pool.h\"\n#include \"root.h\"\n#include <core/core.h>\nint a(pool_t *x) { return 0; }\nint b(root_t *x) { return 0; }\nint c(list_t *x) { return 0; }\nint d(clash_t *x) { return 0; }\n",
+        ),
+        (
+            "app/no.c",
+            "#include <twice.h>\n#include <list.h>\n#include <stdio.h>\n#include \"cfg.h\"\nint e(twice_t *x) { return 0; }\nint f(clash_t *x) { return 0; }\nint g(FILE *x) { return 0; }\nint h(odd_t *x) { return 0; }\nint i(cfg_t *x) { return 0; }\nint j(list_t *x) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["app/use.c:a()", "references", "libu/pool.c:pool_s"],
+            ["app/use.c:b()", "references", "root.h:root_s"],
+            ["app/use.c:c()", "references", "src/core/list.h:list_s"],
+            ["app/use.c:d()", "references", "src/core/list.h:clash_a"],
+            ["app/no.c:e()", "references", ":twice_t"],
+            ["app/no.c:f()", "references", ":clash_t"],
+            ["app/no.c:g()", "references", ":FILE"],
+            ["app/no.c:h()", "references", ":odd_t"],
+            ["app/no.c:i()", "references", ":cfg_t"],
+            ["app/no.c:j()", "references", "src/core/list.h:list_s"],
+        ],
+        &[],
+    );
+}
+
+// D-254 (libuv's `uv.h`): a macro field without a semicolon in an `extern "C"` header leaves the
+// parse without a struct node, but `struct tag {` is still a body.
+#[test]
+fn test_c_typedef_reference_binds_to_a_struct_the_parse_breaks() {
+    let (_, edges) = resolve_src(&[
+        (
+            "uv.h",
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef struct loop_s loop_t;\ntypedef struct none_s none_t;\nstruct loop_s {\n  void* data;\n  LOOP_PRIVATE_FIELDS\n};\nint run(const loop_t*);\n/* struct none_s { */\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        (
+            "use.c",
+            "#include \"uv.h\"\nint a(loop_t *x) { return 0; }\nint b(none_t *x) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["use.c:a()", "references", "uv.h:loop_s"],
+            ["use.c:b()", "references", ":none_t"],
+        ],
+        &[],
+    );
+}
+
 // D-187, upstream `_rewire_unique_stub_nodes`: a C or C++ reference binds only to the one type of
 // the corpus with its name; two types of that name leave a stub.
 #[test]
