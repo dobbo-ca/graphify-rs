@@ -5,6 +5,7 @@
 mod common;
 
 use common::{TempDir, run_in};
+use graphify::query::{ask, load};
 
 #[test]
 fn a_ruby_member_answers_only_when_nothing_else_does() {
@@ -84,6 +85,41 @@ fn ask_does_not_count_a_ruby_member_as_a_tie() {
         "{}",
         r.stdout
     );
+}
+
+// The members of a class do not make it a hub that `ask` stops at.
+#[test]
+fn ruby_members_move_no_ask_answer() {
+    let d = TempDir::new();
+    let consts: String = (0..60).map(|i| format!("  K{i} = {i}\n")).collect();
+    d.write(
+        "a.rb",
+        &format!(
+            "class Conf\n{consts}  attr_reader :only_attr\n  def load_it; end\n  def store_it; end\nend\n"
+        ),
+    );
+    let run = |args: &[&str]| run_in(d.path(), args, &[]);
+    run(&["build", "."]);
+    for (args, start) in [
+        (
+            &["ask", "load_it"][..],
+            "Start: ['Conf.load_it()'] | 4 nodes",
+        ),
+        (
+            &["ask", "--seed", "load_it", "x"],
+            "Start: ['Conf.load_it()'] | 4 nodes",
+        ),
+        // the whole graph, when nothing else matches or the seed is a member
+        (&["ask", "only_attr"], "Start: ['Conf.only_attr'] |"),
+        (&["ask", "--seed", "K7", "load_it"], "Start: ['Conf.K7'] |"),
+    ] {
+        let r = run(args);
+        assert!(r.stdout.contains(start), "{args:?}: {}", r.stdout);
+    }
+    // the MCP `query_graph`
+    let g = load(&d.path().join("graphify-out/graph.json")).unwrap();
+    let out = ask(&g, "load_it", false, 3, 2000, &[]);
+    assert!(out.contains("| 4 nodes"), "{out}");
 }
 
 // A name with only substring candidates keeps them, unless a member is spelled exactly so.
