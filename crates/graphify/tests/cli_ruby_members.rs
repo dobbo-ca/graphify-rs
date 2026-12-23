@@ -173,3 +173,18 @@ fn a_shebang_script_makes_no_member_nodes() {
         assert_eq!(run(&args).code, Some(0), "{args:?}");
     }
 }
+
+// The `defines` lines come last, so they push no method out of the capped list.
+#[test]
+fn explain_lists_ruby_members_last() {
+    let d = TempDir::new();
+    let consts: String = (0..30).map(|i| format!("  A{i} = {i}\n")).collect();
+    d.write(
+        "a.rb",
+        &format!("class Conf\n{consts}  def m0; end\n  def m1; end\nend\n"),
+    );
+    let run = |args: &[&str]| run_in(d.path(), args, &[]);
+    run(&["build", "."]);
+    let out = run(&["explain", "Conf"]).stdout;
+    assert!(out.contains("m0()") && out.contains("m1()"), "{out}");
+}

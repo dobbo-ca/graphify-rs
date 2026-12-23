@@ -685,7 +685,8 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
     let Some(n) = g.resolve(id)? else {
         return Err(no_node(id));
     };
-    let is_value = |id: &str| g.node(id).is_some_and(Node::is_value);
+    let ruby = g.ruby_members();
+    let is_value = |id: &str| ruby.contains(id) || g.node(id).is_some_and(Node::is_value);
     let mut nbrs = Vec::new();
     for l in &g.links {
         let (other, dir) = if n.id == l.source {
@@ -733,7 +734,7 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             a.direction < b.direction
         }
     });
-    // D-265: a Python value takes no line of the capped list from another neighbour.
+    // D-265, D-266: a Python value or Ruby member takes no line of the capped list.
     nbrs.sort_by_key(|n| is_value(&n.id));
     Ok(Explanation {
         node: n.clone(),
