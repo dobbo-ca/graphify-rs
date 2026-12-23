@@ -92,6 +92,10 @@ pub(crate) const TS_TYPED_RECV: &str = "\x00ty:";
 /// through the declared type or not at all.
 pub(crate) const TS_DESTRUCTURED_RECV: &str = "\x00td:";
 
+/// The receiver of a bare call in a method of a returned object (D-262): the call binds to what
+/// the file declares or imports by name, or not at all.
+pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
+
 /// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
 /// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
 /// classes the class inherits from (#491).
@@ -226,53 +230,82 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
 
 /// D-262 (#494): `src` with the type arguments of each tagged template blanked
 /// (`` sql<Row>`..` `` to `` sql     `..` ``), which the TypeScript grammar reads as comparisons in
-/// several shapes. Offsets and lines stay. A span counts only when, with it blanked, the template
-/// parses as the argument of a call whose function ends where the span starts.
+/// several shapes. Offsets and lines stay. A span counts only when it parses as type arguments, it
+/// is no JSX tag and, in the text the caller gets, the template is the argument of a call whose
+/// function ends where the span starts.
 fn blank_tag_types<'s>(src: &'s [u8], lang: &'static Language) -> Cow<'s, [u8]> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut ticks: HashMap<u32, u32> = HashMap::new();
     for (tick, _) in src.iter().enumerate().filter(|(_, c)| **c == b'`') {
-        if let Some(lt) = tag_types_start(src, tick) {
+        if let Some(lt) = tag_types_start(src, tick)
+            && !jsx_opens(src, lt, tick)
+            && is_type_args(src[lt..tick].trim_ascii_end(), lang)
+        {
             spans.push((lt, tick));
-            ticks.insert(tick as u32, lt as u32);
         }
     }
-    if spans.is_empty() {
-        return Cow::Borrowed(src);
-    }
-    let blank = |spans: &[(usize, usize)]| {
+    // Each round drops spans, so the last one checks the text that is returned.
+    while !spans.is_empty() {
         let mut out = src.to_vec();
-        for &(a, b) in spans {
+        for &(a, b) in &spans {
             for c in out[a..b].iter_mut().filter(|c| **c != b'\n') {
                 *c = b' ';
             }
         }
-        out
-    };
-    let mut found: HashSet<usize> = HashSet::new();
-    let _ = parse_root(&blank(&spans), lang, |root| {
-        walk_kinds(Some(root), js_masks(lang)[0], |c| {
-            if let (Some(f), Some(a)) = (
-                c.child_by_field_name("function"),
-                c.child_by_field_name("arguments"),
-            ) && a.kind() == "template_string"
-                && ticks.get(&a.start_byte()) == Some(&f.end_byte())
-            {
-                found.insert(a.start_byte() as usize);
-            }
-            true
+        let mut found: HashSet<(usize, usize)> = HashSet::new();
+        let _ = parse_root(&out, lang, |root| {
+            walk_kinds(Some(root), js_masks(lang)[0], |c| {
+                if let (Some(f), Some(a)) = (
+                    c.child_by_field_name("function"),
+                    c.child_by_field_name("arguments"),
+                ) && a.kind() == "template_string"
+                {
+                    found.insert((f.end_byte() as usize, a.start_byte() as usize));
+                }
+                true
+            });
         });
-    });
-    spans.retain(|s| found.contains(&s.1));
-    if spans.is_empty() {
-        return Cow::Borrowed(src);
+        let n = spans.len();
+        spans.retain(|s| found.contains(s));
+        if spans.len() == n {
+            return Cow::Owned(out);
+        }
     }
-    Cow::Owned(blank(&spans))
+    Cow::Borrowed(src)
+}
+
+/// Whether `args` (`<A, B[]>`) is one whole list of type arguments.
+fn is_type_args(args: &[u8], lang: &'static Language) -> bool {
+    let head = b"type _ = X";
+    let text = [head, args, b";"].concat();
+    parse_root(&text, lang, |root| {
+        !root.has_error()
+            && root
+                .named_child(0)
+                .and_then(|t| t.child_by_field_name("value"))
+                .and_then(|v| v.child_by_field_name("type_arguments"))
+                .is_some_and(|a| {
+                    a.start_byte() as usize == head.len()
+                        && a.end_byte() as usize == head.len() + args.len()
+                })
+    }) == Some(true)
+}
+
+/// Whether the `<Foo>` at `lt`, which a backtick at `tick` follows, can be a JSX tag before text:
+/// a `</Foo>` comes later.
+fn jsx_opens(src: &[u8], lt: usize, tick: usize) -> bool {
+    let name = |at: usize| {
+        let s = src[at..].trim_ascii_start();
+        let part = |c: &u8| c.is_ascii_alphanumeric() || *c >= 0x80 || b"_$.-:".contains(c);
+        &s[..s.iter().position(|c| !part(c)).unwrap_or(s.len())]
+    };
+    let tag = name(lt + 1);
+    !tag.is_empty() && (tick..src.len()).any(|i| src[i..].starts_with(b"</") && name(i + 2) == tag)
 }
 
 /// The `<` of the type arguments that end right before the backtick at `tick`, when the text
 /// between can be a type list: brackets balance, and it has no `;` outside them, no backtick and
-/// no `&&` or `||`. An `import(...)` type is left to the walk, which draws its edge.
+/// no `&&` or `||` (the grammar takes `A && B` as a type). An `import(...)` type is left to the
+/// walk, which draws its edge.
 fn tag_types_start(src: &[u8], tick: usize) -> Option<usize> {
     let end = src[..tick].iter().rposition(|c| !c.is_ascii_whitespace())?;
     if src[end] != b'>' {
@@ -2250,7 +2283,8 @@ impl Js {
     }
 
     /// D-262 (#494): in TS the methods of the object a function returns, by its one `return` or as
-    /// a concise arrow body, call for the function, as arrows in that object do.
+    /// a concise arrow body, call for the function, as arrows in that object do. A bare name there
+    /// needs a binding: see [`TS_RETURNED_RECV`].
     fn js_returned_methods(&mut self, body: Option<Node<'_>>, caller_id: &str) {
         let Some(body) = body.filter(|_| !self.js_plain) else {
             return;
@@ -2358,6 +2392,13 @@ impl Js {
         {
             return;
         }
+        if body.returned {
+            if !self.js_news.shadows(c, &name) {
+                self.b
+                    .call_recv(&body.caller_id, &name, TS_RETURNED_RECV, line(c));
+            }
+            return;
+        }
         self.b.call(&body.caller_id, &name, line(c));
     }
 
@@ -2392,6 +2433,11 @@ impl Js {
                 if !is_new && let Some(a) = self.js_news.alias_of(c, &name) {
                     name = a;
                 }
+                // In a method of a returned object a local that is no function names nothing.
+                let local = body.returned && self.js_news.shadows(c, &name);
+                if local && !self.js_news.is_fn(c, &name) {
+                    return;
+                }
                 // new binds in the resolver
                 let mut s = caller_id.clone();
                 while !s.is_empty() && !is_new {
@@ -2401,7 +2447,7 @@ impl Js {
                     }
                     s = self.js_parent.get(&s).cloned().unwrap_or_default();
                 }
-                if is_new && JS_NEW_BUILTINS.contains(name.as_str()) {
+                if local || is_new && JS_NEW_BUILTINS.contains(name.as_str()) {
                     return;
                 }
                 // Innermost namespace first; a name in none is a plain global call.
@@ -2439,6 +2485,11 @@ impl Js {
                 }
                 // The file's contains edge to its own function hides this call upstream.
                 if *caller_id == self.b.file_id && self.js_file_owns(&name) {
+                    return;
+                }
+                if body.returned {
+                    self.b
+                        .call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
                     return;
                 }
                 self.b.call(caller_id, &name, line(c));

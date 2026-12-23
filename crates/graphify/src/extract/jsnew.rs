@@ -413,6 +413,11 @@ impl JsNews {
             .filter(|t| !t.starts_with('=') && *t != "!fn" && !t.starts_with(TS_DESTRUCTURED_RECV))
     }
 
+    /// Whether the innermost scope that binds `name` at `call` binds it to a function.
+    pub(super) fn is_fn(&self, call: Node<'_>, name: &str) -> bool {
+        self.lookup(call, name) == Some("!fn")
+    }
+
     /// The receiver code and the method that `name`, destructured from a typed receiver before
     /// `call`, holds there.
     pub(super) fn method_of(&self, call: Node<'_>, name: &str) -> Option<(&str, &str)> {

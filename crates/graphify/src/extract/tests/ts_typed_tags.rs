@@ -97,3 +97,86 @@ fn an_import_type_in_the_arguments_keeps_its_edge() {
         g.edges
     );
 }
+
+/// Every edge of `src`, and every node, as text.
+fn all(app: &str, src: &str) -> Vec<String> {
+    let g = graph(app, src);
+    let mut out: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
+    out.extend(
+        g.edges
+            .iter()
+            .map(|e| format!("{} {} {}", e.source, e.relation.as_str(), e.target)),
+    );
+    out
+}
+
+// A backtick in JSX text follows a tag, not type arguments.
+#[test]
+fn jsx_text_keeps_the_code_around_it() {
+    let head = "function Foo(p: any) { return p; }\nfunction h() {}\n";
+    let after = "export function After() { h(); }\n";
+    for body in [
+        "export const App = () => <p>\n  <b>Name</b>`a`\n</p>;\nexport function B() { h(); return <p>Run<Foo a={h()}>`q`</Foo></p>; }\n",
+        "export const App = () => <p><b>a</b>`a`</p>;\nexport function B() { h(); return <p>use f(x)<Foo>`q`</Foo></p>; }\n",
+        "export function B() { h(); return <p>Run<Foo<string>>`q`</Foo ></p>; }\n",
+        "export function B() { h(); return <p>Run<Foo\n>`q`</\nFoo></p>; }\n",
+        "export function B() { h(); return <p>Run<Foo />`q`<>`r`</></p>; }\n",
+    ] {
+        let got = all("app.tsx", &format!("{head}{body}{after}"));
+        for want in [
+            "app_tsx_b",
+            "app_tsx contains app_tsx_after",
+            "app_tsx_b calls app_tsx_foo",
+            "app_tsx_b calls app_tsx_h",
+            "app_tsx_after calls app_tsx_h",
+        ] {
+            assert!(got.iter().any(|g| g == want), "{want}: {body}\n{got:?}");
+        }
+    }
+}
+
+// `a<b` and a later `` c > `x` `` are two comparisons: what lies between stays.
+#[test]
+fn code_between_two_comparisons_stays() {
+    let head = "declare const a: number, b: number, c: string\nfunction helper() {}\n";
+    for (body, wants) in [
+        (
+            "const lt = a<b\nexport function mid() { helper() }\nexport class K { m() { helper() } }\nconst gt = c > `x`\n",
+            &[
+                "app_ts_mid calls app_ts_helper",
+                "app_ts_k_m calls app_ts_helper",
+            ][..],
+        ),
+        (
+            "export const isEarly = (a: number, b: number) => a<b\nexport function mid() { helper() }\nexport const isLate = (d: string) => d > `2020`\n",
+            &[
+                "app_ts_mid calls app_ts_helper",
+                "app_ts contains app_ts_islate",
+            ][..],
+        ),
+        (
+            "export class C {\n  p = a<b\n  m() { helper() }\n  q = c > `x`\n}\n",
+            &["app_ts_c_m calls app_ts_helper"][..],
+        ),
+        (
+            "export function mid() { h(a<helper(), c>`x`) }\n",
+            &["app_ts_mid calls app_ts_helper"][..],
+        ),
+        (
+            "export function mid() { let i = 0\n while (i<b) { helper() }\n return c >`x` }\n",
+            &["app_ts_mid calls app_ts_helper"][..],
+        ),
+    ] {
+        let got = all("app.ts", &format!("{head}{body}"));
+        for want in wants {
+            assert!(got.iter().any(|g| g == want), "{want}: {body}\n{got:?}");
+        }
+    }
+}
+
+// A tag beside text that only looks like one still counts.
+#[test]
+fn a_tag_beside_jsx_text_still_calls() {
+    let body = "const a = sql<number>`x`;\nreturn <p>Run<b>`q`</b><i>a</i>`r`{a}</p>;";
+    assert_eq!(sql_calls("app.tsx", body), ["L3"]);
+}

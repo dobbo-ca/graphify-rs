@@ -28,7 +28,9 @@ use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_without_later, resolve_java_chains,
 };
-use super::javascript::{JS_NEW_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
+use super::javascript::{
+    JS_NEW_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV,
+};
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
@@ -3095,6 +3097,10 @@ impl<'a> Binder<'a, '_> {
                 let mut conf = Confidence::INFERRED;
                 // `this.field.m()` with a declared field type: bind to that type's `m` below.
                 let mut typed = String::new();
+                let returned = c.recv == TS_RETURNED_RECV;
+                if returned {
+                    c.recv.clear();
+                }
                 let destructured = c.recv.starts_with(TS_DESTRUCTURED_RECV);
                 if let Some(rest) = c
                     .recv
@@ -4017,6 +4023,9 @@ impl<'a> Binder<'a, '_> {
                     && !sym_bound(&tgt)
                     && !imported.has(&r.file, text(id_file, &tgt))
                 {
+                    tgt.clear();
+                }
+                if returned && text(id_file, &tgt) != r.file && !sym_bound(&tgt) {
                     tgt.clear();
                 }
                 // new needs import evidence

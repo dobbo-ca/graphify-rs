@@ -1403,3 +1403,40 @@ export function deep() { return { o: { m() { a5(); } } }; }
         assert_ne!(e.1, "calls", "{e:?}");
     }
 }
+
+// A bare name in such a method binds only to what the file declares or imports under it.
+#[test]
+fn test_ts_returned_object_method_bare_calls_need_a_binding() {
+    let lib = "export function add() {} export function once() {} export function form() {}\n\
+        export function listener() {} export function work() {} export function ghost() {}\n\
+        export function Box() {} export function good() {} export function deep() {}\n";
+    let src = r#"import { once } from "node:events";
+import { good } from "./lib";
+import { deep as low } from "./barrel";
+import { add as plus } from "./lib";
+function work() {}
+export function f(form, ls) {
+  const add = make();
+  return {
+    m() {
+      add(); form(); once(); ghost();
+      for (const listener of ls) listener();
+    },
+    n(work) { work(); return <Box />; },
+    ok() { good(); low(); const p = plus; p(); },
+  };
+}
+"#;
+    let (_, edges) = resolve_src(&[
+        ("m.tsx", src),
+        ("lib.ts", lib),
+        ("barrel.ts", "export { deep } from './lib';\n"),
+    ]);
+    let mut got: Vec<_> = edges
+        .iter()
+        .filter(|e| e.1 == "calls" && e.0 == "m.tsx:f()")
+        .map(|e| e.2.as_str())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["lib.ts:add()", "lib.ts:deep()", "lib.ts:good()"]);
+}
