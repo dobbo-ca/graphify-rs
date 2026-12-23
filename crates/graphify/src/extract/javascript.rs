@@ -6,6 +6,7 @@
 //! `jsNested`, `jsParent`, `jsLinked` and `jsOwned` on its one `builder`; here they are the
 //! fields of [`Js`], beside a `Builder`. Go's `jsChild` is `lua::child_by_kind`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
@@ -217,12 +218,97 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
     extract_js_typed(rel, src, lang).map(|r| r.0)
 }
 
+/// D-262 (#494): `src` with the type arguments of each tagged template blanked
+/// (`` sql<Row>`..` `` to `` sql     `..` ``), which the TypeScript grammar reads as comparisons in
+/// several shapes. Offsets and lines stay. A span counts only when, with it blanked, the template
+/// parses as the argument of a call whose function ends where the span starts.
+fn blank_tag_types<'s>(src: &'s [u8], lang: &'static Language) -> Cow<'s, [u8]> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut ticks: HashMap<u32, u32> = HashMap::new();
+    for (tick, _) in src.iter().enumerate().filter(|(_, c)| **c == b'`') {
+        if let Some(lt) = tag_types_start(src, tick) {
+            spans.push((lt, tick));
+            ticks.insert(tick as u32, lt as u32);
+        }
+    }
+    if spans.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let blank = |spans: &[(usize, usize)]| {
+        let mut out = src.to_vec();
+        for &(a, b) in spans {
+            for c in out[a..b].iter_mut().filter(|c| **c != b'\n') {
+                *c = b' ';
+            }
+        }
+        out
+    };
+    let mut found: HashSet<usize> = HashSet::new();
+    let _ = parse_root(&blank(&spans), lang, |root| {
+        walk_kinds(Some(root), js_masks(lang)[0], |c| {
+            if let (Some(f), Some(a)) = (
+                c.child_by_field_name("function"),
+                c.child_by_field_name("arguments"),
+            ) && a.kind() == "template_string"
+                && ticks.get(&a.start_byte()) == Some(&f.end_byte())
+            {
+                found.insert(a.start_byte() as usize);
+            }
+            true
+        });
+    });
+    spans.retain(|s| found.contains(&s.1));
+    if spans.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    Cow::Owned(blank(&spans))
+}
+
+/// The `<` of the type arguments that end right before the backtick at `tick`, when the text
+/// between can be a type list: brackets balance, and it has no `;` outside them, no backtick and
+/// no `&&` or `||`. An `import(...)` type is left to the walk, which draws its edge.
+fn tag_types_start(src: &[u8], tick: usize) -> Option<usize> {
+    let end = src[..tick].iter().rposition(|c| !c.is_ascii_whitespace())?;
+    if src[end] != b'>' {
+        return None;
+    }
+    let mut open: Vec<u8> = Vec::new();
+    for i in (1..=end).rev() {
+        let prev = src[i - 1];
+        match src[i] {
+            // The arrow of a function type.
+            b'>' if prev == b'=' => {}
+            b'>' => open.push(b'<'),
+            b')' => open.push(b'('),
+            b']' => open.push(b'['),
+            b'}' => open.push(b'{'),
+            c @ (b'<' | b'(' | b'[' | b'{') if open.pop() != Some(c) => return None,
+            b'`' => return None,
+            b';' if open.len() == 1 => return None,
+            b'&' | b'|' if prev == src[i] => return None,
+            _ => {}
+        }
+        if open.is_empty() {
+            let named = prev.is_ascii_alphanumeric() || prev >= 0x80 || b"_$)".contains(&prev);
+            let import = src[i..end].windows(7).any(|w| w == b"import(");
+            return (named && !import).then_some(i);
+        }
+    }
+    None
+}
+
 /// [`extract_js`] plus the start bytes of the `import(...)` calls in a type position.
 fn extract_js_typed(
     rel: &str,
     src: &[u8],
     lang: &'static Language,
 ) -> Option<(Result, HashSet<u32>)> {
+    let plain = std::ptr::eq(lang, arborist_grammars::javascript::language());
+    let src = &*if plain {
+        Cow::Borrowed(src)
+    } else {
+        blank_tag_types(src, lang)
+    };
     parse_root(src, lang, |root| {
         let mut js = Js {
             b: Builder::new(rel),
@@ -240,7 +326,7 @@ fn extract_js_typed(
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
-            js_plain: std::ptr::eq(lang, arborist_grammars::javascript::language()),
+            js_plain: plain,
             js_news: JsNews::build(root, src),
             js_iface_ids: HashSet::new(),
             js_iface_pending: Vec::new(),

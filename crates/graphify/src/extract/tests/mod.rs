@@ -72,6 +72,7 @@ mod ts_enum;
 mod ts_fields_calls;
 mod ts_iface;
 mod ts_iface_props;
+mod ts_typed_tags;
 mod upstream_alias_folding;
 mod upstream_case_sensitive_resolution;
 mod upstream_cross_language_call_resolution;
