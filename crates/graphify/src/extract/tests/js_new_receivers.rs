@@ -266,7 +266,7 @@ fn calls_from(body: &str, caller: &str) -> Vec<String> {
         .collect()
 }
 
-// #494 (JS part): `const h = helper; h()` calls helper. Upstream 0.9.127 does.
+// #494: `const h = helper; h()` calls helper. Upstream 0.9.127 does.
 #[test]
 fn local_const_alias_calls_the_function() {
     let t = calls_from(
@@ -665,4 +665,31 @@ fn annotation_needs_the_type_declared_or_imported() {
         ts_calls(&[other, ("app.ts", own)], "app_ts_f"),
         ["other_ts_logger_log"]
     );
+}
+
+// #494: aliases bind in a TS file as in a JS one: an import, a renamed import, a local
+// function, and an alias called inside a closure.
+#[test]
+fn aliases_bind_in_typescript() {
+    let lib = (
+        "lib.ts",
+        "export function persist() {}\nexport function load() {}\n",
+    );
+    let imports = "import { persist, load as read } from './lib';\nfunction local() {}\n";
+    for (body, want) in [
+        ("const p = persist; p();", "lib_ts_persist"),
+        ("const p = read; p();", "lib_ts_load"),
+        ("const p = local; p();", "app_ts_local"),
+        (
+            "const p = persist; [1].forEach(() => p());",
+            "lib_ts_persist",
+        ),
+    ] {
+        let app = format!("{imports}export function f(): void {{ {body} }}\n");
+        assert_eq!(
+            ts_calls(&[lib, ("app.ts", &app)], "app_ts_f"),
+            [want],
+            "{body}"
+        );
+    }
 }
