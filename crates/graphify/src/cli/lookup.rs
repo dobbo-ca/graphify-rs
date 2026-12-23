@@ -28,7 +28,7 @@ use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usab
 use super::{Error, Out};
 use crate::detect::go_lossy;
 use crate::idutil::make_id;
-use crate::query::{Graph, Link, Node};
+use crate::query::{Graph, Link, Node, prefer_named};
 
 pub(crate) const EXIT_AMBIGUOUS: i32 = 3;
 pub(crate) const EXIT_NOT_FOUND: i32 = 4;
@@ -516,7 +516,7 @@ fn resolve_with<'a>(v: &View<'a>, name: &str, filter: Filter) -> Vec<&'a Node> {
             .collect();
     hits.sort_by(|a, b| node_key(a).cmp(&node_key(b)));
     hits.dedup_by(|a, b| a.id == b.id);
-    hits
+    prefer_named(hits)
 }
 
 fn node_key(n: &Node) -> (&str, u32, &str, &str) {
@@ -1378,7 +1378,8 @@ fn rg_misses(
             .chain(
                 v.g.nodes
                     .iter()
-                    .filter(|n| simple(symbol(&n.label)) == name)
+                    // `size = size()` in a class body still calls `size` (D-265)
+                    .filter(|n| !n.is_value() && simple(symbol(&n.label)) == name)
                     .flat_map(sites)
                     .filter_map(|(f, l)| l.map(|l| (f, l))),
             )

@@ -422,7 +422,11 @@ pub fn reflect(o: &Options) -> std::io::Result<(usize, [usize; 4])> {
         .iter()
         .filter(|n| !n.community_name.is_empty())
         .collect();
-    named.sort_by_cached_key(|n| (n.community.map(|c| c.to_string()), n.id.clone()));
+    // A label a Python value shares keeps the topic of the other node (D-265).
+    named.sort_by_cached_key(|n| {
+        let community = n.community.map(|c| c.to_string());
+        (n.is_value(), community, n.id.clone())
+    });
     let mut topic_of: BTreeMap<&str, &str> = BTreeMap::new();
     for n in &named {
         for key in [&n.id, &n.label] {
@@ -515,6 +519,9 @@ fn overlay(all: &Bucket, min: usize, nodes: &[query::Node], graph: &Path) -> Val
     let mut by_label: BTreeMap<&str, Vec<&query::Node>> = BTreeMap::new();
     for n in nodes {
         by_label.entry(&n.label).or_default().push(n);
+    }
+    for l in by_label.values_mut() {
+        *l = query::prefer_named(std::mem::take(l));
     }
     let mut out: BTreeMap<String, Value> = BTreeMap::new();
     for (status, list) in ["preferred", "tentative", "contested"]

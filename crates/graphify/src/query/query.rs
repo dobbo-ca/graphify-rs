@@ -122,6 +122,12 @@ impl Node {
         let loc = self.attributes.get("definition_location")?;
         Some((file, loc))
     }
+
+    /// D-265: a Python variable, field or Enum member. It answers a name only when no other node
+    /// does.
+    pub(crate) fn is_value(&self) -> bool {
+        self.attributes.contains_key(crate::model::PY_VALUE)
+    }
 }
 
 gostd::json_fields!(decode Node, "query.Node", {
@@ -229,8 +235,9 @@ impl Graph {
     /// (graphify-rs-0gc.9, D-046; the exact-case spelling wins a tie), then a case-insensitive
     /// prefix. More than one match at a tier is [`Error::Ambiguous`]. A substring never
     /// resolves: it is a "no node matching ...; candidates: ..." error, and no hit at all is
-    /// `Ok(None)`.
-    pub(super) fn resolve(&self, s: &str) -> Result<Option<&Node>, Error> {
+    /// `Ok(None)`. Every tier leaves out the Python values (D-265); they are asked after it, but
+    /// for one whose exact-case name `s` is: that goes before a mere prefix.
+    pub(super) fn resolve<'a>(&'a self, s: &str) -> Result<Option<&'a Node>, Error> {
         if let Some(n) = self.node(s) {
             return Ok(Some(n));
         }
@@ -252,6 +259,7 @@ impl Graph {
                         && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
                 })
                 .collect();
+            let hits = prefer_named(hits);
             if !hits.is_empty() {
                 if hits.len() > 1 {
                     return Err(Error::Ambiguous(ambiguous(s, &hits, hits.len())));
@@ -287,12 +295,13 @@ impl Graph {
             }
         }
         // Tier 0: the whole label; hits differing only by case yield to the exact-case one.
-        let exact: Vec<&Node> = self
-            .nodes
-            .iter()
-            .filter(|n| to_lower(&n.label) == low)
-            .collect();
-        if let Some(r) = one_of(s, prefer_case(exact, |n| n.label == s))? {
+        let (values, named): (Vec<&Node>, Vec<&Node>) =
+            self.nodes.iter().partition(|n| n.is_value());
+        let whole = |pool: &[&'a Node]| {
+            let exact = pool.iter().copied().filter(|n| to_lower(&n.label) == low);
+            one_of(s, prefer_case(exact.collect(), |n| n.label == s))
+        };
+        if let Some(r) = whole(&named)? {
             return Ok(Some(r));
         }
         // Tier 1: the label without `()`/leading `.`, its member tail, or `Type.Member`.
@@ -324,53 +333,65 @@ impl Graph {
         };
         let lmem = to_lower(mem);
         let sym = |n: &&Node| !n.label.is_empty() && !is_file_label(n);
-        let tier1: Vec<&Node> = self
-            .nodes
-            .iter()
-            .filter(sym)
-            .filter(|n| {
-                let ns = member_name(&n.label);
-                if to_lower(ns) == lq {
-                    return true;
-                }
-                let Some(parents) = &chain else {
-                    return to_lower(member_tail(ns)) == lq;
-                };
-                if to_lower(member_tail(ns)) != lmem {
+        let is_member = |n: &&Node| {
+            let ns = member_name(&n.label);
+            if to_lower(ns) == lq {
+                return true;
+            }
+            let Some(parents) = &chain else {
+                return to_lower(member_tail(ns)) == lq;
+            };
+            if to_lower(member_tail(ns)) != lmem {
+                return false;
+            }
+            let mut cur = n.id.as_str();
+            quals.iter().all(|want| {
+                let Some(p) = parents.get(cur) else {
                     return false;
-                }
-                let mut cur = n.id.as_str();
-                quals.iter().all(|want| {
-                    let Some(p) = parents.get(cur) else {
-                        return false;
-                    };
-                    cur = p.id.as_str();
-                    to_lower(member_name(&p.label)) == *want
-                })
+                };
+                cur = p.id.as_str();
+                to_lower(member_name(&p.label)) == *want
             })
-            .collect();
-        let tier1 = prefer_case(tier1, |n| {
+        };
+        let spelled = |n: &Node| {
             member_name(&n.label) == q
                 || (chain.is_none() && member_tail(member_name(&n.label)) == q)
-        });
-        if let Some(r) = one_of(s, tier1)? {
+        };
+        let member = |pool: &[&'a Node]| {
+            let hits = pool.iter().copied().filter(sym).filter(is_member);
+            one_of(s, prefer_case(hits.collect(), spelled))
+        };
+        if let Some(r) = member(&named)? {
             return Ok(Some(r));
+        }
+        let mut exact = values.iter().filter(|n| spelled(n));
+        if let (Some(n), None) = (exact.next(), exact.next()) {
+            return Ok(Some(n));
         }
         // Tier 2: a case-insensitive prefix of the label or its tail. A `Type.Member` query that
         // missed fails closed.
-        if chain.is_none() {
-            let pre: Vec<&Node> = self
-                .nodes
-                .iter()
-                .filter(sym)
-                .filter(|n| {
-                    let ns = to_lower(member_name(&n.label));
-                    ns.starts_with(&lq) || to_lower(member_tail(&ns)).starts_with(&lq)
-                })
-                .collect();
-            if let Some(r) = one_of(s, pre)? {
-                return Ok(Some(r));
-            }
+        let prefix = |pool: &[&'a Node]| {
+            let pre = pool.iter().copied().filter(sym).filter(|n| {
+                let ns = to_lower(member_name(&n.label));
+                ns.starts_with(&lq) || to_lower(member_tail(&ns)).starts_with(&lq)
+            });
+            one_of(s, pre.collect())
+        };
+        if chain.is_none()
+            && let Some(r) = prefix(&named)?
+        {
+            return Ok(Some(r));
+        }
+        if let Some(r) = whole(&values)? {
+            return Ok(Some(r));
+        }
+        if let Some(r) = member(&values)? {
+            return Ok(Some(r));
+        }
+        if chain.is_none()
+            && let Some(r) = prefix(&values)?
+        {
+            return Ok(Some(r));
         }
         // A substring never resolves: list what it hits.
         let mut subs = Vec::new();
@@ -630,6 +651,7 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
     let Some(n) = g.resolve(id)? else {
         return Err(no_node(id));
     };
+    let is_value = |id: &str| g.node(id).is_some_and(Node::is_value);
     let mut nbrs = Vec::new();
     for l in &g.links {
         let (other, dir) = if n.id == l.source {
@@ -656,7 +678,10 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             direction: dir.to_string(),
             location,
             file,
-            degree: g.adj().get(other).map_or(0, |s| s.len() as i64),
+            degree: g
+                .adj()
+                .get(other)
+                .map_or(0, |s| s.iter().filter(|id| !is_value(id)).count() as i64),
             confidence: conf_tag(l),
             edge_file: l.source_file.clone(),
             edge_location: l.source_location.clone(),
@@ -674,6 +699,8 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             a.direction < b.direction
         }
     });
+    // D-265: a Python value takes no line of the capped list from another neighbour.
+    nbrs.sort_by_key(|n| is_value(&n.id));
     Ok(Explanation {
         node: n.clone(),
         neighbors: nbrs,
@@ -704,6 +731,14 @@ fn member_tail(s: &str) -> &str {
 fn prefer_case(hits: Vec<&Node>, exact: impl Fn(&Node) -> bool) -> Vec<&Node> {
     if hits.len() > 1 && hits.iter().any(|n| exact(n)) {
         return hits.into_iter().filter(|n| exact(n)).collect();
+    }
+    hits
+}
+
+/// D-265: `hits` without the Python values, unless they are all there is.
+pub(crate) fn prefer_named(mut hits: Vec<&Node>) -> Vec<&Node> {
+    if hits.iter().any(|n| !n.is_value()) {
+        hits.retain(|n| !n.is_value());
     }
     hits
 }

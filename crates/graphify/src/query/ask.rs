@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use gostd::regexp::Regexp;
 use gostd::strings::{fields, to_lower};
 
-use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
+use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous, prefer_named};
 use crate::security::sanitize_label;
 
 /// Go `map[string]map[string]bool` adjacency: node id to its neighbour ids.
@@ -110,6 +110,7 @@ fn name_refusal(g: &Graph, question: &str) -> Option<AmbiguousError> {
                 || qualified_tail(&norm).is_some_and(|(_, tail)| tail == key)
         })
         .collect();
+    let hits = prefer_named(hits);
     (hits.len() > 1).then(|| ambiguous(question, &hits, hits.len()))
 }
 
@@ -552,7 +553,9 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
         let attrs = attributes_text(nd);
         let nid_lower = to_lower(&nd.id);
         let weight = if query.is_some() {
-            path_weight(nd, keep_tests, keep_docs)
+            // D-265: a Python value yields a tie to any other node.
+            let w = if nd.is_value() { 0.999 } else { 1.0 };
+            w * path_weight(nd, keep_tests, keep_docs)
         } else {
             1.0
         };
@@ -1106,7 +1109,7 @@ fn py_repr(s: &str) -> String {
 // D-009: Go joins the pairs in map order (ask.go:574); here they are in sorted key order, which
 // changes Go's answer only when a term spans two attributes.
 fn attributes_text(n: &Node) -> String {
-    if n.attributes.is_empty() {
+    if n.attributes.is_empty() || n.is_value() {
         return String::new();
     }
     let parts: Vec<&str> = n

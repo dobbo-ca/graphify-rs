@@ -12,6 +12,7 @@ pub use affected::{AffectedOptions, AffectedResult, affected, affected_seeds};
 pub use ask::{NO_SEED_MATCH, ask, ask_cli};
 pub use diff::{DiffEdge, DiffNode, DiffResult, diff};
 pub use merge::merge;
+pub(crate) use query::prefer_named;
 pub use query::{
     AmbiguousError, ERR_NO_DIRECTED_PATH, Error, Explanation, Graph, GraphAttrs, Link, Match,
     MaxHopsError, Neighbor, Node, PathEdge, PathResult, SameNodeError, explain, is_section_node,

@@ -6,6 +6,10 @@ use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarsh
 
 use super::code::{Confidence, File, LOC_DEFERRED, LOC_FLAGS, LOC_TYPE_ONLY, Loc, Relation};
 
+/// D-265: the attribute of a Python variable, field or Enum member (`var`, `field`, `member`). No
+/// name lookup lets one tie with another node.
+pub const PY_VALUE: &str = "py_value";
+
 /// Go `model.Node`. JSON keys: `id`, `label`, `file_type`, `source_file`,
 /// `source_location` (omitempty), `computed_name` (omitempty), `attributes` (omitempty).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,7 +20,8 @@ pub struct Node {
     pub source_file: String,
     pub source_location: String,
     pub computed_name: String,
-    /// A block's literal key/value pairs (Terraform only).
+    /// A Terraform block's literal key/value pairs, a C++ member's `definition_file` (D-260), or
+    /// [`PY_VALUE`].
     pub attributes: BTreeMap<String, String>,
 }
 
