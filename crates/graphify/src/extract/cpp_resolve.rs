@@ -81,7 +81,8 @@ pub(crate) struct CppTypes {
     nested: HashMap<String, Vec<String>>,
     /// #493: `(class id, method name)` to the method nodes of a nested class.
     nested_methods: HashMap<(String, String), Vec<String>>,
-    /// D-254: a typedef name to the `(file, tag)` of each typedef of it.
+    /// D-254: a typedef name to the `(file, tag)` of each typedef of it, the tag "" when it is
+    /// not a name for a tagged struct, union or enum.
     c_typedefs: HashMap<String, Vec<(String, String)>>,
 }
 
@@ -574,7 +575,8 @@ impl CppTypes {
     }
 
     /// D-254: the struct, union or enum the typedef `name` names in the plain C file `file`, ""
-    /// when that is not one node. Only a typedef the file includes counts. `bodies` gives the
+    /// when that is not one node. Only a typedef the file includes counts, and all of those must
+    /// name one tag (a header per platform may not). `bodies` gives the
     /// `(id, file)` of each definition of a tag: one the file includes is meant, else one
     /// whose own file includes the typedef (an opaque type).
     pub(crate) fn c_typedef(
@@ -584,16 +586,19 @@ impl CppTypes {
         bodies: impl Fn(&str) -> Vec<(String, String)>,
     ) -> String {
         let (mut seen, mut opaque) = (Vec::new(), Vec::new());
-        for (at, tag) in self.c_typedefs.get(name).into_iter().flatten() {
-            if !self.reaches(file, at) {
-                continue;
-            }
-            for (id, def) in bodies(tag) {
-                if self.reaches(file, &def) {
-                    seen.push(id);
-                } else if self.reaches(&def, at) {
-                    opaque.push(id);
-                }
+        let defs = self.c_typedefs.get(name).into_iter().flatten();
+        let defs: Vec<_> = defs.filter(|(at, _)| self.reaches(file, at)).collect();
+        let Some((_, tag)) = defs.first() else {
+            return String::new();
+        };
+        if tag.is_empty() || defs.iter().any(|(_, t)| t != tag) {
+            return String::new();
+        }
+        for (id, def) in bodies(tag) {
+            if self.reaches(file, &def) {
+                seen.push(id);
+            } else if defs.iter().any(|(at, _)| self.reaches(&def, at)) {
+                opaque.push(id);
             }
         }
         let mut hits = if seen.is_empty() { opaque } else { seen };

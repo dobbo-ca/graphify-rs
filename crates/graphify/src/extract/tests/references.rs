@@ -620,6 +620,58 @@ fn test_c_typedef_reference_binds_to_the_struct() {
     );
 }
 
+// D-254: every typedef of the name the file reaches must name the same tag. A platform header that
+// gives the name another type, one with no node here too, leaves a stub.
+#[test]
+fn test_c_typedef_reference_with_another_typedef_in_reach_is_a_stub() {
+    let (_, edges) = resolve_src(&[
+        (
+            "p.h",
+            "#ifdef _WIN32\n#include \"win.h\"\n#else\n#include \"unix.h\"\n#endif\n",
+        ),
+        (
+            "win.h",
+            "typedef struct ent_s { char *n; } ent_t;\ntypedef struct thr_s { int n; } thr_t;\ntypedef struct anon_s { int n; } anon_t;\ntypedef struct cb_s { int n; } cb_t;\ntypedef struct arr_s { int n; } arr_t;\ntypedef struct same_s same_t;\nstruct same_s { int n; };\ntypedef struct a__b { int n; } ab_t;\n",
+        ),
+        (
+            "unix.h",
+            "#include <dirent.h>\ntypedef struct dirent ent_t;\ntypedef pthread_t thr_t;\ntypedef struct { int z; } anon_t;\ntypedef void (*cb_t)(node_t *n);\ntypedef int arr_t[4];\ntypedef struct same_s same_t;\n",
+        ),
+        // The same in an `extern "C"` header, which is read as C++.
+        (
+            "ext.h",
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef struct ext_s { int n; } ext_t;\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        (
+            "ext2.h",
+            "#include \"ext.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef pthread_t ext_t;\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        // Node ids fold underscores: `a_b` is not the struct `a__b`.
+        ("tag.h", "typedef struct a_b t_t;\n"),
+        (
+            "u.c",
+            "#include \"p.h\"\n#include \"ext2.h\"\n#include \"tag.h\"\nint a(ent_t *x) { return 0; }\nint b(thr_t *x) { return 0; }\nint c(anon_t *x) { return 0; }\nint d(cb_t x) { return 0; }\nint e(arr_t x) { return 0; }\nint f(same_t *x) { return 0; }\nint g(ext_t *x) { return 0; }\nint h(t_t *x) { return 0; }\nint i(ab_t *x) { return 0; }\n",
+        ),
+        ("w.c", "#include \"win.h\"\nint j(ent_t *x) { return 0; }\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["u.c:a()", "references", ":ent_t"],
+            ["u.c:b()", "references", ":thr_t"],
+            ["u.c:c()", "references", ":anon_t"],
+            ["u.c:d()", "references", ":cb_t"],
+            ["u.c:e()", "references", ":arr_t"],
+            ["u.c:f()", "references", "win.h:same_s"],
+            ["u.c:g()", "references", ":ext_t"],
+            ["u.c:h()", "references", ":t_t"],
+            ["u.c:i()", "references", "win.h:a__b"],
+            ["w.c:j()", "references", "win.h:ent_s"],
+        ],
+        &[],
+    );
+}
+
 // D-187, upstream `_rewire_unique_stub_nodes`: a C or C++ reference binds only to the one type of
 // the corpus with its name; two types of that name leave a stub.
 #[test]

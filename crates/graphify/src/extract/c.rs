@@ -326,7 +326,7 @@ pub(super) fn register_kinds() {
 mod c_tests;
 
 /// D-254: `K\tname\ttag` for each name `typedef struct tag {..} name, *name;` gives a struct,
-/// union or enum with a tag.
+/// union or enum with a tag. The tag is empty for a typedef of anything else.
 pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let Some(spec) = n
         .child_by_field_name("type")
@@ -334,16 +334,10 @@ pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     else {
         return;
     };
-    if !matches!(
-        spec.kind(),
-        "struct_specifier" | "union_specifier" | "enum_specifier"
-    ) {
-        return;
-    }
-    let tag = field_text(spec, "name", src);
-    if tag.is_empty() {
-        return;
-    }
+    let tag = match spec.kind() {
+        "struct_specifier" | "union_specifier" | "enum_specifier" => field_text(spec, "name", src),
+        _ => String::new(),
+    };
     for i in 0..n.child_count() {
         if n.field_name_for_child(i) != Some("declarator") {
             continue;
@@ -352,10 +346,20 @@ pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
         while let Some(p) = d.filter(|d| d.kind() == "pointer_declarator") {
             d = p.child_by_field_name("declarator");
         }
-        if let Some(d) = d.filter(|d| d.kind() == "type_identifier") {
-            let name = node_text(d, src);
-            b.res.cpp_types.push(format!("K\t{name}\t{tag}"));
-        }
+        // `(*name)(P)` and `name[4]` are no name of the struct; the name comes first in them.
+        let tag = match d {
+            Some(d) if d.kind() == "type_identifier" => tag.as_str(),
+            _ => "",
+        };
+        let mut found = false;
+        walk(d, |c| {
+            if !found && c.kind() == "type_identifier" {
+                found = true;
+                let name = node_text(c, src);
+                b.res.cpp_types.push(format!("K\t{name}\t{tag}"));
+            }
+            !found
+        });
     }
 }
 
