@@ -323,6 +323,16 @@ impl Cpp {
     fn cpp_items(&mut self, n: Node<'_>, src: &[u8]) {
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
+            // D-254: `J\ttag` for `struct tag {` whose body the parse left in pieces.
+            if n.kind() == "ERROR"
+                && matches!(c.kind(), "struct" | "union" | "enum")
+                && let (Some(tag), Some(open)) = (n.child(i + 1), n.child(i + 2))
+                && tag.kind() == "type_identifier"
+                && open.kind() == "{"
+            {
+                let tag = node_text(tag, src);
+                self.b.res.cpp_types.push(format!("J\t{tag}"));
+            }
             match c.kind() {
                 "function_definition" => self.cpp_func(c, src),
                 "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {

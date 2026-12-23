@@ -16,7 +16,7 @@ use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower, trim_space};
 
 use super::builder::base_type_name;
-use super::cpp_resolve::{CppTypes, FnKind};
+use super::cpp_resolve::{CIncludes, CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
     resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
@@ -715,6 +715,7 @@ pub fn resolve_parts(
     // D-195: the stubs of Groovy references, which an `import` of the same name shares.
     let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
+    let mut c_includes: Option<CIncludes> = None;
     // Files of plain C: upstream makes no type node for them, so none is a reference target.
     let plain_c: HashSet<&str> = results
         .iter()
@@ -1063,7 +1064,7 @@ pub fn resolve_parts(
             }
             // D-254: no type or function upstream has, so the struct the typedef names.
             if tgt.is_empty() && !stub_only && plain_c.contains(t.file.as_str()) {
-                tgt = cpp.c_typedef(&t.file, &name, |tag| {
+                let bodies = |tag: &str| {
                     type_defs(ids(&global, tag), tag, &id_file)
                         .into_iter()
                         .filter(|id| is_type(id))
@@ -1071,7 +1072,12 @@ pub fn resolve_parts(
                         .filter(|(f, _)| plain_c.contains(f.as_str()) || cpp.has_body(f, tag))
                         .map(|(f, id)| (id, f))
                         .collect()
-                });
+                };
+                tgt = cpp.c_typedef(&t.file, &name, bodies, |from, to| cpp.reaches(from, to));
+                if tgt.is_empty() && cpp.is_c_typedef(&name) {
+                    let inc = c_includes.get_or_insert_with(|| CIncludes::new(results));
+                    tgt = cpp.c_typedef(&t.file, &name, bodies, |from, to| inc.reaches(from, to));
+                }
             }
             if tgt.is_empty() && !js && !stub_only && !c_fam {
                 let all = cands(ids(&global, &name), &name);
@@ -5663,6 +5669,12 @@ fn is_c_header(ext: &str) -> bool {
     )
 }
 
+/// A C or C++ source or header.
+pub(crate) fn is_c_family(file: &str) -> bool {
+    let ext = to_lower(path::ext(file));
+    is_c_source(&ext) || is_c_header(&ext)
+}
+
 /// Go `contains` (`resolve.go:1643`): whether `ids` holds `id`.
 pub(crate) fn contains(ids: &[String], id: &str) -> bool {
     ids.iter().any(|x| x == id)
@@ -5832,25 +5844,27 @@ pub(crate) fn workspace_target(im: &Imp, corpus: &Corpus) -> String {
     if t == im.file { String::new() } else { t }
 }
 
+/// The directories whose angle includes are the system's.
+pub(crate) const SYSTEM_DIRS: [&str; 7] = [
+    "sys/",
+    "linux/",
+    "asm/",
+    "asm-generic/",
+    "net/",
+    "netinet/",
+    "arpa/",
+];
+
 /// D-238, upstream `_resolve_c_include_edges`: for a quoted or `<dir/x.h>` include of a C/C++
 /// file, the header whose path ends in the spec, exact case before any case; of several, the one
 /// sharing the most leading directories with the includer, and "" on a tie. A spec with a `/`
 /// that is a header's whole path names that one. An angle include under a system directory
 /// names none.
 fn resolve_c_header(im: &Imp, corpus: &Corpus) -> String {
-    const SYSTEM: [&str; 7] = [
-        "sys/",
-        "linux/",
-        "asm/",
-        "asm-generic/",
-        "net/",
-        "netinet/",
-        "arpa/",
-    ];
     let ext = to_lower(path::ext(&im.file));
     if !(is_c_source(&ext) || is_c_header(&ext))
         || !(im.rel || im.spec.contains('/'))
-        || (!im.rel && SYSTEM.iter().any(|d| im.spec.starts_with(d)))
+        || (!im.rel && SYSTEM_DIRS.iter().any(|d| im.spec.starts_with(d)))
     {
         return String::new();
     }

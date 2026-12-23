@@ -13,8 +13,12 @@
 //! - the call goes through a smart pointer with `.` (`p.reset()` is the pointer's own).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
+use gostd::path;
 
 use super::extract::Result;
+use super::resolve::{SYSTEM_DIRS, is_c_family};
 use crate::model::{Edge, Loc, Node, Relation};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
@@ -84,6 +88,117 @@ pub(crate) struct CppTypes {
     /// D-254: a typedef name to the `(file, tag)` of each typedef of it, the tag "" when it is
     /// not a name for a tagged struct, union or enum.
     c_typedefs: HashMap<String, Vec<(String, String)>>,
+    /// D-254: `(file, tag)` of each body only an ERROR of the parse shows.
+    broken_bodies: HashSet<(String, String)>,
+}
+
+/// D-254: what the C and C++ files include when an angle include and a path from the root count
+/// too. Built only for a typedef `CppTypes::closure` does not settle.
+pub(crate) struct CIncludes<'a> {
+    /// A file to the files its includes may name, and whether the include can name no other.
+    direct: HashMap<&'a str, Vec<(&'a str, bool)>>,
+    memo: HashMap<String, Reach<'a>>,
+    /// The entries of `memo`.
+    held: usize,
+}
+
+/// The files a file may reach, and whether it does so through sure includes alone.
+type Reach<'a> = Rc<HashMap<&'a str, bool>>;
+
+/// Headers of ISO C, POSIX, the usual C libraries and the Windows SDK: `<x.h>` is theirs, not a
+/// corpus file of that name.
+const LIBC_HEADERS: &str = " aio.h alloca.h assert.h byteswap.h complex.h conio.h cpio.h ctype.h \
+    devctl.h direct.h dirent.h dlfcn.h elf.h endian.h err.h errno.h error.h execinfo.h fcntl.h \
+    features.h fenv.h float.h fmtmsg.h fnmatch.h fts.h ftw.h getopt.h glob.h grp.h iconv.h \
+    ifaddrs.h intrin.h inttypes.h io.h iso646.h langinfo.h libgen.h libintl.h limits.h link.h \
+    locale.h malloc.h math.h memory.h monetary.h mqueue.h ndbm.h netdb.h nl_types.h paths.h \
+    poll.h process.h pthread.h pwd.h regex.h resolv.h sched.h search.h semaphore.h setjmp.h \
+    share.h signal.h spawn.h stdalign.h stdarg.h stdatomic.h stdbit.h stdbool.h stdckdint.h \
+    stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h strings.h stropts.h syscall.h \
+    sysexits.h syslog.h tar.h termio.h termios.h tgmath.h threads.h time.h trace.h uchar.h \
+    ucontext.h ulimit.h unistd.h utime.h utmp.h utmpx.h values.h varargs.h wchar.h wctype.h \
+    windows.h winsock.h winsock2.h wordexp.h ws2tcpip.h ";
+
+impl<'a> CIncludes<'a> {
+    pub(crate) fn new(results: &'a [Result]) -> CIncludes<'a> {
+        let base = |f: &'a str| f.rsplit('/').next().unwrap_or(f);
+        let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
+        for r in results {
+            named.entry(base(&r.file)).or_default().push(&r.file);
+        }
+        let mut direct: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+        for r in results.iter().filter(|r| is_c_family(&r.file)) {
+            let dir = path::dir(&r.file);
+            for i in &r.imps {
+                let of_name = named.get(base(&i.spec)).map_or(&[][..], Vec::as_slice);
+                let out = direct.entry(&r.file).or_default();
+                if i.rel {
+                    let beside = path::join(&[&dir, &i.spec]);
+                    if let Some(f) = of_name.iter().find(|f| **f == beside) {
+                        out.push((f, true));
+                        continue;
+                    }
+                }
+                let spec = if i.rel {
+                    i.spec.trim_start_matches("../")
+                } else {
+                    &i.spec
+                };
+                // A path that climbs is no path from the root.
+                let hits = of_name.iter().filter(|f| {
+                    f.strip_suffix(spec)
+                        .is_some_and(|d| d.ends_with('/') || (d.is_empty() && spec == i.spec))
+                });
+                let hits: Vec<&str> = hits.copied().collect();
+                let sure = hits.len() == 1
+                    && (i.rel
+                        || !(SYSTEM_DIRS.iter().any(|d| spec.starts_with(d))
+                            || LIBC_HEADERS.split(' ').any(|h| h == spec)));
+                out.extend(hits.into_iter().map(|f| (f, sure)));
+            }
+        }
+        CIncludes {
+            direct,
+            memo: HashMap::new(),
+            held: 0,
+        }
+    }
+
+    fn from(&mut self, file: &str) -> Reach<'a> {
+        if let Some(r) = self.memo.get(file) {
+            return r.clone();
+        }
+        let mut out: HashMap<&'a str, bool> = HashMap::new();
+        for sure in [true, false] {
+            let mut todo: Vec<&str> = vec![file];
+            todo.extend(out.keys());
+            while let Some(f) = todo.pop() {
+                for &(to, s) in self.direct.get(f).into_iter().flatten() {
+                    if (s || !sure) && !out.contains_key(to) {
+                        out.insert(to, sure);
+                        todo.push(to);
+                    }
+                }
+            }
+        }
+        // ponytail: the memo is dropped whole when full; an LRU if a huge tree gets slow.
+        if self.held > 4_000_000 {
+            self.memo.clear();
+            self.held = 0;
+        }
+        self.held += out.len();
+        let out = Rc::new(out);
+        self.memo.insert(file.to_string(), out.clone());
+        out
+    }
+
+    /// Whether `from` may reach `to`, and if so whether it surely does.
+    pub(crate) fn reaches(&mut self, from: &str, to: &str) -> Option<bool> {
+        if from == to {
+            return Some(true);
+        }
+        self.from(from).get(to).copied()
+    }
 }
 
 /// `(file, id, class path, name, sig)` of a method declaration (a `Y` fact), or of a class (see
@@ -267,6 +382,9 @@ impl CppTypes {
                         .entry(name.to_string())
                         .or_default()
                         .push((file.to_string(), tag.to_string()));
+                }
+                ["J", tag] => {
+                    x.broken_bodies.insert((file.to_string(), tag.to_string()));
                 }
                 ["B", class, base] => {
                     x.bases
@@ -663,10 +781,15 @@ impl CppTypes {
     }
 
     /// Whether `from` is `to` or includes it, however far.
-    fn reaches(&self, from: &str, to: &str) -> bool {
-        self.closure
-            .get(from)
-            .is_some_and(|f| f.iter().any(|g| g == to))
+    pub(crate) fn reaches(&self, from: &str, to: &str) -> Option<bool> {
+        let all = self.closure.get(from)?;
+        all.iter().any(|g| g == to).then_some(true)
+    }
+
+    /// Whether `name` is a typedef of a tagged struct, union or enum anywhere.
+    pub(crate) fn is_c_typedef(&self, name: &str) -> bool {
+        let defs = self.c_typedefs.get(name);
+        defs.is_some_and(|d| d.iter().any(|(_, tag)| !tag.is_empty()))
     }
 
     /// Whether the C++ file `file` (an `extern "C"` header too) has a body for the type `name`.
@@ -674,41 +797,47 @@ impl CppTypes {
         self.classes.get(name).is_some_and(|at| {
             at.iter()
                 .any(|a| a.rsplit_once(':').is_some_and(|(f, _)| f == file))
-        })
+        }) || self
+            .broken_bodies
+            .contains(&(file.to_string(), name.to_string()))
     }
 
     /// D-254: the struct, union or enum the typedef `name` names in the plain C file `file`, ""
     /// when that is not one node. Only a typedef the file includes counts, and all of those must
     /// name one tag (a header per platform may not). `bodies` gives the
     /// `(id, file)` of each definition of a tag: one the file includes is meant, else one
-    /// whose own file includes the typedef (an opaque type).
+    /// whose own file includes the typedef (an opaque type). `reaches` gives whether a file may
+    /// include another and is sure to: what it may include can only speak against the answer.
     pub(crate) fn c_typedef(
         &self,
         file: &str,
         name: &str,
         bodies: impl Fn(&str) -> Vec<(String, String)>,
+        mut reaches: impl FnMut(&str, &str) -> Option<bool>,
     ) -> String {
         let (mut seen, mut opaque) = (Vec::new(), Vec::new());
         let defs = self.c_typedefs.get(name).into_iter().flatten();
-        let defs: Vec<_> = defs.filter(|(at, _)| self.reaches(file, at)).collect();
-        let Some((_, tag)) = defs.first() else {
+        let defs: Vec<_> = defs
+            .filter_map(|(at, tag)| Some((at, tag, reaches(file, at)?)))
+            .collect();
+        let Some((_, tag, _)) = defs.first() else {
             return String::new();
         };
-        if tag.is_empty() || defs.iter().any(|(_, t)| t != tag) {
+        if tag.is_empty() || defs.iter().any(|(_, t, _)| t != tag) || !defs.iter().any(|d| d.2) {
             return String::new();
         }
         for (id, def) in bodies(tag) {
-            if self.reaches(file, &def) {
-                seen.push(id);
-            } else if defs.iter().any(|(at, _)| self.reaches(&def, at)) {
-                opaque.push(id);
+            if let Some(sure) = reaches(file, &def) {
+                seen.push((id, sure));
+            } else if let Some(sure) = defs.iter().filter_map(|(at, ..)| reaches(&def, at)).max() {
+                opaque.push((id, sure));
             }
         }
         let mut hits = if seen.is_empty() { opaque } else { seen };
         hits.sort();
         hits.dedup();
         match &mut hits[..] {
-            [one] => std::mem::take(one),
+            [(one, true)] => std::mem::take(one),
             _ => String::new(),
         }
     }
