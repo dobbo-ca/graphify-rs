@@ -2926,12 +2926,13 @@ impl<'a> Binder<'a, '_> {
             } else {
                 java_argc(r, "k")
             };
-            let typed_recv: HashMap<usize, &str> = r
+            let typed_recv: HashMap<usize, (&str, bool)> = r
                 .go_typed
                 .iter()
                 .filter_map(|t| {
                     let (i, q) = t.split_once(' ')?;
-                    Some((i.parse().ok()?, q))
+                    let sure = q.strip_suffix(crate::extract::golang::GO_UNSURE);
+                    Some((i.parse().ok()?, (sure.unwrap_or(q), sure.is_none())))
                 })
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
@@ -3100,7 +3101,7 @@ impl<'a> Binder<'a, '_> {
                     .map(|(id, _)| id.as_str());
                 let sym_bound = |id: &str| ws_call == Some(id) || sym_imp(id);
                 // The package qualifier of a receiver the Go walk typed.
-                let go_typed = typed_recv.get(&i).copied();
+                let go_typed = typed_recv.get(&i).map(|t| t.0);
                 let (sup, mut is_self) = match self_recv(&c.recv) {
                     Some(s) => (s, true),
                     None => (false, false),
@@ -3866,6 +3867,31 @@ impl<'a> Binder<'a, '_> {
                         }
                     } else if tgt.is_empty() {
                         tgt = disambiguate(&all, &r.file, id_file, &imported);
+                        // D-253: a tie on a typed Go receiver goes to the method that exactly the
+                        // named type declares, in exactly its package (`Doc`, not `doc`).
+                        if tgt.is_empty()
+                            && all.len() > 1
+                            && let Some(&(p, true)) = typed_recv.get(&i)
+                        {
+                            let pkg_of = |f: &str| self.go_pkg_of.get(f);
+                            let dir = path::dir(&r.file);
+                            tgt = unique(&all, |id| {
+                                let f = text(id_file, id);
+                                let at_type = if p.is_empty() {
+                                    path::dir(f) == dir
+                                        && pkg_of(f).is_some()
+                                        && pkg_of(f) == pkg_of(&r.file)
+                                } else {
+                                    // no import reaches a `package main` file beside the package
+                                    contains(ids(self.go_pkgs, p), f)
+                                        && pkg_of(f).is_some_and(|k| k != "main")
+                                };
+                                at_type
+                                    && text(owner, id)
+                                        .rsplit_once('\0')
+                                        .is_some_and(|(_, t)| t == c.recv)
+                            });
+                        }
                         if all.is_empty()
                             && !c.recv.is_empty()
                             && !local_recv

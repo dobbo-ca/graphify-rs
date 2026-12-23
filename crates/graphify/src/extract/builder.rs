@@ -43,6 +43,8 @@ pub(crate) struct Builder {
     strs: HashMap<String, u32>,
     /// Go: the import path of each package name a file imports (`http` -> `net/http`).
     pub(crate) go_imps: HashMap<String, String>,
+    /// The generic functions of a Go file: the type one returns may be its type parameter.
+    pub(crate) go_generic: HashSet<String>,
     /// The spelling that first took each plain id (D-040); a different spelling is salted.
     claims: RefCell<HashMap<String, String>>,
     /// Every id [`Builder::claim`] gave out -> its spelling (the key of its children).
@@ -69,6 +71,7 @@ impl Builder {
             js_ns_defs: Vec::new(),
             strs: HashMap::new(),
             go_imps: HashMap::new(),
+            go_generic: HashSet::new(),
             claims: RefCell::default(),
             raws: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
