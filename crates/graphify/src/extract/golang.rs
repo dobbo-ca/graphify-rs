@@ -65,12 +65,16 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 *c = b' ';
             }
         }
+        let early = parse_root(src, arborist_grammars::golang::language(), |root| {
+            let children = (0..root.child_count()).filter_map(|i| root.child(i));
+            children.map(|n| (n.start_byte(), n.kind())).collect()
+        })?;
         let tparams = lists.into_iter().map(|(at, _, names)| (at, names));
-        if let Some(res) = go_file(rel, src, &blanked, &tparams.collect()) {
+        if let Some(res) = go_file(rel, src, &blanked, &tparams.collect(), &early) {
             return Some(res);
         }
     }
-    go_file(rel, src, src, &HashMap::new())
+    go_file(rel, src, src, &HashMap::new(), &HashSet::new())
 }
 
 /// The end of the comment or literal that starts at the byte i, else i + 1.
@@ -184,13 +188,15 @@ fn go_method_type_params(src: &[u8]) -> Vec<(u32, Range<usize>, HashSet<String>)
 }
 
 /// The facts of the file src, from the tree of `text`: src with the type parameter lists of its
-/// methods blanked. `tparams` has the names in each, by the byte the method starts at. `None`
-/// also when the blanked text has a syntax error: recovery could then lose what src gives.
+/// methods blanked. `tparams` has the names in each, by the byte the method starts at, and
+/// `early` the start and kind of each declaration read with nothing blanked. `None` also when the
+/// blanked text has a syntax error: recovery could then lose what src gives.
 fn go_file(
     rel: &str,
     src: &[u8],
     text: &[u8],
     tparams: &HashMap<u32, HashSet<String>>,
+    early: &HashSet<(u32, &str)>,
 ) -> Option<Result> {
     parse_root(text, arborist_grammars::golang::language(), |root| {
         let generic =
@@ -204,83 +210,99 @@ fn go_file(
         let mut b = Builder::new(rel);
         b.go_method_tparams.clone_from(tparams);
 
-        // Single named return type of each function in this file.
         let mut rets: HashMap<String, String> = HashMap::new();
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i)
-                && n.kind() == "function_declaration"
-            {
-                let name = field_text(n, "name", src);
-                if n.child_by_field_name("type_parameters").is_some() {
-                    b.go_generic.insert(name.clone());
-                    rets.insert(format!("{name}{GO_GENERIC_FN}"), String::new());
-                }
-                rets.insert(name, go_type_qual(n.child_by_field_name("result"), src));
-            }
-        }
-
-        // The types this file declares: an iota block of one has its enum members.
         let mut local_types: HashSet<String> = HashSet::new();
-        for i in 0..root.child_count() {
-            if let Some(d) = root.child(i)
-                && d.kind() == "type_declaration"
-            {
-                walk(Some(d), |c| {
-                    if c.kind() == "type_spec" {
-                        local_types.insert(field_text(c, "name", src));
-                        return false;
-                    }
-                    true
-                });
-            }
-        }
-
         // Go `b.goPkgs`: per-file state, kept here rather than on `Builder`.
         let pkgs = go_pkg_paths(root, src);
-        for i in 0..root.child_count() {
-            let Some(n) = root.child(i) else { continue };
-            match n.kind() {
-                "function_declaration" => b.go_func(n, src, &rets, &pkgs),
-                "method_declaration" if generic(n) => {}
-                "method_declaration" => b.go_method(n, src, &rets, &pkgs),
-                "type_declaration" => b.go_types(n, src, &pkgs),
-                "import_declaration" => b.go_imports(n, src),
-                "package_clause" => {
-                    b.res.go_pkg = (0..n.named_child_count())
-                        .filter_map(|k| n.named_child(k))
-                        .find(|c| c.kind() == "package_identifier")
-                        .map(|c| node_text(c, src).into_owned())
-                        .unwrap_or_default();
+        // D-263: first what the file has with nothing blanked, then what comes back, which so takes
+        // no id and no type of a local from it.
+        for late in [false, true] {
+            if late {
+                if tparams.is_empty() {
+                    break;
                 }
-                _ => {}
+                b.go_late = true;
+                b.res.go_early = b.res.go_lens();
             }
-        }
-        // Value nodes come after every function, method and type of the file, so that they
-        // step aside for a node that owns their id.
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i)
-                && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
-            {
-                b.go_values(n, src, &pkgs, &rets, &local_types);
+            let child = |i| {
+                (root.child(i)).filter(|n| {
+                    late != (tparams.is_empty() || early.contains(&(n.start_byte(), n.kind())))
+                })
+            };
+            // Single named return type of each function in this file.
+            for i in 0..root.child_count() {
+                if let Some(n) = child(i)
+                    && n.kind() == "function_declaration"
+                {
+                    let name = field_text(n, "name", src);
+                    if n.child_by_field_name("type_parameters").is_some() {
+                        b.go_generic.insert(name.clone());
+                        rets.insert(format!("{name}{GO_GENERIC_FN}"), String::new());
+                    }
+                    rets.insert(name, go_type_qual(n.child_by_field_name("result"), src));
+                }
             }
-        }
-        // D-136: the initialiser of a package-level var runs at package init, with no
-        // enclosing function: its calls and types are the file's.
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i)
-                && n.kind() == "var_declaration"
-            {
-                b.go_var_init(n, src, &rets, &pkgs);
+
+            // The types this file declares: an iota block of one has its enum members.
+            for i in 0..root.child_count() {
+                if let Some(d) = child(i)
+                    && d.kind() == "type_declaration"
+                {
+                    walk(Some(d), |c| {
+                        if c.kind() == "type_spec" {
+                            local_types.insert(field_text(c, "name", src));
+                            return false;
+                        }
+                        true
+                    });
+                }
             }
-        }
-        // Member nodes come after every function, method and type of the file, so that
-        // they step aside for a node that owns their id.
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i)
-                && n.kind() == "type_declaration"
-            {
-                b.go_struct_members(n, src);
-                b.go_iface_members(n, src, &pkgs);
+
+            for i in 0..root.child_count() {
+                let Some(n) = child(i) else { continue };
+                match n.kind() {
+                    "function_declaration" => b.go_func(n, src, &rets, &pkgs),
+                    "method_declaration" if generic(n) => {}
+                    "method_declaration" => b.go_method(n, src, &rets, &pkgs),
+                    "type_declaration" => b.go_types(n, src, &pkgs),
+                    "import_declaration" => b.go_imports(n, src),
+                    "package_clause" => {
+                        b.res.go_pkg = (0..n.named_child_count())
+                            .filter_map(|k| n.named_child(k))
+                            .find(|c| c.kind() == "package_identifier")
+                            .map(|c| node_text(c, src).into_owned())
+                            .unwrap_or_default();
+                    }
+                    _ => {}
+                }
+            }
+            // Value nodes come after every function, method and type of the file, so that they
+            // step aside for a node that owns their id.
+            for i in 0..root.child_count() {
+                if let Some(n) = child(i)
+                    && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
+                {
+                    b.go_values(n, src, &pkgs, &rets, &local_types);
+                }
+            }
+            // D-136: the initialiser of a package-level var runs at package init, with no
+            // enclosing function: its calls and types are the file's.
+            for i in 0..root.child_count() {
+                if let Some(n) = child(i)
+                    && n.kind() == "var_declaration"
+                {
+                    b.go_var_init(n, src, &rets, &pkgs);
+                }
+            }
+            // Member nodes come after every function, method and type of the file, so that
+            // they step aside for a node that owns their id.
+            for i in 0..root.child_count() {
+                if let Some(n) = child(i)
+                    && n.kind() == "type_declaration"
+                {
+                    b.go_struct_members(n, src);
+                    b.go_iface_members(n, src, &pkgs);
+                }
             }
         }
         // D-263: last, so that none takes the id of a node the file has without them.
@@ -1097,6 +1119,9 @@ impl Builder {
             true
         });
         for c in sites {
+            if !c.member && no_types.contains(&c.callee) {
+                continue; // D-263: a conversion to a type parameter
+            }
             if !c.member {
                 self.call(caller_id, &c.callee, c.loc);
                 continue;

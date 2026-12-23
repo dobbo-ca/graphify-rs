@@ -47,6 +47,8 @@ pub(crate) struct Builder {
     pub(crate) go_generic: HashSet<String>,
     /// D-263: the type parameters of each Go method that has its own, by its start byte.
     pub(crate) go_method_tparams: HashMap<u32, HashSet<String>>,
+    /// D-263: the walk is at the declarations that come back with the type parameters blanked.
+    pub(crate) go_late: bool,
     /// The spelling that first took each plain id (D-040); a different spelling is salted.
     claims: RefCell<HashMap<String, String>>,
     /// Every id [`Builder::claim`] gave out -> its spelling (the key of its children).
@@ -75,6 +77,7 @@ impl Builder {
             go_imps: HashMap::new(),
             go_generic: HashSet::new(),
             go_method_tparams: HashMap::new(),
+            go_late: false,
             claims: RefCell::default(),
             raws: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
@@ -172,7 +175,10 @@ impl Builder {
             Entry::Occupied(o) if o.get() == raw => plain.clone(),
             Entry::Occupied(_) => salt_id(&plain, raw),
         };
-        super::idsalt::note(&plain, raw, &id);
+        // D-263: a declaration that comes back takes no id from one read without it.
+        if !self.go_late {
+            super::idsalt::note(&plain, raw, &id);
+        }
         self.raws.borrow_mut().insert(id.clone(), raw.to_string());
         id
     }

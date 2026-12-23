@@ -181,3 +181,83 @@ fn a_file_with_another_syntax_error_is_read_as_before() {
     let got = edges(&[("p/p.go", src)]);
     assert!(!got.iter().any(|e| e.contains("B.M()")), "{got:#?}");
 }
+
+/// The edges by node, without the stub nodes; `Map` below is what hides the rest of a file.
+fn placed(srcs: &[(&str, &str)]) -> Vec<String> {
+    let edges = resolve_src(srcs).1.into_iter();
+    edges.map(|e| e.join(" ")).collect()
+}
+
+#[test]
+fn what_comes_back_ties_with_nothing() {
+    // `Seq.All()` is read only beside `Map`; `All()` keeps its calls, and an exact receiver binds.
+    let got = placed(&[
+        ("go.mod", "example.com/m"),
+        (
+            "xs/find.go",
+            "package xs\nfunc All(n int) bool { return n > 0 }\n",
+        ),
+        (
+            "xs/of.go",
+            "package xs\ntype Seq[T any] struct{ v T }\nfunc (s Seq[T]) Map[U any](f func(T) U) U { return f(s.v) }\nfunc (s Seq[T]) All(n int) bool { return All(n) }\n",
+        ),
+        (
+            "q/q.go",
+            "package q\nimport \"example.com/m/xs\"\nfunc Use() bool { return xs.All(1) }\nfunc Typed(s xs.Seq[int]) bool { return s.All(1) }\n",
+        ),
+    ]);
+    for want in [
+        "q/q.go:Use() calls xs/find.go:All()",
+        "xs/of.go:Seq.All() calls xs/find.go:All()",
+        "xs/of.go:Seq method xs/of.go:Seq.All()",
+    ] {
+        assert!(has(&got, want), "{want}: {got:#?}");
+    }
+}
+
+#[test]
+fn a_type_that_comes_back_ties_with_nothing() {
+    let gen_ = "package b
+type B struct{}
+type L[E any] []E
+func (L[E1]) Zip[E2, R any](l L[E2], f func(E1, E2) R) L[R] { panic(42) }
+type Pair struct{}
+func (b B) Two() Pair { return Pair{} }
+";
+    let got = placed(&[
+        (
+            "a/a.go",
+            "package a\ntype Pair struct{}\nfunc F(p Pair) {}\n",
+        ),
+        ("b/b.go", gen_),
+    ]);
+    assert!(has(&got, "a/a.go:F() references a/a.go:Pair"), "{got:#?}");
+    assert!(has(&got, "b/b.go:b.go contains b/b.go:Pair"), "{got:#?}");
+    // No stub is left of the tie.
+    assert!(!has(&got, "a/a.go:F() references :Pair"), "{got:#?}");
+}
+
+#[test]
+fn a_node_that_comes_back_takes_no_id() {
+    let ids = |s: &str| {
+        let r = extract_bytes("p/p.go", s.as_bytes());
+        let ids = r.nodes.into_iter().map(|n| (n.label, n.id));
+        ids.collect::<std::collections::HashMap<_, _>>()
+    };
+    let head = "package p\ntype S struct{}\nfunc (s S) take() {}\n";
+    let zip = "func (S) Zip[E2, R any](l E2, f func(S, E2) R) R { panic(42) }\n";
+    let with = format!("{head}{zip}func (s S) Take() {{}}\n");
+    let (a, b) = (ids(head), ids(&with));
+    assert_eq!(a["S.take()"], b["S.take()"]);
+    assert!(b.contains_key("S.Take()"), "{b:#?}");
+}
+
+#[test]
+fn a_conversion_to_the_type_parameter_is_no_call() {
+    let got = edges(&[(
+        "p/p.go",
+        "package p\ntype R struct{}\nfunc Int() int { return 1 }\nfunc (r *R) N[Int ~int | ~int64](n Int) Int { return Int(3) }\n",
+    )]);
+    assert!(has(&got, "R method R.N()"), "{got:#?}");
+    assert!(!has(&got, "R.N() calls Int()"), "{got:#?}");
+}

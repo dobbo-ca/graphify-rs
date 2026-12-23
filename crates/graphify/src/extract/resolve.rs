@@ -196,17 +196,92 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    let all = resolve_all(results, files, workers);
+    if results.iter().all(|r| r.go_early.is_empty()) {
+        return all;
+    }
+    // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
+    // that is ever too slow.
+    let early: Vec<Result> = results.iter().map(Result::go_without_late).collect();
+    keep_early(resolve_all(&early, files, workers), all)
+}
+
+/// D-263: `all` with every edge of `early`, the corpus without the declarations that come back
+/// when the type parameters of Go methods are blanked: one of those makes a name a tie, and is
+/// never a better target than the one the name had. An edge of `early` goes only with a node
+/// that is not in `all`, or when a type that came back takes the place of its stub.
+fn keep_early(
+    early: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
+    all: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    type Link = (String, String, Relation, Loc);
+    fn link(e: &Edge) -> Link {
+        let at = e.source_location;
+        (e.source.clone(), e.target.clone(), e.relation, at)
+    }
+    let (early_nodes, mut edges) = early;
+    let (mut nodes, mut new) = all;
+    let node: HashMap<&str, &Node> = (nodes.iter().flatten())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    // The site of an edge: what a source names in a line, whatever the name binds to.
+    let site = |e: &Edge| {
+        let label = node.get(e.target.as_str()).map_or("", |n| &n.label);
+        let name = label.strip_suffix("()").unwrap_or(label);
+        let name = name.rsplit('.').next().unwrap_or(name).to_string();
+        (e.source.clone(), name, e.relation, e.source_location)
+    };
+    let in_all: HashSet<Link> = new.iter().flatten().map(link).collect();
+    let mut lost: HashSet<Link> = HashSet::new();
+    for part in &mut edges {
+        part.retain(|e| {
+            let same = in_all.contains(&link(e));
+            let back = !same
+                && node.contains_key(e.source.as_str())
+                && (node.get(e.target.as_str())).is_some_and(|n| !n.source_file.is_empty());
+            if back {
+                lost.insert(site(e));
+            }
+            same || back
+        });
+    }
+    let had: HashSet<Link> = edges.iter().flatten().map(link).collect();
+    for part in &mut new {
+        part.retain(|e| !had.contains(&link(e)) && !lost.contains(&site(e)));
+    }
+    edges.extend(new);
+    // The stubs only a tie made.
+    let old: HashSet<&str> = (early_nodes.iter().flatten())
+        .map(|n| n.id.as_str())
+        .collect();
+    let used: HashSet<&str> = (edges.iter().flatten())
+        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+        .collect();
+    for part in &mut nodes {
+        part.retain(|n| {
+            !n.source_file.is_empty() || old.contains(n.id.as_str()) || used.contains(n.id.as_str())
+        });
+    }
+    (nodes, edges)
+}
+
+/// [`resolve_parts`] with every fact of `results`.
+fn resolve_all(
+    results: &[Result],
+    files: &[String],
+    workers: usize,
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
     if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     if let Some(fixed) = super::idsalt::merge_cs_partials(results) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(results);
     let jlater = java_later(&jovl);
     if let Some(fixed) = java_without_later(results, &jlater) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     let mut corpus: Corpus = files.iter().cloned().collect();
     for line in results.iter().flat_map(|r| &r.js_workspaces) {

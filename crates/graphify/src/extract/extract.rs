@@ -421,6 +421,10 @@ pub struct Result {
     /// D-263: the index of each Go call on `self` whose receiver may be another variable than
     /// the method's own.
     pub go_shadowed: Vec<String>,
+    /// D-263: how many `nodes`, `edges`, `defs`, `calls`, `type_refs`, `imps`, `go_fields`,
+    /// `go_vars` and `go_ifaces` the file has without what comes back when the type parameters of
+    /// its methods are blanked; those follow. Empty when nothing was blanked.
+    pub go_early: Vec<String>,
     /// #491: a TS/JS class's typed field, as `Class\tk\tfield\tType` (`k`: `i` instance, `s`
     /// static), for `this.field` calls in a class that inherits it.
     pub ts_fields: Vec<String>,
@@ -485,6 +489,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     go_vars => "GoVars" omitempty,
     go_generics => "GoGenerics" omitempty,
     go_shadowed => "GoShadowed" omitempty,
+    go_early => "GoEarly" omitempty,
     ts_fields => "TsFields" omitempty,
     cs_nested => "CsNested" omitempty,
     go_ifaces => "GoIfaces" omitempty,
@@ -499,6 +504,43 @@ gostd::json_fields!(decode Result, "extract.Result", {
 });
 
 impl Result {
+    /// D-263: the lengths that [`Result::go_early`] keeps.
+    pub(crate) fn go_lens(&self) -> Vec<String> {
+        let lens = [
+            self.nodes.len(),
+            self.edges.len(),
+            self.defs.len(),
+            self.calls.len(),
+            self.type_refs.len(),
+            self.imps.len(),
+            self.go_fields.len(),
+            self.go_vars.len(),
+            self.go_ifaces.len(),
+        ];
+        lens.iter().map(usize::to_string).collect()
+    }
+
+    /// D-263: the file without what comes back when the type parameters of its methods are
+    /// blanked.
+    pub(crate) fn go_without_late(&self) -> Result {
+        let mut r = self.clone();
+        let lens = std::mem::take(&mut r.go_early);
+        let lens: Vec<usize> = lens.iter().filter_map(|n| n.parse().ok()).collect();
+        if let [nodes, edges, defs, calls, refs, imps, fields, vars, ifaces] = lens[..] {
+            r.nodes.truncate(nodes);
+            r.edges.truncate(edges);
+            r.defs.truncate(defs);
+            r.calls.truncate(calls);
+            r.type_refs.truncate(refs);
+            r.imps.truncate(imps);
+            r.go_fields.truncate(fields);
+            r.go_vars.truncate(vars);
+            r.go_ifaces.truncate(ifaces);
+            r.go_generics.clear();
+        }
+        r
+    }
+
     /// Go `Result.call` (`extract.go:58`): the texts of `c`.
     pub(crate) fn call(&self, c: &Call) -> CallText {
         let t = &self.call_text;

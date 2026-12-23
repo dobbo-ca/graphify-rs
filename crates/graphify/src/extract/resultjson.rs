@@ -188,6 +188,7 @@ impl Result {
             (r#","GoVars":"#, &self.go_vars),
             (r#","GoGenerics":"#, &self.go_generics),
             (r#","GoShadowed":"#, &self.go_shadowed),
+            (r#","GoEarly":"#, &self.go_early),
             (r#","TsFields":"#, &self.ts_fields),
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),
