@@ -1,7 +1,7 @@
-//! Port of `nulllabel.go`. Owner: the gostd stream (graphify-rs-ihc.31).
+//! Port of `nulllabel.go`. Bead graphify-rs-ihc.31.
 //!
 //! Helpers only. The functions `resolve.rs` calls are shared API: their signatures are
-//! stubbed by the extractors-and-CLI stream with the resolve tests PR (graphify-rs-ihc.18).
+//! stubbed with the resolve tests (graphify-rs-ihc.18).
 //!
 //! Go's `segVal` and `labelInputs` are `SegVal` and `LabelInputs` in `extract.rs` (they ride in
 //! `Result`); their fields are the Go fields, in snake case.

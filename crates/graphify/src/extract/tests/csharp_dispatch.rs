@@ -1,7 +1,7 @@
-//! graphify-go `internal/extract/csharp_dispatch_test.go` (handoff branch
-//! `handoff-csharp-resolve-tests-6f1d`). These test `resolveCSharpDispatch` (`dispatch.go`),
+//! graphify-go `internal/extract/csharp_dispatch_test.go`.
+//! These test `resolveCSharpDispatch` (`dispatch.go`),
 //! which `Resolve` calls (`resolve.go:1044`), with hand-made `Result`s: they belong to the
-//! resolve stream (graphify-rs-ihc.18) and are attached from `tests/mod.rs`. They parse C# (and,
+//! resolve tests (graphify-rs-ihc.18) and are attached from `tests/mod.rs`. They parse C# (and,
 //! in one, Java), so they pass once the C# extractor lands: graphify-rs-ihc.28.
 
 use std::collections::BTreeMap;

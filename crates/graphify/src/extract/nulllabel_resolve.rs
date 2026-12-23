@@ -1,4 +1,4 @@
-//! Port of `nulllabel_resolve.go`. Owner: the gostd stream (graphify-rs-ihc.31).
+//! Port of `nulllabel_resolve.go`. Bead graphify-rs-ihc.31.
 //!
 //! `resolve.go` calls one function of this file, `resolveNullLabels` (`resolve.go:1036`): it is
 //! shared API, its signature proposed here (see [`resolve_null_labels`]). The rest are helpers.

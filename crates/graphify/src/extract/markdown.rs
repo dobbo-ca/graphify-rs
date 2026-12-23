@@ -1,5 +1,5 @@
-//! Port of `markdown.go`: the regexp-based Markdown extractor. Owner: the extractors-and-CLI
-//! stream; filled by graphify-rs-ihc.17.
+//! Port of `markdown.go`: the regexp-based Markdown extractor. Filled by
+//! graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;

@@ -1,5 +1,5 @@
 //! Port of `manifest.go`: the package-manifest pass (`pyproject.toml`, `Cargo.toml`, `go.mod`,
-//! `pom.xml`, plus D-173 `apm.yml`; D-240 reads the JS workspaces). Owner: the extractors-and-CLI stream; filled by graphify-rs-ihc.17.
+//! `pom.xml`, plus D-173 `apm.yml`; D-240 reads the JS workspaces). Filled by graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;

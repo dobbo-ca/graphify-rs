@@ -1,5 +1,5 @@
-//! Port of `cargo.go`: the Cargo workspace pass (`--cargo`). Owner: the extractors-and-CLI
-//! stream; filled by graphify-rs-ihc.17.
+//! Port of `cargo.go`: the Cargo workspace pass (`--cargo`). Filled by
+//! graphify-rs-ihc.17.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

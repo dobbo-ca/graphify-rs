@@ -1,4 +1,4 @@
-//! Added tests (coordinator relay, plan R6): each step of the atomic write fails with Go's
+//! Added tests (plan R6): each step of the atomic write fails with Go's
 //! `*os.PathError` / `*os.LinkError` text. The triggers fail for root too (CI runs as root).
 
 use std::io;

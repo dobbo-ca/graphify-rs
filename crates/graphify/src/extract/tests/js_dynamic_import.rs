@@ -1,10 +1,10 @@
 //! graphify-go `internal/extract` `TestJSDynamicImportLines` (a jsts test file): its subject is
-//! `dynImport` (`extract.go:554`), so it is an extract-core test. Ported by the runtime stream
-//! (handoff branch handoff-js-resolve-tests-5e21); it parses JS, so it waits for ihc.26.
+//! `dynImport` (`extract.go:554`), so it is an extract-core test.
+//! It parses JS, so it waits for ihc.26.
 
 use crate::extract::file_from_bytes;
 
-// Assumed item, added by the extractors-and-CLI stream (Go `dynImport`, `extract.go:554`, the
+// Assumed item (Go `dynImport`, `extract.go:554`, the
 // `Imp.Dyn` value of a file's dynamic_import; `dynDeferred` is 2). `Imp.dynamic` is already `u8`:
 //   pub(crate) const DYN_IMPORT: u8 = 1; // in crate::extract::extract
 // The regex pass tracks lines and `//` per line while it scans once.

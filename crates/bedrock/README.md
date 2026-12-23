@@ -3,8 +3,6 @@
 Makes graphify-go's one Bedrock (mantle) call, the Anthropic Messages `record_concepts` tool call
 (internal/semantic/bedrock.go:103), with the same request body, auth, credential chain, retries and error text.
 Its own HTTP/1.1 client over `std::net::TcpStream` and rustls, with no C and no `unsafe`.
-Plan: `docs/superpowers/plans/2026-11-13-bedrock.md`.
-
 ## Public API
 
 `Config`, `Env`, `Client` (`Client::new`, `Client::record_concepts`), `Error`, `ApiError`, and the constants

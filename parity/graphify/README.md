@@ -1,7 +1,7 @@
 # graphify parity gate
 
 graphify-rs against graphify-go v0.12.0 (`35fcd9e79624716b9d9372070055bad85a8ea779`), built in
-`ci/Dockerfile` with Go 1.27.4, `GOAMD64=v1`, `CGO_ENABLED=0`. Plan: `docs/superpowers/plans/2026-11-13-p2-graphify.md`
+`ci/Dockerfile` with Go 1.27.4, `GOAMD64=v1`, `CGO_ENABLED=0`.
 ("Parity gate", Task 23). Everything here runs only in CI (the `graphify-parity` job of `ci.yml`, on
 schedule and `workflow_dispatch`, 60 min), never on a developer machine.
 

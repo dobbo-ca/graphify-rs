@@ -1,6 +1,6 @@
 //! graphify-go `internal/extract/cpp_test.go` `TestCppHeaderRoutesToCppExtractor`: it tests
 //! `isCppHeader` and the `.h` routing of `fileFromBytes` (`extract.go:316`, `:270-274`), so it
-//! is an extract-core test (coordinator, 2026-11-13: a Go test goes to the owner of the code it
+//! is an extract-core test (a Go test goes with the code it
 //! tests). It parses with the c and cpp grammars, so it waits for the later of their beads.
 
 use std::collections::BTreeSet;
