@@ -987,3 +987,124 @@ fn test_bare_identifier_binds_free_function_from_class() {
     assert!(has_edge(&ext, "C.cm()", "calls", "helper()"));
     assert!(has_edge(&ext, "C.im()", "calls", "helper()"));
 }
+
+// D-266 (#562): `Const.new` in a function calls the class the written path names there: a class
+// in a namespace that does not enclose the caller (`three`, `Other.run`) may be another's.
+#[test]
+fn test_const_new_calls_the_class_d266() {
+    let ext = run(&[
+        (
+            "a.rb",
+            "class Repo\n  def self.make; Repo.new; end\nend\nmodule Billing\n  class Processor; end\n  class Config; end\n  Err = Class.new(StandardError)\nend\nPoint = Struct.new(:x)\nmodule App\n  class File; end\n  class Io\n    def open; File.new; end\n  end\n  class Config; end\nend\nLIMIT = 5\n",
+        ),
+        (
+            "b.rb",
+            "def one; Repo.new(1); [2].each { |x| Repo.new(x) }; end\ndef two; Billing::Processor.new; ::Billing::Processor.new; end\ndef three; Processor.new; end\nmodule Billing\n  class Job\n    def run; Processor.new; Err.new; end\n  end\nend\nclass Other\n  def run; Processor.new; end\nend\ndef four; Point.new; end\ndef no_a; ::Processor.new; Other::Processor.new; end\ndef no_b; Config.new; end\ndef no_c; File.new('x'); REPO.new; LIMIT.new; k.new; end\nclass User\n  Repo.new\nend\n",
+        ),
+    ]);
+    let into: Vec<(String, String)> = pairs(&ext, "calls").into_iter().collect();
+    let want: Vec<(String, String)> = [
+        ("App::Io.open()", "App::File"),
+        ("Billing::Job.run()", "Billing::Err"),
+        ("Billing::Job.run()", "Billing::Processor"),
+        ("Repo.make()", "Repo"),
+        ("four()", "Point"),
+        ("one()", "Repo"),
+        ("two()", "Billing::Processor"),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    assert_eq!(into, want);
+    assert!(
+        ext.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .all(|e| e.confidence == Confidence::EXTRACTED)
+    );
+}
+
+// D-266: constants and `attr_*` names are nodes that their class, else the file, defines.
+#[test]
+fn test_constants_and_attrs_are_defines_nodes_d266() {
+    let r = extract_one(
+        "a.rb",
+        "TOP = 1\nclass Repo\n  LIMIT, MAX = 5, 6\n  DEEP ||= {}\n  attr_reader :db, 'name'\n  private attr_accessor :size\n  attr_writer :db\n  SIZE = 2\n  class << self\n    attr_accessor :conf\n    HID = 1\n  end\n  def name; end\n  def limit; x = 1; end\n  Point = Struct.new(:x) do\n    attr_reader :hidden\n  end\nend\nattr_reader :loose\nmodule A\n  class B\n    if true\n      C = 1\n    end\n  end\nend\n",
+    );
+    let label: BTreeMap<&str, &str> = r
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let got: BTreeSet<(&str, &str, &str)> = r
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "defines")
+        .map(|e| {
+            (
+                label[e.source.as_str()],
+                label[e.target.as_str()],
+                &*e.target,
+            )
+        })
+        .collect();
+    let want: BTreeSet<(&str, &str, &str)> = [
+        ("a.rb", "TOP", "a_rb_top"),
+        // `limit()` keeps the id it had
+        ("Repo", "Repo.LIMIT", "a_rb_repo_limit_const"),
+        ("Repo", "Repo.MAX", "a_rb_repo_max"),
+        ("Repo", "Repo.DEEP", "a_rb_repo_deep"),
+        ("Repo", "Repo.db", "a_rb_repo_db"),
+        ("Repo", "Repo.size", "a_rb_repo_size"),
+        ("Repo", "Repo.SIZE", "a_rb_repo_size_const"),
+        ("Repo", "Repo.conf", "a_rb_repo_conf"),
+        ("Repo", "Repo::Point", "a_rb_repo_point"),
+        ("A::B", "A::B.C", "a_rb_a_b_c"),
+    ]
+    .into();
+    assert_eq!(got, want);
+    assert_eq!(label["a_rb_repo_limit"], "Repo.limit()");
+    assert_eq!(label["a_rb_repo_name"], "Repo.name()");
+    let ids: BTreeSet<&str> = got.iter().map(|g| g.2).collect();
+    assert!(r.defs.iter().all(|d| !ids.contains(&*d.id)), "no Def");
+}
+
+// D-266: the new nodes change no other edge: a mixin, a superclass stub, a C reference and a
+// node of another file keep what they had.
+#[test]
+fn test_constants_take_nothing_d266() {
+    let ext = run(&[
+        (
+            "m.rb",
+            "module Out\n  module Greet; end\nend\nclass K\n  include Greet\nend\n",
+        ),
+        (
+            "c.rb",
+            "Greet = 1\nPoint = Struct.new(:x)\nclass Q < Base; end\nBase = 2\n",
+        ),
+        ("a-b.rb", "X = 1\n"),
+        ("a_b.rb", "class X; end\n"),
+        ("p.cpp", "struct Point { int x; };\n"),
+        ("q.cpp", "void take(Point p) {}\n"),
+    ]);
+    assert!(has_edge(&ext, "K", "mixes_in", "Out::Greet"));
+    assert!(has_edge(&ext, "Q", "inherits", "Base"));
+    let base = edges_of(&ext, "Q", "inherits", "Base")[0];
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).expect("node");
+    assert_eq!(node(&base.target).source_file, "", "the stub");
+    let to: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.source_file.to_string() == "q.cpp" && e.relation.as_str() == "references")
+        .map(|e| node(&e.target).source_file.as_str())
+        .collect();
+    assert_eq!(to, ["p.cpp"]);
+    let xs: BTreeSet<(&str, &str)> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.label == "X")
+        .map(|n| (n.source_file.as_str(), n.id.as_str()))
+        .collect();
+    assert_eq!(xs.len(), 2, "{xs:?}");
+    assert!(xs.contains(&("a_b.rb", "a_b_rb_x")), "{xs:?}");
+}

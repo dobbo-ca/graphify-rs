@@ -39,11 +39,13 @@ pub fn ask(
 
 const NO_MATCH: &str = "No matching nodes found.";
 
-/// D-265: `g` without the Python values, `None` when it has none. `ask` reads this graph first, so
-/// a value takes no seed, score or budget from another node; it reads `g` when nothing matches.
+/// D-265, D-266: `g` without the Python values and the Ruby constants and `attr_*` names, `None`
+/// when it has none. `ask` reads this graph first, so a value takes no seed, score or budget from
+/// another node and makes no hub of its class; it reads `g` when nothing matches.
 fn without_values(g: &Graph) -> Option<Graph> {
-    let any = g.nodes.iter().any(Node::is_value);
-    any.then(|| g.without_nodes(Node::is_value))
+    let ruby = g.ruby_members();
+    let value = |n: &Node| n.is_value() || ruby.contains(n.id.as_str());
+    g.nodes.iter().any(value).then(|| g.without_nodes(value))
 }
 
 /// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
@@ -110,8 +112,7 @@ pub fn ask_cli(
         return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
     }
     // a seed that is a value needs the whole graph
-    let by_value = ids.iter().any(|id| g.node(id).is_some_and(Node::is_value));
-    let named = if by_value { None } else { without_values(g) };
+    let named = without_values(g).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
     Ok(ask_inner(
         named.as_ref().unwrap_or(g),
         question,

@@ -456,8 +456,12 @@ pub struct Result {
     /// the target of a C-family reference.
     pub plain_c: bool,
     /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
-    /// `const`, a C++ namespace or file-scope variable): no C-family reference binds to them.
+    /// `const`, a C++ namespace or file-scope variable, a Ruby constant or `attr_*`): no C-family
+    /// reference binds to them.
     pub rust_only: Vec<String>,
+    /// D-266: the ids among `rust_only` of the Ruby constants that hold a new class
+    /// (`Point = Struct.new(:x)`).
+    pub rb_classes: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -501,6 +505,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     over_budget => "OverBudget" omitempty,
     plain_c => "PlainC" omitempty,
     rust_only => "RustOnly" omitempty,
+    rb_classes => "RbClasses" omitempty,
 });
 
 impl Result {
