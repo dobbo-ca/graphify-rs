@@ -1,7 +1,7 @@
 //! Port of `query.go`: load a graph.json, find nodes by name, explain a node and its neighbours,
 //! and find the shortest dependency path between two nodes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -237,8 +237,39 @@ impl Graph {
     /// resolves: it is a "no node matching ...; candidates: ..." error, and no hit at all is
     /// `Ok(None)`. Every tier leaves out the Python values (D-265); they are asked after it, but
     /// for one whose exact-case name `s` is: that goes before a mere prefix.
+    ///
+    /// D-266: a Ruby constant or `attr_*` name counts only when nothing else resolves, so it ties
+    /// with no other node.
     pub(super) fn resolve<'a>(&'a self, s: &str) -> Result<Option<&'a Node>, Error> {
-        if let Some(n) = self.node(s) {
+        let late = self.ruby_members();
+        let first = self.resolve_without(s, &late);
+        if late.is_empty() || matches!(first, Ok(Some(_)) | Err(Error::Ambiguous(_))) {
+            return first;
+        }
+        match self.resolve_without(s, &HashSet::new()) {
+            Ok(None) => first,
+            Err(Error::Other(_)) if first.is_err() => first,
+            r => r,
+        }
+    }
+
+    /// The nodes of Ruby constants and `attr_*` names: what a `defines` edge of Ruby ends on.
+    pub(crate) fn ruby_members(&self) -> HashSet<&str> {
+        self.links
+            .iter()
+            .filter(|l| l.relation == "defines" && crate::langfamily::of(&l.source_file) == "ruby")
+            .map(|l| l.target.as_str())
+            .collect()
+    }
+
+    /// [`Graph::resolve`] over the nodes not in `skip`.
+    fn resolve_without<'a>(
+        &'a self,
+        s: &str,
+        skip: &HashSet<&str>,
+    ) -> Result<Option<&'a Node>, Error> {
+        let nodes = || (self.nodes.iter()).filter(|n| !skip.contains(n.id.as_str()));
+        if let Some(n) = self.node(s).filter(|n| !skip.contains(n.id.as_str())) {
             return Ok(Some(n));
         }
         if let Some(i) = s.rfind("::")
@@ -247,9 +278,7 @@ impl Graph {
         {
             let (path, sym) = (to_lower(&s[..i]), to_lower(&s[i + 2..]));
             let suffix = format!("/{path}");
-            let hits: Vec<&Node> = self
-                .nodes
-                .iter()
+            let hits: Vec<&Node> = nodes()
                 .filter(|n| {
                     let at = |f: &str| {
                         let sf = to_lower(f);
@@ -275,7 +304,7 @@ impl Graph {
         if !p.is_empty() {
             let suffix = format!("/{p}");
             let (mut exact_files, mut suffix_files) = (Vec::new(), Vec::new());
-            for n in &self.nodes {
+            for n in nodes() {
                 let sf = to_lower(&n.source_file);
                 if sf == p {
                     exact_files.push(n);
@@ -295,8 +324,7 @@ impl Graph {
             }
         }
         // Tier 0: the whole label; hits differing only by case yield to the exact-case one.
-        let (values, named): (Vec<&Node>, Vec<&Node>) =
-            self.nodes.iter().partition(|n| n.is_value());
+        let (values, named): (Vec<&Node>, Vec<&Node>) = nodes().partition(|n| n.is_value());
         let whole = |pool: &[&'a Node]| {
             let exact = pool.iter().copied().filter(|n| to_lower(&n.label) == low);
             one_of(s, prefer_case(exact.collect(), |n| n.label == s))
@@ -310,9 +338,7 @@ impl Graph {
         let suffix = format!("/{lq}");
         // A file name beats a same-shaped `Type.Member`: `config.json` is never `Config.Json`.
         if q.contains('.') {
-            let in_file: Vec<&Node> = self
-                .nodes
-                .iter()
+            let in_file: Vec<&Node> = nodes()
                 .filter(|n| {
                     let sf = to_lower(&n.source_file);
                     sf == lq || sf.ends_with(&suffix)
@@ -396,7 +422,7 @@ impl Graph {
         // A substring never resolves: list what it hits.
         let mut subs = Vec::new();
         let mut total = 0;
-        for n in &self.nodes {
+        for n in nodes() {
             if to_lower(&n.label).contains(&low) || to_lower(&n.id).contains(&low) {
                 total += 1;
                 if subs.len() < MAX_CANDIDATES {

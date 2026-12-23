@@ -16,7 +16,7 @@ use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::first_named;
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Relation};
+use crate::model::{Confidence, Edge, Relation, file_of, rel};
 use gostd::strings::{to_lower, trim_space};
 
 /// Go `rubyMethodKinds` (`ruby.go:168`): the mask of `method`.
@@ -76,8 +76,10 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
             members,
             ns: Vec::new(),
             singleton: false,
+            types: HashMap::new(),
         };
         rb.walk(root, None, false, src);
+        rb.late_nodes(root, src);
         rb.b.res
     })
 }
@@ -95,6 +97,8 @@ struct Rb {
     ns: Vec<String>,
     /// Inside `class << self`: its methods are class methods.
     singleton: bool,
+    /// The start byte of each class and module -> its node id and qualified name.
+    types: HashMap<usize, (String, String)>,
 }
 
 /// The start byte of the nearest class or module around `n`.
@@ -258,6 +262,8 @@ impl Rb {
             .collect::<Vec<_>>()
             .join("::");
         let type_id = self.b.id(&[&name]);
+        self.types
+            .insert(n.start_byte() as usize, (type_id.clone(), name.clone()));
         let bare = segments.last().map_or("", String::as_str);
         match owner {
             Some((parent_id, _)) if parent_id != type_id => {
@@ -328,6 +334,109 @@ impl Rb {
             }
         }
         self.ns.truncate(depth);
+    }
+
+    /// D-266: a node per constant (`LIMIT = 5`) and `attr_*` name, `defines` from its class or
+    /// module, else (a constant) from the file. Made after every other node of the file, so an id
+    /// another one holds stays with it, and without a `Def`, so nothing binds to one by name.
+    fn late_nodes(&mut self, root: Node<'_>, src: &[u8]) {
+        // the name's node, its text, `const` or `attr`, whether it holds a new class
+        let mut found: Vec<(Node<'_>, String, &str, bool)> = Vec::new();
+        walk(Some(root), |n| {
+            match n.kind() {
+                "method" | "singleton_method" => return false,
+                "assignment" | "operator_assignment" => {
+                    if let Some(l) = n.child_by_field_name("left") {
+                        let class = n.kind() == "assignment" && makes_class(n, src);
+                        let list = (0..l.named_child_count())
+                            .filter_map(|i| l.named_child(i))
+                            .filter(|_| l.kind() == "left_assignment_list");
+                        for c in std::iter::once(l).chain(list) {
+                            if c.kind() == "constant" {
+                                found.push((c, node_text(c, src).into_owned(), "const", class));
+                            }
+                        }
+                    }
+                }
+                "call"
+                    if n.child_by_field_name("receiver").is_none()
+                        && matches!(
+                            &*field_text(n, "method", src),
+                            "attr_reader" | "attr_writer" | "attr_accessor"
+                        ) =>
+                {
+                    let args = n.child_by_field_name("arguments");
+                    for a in args.into_iter().flat_map(|a| {
+                        (0..a.named_child_count()).filter_map(move |i| a.named_child(i))
+                    }) {
+                        let t = node_text(a, src);
+                        let name = match a.kind() {
+                            "simple_symbol" => t.trim_start_matches(':'),
+                            "string" => t.trim_matches(['"', '\'']),
+                            _ => "",
+                        };
+                        if !name.is_empty() {
+                            found.push((a, name.to_string(), "attr", false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        let mut labels: HashSet<String> =
+            self.b.res.nodes.iter().map(|n| n.label.clone()).collect();
+        for (n, name, kind, class) in found {
+            let Some(at) = late_owner(n, kind == "attr", src) else {
+                continue;
+            };
+            let (owner_id, owner) = match at {
+                Some(t) => match self.types.get(&t) {
+                    Some((id, name)) => (id.clone(), name.as_str()),
+                    None => continue,
+                },
+                None => (self.b.file_id.clone(), ""),
+            };
+            // A new class is labelled as a class is.
+            let path = [owner, &name].join(if owner.is_empty() { "" } else { "::" });
+            let label = if class || owner.is_empty() {
+                path.clone()
+            } else {
+                format!("{owner}.{name}")
+            };
+            // The class `Point` that reopens `Point = Struct.new`, and a `def name` beside
+            // `attr_reader :name`, are that name's node already. A label that is the file's
+            // name would pass for the file node.
+            if labels.contains(&path)
+                || labels.contains(&format!("{label}()"))
+                || gostd::strings::equal_fold(&label, &gostd::path::base(&self.b.file))
+                || !labels.insert(label.clone())
+            {
+                continue;
+            }
+            let plain = if owner.is_empty() {
+                self.b.plain_id(&[&name])
+            } else {
+                self.b.plain_id(&[owner, &name])
+            };
+            let Some(id) = self.b.member_id(plain, kind) else {
+                continue;
+            };
+            self.b.add_node(&id, &label, line(n));
+            self.b.res.rust_only.push(id.clone());
+            if class {
+                self.b.res.rb_classes.push(id.clone());
+            }
+            self.b.res.edges.push(Edge {
+                source: owner_id,
+                target: id,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: line(n),
+                ..Edge::default()
+            });
+        }
     }
 
     /// Go `rubyCalls`: walks a method body and records each call site. `in_type`: the method is
@@ -419,6 +528,40 @@ impl Rb {
     }
 }
 
+/// Upstream `_RUBY_CLASS_FACTORIES`: whether the assignment `n` gives its constant a class made by
+/// `Struct.new`, `Class.new` or `Data.define`.
+fn makes_class(n: Node<'_>, src: &[u8]) -> bool {
+    n.child_by_field_name("right")
+        .filter(|r| r.kind() == "call")
+        .is_some_and(|r| {
+            matches!(
+                (
+                    &*field_text(r, "receiver", src),
+                    &*field_text(r, "method", src)
+                ),
+                ("Struct" | "Class", "new") | ("Data", "define")
+            )
+        })
+}
+
+/// The class or module (its start byte) a constant or an `attr_*` name at `n` belongs to,
+/// `Some(None)` for a constant of the file, `None` for no node: a constant of a singleton class, an
+/// `attr_*` in a block (of another class) or of the file, and anything in a parse error.
+fn late_owner(n: Node<'_>, attr: bool, src: &[u8]) -> Option<Option<usize>> {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "class" | "module" => return Some(Some(x.start_byte() as usize)),
+            "ERROR" => return None,
+            "block" | "do_block" | "lambda" if attr => return None,
+            "singleton_class" if !attr || field_text(x, "value", src) != "self" => return None,
+            _ => {}
+        }
+        p = x.parent();
+    }
+    (!attr).then_some(None)
+}
+
 /// Go `rubyCalls`' `addIdents` (and its parameters walk): every identifier under `n`.
 fn add_idents(n: Option<Node<'_>>, src: &[u8], locals: &mut HashSet<String>) {
     walk(n, |c| {
@@ -467,6 +610,14 @@ pub(crate) struct RbConsts {
     pairs: HashSet<(String, String)>,
 }
 
+/// Upstream `_BARE_CONST_RE`: `A::B`, each segment a capitalised constant.
+fn is_const(l: &str) -> bool {
+    l.split("::").all(|s| {
+        s.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    })
+}
+
 /// Upstream `_segment_path`: the lower-case `::` segments of a name.
 fn rb_segments(s: &str) -> Vec<String> {
     s.split("::")
@@ -483,14 +634,9 @@ impl RbConsts {
             for e in &r.edges {
                 c.pairs.insert((e.source.clone(), e.target.clone()));
             }
-            // Upstream `_BARE_CONST_RE`: `A::B`, each segment a capitalised constant.
-            let is_const = |l: &str| {
-                l.split("::").all(|s| {
-                    s.starts_with(|ch: char| ch.is_ascii_uppercase())
-                        && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                })
-            };
-            for n in r.nodes.iter().filter(|n| is_const(&n.label)) {
+            // A constant is no module (D-266).
+            let consts: HashSet<&String> = r.rust_only.iter().collect();
+            for n in (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(&n.id)) {
                 let segs = rb_segments(&n.label);
                 let Some(last) = segs.last() else {
                     continue;
@@ -544,6 +690,137 @@ impl RbConsts {
             .insert((from.to_string(), tgt.clone()))
             .then_some(tgt)
     }
+}
+
+/// D-266: `Repo.new` in a method or function is a call of the class `Repo` (upstream
+/// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
+/// one (`::Repo` is it). None or several bind nothing.
+pub(crate) fn ruby_new_calls(results: &[Result]) -> Vec<Edge> {
+    let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
+    // last segment -> (path, id) of each class
+    let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for r in ruby() {
+        let mut consts: HashSet<&String> = r.rust_only.iter().collect();
+        for id in &r.rb_classes {
+            consts.remove(id);
+        }
+        for n in (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(&n.id)) {
+            let last = n.label.rsplit("::").next().unwrap_or_default();
+            let v = classes.entry(last).or_default();
+            if !v.contains(&(&n.label, &n.id)) {
+                v.push((&n.label, &n.id));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for r in ruby() {
+        let Some(new) = r.call_text.iter().position(|t| t == "new") else {
+            continue;
+        };
+        let labels: HashMap<&str, &str> = r
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for c in r.calls.iter().filter(|c| c.callee as usize == new) {
+            let c = r.call(c);
+            let name = c.recv.strip_prefix("::").unwrap_or(&c.recv);
+            // A call in a class body has no function to come from.
+            let Some(caller) = labels
+                .get(c.caller_id.as_str())
+                .and_then(|l| l.strip_suffix("()"))
+                .filter(|_| is_const(name))
+            else {
+                continue;
+            };
+            let last = name.rsplit("::").next().unwrap_or_default();
+            let mut hits = classes.get(last).into_iter().flatten().filter(|(p, _)| {
+                p.strip_suffix(name)
+                    .is_some_and(|ns| ns.is_empty() || name == c.recv && ns.ends_with("::"))
+            });
+            let (Some((path, id)), None) = (hits.next(), hits.next()) else {
+                continue;
+            };
+            // Ruby's own `File` is not `Rack::File`, but inside `Rack`.
+            let ns = path.strip_suffix(name).unwrap_or_default();
+            let scope = caller.rsplit_once('.').map_or("", |(s, _)| s);
+            if ruby_core_class(name) && !format!("{scope}::").starts_with(ns) {
+                continue;
+            }
+            out.push(Edge {
+                source: c.caller_id,
+                target: (*id).to_string(),
+                relation: Relation::CALLS,
+                confidence: Confidence::EXTRACTED,
+                source_file: file_of(&r.file),
+                source_location: c.loc,
+                ..Edge::default()
+            });
+        }
+    }
+    out
+}
+
+/// The classes of Ruby and its standard library that code makes objects of by the bare name.
+fn ruby_core_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Array"
+            | "BasicObject"
+            | "Class"
+            | "ConditionVariable"
+            | "Data"
+            | "Date"
+            | "DateTime"
+            | "Dir"
+            | "ERB"
+            | "Enumerator"
+            | "Exception"
+            | "Fiber"
+            | "File"
+            | "Hash"
+            | "IO"
+            | "Logger"
+            | "Module"
+            | "Monitor"
+            | "Mutex"
+            | "Object"
+            | "OpenStruct"
+            | "Pathname"
+            | "Proc"
+            | "Queue"
+            | "Random"
+            | "Range"
+            | "Regexp"
+            | "Set"
+            | "SizedQueue"
+            | "String"
+            | "StringIO"
+            | "StringScanner"
+            | "Struct"
+            | "Tempfile"
+            | "Thread"
+            | "Time"
+            | "ArgumentError"
+            | "EOFError"
+            | "IOError"
+            | "IndexError"
+            | "KeyError"
+            | "LoadError"
+            | "NameError"
+            | "NoMethodError"
+            | "NotImplementedError"
+            | "RangeError"
+            | "RegexpError"
+            | "RuntimeError"
+            | "ScriptError"
+            | "SecurityError"
+            | "StandardError"
+            | "StopIteration"
+            | "SyntaxError"
+            | "TypeError"
+            | "ZeroDivisionError"
+    )
 }
 
 /// Go `rubyConstName`: the bare name of a class/module's name node, the trailing constant of a

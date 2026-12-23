@@ -14,7 +14,7 @@
 // `to_lowercase` and friends) buy no parity here.
 #![allow(clippy::disallowed_methods)]
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
@@ -313,6 +313,8 @@ struct View<'a> {
     /// With `--ref`, the revision whose sources `lines` reads through git.
     rev: Option<Rev>,
     files: RefCell<HashMap<String, Rc<Vec<String>>>>,
+    /// See [`View::late`].
+    late: OnceCell<HashSet<&'a str>>,
 }
 
 impl<'a> View<'a> {
@@ -324,7 +326,13 @@ impl<'a> View<'a> {
             filter,
             rev,
             files: RefCell::new(HashMap::new()),
+            late: OnceCell::new(),
         }
+    }
+
+    /// The Ruby constants and `attr_*` names (D-266).
+    fn late(&self) -> &HashSet<&'a str> {
+        self.late.get_or_init(|| self.g.ruby_members())
     }
 
     fn label(&self, id: &str) -> String {
@@ -455,7 +463,21 @@ fn resolve<'a>(v: &View<'a>, name: &str) -> Vec<&'a Node> {
     resolve_with(v, name, v.filter)
 }
 
+/// D-266: a Ruby constant or `attr_*` name counts only when nothing else matches.
 fn resolve_with<'a>(v: &View<'a>, name: &str, filter: Filter) -> Vec<&'a Node> {
+    let hits = resolve_where(v, name, filter, |n| !v.late().contains(n.id.as_str()));
+    if hits.is_empty() && !v.late().is_empty() {
+        return resolve_where(v, name, filter, |_| true);
+    }
+    hits
+}
+
+fn resolve_where<'a>(
+    v: &View<'a>,
+    name: &str,
+    filter: Filter,
+    keep: impl Fn(&Node) -> bool,
+) -> Vec<&'a Node> {
     let (file, sym) = split_name(name);
     let sym = symbol(sym);
     let (class_part, want) = match sym.rsplit_once('.') {
@@ -494,6 +516,7 @@ fn resolve_with<'a>(v: &View<'a>, name: &str, filter: Filter) -> Vec<&'a Node> {
                     || NON_SYMBOL.contains(&n.file_type.as_str())
                     || is_file_node(n)
                     || !filter.keep(n)
+                    || !keep(n)
                 {
                     return false;
                 }
@@ -1018,7 +1041,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         let next =
             v.g.nodes
                 .iter()
-                .filter(|m| !kids.contains(m.id.as_str()))
+                .filter(|m| !kids.contains(m.id.as_str()) && !v.late().contains(m.id.as_str()))
                 .filter(|m| !NON_SYMBOL.contains(&m.file_type.as_str()) && !is_file_node(m))
                 .flat_map(sites)
                 .filter_map(|(f, l)| l.filter(|_| f == n.source_file))

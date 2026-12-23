@@ -35,7 +35,7 @@ use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
-use super::ruby::RbConsts;
+use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -1728,6 +1728,15 @@ fn resolve_all(
             .collect();
         py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
         edges.push(py_uses);
+    }
+    // D-266: `Repo.new` calls the class; upstream adds it only to a pair that has no edge.
+    let mut rb_new = ruby_new_calls(results);
+    if !rb_new.is_empty() {
+        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
+            .map(|e| (e.source.as_str(), e.target.as_str()))
+            .collect();
+        rb_new.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
+        edges.push(rb_new);
     }
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();

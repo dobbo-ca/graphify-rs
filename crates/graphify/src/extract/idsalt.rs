@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
 use crate::idutil::salt_id;
+use crate::langfamily;
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides (the usual
 /// case, which copies nothing). The file node and the headings keep their ids.
@@ -28,6 +29,28 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
                 && owner.get(n.id.as_str()).is_some_and(|&o| o != i)
             {
                 renames.push((i, &n.id, salt_id(&n.id, &r.file)));
+            }
+        }
+    }
+    // D-266: so does a Ruby constant or `attr_*` whose id a node of another file holds (`X` of
+    // `a-b.rb` and `class X` of `a_b.rb`): it never takes the place of that node.
+    let mut late: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        if langfamily::of(&r.file) == "ruby" {
+            for id in &r.rust_only {
+                late.entry(id).or_default().push(i);
+            }
+        }
+    }
+    if !late.is_empty() {
+        let mut taken: HashSet<(usize, &str)> = HashSet::new();
+        for (j, r) in results.iter().enumerate() {
+            for n in &r.nodes {
+                for &i in late.get(n.id.as_str()).into_iter().flatten() {
+                    if i != j && taken.insert((i, &n.id)) {
+                        renames.push((i, &n.id, salt_id(&n.id, &results[i].file)));
+                    }
+                }
             }
         }
     }
@@ -143,6 +166,8 @@ fn rename(r: &mut Result, old: &str, new: &str) {
         fix(&mut d.id);
     }
     r.call_text.iter_mut().for_each(fix);
+    r.rust_only.iter_mut().for_each(fix);
+    r.rb_classes.iter_mut().for_each(fix);
     for t in &mut r.type_refs {
         fix(&mut t.from_id);
     }

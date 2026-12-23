@@ -238,6 +238,7 @@ fn full() -> Result {
         over_budget: true,
         plain_c: true,
         rust_only: vec![s(24)],
+        rb_classes: vec!["a_rb_point".to_string()],
     }
 }
 
