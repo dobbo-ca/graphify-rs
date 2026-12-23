@@ -412,3 +412,77 @@ fn external_test_package_does_not_bind_to_the_interface_of_the_package_under_tes
         "{edges:?}"
     );
 }
+
+#[test]
+fn tie_of_a_typed_receiver_binds_to_the_method_of_exactly_that_type() {
+    // #554: `doc.Page` hangs off the node of `Doc` (one folded id), so both answer to `Doc`.
+    let calls = |files: &[(&str, &str)], from: &str| -> Vec<String> {
+        let mut all = vec![("go.mod", "example.com/x")];
+        all.extend(files);
+        let (_, edges) = crate::extract::tests::util::resolve_src(&all);
+        edges
+            .iter()
+            .filter(|e| e[0] == from && e[1] == "calls" && e[2].contains("Page"))
+            .map(|e| e[2].clone())
+            .collect()
+    };
+    let doc = "type doc struct{}\nfunc (d *doc) Page(n int) {}\n";
+    let iface = format!("package lib\ntype Doc interface{{ Page(n int) }}\n{doc}");
+    let svc = |body: &str| format!("package svc\nimport \"example.com/x/lib\"\n{body}\n");
+    let use_ = |lib: &str, body: &str| {
+        calls(
+            &[("lib/lib.go", lib), ("svc/svc.go", &svc(body))],
+            "svc/svc.go:Use()",
+        )
+    };
+    let own = |body: &str| {
+        let user = format!("package lib\n{body}\n");
+        calls(
+            &[("lib/lib.go", &iface), ("lib/use.go", &user)],
+            "lib/use.go:Use()",
+        )
+    };
+    let hit = ["lib/lib.go:Doc.Page()"];
+    let param = "func Use(d lib.Doc) { d.Page(1) }";
+    assert_eq!(use_(&iface, param), hit);
+    assert_eq!(use_(&iface, "func Use() { var d lib.Doc; d.Page(1) }"), hit);
+    assert_eq!(own("func Use(d Doc) { d.Page(1) }"), hit);
+    assert_eq!(
+        own("func New() Doc { return nil }\nfunc Use() { d := New(); d.Page(1) }"),
+        hit
+    );
+    // One candidate is no tie: `Doc` declares no `Page` of its own.
+    let embeds = format!("package lib\ntype Doc interface{{ base }}\n{doc}");
+    assert_eq!(use_(&embeds, param), ["lib/lib.go:doc.Page()"]);
+    // Two files of the package declare it.
+    let other = "package lib\ntype Doc interface{ Page(n int) }\n";
+    assert!(
+        calls(
+            &[
+                ("lib/lib.go", &iface),
+                ("lib/lib_windows.go", other),
+                ("svc/svc.go", &svc(param))
+            ],
+            "svc/svc.go:Use()"
+        )
+        .is_empty()
+    );
+    // The type or the variable of that name is another one.
+    for body in [
+        "func Use[Doc interface{ Page(int) }](d Doc) { d.Page(1) }",
+        "func Use() { type Doc = other; var d Doc; d.Page(1) }",
+        "func New[Doc any](x Doc) Doc { return x }\nfunc Use() { d := New(other{}); d.Page(1) }",
+        "func New() Doc { return nil }\nfunc Use(New func() other) { d := New(); d.Page(1) }",
+        "func Use(d Doc, c chan other) { select { case d := <-c: d.Page(1) } }",
+        "type Box[T any] struct{}\nfunc (b *Box[Doc]) Get(d Doc) { d.Page(1) }",
+    ] {
+        let from = if body.contains("Box") {
+            "lib/use.go:Box.Get()"
+        } else {
+            "lib/use.go:Use()"
+        };
+        let user = format!("package lib\n{body}\n");
+        let got = calls(&[("lib/lib.go", &iface), ("lib/use.go", &user)], from);
+        assert!(got.is_empty(), "{body}: {got:?}");
+    }
+}

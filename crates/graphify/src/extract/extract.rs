@@ -406,6 +406,7 @@ pub struct Result {
     /// A Go call whose receiver the walk typed, as `index path` (the index in `calls`, the
     /// import path of the package of the receiver's type: empty for a type of the file's own
     /// package, `?` for a qualifier no import of the file gives, and for any type of a file with a dot import).
+    /// A trailing `GO_UNSURE` marks a receiver whose type may be another of that name.
     pub go_typed: Vec<String>,
     /// A Go struct's named field and its type, as `Owner field Type`.
     pub go_fields: Vec<String>,

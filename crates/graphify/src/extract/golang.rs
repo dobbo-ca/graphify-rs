@@ -21,6 +21,9 @@ static GO_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// the marker and the receiver text as written.
 pub(crate) const GO_FIELD_RECV: char = '\x01';
 
+/// Ends the `go_typed` entry of a receiver whose name or type name the function may declare anew.
+pub(crate) const GO_UNSURE: char = '\x01';
+
 /// Go `goPredeclared` holds the predeclared types, which are no corpus symbols.
 static GO_PREDECLARED: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     super::python::set(&[
@@ -61,6 +64,9 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             if let Some(n) = root.child(i)
                 && n.kind() == "function_declaration"
             {
+                if n.child_by_field_name("type_parameters").is_some() {
+                    b.go_generic.insert(field_text(n, "name", src));
+                }
                 rets.insert(
                     field_text(n, "name", src),
                     go_type_qual(n.child_by_field_name("result"), src),
@@ -756,6 +762,8 @@ impl Builder {
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut types: HashMap<String, String> = HashMap::new();
+        // Type names and variables that the function declares in a way `types` does not follow.
+        let mut unsure: HashSet<String> = HashSet::new();
         // The receiver's name is declared again outside the receiver list.
         let mut rebound = false;
         let recv_span = func
@@ -870,10 +878,11 @@ impl Builder {
                                     typ = go_type_qual(e.child_by_field_name("type"), src);
                                 }
                                 Some(e) if e.kind() == "call_expression" => {
-                                    typ = rets
-                                        .get(&field_text(e, "function", src))
-                                        .cloned()
-                                        .unwrap_or_default();
+                                    let f = field_text(e, "function", src);
+                                    if types.contains_key(&f) || self.go_generic.contains(&f) {
+                                        unsure.insert(node_text(v, src).into_owned());
+                                    }
+                                    typ = rets.get(&f).cloned().unwrap_or_default();
                                 }
                                 _ => {}
                             }
@@ -881,6 +890,20 @@ impl Builder {
                         rebound |= node_text(v, src) == self_name;
                         bind_type(&mut types, &node_text(v, src), &typ);
                     }
+                }
+                "type_spec" | "type_alias" => {
+                    unsure.insert(field_text(c, "name", src));
+                }
+                // `func f[T any]`, `func (b *Box[T])`, `case v := <-ch`
+                "type_parameter_declaration" => {
+                    unsure.extend(go_type_params(Some(c), "identifier", src));
+                }
+                "type_arguments" if recv_span.is_some_and(|(_, b)| c.end_byte() <= b) => {
+                    unsure.extend(go_type_params(Some(c), "type_identifier", src));
+                }
+                "receive_statement" => {
+                    let l = c.child_by_field_name("left");
+                    unsure.extend(go_type_params(l, "identifier", src));
                 }
                 _ => {}
             }
@@ -893,6 +916,7 @@ impl Builder {
             }
             let mut recv = c.recv;
             let mut typed = None;
+            let var_unsure = unsure.contains(&recv);
             // The receiver is the method's own, a field of it or a typed local.
             let mut known = true;
             if recv == self_name {
@@ -929,7 +953,8 @@ impl Builder {
                 // The qualifier becomes the import path it names here: empty for a type of the
                 // package, `?` for a name no import gives (a dot import, a package clause that
                 // differs from the path).
-                let q = if q.is_empty() {
+                let own = q.is_empty();
+                let q = if own {
                     if self.go_imps.contains_key(".") {
                         "?".to_string()
                     } else {
@@ -939,7 +964,11 @@ impl Builder {
                     self.go_imps.get(&q).cloned().unwrap_or_else(|| "?".into())
                 };
                 let at = self.res.calls.len();
-                self.res.go_typed.push(format!("{at} {q}"));
+                let mut entry = format!("{at} {q}");
+                if var_unsure || (own && unsure.contains(&recv)) {
+                    entry.push(GO_UNSURE);
+                }
+                self.res.go_typed.push(entry);
             }
             self.call_recv(caller_id, &c.callee, &recv, c.loc);
         }
@@ -1130,6 +1159,11 @@ pub(super) fn register_kinds() {
         "range_clause",
         "type_switch_statement",
         "short_var_declaration",
+        "type_spec",
+        "type_alias",
+        "type_parameter_declaration",
+        "type_arguments",
+        "receive_statement",
     ]));
 }
 
