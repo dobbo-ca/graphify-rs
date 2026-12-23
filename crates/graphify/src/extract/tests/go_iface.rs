@@ -412,3 +412,35 @@ fn external_test_package_does_not_bind_to_the_interface_of_the_package_under_tes
         "{edges:?}"
     );
 }
+
+#[test]
+fn type_wins_over_one_whose_name_differs_only_by_case() {
+    // #554: `doc.Page` hangs off the node of `Doc` (one folded id), so both answered to `Doc`.
+    let calls = |lib: &str, from: &str| -> Vec<String> {
+        let (_, edges) = crate::extract::tests::util::resolve_src(&[
+            ("go.mod", "example.com/x"),
+            ("lib/lib.go", lib),
+            (
+                "svc/svc.go",
+                "package svc\nimport \"example.com/x/lib\"\nfunc Use(d lib.Doc) { d.Page(1) }\n",
+            ),
+        ]);
+        edges
+            .iter()
+            .filter(|e| e[0] == from && e[1] == "calls")
+            .map(|e| e[2].clone())
+            .collect()
+    };
+    let doc = "type doc struct{}\nfunc (d *doc) Page(n int) {}\n";
+    let iface = format!(
+        "package lib\ntype Doc interface{{ Page(n int) }}\n{doc}func use(d Doc) {{ d.Page(1) }}\n"
+    );
+    assert_eq!(calls(&iface, "svc/svc.go:Use()"), ["lib/lib.go:Doc.Page()"]);
+    assert_eq!(calls(&iface, "lib/lib.go:use()"), ["lib/lib.go:Doc.Page()"]);
+    // A struct `Doc` with no `Page` of its own keeps the edge to the method it embeds.
+    let embeds = format!("package lib\ntype Doc struct{{ doc }}\n{doc}");
+    assert_eq!(
+        calls(&embeds, "svc/svc.go:Use()"),
+        ["lib/lib.go:doc.Page()"]
+    );
+}
