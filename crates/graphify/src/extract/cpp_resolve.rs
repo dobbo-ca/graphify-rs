@@ -81,6 +81,9 @@ pub(crate) struct CppTypes {
     nested: HashMap<String, Vec<String>>,
     /// #493: `(class id, method name)` to the method nodes of a nested class.
     nested_methods: HashMap<(String, String), Vec<String>>,
+    /// D-254: a typedef name to the `(file, tag)` of each typedef of it, the tag "" when it is
+    /// not a name for a tagged struct, union or enum.
+    c_typedefs: HashMap<String, Vec<(String, String)>>,
 }
 
 /// `(file, id, class, name, sig)` of a method declaration, or `(file, id, qualifier, name, sig)`
@@ -242,6 +245,12 @@ impl CppTypes {
                         _ => target,
                     };
                     x.alias.insert(name.to_string(), t.to_string());
+                }
+                ["K", name, tag] => {
+                    x.c_typedefs
+                        .entry(name.to_string())
+                        .or_default()
+                        .push((file.to_string(), tag.to_string()));
                 }
                 ["B", class, base] => {
                     x.bases
@@ -548,6 +557,57 @@ impl CppTypes {
     /// Whether `id` is a class forward declaration that folds into its definition.
     pub(crate) fn is_folded_forward(&self, id: &str) -> bool {
         self.forwards.iter().any(|(f, _)| f == id)
+    }
+
+    /// Whether `from` is `to` or includes it, however far.
+    fn reaches(&self, from: &str, to: &str) -> bool {
+        self.closure
+            .get(from)
+            .is_some_and(|f| f.iter().any(|g| g == to))
+    }
+
+    /// Whether the C++ file `file` (an `extern "C"` header too) has a body for the type `name`.
+    pub(crate) fn has_body(&self, file: &str, name: &str) -> bool {
+        self.classes.get(name).is_some_and(|at| {
+            at.iter()
+                .any(|a| a.rsplit_once(':').is_some_and(|(f, _)| f == file))
+        })
+    }
+
+    /// D-254: the struct, union or enum the typedef `name` names in the plain C file `file`, ""
+    /// when that is not one node. Only a typedef the file includes counts, and all of those must
+    /// name one tag (a header per platform may not). `bodies` gives the
+    /// `(id, file)` of each definition of a tag: one the file includes is meant, else one
+    /// whose own file includes the typedef (an opaque type).
+    pub(crate) fn c_typedef(
+        &self,
+        file: &str,
+        name: &str,
+        bodies: impl Fn(&str) -> Vec<(String, String)>,
+    ) -> String {
+        let (mut seen, mut opaque) = (Vec::new(), Vec::new());
+        let defs = self.c_typedefs.get(name).into_iter().flatten();
+        let defs: Vec<_> = defs.filter(|(at, _)| self.reaches(file, at)).collect();
+        let Some((_, tag)) = defs.first() else {
+            return String::new();
+        };
+        if tag.is_empty() || defs.iter().any(|(_, t)| t != tag) {
+            return String::new();
+        }
+        for (id, def) in bodies(tag) {
+            if self.reaches(file, &def) {
+                seen.push(id);
+            } else if defs.iter().any(|(at, _)| self.reaches(&def, at)) {
+                opaque.push(id);
+            }
+        }
+        let mut hits = if seen.is_empty() { opaque } else { seen };
+        hits.sort();
+        hits.dedup();
+        match &mut hits[..] {
+            [one] => std::mem::take(one),
+            _ => String::new(),
+        }
     }
 
     /// The class of the C++ method `id` ("" when it has none, or two).

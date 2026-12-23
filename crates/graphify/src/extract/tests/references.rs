@@ -501,7 +501,7 @@ func F[U any](l *Local, u U, vs ...Inner) (n int, err error) { return }
 
 // Upstream 0.9.88 on fixtures c1, c3, c6: a typedef name in a return or
 // parameter type gives references; `struct S` and primitive types give
-// nothing. Upstream has no node for a plain C struct, so its target is a stub (D-187).
+// nothing. A typedef of a struct with a node binds to that struct (D-254), any other name to a stub.
 #[test]
 fn test_c_references() {
     let (nodes, edges) = resolve_src(&[
@@ -529,21 +529,20 @@ Pt (*getfp(Arg a))(Inner) { return 0; }
     check_edges(
         &edges,
         &[
-            ["main.c:make_point()", "references", ":Point"],
-            ["main.c:area()", "references", ":Point"],
+            ["main.c:make_point()", "references", "types.h:Point"],
+            ["main.c:area()", "references", "types.h:Point"],
             ["main.c:area()", "references", ":Missing"],
             ["main.c:area()", "references", ":FILE"],
             ["main.c:getfp()", "references", ":Pt"],
             ["main.c:getfp()", "references", ":Arg"],
             ["main.c:paren()", "references", ":Missing"],
             ["main.c:PREFIX()", "references", ":FILE"],
-            ["kv.c:kvlen()", "references", ":kv"],
+            ["kv.c:kvlen()", "references", "kv.c:_kv"],
         ],
-        // struct Box is a tag, not a typedef name; a plain C struct is never bound to
+        // struct Box is a tag, not a typedef name
         &[
             ["main.c:make_point()", "references", "types.h:Box"],
-            ["main.c:make_point()", "references", "types.h:Point"],
-            ["kv.c:kvlen()", "references", "kv.c:_kv"],
+            ["kv.c:kvlen()", "references", "bench.c:kv"],
         ],
     );
     check_no_stubs(
@@ -551,6 +550,125 @@ Pt (*getfp(Arg a))(Inner) { return 0; }
         &[
             "uint32_t", "size_t", "Other", "Inner", "Box", "int", "name3",
         ],
+    );
+}
+
+// D-254 (#556): in plain C a typedef name the file sees through its quoted includes binds to the
+// struct, union or enum it names: a body the file sees, else the one body of a file that includes
+// the typedef (an opaque type). Anything less sure stays a stub.
+#[test]
+fn test_c_typedef_reference_binds_to_the_struct() {
+    let (_, edges) = resolve_src(&[
+        (
+            "lib/node.h",
+            "typedef struct node_s { int n; } node, *nodep;\ntypedef enum color { RED } color;\n",
+        ),
+        ("lib/all.h", "#include \"node.h\"\n"),
+        // An `extern "C"` header is read as C++, and an ERROR over the block costs it the typedef
+        // nodes: the typedefs still count, a tag the header only names is no body.
+        (
+            "api.h",
+            "#if defined (__cplusplus)\nextern \"C\" {\n#endif\n#define X\nX int z(void);\ntypedef struct ctx_s ctx;\ntypedef struct pub_s pub;\nstruct pub_s { int n; };\n#ifdef Q\nint q(void);\n#endif\n#if defined (__cplusplus)\n}\n#endif\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nint y(void);\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        ("impl.h", "#include \"api.h\"\nstruct ctx_s { int n; };\n"),
+        (
+            "api_use.c",
+            "#include \"api.h\"\nint h(ctx *c) { return 0; }\nint i(pub *p) { return 0; }\n",
+        ),
+        // Another program's struct of the same name.
+        ("tool/node.c", "typedef struct node { int z; } node;\n"),
+        (
+            "lib/use.c",
+            "#include \"all.h\"\nint a(node *n) { return 0; }\nint b(nodep n) { return 0; }\ncolor c(void) { return RED; }\n",
+        ),
+        ("lib/blind.c", "int d(node *n) { return 0; }\n"),
+        ("box.h", "typedef struct box box;\nbox *box_new(void);\n"),
+        ("box.c", "#include \"box.h\"\nstruct box { int n; };\n"),
+        ("other.c", "struct box { int unrelated; };\n"),
+        (
+            "user.c",
+            "#include \"box.h\"\nint e(box *b) { return 0; }\n",
+        ),
+        ("two.h", "typedef struct two two;\n"),
+        ("two_a.c", "#include \"two.h\"\nstruct two { int n; };\n"),
+        ("two_b.c", "#include \"two.h\"\nstruct two { int m; };\n"),
+        (
+            "two_use.c",
+            "#include \"two.h\"\nint f(two *t) { return 0; }\n",
+        ),
+        (
+            "user.cpp",
+            "#include \"box.h\"\nint g(box *b) { return 0; }\n",
+        ),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["lib/use.c:a()", "references", "lib/node.h:node_s"],
+            ["lib/use.c:b()", "references", "lib/node.h:node_s"],
+            ["lib/use.c:c()", "references", "lib/node.h:color"],
+            ["user.c:e()", "references", "box.c:box"],
+            ["api_use.c:h()", "references", "impl.h:ctx_s"],
+            ["api_use.c:i()", "references", "api.h:pub_s"],
+            ["lib/blind.c:d()", "references", ":node"],
+            // Two bodies include the typedef: which one is meant is unknown.
+            ["two_use.c:f()", "references", ":two"],
+            // C++ keeps D-187.
+            ["user.cpp:g()", "references", ":box"],
+        ],
+        &[],
+    );
+}
+
+// D-254: every typedef of the name the file reaches must name the same tag. A platform header that
+// gives the name another type, one with no node here too, leaves a stub.
+#[test]
+fn test_c_typedef_reference_with_another_typedef_in_reach_is_a_stub() {
+    let (_, edges) = resolve_src(&[
+        (
+            "p.h",
+            "#ifdef _WIN32\n#include \"win.h\"\n#else\n#include \"unix.h\"\n#endif\n",
+        ),
+        (
+            "win.h",
+            "typedef struct ent_s { char *n; } ent_t;\ntypedef struct thr_s { int n; } thr_t;\ntypedef struct anon_s { int n; } anon_t;\ntypedef struct cb_s { int n; } cb_t;\ntypedef struct arr_s { int n; } arr_t;\ntypedef struct same_s same_t;\nstruct same_s { int n; };\ntypedef struct a__b { int n; } ab_t;\n",
+        ),
+        (
+            "unix.h",
+            "#include <dirent.h>\ntypedef struct dirent ent_t;\ntypedef pthread_t thr_t;\ntypedef struct { int z; } anon_t;\ntypedef void (*cb_t)(node_t *n);\ntypedef int arr_t[4];\ntypedef struct same_s same_t;\n",
+        ),
+        // The same in an `extern "C"` header, which is read as C++.
+        (
+            "ext.h",
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef struct ext_s { int n; } ext_t;\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        (
+            "ext2.h",
+            "#include \"ext.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif\ntypedef pthread_t ext_t;\n#ifdef __cplusplus\n}\n#endif\n",
+        ),
+        // Node ids fold underscores: `a_b` is not the struct `a__b`.
+        ("tag.h", "typedef struct a_b t_t;\n"),
+        (
+            "u.c",
+            "#include \"p.h\"\n#include \"ext2.h\"\n#include \"tag.h\"\nint a(ent_t *x) { return 0; }\nint b(thr_t *x) { return 0; }\nint c(anon_t *x) { return 0; }\nint d(cb_t x) { return 0; }\nint e(arr_t x) { return 0; }\nint f(same_t *x) { return 0; }\nint g(ext_t *x) { return 0; }\nint h(t_t *x) { return 0; }\nint i(ab_t *x) { return 0; }\n",
+        ),
+        ("w.c", "#include \"win.h\"\nint j(ent_t *x) { return 0; }\n"),
+    ]);
+    check_edges(
+        &edges,
+        &[
+            ["u.c:a()", "references", ":ent_t"],
+            ["u.c:b()", "references", ":thr_t"],
+            ["u.c:c()", "references", ":anon_t"],
+            ["u.c:d()", "references", ":cb_t"],
+            ["u.c:e()", "references", ":arr_t"],
+            ["u.c:f()", "references", "win.h:same_s"],
+            ["u.c:g()", "references", ":ext_t"],
+            ["u.c:h()", "references", ":t_t"],
+            ["u.c:i()", "references", "win.h:a__b"],
+            ["w.c:j()", "references", "win.h:ent_s"],
+        ],
+        &[],
     );
 }
 

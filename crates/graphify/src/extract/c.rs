@@ -55,6 +55,7 @@ fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
             "preproc_include" => c_include(b, n, src),
             "declaration" | "type_definition" => {
                 c_static_decl(b, n, src);
+                c_typedef(b, n, src);
                 // A struct/union/enum can be introduced inside a declaration
                 // (`struct S {...} x;`) or a typedef (`typedef struct {...} S;`).
                 if let Some(spec) = n.child_by_field_name("type")
@@ -323,6 +324,44 @@ pub(super) fn register_kinds() {
 #[cfg(test)]
 #[path = "tests/c.rs"]
 mod c_tests;
+
+/// D-254: `K\tname\ttag` for each name `typedef struct tag {..} name, *name;` gives a struct,
+/// union or enum with a tag. The tag is empty for a typedef of anything else.
+pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+    let Some(spec) = n
+        .child_by_field_name("type")
+        .filter(|_| n.kind() == "type_definition")
+    else {
+        return;
+    };
+    let tag = match spec.kind() {
+        "struct_specifier" | "union_specifier" | "enum_specifier" => field_text(spec, "name", src),
+        _ => String::new(),
+    };
+    for i in 0..n.child_count() {
+        if n.field_name_for_child(i) != Some("declarator") {
+            continue;
+        }
+        let mut d = n.child(i);
+        while let Some(p) = d.filter(|d| d.kind() == "pointer_declarator") {
+            d = p.child_by_field_name("declarator");
+        }
+        // `(*name)(P)` and `name[4]` are no name of the struct; the name comes first in them.
+        let tag = match d {
+            Some(d) if d.kind() == "type_identifier" => tag.as_str(),
+            _ => "",
+        };
+        let mut found = false;
+        walk(d, |c| {
+            if !found && c.kind() == "type_identifier" {
+                found = true;
+                let name = node_text(c, src);
+                b.res.cpp_types.push(format!("K\t{name}\t{tag}"));
+            }
+            !found
+        });
+    }
+}
 
 /// `T\t\tname` for a function declared `static` (`static double log(double);`): a later
 /// definition of it without `static` keeps the internal linkage, in the file that includes it.
