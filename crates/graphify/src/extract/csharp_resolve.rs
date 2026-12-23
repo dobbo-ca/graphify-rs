@@ -957,6 +957,17 @@ impl CsIndex<'_> {
             .is_none_or(|&(low, max)| low <= argc && argc <= max)
     }
 
+    /// #349: the methods `name` that type `t` itself declares, of those the ones whose recorded
+    /// signature `argc` fits. A method with none (a nested type's) is never picked, so it cannot
+    /// hide a base class overload.
+    pub(crate) fn own(&self, t: &str, name: &str, argc: usize) -> Vec<String> {
+        let ids = list(&self.mkey, &format!("{t}\0{}", cs_key(name)));
+        ids.iter()
+            .filter(|id| self.sig.contains_key(*id) && self.fits(id, argc))
+            .cloned()
+            .collect()
+    }
+
     /// D-127: of the overloads among `ids`, the ones a call with `argc` arguments fits; `None`
     /// when there is nothing to pick from (fewer than two, none with a signature). Several that
     /// fit in one type are no pick: empty.
