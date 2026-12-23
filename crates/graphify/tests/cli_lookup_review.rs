@@ -216,6 +216,60 @@ fn importers_finds_an_external_module_by_its_source_name() {
     }
 }
 
+/// #555: an id folds case and punctuation, so an external module can share the id of another
+/// name. Only an import that spells the name as asked is one of its importers.
+#[test]
+fn importers_takes_no_external_import_of_another_spelling() {
+    let d = TempDir::new();
+    d.write("py/_typing.py", "T = 1\n");
+    d.write(
+        "py/a.py",
+        "from typing import Any\nfrom py._typing import T\n",
+    );
+    d.write("py/b.py", "from typing import Any\n");
+    d.write("py/Queue.py", "Q = 1\n");
+    d.write("py/c.py", "from queue import Queue\n");
+    d.write("src/Events.ts", "export const Events = 1;\n");
+    d.write(
+        "src/a.ts",
+        "import { EventEmitter } from \"events\";\nimport { Events } from \"./Events\";\n",
+    );
+    d.write("src/b.ts", "import { Events } from \"events\";\n");
+    d.write("src/node-http.js", "exports.x = 1;\n");
+    d.write(
+        "src/c.js",
+        "const h = require('node:http');\nconst { x } = require('./node-http');\n",
+    );
+    d.write(
+        "src/d.js",
+        "const h = require('node:http');\nconst t = require('node:test');\nh('node-test');\n",
+    );
+    d.write("src/e.ts", "import {\n  k,\n} from \"@scope/pkg\";\n");
+    d.write("src/f.ts", "import k from \"@scope/pkg/sub\";\n");
+    d.write("j/TypeToken.java", "package j;\nclass TypeToken {}\n");
+    d.write(
+        "j/A.java",
+        "package j;\nimport com.google.common.reflect.TypeToken;\nclass A {}\n",
+    );
+    let r = go(&d, &["update", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for (name, want) in [
+        ("_typing", "py/a.py:2"),
+        ("typing", "py/a.py:1\npy/b.py:1"),
+        ("Queue", "no importers recorded for 'Queue'"),
+        ("Events", "src/a.ts:2"),
+        ("events", "src/a.ts:1\nsrc/b.ts:1"),
+        ("node-http", "src/c.js:2"),
+        ("node:http", "src/c.js:1\nsrc/d.js:1"),
+        ("@scope/pkg", "src/e.ts:1\nsrc/f.ts:1"),
+        ("TypeToken", "no importers recorded for 'TypeToken'"),
+    ] {
+        let r = go(&d, &["importers", name]);
+        assert_eq!(r.stdout.trim(), want, "{name}: {}", r.stderr);
+    }
+    assert_eq!(go(&d, &["importers", "node-test"]).code, Some(4));
+}
+
 #[test]
 fn a_line_starting_with_a_deref_is_not_a_comment() {
     if !common::rg_usable("a_line_starting_with_a_deref_is_not_a_comment") {

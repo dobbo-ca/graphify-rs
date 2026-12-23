@@ -810,15 +810,16 @@ fn is_target(n: &Node, target: &str, exact: bool) -> bool {
         .any(|c| !c.is_empty() && want.contains(c))
 }
 
-/// The ids of the external modules `target` names as the source writes it (`encoding/json`,
-/// `os.path`, `@scope/pkg`). The stub of an external import has no source file and is labelled by
-/// its id: the name's own, with the prefix `go_pkg_` for Go and `ref_` for JS and TS (D-175,
-/// D-181). A node with a source file is never one. An id folds punctuation, so the importing file
-/// must also hold the name as typed when it can be read: `encoding_json` is not `encoding/json`.
-fn external_ids<'a>(v: &View<'a>, target: &str) -> HashSet<&'a str> {
+/// The import links of the external module `target` names as the source writes it
+/// (`encoding/json`, `os.path`, `@scope/pkg`). The stub of an external import has no source file
+/// and is labelled by its id: the name's own, with the prefix `go_pkg_` for Go and `ref_` for JS
+/// and TS (D-175, D-181). A node with a source file is never one. An id folds case and
+/// punctuation, so each import must also spell the name (`names_module`): `typing` is not
+/// `_typing`. A stub whose id is `target` itself is left to `is_target`.
+fn external_links<'a>(v: &View<'a>, target: &str) -> Vec<&'a Link> {
     let id = make_id(&[target]);
     if id.is_empty() || target.starts_with(['.', '/']) {
-        return HashSet::new();
+        return Vec::new();
     }
     let ids = [
         make_id(&["go", "pkg", target]),
@@ -827,27 +828,56 @@ fn external_ids<'a>(v: &View<'a>, target: &str) -> HashSet<&'a str> {
     ];
     v.g.links
         .iter()
-        .filter(|l| IMPORTS.contains(&l.relation.as_str()) && ids.contains(&l.target))
         .filter(|l| {
-            let lines = v.lines(&l.source_file);
-            lines.is_empty() || lines.iter().any(|t| t.contains(target))
+            IMPORTS.contains(&l.relation.as_str())
+                && l.target != target
+                && ids.contains(&l.target)
+                && v.by_id
+                    .get(l.target.as_str())
+                    .is_some_and(|n| n.source_file.is_empty())
+                && names_module(v, l, target, l.target != ids[2])
         })
-        .filter_map(|l| v.by_id.get(l.target.as_str()))
-        .filter(|n| n.source_file.is_empty())
-        .map(|n| n.id.as_str())
         .collect()
 }
 
+/// Whether the source of the import `l` spells the module `target`; an unreadable one does not.
+/// Go, JS and TS (`quoted`) write the whole string, or a subpath of the package, on the first
+/// line with a quote. Other languages write a whole dotted name on the import's own line, and an
+/// imported member (`from queue import Queue`), an alias or a comment is not the module.
+fn names_module(v: &View<'_>, l: &Link, target: &str, quoted: bool) -> bool {
+    let Some(at) = line_of(&l.source_location).filter(|n| *n > 0) else {
+        return false;
+    };
+    let lines = v.lines(&l.source_file);
+    let mut rest = lines.iter().skip(at as usize - 1);
+    if quoted {
+        let quotes = ['"', '\'', '`'];
+        return rest.find(|t| t.contains(quotes)).is_some_and(|t| {
+            quotes.iter().any(|q| {
+                t.contains(&format!("{q}{target}{q}")) || t.contains(&format!("{q}{target}/"))
+            })
+        });
+    }
+    let Some(line) = rest.next() else {
+        return false;
+    };
+    let head = [" import ", " as ", "{", " #", " //"]
+        .iter()
+        .fold(line.trim(), |h, cut| h.split(cut).next().unwrap_or(h));
+    let part = |c: char| c.is_alphanumeric() || "_$@#.:/\\-".contains(c);
+    head.match_indices(target)
+        .any(|(i, _)| !head[..i].ends_with(part) && !head[i + target.len()..].starts_with(part))
+}
+
 fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let mut ids = external_ids(v, target);
-    let external = !ids.is_empty();
-    ids.extend(
+    let external = external_links(v, target);
+    let ids: HashSet<&str> =
         v.g.nodes
             .iter()
-            .filter(|n| is_target(n, target, external))
-            .map(|n| n.id.as_str()),
-    );
-    if ids.is_empty() {
+            .filter(|n| is_target(n, target, !external.is_empty()))
+            .map(|n| n.id.as_str())
+            .collect();
+    if ids.is_empty() && external.is_empty() {
         w!(stderr, "not found: no file or module matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
     }
@@ -856,6 +886,7 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
         v.g.links
             .iter()
             .filter(|l| IMPORTS.contains(&l.relation.as_str()) && ids.contains(l.target.as_str()))
+            .chain(external)
     {
         let file = match l.source_file.as_str() {
             "" => v
