@@ -6,9 +6,12 @@ RUN rustup component add rustfmt clippy && rustup target add aarch64-unknown-lin
 # ripgrep: the `callers` cross-check tests (cli_lookup, cli_lookup_review) run it. Under qemu-user
 # (the aarch64 stages) the x86 rg cannot start from an aarch64 process, and those tests skip.
 RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo install cargo-deny --locked --version ~0.18
 WORKDIR /src
+
+# cargo-deny has its own stage: only `ci` runs it, so the other stages do not compile it. No
+# registry cache mount: this stage runs in parallel with stages that write that cache.
+FROM toolchain AS deny
+RUN cargo install cargo-deny --locked --version ~0.18
 
 FROM toolchain AS src
 COPY . .
@@ -90,6 +93,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 # No C in the build graph: the ban list in deny.toml.
+COPY --from=deny /usr/local/cargo/bin/cargo-deny /usr/local/cargo/bin/
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     cargo deny --locked check
 # /gotest holds the large Go test inputs (see the testinputs stage) and /ucd the pinned UCD files
