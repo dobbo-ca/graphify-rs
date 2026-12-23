@@ -397,9 +397,15 @@ fn fmt_loc(file: &str, line: Option<u32>) -> String {
     }
 }
 
-fn fmt_def(v: &View<'_>, n: &Node) -> String {
-    let loc = fmt_loc(&n.source_file, node_line(n));
-    match v.text(&n.source_file, node_line(n)) {
+/// Where `n` is written: its source, and the definition of a folded C++ member (D-260).
+fn sites(n: &Node) -> impl Iterator<Item = (&str, Option<u32>)> {
+    let def = n.definition().map(|(f, l)| (f, line_of(l)));
+    std::iter::once((n.source_file.as_str(), node_line(n))).chain(def)
+}
+
+fn fmt_def(v: &View<'_>, file: &str, line: Option<u32>) -> String {
+    let loc = fmt_loc(file, line);
+    match v.text(file, line) {
         t if t.is_empty() => loc,
         t => format!("{loc}  {t}"),
     }
@@ -492,7 +498,7 @@ fn resolve_with<'a>(v: &View<'a>, name: &str, filter: Filter) -> Vec<&'a Node> {
                     return false;
                 }
                 if let Some(f) = file
-                    && !path_matches(&n.source_file, f)
+                    && !sites(n).any(|(sf, _)| path_matches(sf, f))
                 {
                     return false;
                 }
@@ -549,7 +555,7 @@ fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Resu
         nodes.len()
     )?;
     for n in nodes {
-        w!(stderr, "  {}\n", fmt_def(v, n))?;
+        w!(stderr, "  {}\n", fmt_def(v, &n.source_file, node_line(n)))?;
     }
     Err(Error::Exit(EXIT_AMBIGUOUS))
 }
@@ -583,7 +589,9 @@ fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(),
         return not_found(v, stderr, name);
     }
     for n in nodes {
-        w!(stdout, "{}\n", fmt_def(v, n))?;
+        for (file, line) in sites(n) {
+            w!(stdout, "{}\n", fmt_def(v, file, line))?;
+        }
     }
     Ok(())
 }
@@ -1010,9 +1018,10 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         let next =
             v.g.nodes
                 .iter()
-                .filter(|m| m.source_file == n.source_file && !kids.contains(m.id.as_str()))
+                .filter(|m| !kids.contains(m.id.as_str()))
                 .filter(|m| !NON_SYMBOL.contains(&m.file_type.as_str()) && !is_file_node(m))
-                .filter_map(node_line)
+                .flat_map(sites)
+                .filter_map(|(f, l)| l.filter(|_| f == n.source_file))
                 .map(|l| l as usize)
                 .filter(|l| *l > start)
                 .min();
@@ -1103,7 +1112,19 @@ fn decorated_start(lines: &[String], start: usize) -> usize {
 
 /// `show NAME`: the symbol's source, from its start line to its end line.
 fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let node = resolve_one(v, stderr, name)?;
+    let mut node = resolve_one(v, stderr, name)?;
+    // D-260: the body of a folded C++ member, unless `FILE:` names only its header.
+    let at_def;
+    if let Some((file, loc)) = node.definition()
+        && split_name(name).0.is_none_or(|f| path_matches(file, f))
+    {
+        at_def = Node {
+            source_file: file.to_string(),
+            source_location: loc.to_string(),
+            ..node.clone()
+        };
+        node = &at_def;
+    }
     let file = &node.source_file;
     let lines = v.lines(file);
     let Some(start) = node_line(node)
@@ -1158,32 +1179,24 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
     let files: HashSet<&str> =
         v.g.nodes
             .iter()
-            .map(|n| n.source_file.as_str())
+            .flat_map(sites)
+            .map(|(sf, _)| sf)
             .filter(|sf| in_file(sf))
             .collect();
     if files.is_empty() {
         w!(stderr, "not found: no file matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
     }
-    let mut rows: Vec<(&str, u32, &str, &str)> =
-        v.g.nodes
-            .iter()
-            .filter(|n| {
-                files.contains(n.source_file.as_str())
-                    && !NON_SYMBOL.contains(&n.file_type.as_str())
-                    && !is_file_node(n)
-            })
-            .map(|n| {
-                (
-                    node_key(n).0,
-                    node_key(n).1,
-                    n.label.as_str(),
-                    n.id.as_str(),
-                )
-            })
-            .collect();
+    let mut rows: Vec<(&str, u32, &str, &str)> = v
+        .g
+        .nodes
+        .iter()
+        .filter(|n| !NON_SYMBOL.contains(&n.file_type.as_str()) && !is_file_node(n))
+        .flat_map(|n| sites(n).map(|(f, l)| (f, l.unwrap_or(0), n.label.as_str(), n.id.as_str())))
+        .filter(|r| files.contains(r.0))
+        .collect();
     rows.sort();
-    rows.dedup_by(|a, b| a.3 == b.3);
+    rows.dedup_by(|a, b| (a.0, a.3) == (b.0, b.3));
     if rows.is_empty() {
         return w!(stdout, "no symbols recorded for '{target}'\n");
     }
@@ -1366,7 +1379,8 @@ fn rg_misses(
                 v.g.nodes
                     .iter()
                     .filter(|n| simple(symbol(&n.label)) == name)
-                    .filter_map(|n| node_line(n).map(|l| (n.source_file.as_str(), l))),
+                    .flat_map(sites)
+                    .filter_map(|(f, l)| l.map(|l| (f, l))),
             )
             .collect();
     let mut misses = Vec::new();

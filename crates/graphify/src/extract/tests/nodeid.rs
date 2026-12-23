@@ -137,7 +137,7 @@ fn test_sibling_owner_rules() {
     );
 }
 
-/// An out-of-line C++ method stays under its class in the sibling header.
+/// An out-of-line C++ method is the method its class in the sibling header declares (D-260).
 #[test]
 fn test_cpp_out_of_line_method_owner_in_header() {
     let (nodes, edges) = resolve_src(&[
@@ -151,13 +151,13 @@ fn test_cpp_out_of_line_method_owner_in_header() {
         ),
     ]);
     assert!(
-        has(&nodes, ["lib/foo.cpp", "Foo.bar()"]),
-        "missing Foo.bar() in foo.cpp: {nodes:?}"
+        has(&nodes, ["lib/foo.h", "Foo.bar()"]) && !has(&nodes, ["lib/foo.cpp", "Foo.bar()"]),
+        "Foo.bar() is not one node in foo.h: {nodes:?}"
     );
     for want in [
-        ["lib/foo.h:Foo", "method", "lib/foo.cpp:Foo.bar()"],
-        ["lib/foo.cpp:foo.cpp", "contains", "lib/foo.cpp:Foo.bar()"],
-        ["lib/foo.cpp:Foo.bar()", "calls", "lib/foo.h:Foo.baz()"],
+        ["lib/foo.h:Foo", "method", "lib/foo.h:Foo.bar()"],
+        ["lib/foo.cpp:foo.cpp", "contains", "lib/foo.h:Foo.bar()"],
+        ["lib/foo.h:Foo.bar()", "calls", "lib/foo.h:Foo.baz()"],
     ] {
         assert!(has(&edges, want), "missing edge {want:?}\n{edges:?}");
     }

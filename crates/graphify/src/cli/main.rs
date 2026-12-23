@@ -1544,6 +1544,9 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         ex.node.file_type,
         loc_of(&ex.node)
     )?;
+    if let Some((file, loc)) = ex.node.definition() {
+        w!(stdout, "  defined in {file} {loc}\n")?;
+    }
     if let Some(line) = crate::reflect::explain_line(&g.path, &ex.node.id) {
         w!(stdout, "{line}\n")?;
     }

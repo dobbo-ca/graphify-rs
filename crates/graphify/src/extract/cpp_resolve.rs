@@ -12,7 +12,7 @@
 //! - the class is defined more than once (two `Impl` structs in two files);
 //! - the call goes through a smart pointer with `.` (`p.reset()` is the pointer's own).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::extract::Result;
 use crate::model::{Edge, Loc, Node, Relation};
@@ -86,9 +86,20 @@ pub(crate) struct CppTypes {
     c_typedefs: HashMap<String, Vec<(String, String)>>,
 }
 
-/// `(file, id, class, name, sig)` of a method declaration, or `(file, id, qualifier, name, sig)`
-/// of an out-of-line definition of a class another file declares (the `Y` facts).
+/// `(file, id, class path, name, sig)` of a method declaration (a `Y` fact), or of a class (see
+/// `new`).
 type Fact<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+
+/// An out-of-line definition of a member of a class another file declares (a `Y` fact).
+struct MemberDef<'a> {
+    file: &'a str,
+    id: &'a str,
+    /// The namespace blocks it is written in, and its qualifier.
+    ns: &'a str,
+    qual: &'a str,
+    name: &'a str,
+    sig: &'a str,
+}
 
 /// What a C++ definition is for a bare call.
 #[derive(PartialEq, Eq)]
@@ -104,10 +115,13 @@ fn anon(path: &str, file: &str) -> String {
 }
 
 /// Each file with the files its `#include "..."` lines name, however far.
-/// An include in `skip` (`(file, spec)`) is not followed.
+/// An include in `skip` (`(file, spec)`) is not followed. With `root`, one that names a file from
+/// the root of the corpus (`"table/block.h"`) is.
+// ponytail: only the folds pass `root`: for `visible` and `fn_kind` it could move a call edge.
 fn include_closure(
     results: &[Result],
     skip: &HashSet<(&str, &str)>,
+    root: bool,
 ) -> HashMap<String, Vec<String>> {
     let files: HashSet<&str> = results.iter().map(|r| r.file.as_str()).collect();
     let norm = |dir: &str, spec: &str| -> String {
@@ -138,7 +152,7 @@ fn include_closure(
                 let tail = format!("/{}", i.spec.trim_start_matches("../"));
                 files
                     .iter()
-                    .filter(|f| f.ends_with(&tail))
+                    .filter(|f| f.ends_with(&tail) || (root && **f == i.spec))
                     .map(|f| f.to_string())
                     .collect()
             };
@@ -204,7 +218,9 @@ fn line_of(loc: Loc) -> u32 {
 impl CppTypes {
     pub(crate) fn new(results: &[Result]) -> CppTypes {
         let mut x = CppTypes::default();
-        let (mut decls, mut defs): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
+        let (mut decls, mut defs): (Vec<Fact>, Vec<MemberDef>) = (Vec::new(), Vec::new());
+        // D-260: `(file, full path)` of each class definition (`K`).
+        let mut bodies: Vec<(&str, &str)> = Vec::new();
         // D-150: `(file, ns path, name, id)` of a plain class forward declaration (`W`) and of
         // a class definition (`H`), and the `(file, spec)` includes under a conditional (`Z`).
         let (mut fwds, mut heads): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
@@ -323,9 +339,15 @@ impl CppTypes {
                 ["Y", "d", id, class, name, sig] => {
                     decls.push((file.as_str(), id, class, name, sig))
                 }
-                ["Y", "f", id, chain, name, sig] => {
-                    defs.push((file.as_str(), id, chain, name, sig))
-                }
+                ["Y", "f", id, ns, qual, name, sig] => defs.push(MemberDef {
+                    file,
+                    id,
+                    ns,
+                    qual,
+                    name,
+                    sig,
+                }),
+                ["K", path] => bodies.push((file, path)),
                 ["W", path, name, id] => fwds.push((file.as_str(), id, path, name, "")),
                 ["H", path, name, id] => heads.push((file.as_str(), id, path, name, "")),
                 ["Z", spec] => {
@@ -339,7 +361,7 @@ impl CppTypes {
                 _ => {}
             }
         }
-        x.closure = include_closure(results, &HashSet::new());
+        x.closure = include_closure(results, &HashSet::new(), false);
         if !x.class_of.is_empty() {
             for n in results.iter().flat_map(|r| &r.nodes) {
                 if let Some(c) = x.class_of.get(&n.id)
@@ -355,9 +377,12 @@ impl CppTypes {
             }
         }
         x.nested_types(results);
-        x.folds = x.prove_folds(&decls, &defs);
+        if !defs.is_empty() {
+            let closure = include_closure(results, &HashSet::new(), true);
+            x.folds = x.prove_folds(&decls, &defs, &bodies, &closure);
+        }
         if !fwds.is_empty() {
-            x.forwards = prove_forwards(&include_closure(results, &cond), &fwds, &heads);
+            x.forwards = prove_forwards(&include_closure(results, &cond, false), &fwds, &heads);
         }
         x
     }
@@ -440,46 +465,125 @@ impl CppTypes {
         }
     }
 
-    /// B12: the out-of-line definitions that are the one definition of the one declaration of a
-    /// zero-argument member. Upstream proves only these, and so does this: the definition is
-    /// written `ns::Class::name` with `ns` a namespace of the corpus, only one file defines
-    /// `Class` and it declares the member once (no overload), the signatures (return type,
-    /// cv/ref, `noexcept`) are equal, no other definition has the same qualifier and name, and
-    /// the definition's file includes the declaration's.
-    fn prove_folds(&self, decls: &[Fact], defs: &[Fact]) -> Vec<(String, String, String)> {
+    /// The full path `path` of a class in `file`, without the inline namespaces it names.
+    fn class_path(&self, path: &str, file: &str) -> String {
+        let full = anon(path, file);
+        let (mut pre, mut out) = (String::new(), Vec::new());
+        for seg in full.split("::") {
+            if !pre.is_empty() {
+                pre.push_str("::");
+            }
+            pre.push_str(seg);
+            if !self.inline.contains(&pre) {
+                out.push(seg);
+            }
+        }
+        out.join("::")
+    }
+
+    /// B12, D-260: the out-of-line definitions that are the definitions of the declarations of
+    /// one member. A definition names its class by the namespace blocks around it and its
+    /// qualifier, or at file level by a `using namespace` of its file. The member folds when the
+    /// corpus defines that class once, its declarations lie in one file and its definitions in
+    /// another that includes it, and the two have the same signatures (return type, parameter
+    /// types, cv/ref, `noexcept`): each overload declared is defined there, and no other.
+    fn prove_folds(
+        &self,
+        decls: &[Fact],
+        defs: &[MemberDef],
+        bodies: &[(&str, &str)],
+        closure: &HashMap<String, Vec<String>>,
+    ) -> Vec<(String, String, String)> {
+        // (class path, member) to the `(file, id, sig)` of its declarations or definitions.
+        type Members<'a> = BTreeMap<(String, &'a str), Vec<(&'a str, &'a str, &'a str)>>;
+        let mut classes: HashMap<String, usize> = HashMap::new();
+        for (file, path) in bodies {
+            *classes.entry(self.class_path(path, file)).or_default() += 1;
+        }
+        let mut declared: Members = BTreeMap::new();
+        for &(file, id, path, name, sig) in decls {
+            declared
+                .entry((self.class_path(path, file), name))
+                .or_default()
+                .push((file, id, sig));
+        }
+        // File to the namespaces its file-level `using namespace` lines name.
+        let mut using: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (file, scope, ns, kind) in &self.usings {
+            if scope.is_empty() && kind == "d" {
+                using.entry(file).or_default().push(ns);
+            }
+        }
+        let mut defined: Members = BTreeMap::new();
+        for d in defs {
+            let mut paths = vec![d.qual.to_string()];
+            if d.ns.is_empty() {
+                let using = using.get(d.file).into_iter().flatten();
+                paths.extend(using.map(|ns| format!("{ns}::{}", d.qual)));
+            } else {
+                paths[0] = format!("{}::{}", d.ns, d.qual);
+            }
+            for p in &mut paths {
+                *p = self.class_path(p, d.file);
+            }
+            let own = paths[0].clone();
+            paths.sort();
+            paths.dedup();
+            paths.retain(|p| classes.contains_key(p));
+            let path = match &paths[..] {
+                [one] => one.clone(),
+                _ => own,
+            };
+            defined
+                .entry((path, d.name))
+                .or_default()
+                .push((d.file, d.id, d.sig));
+        }
+        // An id ignores the namespace: one that two members share stands for neither.
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for group in declared.values().chain(defined.values()) {
+            let ids: HashSet<&str> = group.iter().map(|m| m.1).collect();
+            for id in ids {
+                *uses.entry(id).or_default() += 1;
+            }
+        }
+        // The one `(file, id)` of a group and its signatures, all known and all different.
+        let one = |group: &[(&str, &str, &str)]| {
+            let (file, id, _) = group[0];
+            let mut sigs: Vec<String> = group.iter().map(|m| m.2.to_string()).collect();
+            sigs.sort();
+            sigs.dedup();
+            (group.iter().all(|m| m.0 == file && m.1 == id)
+                && sigs.len() == group.len()
+                && !sigs[0].is_empty()
+                && uses[id] == 1)
+                .then(|| (file.to_string(), id.to_string(), sigs))
+        };
         let mut out = Vec::new();
-        for &(file, id, chain, name, sig) in defs {
-            let parts: Vec<&str> = chain.split("::").collect();
-            let Some((&class, outer)) = parts.split_last() else {
+        for (key, group) in &defined {
+            let Some(decl) = declared.get(key) else {
                 continue;
             };
-            let mut hit = decls.iter().filter(|c| c.2 == class && c.3 == name);
-            let (Some(&(dfile, did, _, _, dsig)), None) = (hit.next(), hit.next()) else {
+            let (Some((file, id, sigs)), Some((dfile, did, dsigs))) = (one(group), one(decl))
+            else {
                 continue;
             };
-            let proven = !sig.is_empty()
-                && sig == dsig
+            if sigs == dsigs
                 && !did.is_empty()
-                && !outer.is_empty()
-                && outer.iter().all(|o| self.namespaces.contains(*o))
                 && dfile != file
-                && defs.iter().filter(|c| c.2 == chain && c.3 == name).count() == 1
-                && self.classes.get(class).is_some_and(|at| at.len() == 1)
-                && self.class_in(class, &[dfile.to_string()])
-                && self
-                    .closure
-                    .get(file)
-                    .is_some_and(|f| f.iter().any(|g| g == dfile));
-            if proven {
-                out.push((id.to_string(), did.to_string(), file.to_string()));
+                && classes.get(&key.0) == Some(&1)
+                && closure.get(&file).is_some_and(|f| f.contains(&dfile))
+            {
+                out.push((id, did, file));
             }
         }
         out
     }
 
-    /// B12: each folded definition becomes its declaration. The definition's node and its
-    /// `contains` edges go; the edges it had (its calls, its signature, the calls to it) move to
-    /// the declaration's node, which records where the definition is.
+    /// B12: each folded definition becomes its declaration. The definition's node goes, and its
+    /// `method` edge, which the declaration has; its other edges (its file's `contains`, its
+    /// calls, its signature, the calls to it) move to the declaration's node, which records where
+    /// the definition is.
     pub(crate) fn fold_members(&self, nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
         if self.folds.is_empty() {
             return;
@@ -510,8 +614,7 @@ impl CppTypes {
         }
         for part in edges.iter_mut() {
             part.retain(|e| {
-                !(matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
-                    && to.contains_key(e.target.as_str()))
+                !(e.relation == Relation::METHOD && to.contains_key(e.target.as_str()))
             });
             for e in part.iter_mut() {
                 if let Some(&(x, _)) = to.get(e.source.as_str()) {

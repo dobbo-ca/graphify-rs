@@ -1758,17 +1758,7 @@ fn a_zero_argument_definition_folds_into_its_declaration() {
 }
 
 #[test]
-fn a_definition_with_arguments_or_another_signature_stays_separate() {
-    let hdr = "namespace api { class Service { public: int Go(int n); int Run(); }; }\n";
-    let (nodes, _) = node_attrs(&[
-        ("api.hpp", hdr),
-        (
-            "impl.cpp",
-            "#include \"api.hpp\"\nint Assist() { return 1; }\nint api::Service::Go(int n) { return Assist(); }\nint api::Service::Run() { return Assist(); }\n",
-        ),
-    ]);
-    assert_eq!(count_of(&nodes, "Service.Go()"), 2, "{nodes:?}");
-    assert_eq!(count_of(&nodes, "Service.Run()"), 1, "{nodes:?}");
+fn a_definition_with_another_signature_stays_separate() {
     for (decl, def) in [
         ("int Run();", "long api::Service::Run() {}"),
         ("int Run() const;", "int api::Service::Run() {}"),
@@ -1790,21 +1780,152 @@ fn count_of(nodes: &Attrs, label: &str) -> usize {
     nodes.iter().filter(|n| n.0 == label).count()
 }
 
-// A class named without a namespace is not proven: the qualifier could be a namespace.
+// #557 (D-260): the class is named by its full path (the namespace blocks, then the qualifier)
+// and the parameter types are part of the signature.
 #[test]
-fn a_definition_without_a_namespace_qualifier_does_not_fold() {
-    let (nodes, _) = node_attrs(&[
+fn a_definition_folds_with_arguments_in_a_namespace_block_and_without_a_namespace() {
+    let body = "class Svc {\npublic:\n  void Run() const;\n  int Go(const std::string &name, int n = 3, char* = nullptr);\n};\n";
+    let defs = "void Svc::Run() const {}\nint Svc::Go(const string& s, int count, char *p) { return Assist(); }\n";
+    let outer = body.replace(
+        "class Svc {\npublic:",
+        "class Out { public:\nclass Svc {\npublic:",
+    );
+    let cases = [
+        (body.to_string(), defs.to_string()),
         (
-            "service.hpp",
-            "class Service { public: void Run() const; };\n",
+            format!("namespace a::b {{\n{body}}}\n"),
+            format!("namespace a {{ namespace b {{\n{defs}}} }}\n"),
         ),
         (
-            "service.cpp",
-            "#include \"service.hpp\"\nvoid Service::Run() const {}\n",
+            format!("namespace a {{\n{body}}}\n"),
+            format!("using namespace a;\n{defs}"),
+        ),
+        (
+            format!("namespace a {{ inline namespace v1 {{\n{body}}} }}\n"),
+            format!("namespace a {{\n{defs}}}\n"),
+        ),
+        (
+            format!("namespace a {{\n{outer}}};\n}}\n"),
+            format!(
+                "namespace a {{\n{}}}\n",
+                defs.replace("Svc::", "Out::Svc::")
+            ),
+        ),
+    ];
+    for (h, d) in &cases {
+        let cpp = format!("#include \"../inc/svc.h\"\nint Assist() {{ return 1; }}\n{d}");
+        let (nodes, edges) = node_attrs(&[
+            ("inc/svc.h", h),
+            ("src/svc.cpp", &cpp),
+            (
+                "src/use.cpp",
+                "#include \"../inc/svc.h\"\nint Use(Svc& s) { return s.Go(\"x\"); }\n",
+            ),
+        ]);
+        for m in ["Svc.Run()", "Svc.Go()"] {
+            assert_eq!(count_of(&nodes, m), 1, "{m} {h}{d}: {nodes:?}");
+            assert!(
+                nodes.iter().any(|n| n.0 == m
+                    && n.2[0] == ("definition_file".to_string(), "src/svc.cpp".to_string())),
+                "{m} {h}{d}: {nodes:?}"
+            );
+            assert!(has(&edges, "Svc", "method", m), "{m} {h}{d}: {edges:?}");
+            assert!(has(&edges, "svc.cpp", "contains", m), "{edges:?}");
+        }
+        assert!(has(&edges, "Svc.Go()", "calls", "Assist()"), "{edges:?}");
+        assert!(has(&edges, "Use()", "calls", "Svc.Go()"), "{edges:?}");
+    }
+}
+
+#[test]
+fn an_include_from_the_root_proves_a_fold() {
+    let (nodes, _) = node_attrs(&[
+        ("table/svc.h", "class Svc { public: int Go(int n); };\n"),
+        (
+            "table/svc.cc",
+            "#include \"table/svc.h\"\nint Svc::Go(int n) { return n; }\n",
         ),
     ]);
-    assert_eq!(count_of(&nodes, "Service.Run()"), 2, "{nodes:?}");
-    assert!(nodes.iter().all(|n| n.2.is_empty()), "{nodes:?}");
+    assert_eq!(count_of(&nodes, "Svc.Go()"), 1, "{nodes:?}");
+}
+
+#[test]
+fn overloads_fold_only_as_a_whole() {
+    let h = "class Svc { public:\nvoid Put(int a);\nvoid Put(double b);\n};\n";
+    let inc = "#include \"svc.h\"\n";
+    let both = format!("{inc}void Svc::Put(int a) {{}}\nvoid Svc::Put(double b) {{}}\n");
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("svc.cpp", &both)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
+    let one = format!("{inc}void Svc::Put(int a) {{}}\n");
+    let two = format!("{inc}void Svc::Put(double b) {{}}\n");
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one), ("b.cpp", &two)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    // One overload has its body in the class: the node there is a definition already.
+    let inline = h.replace("(int a);", "(int a) {}");
+    let (nodes, _) = node_attrs(&[("svc.h", &inline), ("svc.cpp", &two)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+}
+
+// No proof, no fold: each case differs from a folding one in one thing.
+#[test]
+fn an_unproven_definition_with_arguments_stays_separate() {
+    let class = "class Svc { public:\nint Go(int n);\n};\n";
+    let def = "int Svc::Go(int n) { return n; }\n";
+    let inc = "#include \"svc.h\"\n";
+    let ns = |n: &str, b: &str| format!("namespace {n} {{\n{b}}}\n");
+    for (case, h, cpp) in [
+        ("no include", class.to_string(), def.to_string()),
+        (
+            "parameter type",
+            class.to_string(),
+            format!("{inc}{}", def.replace("(int n)", "(long n)")),
+        ),
+        (
+            "other namespace",
+            ns("a", class),
+            format!("{inc}{}", ns("b", def)),
+        ),
+        (
+            "anonymous namespace",
+            ns("", class),
+            format!("{inc}{}", ns("", def)),
+        ),
+        (
+            "two classes of one id",
+            ns("a", class) + &ns("b", class),
+            format!("{inc}{}", ns("a", def)),
+        ),
+        (
+            "two using directives",
+            ns("a", class) + &ns("b", class),
+            format!("{inc}using namespace a;\nusing namespace b;\n{def}"),
+        ),
+        (
+            "two using directives, two nodes",
+            "namespace a { class svc { public: int Go(int n); }; }\nnamespace b { class Out { public:\nclass svc { public: int Go(int n); }; }; }\n".to_string(),
+            format!(
+                "{inc}using namespace a;\nusing namespace b::Out;\n{}",
+                def.replace("Svc", "svc")
+            ),
+        ),
+        (
+            "class defined twice",
+            format!("#if X\n{class}#else\n{class}#endif\n"),
+            format!("{inc}{def}"),
+        ),
+        (
+            "definition under a conditional",
+            class.to_string(),
+            format!("{inc}#if X\n{def}#endif\n"),
+        ),
+    ] {
+        let (nodes, _) = node_attrs(&[("svc.h", &h), ("svc.cpp", &cpp)]);
+        let go = count_of(&nodes, "Svc.Go()") + count_of(&nodes, "svc.Go()");
+        assert!(go >= 2, "{case}: {nodes:?}");
+        assert!(nodes.iter().all(|n| n.2.is_empty()), "{case}: {nodes:?}");
+    }
 }
 
 // d99/cppsplit2: `Foo::run` calls `say()`, and Foo declares `say` (twice: two headers): the
