@@ -33,7 +33,7 @@ impl std::error::Error for RelError {}
 
 /// A `PathBuf` from raw bytes (file names need not be UTF-8).
 pub(crate) fn path_of(b: Vec<u8>) -> PathBuf {
-    PathBuf::from(OsString::from_vec(b)) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
+    PathBuf::from(OsString::from_vec(b))
 }
 
 /// A `String` from bytes that are valid UTF-8 by construction (whole pieces of a `&str` and ASCII
