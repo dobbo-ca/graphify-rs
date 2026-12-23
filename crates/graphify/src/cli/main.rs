@@ -1394,19 +1394,25 @@ fn ask_depth(s: &str) -> Result<i64, Error> {
 /// Go `cmdAsk`: `ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]...
 /// [--no-tests] [--exclude REGEX]... [--graph path]`. `--no-tests` and `--exclude` (a regex on a
 /// node's source file) drop the nodes before seeding and traversal, as upstream `query`. Any other flag is ignored, as Go and upstream do.
+///
+/// The flags may come before the question (#564; Go and upstream take the first argument as the
+/// question). `--` ends them. A flag `ask` does not know before a question, or no question at
+/// all, is the usage; an unknown flag that is alone stays the question.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    const USAGE: &str = r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#;
     let args = strs(args);
-    let Some(question) = args.first() else {
-        return Err(Error::Msg(
-            r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#
-                .to_string(),
-        ));
+    // One word, up to any `=`: `--depth flag parsing` is a question.
+    let is_flag = |a: &str| {
+        let name = a.split('=').next().unwrap_or(a);
+        name.starts_with('-') && !name.contains(gostd::unicode::is_space)
     };
+    let mut question = args.first().filter(|a| !is_flag(a));
+    let mut unknown = None;
     let (mut dfs, mut budget, mut relations, mut seeds) = (false, None, Vec::new(), Vec::new());
     let (mut depth, mut demote_docs) = (None, None);
     let (mut no_tests, mut exclusions) = (false, Vec::new());
     let mut graph_path = default_graph_path();
-    let rest = &args[1..];
+    let rest = &args[usize::from(question.is_some())..];
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
@@ -1466,9 +1472,24 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
                 ("--seed", Some(v)) => seeds.push(v),
                 (_, Some(v)) => graph_path = v,
             }
+        } else if question.is_none() {
+            if a == "--" {
+                i += 1;
+                question = rest.get(i);
+            } else if is_flag(a) {
+                unknown = unknown.or(Some(&rest[i]));
+            } else {
+                question = Some(&rest[i]);
+            }
+            if let (Some(_), Some(u)) = (question, unknown) {
+                return Err(Error::Msg(format!("unknown flag {u}\n{USAGE}")));
+            }
         }
         i += 1;
     }
+    let Some(question) = question.or(unknown.filter(|u| args.first() == Some(*u))) else {
+        return Err(Error::Msg(USAGE.to_string()));
+    };
     if graph_path != default_graph_path() {
         graph_path = safe_graph_path(&graph_path)?;
     }

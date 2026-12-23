@@ -61,3 +61,72 @@ fn test_cmd_ask_header_names_the_graph() {
     let q = run_in(cwd, &["ask", "x", "--seed", "h"], &[]);
     assert!(q.stdout.contains(r#"Start: ["it's()"]"#), "{:?}", q.stdout);
 }
+
+// #564: flags may come before the question; the answer is that of the flags after it.
+#[test]
+fn test_cmd_ask_flag_before_the_question() {
+    let dir = TempDir::new();
+    let cwd = dir.path();
+    write(
+        &cwd.join("graphify-out/graph.json"),
+        r#"{"nodes":[{"id":"c","label":"caller()","source_file":"m.go","source_location":"L1"},{"id":"d","label":"dry_run()","source_file":"m.go","source_location":"L2"}],"links":[{"source":"c","target":"d","relation":"calls","confidence":"EXTRACTED"}]}"#,
+    );
+    let ask = |a: &[&str]| run_in(cwd, &[&["ask"], a].concat(), &[]);
+    for flags in [
+        &["--dfs"][..],
+        &["--no-tests"],
+        &["--no-demote-docs"],
+        &["--depth", "1"],
+        &["--budget=500", "--dfs"],
+        &["--seed", "d"],
+        &["--seed=no such node"],
+        &["--exclude", "x"],
+        &["--context", "calls"],
+        &["--graph", "graphify-out/graph.json"],
+    ] {
+        let after = ask(&[&["caller"], flags].concat());
+        let before = ask(&[flags, &["caller"]].concat());
+        assert_eq!(
+            (before.code, before.stdout, before.stderr),
+            (after.code, after.stdout, after.stderr),
+            "{flags:?}"
+        );
+    }
+    assert!(ask(&["--dfs", "caller"]).stdout.contains("DFS depth=2"));
+
+    // No question, or an unknown flag before one: the usage, not a search for the flag.
+    for a in [
+        &["--dfs"][..],
+        &["--budget", "500"],
+        &["--context", "caller"],
+        &["--dfs", "--"],
+        &["--nope", "caller"],
+        &["--dfs", "--nope", "caller"],
+        &["-x", "caller"],
+    ] {
+        let r = ask(a);
+        assert_eq!((r.code, r.stdout.as_str()), (Some(1), ""), "{a:?}");
+        assert!(
+            r.stderr.contains("usage: graphify ask"),
+            "{a:?}: {}",
+            r.stderr
+        );
+    }
+
+    // A question that starts with a dash is still a question, as is anything after `--`.
+    for a in [
+        &["--dry-run"][..],
+        &["--dry-run", "--depth", "1"],
+        &["--dry-run flag parsing"],
+        &["--dfs", "--", "--dry-run"],
+        &["dry_run", "--nope", "caller"],
+    ] {
+        let r = ask(a);
+        assert_eq!(r.code, Some(0), "{a:?}: {}", r.stderr);
+        assert!(
+            r.stdout.contains("Start: ['dry_run()']"),
+            "{a:?}: {}",
+            r.stdout
+        );
+    }
+}
