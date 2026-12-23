@@ -1347,3 +1347,96 @@ fn test_js_bare_call_frees_only_export_members() {
         ],
     );
 }
+
+// D-262 (#494): a method of the object a function returns calls for that function, as
+// `create: () => save()` does.
+#[test]
+fn test_ts_returned_object_method_calls() {
+    let src = r#"function save() {} function load() {} function hit() {} function open() {}
+function lazy() {} function inner() {}
+export function factory() { return { create() { save(); }, get all() { return [1].map(() => load()); } }; }
+export const arrow = () => ({ create() { open(); } });
+export function nested() { return { create() { function go() { inner(); } go(); } }; }
+export function deferred() { return ({ async create() { await import("./lib"); lazy(); } }); }
+export class C {
+  hit() {}
+  make() { return { create() { this.hit(); this.a.hit(); super.hit(); hit(); } }; }
+}
+"#;
+    let (nodes, edges) = resolve_src(&[("m.ts", src), ("lib.ts", "export const x = 1;\n")]);
+    want_graph(
+        &nodes,
+        &edges,
+        &[("m.ts", "go()")],
+        &[
+            ("m.ts:factory()", "calls", "m.ts:save()"),
+            ("m.ts:factory()", "calls", "m.ts:load()"),
+            ("m.ts:arrow()", "calls", "m.ts:open()"),
+            ("m.ts:nested()", "contains", "m.ts:go()"),
+            ("m.ts:nested()", "calls", "m.ts:go()"),
+            ("m.ts:go()", "calls", "m.ts:inner()"),
+            ("m.ts:deferred()", "calls", "m.ts:lazy()"),
+            ("m.ts:deferred()", "imports_from", "lib.ts:lib.ts"),
+            ("m.ts:C.make()", "calls", "m.ts:hit()"),
+        ],
+        &[
+            // `this` is the object, not the class.
+            ("m.ts:C.make()", "calls", "m.ts:C.hit()"),
+            ("m.ts:nested()", "calls", "m.ts:inner()"),
+        ],
+    );
+}
+
+#[test]
+fn test_ts_other_object_method_calls_drop() {
+    let src = r#"function a1() {} function a2() {} function a3() {} function a4() {} function a5() {}
+export function two() { return { m() { a1(); } }; return { m() { a1(); } }; }
+export function arg() { return use({ m() { a2(); } }); }
+export function branch(x) { if (x) { return { m() { a3(); } }; } }
+export function local() { const o = { m() { a4(); } }; return o; }
+export function deep() { return { o: { m() { a5(); } } }; }
+"#;
+    let (_, edges) = resolve_src(&[("m.ts", src)]);
+    let js = "function save() {}\nexport function factory() { return { create() { save(); } }; }\n";
+    let (_, js_edges) = resolve_src(&[("m.js", js)]);
+    for e in edges.iter().chain(&js_edges) {
+        assert_ne!(e.1, "calls", "{e:?}");
+    }
+}
+
+// A bare name in such a method binds only to what the file declares or imports under it.
+#[test]
+fn test_ts_returned_object_method_bare_calls_need_a_binding() {
+    let lib = "export function add() {} export function once() {} export function form() {}\n\
+        export function listener() {} export function work() {} export function ghost() {}\n\
+        export function Box() {} export function good() {} export function deep() {}\n";
+    let src = r#"import { once } from "node:events";
+import { good } from "./lib";
+import { deep as low } from "./barrel";
+import { add as plus } from "./lib";
+function work() {}
+export function f(form, ls) {
+  const add = make();
+  return {
+    m() {
+      add(); form(); once(); ghost();
+      for (const listener of ls) listener();
+    },
+    n(work) { work(); return <Box />; },
+    ok() { good(); low(); const p = plus; p(); },
+  };
+}
+"#;
+    let (_, edges) = resolve_src(&[
+        ("m.tsx", src),
+        ("lib.ts", lib),
+        ("barrel.ts", "export { deep } from './lib';\n"),
+    ]);
+    let mut got: Vec<_> = edges
+        .iter()
+        .filter(|e| e.1 == "calls" && e.0 == "m.tsx:f()")
+        .map(|e| e.2.as_str())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["lib.ts:add()", "lib.ts:deep()", "lib.ts:good()"]);
+}

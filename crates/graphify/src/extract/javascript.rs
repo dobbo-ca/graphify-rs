@@ -6,6 +6,7 @@
 //! `jsNested`, `jsParent`, `jsLinked` and `jsOwned` on its one `builder`; here they are the
 //! fields of [`Js`], beside a `Builder`. Go's `jsChild` is `lua::child_by_kind`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
@@ -87,6 +88,14 @@ static JS_NEW_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
 pub(crate) const TS_TYPED_RECV: &str = "\x00ty:";
 
+/// As [`TS_TYPED_RECV`], for a method destructured from the receiver (D-262): the call binds
+/// through the declared type or not at all.
+pub(crate) const TS_DESTRUCTURED_RECV: &str = "\x00td:";
+
+/// The receiver of a bare call in a method of a returned object (D-262): the call binds to what
+/// the file declares or imports by name, or not at all.
+pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
+
 /// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
 /// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
 /// classes the class inherits from (#491).
@@ -146,6 +155,8 @@ struct JsBody {
     caller_id: String,
     /// Namespaces around the body.
     ns: Vec<String>,
+    /// A method of the object the caller returns: its `this` is not the caller's.
+    returned: bool,
 }
 
 /// An interface method signature waiting for its node: its type refs carry `placeholder` as
@@ -217,12 +228,126 @@ pub(crate) fn extract_js(rel: &str, src: &[u8], lang: &'static Language) -> Opti
     extract_js_typed(rel, src, lang).map(|r| r.0)
 }
 
+/// D-262 (#494): `src` with the type arguments of each tagged template blanked
+/// (`` sql<Row>`..` `` to `` sql     `..` ``), which the TypeScript grammar reads as comparisons in
+/// several shapes. Offsets and lines stay. A span counts only when it parses as type arguments, it
+/// is no JSX tag and, in the text the caller gets, the template is the argument of a call whose
+/// function ends where the span starts.
+fn blank_tag_types<'s>(src: &'s [u8], lang: &'static Language) -> Cow<'s, [u8]> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (tick, _) in src.iter().enumerate().filter(|(_, c)| **c == b'`') {
+        if let Some(lt) = tag_types_start(src, tick)
+            && !jsx_opens(src, lt, tick)
+            && is_type_args(src[lt..tick].trim_ascii_end(), lang)
+        {
+            spans.push((lt, tick));
+        }
+    }
+    // Each round drops spans, so the last one checks the text that is returned.
+    while !spans.is_empty() {
+        let mut out = src.to_vec();
+        for &(a, b) in &spans {
+            for c in out[a..b].iter_mut().filter(|c| **c != b'\n') {
+                *c = b' ';
+            }
+        }
+        let mut found: HashSet<(usize, usize)> = HashSet::new();
+        let _ = parse_root(&out, lang, |root| {
+            walk_kinds(Some(root), js_masks(lang)[0], |c| {
+                if let (Some(f), Some(a)) = (
+                    c.child_by_field_name("function"),
+                    c.child_by_field_name("arguments"),
+                ) && a.kind() == "template_string"
+                {
+                    found.insert((f.end_byte() as usize, a.start_byte() as usize));
+                }
+                true
+            });
+        });
+        let n = spans.len();
+        spans.retain(|s| found.contains(s));
+        if spans.len() == n {
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(src)
+}
+
+/// Whether `args` (`<A, B[]>`) is one whole list of type arguments.
+fn is_type_args(args: &[u8], lang: &'static Language) -> bool {
+    let head = b"type _ = X";
+    let text = [head, args, b";"].concat();
+    parse_root(&text, lang, |root| {
+        !root.has_error()
+            && root
+                .named_child(0)
+                .and_then(|t| t.child_by_field_name("value"))
+                .and_then(|v| v.child_by_field_name("type_arguments"))
+                .is_some_and(|a| {
+                    a.start_byte() as usize == head.len()
+                        && a.end_byte() as usize == head.len() + args.len()
+                })
+    }) == Some(true)
+}
+
+/// Whether the `<Foo>` at `lt`, which a backtick at `tick` follows, can be a JSX tag before text:
+/// a `</Foo>` comes later.
+fn jsx_opens(src: &[u8], lt: usize, tick: usize) -> bool {
+    let name = |at: usize| {
+        let s = src[at..].trim_ascii_start();
+        let part = |c: &u8| c.is_ascii_alphanumeric() || *c >= 0x80 || b"_$.-:".contains(c);
+        &s[..s.iter().position(|c| !part(c)).unwrap_or(s.len())]
+    };
+    let tag = name(lt + 1);
+    !tag.is_empty() && (tick..src.len()).any(|i| src[i..].starts_with(b"</") && name(i + 2) == tag)
+}
+
+/// The `<` of the type arguments that end right before the backtick at `tick`, when the text
+/// between can be a type list: brackets balance, and it has no `;` outside them, no backtick and
+/// no `&&` or `||` (the grammar takes `A && B` as a type). An `import(...)` type is left to the
+/// walk, which draws its edge.
+fn tag_types_start(src: &[u8], tick: usize) -> Option<usize> {
+    let end = src[..tick].iter().rposition(|c| !c.is_ascii_whitespace())?;
+    if src[end] != b'>' {
+        return None;
+    }
+    let mut open: Vec<u8> = Vec::new();
+    for i in (1..=end).rev() {
+        let prev = src[i - 1];
+        match src[i] {
+            // The arrow of a function type.
+            b'>' if prev == b'=' => {}
+            b'>' => open.push(b'<'),
+            b')' => open.push(b'('),
+            b']' => open.push(b'['),
+            b'}' => open.push(b'{'),
+            c @ (b'<' | b'(' | b'[' | b'{') if open.pop() != Some(c) => return None,
+            b'`' => return None,
+            b';' if open.len() == 1 => return None,
+            b'&' | b'|' if prev == src[i] => return None,
+            _ => {}
+        }
+        if open.is_empty() {
+            let named = prev.is_ascii_alphanumeric() || prev >= 0x80 || b"_$)".contains(&prev);
+            let import = src[i..end].windows(7).any(|w| w == b"import(");
+            return (named && !import).then_some(i);
+        }
+    }
+    None
+}
+
 /// [`extract_js`] plus the start bytes of the `import(...)` calls in a type position.
 fn extract_js_typed(
     rel: &str,
     src: &[u8],
     lang: &'static Language,
 ) -> Option<(Result, HashSet<u32>)> {
+    let plain = std::ptr::eq(lang, arborist_grammars::javascript::language());
+    let src = &*if plain {
+        Cow::Borrowed(src)
+    } else {
+        blank_tag_types(src, lang)
+    };
     parse_root(src, lang, |root| {
         let mut js = Js {
             b: Builder::new(rel),
@@ -240,7 +365,7 @@ fn extract_js_typed(
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
-            js_plain: std::ptr::eq(lang, arborist_grammars::javascript::language()),
+            js_plain: plain,
             js_news: JsNews::build(root, src),
             js_iface_ids: HashSet::new(),
             js_iface_pending: Vec::new(),
@@ -2153,7 +2278,45 @@ impl Js {
     /// Go `jsFnBody`: registers a function body and the functions declared inside it.
     fn js_fn_body(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
         self.js_calls(body, caller_id);
+        self.js_returned_methods(body, caller_id);
         self.js_nested_funcs(body, caller_id, src);
+    }
+
+    /// D-262 (#494): in TS the methods of the object a function returns, by its one `return` or as
+    /// a concise arrow body, call for the function, as arrows in that object do. A bare name there
+    /// needs a binding: see [`TS_RETURNED_RECV`].
+    fn js_returned_methods(&mut self, body: Option<Node<'_>>, caller_id: &str) {
+        let Some(body) = body.filter(|_| !self.js_plain) else {
+            return;
+        };
+        let mut obj = Some(body);
+        if body.kind() == "statement_block" {
+            let mut rets = (0..body.named_child_count())
+                .filter_map(|i| body.named_child(i))
+                .filter(|c| c.kind() == "return_statement");
+            obj = rets.next().and_then(first_named);
+            if rets.next().is_some() {
+                return;
+            }
+        }
+        while let Some(o) = obj.filter(|o| o.kind() == "parenthesized_expression") {
+            obj = first_named(o);
+        }
+        let Some(obj) = obj.filter(|o| o.kind() == "object") else {
+            return;
+        };
+        for i in 0..obj.named_child_count() {
+            if let Some(m) = obj
+                .named_child(i)
+                .filter(|m| m.kind() == "method_definition")
+            {
+                let n = self.js_bodies.len();
+                self.js_calls(m.child_by_field_name("body"), caller_id);
+                for b in &mut self.js_bodies[n..] {
+                    b.returned = true;
+                }
+            }
+        }
     }
 
     /// Go `jsNestedFuncs`: makes a node for each function declared inside `n`, under `parent`;
@@ -2211,6 +2374,7 @@ impl Js {
             end: body.end_byte(),
             caller_id: caller_id.to_string(),
             ns: self.b.js_ns.clone(),
+            returned: false,
         });
     }
 
@@ -2226,6 +2390,13 @@ impl Js {
             || body.caller_id.is_empty()
             || !name.starts_with(|ch: char| ch.is_ascii_uppercase() || ch == '_')
         {
+            return;
+        }
+        if body.returned {
+            if !self.js_news.shadows(c, &name) {
+                self.b
+                    .call_recv(&body.caller_id, &name, TS_RETURNED_RECV, line(c));
+            }
             return;
         }
         self.b.call(&body.caller_id, &name, line(c));
@@ -2254,9 +2425,18 @@ impl Js {
         match f.kind() {
             "identifier" => {
                 let mut name = node_text(f, src).into_owned();
+                // `const { m } = o; m()` also calls the `m` of o's declared type.
+                if !is_new && let Some((recv, m)) = self.js_news.method_of(c, &name) {
+                    self.b.call_recv(caller_id, m, recv, line(c));
+                }
                 // `const h = helper; h()` calls helper.
                 if !is_new && let Some(a) = self.js_news.alias_of(c, &name) {
                     name = a;
+                }
+                // In a method of a returned object a local that is no function names nothing.
+                let local = body.returned && self.js_news.shadows(c, &name);
+                if local && !self.js_news.is_fn(c, &name) {
+                    return;
                 }
                 // new binds in the resolver
                 let mut s = caller_id.clone();
@@ -2267,7 +2447,7 @@ impl Js {
                     }
                     s = self.js_parent.get(&s).cloned().unwrap_or_default();
                 }
-                if is_new && JS_NEW_BUILTINS.contains(name.as_str()) {
+                if local || is_new && JS_NEW_BUILTINS.contains(name.as_str()) {
                     return;
                 }
                 // Innermost namespace first; a name in none is a plain global call.
@@ -2307,11 +2487,17 @@ impl Js {
                 if *caller_id == self.b.file_id && self.js_file_owns(&name) {
                     return;
                 }
+                if body.returned {
+                    self.b
+                        .call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
+                    return;
+                }
                 self.b.call(caller_id, &name, line(c));
             }
             "member_expression" => {
                 if let Some(p) = f.child_by_field_name("property")
                     && !is_new
+                    && !(body.returned && js_this_rooted(f))
                 {
                     let mut recv = recv_text(Some(f), Some(p), src);
                     // `s.get()` with `const s = new Store()`: the receiver is the class.
@@ -2662,6 +2848,19 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
         }
     }
     out
+}
+
+/// Whether the member chain `n` (`this.a!.b().c`) starts at `this` or `super`.
+fn js_this_rooted(mut n: Node<'_>) -> bool {
+    while let Some(o) = match n.kind() {
+        "member_expression" | "subscript_expression" => n.child_by_field_name("object"),
+        "call_expression" => n.child_by_field_name("function"),
+        "non_null_expression" | "parenthesized_expression" | "as_expression" => n.named_child(0),
+        _ => None,
+    } {
+        n = o;
+    }
+    matches!(n.kind(), "this" | "super")
 }
 
 /// Reports whether `n`, inside a body starting at `body_start`, sits in a function whose `this`
