@@ -29,3 +29,28 @@ jobs:
           go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify | tr ',' '\n' | grep -qx 'urlstrictcolons=0'
           cp "$GITHUB_WORKSPACE/rs/parity/probe/ihc43/ihc43_probe_test.go" internal/extract/
           go test -count=1 -run '^TestIhc43Probe$' -v ./internal/extract
+  bedrock-body:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The oracle's toolchain (ci/Dockerfile, stage graphify-go).
+    container: golang:1.27.4-bookworm
+    env: { GOTOOLCHAIN: local, CGO_ENABLED: '0', GOAMD64: v1, GOFLAGS: -mod=readonly }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, path: rs }
+      - run: |
+          go version | grep -q 'go1.27.4 '
+          git clone -q https://github.com/dobbo-ca/graphify-go /gg
+          cd /gg && git checkout -q --detach 35fcd9e79624716b9d9372070055bad85a8ea779
+          test "$(git rev-parse HEAD)" = 35fcd9e79624716b9d9372070055bad85a8ea779
+          # go.mod says go 1.25.0, so the test binary runs with GODEBUG default=go1.25, as the oracle.
+          test "$(sed -n 3p go.mod)" = 'go 1.25.0'
+          go mod download && go mod verify
+          echo "DefaultGODEBUG: $(go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify)"
+          go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify | tr ',' '\n' | grep -qx 'urlstrictcolons=0'
+          cp "$GITHUB_WORKSPACE/rs/parity/probe/bedrock-body/bedrock_body_probe_test.go" internal/extract/
+          OUT=/tmp/request_bodies.tsv go test -count=1 -run '^TestBedrockBodyProbe$' -v ./internal/extract
+          wc -lc /tmp/request_bodies.tsv
+          sha256sum /tmp/request_bodies.tsv
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: request-bodies, path: /tmp/request_bodies.tsv, if-no-files-found: error }
