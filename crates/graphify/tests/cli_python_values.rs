@@ -60,3 +60,49 @@ fn values_are_found_and_make_no_tie() {
     assert!(run(&["explain", "mode_na"]).starts_with("mode_name()"));
     assert!(run(&["explain", "MODE"]).starts_with("Mode  [code]"));
 }
+
+/// `ask` answers from the graph without the values, so a value takes no seed and no line from a
+/// node that answered before; it answers from them when nothing else does.
+#[test]
+fn a_value_moves_no_ask_answer() {
+    let d = TempDir::new();
+    d.write(
+        "layer.py",
+        "class Layer:\n    def is_3d(self):\n        return check(self)\n\ndef check(x):\n    return x\n\ndef csrf():\n    pass\n\ndef csrf_exempt():\n    return check(1)\n",
+    );
+    d.write(
+        "values.py",
+        "is_3d = object()\nEXEMPT_ROLES = 1\nQUX_RUN_TIMEOUT = 1\nONLY_VALUE = 1\nchecker = 2\n",
+    );
+    d.write("other.py", "checker = 3\n");
+    d.write(
+        "j.py",
+        "class J:\n    timeout = 1\n    def qux_run(self):\n        pass\n",
+    );
+    let run = |args: &[&str]| {
+        let r = run_in(d.path(), args, &[]);
+        assert_eq!(r.code, Some(0), "{args:?}: {} {}", r.stdout, r.stderr);
+        r.stdout
+    };
+    run(&["build", "."]);
+
+    for (args, start) in [
+        (&["ask", "is_3d"][..], "Start: ['Layer.is_3d()'] | 5 nodes"),
+        (&["ask", "qux_run"], "Start: ['J.qux_run()'] | 3 nodes"),
+        (
+            &["ask", "how does csrf exempt work"],
+            "Start: ['csrf()', 'csrf_exempt()'] |",
+        ),
+        // two variables `checker` make no refusal of their own
+        (&["ask", "checker layer"], "Start: ['Layer'"),
+        (&["ask", "--seed", "J", "x"], "Start: ['J'] | 3 nodes"),
+        (&["ask", "ONLY_VALUE"], "Start: ['ONLY_VALUE'] |"),
+        (
+            &["ask", "--seed", "ONLY_VALUE", "x"],
+            "Start: ['ONLY_VALUE'] |",
+        ),
+    ] {
+        let out = run(args);
+        assert!(out.contains(start), "{args:?}: {out}");
+    }
+}
