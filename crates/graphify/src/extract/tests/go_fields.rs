@@ -157,7 +157,7 @@ fn import_path_scope_is_the_package_of_that_path() {
 
 #[test]
 fn bare_field_type_does_not_bind_to_a_type_of_another_package() {
-    // `Store` of package a is an interface (no node of a `Put`); b's struct is no candidate.
+    // `Store` of package a is an interface (D-253); b's struct is no candidate.
     let edges = resolved(&[
         (
             "a/w.go",
@@ -168,8 +168,9 @@ fn bare_field_type_does_not_bind_to_a_type_of_another_package() {
             "package b\ntype Store struct{}\nfunc (s *Store) Put() {}\n",
         ),
     ]);
-    assert!(
-        calls_from(&edges, ":Writer.Write()").is_empty(),
+    assert_eq!(
+        calls_from(&edges, ":Writer.Write()"),
+        ["a/w.go:Store.Put()"],
         "{edges:?}"
     );
 }
@@ -198,7 +199,7 @@ fn bare_field_type_does_not_bind_to_a_type_of_the_external_test_package() {
             .all(|t| !t.contains("q_test.go")),
         "{edges:?}"
     );
-    // E: no edge at all.
+    // E: the interface of the package, not the struct of `a_test`.
     let edges = resolved(&[
         ("go.mod", "example.com/m"),
         (
@@ -210,8 +211,9 @@ fn bare_field_type_does_not_bind_to_a_type_of_the_external_test_package() {
             "package a_test\ntype Store struct{}\nfunc (s *Store) Put() {}\n",
         ),
     ]);
-    assert!(
-        calls_from(&edges, ":Writer.Write()").is_empty(),
+    assert_eq!(
+        calls_from(&edges, ":Writer.Write()"),
+        ["a/w.go:Store.Put()"],
         "{edges:?}"
     );
 }
@@ -405,4 +407,55 @@ fn generic_method_keeps_the_rest_of_the_file() {
         .collect();
     got.sort();
     assert_eq!(got, ["After", "Later()", "S"], "{edges:?}");
+}
+
+#[test]
+fn call_through_an_interface_field_binds_to_the_interface_method() {
+    // #554: the interface is in a sibling file or in another package; the same name in a third
+    // package is no candidate.
+    let edges = resolved(&[
+        ("go.mod", "example.com/m"),
+        ("p/i.go", "package p\ntype Iface interface{ Ping() }\n"),
+        (
+            "p/s.go",
+            "package p\nimport (\n\t\"example.com/m/lib\"\n\t\"io\"\n)\ntype S struct {\n\tf Iface\n\td lib.Doc\n\tr io.Reader\n}\nfunc (s *S) Run() { s.f.Ping() }\nfunc (s *S) Page() { s.d.Page(1) }\nfunc (s *S) Read() { s.r.Read(nil) }\n",
+        ),
+        (
+            "lib/l.go",
+            "package lib\ntype Doc interface{ Page(n int) }\n",
+        ),
+        (
+            "z/z.go",
+            "package z\ntype Iface interface{ Ping() }\ntype Reader interface{ Read(b []byte) }\n",
+        ),
+    ]);
+    assert_eq!(calls_from(&edges, ":S.Run()"), ["p/i.go:Iface.Ping()"]);
+    assert_eq!(calls_from(&edges, ":S.Page()"), ["lib/l.go:Doc.Page()"]);
+    // `io.Reader` is no type of the corpus.
+    assert!(calls_from(&edges, ":S.Read()").is_empty(), "{edges:?}");
+}
+
+#[test]
+fn interface_field_beside_a_struct_of_the_same_folded_name_keeps_the_struct_method() {
+    // #554: `Service` and `service` fold to one id. The edge to the concrete method stays, so
+    // `callers`, `chain` and `affected` reach the repository through it.
+    let edges = resolved(&[
+        ("go.mod", "example.com/m"),
+        (
+            "svc/svc.go",
+            "package svc\ntype Service interface{ Create(n string) error }\ntype service struct{ repo Repository }\nfunc (s service) Create(n string) error { return s.repo.Insert(n) }\ntype Repository interface{ Insert(n string) error }\ntype repository struct{}\nfunc (r repository) Insert(n string) error { return nil }\n",
+        ),
+        (
+            "api/api.go",
+            "package api\nimport \"example.com/m/svc\"\ntype resource struct{ service svc.Service }\nfunc (r resource) create() error { return r.service.Create(\"x\") }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls_from(&edges, ":resource.create()"),
+        ["svc/svc.go:service.Create()"]
+    );
+    assert_eq!(
+        calls_from(&edges, ":service.Create()"),
+        ["svc/svc.go:repository.Insert()"]
+    );
 }

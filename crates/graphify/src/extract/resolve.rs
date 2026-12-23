@@ -3620,7 +3620,8 @@ impl<'a> Binder<'a, '_> {
                                 })
                                 && self.abs_go.get(id).is_none_or(|o| {
                                     o == q
-                                        && go_typed.is_some_and(|p| {
+                                        // D-253: or a field of a known type, in its scope
+                                        && go_typed.map_or(!matches!(scope, GoScope::None), |p| {
                                             // no qualifier: a type of the package of the caller,
                                             // the same directory and `package` clause (`p_test`
                                             // is no `p`)
@@ -3658,6 +3659,15 @@ impl<'a> Binder<'a, '_> {
                                 })
                                 .as_slice(),
                         );
+                        // D-253: a field call names the interface method only where no concrete
+                        // method answers (`service.Create` beside `Service.Create`, one folded id).
+                        if go_typed.is_none() && all.iter().any(|id| self.abs_go.contains_key(id)) {
+                            let concrete = |id: &str| !self.abs_go.contains_key(id);
+                            if all.iter().any(|id| concrete(id)) {
+                                here = Cow::Owned(keep(&here, concrete));
+                                all = Cow::Owned(keep(&all, concrete));
+                            }
+                        }
                         // D-235: nor does a call in one through a name from outside the corpus.
                         // After `kept`, which the other callers of the file read.
                         if !all.is_empty()
