@@ -349,11 +349,19 @@ impl McpServer {
         } else {
             n.community_name.clone()
         };
+        // Upstream `Defined in`: the source is the header of a folded C++ member (D-260).
+        let defined = n.definition().map_or_else(String::new, |(f, l)| {
+            format!(
+                "\n  Defined in: {} {}",
+                sanitize_label(f),
+                sanitize_label(l)
+            )
+        });
         [
             format!("Node: {}", sanitize_label(label_or_id(n))),
             format!("  ID: {}", sanitize_label(&n.id)),
             format!(
-                "  Source: {} {}",
+                "  Source: {} {}{defined}",
                 sanitize_label(&n.source_file),
                 sanitize_label(&n.source_location)
             ),

@@ -96,6 +96,8 @@ pub fn affected_seeds(
         if seed_ids.contains(&n.id)
             || in_module
             || (!n.source_file.is_empty() && want.contains(&normalize_seed(&n.source_file)))
+            || n.definition()
+                .is_some_and(|(f, _)| want.contains(&normalize_seed(f)))
         {
             changed_set.insert(n.id.as_str());
             queue.push_back((n.id.as_str(), 0));

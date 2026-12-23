@@ -4,7 +4,7 @@
 //! their enclosing type, whether defined inline in the class body or out-of-line as
 //! `Type::method`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -43,6 +43,8 @@ struct Cpp {
     late_nested: VecDeque<LateNested>,
     /// The id key of the type whose body is being read (`Outer_Inner` for a nested type).
     scope: String,
+    /// The full path of that type (`ns::Outer::Inner`).
+    tpath: String,
 }
 
 /// A namespace or file scope variable waiting for the end of the file, like a `LateField`.
@@ -64,6 +66,7 @@ struct LateEnum {
 struct LateNested {
     outer_id: String,
     outer_key: String,
+    outer_path: String,
     start: u32,
     end: u32,
     t_params: HashSet<String>,
@@ -76,6 +79,8 @@ struct LateDecl {
     owner: String,
     /// The type's id key (`Outer_Inner` for a nested type), for the id.
     key: String,
+    /// The type's full path (`ns::Outer::Inner`).
+    path: String,
     name: String,
     loc: Loc,
     /// `cpp_member_sig` of the declaration: empty when it cannot fold with a definition.
@@ -183,6 +188,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             qual: String::new(),
             late_nested: VecDeque::new(),
             scope: String::new(),
+            tpath: String::new(),
         };
 
         c.cpp_items(root, src);
@@ -644,13 +650,14 @@ impl Cpp {
             if !self.b.seen.contains(&type_id) {
                 // class is in a header: Resolve finds it
                 self.b.contains(&mid, line(n));
-                // B12: a zero-argument definition of a class a header declares may fold into
-                // the declaration (`Y` facts, see `cpp_resolve`).
+                // B12: a definition of a member a header declares may fold into the declaration
+                // (`Y` facts, see `cpp_resolve`).
                 let sig = cpp_member_sig(n, src);
+                let ns = self.nsp.join("::");
                 self.b
                     .res
                     .cpp_types
-                    .push(format!("Y\tf\t{mid}\t{}\t{name}\t{sig}", self.qual));
+                    .push(format!("Y\tf\t{mid}\t{ns}\t{}\t{name}\t{sig}", self.qual));
                 self.b.res.defs.push(Def {
                     id: mid.clone(),
                     name,
@@ -942,12 +949,24 @@ impl Cpp {
                 .cpp_types
                 .push(format!("C\t{name}\t{}:{}", self.b.file, cpp_span(n).0));
             let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
+            let mut path = match outer {
+                None => self.nsp.join("::"),
+                Some(_) => self.tpath.clone(),
+            };
+            if !path.is_empty() {
+                path.push_str("::");
+            }
+            path.push_str(&name);
+            // D-260: each definition of a class, by its full path.
+            self.b.res.cpp_types.push(format!("K\t{path}"));
+            let saved_path = std::mem::replace(&mut self.tpath, path);
             let saved = std::mem::replace(&mut self.scope, key);
             if n.kind() == "enum_specifier" {
                 self.cpp_enumerators(body, &type_id, src);
             }
             self.cpp_members(body, &type_id, &name, src);
             self.scope = saved;
+            self.tpath = saved_path;
         }
         Some(type_id)
     }
@@ -1326,6 +1345,7 @@ impl Cpp {
         self.late_nested.push_back(LateNested {
             outer_id: outer_id.to_string(),
             outer_key: self.scope.clone(),
+            outer_path: self.tpath.clone(),
             start: spec.start_byte(),
             end: spec.end_byte(),
             t_params: self.t_params.clone(),
@@ -1349,6 +1369,7 @@ impl Cpp {
                 type_id: type_id.to_string(),
                 owner: owner.to_string(),
                 key: self.scope.clone(),
+                path: self.tpath.clone(),
                 name: mname,
                 loc: line(d),
                 sig: cpp_member_sig(m, src),
@@ -1362,14 +1383,16 @@ impl Cpp {
     /// there (an overload, or the inline definition) is the node already. `Counter();` and
     /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
     fn cpp_flush_decls(&mut self) {
-        let mut done: HashSet<(String, String)> = HashSet::new();
+        // The id of the declarations' node, "" when the name has an inline definition.
+        let mut done: HashMap<(String, String), String> = HashMap::new();
         for d in std::mem::take(&mut self.late_decls) {
-            if !done.insert((d.type_id.clone(), d.name.clone())) {
-                // An overload: the name is no longer one declaration.
+            let key = (d.type_id.clone(), d.name.clone());
+            if let Some(mid) = done.get(&key) {
+                // An overload: one more declaration of the same node.
                 self.b
                     .res
                     .cpp_types
-                    .push(format!("Y\td\t\t{}\t{}\t", d.owner, d.name));
+                    .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
                 continue;
             }
             let label = format!("{}.{}()", d.owner, d.name);
@@ -1383,6 +1406,7 @@ impl Cpp {
                 .iter()
                 .any(|n| n.id == plain && (n.label == label || n.label == scoped))
             {
+                done.insert(key, String::new());
                 continue;
             }
             let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
@@ -1395,7 +1419,8 @@ impl Cpp {
             self.b
                 .res
                 .cpp_types
-                .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.owner, d.name, d.sig));
+                .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
+            done.insert(key, mid.clone());
             self.b.res.edges.push(Edge {
                 source: d.type_id,
                 target: mid.clone(),
@@ -1522,6 +1547,7 @@ impl Cpp {
                 continue;
             };
             let t = std::mem::replace(&mut self.t_params, ln.t_params);
+            self.tpath = ln.outer_path;
             let inner = self.cpp_type_in(spec, src, Some(&ln.outer_key));
             self.t_params = t;
             if let Some(inner_id) = inner {
@@ -2058,10 +2084,10 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
     out
 }
 
-/// The signature of a zero-argument method declaration or out-of-line definition, as one string
-/// to compare (leading cv, return type, `*`/`&` of the declarator, then what follows the
-/// parameter list: `const`, `&`, `noexcept`). Empty when the member cannot fold with its
-/// counterpart: it takes arguments, is a template, a constructor, destructor or operator, is
+/// The signature of a method declaration or out-of-line definition, as one string to compare
+/// (leading cv, return type, `*`/`&` of the declarator, the parameter types, then what follows
+/// the parameter list: `const`, `&`, `noexcept`). Empty when the member cannot fold with its
+/// counterpart: it is a template, a constructor, destructor or operator, is
 /// pure (`= 0`), defaulted or deleted, or lies under a preprocessor conditional.
 fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
     let norm = |n: Node<'_>| gostd::strings::fields(&node_text(n, src)).join(" ");
@@ -2109,11 +2135,10 @@ fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
     {
         name = x.child_by_field_name("name");
     }
-    if params.named_child_count() != 0
-        || !name.is_some_and(|x| matches!(x.kind(), "field_identifier" | "identifier"))
-    {
+    if !name.is_some_and(|x| matches!(x.kind(), "field_identifier" | "identifier")) {
         return String::new();
     }
+    parts.push(cpp_param_types(params, src));
     for i in 0..f.child_count() {
         if let Some(c) = f.child(i)
             && c.start_byte() >= params.end_byte()
@@ -2122,7 +2147,48 @@ fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
             parts.push(norm(c));
         }
     }
-    parts.join("\u{1f}")
+    // `string` after a `using` is the `std::string` of the header.
+    let sig = parts.join("\u{1f}");
+    sig.replace("std :: ", "").replace("std::", "")
+}
+
+/// The tokens of a parameter list without the parameters' own names, their default values and
+/// comments: `(const T &a, int = 3)` is `( const T & , int )`.
+fn cpp_param_types(params: Node<'_>, src: &[u8]) -> String {
+    let mut skip: HashSet<(u32, u32)> = HashSet::new();
+    for i in 0..params.named_child_count() {
+        let Some(p) = params.named_child(i) else {
+            continue;
+        };
+        if let Some(v) = p.child_by_field_name("default_value") {
+            skip.insert((v.start_byte(), v.end_byte()));
+            for t in (0..p.child_count()).filter_map(|j| p.child(j)) {
+                if t.kind() == "=" {
+                    skip.insert((t.start_byte(), t.end_byte()));
+                }
+            }
+        }
+        let mut d = p.child_by_field_name("declarator");
+        while let Some(x) = d {
+            if x.kind() == "identifier" {
+                skip.insert((x.start_byte(), x.end_byte()));
+            }
+            d = x
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(x));
+        }
+    }
+    let mut toks: Vec<String> = Vec::new();
+    walk(Some(params), |n| {
+        if n.kind() == "comment" || skip.contains(&(n.start_byte(), n.end_byte())) {
+            return false;
+        }
+        if n.child_count() == 0 {
+            toks.push(node_text(n, src).into_owned());
+        }
+        true
+    });
+    toks.join(" ")
 }
 
 /// Whether `n` lies in a preprocessor conditional that is not the include guard of its file

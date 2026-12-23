@@ -1848,7 +1848,7 @@ pub fn resolve_parts(
     // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
     dispatch.extend(super::cobol::copybook_performs(results, &edges));
     edges.push(dispatch);
-    // B12: a zero-argument out-of-line C++ definition becomes its in-class declaration.
+    // B12, D-260: an out-of-line C++ definition becomes its in-class declaration.
     cpp.fold_members(&mut nodes, &mut edges);
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);

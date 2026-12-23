@@ -114,6 +114,16 @@ pub struct Node {
     pub attributes: BTreeMap<String, String>,
 }
 
+impl Node {
+    /// D-260: where a C++ member folded into its declaration is defined, as `(file, location)`;
+    /// `source_file` is then the header.
+    pub fn definition(&self) -> Option<(&str, &str)> {
+        let file = self.attributes.get("definition_file")?;
+        let loc = self.attributes.get("definition_location")?;
+        Some((file, loc))
+    }
+}
+
 gostd::json_fields!(decode Node, "query.Node", {
     id => "id",
     label => "label",
@@ -234,8 +244,12 @@ impl Graph {
                 .nodes
                 .iter()
                 .filter(|n| {
-                    let sf = to_lower(&n.source_file);
-                    to_lower(&n.label) == sym && (sf == path || sf.ends_with(&suffix))
+                    let at = |f: &str| {
+                        let sf = to_lower(f);
+                        sf == path || sf.ends_with(&suffix)
+                    };
+                    to_lower(&n.label) == sym
+                        && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
                 })
                 .collect();
             if !hits.is_empty() {
