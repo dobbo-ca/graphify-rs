@@ -196,17 +196,92 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    let all = resolve_all(results, files, workers);
+    if results.iter().all(|r| r.go_early.is_empty()) {
+        return all;
+    }
+    // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
+    // that is ever too slow.
+    let early: Vec<Result> = results.iter().map(Result::go_without_late).collect();
+    keep_early(resolve_all(&early, files, workers), all)
+}
+
+/// D-263: `all` with every edge of `early`, the corpus without the declarations that come back
+/// when the type parameters of Go methods are blanked: one of those makes a name a tie, and is
+/// never a better target than the one the name had. An edge of `early` goes only with a node
+/// that is not in `all`, or when a type that came back takes the place of its stub.
+fn keep_early(
+    early: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
+    all: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    type Link = (String, String, Relation, Loc);
+    fn link(e: &Edge) -> Link {
+        let at = e.source_location;
+        (e.source.clone(), e.target.clone(), e.relation, at)
+    }
+    let (early_nodes, mut edges) = early;
+    let (mut nodes, mut new) = all;
+    let node: HashMap<&str, &Node> = (nodes.iter().flatten())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    // The site of an edge: what a source names in a line, whatever the name binds to.
+    let site = |e: &Edge| {
+        let label = node.get(e.target.as_str()).map_or("", |n| &n.label);
+        let name = label.strip_suffix("()").unwrap_or(label);
+        let name = name.rsplit('.').next().unwrap_or(name).to_string();
+        (e.source.clone(), name, e.relation, e.source_location)
+    };
+    let in_all: HashSet<Link> = new.iter().flatten().map(link).collect();
+    let mut lost: HashSet<Link> = HashSet::new();
+    for part in &mut edges {
+        part.retain(|e| {
+            let same = in_all.contains(&link(e));
+            let back = !same
+                && node.contains_key(e.source.as_str())
+                && (node.get(e.target.as_str())).is_some_and(|n| !n.source_file.is_empty());
+            if back {
+                lost.insert(site(e));
+            }
+            same || back
+        });
+    }
+    let had: HashSet<Link> = edges.iter().flatten().map(link).collect();
+    for part in &mut new {
+        part.retain(|e| !had.contains(&link(e)) && !lost.contains(&site(e)));
+    }
+    edges.extend(new);
+    // The stubs only a tie made.
+    let old: HashSet<&str> = (early_nodes.iter().flatten())
+        .map(|n| n.id.as_str())
+        .collect();
+    let used: HashSet<&str> = (edges.iter().flatten())
+        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+        .collect();
+    for part in &mut nodes {
+        part.retain(|n| {
+            !n.source_file.is_empty() || old.contains(n.id.as_str()) || used.contains(n.id.as_str())
+        });
+    }
+    (nodes, edges)
+}
+
+/// [`resolve_parts`] with every fact of `results`.
+fn resolve_all(
+    results: &[Result],
+    files: &[String],
+    workers: usize,
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
     if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     if let Some(fixed) = super::idsalt::merge_cs_partials(results) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(results);
     let jlater = java_later(&jovl);
     if let Some(fixed) = java_without_later(results, &jlater) {
-        return resolve_parts(&fixed, files, workers);
+        return resolve_all(&fixed, files, workers);
     }
     let mut corpus: Corpus = files.iter().cloned().collect();
     for line in results.iter().flat_map(|r| &r.js_workspaces) {
@@ -340,6 +415,18 @@ pub fn resolve_parts(
                     }
                 }
             }
+        }
+    }
+
+    // D-263: the Go methods with type parameters of their own by name; `global` leaves them out.
+    let mut go_generics: HashMap<String, Vec<String>> = HashMap::new();
+    for r in results {
+        for [id, _, name] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
+            id_file.insert(id.to_string(), r.file.clone());
+            go_generics
+                .entry(name.to_string())
+                .or_default()
+                .push(id.to_string());
         }
     }
 
@@ -1485,6 +1572,7 @@ pub fn resolve_parts(
         abs_go: &abs_go,
         go_fields: &go_fields,
         go_vars: &go_vars,
+        go_generics: &go_generics,
         ts_fields: &ts_fields,
         go_pkg_of: &go_pkg_of,
         go_pkgs: &go_pkgs,
@@ -2711,6 +2799,7 @@ struct Binder<'a, 'j> {
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
     go_vars: &'a HashMap<String, String>,
+    go_generics: &'a HashMap<String, Vec<String>>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
     ts_fields: &'a HashMap<String, String>,
     go_pkg_of: &'a HashMap<String, String>,
@@ -2906,13 +2995,24 @@ impl<'a> Binder<'a, '_> {
             typ
         };
         let (scope, typ) = match typ.rsplit_once('.') {
-            Some((p, t)) => {
-                let dirs = ids(self.go_pkgs, p).iter().map(|f| path::dir(f)).collect();
-                (GoScope::Path(dirs), t)
-            }
+            Some((p, t)) => (self.go_path(p), t),
             None => (GoScope::Dir(dir, r.go_pkg.clone()), typ),
         };
-        unique(ids(self.global, callee), |id| {
+        let tgt = self.go_declared(ids(self.global, callee), typ, &scope);
+        if tgt.is_empty() {
+            return self.go_declared(ids(self.go_generics, callee), typ, &scope);
+        }
+        tgt
+    }
+
+    /// The package at the import path p.
+    fn go_path(&self, p: &str) -> GoScope {
+        GoScope::Path(ids(self.go_pkgs, p).iter().map(|f| path::dir(f)).collect())
+    }
+
+    /// The one method of `among` that the type `typ` of the scope declares; else "".
+    fn go_declared(&self, among: &[String], typ: &str, scope: &GoScope) -> String {
+        unique(among, |id| {
             let of = text(self.owner, id).rsplit_once('\0');
             !typ.is_empty()
                 && of.is_some_and(|(_, t)| t == typ)
@@ -2992,6 +3092,11 @@ impl<'a> Binder<'a, '_> {
                     let (i, t) = t.split_once(' ')?;
                     Some((i.parse().ok()?, t))
                 })
+                .collect();
+            let shadowed: HashSet<usize> = r
+                .go_shadowed
+                .iter()
+                .filter_map(|i| i.parse().ok())
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
@@ -4104,6 +4209,26 @@ impl<'a> Binder<'a, '_> {
                     }
                     continue;
                 }
+                // D-263: a method with type parameters of its own, of exactly the receiver's type.
+                if tgt.is_empty()
+                    && let among @ [_, ..] = ids(self.go_generics, &c.callee)
+                    && r.file.ends_with(".go")
+                {
+                    let here = || GoScope::Dir(path::dir(&r.file), r.go_pkg.clone());
+                    tgt = match typed_recv.get(&i) {
+                        Some(("", true)) => self.go_declared(among, &c.recv, &here()),
+                        Some((p, true)) => self.go_declared(among, &c.recv, &self.go_path(p)),
+                        Some(_) => String::new(),
+                        None if !matches!(scope, GoScope::None) => {
+                            self.go_declared(among, &c.recv, &scope)
+                        }
+                        None if is_self && !shadowed.contains(&i) => {
+                            let own = text(owner, &c.caller_id).rsplit_once('\0');
+                            self.go_declared(among, own.map_or("", |o| o.1), &here())
+                        }
+                        None => String::new(),
+                    };
+                }
                 if tgt.is_empty()
                     || tgt == c.caller_id
                     || (prop && !self.py_props.contains(tgt.as_str()))
@@ -4722,6 +4847,12 @@ fn go_owner_dir(file: &str, pkg: &str, clauses: &HashSet<String>) -> String {
     if external { dir + "\x02" } else { dir }
 }
 
+/// The id, the owner and the name of a line of `Result::go_generics`.
+fn go_generic(line: &str) -> Option<[&str; 3]> {
+    let mut p = line.splitn(3, ' ');
+    Some([p.next()?, p.next()?, p.next()?])
+}
+
 /// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
 /// method its receiver type within the package directory.
 fn def_owners(results: &[Result]) -> HashMap<String, String> {
@@ -4791,6 +4922,10 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
             } else if text(&owner, &d.id) == make_id(&[&d.file]) {
                 owner.remove(&d.id);
             }
+        }
+        for [id, of, _] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
+            let dir = go_owner_dir(&r.file, &r.go_pkg, &clauses);
+            owner.insert(id.to_string(), format!("{dir}\x00{of}"));
         }
     }
     owner

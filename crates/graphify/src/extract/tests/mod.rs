@@ -23,6 +23,7 @@ mod go_const_var;
 mod go_dispatch;
 mod go_field_nodes;
 mod go_fields;
+mod go_generic_method;
 mod go_iface;
 mod go_iota;
 mod go_pkg_receivers;
