@@ -222,6 +222,7 @@ fn go_file(
                     break;
                 }
                 b.go_late = true;
+                b.claim_members();
                 b.res.go_early = b.res.go_lens();
             }
             let child = |i| {

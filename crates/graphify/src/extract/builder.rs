@@ -183,6 +183,15 @@ impl Builder {
         id
     }
 
+    /// D-263: claims the ids of the members and values so far, which only [`Builder::member_id`]
+    /// gave out, for no spelling: a later declaration that differs only by case is salted.
+    pub(crate) fn claim_members(&self) {
+        let mut claims = self.claims.borrow_mut();
+        for id in &self.seen {
+            claims.entry(id.clone()).or_default();
+        }
+    }
+
     /// The id a claimed `id` has without a salt.
     pub(crate) fn unsalted(&self, id: &str) -> String {
         let raws = self.raws.borrow();

@@ -261,3 +261,53 @@ fn a_conversion_to_the_type_parameter_is_no_call() {
     assert!(has(&got, "R method R.N()"), "{got:#?}");
     assert!(!has(&got, "R.N() calls Int()"), "{got:#?}");
 }
+
+#[test]
+fn what_comes_back_is_no_early_field_or_value() {
+    let head = "package p
+type S struct{ name string }
+var count = 1
+const kind = 2
+func help() {}
+";
+    let zip = "func (S) Zip[E2, R any](l E2, f func(S, E2) R) R { panic(42) }\n";
+    let late = "func (s S) Name() string { help(); return s.name }
+func Count() int { help(); return count }
+type Kind struct{}
+func (k Kind) Run() { help() }
+";
+    let nodes = |s: &str| {
+        let r = extract_bytes("p/p.go", s.as_bytes());
+        let nodes = r.nodes.into_iter().map(|n| (n.label, n.id));
+        nodes.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (a, b) = (nodes(head), nodes(&format!("{head}{zip}{late}")));
+    assert!(
+        a.iter().all(|(l, id)| b.get(l) == Some(id)),
+        "{a:#?} {b:#?}"
+    );
+    let ids: std::collections::HashSet<_> = b.values().collect();
+    assert_eq!(ids.len(), b.len(), "{b:#?}");
+    let got = edges(&[("p/p.go", &format!("{head}{zip}{late}"))]);
+    for want in [
+        "S defines S.name",
+        "S method S.Name()",
+        "S.Name() calls help()",
+        "p.go contains count",
+        "p.go contains Count()",
+        "Count() calls help()",
+        "p.go contains kind",
+        "p.go contains Kind",
+        "Kind method Kind.Run()",
+        "Kind.Run() calls help()",
+    ] {
+        assert!(has(&got, want), "{want}: {got:#?}");
+    }
+    for not in [
+        "S method S.name",
+        "count calls help()",
+        "kind method Kind.Run()",
+    ] {
+        assert!(!has(&got, not), "{not}: {got:#?}");
+    }
+}
