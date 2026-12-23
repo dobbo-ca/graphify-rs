@@ -1392,6 +1392,19 @@ pub fn resolve_parts(
             }
         }
     }
+    // D-261: Go package variables by package directory, `package` clause and name.
+    let mut go_vars: HashMap<String, String> = HashMap::new();
+    for r in results.iter().filter(|r| !r.go_pkg.is_empty()) {
+        for (n, t) in r.go_vars.iter().filter_map(|v| v.split_once(' ')) {
+            // Declarations of two types (a build-tag file pair) leave it unknown.
+            let e = go_vars
+                .entry(format!("{}\0{}\0{n}", path::dir(&r.file), r.go_pkg))
+                .or_insert_with(|| t.to_string());
+            if e != t {
+                e.clear();
+            }
+        }
+    }
     let mut ts_fields: HashMap<String, String> = HashMap::new();
     for f in results.iter().flat_map(|r| &r.ts_fields) {
         let mut p = f.splitn(4, '\t');
@@ -1463,6 +1476,7 @@ pub fn resolve_parts(
         py_props: &py_props,
         abs_go: &abs_go,
         go_fields: &go_fields,
+        go_vars: &go_vars,
         ts_fields: &ts_fields,
         go_pkg_of: &go_pkg_of,
         go_pkgs: &go_pkgs,
@@ -2688,6 +2702,7 @@ struct Binder<'a, 'j> {
     arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<String, String>,
     go_fields: &'a HashMap<String, String>,
+    go_vars: &'a HashMap<String, String>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
     ts_fields: &'a HashMap<String, String>,
     go_pkg_of: &'a HashMap<String, String>,
@@ -2872,6 +2887,31 @@ impl<'a> Binder<'a, '_> {
         }
     }
 
+    /// D-261: the method `callee` of the Go variable `name` that a call in r names: of the type
+    /// `typ`, or of the package variable's when that is empty. Only the one method the type
+    /// itself declares, in the package its name stands for; else "".
+    fn go_var_method(&self, r: &Result, name: &str, typ: &str, callee: &str) -> String {
+        let dir = path::dir(&r.file);
+        let typ = if typ.is_empty() {
+            text(self.go_vars, &format!("{dir}\0{}\0{name}", r.go_pkg))
+        } else {
+            typ
+        };
+        let (scope, typ) = match typ.rsplit_once('.') {
+            Some((p, t)) => {
+                let dirs = ids(self.go_pkgs, p).iter().map(|f| path::dir(f)).collect();
+                (GoScope::Path(dirs), t)
+            }
+            None => (GoScope::Dir(dir, r.go_pkg.clone()), typ),
+        };
+        unique(ids(self.global, callee), |id| {
+            let of = text(self.owner, id).rsplit_once('\0');
+            !typ.is_empty()
+                && of.is_some_and(|(_, t)| t == typ)
+                && scope.has(text(self.id_file, id), self.go_pkg_of)
+        })
+    }
+
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
     fn bind(&self, results: &[Result]) -> Vec<Vec<Edge>> {
         fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
@@ -2933,6 +2973,16 @@ impl<'a> Binder<'a, '_> {
                     let (i, q) = t.split_once(' ')?;
                     let sure = q.strip_suffix(crate::extract::golang::GO_UNSURE);
                     Some((i.parse().ok()?, (sure.unwrap_or(q), sure.is_none())))
+                })
+                .collect();
+            // D-261: after the other edges, so that one the file had keeps its line.
+            let mut late: Vec<Edge> = Vec::new();
+            let var_recv: HashMap<usize, &str> = r
+                .go_recvs
+                .iter()
+                .filter_map(|t| {
+                    let (i, t) = t.split_once(' ')?;
+                    Some((i.parse().ok()?, t))
                 })
                 .collect();
             for (i, n) in r.calls.iter().enumerate() {
@@ -4016,6 +4066,23 @@ impl<'a> Binder<'a, '_> {
                     tgt = java_pick(self.jovl, &tgt, argc);
                 }
                 if tgt.is_empty()
+                    && let Some(t) = var_recv.get(&i)
+                {
+                    let target = self.go_var_method(r, &c.recv, t, &c.callee);
+                    if !target.is_empty() && target != c.caller_id {
+                        late.push(Edge {
+                            source: c.caller_id,
+                            target,
+                            relation: Relation::CALLS,
+                            confidence: conf,
+                            source_file: rf,
+                            source_location: c.loc,
+                            ..Edge::default()
+                        });
+                    }
+                    continue;
+                }
+                if tgt.is_empty()
                     || tgt == c.caller_id
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
@@ -4072,6 +4139,9 @@ impl<'a> Binder<'a, '_> {
                         ..Edge::default()
                     },
                 );
+            }
+            for e in late {
+                add(&mut edges, e);
             }
         }
         edges

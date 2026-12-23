@@ -184,6 +184,8 @@ impl Result {
             (r#","GoTyped":"#, &self.go_typed),
             (r#","CppTypes":"#, &self.cpp_types),
             (r#","GoFields":"#, &self.go_fields),
+            (r#","GoRecvs":"#, &self.go_recvs),
+            (r#","GoVars":"#, &self.go_vars),
             (r#","TsFields":"#, &self.ts_fields),
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),

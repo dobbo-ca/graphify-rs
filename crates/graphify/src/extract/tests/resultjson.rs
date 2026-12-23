@@ -228,6 +228,8 @@ fn full() -> Result {
             "Handler q Query".to_string(),
             "Handler hc net/http.Client".to_string(),
         ],
+        go_recvs: vec!["0 T".to_string(), "3 ".to_string()],
+        go_vars: vec!["client net/http.Client".to_string(), "n ".to_string()],
         ts_fields: vec!["a_ts_c\ti\trepo\tRepo".to_string()],
         cs_nested: vec!["T a b a_b".to_string()],
         over_budget: true,

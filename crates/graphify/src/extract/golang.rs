@@ -64,13 +64,12 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             if let Some(n) = root.child(i)
                 && n.kind() == "function_declaration"
             {
+                let name = field_text(n, "name", src);
                 if n.child_by_field_name("type_parameters").is_some() {
-                    b.go_generic.insert(field_text(n, "name", src));
+                    b.go_generic.insert(name.clone());
+                    rets.insert(format!("{name}{GO_GENERIC_FN}"), String::new());
                 }
-                rets.insert(
-                    field_text(n, "name", src),
-                    go_type_qual(n.child_by_field_name("result"), src),
-                );
+                rets.insert(name, go_type_qual(n.child_by_field_name("result"), src));
             }
         }
 
@@ -115,7 +114,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             if let Some(n) = root.child(i)
                 && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
             {
-                b.go_values(n, src, &pkgs, &local_types);
+                b.go_values(n, src, &pkgs, &rets, &local_types);
             }
         }
         // D-136: the initialiser of a package-level var runs at package init, with no
@@ -206,19 +205,12 @@ impl Builder {
                 ..Def::default()
             });
         }
-        let receiver = n.child_by_field_name("receiver");
-        let self_name = match receiver.and_then(first_named) {
+        let self_name = match n.child_by_field_name("receiver").and_then(first_named) {
             Some(p) => field_text(p, "name", src),
             None => String::new(),
         };
         // `func (g *Gen[T]) M()`: T is the receiver's type parameter.
-        let mut skip = HashSet::new();
-        walk(receiver, |cv| {
-            if cv.kind() == "type_arguments" {
-                skip = go_type_params(Some(cv), "type_identifier", src);
-            }
-            true
-        });
+        let skip = go_receiver_type_params(n, src);
         self.go_signature(&id, n, &skip, src, pkgs);
         self.go_calls(n, &id, &self_name, src, rets);
     }
@@ -325,6 +317,7 @@ impl Builder {
         n: Node<'_>,
         src: &[u8],
         pkgs: &HashMap<String, String>,
+        rets: &HashMap<String, String>,
         types: &HashSet<String>,
     ) {
         let no_skip = HashSet::new();
@@ -359,6 +352,11 @@ impl Builder {
                 } else if val.is_some() {
                     seq_type.clear();
                     seq_iota = false;
+                }
+            }
+            if !is_const {
+                for (name, t, _) in go_spec_types(s, src, pkgs, rets) {
+                    self.res.go_vars.push(format!("{name} {t}"));
                 }
             }
             for k in 0..s.named_child_count() {
@@ -759,6 +757,7 @@ impl Builder {
             member: bool,
             /// D-152: a method value passed as an argument, not a call.
             value: bool,
+            at: u32,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut types: HashMap<String, String> = HashMap::new();
@@ -769,8 +768,14 @@ impl Builder {
         let recv_span = func
             .child_by_field_name("receiver")
             .map(|r| (r.start_byte(), r.end_byte()));
+        // D-261: every name fn declares, for the receivers `types` does not type.
+        let mut decls = GoDecls::default();
+        for p in go_receiver_type_params(func, src) {
+            decls.add(p, None);
+        }
         let mask = *GO_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
+            decls.visit(c, src, &self.go_imps, rets);
             match c.kind() {
                 "call_expression" => {
                     let Some(f) = c.child_by_field_name("function") else {
@@ -786,6 +791,7 @@ impl Builder {
                             loc: line(c),
                             member: false,
                             value: false,
+                            at: c.start_byte(),
                         }),
                         "selector_expression" => {
                             if let Some(name) = f.child_by_field_name("field") {
@@ -795,6 +801,7 @@ impl Builder {
                                     loc: line(c),
                                     member: true,
                                     value: false,
+                                    at: c.start_byte(),
                                 });
                             }
                         }
@@ -813,6 +820,7 @@ impl Builder {
                                     loc: line(c),
                                     member: true,
                                     value: true,
+                                    at: c.start_byte(),
                                 });
                             }
                         }
@@ -947,6 +955,11 @@ impl Builder {
             if c.value {
                 recv.insert_str(0, INDIRECT_RECV);
             }
+            // D-261: the resolver takes this type only when the name binds nothing.
+            if !known && let Some(t) = decls.receiver(&recv, c.at, src, &self.go_imps) {
+                let at = self.res.calls.len();
+                self.res.go_recvs.push(format!("{at} {t}"));
+            }
             // The resolver binds an interface method only to a receiver of known type, and
             // needs the package qualifier of that type.
             if let Some(q) = typed {
@@ -973,6 +986,199 @@ impl Builder {
             self.call_recv(caller_id, &c.callee, &recv, c.loc);
         }
     }
+}
+
+/// Ends the name of a generic function in the map of result types: its result can be one of its
+/// type parameters.
+const GO_GENERIC_FN: char = '[';
+
+/// D-261: a local `var x = T{}`.
+struct GoVar<'t> {
+    typ: String,
+    /// The type or the called function as written: a local of a name in it hides the type.
+    written: Node<'t>,
+    /// The bytes in which the variable is visible.
+    from: u32,
+    to: u32,
+}
+
+/// D-261: the names a function declares, each with its declarations (`None`: of a type unknown
+/// here).
+#[derive(Default)]
+struct GoDecls<'t>(HashMap<String, Vec<Option<GoVar<'t>>>>);
+
+impl<'t> GoDecls<'t> {
+    fn add(&mut self, name: String, var: Option<GoVar<'t>>) {
+        self.0.entry(name).or_default().push(var);
+    }
+
+    /// Records what the node c declares.
+    fn visit(
+        &mut self,
+        c: Node<'t>,
+        src: &[u8],
+        pkgs: &HashMap<String, String>,
+        rets: &HashMap<String, String>,
+    ) {
+        let names = match c.kind() {
+            "var_spec" => {
+                let mut up = c.parent();
+                while let Some(p) = up
+                    && !matches!(
+                        p.kind(),
+                        "block"
+                            | "expression_case"
+                            | "type_case"
+                            | "communication_case"
+                            | "default_case"
+                    )
+                {
+                    up = p.parent();
+                }
+                // None: a package variable.
+                if let Some(scope) = up {
+                    for (name, typ, written) in go_spec_types(c, src, pkgs, rets) {
+                        let var = written.filter(|_| !typ.is_empty()).map(|written| GoVar {
+                            typ,
+                            written,
+                            from: c.end_byte(),
+                            to: scope.end_byte(),
+                        });
+                        self.add(name, var);
+                    }
+                }
+                return;
+            }
+            "type_spec" | "type_alias" => {
+                self.add(field_text(c, "name", src), None);
+                return;
+            }
+            "parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "type_parameter_declaration"
+            | "const_spec" => Some(c),
+            "range_clause" | "short_var_declaration" | "receive_statement" => {
+                c.child_by_field_name("left")
+            }
+            "type_switch_statement" => c.child_by_field_name("alias"),
+            _ => return,
+        };
+        let Some(names) = names else { return };
+        for i in 0..names.named_child_count() {
+            if let Some(v) = names.named_child(i)
+                && v.kind() == "identifier"
+            {
+                self.add(node_text(v, src).into_owned(), None);
+            }
+        }
+    }
+
+    /// The type of the receiver recv of a call at the byte `at`: of a local `var` whose every
+    /// declaration in the function has that type, or "" for a name declared neither here nor by
+    /// an import, which can be a package variable. `None` when unsure.
+    fn receiver(
+        &self,
+        recv: &str,
+        at: u32,
+        src: &[u8],
+        pkgs: &HashMap<String, String>,
+    ) -> Option<String> {
+        let Some(vars) = self.0.get(recv) else {
+            let ident = !recv.is_empty() && !recv.contains(['.', '(', '[']);
+            return (ident && !pkgs.contains_key(recv)).then(String::new);
+        };
+        let vars: Vec<&GoVar<'_>> = vars.iter().map(Option::as_ref).collect::<Option<_>>()?;
+        let typ = &vars.first()?.typ;
+        let mut hidden = false;
+        for v in &vars {
+            walk(Some(v.written), |n| {
+                hidden |= n.child_count() == 0 && self.0.contains_key(&*node_text(n, src));
+                !hidden
+            });
+        }
+        (!hidden
+            && vars.iter().all(|v| v.typ == *typ)
+            && vars.iter().any(|v| v.from <= at && at < v.to))
+        .then(|| typ.clone())
+    }
+}
+
+/// D-261: each name a `var_spec` declares, its type as `go_field_type` gives it ("" when unknown)
+/// and the node that names the type: the declared type, else a composite literal (`T{}`,
+/// `&T{}`) or a call to a function in rets.
+fn go_spec_types<'t>(
+    spec: Node<'t>,
+    src: &[u8],
+    pkgs: &HashMap<String, String>,
+    rets: &HashMap<String, String>,
+) -> Vec<(String, String, Option<Node<'t>>)> {
+    let named = |n: Node<'t>| -> Vec<Node<'t>> {
+        (0..n.named_child_count())
+            .filter_map(|i| n.named_child(i))
+            .filter(|c| c.kind() != "comment")
+            .collect()
+    };
+    let mut names = named(spec);
+    names.retain(|c| c.kind() == "identifier");
+    let values = spec
+        .child_by_field_name("value")
+        .map(named)
+        .filter(|v| v.len() == names.len());
+    let type_of = |k: usize| -> Option<(String, Node<'t>)> {
+        if let Some(t) = spec.child_by_field_name("type") {
+            return Some((go_field_type(Some(t), src, pkgs), t));
+        }
+        let mut e = values.as_ref()?[k];
+        if e.kind() == "unary_expression" && field_text(e, "operator", src) == "&" {
+            e = e.child_by_field_name("operand")?;
+            if e.kind() != "composite_literal" {
+                return None;
+            }
+        }
+        match e.kind() {
+            "composite_literal" => {
+                let t = e.child_by_field_name("type")?;
+                Some((go_field_type(Some(t), src, pkgs), t))
+            }
+            "call_expression" => {
+                let f = e.child_by_field_name("function")?;
+                let name = node_text(f, src);
+                if rets.contains_key(&format!("{name}{GO_GENERIC_FN}")) {
+                    return None;
+                }
+                let (q, t) = rets.get(&*name)?.split_once(GO_TYPED_RECV)?;
+                let t = if !q.is_empty() {
+                    format!("{}.{t}", pkgs.get(q)?)
+                } else if pkgs.contains_key(".") {
+                    return None;
+                } else {
+                    t.to_string()
+                };
+                Some((t, f))
+            }
+            _ => None,
+        }
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| {
+            let (t, at) = type_of(k).map_or((String::new(), None), |(t, n)| (t, Some(n)));
+            (node_text(*n, src).into_owned(), t, at)
+        })
+        .collect()
+}
+
+/// The type parameters the receiver of the method n names (`T` of `func (g *Gen[T]) M()`).
+fn go_receiver_type_params(n: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk(n.child_by_field_name("receiver"), |c| {
+        if c.kind() == "type_arguments" {
+            out = go_type_params(Some(c), "type_identifier", src);
+        }
+        true
+    });
+    out
 }
 
 /// Go `goReceiverType` returns the bare type name of a method receiver, e.g. "Server"
@@ -1163,6 +1369,8 @@ pub(super) fn register_kinds() {
         "type_alias",
         "type_parameter_declaration",
         "type_arguments",
+        "variadic_parameter_declaration",
+        "const_spec",
         "receive_statement",
     ]));
 }
