@@ -988,7 +988,8 @@ fn test_bare_identifier_binds_free_function_from_class() {
     assert!(has_edge(&ext, "C.im()", "calls", "helper()"));
 }
 
-// D-266 (#562): `Const.new` in a function calls the class, as upstream.
+// D-266 (#562): `Const.new` in a function calls the class the written path names there: a class
+// in a namespace that does not enclose the caller (`three`, `Other.run`) may be another's.
 #[test]
 fn test_const_new_calls_the_class_d266() {
     let ext = run(&[
@@ -998,17 +999,17 @@ fn test_const_new_calls_the_class_d266() {
         ),
         (
             "b.rb",
-            "def one; Repo.new(1); [2].each { |x| Repo.new(x) }; end\ndef two; Billing::Processor.new; ::Billing::Processor.new; end\ndef three; Processor.new; end\ndef four; Point.new; Err.new; end\ndef no_a; ::Processor.new; Other::Processor.new; end\ndef no_b; Config.new; end\ndef no_c; File.new('x'); REPO.new; LIMIT.new; k.new; end\nclass User\n  Repo.new\nend\n",
+            "def one; Repo.new(1); [2].each { |x| Repo.new(x) }; end\ndef two; Billing::Processor.new; ::Billing::Processor.new; end\ndef three; Processor.new; end\nmodule Billing\n  class Job\n    def run; Processor.new; Err.new; end\n  end\nend\nclass Other\n  def run; Processor.new; end\nend\ndef four; Point.new; end\ndef no_a; ::Processor.new; Other::Processor.new; end\ndef no_b; Config.new; end\ndef no_c; File.new('x'); REPO.new; LIMIT.new; k.new; end\nclass User\n  Repo.new\nend\n",
         ),
     ]);
     let into: Vec<(String, String)> = pairs(&ext, "calls").into_iter().collect();
     let want: Vec<(String, String)> = [
         ("App::Io.open()", "App::File"),
+        ("Billing::Job.run()", "Billing::Err"),
+        ("Billing::Job.run()", "Billing::Processor"),
         ("Repo.make()", "Repo"),
-        ("four()", "Billing::Err"),
         ("four()", "Point"),
         ("one()", "Repo"),
-        ("three()", "Billing::Processor"),
         ("two()", "Billing::Processor"),
     ]
     .iter()

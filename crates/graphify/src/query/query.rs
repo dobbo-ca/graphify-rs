@@ -239,15 +239,23 @@ impl Graph {
     /// for one whose exact-case name `s` is: that goes before a mere prefix.
     ///
     /// D-266: a Ruby constant or `attr_*` name counts only when nothing else resolves, so it ties
-    /// with no other node.
+    /// with no other node; when others have `s` as a substring, only one spelled exactly so.
     pub(super) fn resolve<'a>(&'a self, s: &str) -> Result<Option<&'a Node>, Error> {
         let late = self.ruby_members();
         let first = self.resolve_without(s, &late);
         if late.is_empty() || matches!(first, Ok(Some(_)) | Err(Error::Ambiguous(_))) {
             return first;
         }
+        let tail = member_tail(member_name(s));
+        if first.is_err()
+            && !late.iter().any(|&id| {
+                id == s
+                    || (self.node(id)).is_some_and(|n| member_tail(member_name(&n.label)) == tail)
+            })
+        {
+            return first;
+        }
         match self.resolve_without(s, &HashSet::new()) {
-            Ok(None) => first,
             Err(Error::Other(_)) if first.is_err() => first,
             r => r,
         }

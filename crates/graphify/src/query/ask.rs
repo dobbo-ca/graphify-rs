@@ -126,24 +126,33 @@ pub fn ask_cli(
 
 /// Upstream `_query_name_refusal`: the question names two or more nodes exactly, by bare label
 /// or by member tail (`nonce` and `A.nonce()` both end in the tail `nonce`). graphify-go labels
-/// are `Class.member()`, so whole-label equality alone would never fire.
+/// are `Class.member()`, so whole-label equality alone would never fire. D-266: a Ruby constant or
+/// `attr_*` name is no tie.
 fn name_refusal(g: &Graph, question: &str) -> Option<AmbiguousError> {
+    let mut hits = named(g, question);
+    if hits.len() > 1 {
+        let late = g.ruby_members();
+        hits.retain(|n| !late.contains(n.id.as_str()));
+    }
+    (hits.len() > 1).then(|| ambiguous(question, &hits, hits.len()))
+}
+
+/// The nodes `question` names exactly.
+fn named<'g>(g: &'g Graph, question: &str) -> Vec<&'g Node> {
     let q = to_lower(&fields(question).join(" "));
     let q = q.trim_end_matches(['(', ')']);
     if q.is_empty() {
-        return None;
+        return Vec::new();
     }
     let key = search_tokens(q).join(" ");
-    let hits: Vec<&Node> = g
-        .nodes
+    g.nodes
         .iter()
         .filter(|n| {
             let norm = norm_label(n);
             norm.trim_end_matches(['(', ')']) == q
                 || qualified_tail(&norm).is_some_and(|(_, tail)| tail == key)
         })
-        .collect();
-    (hits.len() > 1).then(|| ambiguous(question, &hits, hits.len()))
+        .collect()
 }
 
 /// `explicit`: `None` is plain [`ask`]; `Some(None)` is `ask_cli` without seeds; `Some(Some(..))`
@@ -436,13 +445,13 @@ const SUBSTRING_MATCH_BONUS: f64 = 1.0;
 const SOURCE_MATCH_BONUS: f64 = 0.5;
 
 /// Go `computeIDF`: IDF weights for the query terms.
-fn compute_idf<'t>(g: &Graph, terms: &'t [String]) -> HashMap<&'t str, f64> {
-    let mut n = g.nodes.len() as f64;
+fn compute_idf<'t>(g: &Graph, terms: &'t [String], skip: &HashSet<&str>) -> HashMap<&'t str, f64> {
+    let mut n = g.nodes.len().saturating_sub(skip.len()) as f64;
     if n == 0.0 {
         n = 1.0;
     }
     let mut df: HashMap<&str, i64> = terms.iter().map(|t| (t.as_str(), 0)).collect();
-    for nd in &g.nodes {
+    for nd in (g.nodes.iter()).filter(|n| !skip.contains(n.id.as_str())) {
         let norm = norm_label(nd);
         for (t, d) in df.iter_mut() {
             if norm.contains(*t) {
@@ -554,8 +563,31 @@ fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
 /// Upstream `_score_query`. `query` is `Some((question, demote_docs))` for `ask`: tests and docs
 /// are demoted, a question that is a qualified name (`A.nonce()`) outranks its tail twins, and
 /// the best node of each term is recorded; `None` scores as Go does.
+///
+/// D-266: for `ask`, a Ruby constant or `attr_*` name scores only when the question is its name
+/// and no other node's, or when nothing else scores.
 pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
-    let idf = compute_idf(g, terms);
+    if let Some((question, _)) = query {
+        let late = g.ruby_members();
+        let names = named(g, question);
+        if names.is_empty() || names.iter().any(|n| !late.contains(n.id.as_str())) {
+            let scores = score_without(g, terms, query, &late);
+            if late.is_empty() || !scores.ranked.is_empty() {
+                return scores;
+            }
+        }
+    }
+    score_without(g, terms, query, &HashSet::new())
+}
+
+/// [`score_query`] over the nodes not in `skip`.
+fn score_without(
+    g: &Graph,
+    terms: &[String],
+    query: Option<(&str, bool)>,
+    skip: &HashSet<&str>,
+) -> QueryScores {
+    let idf = compute_idf(g, terms, skip);
     let joined = terms.join(" ");
     let mut joined_w = 1.0;
     for t in terms {
@@ -578,7 +610,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
     // shorter label, id
     let mut best: HashMap<&str, (f64, usize, usize, &str)> = HashMap::new();
     let mut out = Vec::new();
-    for nd in &g.nodes {
+    for nd in (g.nodes.iter()).filter(|n| !skip.contains(n.id.as_str())) {
         let norm = norm_label(nd);
         let bare = norm.trim_end_matches(['(', ')']);
         let source = to_lower(&nd.source_file);

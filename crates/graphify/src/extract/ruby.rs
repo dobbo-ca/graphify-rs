@@ -338,8 +338,12 @@ impl Rb {
 
     /// D-266: a node per constant (`LIMIT = 5`) and `attr_*` name, `defines` from its class or
     /// module, else (a constant) from the file. Made after every other node of the file, so an id
-    /// another one holds stays with it, and without a `Def`, so nothing binds to one by name.
+    /// another one holds stays with it, and without a `Def`, so nothing binds to one by name. None
+    /// for a script known only by its shebang: the lookups tell these nodes by the file extension.
     fn late_nodes(&mut self, root: Node<'_>, src: &[u8]) {
+        if langfamily::of(&self.b.file) != "ruby" {
+            return;
+        }
         // the name's node, its text, `const` or `attr`, whether it holds a new class
         let mut found: Vec<(Node<'_>, String, &str, bool)> = Vec::new();
         walk(Some(root), |n| {
@@ -694,7 +698,8 @@ impl RbConsts {
 
 /// D-266: `Repo.new` in a method or function is a call of the class `Repo` (upstream
 /// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
-/// one (`::Repo` is it). None or several bind nothing.
+/// one (`::Repo` is it). None or several bind nothing, nor does one in a namespace that does not
+/// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`.
 pub(crate) fn ruby_new_calls(results: &[Result]) -> Vec<Edge> {
     let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
     // last segment -> (path, id) of each class
@@ -741,10 +746,9 @@ pub(crate) fn ruby_new_calls(results: &[Result]) -> Vec<Edge> {
             let (Some((path, id)), None) = (hits.next(), hits.next()) else {
                 continue;
             };
-            // Ruby's own `File` is not `Rack::File`, but inside `Rack`.
             let ns = path.strip_suffix(name).unwrap_or_default();
             let scope = caller.rsplit_once('.').map_or("", |(s, _)| s);
-            if ruby_core_class(name) && !format!("{scope}::").starts_with(ns) {
+            if !format!("{scope}::").starts_with(ns) {
                 continue;
             }
             out.push(Edge {
@@ -759,68 +763,6 @@ pub(crate) fn ruby_new_calls(results: &[Result]) -> Vec<Edge> {
         }
     }
     out
-}
-
-/// The classes of Ruby and its standard library that code makes objects of by the bare name.
-fn ruby_core_class(name: &str) -> bool {
-    matches!(
-        name,
-        "Array"
-            | "BasicObject"
-            | "Class"
-            | "ConditionVariable"
-            | "Data"
-            | "Date"
-            | "DateTime"
-            | "Dir"
-            | "ERB"
-            | "Enumerator"
-            | "Exception"
-            | "Fiber"
-            | "File"
-            | "Hash"
-            | "IO"
-            | "Logger"
-            | "Module"
-            | "Monitor"
-            | "Mutex"
-            | "Object"
-            | "OpenStruct"
-            | "Pathname"
-            | "Proc"
-            | "Queue"
-            | "Random"
-            | "Range"
-            | "Regexp"
-            | "Set"
-            | "SizedQueue"
-            | "String"
-            | "StringIO"
-            | "StringScanner"
-            | "Struct"
-            | "Tempfile"
-            | "Thread"
-            | "Time"
-            | "ArgumentError"
-            | "EOFError"
-            | "IOError"
-            | "IndexError"
-            | "KeyError"
-            | "LoadError"
-            | "NameError"
-            | "NoMethodError"
-            | "NotImplementedError"
-            | "RangeError"
-            | "RegexpError"
-            | "RuntimeError"
-            | "ScriptError"
-            | "SecurityError"
-            | "StandardError"
-            | "StopIteration"
-            | "SyntaxError"
-            | "TypeError"
-            | "ZeroDivisionError"
-    )
 }
 
 /// Go `rubyConstName`: the bare name of a class/module's name node, the trailing constant of a
