@@ -415,6 +415,12 @@ pub struct Result {
     pub go_recvs: Vec<String>,
     /// D-261: a Go package-level `var` and its type, as `name Type` (empty when unknown).
     pub go_vars: Vec<String>,
+    /// D-263: a Go method with type parameters of its own, as `id Owner name`. No `Def`, so that
+    /// no name that bound without it is a tie; it satisfies no interface.
+    pub go_generics: Vec<String>,
+    /// D-263: the index of each Go call on `self` whose receiver may be another variable than
+    /// the method's own.
+    pub go_shadowed: Vec<String>,
     /// #491: a TS/JS class's typed field, as `Class\tk\tfield\tType` (`k`: `i` instance, `s`
     /// static), for `this.field` calls in a class that inherits it.
     pub ts_fields: Vec<String>,
@@ -477,6 +483,8 @@ gostd::json_fields!(decode Result, "extract.Result", {
     go_fields => "GoFields" omitempty,
     go_recvs => "GoRecvs" omitempty,
     go_vars => "GoVars" omitempty,
+    go_generics => "GoGenerics" omitempty,
+    go_shadowed => "GoShadowed" omitempty,
     ts_fields => "TsFields" omitempty,
     cs_nested => "CsNested" omitempty,
     go_ifaces => "GoIfaces" omitempty,

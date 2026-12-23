@@ -186,6 +186,8 @@ impl Result {
             (r#","GoFields":"#, &self.go_fields),
             (r#","GoRecvs":"#, &self.go_recvs),
             (r#","GoVars":"#, &self.go_vars),
+            (r#","GoGenerics":"#, &self.go_generics),
+            (r#","GoShadowed":"#, &self.go_shadowed),
             (r#","TsFields":"#, &self.ts_fields),
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),

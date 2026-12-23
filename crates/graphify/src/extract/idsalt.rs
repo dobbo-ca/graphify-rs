@@ -155,6 +155,11 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     for m in &mut r.imps {
         fix(&mut m.file_id);
     }
+    for g in &mut r.go_generics {
+        if let Some(rest) = g.strip_prefix(old).filter(|x| x.starts_with(' ')) {
+            *g = format!("{new}{rest}");
+        }
+    }
     for f in &mut r.py_fixtures {
         if let Some(rest) = f.strip_prefix(old).filter(|x| x.starts_with('\t')) {
             *f = format!("{new}{rest}");

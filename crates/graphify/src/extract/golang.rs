@@ -1,6 +1,7 @@
 //! Port of `golang.go`. Owner: the arborist-rs runtime stream; filled by graphify-rs-ihc.24.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -55,8 +56,153 @@ static GO_PREDECLARED: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 /// Go `extractGo` pulls functions, methods, type declarations, imports, and call
 /// edges out of a .go file. `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, arborist_grammars::golang::language(), |root| {
+    // D-263: the grammar has no type parameters on a method and reads one as no declaration.
+    let lists = go_method_type_params(src);
+    if !lists.is_empty() {
+        let mut blanked = src.to_vec();
+        for (_, list, _) in &lists {
+            for c in blanked[list.clone()].iter_mut().filter(|c| **c != b'\n') {
+                *c = b' ';
+            }
+        }
+        let tparams = lists.into_iter().map(|(at, _, names)| (at, names));
+        if let Some(res) = go_file(rel, src, &blanked, &tparams.collect()) {
+            return Some(res);
+        }
+    }
+    go_file(rel, src, src, &HashMap::new())
+}
+
+/// The end of the comment or literal that starts at the byte i, else i + 1.
+fn go_skip(s: &[u8], i: usize) -> usize {
+    let find = |from: usize, end: &[u8]| {
+        let rest = s.get(from..).unwrap_or_default();
+        let at = rest.windows(end.len()).position(|w| w == end);
+        at.map_or(s.len(), |k| from + k)
+    };
+    match (s[i], s.get(i + 1)) {
+        (b'/', Some(b'/')) => find(i + 2, b"\n"),
+        (b'/', Some(b'*')) => (find(i + 2, b"*/") + 2).min(s.len()),
+        (b'`', _) => (find(i + 1, b"`") + 1).min(s.len()),
+        (q @ (b'"' | b'\''), _) => {
+            let mut j = i + 1;
+            while j < s.len() && s[j] != q && s[j] != b'\n' {
+                j += if s[j] == b'\\' { 2 } else { 1 };
+            }
+            (j + 1).min(s.len())
+        }
+        _ => i + 1,
+    }
+}
+
+/// The first byte from i on that is in no white space or comment.
+fn go_code(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() {
+        let end = go_skip(s, i);
+        if !s[i].is_ascii_whitespace() && (s[i] != b'/' || end == i + 1) {
+            break;
+        }
+        i = end;
+    }
+    i
+}
+
+/// The end of the bracketed list that opens with the byte open at i.
+fn go_list_end(s: &[u8], i: usize, open: u8) -> Option<usize> {
+    if s.get(i) != Some(&open) {
+        return None;
+    }
+    let (mut depth, mut j) = (0, i);
+    while j < s.len() {
+        match s[j] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        j = go_skip(s, j);
+        if depth == 0 {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// D-263: each `func (b B) M[U any](` declared in src: the byte of its `func`, the bytes of the
+/// type parameter list and the names it declares. A list the grammar cannot read is left out.
+fn go_method_type_params(src: &[u8]) -> Vec<(u32, Range<usize>, HashSet<String>)> {
+    let word = |i: usize| {
+        let c = src.get(i).copied().unwrap_or(0);
+        c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80
+    };
+    let list_of = |i: usize| -> Option<Range<usize>> {
+        let mut j = go_code(src, go_list_end(src, go_code(src, i + 4), b'(')?);
+        let name = j;
+        while word(j) {
+            j += 1;
+        }
+        let open = go_code(src, j);
+        let end = go_list_end(src, open, b'[')?;
+        (j > name && src.get(go_code(src, end)) == Some(&b'(')).then_some(open..end)
+    };
+    let mut out = Vec::new();
+    // A declaration starts at the first token of a line or after a `;`, outside every bracket.
+    let (mut i, mut depth, mut start) = (0, 0, true);
+    while i < src.len() {
+        match src[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if start
+            && depth == 0
+            && src[i..].starts_with(b"func")
+            && !word(i + 4)
+            && let Some(list) = list_of(i)
+        {
+            let text = [b"package p\nfunc f", &src[list.clone()], b"() {}\n"].concat();
+            let names = parse_root(&text, arborist_grammars::golang::language(), |root| {
+                let f = (0..root.child_count())
+                    .filter_map(|k| root.child(k))
+                    .find(|c| c.kind() == "function_declaration")
+                    .filter(|_| !root.has_error())?;
+                let params = f.child_by_field_name("type_parameters")?;
+                Some(go_type_params(Some(params), "identifier", &text))
+            });
+            if let Some(Some(names)) = names {
+                out.push((i as u32, list, names));
+            }
+        }
+        let next = go_skip(src, i);
+        let comment = src[i] == b'/' && next > i + 1;
+        start = match src[i] {
+            b'\n' | b';' => true,
+            c => start && (comment || c.is_ascii_whitespace()),
+        };
+        i = next;
+    }
+    out
+}
+
+/// The facts of the file src, from the tree of `text`: src with the type parameter lists of its
+/// methods blanked. `tparams` has the names in each, by the byte the method starts at. `None`
+/// also when the blanked text has a syntax error: recovery could then lose what src gives.
+fn go_file(
+    rel: &str,
+    src: &[u8],
+    text: &[u8],
+    tparams: &HashMap<u32, HashSet<String>>,
+) -> Option<Result> {
+    parse_root(text, arborist_grammars::golang::language(), |root| {
+        let generic =
+            |n: Node<'_>| n.kind() == "method_declaration" && tparams.contains_key(&n.start_byte());
+        let children = (0..root.child_count()).filter_map(|i| root.child(i));
+        if !tparams.is_empty()
+            && (root.has_error() || children.filter(|n| generic(*n)).count() != tparams.len())
+        {
+            return None;
+        }
         let mut b = Builder::new(rel);
+        b.go_method_tparams.clone_from(tparams);
 
         // Single named return type of each function in this file.
         let mut rets: HashMap<String, String> = HashMap::new();
@@ -95,6 +241,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             let Some(n) = root.child(i) else { continue };
             match n.kind() {
                 "function_declaration" => b.go_func(n, src, &rets, &pkgs),
+                "method_declaration" if generic(n) => {}
                 "method_declaration" => b.go_method(n, src, &rets, &pkgs),
                 "type_declaration" => b.go_types(n, src, &pkgs),
                 "import_declaration" => b.go_imports(n, src),
@@ -136,8 +283,17 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
                 b.go_iface_members(n, src, &pkgs);
             }
         }
-        b.res
+        // D-263: last, so that none takes the id of a node the file has without them.
+        for i in 0..root.child_count() {
+            if let Some(n) = root.child(i)
+                && generic(n)
+            {
+                b.go_method(n, src, &rets, &pkgs);
+            }
+        }
+        Some(b.res)
     })
+    .flatten()
 }
 
 impl Builder {
@@ -173,7 +329,16 @@ impl Builder {
             return;
         }
         let recv = go_receiver_type(n, src);
-        let id = self.id(&[&recv, &name]);
+        let tparams = self.go_method_tparams.get(&n.start_byte()).cloned();
+        let id = if tparams.is_none() {
+            self.id(&[&recv, &name])
+        } else {
+            let plain = self.plain_id(&[&recv, &name]);
+            match self.member_id(plain, "method").filter(|_| !recv.is_empty()) {
+                Some(id) => id,
+                None => return,
+            }
+        };
         let label = if recv.is_empty() {
             format!("{name}()")
         } else {
@@ -197,20 +362,25 @@ impl Builder {
                 source_location: line(n),
                 ..Edge::default()
             });
-            self.res.defs.push(Def {
-                id: id.clone(),
-                name: name.clone(),
-                file: self.file.clone(),
-                owner: recv,
-                ..Def::default()
-            });
+            if tparams.is_some() {
+                self.res.go_generics.push(format!("{id} {recv} {name}"));
+            } else {
+                self.res.defs.push(Def {
+                    id: id.clone(),
+                    name: name.clone(),
+                    file: self.file.clone(),
+                    owner: recv,
+                    ..Def::default()
+                });
+            }
         }
         let self_name = match n.child_by_field_name("receiver").and_then(first_named) {
             Some(p) => field_text(p, "name", src),
             None => String::new(),
         };
         // `func (g *Gen[T]) M()`: T is the receiver's type parameter.
-        let skip = go_receiver_type_params(n, src);
+        let mut skip = go_receiver_type_params(n, src);
+        skip.extend(tparams.unwrap_or_default());
         self.go_signature(&id, n, &skip, src, pkgs);
         self.go_calls(n, &id, &self_name, src, rets);
     }
@@ -773,6 +943,15 @@ impl Builder {
         for p in go_receiver_type_params(func, src) {
             decls.add(p, None);
         }
+        // D-263: a value of one of these types has a method of no type of the corpus.
+        let mut no_types: HashSet<String> = HashSet::new();
+        if let Some(names) = self.go_method_tparams.get(&func.start_byte()) {
+            for p in names {
+                decls.add(p.clone(), None);
+            }
+            no_types.extend(names.iter().cloned());
+            no_types.extend(go_receiver_type_params(func, src));
+        }
         let mask = *GO_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
             decls.visit(c, src, &self.go_imps, rets);
@@ -927,6 +1106,14 @@ impl Builder {
             let var_unsure = unsure.contains(&recv);
             // The receiver is the method's own, a field of it or a typed local.
             let mut known = true;
+            // D-263: `self` below may be another variable than the receiver.
+            if recv_span.is_some()
+                && (recv == self_name || recv == "self")
+                && (recv.is_empty() || decls.0.get(self_name).is_none_or(|d| d.len() > 1))
+            {
+                let at = self.res.calls.len();
+                self.res.go_shadowed.push(at.to_string());
+            }
             if recv == self_name {
                 recv = "self".to_string();
             } else if let Some(field) = recv
@@ -944,6 +1131,9 @@ impl Builder {
                 .and_then(|t| t.split_once(GO_TYPED_RECV))
                 .filter(|(_, t)| !t.is_empty())
             {
+                if q.is_empty() && no_types.contains(t) {
+                    continue;
+                }
                 typed = Some(q.to_string());
                 recv = t.to_string();
             } else {
