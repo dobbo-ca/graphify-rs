@@ -10,7 +10,7 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
-use super::c::sig_types;
+use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{Excluded, blank_decl_macros, blank_define_comments, cond_views};
 use super::extract::{Def, Result};
 use super::lua::first_named;
@@ -392,6 +392,7 @@ impl Cpp {
                     }
                     self.cpp_alias_nodes(c, src);
                     self.cpp_elaborated(c, src);
+                    c_typedef(&mut self.b, c, src);
                 }
                 "alias_declaration" => self.cpp_alias_nodes(c, src),
                 _ => {}

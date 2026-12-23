@@ -55,6 +55,7 @@ fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
             "preproc_include" => c_include(b, n, src),
             "declaration" | "type_definition" => {
                 c_static_decl(b, n, src);
+                c_typedef(b, n, src);
                 // A struct/union/enum can be introduced inside a declaration
                 // (`struct S {...} x;`) or a typedef (`typedef struct {...} S;`).
                 if let Some(spec) = n.child_by_field_name("type")
@@ -323,6 +324,40 @@ pub(super) fn register_kinds() {
 #[cfg(test)]
 #[path = "tests/c.rs"]
 mod c_tests;
+
+/// D-254: `K\tname\ttag` for each name `typedef struct tag {..} name, *name;` gives a struct,
+/// union or enum with a tag.
+pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+    let Some(spec) = n
+        .child_by_field_name("type")
+        .filter(|_| n.kind() == "type_definition")
+    else {
+        return;
+    };
+    if !matches!(
+        spec.kind(),
+        "struct_specifier" | "union_specifier" | "enum_specifier"
+    ) {
+        return;
+    }
+    let tag = field_text(spec, "name", src);
+    if tag.is_empty() {
+        return;
+    }
+    for i in 0..n.child_count() {
+        if n.field_name_for_child(i) != Some("declarator") {
+            continue;
+        }
+        let mut d = n.child(i);
+        while let Some(p) = d.filter(|d| d.kind() == "pointer_declarator") {
+            d = p.child_by_field_name("declarator");
+        }
+        if let Some(d) = d.filter(|d| d.kind() == "type_identifier") {
+            let name = node_text(d, src);
+            b.res.cpp_types.push(format!("K\t{name}\t{tag}"));
+        }
+    }
+}
 
 /// `T\t\tname` for a function declared `static` (`static double log(double);`): a later
 /// definition of it without `static` keeps the internal linkage, in the file that includes it.

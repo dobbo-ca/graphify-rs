@@ -1059,6 +1059,18 @@ pub fn resolve_parts(
                     }
                 };
             }
+            // D-254: no type or function upstream has, so the struct the typedef names.
+            if tgt.is_empty() && !stub_only && plain_c.contains(t.file.as_str()) {
+                tgt = cpp.c_typedef(&t.file, &name, |tag| {
+                    type_defs(ids(&global, tag), tag, &id_file)
+                        .into_iter()
+                        .filter(|id| is_type(id))
+                        .map(|id| (text(&id_file, &id).to_string(), id))
+                        .filter(|(f, _)| plain_c.contains(f.as_str()) || cpp.has_body(f, tag))
+                        .map(|(f, id)| (id, f))
+                        .collect()
+                });
+            }
             if tgt.is_empty() && !js && !stub_only && !c_fam {
                 let all = cands(ids(&global, &name), &name);
                 // D-199: a Go type name binds only to the one type of the corpus (upstream
