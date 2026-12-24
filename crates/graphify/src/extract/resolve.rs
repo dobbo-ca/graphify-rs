@@ -214,6 +214,60 @@ pub fn resolve_parts(
     keep_early(resolve_all(&early, files, workers), all)
 }
 
+/// #424: an `includes` edge of an EJS template names the template beside it, `x`, `x.ejs` or
+/// `x/index.ejs`; one that names no corpus file is a stub node labelled as written, as upstream
+/// `_emit_ejs_include`.
+fn resolve_ejs_includes(
+    edges: &mut [Vec<Edge>],
+    nodes: &[Vec<Node>],
+    out_nodes: &mut Vec<Node>,
+    files: &[String],
+) {
+    let mut pending: Vec<&mut Edge> = edges
+        .iter_mut()
+        .flatten()
+        .filter(|e| e.target.starts_with(super::component::EJS_INCLUDE))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let files: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.clone()).collect();
+    for e in &mut pending {
+        let raw = e.target[super::component::EJS_INCLUDE.len()..].to_string();
+        let from = e.source_file.to_string();
+        let base = path::join(&[&path::dir(&from), &raw]);
+        let found = (!raw.starts_with('/') && base != ".." && !base.starts_with("../"))
+            .then(|| {
+                [
+                    base.clone(),
+                    format!("{base}.ejs"),
+                    format!("{base}/index.ejs"),
+                ]
+                .into_iter()
+                .find(|c| files.contains(c.as_str()))
+            })
+            .flatten();
+        e.target = match found {
+            Some(f) => make_id(&[&f]),
+            None => {
+                let id = make_id(&[&raw]);
+                if ids.insert(id.clone()) {
+                    out_nodes.push(Node {
+                        id: id.clone(),
+                        label: raw,
+                        file_type: "code".to_string(),
+                        source_file: from,
+                        source_location: e.source_location.to_string(),
+                        ..Node::default()
+                    });
+                }
+                id
+            }
+        };
+    }
+}
+
 /// D-263: `all` with every edge of `early`, the corpus without the declarations that come back
 /// when the type parameters of Go methods are blanked: one of those makes a name a tie, and is
 /// never a better target than the one the name had. An edge of `early` goes only with a node
@@ -2163,6 +2217,7 @@ fn resolve_all(
         }
     }
 
+    resolve_ejs_includes(&mut edges, &nodes, &mut out_nodes, files);
     nodes.push(out_nodes);
     edges.push(out_edges);
     edges.push(md_edges);

@@ -699,6 +699,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".lfm" => Some(super::pascal_forms::extract_form(rel, raw, false, true)),
         ".vue" | ".svelte" => super::component::extract_component(rel, src, false),
         ".astro" => super::component::extract_component(rel, src, true),
+        ".ejs" => super::component::extract_ejs(rel, src),
         _ => Some(Result::default()),
     })
 }

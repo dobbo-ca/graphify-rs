@@ -18,7 +18,7 @@ use super::builder::go_text;
 use super::extract::{DYN_IMPORT, Imp, Result};
 use super::javascript::extract_js;
 use crate::idutil::make_id;
-use crate::model::line as model_line;
+use crate::model::{Confidence, Edge, file_of, line as model_line, rel as relation};
 
 /// Go `componentScriptRE`: matches a <script> block, capturing its open tag, body, and close
 /// tag. The open-tag matcher skips over quoted attribute values so a `>` inside one (e.g.
@@ -47,8 +47,13 @@ pub(crate) fn extract_component(rel: &str, src: &[u8], is_astro: bool) -> Option
     let (masked, lang) = mask_component_script(src, is_astro);
     let mut res = extract_js(rel, &masked, component_lang_ptr(&lang))?;
 
-    // Regex fallback for dynamic imports the AST never reaches, whether they live
-    // in the script body or the template layer the mask blanked out.
+    dynamic_imports(&mut res, rel, src);
+    Some(res)
+}
+
+/// Regex fallback for dynamic imports the AST never reaches, whether they live in the script
+/// body or the template layer the mask blanked out.
+fn dynamic_imports(res: &mut Result, rel: &str, src: &[u8]) {
     let file_id = make_id(&[rel]);
     for m in DYNAMIC_IMPORT_RE.find_all_submatch_index(src, -1) {
         let (Some((at, _)), Some((s0, s1))) = (m[0], m[1]) else {
@@ -71,7 +76,116 @@ pub(crate) fn extract_component(rel: &str, src: &[u8], is_astro: bool) -> Option
             ..Imp::default()
         });
     }
+}
+
+/// Upstream `_EJS_INCLUDE_RE`: `<%- include('partial') %>`.
+static EJS_INCLUDE_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r#"<%(?:_|[-=])?\s*include\s*\(\s*['"]([^'"]+)['"]"#));
+
+/// Upstream `_NON_JS_SCRIPT_TYPE_RE` has a look-ahead; this takes the `type` value.
+static SCRIPT_TYPE_RE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r#"(?i)\btype\s*=\s*["']?([^\s"'>]*)"#));
+
+/// The target of an `includes` edge until resolve knows the corpus files (#424).
+pub(super) const EJS_INCLUDE: &str = "ejs_include:";
+
+/// Upstream `extract_ejs` (#424): the scriptlets and `<script>` bodies of an EJS template, read
+/// as TypeScript, its dynamic imports, and an `includes` edge per `include()`.
+pub(crate) fn extract_ejs(rel: &str, src: &[u8]) -> Option<Result> {
+    let masked = mask_ejs(src);
+    let mut res = extract_js(rel, &masked, component_lang_ptr("ts"))?;
+    dynamic_imports(&mut res, rel, src);
+    for m in EJS_INCLUDE_RE.find_all_submatch_index(src, -1) {
+        let (Some((at, _)), Some((s0, s1))) = (m[0], m[1]) else {
+            continue;
+        };
+        res.edges.push(Edge {
+            source: make_id(&[rel]),
+            target: format!("{EJS_INCLUDE}{}", go_text(&src[s0..s1])),
+            relation: relation("includes"),
+            confidence: Confidence::EXTRACTED,
+            source_file: file_of(rel),
+            source_location: model_line(line_of(src, at) as i64),
+            ..Edge::default()
+        });
+    }
     Some(res)
+}
+
+/// Upstream `_ejs_mask_non_script`: keeps the bodies of `<% %>`, `<%_ %>` and of JavaScript
+/// `<script>` blocks; all else becomes spaces, the line breaks stay. An output tag inside a
+/// script reads as `0`, so the statement around it still parses.
+fn mask_ejs(src: &[u8]) -> Vec<u8> {
+    const KEEP: u8 = 1;
+    const OUTPUT: u8 = 2;
+    let n = src.len();
+    let mut mark = vec![0u8; n];
+    for m in COMPONENT_SCRIPT_RE.find_all_submatch_index(src, -1) {
+        let (Some((o0, o1)), Some((b0, b1))) = (m[1], m[2]) else {
+            continue;
+        };
+        let other = SCRIPT_TYPE_RE
+            .find_submatch(&src[o0..o1])
+            .and_then(|t| t[1])
+            .is_some_and(|t| {
+                !["module", "text/javascript", "application/javascript"]
+                    .contains(&to_lower(&go_text(t)).as_str())
+            });
+        if !other {
+            mark[b0..b1].fill(KEEP);
+        }
+    }
+    let find = |from: usize, two: &[u8]| {
+        let at = src.get(from..)?.windows(2).position(|w| w == two)?;
+        Some(from + at)
+    };
+    let mut i = 0;
+    while let Some(j) = find(i, b"<%") {
+        // `<%%` is a literal `<%`
+        if src.get(j + 2) == Some(&b'%') {
+            mark[j..(j + 3).min(n)].fill(0);
+            i = j + 3;
+            continue;
+        }
+        let Some(close) = find(j + 2, b"%>") else {
+            break;
+        };
+        mark[j..j + 2].fill(0);
+        mark[close..close + 2].fill(0);
+        match src[j + 2] {
+            b'=' | b'-' if j + 2 < close => {
+                for m in &mut mark[j + 2..close] {
+                    if *m == KEEP {
+                        *m = OUTPUT;
+                    }
+                }
+            }
+            b'#' => mark[j..close + 2].fill(0),
+            c => {
+                // `<%_` is the whitespace slurp, not code
+                let body = if c == b'_' { j + 3 } else { j + 2 };
+                mark[j + 2..body.min(close)].fill(0);
+                if body < close {
+                    mark[body..close].fill(KEEP);
+                }
+            }
+        }
+        i = close + 2;
+    }
+    let mut in_output = false;
+    src.iter()
+        .zip(mark)
+        .map(|(&c, m)| {
+            let out = match m {
+                _ if c == b'\n' || c == b'\r' => c,
+                KEEP => c,
+                OUTPUT if !in_output => b'0',
+                _ => b' ',
+            };
+            in_output = m == OUTPUT && c != b'\n' && c != b'\r';
+            out
+        })
+        .collect()
 }
 
 /// Go `maskComponentScript`: blanks everything outside script regions, replacing each
