@@ -254,3 +254,23 @@ fn include_by_suffix_changes_no_other_edge_d238() {
     };
     assert_eq!(edges(false), edges(true));
 }
+
+// D-401 (#490): upstream binds the type `Widget` to the same-file function `widget()`, whose id
+// folds to the same text. Here the reference stays on the type.
+#[test]
+fn a_type_is_not_bound_to_a_function_that_folds_to_its_name_d401() {
+    let edges = crate::extract::tests::util::resolve_src(&[
+        (
+            "p.c",
+            "int widget(void) { return 0; }\nWidget *a(void) { return 0; }\n",
+        ),
+        ("t.hpp", "class Widget {};\n"),
+    ])
+    .1;
+    let refs: Vec<_> = edges
+        .iter()
+        .filter(|[_, r, _]| r == "references")
+        .map(|[s, _, t]| format!("{s} {t}"))
+        .collect();
+    assert_eq!(refs, ["p.c:a() t.hpp:Widget"], "{edges:?}");
+}
