@@ -5115,3 +5115,64 @@ fn test_rust_glob_out_of_the_crate_brings_no_trait_and_cfg_attr_keeps_an_impl() 
     let files = [lib, db, ("src/b.rs", b), ("src/app.rs", app)];
     assert_eq!(call_files(&files, "go()"), ["src/b.rs"]);
 }
+
+#[test]
+fn test_rust_a_namesake_trait_or_a_glob_without_the_trait_brings_no_outside_method() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod b;\npub mod util;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let b = (
+        "src/b.rs",
+        "use crate::db::Pg;\npub trait Ext { fn describe(&self) {} }\nimpl Ext for Pg { fn describe(&self) {} }\n",
+    );
+    let util = ("src/util.rs", "pub trait Ext { fn describe(&self) {} }\n");
+    let go = |uses: &str| {
+        let app = format!("use crate::db::Pg;\n{uses}\nfn go(p: &Pg) {{ p.describe(); }}\n");
+        call_files(&[lib, db, b, util, ("src/app.rs", &app)], "go()")
+    };
+    for uses in [
+        "trait Ext { fn describe(&self) {} }",
+        "use crate::util::Ext;",
+        "use std::io::Ext;",
+        "use crate::util::*;",
+    ] {
+        assert!(!go(uses).contains(&"src/b.rs".to_string()), "{uses}");
+    }
+    for uses in [
+        "use crate::b::Ext;",
+        "use crate::b::Ext as E;",
+        "use crate::b::*;",
+    ] {
+        assert_eq!(go(uses), ["src/b.rs"], "{uses}");
+    }
+}
+
+#[test]
+fn test_rust_cfg_on_a_method_and_narrow_visibility_make_no_outside_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+    );
+    let call = |b: &str| {
+        let b = format!("use crate::db::Pg;\n{b}\n");
+        call_files(&[lib, db, ("src/b.rs", &b), app], "go()")
+    };
+    for b in [
+        "impl Pg { #[cfg(unix)] pub fn get(&self) {} }",
+        "impl Pg { pub(in self) fn get(&self) {} }",
+        "mod m { use super::Pg; impl Pg { pub(super) fn get(&self) {} } }",
+    ] {
+        assert!(call(b).is_empty(), "{b}");
+    }
+    for b in [
+        "impl Pg { #[inline] pub fn get(&self) {} }",
+        "impl Pg { pub ( crate ) fn get(&self) {} }",
+        "impl Pg { pub(in crate) fn get(&self) {} }",
+    ] {
+        assert_eq!(call(b), ["src/b.rs"], "{b}");
+    }
+}

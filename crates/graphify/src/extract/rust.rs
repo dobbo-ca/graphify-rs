@@ -2126,9 +2126,17 @@ impl Ex<'_> {
                                 || self.tparams.contains(&*node_text(a, self.src))
                         })
                 });
+        // A `cfg` above a method, or an inner one of the body.
+        let (mut cfg, mut cfg_body) = (false, false);
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            match m.kind() {
+                "attribute_item" => cfg |= rs_names_cfg(m, self.src),
+                "inner_attribute_item" => cfg_body |= rs_names_cfg(m, self.src),
+                _ => {}
+            }
             if m.kind() == "function_item" {
+                let cfg = std::mem::take(&mut cfg) || cfg_body;
                 self.rust_method(type_name, &type_id, m, false);
                 let name = field_text(m, "name", self.src);
                 let kind = if trait_.is_some() { 't' } else { 'i' };
@@ -2136,13 +2144,20 @@ impl Ex<'_> {
                 let seen_by = (0..m.child_count())
                     .filter_map(|i| m.child(i))
                     .find(|c| c.kind() == "visibility_modifier")
-                    .map(|c| node_text(c, self.src));
+                    .map(|c| {
+                        let mut v = node_text(c, self.src).into_owned();
+                        v.retain(|c| !gostd::unicode::is_space(c));
+                        v
+                    });
                 // 1: the crate and beyond; 2: the parent module; 0: the module of the file.
                 let public = match seen_by.as_deref() {
-                    Some("pub" | "pub(crate)") => 1,
-                    Some("pub(super)") => 2,
-                    // An ancestor module: the parent at least.
-                    Some(v) if v.starts_with("pub(in ") => 2,
+                    Some("pub" | "pub(crate)" | "pub(incrate)") => 1,
+                    Some("pub(self)" | "pub(inself)") => 0,
+                    // `super` in an inline `mod` does not leave the file. A path names an
+                    // ancestor module: the parent at least.
+                    Some(v) if v == "pub(super)" || v.starts_with("pub(in") => {
+                        if mod_depth(n) == 0 { 2 } else { 0 }
+                    }
                     _ => 0,
                 };
                 let of = trait_.as_deref().unwrap_or("");
@@ -2151,7 +2166,7 @@ impl Ex<'_> {
                 let owner = self
                     .impl_owner
                     .as_ref()
-                    .filter(|_| plain && mod_depth(n) == 0)
+                    .filter(|_| plain && !cfg && mod_depth(n) == 0)
                     .cloned();
                 let mods = &mut self.b.res.rs_mods;
                 mods.push(format!(

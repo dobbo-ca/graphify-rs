@@ -2801,8 +2801,8 @@ struct RsCrates {
     top: HashMap<(String, String), (bool, bool)>,
     /// A file and a name a `use` at its top binds, to each such binding.
     uses: HashMap<(String, String), Vec<RsUse>>,
-    /// A file with each name that a `use` at its top binds or renames.
-    named: HashSet<(String, String)>,
+    /// A file and a name that a `use` at its top binds or renames, with the names it binds.
+    named: HashMap<(String, String), Vec<String>>,
     /// The globs at the top of each file.
     globs: HashMap<String, Vec<RsUse>>,
     /// The files with a macro call among their items.
@@ -2958,8 +2958,10 @@ impl RsCrates {
                         cfg: p.next() == Some("1"),
                     };
                     let key = (r.file.clone(), name.to_string());
-                    self.named.insert(key.clone());
-                    self.named.insert((r.file.clone(), u.orig.clone()));
+                    for n in [name, u.orig.as_str()] {
+                        let of = (r.file.clone(), n.to_string());
+                        self.named.entry(of).or_default().push(name.to_string());
+                    }
                     self.uses.entry(key).or_default().push(u);
                 }
                 (Some(".f"), Some(t)) => {
@@ -3065,7 +3067,11 @@ impl RsCrates {
         // A trait's method away from its type: the caller must have the trait in scope, and
         // one crate root must lead to both.
         if !own && caller != file {
-            if inherent.is_empty() && !impls.iter().any(|i| self.in_scope(caller, &i.of)) {
+            if inherent.is_empty()
+                && !impls
+                    .iter()
+                    .any(|i| self.in_scope(caller, file, &i.of, corpus))
+            {
                 return false;
             }
             if self.of(caller) == self.of(file)
@@ -3084,16 +3090,35 @@ impl RsCrates {
         })
     }
 
-    /// Whether `file` can name the trait `tr`: it declares it, a `use` at its top names it, or a
-    /// glob of this crate may bring it. A glob out of the crate (`std::io::prelude::*`) does not.
-    fn in_scope(&self, file: &str, tr: &str) -> bool {
-        let key = (file.to_string(), tr.to_string());
-        self.types.contains(&key)
-            || self.named.contains(&key)
-            || self
-                .globs
-                .get(file)
-                .is_some_and(|g| g.iter().any(|g| !g.path.is_empty()))
+    /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
+    /// same declaration, not a namesake. For a trait out of the crate, a `use` that names it or a
+    /// glob of this crate, which may re-export it.
+    fn in_scope(&self, caller: &str, from: &str, tr: &str, corpus: &Corpus) -> bool {
+        let declared = |file: &str, name: &str| {
+            let mut out = HashSet::new();
+            let mut seen = HashSet::new();
+            if self
+                .in_file(file, name, None, &mut seen, &mut out, corpus)
+                .is_none()
+            {
+                out.clear();
+            }
+            out
+        };
+        let theirs = declared(from, tr);
+        let key = (caller.to_string(), tr.to_string());
+        let aliases = self.named.get(&key).map_or(&[][..], Vec::as_slice);
+        if !theirs.is_empty() {
+            return std::iter::once(tr)
+                .chain(aliases.iter().map(String::as_str))
+                .any(|n| !declared(caller, n).is_disjoint(&theirs));
+        }
+        declared(caller, tr).is_empty()
+            && (!aliases.is_empty()
+                || self
+                    .globs
+                    .get(caller)
+                    .is_some_and(|g| g.iter().any(|g| !g.path.is_empty())))
     }
 
     /// Of the methods two `impl`s give one type, the inherent one that every trait's gives way
