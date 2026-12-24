@@ -18,6 +18,7 @@ use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy};
+use crate::fsutil::write_file_atomic;
 
 /// Go `hookMarker`: the first line of graphify's block in a hook script.
 const HOOK_MARKER: &str = "# graphify-managed hook";
@@ -207,9 +208,10 @@ fn is_shell(b: &[u8]) -> bool {
     // Launchers that are `sh` for one line and then another language (pip and uv, node, tclsh)
     // hand the file over with `exec ... "$0"`.
     let has = |l: &[u8], w: &[u8]| l.windows(w.len()).any(|x| x == w);
+    // `"$0"` as its own word: `"$(dirname "$0")/x"` is a shell hook calling another script.
     if b.split(|&c| c == b'\n')
         .take(10)
-        .any(|l| has(l, b"exec") && has(l, b"\"$0\""))
+        .any(|l| has(l, b"exec") && l.split(u8::is_ascii_whitespace).any(|w| w == b"\"$0\""))
     {
         return false;
     }
@@ -243,6 +245,13 @@ pub(super) fn write_file(path: &Path, data: &[u8], perm: u32) -> Result<(), Erro
         .open(path)
         .map_err(|e| path_error("open", path, &e))?;
     f.write_all(data).map_err(|e| path_error("write", path, &e))
+}
+
+/// Writes a hook file through a rename, so a full disk or a kill leaves the user's old one. An
+/// existing file keeps its mode. The caller has skipped symbolic links.
+fn write_hook(path: &Path, data: &[u8]) -> Result<(), Error> {
+    let mode = fs::metadata(path).map_or(0o755, |m| m.permissions().mode());
+    write_file_atomic(path, data, mode).map_err(msg)
 }
 
 /// Go `os.MkdirAll(path, 0o755)`: stat, recurse on the parent (its error names the parent), then
@@ -428,6 +437,24 @@ fn resolve_hooks_dir(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
     Ok((PathBuf::from(dir), PathBuf::from(effective)))
 }
 
+/// Where a new block goes in the user's hook: under husky 8's `. .../husky.sh`, which runs the
+/// whole hook a second time and honours `HUSKY=0`, else under the `#!` line.
+fn insert_at(b: &[u8]) -> usize {
+    let mut at = 0;
+    for line in b.split_inclusive(|&c| c == b'\n').take(10) {
+        at += line.len();
+        let text = line_text(line).trim_ascii();
+        if text.starts_with(b". ") && text.windows(8).any(|w| w == b"husky.sh") {
+            return at;
+        }
+    }
+    match b.iter().position(|&c| c == b'\n') {
+        _ if !b.starts_with(b"#!") => 0,
+        Some(i) => i + 1,
+        None => b.len(),
+    }
+}
+
 /// Go `hookScript`, D-320/D-321: the block `hook_install` puts in hook `h`. `self_` is Go's
 /// `self`; `sub` is the directory to update, relative to the work tree (empty: all of it).
 fn hook_script(h: &str, self_: &str, sub: &str) -> String {
@@ -536,22 +563,18 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
                             "  warning: {h} is not executable, so git does not run it\n"
                         )?;
                     }
-                    let shebang = match b.iter().position(|&c| c == b'\n') {
-                        _ if !b.starts_with(b"#!") => 0,
-                        Some(i) => i + 1,
-                        None => b.len(),
-                    };
-                    let mut new = b[..shebang].to_vec();
-                    if shebang > 0 && !new.ends_with(b"\n") {
+                    let at = insert_at(&b);
+                    let mut new = b[..at].to_vec();
+                    if at > 0 && !new.ends_with(b"\n") {
                         new.push(b'\n');
                     }
                     new.extend_from_slice(block.as_bytes());
-                    new.extend_from_slice(&b[shebang..]);
+                    new.extend_from_slice(&b[at..]);
                     new
                 }
             }
         };
-        write_file(&path, &new, 0o755)?;
+        write_hook(&path, &new)?;
         installed.push(h);
     }
     w!(
@@ -651,7 +674,7 @@ fn hook_uninstall(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), E
             fs::remove_file(&path).map_err(|e| path_error("remove", &path, &e))?;
             w!(stdout, "removed {h}\n")?;
         } else {
-            write_file(&path, &rest, 0o755)?;
+            write_hook(&path, &rest)?;
             w!(stdout, "removed graphify from {h}\n")?;
         }
     }

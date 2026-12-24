@@ -416,3 +416,24 @@ fn test_assemble_non_utf8_name() {
         "second pass: {stats:?}, want 1 reparsed / 0 reused / 1 removed, as Go"
     );
 }
+
+// The hooks' detached `update` overlaps a manual one: the second writer waits for the first.
+#[test]
+fn test_update_waits_for_the_lock_on_the_output_directory() {
+    let dir = TempDir::new();
+    dir.write("a.go", b"package p\n\nfunc A() {}\n");
+    build(dir.path(), &[]);
+    dir.write("a.go", b"package p\n\nfunc A() {}\n\nfunc B() {}\n");
+    let held = std::fs::File::open(dir.join("graphify-out")).expect("open the output directory");
+    held.lock().expect("lock");
+    std::thread::scope(|s| {
+        let run = s.spawn(|| update(dir.path(), &[]));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(
+            !run.is_finished(),
+            "update wrote under another writer's lock"
+        );
+        held.unlock().expect("unlock");
+        run.join().expect("update");
+    });
+}

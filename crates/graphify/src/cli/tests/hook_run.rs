@@ -196,6 +196,78 @@ fn the_commit_does_not_wait_and_a_busy_rebuild_runs_again() {
     assert_eq!(r.recorded(), "update\nupdate\n");
 }
 
+// husky 8's user hook sources husky.sh, which runs the hook again with `sh -e` and honours HUSKY=0.
+#[test]
+fn a_husky_8_hook_rebuilds_once_and_not_under_husky_0() {
+    let r = Repo::new();
+    let husky = r.root.join(".husky");
+    std::fs::create_dir_all(husky.join("_")).unwrap();
+    std::fs::write(
+        husky.join("_/husky.sh"),
+        "if [ -z \"$husky_skip_init\" ]; then\n  [ \"${HUSKY-}\" = \"0\" ] && exit 0\n  \
+         export husky_skip_init=1\n  sh -e \"$0\" \"$@\"\n  exit $?\nfi\n",
+    )
+    .unwrap();
+    git_run(&r.root, &["config", "core.hooksPath", ".husky"]);
+    let hook = husky.join("post-commit");
+    let user = "#!/usr/bin/env sh\n. \"$(dirname -- \"$0\")/_/husky.sh\"\n\necho user\n";
+    write_exec(&hook, user.as_bytes());
+    install_ok(&r.root);
+    r.graph_dir(&r.root);
+    let run = |husky: &str| {
+        let out = Command::new("/bin/sh")
+            .arg(&hook)
+            .current_dir(&r.root)
+            .env("HUSKY", husky)
+            .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+            .env("GRAPHIFY_SKIP_HOOK", "0")
+            .env_remove("husky_skip_init")
+            .env_remove("GRAPHIFY_OUT")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        text(out.stderr).matches(STARTED).count()
+    };
+    assert_eq!(run("1"), 1);
+    assert_eq!(run("0"), 0);
+    uninstall_ok(&r.root);
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), user);
+}
+
+#[test]
+fn a_shell_hook_that_calls_a_script_next_to_it_gets_the_block() {
+    let r = Repo::new();
+    let path = r.root.join(".git/hooks/post-commit");
+    let user = "#!/bin/sh\nexec \"$(dirname \"$0\")/../../scripts/post-commit\" \"$@\"\n";
+    write_exec(&path, user.as_bytes());
+    install_ok(&r.root);
+    let got = std::fs::read_to_string(&path).unwrap();
+    assert!(got.contains(HOOK_END), "{got}");
+}
+
+// A rename puts the new text in place: the old file is never truncated, and its mode stays.
+#[test]
+fn a_hook_is_replaced_not_truncated_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    let path = r.root.join(".git/hooks/post-commit");
+    write_exec(&path, b"#!/bin/sh\necho mine\n");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (i, run) in [install_ok as fn(&Path) -> String, uninstall_ok]
+        .into_iter()
+        .enumerate()
+    {
+        let before = r.tmp.join(&format!("before{i}"));
+        std::fs::hard_link(&path, &before).unwrap();
+        let old = std::fs::read_to_string(&path).unwrap();
+        run(&r.root);
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), old);
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), old);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
 #[test]
 fn a_dead_lock_does_not_stop_the_rebuild() {
     let r = Repo::new();
