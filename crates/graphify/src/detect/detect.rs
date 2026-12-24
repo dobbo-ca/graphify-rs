@@ -442,19 +442,41 @@ pub(super) struct Env {
     pub cwd: Option<PathBuf>,
     /// `$HOME` as set, uncleaned (a trailing slash is kept); `None`: unset.
     pub home: Option<PathBuf>,
+    /// git's per-user config dir (`$XDG_CONFIG_HOME` if absolute, else `$HOME/.config`), where
+    /// the default global excludes file is. `None` in a unit test unless it sets one.
+    pub config_home: Option<PathBuf>,
+    /// Extra environment for the `git` commands of a walk. A unit test shuts out the machine's
+    /// own git config here.
+    pub git_env: Vec<(&'static str, OsString)>,
 }
 
 impl Env {
     /// The process's own values (what the Go functions read).
     pub(super) fn process() -> Env {
-        Env {
+        let var = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home = var("HOME");
+        let mut env = Env {
             graphify_out: std::env::var_os("GRAPHIFY_OUT"),
             // os.Getwd, cleaned (filepath.Abs(".")); absPhys resolves it before use.
             cwd: gostd::filepath::abs(Path::new(".")).ok(),
-            home: std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from),
+            config_home: var("XDG_CONFIG_HOME")
+                .filter(|x| x.is_absolute())
+                .or_else(|| home.as_ref().map(|h| h.join(".config"))),
+            home,
+            git_env: Vec::new(),
+        };
+        if cfg!(test) {
+            env.config_home = None;
+            env.git_env = vec![
+                ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+                ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ];
         }
+        env
     }
 
     /// `self` with `cwd` symlink-free (`EvalSymlinks`; kept when that fails). The kernel resolves

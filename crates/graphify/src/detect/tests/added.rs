@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-use super::{WORKERS, collect_env, collected, put};
+use super::{WORKERS, collect, collect_env, collected, put};
 use crate::detect::detect::{Env, collect_files_report_in};
 use crate::detect::{collect_files, go_lossy};
 use crate::testutil::TempDir;
@@ -139,4 +139,104 @@ fn symlinked_memory_dir_is_scanned() {
         symlink(&bad, &memory).expect("symlink");
         assert_eq!(collected(&root), BTreeSet::from(["notes/q.md".to_string()]));
     }
+}
+
+/// `git -C dir args` with the machine's own config shut out.
+fn run_git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .status()
+        .expect("git")
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// D-335: a `#` comment after whitespace and leading spaces are not part of a pattern.
+#[test]
+fn inline_comment_and_indent_in_ignore_lines() {
+    let t = TempDir::new();
+    put(
+        t.path(),
+        ".graphifyignore",
+        "data/  # big data\n   lead/\na#b.go\n\\#c.go\n",
+    );
+    for f in [
+        "data/z.py",
+        "lead/y.py",
+        "keep/k.py",
+        "a#b.go",
+        "#c.go",
+        "a",
+    ] {
+        put(t.path(), f, "x = 1\n");
+    }
+    assert_eq!(
+        collected(t.path()),
+        BTreeSet::from(["keep/k.py".to_string()])
+    );
+}
+
+/// D-336: `core.excludesFile` replaces the default file, and ranks below `.gitignore`.
+#[test]
+fn core_excludes_file_is_honoured() {
+    let t = TempDir::new();
+    let repo = t.join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "core.excludesFile", "../rules"]);
+    put(t.path(), "rules", "a.py\nb.py\n");
+    put(t.path(), "cfg/git/ignore", "c.py\n");
+    put(&repo, ".gitignore", "!b.py\n");
+    for f in ["a.py", "b.py", "c.py"] {
+        put(&repo, f, "x = 1\n");
+    }
+    let env = Env {
+        config_home: Some(t.join("cfg")),
+        ..Env::process()
+    };
+    assert_eq!(collect_env(&repo, &env), ["b.py", "c.py"]);
+}
+
+/// D-337: git's rules do not drop a tracked file; `.graphifyignore` does. An untracked file
+/// beside a tracked one in an ignored directory stays out.
+#[test]
+fn tracked_files_survive_gitignore() {
+    let t = TempDir::new();
+    run_git(t.path(), &["init", "-q"]);
+    put(t.path(), ".gitignore", "keep.go\ndir/\nno.go\n*.tmp.go\n");
+    put(t.path(), ".graphifyignore", "no.go\n");
+    for f in [
+        "keep.go",
+        "dir/sub/x.go",
+        "dir/sub/untracked.go",
+        "dir/other/y.go",
+        "no.go",
+        "lib/a.tmp.go",
+        "lib/b.tmp.go",
+    ] {
+        put(t.path(), f, "package x\n");
+    }
+    run_git(
+        t.path(),
+        &[
+            "add",
+            "-f",
+            "keep.go",
+            "dir/sub/x.go",
+            "no.go",
+            "lib/a.tmp.go",
+        ],
+    );
+    assert_eq!(
+        collect(t.path()),
+        ["dir/sub/x.go", "keep.go", "lib/a.tmp.go"]
+    );
+    // A root below the repository's: the index paths are relative to it.
+    assert_eq!(collect(&t.join("lib")), ["a.tmp.go"]);
 }

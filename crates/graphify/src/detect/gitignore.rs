@@ -1,16 +1,21 @@
-//! Port of `gitignore.go`: the `.gitignore`, `.graphifyignore` and `$GIT_DIR/info/exclude`
-//! rules of a tree, and the ignore files above the scan root up to the VCS root.
+//! Port of `gitignore.go`: the `.gitignore`, `.graphifyignore`, `$GIT_DIR/info/exclude` and
+//! global excludes rules of a tree, and the ignore files above the scan root up to the VCS root.
+//! Git's rules never drop a tracked file (D-337).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use gostd::regexp::{Regexp, quote_meta};
 use gostd::strings::bytes_trim_space;
+use gostd::xtext::norm::compose_nfc;
 
-use super::detect::{Env, bytes, clean, dir_of, go_lossy, join, path_of, resolve_root};
+use super::detect::{
+    Env, bytes, clean, dir_of, go_lossy, join, path_of, resolve_root, stat_is_file,
+};
 
 /// Go `ignorer`: whether a path is excluded by the ignore files of the tree under `root` and of
 /// the directories above it up to the VCS root. Each directory's rules are read once.
@@ -24,6 +29,16 @@ pub(super) struct Ignorer {
     cache: Mutex<HashMap<String, Option<Arc<IgnoreFile>>>>,
     /// Go `ancOnce`, `anc` and `ceilingRoot`.
     anc: OnceLock<Ancestors>,
+    /// Read the first time a git rule drops something.
+    tracked: OnceLock<Tracked>,
+}
+
+/// The files of git's index under the root, and the directories that hold them
+/// (slash-relative, NFC).
+#[derive(Default)]
+struct Tracked {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
 }
 
 /// The ignore files above the root, outermost first, and whether the root is its own VCS
@@ -42,6 +57,7 @@ pub(super) fn new_ignorer(root: &Path, env: &Env) -> Ignorer {
         env,
         cache: Mutex::new(HashMap::new()),
         anc: OnceLock::new(),
+        tracked: OnceLock::new(),
     }
 }
 
@@ -51,6 +67,8 @@ pub(super) struct IgnoreFile {
     /// ancestor, the root relative to that directory.
     pub base: String,
     pub rules: Vec<IgnoreRule>,
+    /// `rules[graphify_from..]` are from `.graphifyignore`: they hold for tracked files too.
+    pub graphify_from: usize,
 }
 
 /// Go `ignoreRule`: one pattern line.
@@ -100,8 +118,7 @@ pub(super) fn read_regular(path: &Path) -> Option<Vec<u8>> {
 
 impl Ignorer {
     /// Go `ignorer.load`: the parsed rules of `dir` (slash-relative to the root), read and cached
-    /// on first use. `.graphifyignore` rules come after the `.gitignore` rules (last match wins),
-    /// and at the VCS root `$GIT_DIR/info/exclude` comes first (lowest precedence).
+    /// on first use (`dir_rules`).
     fn load(&self, dir: &str) -> Option<Arc<IgnoreFile>> {
         if let Some(f) = self
             .cache
@@ -111,29 +128,10 @@ impl Ignorer {
         {
             return f.clone();
         }
-        let mut f: Option<IgnoreFile> = None;
-        if dir.is_empty()
-            && self.ceiling_is_root()
-            && let Some(excl) = info_exclude_of(&self.io_root)
-            && let Some(data) = read_regular(&excl)
-        {
-            f = Some(parse_ignore("", &go_lossy(&data)));
-        }
-        for name in [".gitignore", ".graphifyignore"] {
-            let Some(data) = read_regular(&join(&[
-                bytes(&self.io_root),
-                dir.as_bytes(),
-                name.as_bytes(),
-            ])) else {
-                continue;
-            };
-            let parsed = parse_ignore(dir, &go_lossy(&data));
-            if let Some(f) = f.as_mut() {
-                f.rules.extend(parsed.rules);
-                continue;
-            }
-            f = Some(parsed);
-        }
+        let vcs_root = dir.is_empty() && self.ceiling_is_root();
+        let io = join(&[bytes(&self.io_root), dir.as_bytes()]);
+        let f = dir_rules(&io, dir, vcs_root, &self.env);
+        let f = (!f.rules.is_empty()).then_some(f);
         let f = f.map(Arc::new);
         // Two walkers may both read it; same result.
         self.cache
@@ -155,11 +153,36 @@ impl Ignorer {
     }
 
     /// Go `ignorer.ignored`: whether `rel` (slash-relative to the root) is excluded, given whether
-    /// it is a directory. Its ancestors are not tested: the walk prunes them first.
+    /// it is a directory. Its ancestors are not tested: the walk prunes them first. D-337: a
+    /// tracked file, or a directory holding one, is excluded only by `.graphifyignore`.
     pub(super) fn ignored(&self, rel: &str, is_dir: bool) -> bool {
+        // A directory kept for its tracked files still excludes the untracked ones in it. Such a
+        // directory was tested before its entries, so `tracked` is read by now.
+        let parent_ignored = self.tracked.get().is_some_and(|t| {
+            ancestor_dirs(rel)
+                .into_iter()
+                .skip(1)
+                .any(|a| t.dirs.contains(&*compose_nfc(a)) && self.matched(a, true, false))
+        });
+        if !(parent_ignored || self.matched(rel, is_dir, false)) {
+            return false;
+        }
+        if self.matched(rel, is_dir, true) {
+            return true;
+        }
+        let t = self.tracked.get_or_init(|| self.read_tracked());
+        let set = if is_dir { &t.dirs } else { &t.files };
+        !set.contains(&*compose_nfc(rel))
+    }
+
+    /// The last-match-wins verdict of every rule for `rel`, or of the `.graphifyignore` rules
+    /// alone.
+    fn matched(&self, rel: &str, is_dir: bool, graphify_only: bool) -> bool {
+        let rules = |f: &IgnoreFile| if graphify_only { f.graphify_from } else { 0 };
         let mut decision = false;
         for f in &self.ancestors().files {
-            decision = apply_rules(&f.rules, &format!("{}/{rel}", f.base), is_dir, decision);
+            let sub = format!("{}/{rel}", f.base);
+            decision = apply_rules(&f.rules[rules(f)..], &sub, is_dir, decision);
         }
         for dir in ancestor_dirs(rel) {
             let Some(f) = self.load(dir) else {
@@ -173,10 +196,132 @@ impl Ignorer {
                     .and_then(|r| r.strip_prefix('/'))
                     .unwrap_or(rel)
             };
-            decision = apply_rules(&f.rules, sub, is_dir, decision);
+            decision = apply_rules(&f.rules[rules(&f)..], sub, is_dir, decision);
         }
         decision
     }
+
+    /// Upstream `_git_tracked_path_keys`: empty without a git repo or a `git` that works.
+    fn read_tracked(&self) -> Tracked {
+        let mut t = Tracked::default();
+        let in_git = find_vcs_root(&resolve_root(&self.root, &self.env), &self.env)
+            .is_some_and(|r| self.env.io(&r).join(".git").exists());
+        if !in_git {
+            return t;
+        }
+        // Run at the root, so the paths are relative to it and only under it.
+        let Some(out) = git(&self.env, &self.io_root, &["ls-files", "-z", "--cached"]) else {
+            return t;
+        };
+        for raw in out.split(|&c| c == 0).filter(|r| !r.is_empty()) {
+            // Not a deleted entry, nor a submodule.
+            if !stat_is_file(&join(&[bytes(&self.io_root), raw])) {
+                continue;
+            }
+            let rel = go_lossy(raw);
+            let rel = compose_nfc(&rel);
+            t.dirs
+                .extend(ancestor_dirs(&rel).into_iter().skip(1).map(String::from));
+            t.files.insert(rel.into_owned());
+        }
+        t
+    }
+}
+
+/// The output of `git -C dir args`, or `None` if it fails. The repository is the one `dir` is in,
+/// whatever `GIT_DIR` says, and its config cannot start a program (`core.fsmonitor`).
+fn git(env: &Env, dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(env.git_env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null());
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        cmd.env_remove(k);
+    }
+    let out = cmd.output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Upstream `_git_global_excludes` (D-336): `core.excludesFile`, or git's default
+/// `<config home>/git/ignore`, for the repo at `dir`.
+fn global_excludes_of(dir: &Path, env: &Env) -> Option<PathBuf> {
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    // `--path` expands `~`.
+    let set = git(
+        env,
+        dir,
+        &["config", "--path", "--get", "core.excludesFile"],
+    );
+    match set.as_deref().map(bytes_trim_space) {
+        Some(p) if !p.is_empty() => Some(dir.join(path_of(p))),
+        _ => Some(env.config_home.as_ref()?.join("git/ignore")),
+    }
+}
+
+/// The rules of the ignore files in the directory `io`, lowest precedence first: at the VCS root
+/// the global excludes and `$GIT_DIR/info/exclude`, then `.gitignore`, then `.graphifyignore`.
+fn dir_rules(io: &Path, base: &str, vcs_root: bool, env: &Env) -> IgnoreFile {
+    let mut f = IgnoreFile {
+        base: base.to_string(),
+        rules: Vec::new(),
+        graphify_from: 0,
+    };
+    let add = |f: &mut IgnoreFile, path: PathBuf| {
+        if let Some(data) = read_regular(&path) {
+            f.rules.extend(parse_ignore("", &decode(&path, data)).rules);
+        }
+    };
+    if vcs_root {
+        for path in [global_excludes_of(io, env), info_exclude_of(io)]
+            .into_iter()
+            .flatten()
+        {
+            add(&mut f, path);
+        }
+    }
+    add(&mut f, join(&[bytes(io), b".gitignore"]));
+    f.graphify_from = f.rules.len();
+    add(&mut f, join(&[bytes(io), b".graphifyignore"]));
+    f
+}
+
+/// Upstream `_read_ignore_text` (D-335): UTF-8 without its BOM, or UTF-16 by its BOM, or latin-1
+/// with a warning, so no rule loses a letter.
+fn decode(path: &Path, data: Vec<u8>) -> String {
+    let data = match String::from_utf8(data) {
+        Ok(s) => return s.strip_prefix('\u{feff}').map(String::from).unwrap_or(s),
+        Err(e) => e.into_bytes(),
+    };
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (units, odd) = rest.as_chunks::<2>();
+        odd.is_empty()
+            .then(|| String::from_utf16(&units.iter().map(|&u| unit(u)).collect::<Vec<_>>()).ok())
+            .flatten()
+    };
+    let text = match data.as_slice() {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => None,
+    };
+    text.unwrap_or_else(|| {
+        eprintln!(
+            "[graphify] WARNING: {} is not valid UTF-8; read it as latin-1 instead. Re-save it \
+             as UTF-8: patterns with non-ASCII characters may not match as written.",
+            path.display()
+        );
+        data.iter().map(|&b| char::from(b)).collect()
+    })
 }
 
 /// Go `infoExcludeOf`: the repo's `$GIT_DIR/info/exclude` for the repo rooted at `dir`, or
@@ -356,22 +501,7 @@ fn init_ancestors(root: &Path, env: &Env) -> Ancestors {
         let Ok(rel) = gostd::filepath::rel(&go_lossy(bytes(d)), &go_lossy(bytes(&root))) else {
             continue;
         };
-        let mut f = IgnoreFile {
-            base: rel,
-            rules: Vec::new(),
-        };
-        let io = env.io(d);
-        if bytes(d) == bytes(&ceiling)
-            && let Some(excl) = info_exclude_of(&io)
-            && let Some(data) = read_regular(&excl)
-        {
-            f.rules.extend(parse_ignore("", &go_lossy(&data)).rules);
-        }
-        for name in [".gitignore", ".graphifyignore"] {
-            if let Some(data) = read_regular(&join(&[bytes(&io), name.as_bytes()])) {
-                f.rules.extend(parse_ignore("", &go_lossy(&data)).rules);
-            }
-        }
+        let f = dir_rules(&env.io(d), &rel, bytes(d) == bytes(&ceiling), env);
         if !f.rules.is_empty() {
             anc.files.push(f);
         }
@@ -382,6 +512,7 @@ fn init_ancestors(root: &Path, env: &Env) -> Ancestors {
 /// Go `applyRules`: runs `rules` in order over `sub` and returns the last match's verdict, or
 /// `decision` when none matches.
 pub(super) fn apply_rules(rules: &[IgnoreRule], sub: &str, is_dir: bool, decision: bool) -> bool {
+    let sub = &*compose_nfc(sub); // macOS names are often NFD; patterns are composed too
     let base = match sub.rfind('/') {
         Some(i) => &sub[i + 1..],
         None => sub,
@@ -464,16 +595,38 @@ fn ancestor_dirs(rel: &str) -> Vec<&str> {
     dirs
 }
 
-/// Go `parseIgnore`: the rules of one ignore file's text (`data`, the file's bytes through
-/// `go_lossy`), for the directory `base`. A pattern whose regexp does not compile is dropped.
+/// Upstream `_parse_gitignore_line` (D-335): the pattern on one line, `""` for none. Leading
+/// space goes, as does a `#` comment after whitespace (`a#b` keeps it), then unescaped trailing
+/// spaces; `\#` is `#`, and the result is NFC.
+fn parse_line(raw: &str) -> String {
+    static COMMENT: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"\s+#+[^\\].*$"));
+    let mut line = raw.trim_start_matches(gostd::unicode::is_space);
+    if line.starts_with('#') {
+        return String::new();
+    }
+    if let Some((i, _)) = COMMENT.find_string_index(line) {
+        line = &line[..i];
+    }
+    let mut line = line.replace("\\#", "#");
+    let end = line.trim_end_matches(' ').len();
+    if end < line.len() {
+        let escaped = line[..end].ends_with('\\');
+        line.truncate(end + usize::from(escaped));
+    }
+    compose_nfc(&line).into_owned()
+}
+
+/// Go `parseIgnore`: the rules of one ignore file's text, for the directory `base`. A pattern
+/// whose regexp does not compile is dropped.
 pub(super) fn parse_ignore(base: &str, data: &str) -> IgnoreFile {
     let mut f = IgnoreFile {
         base: base.to_string(),
         rules: Vec::new(),
+        graphify_from: 0,
     };
-    for raw in data.split('\n') {
-        let line = raw.trim_end_matches('\r').trim_end_matches(' ');
-        if line.is_empty() || line.starts_with('#') {
+    for raw in data.split(['\n', '\r']) {
+        let line = parse_line(raw);
+        if line.is_empty() {
             continue;
         }
         let mut r = IgnoreRule {
@@ -486,7 +639,7 @@ pub(super) fn parse_ignore(base: &str, data: &str) -> IgnoreFile {
             prefix: String::new(),
             suffix: String::new(),
         };
-        let mut line = line;
+        let mut line = line.as_str();
         if let Some(l) = line.strip_prefix('!') {
             r.negate = true;
             line = l;

@@ -1,8 +1,5 @@
-//! Upstream graphify v0.9.107 `tests/test_ignore_file_encoding.py`: the cases that hold for
-//! graphify-go v0.12.0. Go reads an ignore file's bytes as they are (no BOM strip, no UTF-16 or
-//! cp1252 decode, no Unicode normalization), so a rule in another encoding matches nothing.
-//! Not ported: the two stderr-warning tests and the five direct `_read_ignore_text` tests (no
-//! decode step in Go).
+//! Upstream graphify v0.9.107 `tests/test_ignore_file_encoding.py` (D-335). Not ported: the two
+//! stderr-warning tests and the five direct `_read_ignore_text` tests.
 
 use std::collections::BTreeSet;
 
@@ -29,8 +26,7 @@ fn scanned(ignore_bytes: &[u8], dirname: &str) -> BTreeSet<String> {
 #[test]
 fn ansi_encoded_rule_still_excludes() {
     let got = scanned(b"Or\xe7amento/\n", NAME);
-    // pins Go v0.12.0 (contrato.py collected: the E7 byte matches nothing); upstream 0.9.107 excludes it -> P3
-    assert!(got.contains("contrato.py"), "{got:?}");
+    assert!(!got.contains("contrato.py"), "{got:?}");
     assert!(got.contains("main.py"), "{got:?}");
 }
 
@@ -58,8 +54,7 @@ fn utf8_rules_still_match_across_normalisation_forms() {
     const NFD: &str = "Orc\u{327}amento";
     for (form, pattern, other) in [("NFC", NAME, NFD), ("NFD", NFD, NAME)] {
         let got = scanned(format!("{pattern}/\n").as_bytes(), other);
-        // pins Go v0.12.0 (contrato.py collected: no normalization); upstream 0.9.107 excludes it -> P3
-        assert!(got.contains("contrato.py"), "{form}: {got:?}");
+        assert!(!got.contains("contrato.py"), "{form}: {got:?}");
     }
 }
 
@@ -72,7 +67,6 @@ fn utf16_bom_encoded_rule_still_excludes() {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
     let got = scanned(&bytes, NAME);
-    // pins Go v0.12.0 (contrato.py collected: the UTF-16 rule matches nothing); upstream 0.9.107 excludes it -> P3
-    assert!(got.contains("contrato.py"), "{got:?}");
+    assert!(!got.contains("contrato.py"), "{got:?}");
     assert!(got.contains("main.py"), "{got:?}");
 }

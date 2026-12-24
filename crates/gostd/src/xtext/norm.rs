@@ -34,6 +34,57 @@ pub fn nfkd(s: &str) -> String {
     string(s, false)
 }
 
+/// NFC for text that is NFC or NFD already (file names and ignore patterns): it composes the
+/// canonical pairs and decomposes nothing.
+///
+/// ponytail: a precomposed letter followed by a mark that sorts before its own is left as it
+/// is; full NFC needs the canonical decomposition table, which only NFKC has here.
+pub fn compose_nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() {
+        return s.into();
+    }
+    let mut out: Vec<char> = Vec::with_capacity(s.len());
+    let (mut starter, mut last_ccc) = (None, 0u8);
+    for c in s.chars() {
+        let p = props(c);
+        if let Some(i) = starter {
+            let adjacent = i + 1 == out.len();
+            if adjacent || (last_ccc != 0 && last_ccc < p.ccc) {
+                let (a, v) = (out[i] as u32, c as u32);
+                let composed = if adjacent
+                    && (JAMO_L_BASE..JAMO_L_END).contains(&a)
+                    && (JAMO_V_BASE..JAMO_V_END).contains(&v)
+                {
+                    HANGUL_BASE
+                        + (a - JAMO_L_BASE) * JAMO_VT_COUNT
+                        + (v - JAMO_V_BASE) * JAMO_T_COUNT
+                } else if adjacent
+                    && (HANGUL_BASE..HANGUL_END).contains(&a)
+                    && (a - HANGUL_BASE).is_multiple_of(JAMO_T_COUNT)
+                    && v > JAMO_T_BASE
+                    && v < JAMO_T_END
+                {
+                    a + v - JAMO_T_BASE
+                } else if combines_backward(&p) {
+                    combine(out[i], c)
+                } else {
+                    0
+                };
+                if let Some(ch) = char::from_u32(composed).filter(|&ch| ch != '\0') {
+                    out[i] = ch;
+                    continue;
+                }
+            }
+        }
+        if p.ccc == 0 {
+            starter = Some(out.len());
+        }
+        last_ccc = p.ccc;
+        out.push(c);
+    }
+    out.into_iter().collect::<String>().into()
+}
+
 /// Ports `compInfo` over the trie lookup (`forminfo.go:243`, `input.go:85`): the properties
 /// of one rune. Hangul syllables are computed (`maketables.go:492`).
 fn props(c: char) -> NormProps {

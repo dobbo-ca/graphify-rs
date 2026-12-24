@@ -18,6 +18,7 @@
 //! - decompositionNFKDTest: 4 kept, 0 left out
 //! - compositionTest (NFC): 7 kept, 0 left out
 
+use gostd::xtext::norm::compose_nfc;
 use gostd::xtext::norm::{nfkc, nfkd};
 
 fn run(name: &str, f: fn(&str) -> String, tests: &[(&str, &str)]) {
@@ -79,4 +80,19 @@ fn test_composition() {
         ("\u{28}\u{1100}\u{1161}\u{29}", "\u{28}\u{AC00}\u{29}"),
     ];
     run("TestComposition", nfkc, &tests);
+}
+
+/// `compose_nfc` equals NFC on NFD input (what macOS file names are) and leaves NFC alone.
+#[test]
+fn compose_nfc_on_nfd_and_nfc_text() {
+    for (nfd, nfc) in [
+        ("Orc\u{327}amento", "Or\u{e7}amento"),
+        ("e\u{323}\u{302}", "\u{1ec7}"),
+        ("\u{1112}\u{1161}\u{11ab}", "\u{d55c}"),
+        ("x\u{327}\u{301}", "x\u{327}\u{301}"),
+        ("plain", "plain"),
+    ] {
+        assert_eq!(compose_nfc(nfd), nfc, "{nfd:?}");
+        assert_eq!(compose_nfc(nfc), nfc, "{nfc:?}");
+    }
 }
