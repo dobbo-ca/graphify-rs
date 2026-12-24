@@ -416,3 +416,32 @@ fn test_markdown_index_contains_lands_on_salted_page() {
     assert!(!e.contains(&r("Install")), "{e:?}");
     assert!(!e.contains(&r("b.md")), "{e:?}");
 }
+
+// #535: `grpc/grpc.h` and `grpc++/grpc++.h` fold to one file id; each takes its own, and each
+// include edge ends on the header it names.
+#[test]
+fn test_c_headers_of_one_file_id_stay_two_nodes() {
+    let ext = run(&[
+        ("include/grpc/grpc.h", "void c_api(void);\n"),
+        ("include/grpc++/grpc++.h", "class Channel {};\n"),
+        ("src/use.c", "#include <grpc/grpc.h>\n"),
+        ("src/usecc.cc", "#include <grpc++/grpc++.h>\n"),
+    ]);
+    assert_unique_ids(&ext);
+    let imported: BTreeSet<(&str, &str)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "imports")
+        .map(|e| {
+            let label = |id: &str| {
+                let n = ext.nodes.iter().find(|n| n.id == id).expect("a node");
+                n.label.as_str()
+            };
+            (label(&e.source), label(&e.target))
+        })
+        .collect();
+    assert_eq!(
+        imported,
+        [("use.c", "grpc.h"), ("usecc.cc", "grpc++.h")].into()
+    );
+}

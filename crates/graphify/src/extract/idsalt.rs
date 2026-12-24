@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
-use crate::idutil::salt_id;
+use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides (the usual
@@ -68,6 +68,26 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
             if md_owner.entry(&n.id).or_insert(i) != &i {
                 renames.push((i, &n.id, salt_id(&n.id, &n.source_file)));
             }
+        }
+    }
+    // #535: C-family files whose paths fold to one id (`grpc/grpc.h`, `grpc++/grpc++.h`) each
+    // take a salted file id, as upstream; `resolve::import_edges` reads it back for the include
+    // edges.
+    let mut files: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        if langfamily::of(&r.file) == "native"
+            && let Some(n) = r.nodes.first()
+            && n.id == make_id(&[&r.file])
+        {
+            files.entry(&n.id).or_default().push(i);
+        }
+    }
+    for (id, same) in files {
+        if same
+            .iter()
+            .any(|&i| results[i].file != results[same[0]].file)
+        {
+            renames.extend(same.iter().map(|&i| (i, id, salt_id(id, &results[i].file))));
         }
     }
     if renames.is_empty() {
