@@ -33,6 +33,29 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     Ok(data)
 }
 
+/// graph.json as its top-level object, every attribute kept (empty when it is not an object).
+pub(super) fn read_object(path: &Path) -> Result<BTreeMap<String, Value>, Error> {
+    let mut doc = unmarshal::<Value>(&read_bytes(path)?).map_err(Error::Json)?;
+    Ok(match &mut doc {
+        Value::Object(m) => std::mem::take(m),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// The objects of the array `k` of [`read_object`].
+pub(super) fn rows(top: &BTreeMap<String, Value>, k: &str) -> Vec<BTreeMap<String, Value>> {
+    match top.get(k) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::Object(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 // --- GraphML ---
 
 /// An element with attributes and text, as Go's `gmlData`, `gmlKey` and the like marshal.
@@ -70,7 +93,7 @@ fn gml_type(k: &str, vals: &[&Value]) -> &'static str {
 }
 
 /// Upstream `_graphml_safe`: the text of a value; null is "", a non-scalar is JSON.
-fn gml_text(v: &Value, ty: &str) -> String {
+pub(super) fn gml_text(v: &Value, ty: &str) -> String {
     match v {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
@@ -128,32 +151,14 @@ fn gml_scope(
 /// `to_graphml` does (#404): nodes, edges and the `graph` object (plus `hyperedges` when
 /// non-empty), minus `_`-prefixed keys; `community` is -1 when unassigned.
 pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> {
-    let raw = read_bytes(json_path)?;
-    let doc = unmarshal::<Value>(&raw).map_err(Error::Json)?;
-    let empty = BTreeMap::new();
-    let top = match &doc {
-        Value::Object(m) => m,
-        _ => &empty,
-    };
-    let list = |k: &str| -> Vec<BTreeMap<String, Value>> {
-        match top.get(k) {
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Object(m) => Some(m.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let mut nodes = list("nodes");
+    let top = read_object(json_path)?;
+    let mut nodes = rows(&top, "nodes");
     for n in &mut nodes {
         if matches!(n.get("community"), None | Some(Value::Null)) {
             n.insert("community".to_string(), Value::Number(-1.0));
         }
     }
-    let links = list("links");
+    let links = rows(&top, "links");
     let mut graph_attrs = match top.get("graph") {
         Some(Value::Object(m)) => m.clone(),
         _ => BTreeMap::new(),

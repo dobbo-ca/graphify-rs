@@ -2151,7 +2151,7 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
     Ok(())
 }
 
-/// Go `cmdExport`: `export <graphml|dot|csv|okf> [path]` (`run` checks the format is there).
+/// Go `cmdExport`: `export <graphml|dot|csv|okf|neo4j|falkordb> [path]` (`run` checks the format is there).
 /// Upstream's `--graph PATH` (#412) reads that graph.json and writes beside it.
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
@@ -2176,8 +2176,10 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             let out_dir = out_dir_for(root);
             let json_path = join(&[&out_dir, "graph.json"]);
             // D-310: only for the directory named, as `out_dir_for` never walks upward.
-            if matches!(format, "graphml" | "dot" | "csv" | "okf")
-                && fs::metadata(&json_path).is_err()
+            if matches!(
+                format,
+                "graphml" | "dot" | "csv" | "okf" | "neo4j" | "falkordb"
+            ) && fs::metadata(&json_path).is_err()
                 && let Some(d) = worktree_to_build(root)
             {
                 build_worktree(&d, stderr)?;
@@ -2206,13 +2208,28 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             export::csv_from_json(jp, Path::new(&nodes), Path::new(&edges)).map_err(msg)?;
             w!(stdout, "wrote {nodes} and {edges}\n")
         }
+        "neo4j" | "falkordb" => {
+            let out = join(&[&out_dir, "cypher.txt"]);
+            export::cypher_from_json(jp, Path::new(&out)).map_err(msg)?;
+            if format == "neo4j" {
+                w!(
+                    stdout,
+                    "cypher.txt written - import with: cypher-shell < {out}\n"
+                )
+            } else {
+                w!(
+                    stdout,
+                    "cypher.txt written ({out}) - statements are OpenCypher. FalkorDB's GRAPH.QUERY runs one statement at a time (no bulk script import).\n"
+                )
+            }
+        }
         "okf" => {
             let bundle = join(&[&out_dir, "okf"]);
             export::okf_from_json(jp, Path::new(&bundle)).map_err(msg)?;
             w!(stdout, "wrote OKF bundle to {bundle}\n")
         }
         _ => Err(Error::Msg(format!(
-            "unknown export format {} (want: graphml, dot, csv, okf)",
+            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb)",
             quote(format.as_bytes())
         ))),
     }
