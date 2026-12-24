@@ -7,7 +7,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::Duration;
 
 use gostd::regexp::{Regexp, quote_meta};
 use gostd::strings::bytes_trim_space;
@@ -210,7 +211,8 @@ impl Ignorer {
             return t;
         }
         // Run at the root, so the paths are relative to it and only under it.
-        let Some(out) = git(&self.env, &self.io_root, &["ls-files", "-z", "--cached"]) else {
+        let args = ["ls-files", "-z", "--cached"];
+        let Some(out) = git(&self.env, &self.io_root, &args, LS_FILES_TIMEOUT) else {
             return t;
         };
         for raw in out.split(|&c| c == 0).filter(|r| !r.is_empty()) {
@@ -228,17 +230,33 @@ impl Ignorer {
     }
 }
 
-/// The output of `git -C dir args`, or `None` if it fails. The repository is the one `dir` is in,
-/// whatever `GIT_DIR` says, and its config cannot start a program (`core.fsmonitor`).
-fn git(env: &Env, dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+/// Upstream's limits for its two git calls.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const LS_FILES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The output of `git -C dir args`, or `None` if it fails or runs longer than `limit` (a config
+/// `include.path` can name a FIFO). The repository is the one `dir` is in, whatever `GIT_DIR`
+/// says.
+///
+/// The repository's own config is untrusted. The ways it could start a program from these calls
+/// are shut: the `core.fsmonitor` command, hooks, and the lazy fetch of a missing object, which
+/// runs `ext::`, `uploadpack`, `sshCommand` or a credential helper (`GIT_NO_LAZY_FETCH`, and an
+/// empty `GIT_ALLOW_PROTOCOL` for a git that ignores it). A pager needs a terminal, and filters,
+/// textconv and editors are for commands that are not run here.
+pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["-c", "core.fsmonitor=false"])
+        .args(["--no-pager", "-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .envs(env.git_env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     for k in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -247,8 +265,21 @@ fn git(env: &Env, dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     ] {
         cmd.env_remove(k);
     }
-    let out = cmd.output().ok()?;
-    out.status.success().then_some(out.stdout)
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read beside the wait, so a full pipe cannot stall git.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.read_to_end(&mut out).is_ok();
+        let _ = tx.send(read.then_some(out));
+    });
+    let Ok(Some(out)) = rx.recv_timeout(limit) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    child.wait().ok()?.success().then_some(out)
 }
 
 /// Upstream `_git_global_excludes` (D-336): `core.excludesFile`, or git's default
@@ -258,11 +289,8 @@ fn global_excludes_of(dir: &Path, env: &Env) -> Option<PathBuf> {
         return None;
     }
     // `--path` expands `~`.
-    let set = git(
-        env,
-        dir,
-        &["config", "--path", "--get", "core.excludesFile"],
-    );
+    let args = ["config", "--path", "--get", "core.excludesFile"];
+    let set = git(env, dir, &args, CONFIG_TIMEOUT);
     match set.as_deref().map(bytes_trim_space) {
         Some(p) if !p.is_empty() => Some(dir.join(path_of(p))),
         _ => Some(env.config_home.as_ref()?.join("git/ignore")),
