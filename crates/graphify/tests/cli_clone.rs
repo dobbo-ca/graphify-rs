@@ -103,3 +103,36 @@ fn clones_pulls_and_refuses_a_hostile_config() {
     assert!(r.stderr.contains("core.sshcommand"), "{}", r.stderr);
     assert!(!dest.join("c").exists());
 }
+
+#[test]
+fn pulls_a_clone_with_the_keys_a_users_git_config_adds() {
+    let t = TempDir::new();
+    let src = t.join("src/o/r.git");
+    std::fs::create_dir_all(&src).expect("src");
+    git(&src, &["init", "-q", "-b", "main"]);
+    commit(&src, "a");
+    std::fs::create_dir_all(t.join("home")).expect("home");
+    write(
+        &t.join("home/.gitconfig"),
+        &format!(
+            "[url \"file://{}/\"]\n\tinsteadOf = https://github.com/\n\
+             [clone]\n\tdefaultRemoteName = up\n[branch]\n\tautoSetupRebase = always\n",
+            t.join("src").display()
+        ),
+    );
+    let dest = t.join("home/.graphify/repos/o/r");
+
+    let r = run(&t, &["clone", URL]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    // What the Git LFS filter writes.
+    git(&dest, &["config", "lfs.repositoryformatversion", "0"]);
+    git(
+        &dest,
+        &["config", "lfs.https://github.com/o/r.access", "basic"],
+    );
+
+    commit(&src, "b");
+    let r = run(&t, &["clone", URL]);
+    assert_eq!((r.code, r.stderr.as_str()), (Some(0), ""));
+    assert!(dest.join("b").exists());
+}

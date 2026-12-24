@@ -13,9 +13,9 @@ use crate::detect::hardened_git;
 
 const USAGE: &str = "Usage: graphify clone <github-url> [--branch <branch>] [--out <dir>]";
 
-/// The config keys that `git clone` writes, besides `branch.<name>.{remote,merge}`. None of them
-/// runs a command.
-const CLONE_KEYS: [&str; 9] = [
+/// The `core.*` and `extensions.*` keys that `git clone` writes, and the one that the Git LFS
+/// filter writes during its checkout. None of them runs a command.
+const CLONE_KEYS: [&str; 10] = [
     "core.repositoryformatversion",
     "core.filemode",
     "core.bare",
@@ -23,9 +23,24 @@ const CLONE_KEYS: [&str; 9] = [
     "core.ignorecase",
     "core.precomposeunicode",
     "core.symlinks",
-    "remote.origin.url",
-    "remote.origin.fetch",
+    "extensions.objectformat",
+    "extensions.refstorage",
+    "lfs.repositoryformatversion",
 ];
+
+/// True for a key that a clone writes. `clone.defaultRemoteName` names the remote,
+/// `branch.autoSetupRebase` adds `rebase`, and Git LFS records the auth mode of its server.
+fn clone_key(k: &str) -> bool {
+    let named = |section: &str, vars: &[&str]| {
+        k.strip_prefix(section)
+            .and_then(|r| r.rsplit_once('.'))
+            .is_some_and(|(_, var)| vars.contains(&var))
+    };
+    CLONE_KEYS.contains(&k)
+        || named("remote.", &["url", "fetch"])
+        || named("branch.", &["remote", "merge", "rebase"])
+        || named("lfs.", &["access"])
+}
 
 /// `owner` and `repo` of a URL with no trailing `/` or `.git`: upstream's
 /// `github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$`.
@@ -63,11 +78,7 @@ fn unsafe_clone(dest: &Path) -> Option<String> {
     }
     String::from_utf8_lossy(&out.stdout)
         .split_terminator('\0')
-        .find(|k| {
-            let branch =
-                k.starts_with("branch.") && (k.ends_with(".remote") || k.ends_with(".merge"));
-            !(branch || CLONE_KEYS.contains(k))
-        })
+        .find(|k| !clone_key(k))
         .map(|k| format!(".git/config sets {k}, which a clone does not write"))
 }
 
