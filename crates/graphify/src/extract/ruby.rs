@@ -64,7 +64,7 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
             let name = field_text(nv, "name", src);
             if let Some(t) = enclosing_type(nv) {
                 members.insert(name.clone());
-                own.insert((t, name.clone()));
+                own.insert((qualified_name(t, src), name.clone()));
             }
             ruby_methods.insert(name);
             true
@@ -89,8 +89,9 @@ struct Rb {
     b: Builder,
     /// Go `rubyMethods`: method names defined in the file (bare self-sends).
     ruby_methods: HashSet<String>,
-    /// (start byte of the enclosing class or module, method name) of every def in it.
-    own: HashSet<(usize, String)>,
+    /// (qualified name of the enclosing class or module, method name) of every def in it, so a
+    /// reopened class has the methods of each of its bodies.
+    own: HashSet<(String, String)>,
     /// Names that some class or module defines (the others are free functions of the file).
     members: HashSet<String>,
     /// Upstream `ruby_namespace`: the `::` segments of the enclosing classes and modules.
@@ -101,12 +102,19 @@ struct Rb {
     types: HashMap<usize, (String, String)>,
 }
 
-/// The start byte of the nearest class or module around `n`.
-fn enclosing_type(n: Node<'_>) -> Option<usize> {
+/// The name of the class or module `t`, qualified as `ruby_type` does it.
+fn qualified_name(t: Node<'_>, src: &[u8]) -> String {
+    let outer = enclosing_type(t).map(|o| qualified_name(o, src));
+    let name = ruby_name_node(t).map_or_else(Default::default, |x| node_text(x, src));
+    outer.map_or_else(|| name.to_string(), |o| format!("{o}::{name}"))
+}
+
+/// The nearest class or module around `n`.
+fn enclosing_type(n: Node<'_>) -> Option<Node<'_>> {
     let mut p = n.parent();
     while let Some(x) = p {
         if matches!(x.kind(), "class" | "module") {
-            return Some(x.start_byte() as usize);
+            return Some(x);
         }
         p = x.parent();
     }
@@ -481,7 +489,10 @@ impl Rb {
             }
             true
         });
-        let own_type = body.parent().and_then(enclosing_type);
+        let own_type = body
+            .parent()
+            .and_then(enclosing_type)
+            .map(|t| qualified_name(t, src));
         let b = &mut self.b;
         let ruby_methods = &self.ruby_methods;
         let own = &self.own;
@@ -498,11 +509,12 @@ impl Rb {
                             // A receiver-less call of a method the caller's own class defines
                             // binds there, even when a subclass overrides it.
                             Some(m)
-                                if own_type.is_some_and(|t| {
+                                if own_type.as_ref().is_some_and(|t| {
                                     in_type
                                         && bare
                                         && matches!(m.kind(), "identifier" | "constant")
-                                        && own.contains(&(t, node_text(m, src).into_owned()))
+                                        && own
+                                            .contains(&(t.clone(), node_text(m, src).into_owned()))
                                 }) =>
                             {
                                 b.call_recv(caller_id, &node_text(m, src), "self", line(c));
