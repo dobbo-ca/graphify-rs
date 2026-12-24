@@ -248,3 +248,41 @@ fn a_nested_function_of_one_closure_does_not_take_a_sibling_closures_call() {
     ]);
     assert!(calls.contains(&call("app", "run.js:run()")), "{calls:?}");
 }
+
+#[test]
+fn an_import_probes_upstream_order_and_a_function_owns_its_require() {
+    crate::extract::kinds::register_kinds();
+    let srcs = [
+        (
+            "a.ts",
+            "import './order';\nfunction load() { const g = require('./g'); }\nrequire('./h');\n",
+        ),
+        ("order.tsx", ""),
+        ("order.mts", ""),
+        ("g.ts", ""),
+        ("h.ts", ""),
+    ];
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(f, _)| (*f).to_string()).collect();
+    let ext = resolve(&results, &files, 1);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id);
+    let got: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "imports_from")
+        .filter_map(|e| {
+            Some(format!(
+                "{} {}",
+                node(&e.source)?.label,
+                node(&e.target)?.label
+            ))
+        })
+        .collect();
+    for want in ["a.ts order.tsx", "load() g.ts", "a.ts h.ts"] {
+        assert!(got.iter().any(|g| g == want), "{want}: {got:?}");
+    }
+    assert!(!got.iter().any(|g| g == "a.ts g.ts"), "{got:?}");
+}
