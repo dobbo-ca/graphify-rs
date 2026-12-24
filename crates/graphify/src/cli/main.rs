@@ -1921,8 +1921,20 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     ensure_graph(&graph_path, &positionals, stderr)?;
     let g = load_graph_at(graph_path)?;
     let res = match query::path_edges(&g, &positionals[0], &positionals[1], 0, undirected) {
-        Err(e @ query::Error::NoDirectedPath(_)) => {
-            return Err(Error::Msg(format!("{e}; retry with --undirected")));
+        // D-384: no route is an answer, on stdout with exit 0, as upstream (cli.py:2860-2868).
+        Err(e @ (query::Error::NoDirectedPath(_) | query::Error::NoPath(_))) => {
+            let (kind, hint) = match e {
+                query::Error::NoDirectedPath(_) => (
+                    "directed path",
+                    " Re-run with --undirected to search ignoring edge direction.",
+                ),
+                _ => ("path", ""),
+            };
+            let (from, to) = (&positionals[0], &positionals[1]);
+            return w!(
+                stdout,
+                "No {kind} found between '{from}' and '{to}'.{hint}\n"
+            );
         }
         r => r.map_err(|e| lookup_err(e, stderr))?,
     };
