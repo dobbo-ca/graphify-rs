@@ -66,8 +66,9 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
         let early = parse_root(src, arborist_grammars::golang::language(), |root| {
-            let children = (0..root.child_count()).filter_map(|i| root.child(i));
-            children.map(|n| (n.start_byte(), n.kind())).collect()
+            let mut kids = Vec::new();
+            root.children(&mut kids);
+            kids.iter().map(|n| (n.start_byte(), n.kind())).collect()
         })?;
         let tparams = lists.into_iter().map(|(at, _, names)| (at, names));
         if let Some(res) = go_file(rel, src, &blanked, &tparams.collect(), &early) {
@@ -201,9 +202,11 @@ fn go_file(
     parse_root(text, arborist_grammars::golang::language(), |root| {
         let generic =
             |n: Node<'_>| n.kind() == "method_declaration" && tparams.contains_key(&n.start_byte());
-        let children = (0..root.child_count()).filter_map(|i| root.child(i));
+        // One pass: `child(i)` starts from the first child on each call.
+        let mut kids = Vec::new();
+        root.children(&mut kids);
         if !tparams.is_empty()
-            && (root.has_error() || children.filter(|n| generic(*n)).count() != tparams.len())
+            && (root.has_error() || kids.iter().filter(|n| generic(**n)).count() != tparams.len())
         {
             return None;
         }
@@ -213,7 +216,7 @@ fn go_file(
         let mut rets: HashMap<String, String> = HashMap::new();
         let mut local_types: HashSet<String> = HashSet::new();
         // Go `b.goPkgs`: per-file state, kept here rather than on `Builder`.
-        let pkgs = go_pkg_paths(root, src);
+        let pkgs = go_pkg_paths(&kids, src);
         // D-263: first what the file has with nothing blanked, then what comes back, which so takes
         // no id and no type of a local from it.
         for late in [false, true] {
@@ -225,16 +228,14 @@ fn go_file(
                 b.claim_members();
                 b.res.go_early = b.res.go_lens();
             }
-            let child = |i| {
-                (root.child(i)).filter(|n| {
+            let pass = || {
+                kids.iter().copied().filter(|n| {
                     late != (tparams.is_empty() || early.contains(&(n.start_byte(), n.kind())))
                 })
             };
             // Single named return type of each function in this file.
-            for i in 0..root.child_count() {
-                if let Some(n) = child(i)
-                    && n.kind() == "function_declaration"
-                {
+            for n in pass() {
+                if n.kind() == "function_declaration" {
                     let name = field_text(n, "name", src);
                     if n.child_by_field_name("type_parameters").is_some() {
                         b.go_generic.insert(name.clone());
@@ -245,10 +246,8 @@ fn go_file(
             }
 
             // The types this file declares: an iota block of one has its enum members.
-            for i in 0..root.child_count() {
-                if let Some(d) = child(i)
-                    && d.kind() == "type_declaration"
-                {
+            for d in pass() {
+                if d.kind() == "type_declaration" {
                     walk(Some(d), |c| {
                         if c.kind() == "type_spec" {
                             local_types.insert(field_text(c, "name", src));
@@ -259,8 +258,7 @@ fn go_file(
                 }
             }
 
-            for i in 0..root.child_count() {
-                let Some(n) = child(i) else { continue };
+            for n in pass() {
                 match n.kind() {
                     "function_declaration" => b.go_func(n, src, &rets, &pkgs),
                     "method_declaration" if generic(n) => {}
@@ -279,38 +277,30 @@ fn go_file(
             }
             // Value nodes come after every function, method and type of the file, so that they
             // step aside for a node that owns their id.
-            for i in 0..root.child_count() {
-                if let Some(n) = child(i)
-                    && (n.kind() == "const_declaration" || n.kind() == "var_declaration")
-                {
+            for n in pass() {
+                if n.kind() == "const_declaration" || n.kind() == "var_declaration" {
                     b.go_values(n, src, &pkgs, &rets, &local_types);
                 }
             }
             // D-136: the initialiser of a package-level var runs at package init, with no
             // enclosing function: its calls and types are the file's.
-            for i in 0..root.child_count() {
-                if let Some(n) = child(i)
-                    && n.kind() == "var_declaration"
-                {
+            for n in pass() {
+                if n.kind() == "var_declaration" {
                     b.go_var_init(n, src, &rets, &pkgs);
                 }
             }
             // Member nodes come after every function, method and type of the file, so that
             // they step aside for a node that owns their id.
-            for i in 0..root.child_count() {
-                if let Some(n) = child(i)
-                    && n.kind() == "type_declaration"
-                {
+            for n in pass() {
+                if n.kind() == "type_declaration" {
                     b.go_struct_members(n, src);
                     b.go_iface_members(n, src, &pkgs);
                 }
             }
         }
         // D-263: last, so that none takes the id of a node the file has without them.
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i)
-                && generic(n)
-            {
+        for &n in &kids {
+            if generic(n) {
                 b.go_method(n, src, &rets, &pkgs);
             }
         }
@@ -1428,10 +1418,9 @@ fn go_type_params(n: Option<Node<'_>>, kind: &str, src: &[u8]) -> HashSet<String
 }
 
 /// Go `goPkgPaths` maps the name each import binds in the file to its import path.
-fn go_pkg_paths(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+fn go_pkg_paths(kids: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for i in 0..root.child_count() {
-        let Some(d) = root.child(i) else { continue };
+    for &d in kids {
         if d.kind() != "import_declaration" {
             continue;
         }
