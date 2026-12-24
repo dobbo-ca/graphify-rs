@@ -290,6 +290,16 @@ fn show_warns_when_the_source_changed_after_the_build() {
     );
 }
 
+#[test]
+fn show_does_not_warn_when_the_name_is_below_the_start_line() {
+    let c = "static int\nfoo(int a)\n{\n    return a;\n}\n";
+    let d = repo("f.c", c, &[("f", "foo()", 1)], &[]);
+    assert_eq!(show(&d, "foo").stderr, "");
+    let java = "class A {\n    @Override\n    public void run() {\n    }\n}\n";
+    let d = repo("A.java", java, &[("r", ".run()", 2)], &[]);
+    assert_eq!(show(&d, "run").stderr, "");
+}
+
 #[cfg(unix)]
 #[test]
 fn show_does_not_follow_a_symlink_out_of_the_root() {

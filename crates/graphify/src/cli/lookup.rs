@@ -1021,12 +1021,13 @@ fn is_container(kind: &str, hcl: bool) -> bool {
         || (kind == "block" && !hcl)
 }
 
-/// The end line, from a parse of the file, of the definition that starts on line `start`: the
+/// The end line, from a parse of the file, of the definition that starts on line `start`, and
+/// whether that definition is named `name`: the
 /// largest node named `name` that starts there, else the largest node that starts there (a
 /// wrapper such as `namespace a { class B {` has another name). `None` when there is no grammar
 /// for the file, the parse gives nothing over more than that line or runs out of budget, or a
 /// parse error reaches further than the answer (the clean nodes are then only its signature).
-fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<usize> {
+fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<(usize, bool)> {
     use arborist_grammars as g;
     let src = lines.join("\n");
     let ext = file.rsplit_once('.')?.1.to_lowercase();
@@ -1075,7 +1076,16 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
                     broken = broken.max(last);
                 } else if n.is_named() {
                     any = any.max(last);
-                    let own = n.child_by_field_name("name");
+                    // C and C++ hold the name under `declarator`
+                    let mut own = None;
+                    while let Some(c) = own
+                        .as_ref()
+                        .unwrap_or(&n)
+                        .child_by_field_name("name")
+                        .or_else(|| own.as_ref().unwrap_or(&n).child_by_field_name("declarator"))
+                    {
+                        own = Some(c);
+                    }
                     if own.is_some_and(|c| c.utf8_text(src.as_bytes()) == name.as_bytes()) {
                         named = named.max(last);
                     }
@@ -1084,9 +1094,9 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
             s.row <= row && e.row >= row
         });
         let end = if named > 0 { named } else { any };
-        if broken > end { 0 } else { end }
+        (if broken > end { 0 } else { end }, named > 0)
     })?;
-    Some(end).filter(|e| *e > start)
+    Some(end).filter(|e| e.0 > start)
 }
 
 /// The 1-based inclusive end line of `n`: the recorded `end_line` attribute (a string in
@@ -1106,6 +1116,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         (n.file_type == "code" && !is_file_node(n) && start <= lines.len())
             .then(|| parsed_end(&n.source_file, lines, start, simple(symbol(&n.label))))
             .flatten()
+            .map(|(end, _)| end)
     });
     let mut end = exact.unwrap_or_else(|| {
         let mut kids: HashSet<&str> = HashSet::from([n.id.as_str()]);
@@ -1255,6 +1266,8 @@ fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         && !is_file_node(node)
         && !name.is_empty()
         && !lines[start - 1].contains(name)
+        // the name can be on a later line, below a return type or an annotation
+        && !parsed_end(file, &lines, start, name).is_some_and(|(_, named)| named)
     {
         w!(
             stderr,
