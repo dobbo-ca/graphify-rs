@@ -130,7 +130,8 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
 }
 
 /// The `#` entries of the `imports` of `manifest` as `\tpattern<SEP>target` fields: the target of
-/// the preferred condition. One that names a package and not a `./` file is external.
+/// the preferred condition, empty when it names no `./` file (a package, `null`). Such an entry is
+/// external, and as the most specific pattern it still wins over a `*` one.
 fn import_fields(manifest: &Value) -> String {
     let Some(Value::Object(imports)) = get(manifest, "imports") else {
         return String::new();
@@ -139,9 +140,9 @@ fn import_fields(manifest: &Value) -> String {
     for (pattern, value) in imports.iter() {
         let mut found = Vec::new();
         targets(value, &mut found);
-        if pattern.starts_with('#')
-            && let Some(target) = found.first().filter(|t| t.starts_with("./"))
-        {
+        if pattern.starts_with('#') {
+            let target = found.first().filter(|t| t.starts_with("./"));
+            let target = target.copied().unwrap_or_default();
             out.push_str(&format!("\t{pattern}{SEP}{target}"));
         }
     }
@@ -505,7 +506,8 @@ impl Workspaces {
                 None => (pattern == spec).then(|| (usize::MAX, target.clone())),
             })
             .max_by_key(|(len, _)| *len);
-        best.map_or_else(String::new, |(_, t)| probe(&path::join(&[dir, &t])))
+        best.filter(|(_, t)| !t.is_empty())
+            .map_or_else(String::new, |(_, t)| probe(&path::join(&[dir, &t])))
     }
 }
 
