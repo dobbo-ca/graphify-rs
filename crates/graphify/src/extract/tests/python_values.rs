@@ -151,7 +151,7 @@ fn a_value_hides_no_stub_of_another_file() {
                 .filter(|e| e.target == stub.id)
                 .map(|e| e.relation.as_str())
                 .collect();
-            into.sort_unstable();
+            into.sort();
             assert_eq!(into, ["inherits", "references"], "{ty}");
         }
     }
