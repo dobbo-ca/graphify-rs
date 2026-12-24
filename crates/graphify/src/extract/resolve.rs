@@ -850,7 +850,11 @@ fn resolve_all(
                 let mut m = HashMap::new();
                 for r in results {
                     for n in &r.nodes {
-                        m.insert(n.id.as_str(), n.label.ends_with(')'));
+                        // #667: a Python value (D-265) holds no id against a stub or a definition;
+                        // `drop_taken_py_values` drops it where one of them takes its id.
+                        if !n.attributes.contains_key(PY_VALUE) {
+                            m.insert(n.id.as_str(), n.label.ends_with(')'));
+                        }
                     }
                 }
                 m
