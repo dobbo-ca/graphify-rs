@@ -777,6 +777,7 @@ impl<'t> Py<'t> {
         let Some(body) = func.child_by_field_name("body") else {
             return;
         };
+        self.b.distrust_broken(Some(body), caller_id);
         let params = func.child_by_field_name("parameters");
         // D-236: a fixture of any module is recorded, for a star import; only the parameters
         // in a test module are typed.

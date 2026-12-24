@@ -990,6 +990,14 @@ impl CsIndex<'_> {
         })
     }
 
+    /// #442: whether `id` is one of several methods of one name in a type.
+    pub(crate) fn overloaded(&self, id: &str) -> bool {
+        // ponytail: a scan of the member table, only for a call that binds to its own caller.
+        self.mkey
+            .values()
+            .any(|v| v.len() > 1 && v.iter().any(|x| x == id))
+    }
+
     /// D-127: the one instance constructor of type `t` that `argc` arguments fit, or "".
     pub(crate) fn ctor(&self, t: &str, argc: usize) -> String {
         let mut fit = self

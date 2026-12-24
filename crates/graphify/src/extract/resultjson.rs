@@ -199,6 +199,7 @@ impl Result {
             (r#","RustOnly":"#, &self.rust_only),
             (r#","RbClasses":"#, &self.rb_classes),
             (r#","RsMods":"#, &self.rs_mods),
+            (r#","NoRecursion":"#, &self.no_recursion),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());
