@@ -451,6 +451,6 @@ fn merge_driver_path_is_not_expanded() {
         .current_dir(tmp.path())
         .output()
         .expect("sh");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), path);
+    assert_eq!(out.stdout, path.as_bytes());
     assert!(!tmp.join("ran").exists());
 }
