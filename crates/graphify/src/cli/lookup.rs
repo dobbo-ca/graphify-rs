@@ -251,6 +251,9 @@ pub(super) fn cmd_lookup(
         }
         None => (o.graph.clone(), None),
     };
+    if rev.is_none() {
+        super::main::ensure_graph(&graph_path, &[], stderr)?;
+    }
     let g = load_graph_at(graph_path.clone())?;
     let filter = if filters(cmd) {
         // the rc file of the current graph's root, also for another revision

@@ -21,7 +21,7 @@ use gostd::regexp::Regexp;
 use gostd::strconv::{atoi, quote};
 use gostd::strings::trim_space;
 
-use super::githead::git_head;
+use super::githead::{git_head, linked_common_dir};
 use super::lookup::Filter;
 use super::outfp::{out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check};
 use super::semantic::{SemanticOpts, enrich};
@@ -111,13 +111,15 @@ fn escapes(rel: &str) -> bool {
 }
 
 /// Go `outDir`: the graphify-out directory of the read commands. `GRAPHIFY_OUT` wins; else the
-/// first ancestor of the cwd holding `graphify-out/graph.json`; else `graphify-out`.
+/// first ancestor of the cwd holding `graphify-out/graph.json`; else `graphify-out`. The walk
+/// ends at the top of a linked git worktree, as a graph above it is of another checkout; with no
+/// graph there, this is the directory the first read builds (D-310).
 pub(crate) fn out_dir() -> String {
     let v = getenv("GRAPHIFY_OUT");
     if !v.is_empty() {
         return v;
     }
-    let Ok(mut d) = getwd() else {
+    let Ok(mut d) = getwd().map(physical_in_worktree) else {
         return "graphify-out".to_string();
     };
     loop {
@@ -125,12 +127,149 @@ pub(crate) fn out_dir() -> String {
         if fs::metadata(join(&[&cand, "graph.json"])).is_ok() {
             return cand;
         }
+        if linked_common_dir(&d).is_some() {
+            return worktree_root(".").map_or_else(
+                || "graphify-out".to_string(),
+                |r| join(&[&r, "graphify-out"]),
+            );
+        }
         let parent = dir(&d);
         if parent == d {
             return "graphify-out".to_string();
         }
         d = parent;
     }
+}
+
+/// The physical path of `d` when a symlink leads it into a linked worktree, so that it does not
+/// reach the graph around the link; else `d`.
+fn physical_in_worktree(d: String) -> String {
+    let real =
+        |p: &str| eval_symlinks(Path::new(p)).map_or_else(|_| p.to_string(), |p| path_str(&p));
+    let r = real(&d);
+    match linked_top(&r) {
+        Some((top, _)) if linked_top(&d).is_none_or(|(t, _)| real(&t) != top) => r,
+        _ => d,
+    }
+}
+
+/// The top and common git dir of the linked worktree that holds `d`.
+fn linked_top(d: &str) -> Option<(String, String)> {
+    let mut top = d.to_string();
+    loop {
+        if let Some(c) = linked_common_dir(&top) {
+            return Some((top, c));
+        }
+        let parent = dir(&top);
+        if parent == top {
+            return None;
+        }
+        top = parent;
+    }
+}
+
+/// D-310: the directory to build for `from`, a directory in a linked git worktree: the nearest
+/// one, from `from` up to the worktree's top, whose counterpart in the main worktree has a graph.
+/// Only the existence of that graph is checked; it is never read. `None` with `GRAPHIFY_OUT` set,
+/// outside a linked worktree, or when the main worktree has no graph (graphify is opt-in per
+/// repository) or does not exist (a bare repository).
+pub(super) fn worktree_root(from: &str) -> Option<String> {
+    let from = physical_in_worktree(path_str(&abs(Path::new(from)).ok()?));
+    if !getenv("GRAPHIFY_OUT").is_empty() || !Path::new(&from).is_dir() {
+        return None;
+    }
+    let (top, common) = linked_top(&from)?;
+    let main = common.strip_suffix("/.git")?;
+    let mut d = from;
+    loop {
+        let sub = rel(&top, &d).ok()?;
+        if fs::metadata(join(&[main, &sub, "graphify-out", "graph.json"])).is_ok() {
+            return Some(d);
+        }
+        if d == top {
+            return None;
+        }
+        d = dir(&d);
+    }
+}
+
+/// [`worktree_root`] when that is `d` itself, for a command that names its directory.
+pub(super) fn worktree_to_build(d: &str) -> Option<String> {
+    let real = |p: &str| fs::canonicalize(p).ok();
+    worktree_root(d).filter(|r| real(r) == real(d))
+}
+
+/// D-310: builds the graph of the worktree directory `root`; its warnings go to `stderr`, its
+/// summary nowhere (stdout is the answer of the command that asked, or the MCP stream).
+pub(super) fn build_worktree(root: &str, stderr: Out<'_>) -> Result<(), Error> {
+    // A read must not write where a link committed on the branch points.
+    let out = join(&[root, "graphify-out"]);
+    let top = linked_top(root).map_or_else(|| root.to_string(), |(t, _)| t);
+    if let Some(link) = fs::canonicalize(&top)
+        .ok()
+        .and_then(|top| link_out_of(Path::new(&out), &top))
+    {
+        return Err(Error::Msg(format!(
+            "not building {out}: {} is a link that leaves the worktree; remove it, or run `graphify build`",
+            path_str(&link)
+        )));
+    }
+    // Best effort: a closed stderr must not stop the build the answer needs.
+    let _ = w!(
+        stderr,
+        "[graphify] no graph in this git worktree yet; building {}\n",
+        join(&[root, "graphify-out"])
+    );
+    // `.` titles the report as `graphify build` there does.
+    let arg = if getwd().is_ok_and(|wd| wd == root) {
+        "."
+    } else {
+        root
+    };
+    let built = cmd_build(&[arg.into()], &mut io::sink(), stderr);
+    // A parallel first query can win the race; only the graph matters.
+    if fs::metadata(join(&[root, "graphify-out", "graph.json"])).is_ok() {
+        return Ok(());
+    }
+    built
+}
+
+/// The first link at or below `p` whose target is not inside `top`, a dangling one included.
+#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
+    let m = fs::symlink_metadata(p).ok()?;
+    if m.is_symlink() {
+        return (!fs::canonicalize(p).is_ok_and(|t| t.starts_with(top))).then(|| p.to_path_buf());
+    }
+    if !m.is_dir() {
+        return None;
+    }
+    fs::read_dir(p)
+        .ok()?
+        .flatten()
+        .find_map(|e| link_out_of(&e.path(), top))
+}
+
+/// The error of a read command with no graph at `graph`.
+pub(super) fn no_graph(graph: &str) -> Error {
+    Error::Msg(format!("no graph at {graph} — run `graphify build` first"))
+}
+
+/// D-310: called by a command before it reads `graph`, after it has checked its arguments. When
+/// `graph` is the default one and is missing, builds it in a linked worktree of a graphed
+/// repository, else says how to make it. `loose` holds the arguments the command would look up as
+/// names: one that starts with `-` is a mistyped flag, refused before a build.
+pub(super) fn ensure_graph(graph: &str, loose: &[String], stderr: Out<'_>) -> Result<(), Error> {
+    if fs::metadata(graph).is_ok() || graph != default_graph_path() {
+        return Ok(());
+    }
+    let Some(root) = worktree_root(".") else {
+        return Err(no_graph(graph));
+    };
+    if let Some(a) = loose.iter().find(|a| a.len() > 1 && a.starts_with('-')) {
+        return Err(Error::Msg(format!("unknown flag {a}")));
+    }
+    build_worktree(&root, stderr)
 }
 
 /// Go `outDirFor`: the out directory of a command that takes a root. `GRAPHIFY_OUT` wins, else
@@ -683,8 +822,13 @@ pub(crate) fn write_outputs(
     // GRAPHIFY_OUT) refreshes this graph.
     let abs_root = abs(Path::new(root)).map_or_else(|_| root.to_string(), |p| path_str(&p));
     let marker = join(&[&out_dir, ROOT_FILE_NAME]);
-    fs::write(&marker, format!("{abs_root}\n"))
-        .map_err(|e| path_error("open", Path::new(&marker), &e))?;
+    // Atomic: a link committed as the marker is replaced, not written through.
+    fsutil::write_file_atomic(
+        Path::new(&marker),
+        format!("{abs_root}\n").as_bytes(),
+        0o644,
+    )
+    .map_err(|e| path_error("open", Path::new(&marker), &e))?;
     Ok((g, communities))
 }
 
@@ -1023,6 +1167,10 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         }
         return Ok(sr);
     }
+    // With no graph yet, a mistyped path must not build the tree around it (D-310).
+    if !Path::new(root).is_dir() && fs::metadata(default_graph_path()).is_err() {
+        return Ok(root.to_string());
+    }
     if fs::metadata(join(&[root, "graphify-out", "graph.json"])).is_err() {
         // An explicit path inside the recorded scan root must not fork a partial graph or
         // shrink the repo one.
@@ -1031,8 +1179,21 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         if !getenv("GRAPHIFY_OUT").is_empty() && !marked {
             sr = root.to_string();
         }
+        // D-310: a linked worktree below the scan root is another checkout, not a part of it.
+        // It takes its own graph above `root`, else the one `build` would make; with neither, the
+        // scan root holds the worktree (a bare repository's layout) and is updated as before.
         if let Ok(a) = abs(Path::new(root))
-            && let Ok(r) = rel(&sr, &path_str(&a))
+            && let a = physical_in_worktree(path_str(&a))
+            && let Some((top, _)) = linked_top(&a)
+            && rel(&sr, &top).is_ok_and(|r| r != "." && !escapes(&r))
+            && let Some(t) = std::iter::successors(Some(a.clone()), |d| (*d != top).then(|| dir(d)))
+                .find(|d| fs::metadata(join(&[d, "graphify-out", "graph.json"])).is_ok())
+                .or_else(|| worktree_root(&a))
+        {
+            return Ok(if t == a { root.to_string() } else { t });
+        }
+        if let Ok(a) = abs(Path::new(root))
+            && let Ok(r) = rel(&sr, &physical_in_worktree(path_str(&a)))
             && !escapes(&r)
         {
             // The scan root itself keeps the title build gave it.
@@ -1255,6 +1416,11 @@ pub fn cmd_query(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         return Err(Error::Exit(2));
     };
     let current = default_graph_path();
+    // D-310: a bad pattern stops here, before a worktree build.
+    Regexp::compile(&format!("(?i){pattern}")).map_err(msg)?;
+    if rev.is_none() {
+        ensure_graph(&current, &[], stderr)?;
+    }
     let filter = Filter::load(&current, docs, tests, stderr)?;
     let path = match &rev {
         Some(r) => super::lookup::ref_graph_path(r, stderr)?,
@@ -1503,6 +1669,7 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     if graph_path != default_graph_path() {
         graph_path = safe_graph_path(&graph_path)?;
     }
+    ensure_graph(&graph_path, &[], stderr)?;
     let mut g = query_load(&graph_path)?;
     if no_tests || !exclusions.is_empty() {
         g = g.without_nodes(|n| {
@@ -1566,6 +1733,7 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
             "usage: graphify explain <node> [--all] [--graph path]".to_string(),
         ));
     }
+    ensure_graph(&graph_path, &positionals, stderr)?;
     let g = load_graph_at(graph_path)?;
     let ex = query::explain(&g, &positionals[0]).map_err(|e| lookup_err(e, stderr))?;
     w!(
@@ -1709,6 +1877,7 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
             "usage: graphify path <from> <to> [--directed|--undirected] [--graph path]".to_string(),
         ));
     }
+    ensure_graph(&graph_path, &positionals, stderr)?;
     let g = load_graph_at(graph_path)?;
     let res = match query::path_edges(&g, &positionals[0], &positionals[1], 0, undirected) {
         Err(e @ query::Error::NoDirectedPath(_)) => {
@@ -1723,7 +1892,7 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
 }
 
 /// Go `cmdGodNodes`: `god-nodes [--top N] [--graph path] [--json]`.
-pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (positionals, graph_path) = parse_graph_flag(strs(args));
     let (mut top, mut as_json, mut hubs) = (10, false, 0);
     let mut i = 0;
@@ -1770,6 +1939,7 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Re
         }
         i += 1;
     }
+    ensure_graph(&graph_path, &[], stderr)?;
     let g = load_graph_at(graph_path)?;
     let gods = analyze::god_nodes(&model_of(&g), top, hubs);
     if as_json {
@@ -1855,7 +2025,7 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
 
 /// Go `cmdExport`: `export <graphml|dot|csv|okf> [path]` (`run` checks the format is there).
 /// Upstream's `--graph PATH` (#412) reads that graph.json and writes beside it.
-pub fn cmd_export(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
     let (mut root, mut graph) = (".", None);
@@ -1877,13 +2047,18 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resul
         None => {
             let out_dir = out_dir_for(root);
             let json_path = join(&[&out_dir, "graph.json"]);
+            // D-310: only for the directory named, as `out_dir_for` never walks upward.
+            if matches!(format, "graphml" | "dot" | "csv" | "okf")
+                && fs::metadata(&json_path).is_err()
+                && let Some(d) = worktree_to_build(root)
+            {
+                build_worktree(&d, stderr)?;
+            }
             (out_dir, json_path)
         }
     };
     if fs::metadata(&json_path).is_err() {
-        return Err(Error::Msg(format!(
-            "no graph at {json_path} — run `graphify build` first"
-        )));
+        return Err(no_graph(&json_path));
     }
     let jp = Path::new(&json_path);
     match format {
@@ -1935,10 +2110,9 @@ pub(super) fn is_file_seed(g: &query::Graph, a: &str) -> bool {
 
 /// Go `cmdAffected`:`affected [file...|-] [--depth N] [--relation R]`.
 pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let g = query_load(&default_graph_path())?;
     let args = strs(args);
     let (mut files, mut relations, mut depth) = (Vec::new(), Vec::new(), 0);
-    let mut seeds = Vec::new();
+    let (mut seeds, mut names) = (Vec::new(), Vec::new());
     let depth_of =
         |s: &str| atoi(s).map_err(|_| Error::Msg("--depth must be an integer".to_string()));
     let mut i = 0;
@@ -1957,13 +2131,28 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
             relations.push(v.to_string());
         } else if a == "-" {
             files.extend(read_path_list(io::stdin().lock()));
-        } else if is_file_seed(&g, a) {
-            files.push(a.to_string());
+        } else {
+            names.push(args[i].clone());
+        }
+        i += 1;
+    }
+    // Stdin and git are read before the graph: with nothing to do, a worktree is not built.
+    if files.is_empty() && names.is_empty() && git_changed_files(".").is_empty() {
+        return Err(Error::Msg(
+            "no files given and no uncommitted changes detected (usage: graphify affected [file...|-] [--depth N] [--relation R])"
+                .to_string(),
+        ));
+    }
+    let graph = default_graph_path();
+    ensure_graph(&graph, &names, stderr)?;
+    let g = query_load(&graph)?;
+    for a in &names {
+        if is_file_seed(&g, a) {
+            files.push(a.clone());
         } else {
             // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
             seeds.push(super::lookup::resolve_seed(&g, a, stderr)?);
         }
-        i += 1;
     }
     if files.is_empty() && seeds.is_empty() {
         files = git_changed_files(".");
@@ -2066,9 +2255,10 @@ pub fn cmd_merge_driver(
 }
 
 /// Go `cmdValidate`: `validate`.
-pub fn cmd_validate(_args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
-    let (issues, nodes, links, unclassified) =
-        query::validate(Path::new(&default_graph_path())).map_err(msg)?;
+pub fn cmd_validate(_args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let graph = default_graph_path();
+    ensure_graph(&graph, &[], stderr)?;
+    let (issues, nodes, links, unclassified) = query::validate(Path::new(&graph)).map_err(msg)?;
     let res = validate_report(&issues, nodes, links, &mut *stdout);
     // Go defers this Println: it follows the report, error or not.
     if !unclassified.is_empty() {

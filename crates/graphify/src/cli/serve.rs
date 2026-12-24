@@ -34,7 +34,7 @@ const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, n
 type Args = BTreeMap<String, Value>;
 
 /// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout.
-pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = args
         .iter()
         .map(|a| go_lossy(a.as_encoded_bytes()))
@@ -45,8 +45,9 @@ pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result
             "usage: graphify serve [graph.json] [--graph path]".to_string(),
         ));
     }
-    if let Some(p) = positionals.into_iter().next() {
-        graph_path = p;
+    match positionals.into_iter().next() {
+        Some(p) => graph_path = p,
+        None => super::main::ensure_graph(&graph_path, &[], stderr)?,
     }
     serve(Path::new(&graph_path), io::stdin().lock(), stdout)
 }
@@ -201,7 +202,18 @@ impl McpServer {
         if let Some(c) = self.contexts.get(&key) {
             return Ok(Rc::clone(c));
         }
-        let g = query::load(&key.join("graphify-out").join("graph.json")).map_err(msg)?;
+        let graph = key.join("graphify-out").join("graph.json");
+        if !graph.is_file() {
+            // D-310: a graphless worktree passed as `project_path` is built as a read there is.
+            let root = go_lossy(key.as_os_str().as_encoded_bytes());
+            let Some(d) = super::main::worktree_to_build(&root) else {
+                return Err(super::main::no_graph(&go_lossy(
+                    graph.as_os_str().as_encoded_bytes(),
+                )));
+            };
+            super::main::build_worktree(&d, &mut std::io::stderr())?;
+        }
+        let g = query::load(&graph).map_err(msg)?;
         if self.contexts.len() >= MAX_CONTEXTS {
             // Go's own shortcut: flush all instead of LRU eviction.
             self.contexts.clear();

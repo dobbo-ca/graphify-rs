@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use gostd::strconv::atoi;
 
-use super::main::{encode_indented, load_graph_at, lookup_err, model_of, parse_graph_flag, strs};
+use super::main::{
+    encode_indented, ensure_graph, load_graph_at, lookup_err, model_of, parse_graph_flag, strs,
+};
 use super::{Error, Out};
 use crate::{analyze, query, security};
 
@@ -36,6 +38,7 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         }
         i += 1;
     }
+    ensure_graph(&graph_path, std::slice::from_ref(label), stderr)?;
     let g = load_graph_at(graph_path.clone())?;
     let n = query::resolve_section(&g, label).map_err(|e| lookup_err(e, stderr))?;
     // Reads stay inside the project root of the graph (its `.graphify_root` marker, else the
@@ -153,7 +156,7 @@ gostd::json_fields!(CycleRecord, "cli.CycleRecord", {
 
 /// `cycles [--max-length N] [--top N] [--graph path] [--json]` (also `import-cycles`): circular
 /// import dependencies at the file level.
-pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (positionals, graph_path) = parse_graph_flag(strs(args));
     let (mut max_len, mut top, mut as_json) = (5, 20, false);
     let int =
@@ -183,6 +186,7 @@ pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resul
     if top < 0 {
         return Err(Error::Msg("--top must be >= 0".to_string()));
     }
+    ensure_graph(&graph_path, &[], stderr)?;
     let g = load_graph_at(graph_path)?;
     let out = cycles_report(&g, max_len, top, as_json)?;
     w!(stdout, "{out}\n")
