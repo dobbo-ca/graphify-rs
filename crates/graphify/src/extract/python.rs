@@ -2566,7 +2566,9 @@ fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, (String, boo
     let mut bound: HashSet<String> = HashSet::new();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
-        let top = c.parent() == Some(root);
+        // `parent()` walks down from the root: ask it of imports alone, or it is quadratic.
+        let top = matches!(c.kind(), "import_statement" | "import_from_statement")
+            && c.parent() == Some(root);
         let named = py_import_names(c, src, &mut |local, val| {
             let old = mods.get(local);
             // The same import twice (`try`/`else`) still names one thing.
