@@ -131,7 +131,7 @@ struct PyBody<'t> {
 struct Py<'t> {
     b: Builder,
     /// Go `pyMods`: `None` is Go's nil map (a star import).
-    py_mods: Option<HashMap<String, String>>,
+    py_mods: Option<HashMap<String, (String, bool)>>,
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
@@ -281,8 +281,8 @@ impl<'t> Py<'t> {
             .py_mods
             .as_ref()
             .and_then(|m| m.get(recv.as_ref()))
+            .map(|(v, _)| v.clone())
             .filter(|v| !v.is_empty())
-            .cloned()
         else {
             return;
         };
@@ -1031,7 +1031,7 @@ impl<'t> Py<'t> {
                 .py_mods
                 .as_ref()
                 .and_then(|m| m.get(name))
-                .cloned()
+                .map(|(v, _)| v.clone())
                 .unwrap_or_default();
             (val, false)
         };
@@ -1098,8 +1098,11 @@ impl<'t> Py<'t> {
                 // Upstream gives a call on an external module to a top-level function, and to a
                 // plain module-level import, alone.
                 modname = val.clone();
+                let once = (self.py_mods.as_ref())
+                    .and_then(|m| m.get(&recv))
+                    .is_some_and(|m| m.1);
                 if !modname.is_empty()
-                    && (!ext || in_fn || c.caller != caller_id || val.contains(':'))
+                    && (!ext || in_fn || !once || c.caller != caller_id || val.contains(':'))
                 {
                     modname.push(':');
                 }
@@ -2555,23 +2558,28 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
     }
 }
 
-/// Go `pyModules`: maps each local name bound by exactly one module-level import, and bound
-/// nowhere else at module scope, to what it names (`py_import_names`). `None` is Go's nil map.
-fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, String>> {
-    let mut mods: HashMap<String, String> = HashMap::new();
+/// Maps each local name that the imports of the module, those in a block included, bind to one
+/// thing, and that nothing else binds there, to what it names (`py_import_names`); true when that
+/// is one import outside any block (D-367). `None` is Go's nil map.
+fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, (String, bool)>> {
+    let mut mods: HashMap<String, (String, bool)> = HashMap::new();
     let mut bound: HashSet<String> = HashSet::new();
-    for i in 0..root.child_count() {
-        let Some(st) = root.child(i) else { continue };
-        let named = py_import_names(st, src, &mut |local, val| {
-            if mods.contains_key(local) || val.is_empty() {
+    let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+    walk_kinds(Some(root), mask, |c| {
+        // `parent()` walks down from the root: ask it of imports alone, or it is quadratic.
+        let top = matches!(c.kind(), "import_statement" | "import_from_statement")
+            && c.parent() == Some(root);
+        let named = py_import_names(c, src, &mut |local, val| {
+            let old = mods.get(local);
+            // The same import twice (`try`/`else`) still names one thing.
+            if val.is_empty() || old.is_some_and(|(v, _)| v != val) {
                 bound.insert(local.to_string());
             }
-            mods.insert(local.to_string(), val.to_string());
+            let once = top && old.is_none();
+            mods.insert(local.to_string(), (val.to_string(), once));
         });
-        if !named {
-            py_binds(st, src, false, &mut bound);
-        }
-    }
+        !named && py_bind(c, src, false, &mut bound)
+    });
     // `from m import *` can bind any name.
     if bound.contains("*") {
         return None;
