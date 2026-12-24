@@ -412,6 +412,26 @@ fn git_path(root: &str, arg: &[&str]) -> Result<String, Error> {
     abs(Path::new(&p)).map(|a| s(&a)).map_err(msg)
 }
 
+/// The top of the work tree, if it belongs to this repository. D-442: its `core.worktree` can
+/// name any directory (another repository, or one that holds this one), so the `.git` found
+/// there must lead back to the same git directory.
+fn own_top(root: &str) -> Option<String> {
+    let top = git_path(root, &["--show-toplevel"]).ok()?;
+    let ours = git_path(root, &["--absolute-git-dir"]).ok()?;
+    let mut ask = git(&top);
+    // an exported `GIT_DIR` would answer for any directory
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        ask.env_remove(k);
+    }
+    let out = ask
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let theirs = go_lossy(&out.stdout);
+    (real_path(trim_space(&theirs)) == real_path(&ours)).then_some(top)
+}
+
 /// Go `realPath`: `p` with the symlinks of its longest existing prefix resolved.
 fn real_path(p: &str) -> String {
     let mut p = p.to_string();
@@ -437,7 +457,7 @@ fn resolve_hooks_dir(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
     let mut dir = join(&[&common, "hooks"]);
     let abs_root = abs(Path::new(&root)).map_or_else(|_| String::new(), |a| s(&a));
     // The work tree, not a subdirectory the caller named: husky's directory is outside that.
-    let top = git_path(&root, &["--show-toplevel"]).unwrap_or(abs_root);
+    let top = own_top(&root).unwrap_or(abs_root);
     let inside = rel(&real_path(&top), &real_path(&effective))
         .is_ok_and(|r| r != ".." && !r.starts_with("../"));
     if inside || real_path(&effective) == real_path(&dir) {
@@ -628,13 +648,10 @@ fn driver_command(self_: &str) -> String {
 
 /// D-442: the directory whose `.gitattributes` gets the merge line. `.`, the default, is the
 /// top of the work tree wherever the command runs, as for the hooks (D-322); another argument
-/// names the directory whose graph it covers. The repository's `core.worktree` names the top, so
-/// it counts only when the current directory is inside it.
+/// names the directory whose graph it covers.
 fn attr_dir(root: &Path) -> Result<String, Error> {
     if root == Path::new(".")
-        && let Ok(top) = git_path(&s(root), &["--show-toplevel"])
-        && let (Ok(here), Ok(real)) = (fs::canonicalize(root), fs::canonicalize(&top))
-        && here.starts_with(real)
+        && let Some(top) = own_top(&s(root))
     {
         return Ok(top);
     }

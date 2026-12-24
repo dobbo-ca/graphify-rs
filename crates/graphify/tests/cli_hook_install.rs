@@ -32,22 +32,36 @@ fn a_bare_install_from_a_subdirectory_wires_the_top_of_the_work_tree() {
     assert!(!src.join(".gitattributes").exists());
 }
 
-/// A `core.worktree` that names another repository takes neither the merge line nor the config.
+/// A `core.worktree` that names another repository, or one that holds this one, gets no merge
+/// line, config or hook, also with a `core.hooksPath` inside it; and uninstall leaves its line.
 #[test]
 fn a_core_worktree_elsewhere_is_not_written() {
-    let d = TempDir::new();
-    let other = TempDir::new();
-    git(d.path(), &["init", "-q"]);
-    git(other.path(), &["init", "-q"]);
-    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
-    let top = other.path().to_str().unwrap();
-    git(d.path(), &["config", "core.worktree", top]);
-    let config = common::read(&other.join(".git/config"));
-    let r = run_in(d.path(), &["hook", "install"], &[]);
-    assert_eq!(r.code, Some(0), "{}", r.stderr);
-    assert!(!other.join(".gitattributes").exists());
-    assert_eq!(common::read(&other.join(".git/config")), config);
-    assert!(common::read(&d.join(".gitattributes")).contains("merge=graphify"));
+    let line = "graphify-out/graph.json merge=graphify\n";
+    for ancestor in [false, true] {
+        let other = TempDir::new();
+        git(other.path(), &["init", "-q"]);
+        let apart = TempDir::new();
+        let d = if ancestor {
+            other.join("vendor/h")
+        } else {
+            apart.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q"]);
+        let top = std::fs::canonicalize(other.path()).unwrap();
+        let hooks = top.join(".git/hooks");
+        git(&d, &["config", "core.worktree", top.to_str().unwrap()]);
+        git(&d, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        other.write(".gitattributes", line);
+        let config = common::read(&other.join(".git/config"));
+        for verb in ["install", "uninstall"] {
+            let r = run_in(&d, &["hook", verb], &[]);
+            assert_eq!(r.code, Some(0), "{verb}: {}", r.stderr);
+            assert_eq!(common::read(&other.join(".gitattributes")), line, "{verb}");
+            assert_eq!(common::read(&other.join(".git/config")), config, "{verb}");
+            assert!(!hooks.join("post-commit").exists(), "{verb}");
+        }
+    }
 }
 
 /// #668: a committed `.gitattributes` link is not written through.
