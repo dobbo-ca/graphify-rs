@@ -191,7 +191,7 @@ export function sub(n) { return import(`./${n}`); }
             "dyn.ts:ext() imports_from :ref_lodash deferred",
             "dyn2.js:jf() imports_from a.ts:a.ts deferred",
             "dyn.ts:dyn.ts imports_from e.ts:e.ts",
-            "dyn.ts:dyn.ts imports_from f.ts:f.ts", // require() stays at the file
+            "dyn.ts:lazy() imports_from f.ts:f.ts", // #428: the function's own require
         ],
         &[
             "dyn.ts:dyn.ts imports_from a.ts:a.ts",

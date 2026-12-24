@@ -820,7 +820,8 @@ impl Js {
     }
 
     /// Go `jsCallImport`: records `require("m")` and `import("m")` as imports; `caller` is the
-    /// function holding the call. A computed spec names no file.
+    /// function holding the call. A computed spec names no file. A declared `require` in a
+    /// function is that function's import (#428, upstream `_require_imports_js`).
     fn js_call_import(&mut self, n: Node<'_>, src: &[u8], mut caller: String, body: &JsBody) {
         if n.kind() != "call_expression" {
             return;
@@ -843,10 +844,13 @@ impl Js {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
                 self.js_require_names(n, src);
                 // D-181: upstream reads only `const x = require('m')` and `require('m').y`.
-                if !js_require_declared(n)
-                    && let Some(im) = self.b.res.imps.last_mut()
-                {
-                    im.up = vec![String::new()];
+                let declared = js_require_declared(n);
+                if let Some(im) = self.b.res.imps.last_mut() {
+                    if !declared {
+                        im.up = vec![String::new()];
+                    } else if !caller.is_empty() {
+                        im.file_id = caller;
+                    }
                 }
             }
         } else if f.kind() == "import" {
