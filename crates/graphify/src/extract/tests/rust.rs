@@ -4921,3 +4921,39 @@ fn test_rust_block_use_shadows_the_glob_of_the_file() {
     let files = [lib, config, proto, ("src/app.rs", app)];
     assert_eq!(files_go_calls(&files), ["src/config.rs"]);
 }
+
+#[test]
+fn test_rust_marker_alone_cfg_spellings_and_cfg_on_a_macro() {
+    let repo = (
+        "src/repo.rs",
+        "pub trait Any { fn fetch(&self) {} }\npub trait Repo { fn fetch(&mut self) {} }\npub trait Error { fn fetch(&self) {} }\n",
+    );
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    let go = |g: &str| {
+        let app = format!("use crate::repo::*;\n{g}\n");
+        files_go_calls(&[lib, repo, ("src/app.rs", &app)])
+    };
+    assert_eq!(go("fn go<R: Any>(r: &R) { r.fetch(); }"), ["src/repo.rs"]);
+
+    let lib = "mod types;\npub mod app;\npub use types::*;\n#[cfg(unix)]\nthread_local! { static K: u8 = 1 }\npub struct Config;\nimpl Config { pub fn check(&self) {} }\n";
+    let app = (
+        "src/app.rs",
+        "use crate::Config;\nfn go(c: &Config) { c.check(); }\n",
+    );
+    let types = ("src/types.rs", "pub struct Z;\n");
+    assert_eq!(
+        files_go_calls(&[("src/lib.rs", lib), types, app]),
+        ["src/lib.rs"]
+    );
+    for attr in [
+        "#[cfg (unix)]",
+        "# [ cfg(unix) ]",
+        "#[cfg_attr(all(), /* a */ cfg (unix))]",
+    ] {
+        let lib = format!(
+            "mod types;\npub mod app;\npub use types::*;\n{attr}\npub struct Config;\nimpl Config {{ pub fn check(&self) {{}} }}\n"
+        );
+        let files = [("src/lib.rs", lib.as_str()), types, app];
+        assert!(files_go_calls(&files).is_empty(), "{attr}");
+    }
+}

@@ -462,14 +462,18 @@ fn rs_child_mods(n: Node<'_>, src: &[u8]) -> HashSet<String> {
 /// Whether the attribute `a` can remove its item: `cfg(..)`, or a `cfg_attr` that adds one. Any
 /// other `cfg_attr` (`derive`, `doc(cfg(..))`) keeps it.
 fn rs_names_cfg(a: Node<'_>, src: &[u8]) -> bool {
-    let text = node_text(a, src);
-    let body = text.trim_start_matches(['#', '!', '[', ' ']);
-    body.starts_with("cfg(")
-        || body.starts_with("cfg_attr")
-            && body.split(',').any(|p| {
-                p.trim_start_matches(gostd::unicode::is_space)
-                    .starts_with("cfg(")
-            })
+    // `# [cfg (..)]` and a comment inside are the same attribute.
+    let mut text = String::new();
+    let written = node_text(a, src);
+    let mut rest = &*written;
+    while let Some((head, tail)) = rest.split_once("/*") {
+        text.push_str(head);
+        rest = tail.split_once("*/").map_or("", |(_, r)| r);
+    }
+    text.push_str(rest);
+    text.retain(|c| !gostd::unicode::is_space(c));
+    let body = text.trim_start_matches(['#', '!', '[']);
+    body.starts_with("cfg(") || body.starts_with("cfg_attr(") && body.contains(",cfg(")
 }
 
 /// The `.T`, `.u` and `.g` facts of [`Result::rs_mods`] of the file `root`.
@@ -481,11 +485,15 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             "attribute_item" => cfg |= rs_names_cfg(c, src),
             "line_comment" | "block_comment" => {}
             // `def!(Pg);` and `include!` can declare or `use` any name.
-            "macro_invocation" => out.push(".x".to_string()),
+            "macro_invocation" => {
+                cfg = false;
+                out.push(".x".to_string());
+            }
             "expression_statement"
                 if c.named_child(0)
                     .is_some_and(|m| m.kind() == "macro_invocation") =>
             {
+                cfg = false;
                 out.push(".x".to_string());
             }
             kind => {
@@ -938,7 +946,7 @@ fn count_type_decls(n: Node<'_>, src: &[u8], out: &mut HashMap<String, usize>) {
 }
 
 /// Bounds that bring no method a call on the parameter could mean instead of the corpus trait's.
-const RS_PLAIN_BOUNDS: [&str; 31] = [
+const RS_PLAIN_BOUNDS: [&str; 28] = [
     "Send",
     "Sync",
     "Sized",
@@ -952,15 +960,12 @@ const RS_PLAIN_BOUNDS: [&str; 31] = [
     "PartialEq",
     "PartialOrd",
     "Hash",
-    "Error",
     "Any",
     "Drop",
     "UnwindSafe",
     "RefUnwindSafe",
     "From",
-    "Into",
     "TryFrom",
-    "TryInto",
     "AsRef",
     "AsMut",
     "Borrow",
@@ -1567,7 +1572,7 @@ impl Ex<'_> {
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i) {
                 match c.kind() {
-                    "attribute_item" => cfg |= node_text(c, self.src).contains("cfg"),
+                    "attribute_item" => cfg |= rs_names_cfg(c, self.src),
                     "line_comment" | "block_comment" => {}
                     "macro_invocation" => unsure = true,
                     "expression_statement" => {
@@ -1680,10 +1685,9 @@ impl Ex<'_> {
         if t.kind() == "type_identifier" {
             let name = node_text(t, self.src);
             // `R: Repo + Unpin`: beside the trait, a std marker is not a second one.
-            let marker = t
-                .parent()
-                .is_some_and(|p| matches!(p.kind(), "trait_bounds" | "bounded_type"))
-                && RS_PLAIN_BOUNDS.contains(&&*name);
+            let marker = t.parent().is_some_and(|p| {
+                matches!(p.kind(), "trait_bounds" | "bounded_type") && p.named_child_count() > 1
+            }) && RS_PLAIN_BOUNDS.contains(&&*name);
             if !marker && self.by_glob(&name, scope) {
                 known.insert(name.into_owned());
             }
