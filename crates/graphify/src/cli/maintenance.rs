@@ -71,7 +71,7 @@ fi
 /// D-320 (upstream `_CHECKOUT_SCRIPT`). A rebase with no commit to replay runs no post-rewrite,
 /// so its checkout rebuilds (upstream skips it).
 const CHECKOUT_STATE_GUARDS: &str = "\
-grep -qE '^(pick|p|merge|m) ' \"$_gfy_gd/rebase-merge/git-rebase-todo\" 2>/dev/null && exit 0
+grep -qE '^(pick|p|reword|r|edit|e|merge|m) ' \"$_gfy_gd/rebase-merge/git-rebase-todo\" 2>/dev/null && exit 0
 [ -d \"$_gfy_gd/rebase-apply\" ] && exit 0
 [ -f \"$_gfy_gd/MERGE_HEAD\" ] && exit 0
 [ -f \"$_gfy_gd/CHERRY_PICK_HEAD\" ] && exit 0
@@ -100,7 +100,7 @@ while [ -e \"$o/.hook-pending\" ]; do
     p=$(cat \"$o/.hook-lock/pid\" 2>/dev/null)
     { [ -n \"$p\" ] && ! kill -0 \"$p\" 2>/dev/null; } ||
       [ -n \"$(find \"$o/.hook-lock\" -prune -mmin +60 2>/dev/null)\" ] || exit 0
-    rm -rf \"$o/.hook-lock\"
+    rm -rf \"$o/.hook-lock\" || exit 0
     continue
   fi
   echo $$ >\"$o/.hook-lock/pid\"
@@ -161,7 +161,7 @@ fn line_text(l: &[u8]) -> &[u8] {
 /// The byte range of graphify's block: the `HOOK_MARKER` line through the `HOOK_END` line, or,
 /// in a hook written before the block had an end, through its `update ... || true` line.
 fn block_span(b: &[u8]) -> Option<(usize, usize)> {
-    let (mut at, mut start, mut old) = (0, None, None);
+    let (mut at, mut start, mut old, mut ours) = (0, None, None, false);
     for line in b.split_inclusive(|&c| c == b'\n') {
         let text = line_text(line);
         if start.is_none() && text == HOOK_MARKER.as_bytes() {
@@ -169,10 +169,15 @@ fn block_span(b: &[u8]) -> Option<(usize, usize)> {
         }
         at += line.len();
         let Some(s) = start else { continue };
+        // A block of this format with its end line removed is damaged, not old.
+        ours |= text == b"(";
         if text == HOOK_END.as_bytes() {
             return Some((s, at));
         }
-        if old.is_none() && text.ends_with(b"|| true") && text.windows(8).any(|w| w == b" update ")
+        if !ours
+            && old.is_none()
+            && text.ends_with(b"|| true")
+            && text.windows(8).any(|w| w == b" update ")
         {
             old = Some((s, at));
         }
@@ -199,12 +204,16 @@ fn is_shell(b: &[u8]) -> bool {
     if b.contains(&0) {
         return false;
     }
-    let mut lines = b.split(|&c| c == b'\n');
-    let first = lines.next().unwrap_or_default();
-    // pip and uv launchers: `#!/bin/sh`, then Python.
-    if lines.next().is_some_and(|l| l.starts_with(b"'''")) {
+    // Launchers that are `sh` for one line and then another language (pip and uv, node, tclsh)
+    // hand the file over with `exec ... "$0"`.
+    let has = |l: &[u8], w: &[u8]| l.windows(w.len()).any(|x| x == w);
+    if b.split(|&c| c == b'\n')
+        .take(10)
+        .any(|l| has(l, b"exec") && has(l, b"\"$0\""))
+    {
         return false;
     }
+    let first = b.split(|&c| c == b'\n').next().unwrap_or_default();
     let Some(line) = first.strip_prefix(b"#!") else {
         return true;
     };
@@ -492,7 +501,9 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
             continue;
         }
         let new = match fs::read(&path) {
-            Err(_) => format!("#!/bin/sh\n{block}").into_bytes(),
+            Err(e) if e.kind() == ErrorKind::NotFound => format!("#!/bin/sh\n{block}").into_bytes(),
+            // A hook that cannot be read must not be written over.
+            Err(e) => return Err(path_error("open", &path, &e)),
             Ok(b) => {
                 if let Some((from, to)) = block_span(&b) {
                     [&b[..from], block.as_bytes(), &b[to..]].concat()

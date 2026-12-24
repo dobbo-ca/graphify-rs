@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::maint_util::{git_run, install_ok, status_ok, text, uninstall_ok, write_exec};
-use super::{HOOK_END, HOOK_MARKER, MANAGED_GIT_HOOKS, hook_install, hook_script};
+use super::{HOOK_END, HOOK_MARKER, MANAGED_GIT_HOOKS, block_span, hook_install, hook_script};
 use crate::testutil::TempDir;
 
 const STARTED: &str = "updating the graph in the background";
@@ -292,6 +292,12 @@ fn hooks_that_cannot_take_a_shell_block_are_left_alone() {
     for (h, body) in &kept {
         write_exec(&hooks.join(h), body.as_bytes());
     }
+    // The end line removed: a later `update ... || true` of the user's must not end the block.
+    let cut = hook_script("post-commit", "x", "").replace(&format!("{HOOK_END}\n"), "");
+    assert_eq!(
+        block_span(format!("#!/bin/sh\n{cut}npm update x || true\n").as_bytes()),
+        None
+    );
     // A link to another of the hooks: writing through it would replace that one's block.
     std::os::unix::fs::symlink("post-merge", hooks.join("post-checkout")).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
