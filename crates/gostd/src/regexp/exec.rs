@@ -2,8 +2,8 @@
 //! `input` of regexp.go:365-465. Go's `-1` "end of text" rune is `None`; positions that Go keeps
 //! in `[]int` with -1 for "unset" are `isize` here.
 //!
-//! The backtrack and onepass engines are not ported, so every program runs on this machine, and
-//! `longest` is always false (`Compile`, not `CompilePOSIX`).
+//! `backtrack` takes the short inputs of small programs and this machine takes the rest; the
+//! onepass engine is not ported (#383). `longest` is always false (`Compile`, not `CompilePOSIX`).
 
 use super::Regexp;
 use super::syntax::{EmptyOp, InstOp, Prog, is_word_char};
@@ -20,7 +20,7 @@ pub(super) fn step(b: &[u8], pos: usize) -> (Option<char>, usize) {
 }
 
 /// Go `inputBytes.context` (regexp.go:440): the runes before and after `pos` as a lazy flag.
-fn context(b: &[u8], pos: usize) -> LazyFlag {
+pub(super) fn context(b: &[u8], pos: usize) -> LazyFlag {
     let mut r1 = None;
     let mut r2 = None;
     // 0 < pos && pos <= len
@@ -35,18 +35,18 @@ fn context(b: &[u8], pos: usize) -> LazyFlag {
 }
 
 /// Go `inputBytes.index` (regexp.go:436): `bytes.Index(b[pos:], prefix)`.
-fn index(b: &[u8], prefix: &[u8], pos: usize) -> Option<usize> {
+pub(super) fn index(b: &[u8], prefix: &[u8], pos: usize) -> Option<usize> {
     b[pos..].windows(prefix.len()).position(|w| w == prefix)
 }
 
 /// Go `lazyFlag` (exec.go:122): the runes around a position, from which the empty-width flags
 /// (`^ $ \A \z \B \b`) are computed only if needed.
 #[derive(Clone, Copy)]
-struct LazyFlag(Option<char>, Option<char>);
+pub(super) struct LazyFlag(Option<char>, Option<char>);
 
 impl LazyFlag {
     /// Go `lazyFlag.match` (exec.go:128).
-    fn matches(self, op: EmptyOp) -> bool {
+    pub(super) fn matches(self, op: EmptyOp) -> bool {
         let mut op = op.0;
         if op == 0 {
             return true;
