@@ -120,6 +120,10 @@ pub(crate) fn out_fp_with(
     for (e, n) in &walk.skipped_exts {
         let _ = writeln!(h, "{}={n}", q(e.as_str()));
     }
+    // The report's Corpus Check: an ignore rule moves files out of here, not of `skipped_exts`.
+    for (e, n) in &walk.unclassified {
+        let _ = writeln!(h, "unclassified {}={n}", q(e.as_str()));
+    }
     for n in [
         "graph.json",
         "GRAPH_REPORT.md",

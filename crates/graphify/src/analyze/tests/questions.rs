@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::{edge, node, node_ft};
 use crate::analyze::suggest_questions;
-use crate::model::{Confidence, Graph, rel};
+use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, rel};
 
 #[test]
 fn test_suggest_questions_single_category_uses_available_slots() {
@@ -46,4 +46,19 @@ fn test_suggest_questions_excludes_rationale_nodes_from_isolated_count() {
     assert!(isolated.why.starts_with("1 weakly-connected node"));
     assert!(isolated.question.contains("`Service`"));
     assert!(!isolated.question.contains("Explains service"));
+}
+
+// D-265, D-340: value nodes are leaves by design.
+#[test]
+fn test_suggest_questions_excludes_value_nodes_from_isolated_count() {
+    let mut g = Graph::new();
+    g.add_node(node("config", "Config", "conf.py"));
+    for (id, attr) in [("host", PY_VALUE), ("port", JS_VALUE)] {
+        let mut n = node(id, id, "conf.py");
+        n.attributes.insert(attr.to_string(), "field".to_string());
+        g.add_node(n);
+        g.add_edge(edge("config", id, rel("defines"), Confidence::EXTRACTED));
+    }
+    let q = suggest_questions(&g, &BTreeMap::new(), &BTreeMap::new(), 10);
+    assert!(q.iter().all(|q| q.kind != "isolated_nodes"), "{q:?}");
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::analyze::{is_concept_node, is_file_node};
 use crate::cluster::{cohesion, node_community};
-use crate::model::{Confidence, Graph, Relation};
+use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Relation};
 
 /// Upstream samples the betweenness sources above this many nodes, and takes this many.
 const SAMPLE_ABOVE: usize = 1000;
@@ -162,6 +162,9 @@ pub fn suggest_questions(
                 && !is_concept_node(g, id)
                 && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
                 && n.file_type != "rationale"
+                // D-265, D-340: always a leaf, as report.rs `isolated_nodes`.
+                && !n.attributes.contains_key(PY_VALUE)
+                && !n.attributes.contains_key(JS_VALUE)
         })
         .collect();
     if !isolated.is_empty() {
