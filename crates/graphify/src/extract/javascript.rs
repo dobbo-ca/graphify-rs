@@ -2032,7 +2032,7 @@ impl Js {
             inner = c;
         }
         if inner.kind() == "call_expression" || inner.kind() == "new_expression" {
-            self.js_closures(inner, &id);
+            self.js_closures(inner, &id, src);
         }
         true
     }
@@ -2067,15 +2067,18 @@ impl Js {
         });
     }
 
-    /// Go `jsClosures`: registers the outermost closures under `n` as bodies of `id`.
-    fn js_closures(&mut self, n: Node<'_>, id: &str) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
-            match c.kind() {
-                "arrow_function" | "function_expression" | "function" | "generator_function" => {
+    /// Go `jsClosures`: registers the outermost closures under `n` as bodies of `id`. They share
+    /// `id`, so only a lone closure declares its nested functions (D-370): a sibling's bare call
+    /// of that name is not the nested one.
+    fn js_closures(&mut self, n: Node<'_>, id: &str, src: &[u8]) {
+        let mut closures = Vec::new();
+        js_top_closures(n, &mut closures);
+        match closures.as_slice() {
+            [c] => self.js_calls_and_nested(c.child_by_field_name("body"), id, src),
+            _ => {
+                for c in closures {
                     self.js_calls(c.child_by_field_name("body"), id);
                 }
-                _ => self.js_closures(c, id),
             }
         }
     }
@@ -2159,7 +2162,7 @@ impl Js {
         } else {
             return false;
         }
-        self.js_calls(r.child_by_field_name("body"), &id);
+        self.js_calls_and_nested(r.child_by_field_name("body"), &id, src);
         true
     }
 
@@ -2421,12 +2424,18 @@ impl Js {
             }
             let (kind, on) = js_receiver(o, src);
             let id;
+            // #621: a new method sees the functions of the scope that assigns it. Only a new
+            // node gets a parent, so the parent chain cannot loop.
+            let fresh = |b: &Builder, id: &str| !b.seen.contains(id);
+            let new;
             if kind == "this" && owner.is_empty() {
                 id = make_id(&[this_id, &name]);
+                new = fresh(&self.b, &id);
                 self.b.add_node(&id, &format!("{name}()"), line(st));
                 push_contains(&mut self.b, this_id, &id, line(st));
             } else if kind == "this" {
                 id = make_id(&[this_id, &name]);
+                new = fresh(&self.b, &id);
                 self.js_method_node(this_id, &id, owner, &name, line(st));
             } else if kind == "object"
                 && let Some(od) = objs.get(&on).copied()
@@ -2437,9 +2446,13 @@ impl Js {
                     push_contains(&mut self.b, scope, &oid, line(od));
                 }
                 id = make_id(&[&oid, &name]);
+                new = fresh(&self.b, &id);
                 self.js_method_node(&oid, &id, &on, &name, line(st));
             } else {
                 continue;
+            }
+            if new {
+                self.js_parent.insert(id.clone(), scope.to_string());
             }
             self.js_calls(r.child_by_field_name("body"), &id);
         }
@@ -2486,6 +2499,13 @@ impl Js {
     fn js_fn_body(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
         self.js_calls(body, caller_id);
         self.js_returned_methods(body, caller_id);
+        self.js_nested_funcs(body, caller_id, src);
+    }
+
+    /// #621: [`Self::js_fn_body`] without the returned object's methods, which stay a boundary
+    /// in a member assignment or a const's closure.
+    fn js_calls_and_nested(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
+        self.js_calls(body, caller_id);
         self.js_nested_funcs(body, caller_id, src);
     }
 

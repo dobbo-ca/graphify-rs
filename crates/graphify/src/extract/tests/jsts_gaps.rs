@@ -214,3 +214,37 @@ fn a_local_require_hides_a_default_import_of_the_same_name() {
     ]);
     assert_eq!(calls, [call("run()", "g.js:go()")].into(), "{calls:?}");
 }
+
+#[test]
+fn a_member_or_const_closure_calls_its_own_nested_function() {
+    let (nodes, calls) = graph(&[
+        (
+            "a.js",
+            "exports.x = function () { function inner() {} inner(); };\n\
+             const y = wrap(() => { function other() {} other(); });\n\
+             function F() { function deep() {} this.m = () => { deep(); }; }\n",
+        ),
+        (
+            "b.js",
+            "export function inner() {}\nexport function other() {}\nexport function deep() {}\n",
+        ),
+    ]);
+    assert!(nodes.contains("inner()"), "{nodes:?}");
+    for (from, to) in [("x()", "inner()"), ("y", "other()"), ("F.m()", "deep()")] {
+        assert!(calls.contains(&call(from, to)), "{calls:?}");
+    }
+    assert!(!calls.iter().any(|(_, t)| t.contains("b.js")), "{calls:?}");
+}
+
+#[test]
+fn a_nested_function_of_one_closure_does_not_take_a_sibling_closures_call() {
+    let (_, calls) = graph(&[
+        (
+            "a.js",
+            "import { run } from './run';\n\
+             const app = compose(() => { function run() {} run(); }, () => { run(); });\n",
+        ),
+        ("run.js", "export function run() {}\n"),
+    ]);
+    assert!(calls.contains(&call("app", "run.js:run()")), "{calls:?}");
+}
