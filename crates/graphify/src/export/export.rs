@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use gostd::json::{Error as JsonError, RawMessage, Value, marshal_indent, unmarshal};
@@ -14,7 +14,7 @@ use gostd::xtext::norm::nfkd;
 
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{write_atomic, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
 use crate::security::sanitize_label;
@@ -62,18 +62,11 @@ pub(super) fn path_err(op: &str, path: &Path, e: &io::Error) -> Error {
     Error::Other(crate::goerr::path_error(op, path, e).to_string())
 }
 
-/// Go `os.WriteFile(path, data, 0o644)`.
+/// Writes an export file through a rename, so that a symbolic link at `path` (a repository can
+/// commit one in `graphify-out`) is replaced and its target is not written (#728, D-450; Go uses
+/// `os.WriteFile`, which follows it).
 pub(super) fn write_file(path: &Path, data: &[u8]) -> Result<(), Error> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(path)
-        .map_err(|e| path_err("open", path, &e))?;
-    // ponytail: Go also returns the close error; std closes on drop and drops it. A checked close
-    // needs unsafe (or an fsync per file); close errors on a local file are rare.
-    f.write_all(data).map_err(|e| path_err("write", path, &e))
+    write_file_atomic(path, data, 0o644).map_err(|e| Error::Other(e.to_string()))
 }
 
 /// Go `os.MkdirAll(path, 0o755)` (os/path.go): an existing non-directory is ENOTDIR on `path`;

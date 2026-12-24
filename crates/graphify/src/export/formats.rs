@@ -1,6 +1,7 @@
 //! Port of `formats.go`: GraphML, DOT and CSV from a graph.json.
 
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use gostd::csv::Writer;
@@ -11,6 +12,7 @@ use gostd::strconv::format_float;
 use gostd::xml::{HEADER, Node, marshal_indent};
 
 use super::export::{Error, JsonGraph, path_err, write_file};
+use crate::fsutil::write_atomic;
 
 // Additional export formats derived from a built graph.json. They read the canonical artifact
 // rather than rebuilding, so `graphify export <format>` reflects exactly what was committed.
@@ -297,12 +299,14 @@ pub fn csv_from_json(json_path: &Path, nodes_path: &Path, edges_path: &Path) -> 
 fn write_csv(
     path: &Path,
     header: &[&str],
-    rows: impl FnOnce(&mut Writer<File>) -> std::io::Result<()>,
+    rows: impl FnOnce(&mut Writer<&mut dyn Write>) -> std::io::Result<()>,
 ) -> Result<(), Error> {
-    let f = File::create(path).map_err(|e| path_err("open", path, &e))?;
-    let mut w = Writer::new(f);
-    w.write(header)
-        .and_then(|()| rows(&mut w))
-        .and_then(|()| w.flush())
-        .map_err(|e| path_err("write", path, &e))
+    // through a rename, as `write_file` (#728)
+    write_atomic(path, 0o644, |f| {
+        let mut w = Writer::new(f);
+        w.write(header)
+            .and_then(|()| rows(&mut w))
+            .and_then(|()| w.flush())
+    })
+    .map_err(|e| Error::Other(e.to_string()))
 }
