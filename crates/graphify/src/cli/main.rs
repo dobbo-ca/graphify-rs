@@ -2505,7 +2505,16 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         "wiki" => {
             let wiki = join(&[&out_dir, "wiki"]);
             let gods = analyze::god_nodes(&model_of(&query_load(&json_path)?), 10, 0);
-            let n = export::wiki_from_json(jp, labels, Path::new(&wiki), &gods).map_err(msg)?;
+            let (n, skipped) =
+                export::wiki_from_json(jp, labels, Path::new(&wiki), &gods).map_err(msg)?;
+            if !skipped.is_empty() {
+                w!(
+                    stderr,
+                    "[graphify] WARNING: skipped {} file(s) graphify did not create: {}\n",
+                    skipped.len(),
+                    skipped[..skipped.len().min(5)].join(", ")
+                )?;
+            }
             w!(
                 stdout,
                 "Wiki: {n} articles written to {wiki}/\n  {wiki}/index.md  ->  agent entry point\n"
