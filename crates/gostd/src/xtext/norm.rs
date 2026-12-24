@@ -85,6 +85,25 @@ pub fn compose_nfc(s: &str) -> std::borrow::Cow<'_, str> {
     out.into_iter().collect::<String>().into()
 }
 
+/// Pages of 256 code points up to the last one in `NFKC_PROPS`.
+const PAGES: usize = (NFKC_PROPS[NFKC_PROPS.len() - 1].0 >> 8) as usize + 1;
+
+/// Where each page starts in `NFKC_PROPS`, then the table length: a lookup searches one page,
+/// not the whole table (#449).
+static PAGE_START: [u16; PAGES + 1] = {
+    assert!(NFKC_PROPS.len() <= u16::MAX as usize);
+    let mut start = [0u16; PAGES + 1];
+    let (mut page, mut i) = (0, 0);
+    while page <= PAGES {
+        while i < NFKC_PROPS.len() && ((NFKC_PROPS[i].0 >> 8) as usize) < page {
+            i += 1;
+        }
+        start[page] = i as u16;
+        page += 1;
+    }
+    start
+};
+
 /// Ports `compInfo` over the trie lookup (`forminfo.go:243`, `input.go:85`): the properties
 /// of one rune. Hangul syllables are computed (`maketables.go:492`).
 fn props(c: char) -> NormProps {
@@ -93,10 +112,14 @@ fn props(c: char) -> NormProps {
         let lv = (r - HANGUL_BASE).is_multiple_of(JAMO_T_COUNT);
         return np(0, 0, 0x04 | if lv { 1 } else { 2 }, "");
     }
-    match NFKC_PROPS.binary_search_by_key(&r, |&(k, _)| k) {
-        Ok(i) => NFKC_PROPS[i].1,
-        Err(_) => np(0, 0, 0, ""),
+    let page = (r >> 8) as usize;
+    if page < PAGES {
+        let entries = &NFKC_PROPS[usize::from(PAGE_START[page])..usize::from(PAGE_START[page + 1])];
+        if let Ok(i) = entries.binary_search_by_key(&r, |&(k, _)| k) {
+            return entries[i].1;
+        }
     }
+    np(0, 0, 0, "")
 }
 
 fn is_yes_c(p: &NormProps) -> bool {
@@ -462,4 +485,32 @@ fn string(s: &str, composing: bool) -> String {
         p = rb.append_quick(p);
     }
     rb.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HANGUL_BASE, HANGUL_END, NFKC_PROPS, props};
+
+    /// The page index finds what a search of the whole table finds, for every code point.
+    #[test]
+    fn props_matches_the_whole_table() {
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let r = c as u32;
+            if (HANGUL_BASE..HANGUL_END).contains(&r) {
+                continue;
+            }
+            let p = props(c);
+            let want = NFKC_PROPS
+                .binary_search_by_key(&r, |&(k, _)| k)
+                .ok()
+                .map(|i| NFKC_PROPS[i].1);
+            let (ccc, n_lead, flags, decomp) =
+                want.map_or((0, 0, 0, ""), |w| (w.ccc, w.n_lead, w.flags, w.decomp));
+            assert_eq!(
+                (p.ccc, p.n_lead, p.flags, p.decomp),
+                (ccc, n_lead, flags, decomp),
+                "U+{r:04X}"
+            );
+        }
+    }
 }
