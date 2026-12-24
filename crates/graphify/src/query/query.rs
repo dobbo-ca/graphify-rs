@@ -30,6 +30,8 @@ pub enum Error {
     /// Go `fmt.Errorf("%w between %q and %q", ErrNoDirectedPath, ...)`: the whole text
     /// (`errors.Is(err, ErrNoDirectedPath)` is a match on this variant).
     NoDirectedPath(String),
+    /// No route, direction ignored.
+    NoPath(String),
     /// Any other Go error text: `parsing <path>: <json err>`, `open <path>: <errno>`, the
     /// security size cap, `no node matching "x"`, a regexp compile error, the merge caps.
     Other(String),
@@ -41,7 +43,7 @@ impl fmt::Display for Error {
             Error::SameNode(e) => e.fmt(f),
             Error::MaxHops(e) => e.fmt(f),
             Error::Ambiguous(e) => e.fmt(f),
-            Error::NoDirectedPath(s) | Error::Other(s) => f.write_str(s),
+            Error::NoDirectedPath(s) | Error::NoPath(s) | Error::Other(s) => f.write_str(s),
         }
     }
 }
@@ -1213,7 +1215,7 @@ fn collect_routes<'a>(
 fn no_path_err(a: &Node, b: &Node, undirected: bool) -> Error {
     let (qa, qb) = (quote(a.label.as_bytes()), quote(b.label.as_bytes()));
     if undirected {
-        return Error::Other(format!("no path between {qa} and {qb}"));
+        return Error::NoPath(format!("no path between {qa} and {qb}"));
     }
     Error::NoDirectedPath(format!("{ERR_NO_DIRECTED_PATH} between {qa} and {qb}"))
 }

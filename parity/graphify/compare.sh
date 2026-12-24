@@ -20,6 +20,16 @@ echo "files: go $(find "$go" -type f | wc -l), rs $(find "$rs" -type f | wc -l)"
 #   .stderr  build or update stderr with the D-119 corpus-summary lines Go does not print
 same() {
   cmp -s "$1" "$2" && return 0
+  # D-384: path with no route exits 0 with the answer on stdout, where Go exits 1 on stderr
+  noroute='^No (directed )?path found between '
+  case ${2##*/} in
+  *.exit)
+    [ "$(cat "$1") $(cat "$2")" = "1 0" ] && grep -Eq "$noroute" "${2%.exit}.stdout" && return 0 ;;
+  *.stdout)
+    [ ! -s "$1" ] && grep -Eq "$noroute" "$2" && return 0 ;;
+  *.stderr)
+    [ ! -s "$2" ] && grep -Eq "$noroute" "${2%.stderr}.stdout" && return 0 ;;
+  esac
   case ${2##*/} in
   *.exit)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.exit$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)

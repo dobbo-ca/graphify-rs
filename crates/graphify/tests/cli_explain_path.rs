@@ -117,11 +117,13 @@ fn test_cmd_path_undirected() {
         r#"{"nodes":[{"id":"beta","label":"beta"},{"id":"gamma","label":"gamma"}],"links":[{"source":"beta","target":"gamma","relation":"calls"}]}"#,
     );
     let r = go(dir.path(), &["path", "gamma", "beta"]);
-    assert!(
-        r.code != Some(0) && r.stderr.contains("--undirected"),
-        "path gamma beta: stderr {:?}, want no-directed-path error hinting --undirected",
-        r.stderr
+    // D-384: no route is an answer, as upstream
+    ok(&r, "path gamma beta");
+    assert_eq!(
+        r.stdout,
+        "No directed path found between 'gamma' and 'beta'. Re-run with --undirected to search ignoring edge direction.\n"
     );
+    assert_eq!(r.stderr, "");
     ok(
         &go(dir.path(), &["path", "gamma", "beta", "--undirected"]),
         "path gamma beta --undirected",
@@ -361,4 +363,17 @@ fn explain_prints_the_upstream_header_fields() {
         "{}",
         r.stdout
     );
+}
+
+#[test]
+fn path_with_no_route_answers_on_stdout() {
+    let dir = TempDir::new();
+    graph(
+        &dir,
+        "graphify-out/graph.json",
+        r#"{"nodes":[{"id":"a","label":"a()"},{"id":"b","label":"b()"}],"links":[]}"#,
+    );
+    let r = go(dir.path(), &["path", "a", "b", "--undirected"]);
+    ok(&r, "path a b --undirected");
+    assert_eq!(r.stdout, "No path found between 'a' and 'b'.\n");
 }
