@@ -411,3 +411,42 @@ fn a_repeated_import_of_one_target_keeps_the_last_line() {
         "{edges:#?}"
     );
 }
+
+// #486: a reference in any JVM file binds every Groovy import of the name to the one type.
+#[test]
+fn import_binds_a_type_referenced_elsewhere_d195() {
+    let imp = ("a/X.groovy", "import b.Util\nclass X {}\n");
+    let def = ("b/Lib.groovy", "package b\nclass Util {}\n");
+    let user = ("c/Y.java", "class Y extends Util {}\n");
+    let stem = ("z/Util.groovy", "class Zed {}\n");
+    let import_of = |files: &[(&str, &str)]| {
+        let (_, edges) = run(files);
+        edges
+            .into_iter()
+            .filter(|e| e.starts_with("X.groovy -imports->"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        import_of(&[imp, def, user, stem]),
+        ["X.groovy -imports-> Util@L1"]
+    );
+    // No reference: the file of that stem, as before.
+    assert_eq!(
+        import_of(&[imp, def, stem]),
+        ["X.groovy -imports-> Util.groovy@L1"]
+    );
+    // The file's own class of the name: no edge to it.
+    let own = (
+        "a/X.groovy",
+        "import b.X as BaseX\nclass X extends BaseX {}\n",
+    );
+    assert_eq!(
+        import_of(&[own, ("c/Y.java", "class Y extends X {}\n")]),
+        Vec::<String>::new()
+    );
+    // Two types of the name bind nothing: the node the reference made.
+    let other = ("d/Other.groovy", "package d\nclass Util {}\n");
+    let (_, edges) = run(&[imp, def, other, ("c/Z.groovy", "class Z extends Util {}\n")]);
+    assert!(edges.contains("X.groovy -imports-> Util@L1"), "{edges:?}");
+    assert!(edges.contains("Z -inherits-> Util@L1"), "{edges:?}");
+}
