@@ -229,7 +229,7 @@ usage:
   graphify validate            check graph.json for structural problems
   graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries
   graphify extract <file>      print one file's extracted nodes/edges (debug)
-  graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, or Cypher (neo4j, falkordb) [--graph path]
+  graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, or Cypher (neo4j, falkordb) [--graph path] [--push uri --user u --password p, loopback only]
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
