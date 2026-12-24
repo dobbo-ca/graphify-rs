@@ -10,7 +10,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::resolve::contains;
-use crate::model::{Confidence, Edge, Node, Relation, file_of, loc_of, rel};
+use crate::model::{Confidence, Edge, Node, Relation, file_of, is_value, loc_of, rel};
 
 /// Go `resolveCSharpDispatch` (`dispatch.go:27`): links a C# interface's method to the
 /// implementing method when the interface has exactly one implementer owning exactly one
@@ -69,6 +69,10 @@ fn resolve_dispatch(
     // The last node of an id, kept only when it is a C# one: every use below asks for that.
     let mut node: HashMap<&str, &Node> = HashMap::new();
     for n in nodes.iter().flatten() {
+        // D-390: a field named like a method is no candidate.
+        if is_value(&n.attributes) {
+            continue;
+        }
         if in_lang(Some(n)) {
             node.insert(&n.id, n);
         } else if !node.is_empty() {

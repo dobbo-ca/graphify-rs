@@ -9,7 +9,8 @@ mod text;
 pub use code::{Confidence, File, Loc, Relation, conf, file_of, line, loc_of, rel};
 pub use jsonenc::{append_json_float, append_json_string};
 pub use model::{
-    Edge, Extraction, Graph, JS_VALUE, NO_NODE, NODE_KIND, Node, PY_VALUE, context_of,
+    Edge, Extraction, Graph, JS_VALUE, MEMBER_VALUE, NO_NODE, NODE_KIND, Node, PY_VALUE,
+    context_of, is_value,
 };
 pub use text::Text;
 

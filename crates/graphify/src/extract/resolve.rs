@@ -46,7 +46,8 @@ use super::rust::{
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{
-    Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, Text, context_of, file_of, rel,
+    Confidence, Edge, Extraction, Loc, MEMBER_VALUE, Node, PY_VALUE, Relation, Text, context_of,
+    file_of, rel,
 };
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
@@ -2451,11 +2452,13 @@ fn resolve_all(
     (nodes, edges)
 }
 
-/// D-265: takes out a Python variable, field or Enum member whose id a node of another file or a
-/// stub also has (`a.py`'s `b_py` and the file `a/py/b.py`), with its edge: an earlier node never
-/// loses its id to one.
+/// D-265, D-390: takes out a Python variable, field or Enum member, or a Java field, whose id a
+/// node of another file or a stub also has (`a.py`'s `b_py` and the file `a/py/b.py`), with its
+/// edge: an earlier node never loses its id to one.
 fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
-    let is_value = |n: &&Node| n.attributes.contains_key(PY_VALUE);
+    // JS/TS consts (D-340) do not step aside here.
+    let is_value =
+        |n: &&Node| n.attributes.contains_key(PY_VALUE) || n.attributes.contains_key(MEMBER_VALUE);
     let mut file: HashMap<&str, &str> = HashMap::new();
     let mut lost: HashSet<(String, String)> = HashSet::new();
     for n in nodes.iter().flatten().filter(is_value) {

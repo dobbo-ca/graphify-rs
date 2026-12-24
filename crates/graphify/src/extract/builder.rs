@@ -22,7 +22,9 @@ use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
 use crate::idutil::{make_id, salt_id};
-use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line as model_line};
+use crate::model::{
+    Confidence, Edge, File, Loc, MEMBER_VALUE, Relation, file_of, line as model_line, rel,
+};
 
 /// Go `builder` (`extract.go:352`): the fields its own methods read.
 pub(crate) struct Builder {
@@ -57,6 +59,8 @@ pub(crate) struct Builder {
     pub(crate) stub_ids: RefCell<(usize, HashSet<String>)>,
     /// D-168: the nested types and method calls of a C# or Scala file.
     pub(crate) nested: super::nested_calls::Nested,
+    /// D-390: the fields to make nodes of: (owner id, owner name, name, kind, location).
+    fields: Vec<(String, String, String, &'static str, Loc)>,
 }
 
 impl Builder {
@@ -84,6 +88,7 @@ impl Builder {
             raws: RefCell::default(),
             stub_ids: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
+            fields: Vec::new(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
         b
@@ -102,6 +107,79 @@ impl Builder {
             source_location: loc.to_string().into(),
             ..crate::model::Node::default()
         });
+    }
+
+    /// D-390: keeps the field `name` of `owner` for [`Builder::flush_fields`].
+    pub(crate) fn field(
+        &mut self,
+        owner_id: &str,
+        owner: &str,
+        name: &str,
+        kind: &'static str,
+        loc: Loc,
+    ) {
+        if !name.is_empty() {
+            let f = (owner_id.into(), owner.into(), name.into(), kind, loc);
+            self.fields.push(f);
+        }
+    }
+
+    /// D-390: a node `Owner.name` and a `defines` edge from its owner for each kept field. Last of
+    /// all, so each steps aside for every other node of the file. No `Def`: nothing binds to one.
+    pub(crate) fn flush_fields(&mut self) {
+        // The ids of the stubs the resolver may make for a referenced type (as `member_id`).
+        let stubs: HashSet<String> = (self.res.type_refs.iter())
+            .map(|t| match t.qual.as_str() {
+                "" => make_id(&[&t.file, &t.name]),
+                q => make_id(&[&t.file, &format!("{q}.{}", t.name)]),
+            })
+            .collect();
+        let mut done = HashSet::new();
+        for (owner_id, owner, name, kind, loc) in std::mem::take(&mut self.fields) {
+            if !done.insert((owner_id.clone(), name.clone())) {
+                continue;
+            }
+            let plain = make_id(&[&owner_id, &name]);
+            let label = format!("{owner}.{name}");
+            let id = self.value_node(plain, &label, MEMBER_VALUE, kind, loc, &stubs);
+            self.res.rust_only.push(id.clone());
+            self.res.edges.push(Edge {
+                source: owner_id,
+                target: id,
+                relation: rel("defines"),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.src,
+                source_location: loc,
+                ..Edge::default()
+            });
+        }
+    }
+
+    /// D-265: the node, marked `key`, under `plain` or, when that is taken, under `plain` with
+    /// `kind` and a number; its id.
+    pub(crate) fn value_node(
+        &mut self,
+        plain: String,
+        label: &str,
+        key: &str,
+        kind: &str,
+        loc: Loc,
+        stubs: &HashSet<String>,
+    ) -> String {
+        let mut id = plain.clone();
+        let mut n = 1;
+        while self.seen.contains(&id) || stubs.contains(&id) {
+            id = match n {
+                1 => make_id(&[&plain, kind]),
+                _ => make_id(&[&plain, kind, &n.to_string()]),
+            };
+            n += 1;
+        }
+        self.add_node(&id, label, loc);
+        if let Some(node) = self.res.nodes.last_mut() {
+            node.attributes.insert(key.to_string(), kind.to_string());
+        }
+        id
     }
 
     /// The id of a member node (a field, const, var or interface method): `id`, or `id` with

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::analyze::{is_concept_node, is_file_node};
 use crate::cluster::{cohesion, node_community};
-use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Relation, Text};
+use crate::model::{Confidence, Graph, Relation, Text, is_value};
 
 /// Upstream samples the betweenness sources above this many nodes, and takes this many.
 const SAMPLE_ABOVE: usize = 1000;
@@ -232,9 +232,8 @@ pub fn isolated_nodes(g: &Graph) -> Vec<&Text> {
                 && !is_concept_node(g, id)
                 && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
                 && n.file_type != "rationale"
-                // D-265, D-340: always a leaf, so no sign of a missing edge.
-                && !n.attributes.contains_key(PY_VALUE)
-                && !n.attributes.contains_key(JS_VALUE)
+                // D-265, D-340, D-390: always a leaf, so no sign of a missing edge.
+                && !is_value(&n.attributes)
         })
         .collect()
 }

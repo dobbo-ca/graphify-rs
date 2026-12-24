@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{edge, node, node_ft};
 use crate::analyze::suggest_questions;
-use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Text, rel};
+use crate::model::{Confidence, Graph, JS_VALUE, MEMBER_VALUE, PY_VALUE, Text, rel};
 
 #[test]
 fn test_suggest_questions_single_category_uses_available_slots() {
@@ -49,12 +49,16 @@ fn test_suggest_questions_excludes_rationale_nodes_from_isolated_count() {
     assert!(!isolated.question.contains("Explains service"));
 }
 
-// D-265, D-340: value nodes are leaves by design.
+// D-265, D-340, D-390: value nodes are leaves by design.
 #[test]
 fn test_suggest_questions_excludes_value_nodes_from_isolated_count() {
     let mut g = Graph::new();
     g.add_node(node("config", "Config", "conf.py"));
-    for (id, attr) in [("host", PY_VALUE), ("port", JS_VALUE)] {
+    for (id, attr) in [
+        ("host", PY_VALUE),
+        ("port", JS_VALUE),
+        ("size", MEMBER_VALUE),
+    ] {
         let mut n = node(id, id, "conf.py");
         n.attributes.insert(attr.to_string(), "field".to_string());
         g.add_node(n);
