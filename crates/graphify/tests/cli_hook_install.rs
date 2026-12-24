@@ -1,0 +1,109 @@
+//! Where `hook install` writes `.gitattributes` (#605, #668, D-442, D-443).
+
+mod common;
+
+use common::{TempDir, git, run_in};
+
+#[test]
+fn a_bare_install_from_a_subdirectory_wires_the_top_of_the_work_tree() {
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    // keep the hooks of the machine out of it
+    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+    d.write("src/a.go", "package a\n");
+    let src = d.join("src");
+    // a line an older install left in the subdirectory
+    d.write(
+        "src/.gitattributes",
+        "graphify-out/graph.json merge=graphify\n",
+    );
+    let r = run_in(&src, &["hook", "install"], &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(common::read(&d.join(".gitattributes")).contains("merge=graphify"));
+    let status = run_in(&src, &["hook", "status"], &[]);
+    assert!(
+        status.stdout.contains("merge-driver: registered"),
+        "{}",
+        status.stdout
+    );
+    let r = run_in(&src, &["hook", "uninstall"], &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!d.join(".gitattributes").exists());
+    assert!(!src.join(".gitattributes").exists());
+}
+
+/// A `core.worktree` that names another repository, or one that holds this one, gets no merge
+/// line, config or hook, also with a `core.hooksPath` inside it; and uninstall leaves its line.
+#[test]
+fn a_core_worktree_elsewhere_is_not_written() {
+    let line = "graphify-out/graph.json merge=graphify\n";
+    for ancestor in [false, true] {
+        let other = TempDir::new();
+        git(other.path(), &["init", "-q"]);
+        let apart = TempDir::new();
+        let d = if ancestor {
+            other.join("vendor/h")
+        } else {
+            apart.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q"]);
+        let top = std::fs::canonicalize(other.path()).unwrap();
+        let hooks = top.join(".git/hooks");
+        git(&d, &["config", "core.worktree", top.to_str().unwrap()]);
+        git(&d, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        other.write(".gitattributes", line);
+        let config = common::read(&other.join(".git/config"));
+        for verb in ["install", "uninstall"] {
+            let r = run_in(&d, &["hook", verb], &[]);
+            assert_eq!(r.code, Some(0), "{verb}: {}", r.stderr);
+            assert_eq!(common::read(&other.join(".gitattributes")), line, "{verb}");
+            assert_eq!(common::read(&other.join(".git/config")), config, "{verb}");
+            assert!(!hooks.join("post-commit").exists(), "{verb}");
+        }
+    }
+}
+
+/// #668: a committed `.gitattributes` link is not written through.
+#[cfg(unix)]
+#[test]
+fn a_linked_gitattributes_is_left_alone() {
+    let d = TempDir::new();
+    let outside = TempDir::new();
+    let line = "graphify-out/graph.json merge=graphify\n";
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+    std::os::unix::fs::symlink(outside.join("victim"), d.join(".gitattributes")).unwrap();
+    for (before, verb) in [("keep\n", "install"), (line, "uninstall")] {
+        outside.write("victim", before);
+        let r = run_in(d.path(), &["hook", verb], &[]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert!(r.stderr.contains("symbolic link"), "{verb}: {}", r.stderr);
+        assert_eq!(common::read(&outside.join("victim")), before, "{verb}");
+    }
+}
+
+/// A work tree the user names with `GIT_DIR` and `GIT_WORK_TREE` has no `.git`, and is still
+/// the top from a subdirectory.
+#[test]
+fn an_exported_work_tree_is_the_top() {
+    let home = TempDir::new();
+    let dot = TempDir::new();
+    let git_dir = dot.join("dotfiles");
+    git(dot.path(), &["init", "-q", "--bare", "dotfiles"]);
+    let hooks = home.join(".githooks");
+    git(&git_dir, &["config", "core.bare", "false"]);
+    git(
+        &git_dir,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    home.write("sub/a.go", "package a\n");
+    let env = [
+        ("GIT_DIR", git_dir.to_str().unwrap()),
+        ("GIT_WORK_TREE", home.path().to_str().unwrap()),
+    ];
+    let r = run_in(&home.join("sub"), &["hook", "install"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(hooks.join("post-commit").exists(), "{}", r.stdout);
+    assert!(common::read(&home.join(".gitattributes")).contains("merge=graphify"));
+}

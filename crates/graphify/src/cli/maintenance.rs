@@ -412,6 +412,29 @@ fn git_path(root: &str, arg: &[&str]) -> Result<String, Error> {
     abs(Path::new(&p)).map(|a| s(&a)).map_err(msg)
 }
 
+/// The top of the work tree, if it belongs to this repository. D-442: its `core.worktree` can
+/// name any directory (another repository, or one that holds this one), so the `.git` found
+/// there must lead back to the same git directory.
+fn own_top(root: &str) -> Option<String> {
+    let top = git_path(root, &["--show-toplevel"]).ok()?;
+    // The user's own `GIT_WORK_TREE` overrides `core.worktree`: that top is their choice, and
+    // it needs no `.git` (a dotfiles repository).
+    if std::env::var_os("GIT_WORK_TREE").is_some() {
+        return Some(top);
+    }
+    let ours = git_path(root, &["--absolute-git-dir"]).ok()?;
+    let mut ask = git(&top);
+    // an exported `GIT_DIR` would answer for any directory
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        ask.env_remove(k);
+    }
+    let out = run(ask.args(["rev-parse", "--absolute-git-dir"]))
+        .ok()
+        .filter(|o| o.status.success())?;
+    let theirs = go_lossy(&out.stdout);
+    (real_path(trim_space(&theirs)) == real_path(&ours)).then_some(top)
+}
+
 /// Go `realPath`: `p` with the symlinks of its longest existing prefix resolved.
 fn real_path(p: &str) -> String {
     let mut p = p.to_string();
@@ -437,7 +460,7 @@ fn resolve_hooks_dir(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
     let mut dir = join(&[&common, "hooks"]);
     let abs_root = abs(Path::new(&root)).map_or_else(|_| String::new(), |a| s(&a));
     // The work tree, not a subdirectory the caller named: husky's directory is outside that.
-    let top = git_path(&root, &["--show-toplevel"]).unwrap_or(abs_root);
+    let top = own_top(&root).unwrap_or(abs_root);
     let inside = rel(&real_path(&top), &real_path(&effective))
         .is_ok_and(|r| r != ".." && !r.starts_with("../"));
     if inside || real_path(&effective) == real_path(&dir) {
@@ -527,7 +550,6 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     let (hooks_dir, _) = resolve_hooks_dir(root)?;
     mkdir_all(&hooks_dir)?;
     let self_ = self_exe()?;
-    let abs_root = abs(root).map_err(msg)?;
     // `.` is the default, so it names the whole work tree wherever the command runs.
     let sub = if root == Path::new(".") {
         String::new()
@@ -604,7 +626,7 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     }
 
     // The union merge driver only takes effect once registered (#1902).
-    match register_merge_driver(&s(&abs_root), &self_) {
+    match register_merge_driver(&s(root), &attr_dir(root)?, &self_) {
         Err(e) => w!(
             stderr,
             "  warning: could not register graph.json merge driver: {e}\n"
@@ -613,22 +635,55 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     }
 }
 
+/// Go's `%q` form, `"<self>" merge-driver %O %A %B`. D-441: git runs it with `sh`, which
+/// expands `$` and backticks inside double quotes, and git itself expands `%`; such a path is
+/// single-quoted, with `%` doubled.
+fn driver_command(self_: &str) -> String {
+    let go = quote(self_.as_bytes()).to_string();
+    let plain = go == format!("\"{self_}\"") && !self_.contains(['$', '`', '%']);
+    let word = if plain {
+        go
+    } else {
+        sh_quote(self_).replace('%', "%%")
+    };
+    format!("{word} merge-driver %O %A %B")
+}
+
+/// D-442: the directory whose `.gitattributes` gets the merge line. `.`, the default, is the
+/// top of the work tree wherever the command runs, as for the hooks (D-322); another argument
+/// names the directory whose graph it covers.
+fn attr_dir(root: &Path) -> Result<String, Error> {
+    if root == Path::new(".")
+        && let Some(top) = own_top(&s(root))
+    {
+        return Ok(top);
+    }
+    abs(root).map(|p| s(&p)).map_err(msg)
+}
+
 /// Go `registerMergeDriver`.
-fn register_merge_driver(root: &str, self_: &str) -> Result<(), Error> {
+fn register_merge_driver(root: &str, attrs: &str, self_: &str) -> Result<(), Error> {
     git_config(
         root,
         "merge.graphify.name",
         "graphify graph.json union merge",
     )?;
-    let driver = format!("{} merge-driver %O %A %B", quote(self_.as_bytes()));
+    let driver = driver_command(self_);
     git_config(root, "merge.graphify.driver", &driver)?;
-    ensure_merge_attr(root)
+    ensure_merge_attr(attrs)
 }
 
 /// Go `ensureMergeAttr`: appends the merge line to `<root>/.gitattributes` unless present.
 fn ensure_merge_attr(root: &str) -> Result<(), Error> {
     let path = join(&[root, ".gitattributes"]);
     let path = Path::new(&path);
+    // D-443: a committed link must not take the line to a file outside the repository.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(Error::Msg(format!(
+            "{} is a symbolic link; add `{MERGE_ATTR_LINE}` to it yourself",
+            s(path)
+        )));
+    }
     // Go `os.ReadFile`: a failed open is "open", a failed read (a directory: EISDIR) is "read".
     let mut data = Vec::new();
     match fs::File::open(path) {
@@ -694,14 +749,25 @@ fn hook_uninstall(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), E
             w!(stdout, "removed graphify from {h}\n")?;
         }
     }
-    unregister_merge_driver(&s(root), stderr)
+    let top = attr_dir(root)?;
+    // An older install wrote the line where it ran, so that file is cleaned too.
+    let here = abs(root).map(|p| s(&p)).map_err(msg)?;
+    if here != top {
+        remove_merge_attr(&here, stderr)?;
+    }
+    unregister_merge_driver(&s(root), &top, stderr)
 }
 
 /// Go `unregisterMergeDriver`: missing keys or lines are not an error.
-fn unregister_merge_driver(root: &str, stderr: Out<'_>) -> Result<(), Error> {
+fn unregister_merge_driver(root: &str, attrs: &str, stderr: Out<'_>) -> Result<(), Error> {
     for key in ["merge.graphify.name", "merge.graphify.driver"] {
         let _ = run(git(root).args(["config", "--unset", key]));
     }
+    remove_merge_attr(attrs, stderr)
+}
+
+/// Removes the merge line from `<root>/.gitattributes`.
+fn remove_merge_attr(root: &str, stderr: Out<'_>) -> Result<(), Error> {
     let path = join(&[root, ".gitattributes"]);
     let path = Path::new(&path);
     let Ok(data) = fs::read(path) else {
@@ -717,6 +783,13 @@ fn unregister_merge_driver(root: &str, stderr: Out<'_>) -> Result<(), Error> {
         kept.push(line);
     }
     if !removed {
+        return Ok(());
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        w!(
+            stderr,
+            "  warning: .gitattributes is a symbolic link — skipping\n"
+        )?;
         return Ok(());
     }
     let joined = kept.join(&b"\n"[..]);
@@ -770,10 +843,11 @@ fn hook_status(root: &Path, stdout: Out<'_>) -> Result<(), Error> {
 
 /// Go `mergeDriverStatus`: `registered`, `partial` or `not registered`.
 fn merge_driver_status(root: &Path) -> String {
+    let attrs = attr_dir(root).unwrap_or_else(|_| s(root));
     let root = s(root);
     let driver = run(git(&root).args(["config", "--get", "merge.graphify.driver"]))
         .is_ok_and(|o| o.status.success());
-    let attr = fs::read(join(&[&root, ".gitattributes"]))
+    let attr = fs::read(join(&[&attrs, ".gitattributes"]))
         .is_ok_and(|d| d.split(|&b| b == b'\n').any(is_attr_line));
     match (driver, attr) {
         (true, true) => "registered",

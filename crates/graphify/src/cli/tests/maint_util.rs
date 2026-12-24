@@ -1,8 +1,9 @@
 //! Shared helpers of the cli-maint tests (`maintenance.rs`, `install.rs`, `save_result.rs`).
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::cli::Error;
 
@@ -58,14 +59,26 @@ pub(crate) fn hook_installed(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("post-commit")).is_ok_and(|s| s.contains(super::HOOK_MARKER))
 }
 
-/// Go `os.WriteFile(path, data, 0o755)`.
+/// Go `os.WriteFile(path, data, 0o755)`, safe for a script that another process runs: `sh`
+/// writes a new file and renames it over `path`. This process never holds it open for writing, so
+/// a `fork` of a parallel test cannot keep it "Text file busy".
 pub(crate) fn write_exec(path: &Path, data: &[u8]) {
-    std::fs::write(path, data).expect("write file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
+    let mut sh = Command::new("sh")
+        .args([
+            "-c",
+            "cat >\"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run sh");
+    sh.stdin
+        .take()
+        .expect("stdin")
+        .write_all(data)
+        .expect("write file");
+    assert!(sh.wait().expect("sh").success(), "write {}", path.display());
 }
 
 /// The directory's entry names, sorted (Go `os.ReadDir`).
