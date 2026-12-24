@@ -116,6 +116,7 @@ pub struct TypeRef {
     pub loc: Loc,
     pub stub: bool,
     pub deco: bool,
+    /// C# (D-393): the qualifier as written, then `` `n`` for n type arguments.
     pub qual: Text,
     pub arg: bool,
     /// A C# stub shared by every file under the bare name's id.

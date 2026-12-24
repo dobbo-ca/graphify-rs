@@ -1101,7 +1101,7 @@ fn resolve_all(
     // `.` is one (a struct field too), by its label without punctuation.
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
-    let cs_decls: OnceLock<HashMap<&str, Option<CsKind>>> = OnceLock::new();
+    let cs_decls: OnceLock<CsDecls> = OnceLock::new();
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1567,8 +1567,8 @@ fn resolve_all(
                 }
                 // D-393: several declarations of one C# type.
                 if tgt.is_empty() && all.len() > 1 && t.file.ends_with(".cs") {
-                    let decls = cs_decls.get_or_init(|| cs_kinds(results));
-                    tgt = cs_first_decl(&all, &r.cs_types, &t.from_id, decls, &id_file);
+                    let decls = cs_decls.get_or_init(|| cs_decls_of(results));
+                    tgt = cs_first_decl(&all, t, r, decls, &id_file);
                 }
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
@@ -7862,53 +7862,99 @@ fn nearby(
 /// A C# type's namespace and arity field ("" when not generic).
 type CsKind<'a> = (&'a str, &'a str);
 
-/// The [`CsKind`] of each top-level C# type id; `None` when its declarations differ.
-fn cs_kinds<'a>(results: &'a [Cow<'_, Result>]) -> HashMap<&'a str, Option<CsKind<'a>>> {
-    let mut m = HashMap::new();
+/// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ; and the
+/// names of the nested types.
+type CsDecls<'a> = (HashMap<&'a str, Option<CsKind<'a>>>, HashSet<&'a str>);
+
+fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
+    let mut kinds = HashMap::new();
     for e in results.iter().flat_map(|r| &r.cs_types) {
         let mut f = e.split(' ');
         let (Some(id), Some(ns)) = (f.next(), f.next()) else {
             continue;
         };
         let kind = (ns, f.find(|f| f.starts_with('`')).unwrap_or(""));
-        let at = m.entry(id).or_insert(Some(kind));
+        let at = kinds.entry(id).or_insert(Some(kind));
         if *at != Some(kind) {
             *at = None;
         }
     }
-    m
+    let nested = (results.iter().flat_map(|r| &r.cs_nested))
+        .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(1))
+        .collect();
+    (kinds, nested)
 }
 
-/// D-393: the candidates all of one namespace and arity, visible from the referrer: the first by
-/// file, as upstream `_build_csharp_type_def_index`. Else "". `cs_types` are the referrer's file's.
+/// D-393: the declaration the reference `t` of the file `r` names, when the candidates are all of
+/// one namespace, which it sees or writes, and of its arity: the one with the most directories in
+/// common with `t`, then the first by file, as upstream `_build_csharp_type_def_index`. Else "".
 fn cs_first_decl(
     ids: &[String],
-    cs_types: &[String],
-    from: &str,
-    decls: &HashMap<&str, Option<CsKind<'_>>>,
+    t: &TypeRef,
+    r: &Result,
+    (kinds, nested): &CsDecls<'_>,
     id_file: &HashMap<String, String>,
 ) -> String {
-    let kind = |id: &String| decls.get(id.as_str()).copied().flatten();
-    let Some(one) = kind(&ids[0]) else {
+    let kind = |id: &String| kinds.get(id.as_str()).copied().flatten();
+    let (qual, args) = t.qual.split_at(t.qual.rfind('`').unwrap_or(t.qual.len()));
+    let Some((ns, arity)) = kind(&ids[0]) else {
         return String::new();
     };
-    if ids.iter().any(|id| kind(id) != Some(one)) {
+    // ponytail: a nested type of the name anywhere may be the one meant (of an enclosing type or
+    // of a base); walk those types if the lost edges matter.
+    if arity != args
+        || nested.contains(t.name.as_str())
+        || ids.iter().any(|id| kind(id) != Some((ns, arity)))
+    {
         return String::new();
     }
-    let ns = one.0;
-    // The referring type's own entry; a member referrer has none, so every type of its file.
-    let own = |e: &&String| e.split(' ').next() == Some(from);
-    let typed = cs_types.iter().any(|e| own(&e));
-    let visible = ns.is_empty()
-        || cs_types.iter().filter(|e| !typed || own(e)).any(|e| {
-            let mut f = e.split(' ').skip(1);
-            let at = f.next().unwrap_or("");
-            at.strip_prefix(ns)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                || f.any(|f| f.strip_prefix('+') == Some(ns))
+    // The entries of the top-level type that is or holds the referrer.
+    let mut at = t.from_id.as_str();
+    let own = loop {
+        let own: Vec<&String> = (r.cs_types.iter())
+            .filter(|e| e.split(' ').next() == Some(at))
+            .collect();
+        if !own.is_empty() {
+            break own;
+        }
+        let up = r.edges.iter().find(|e| {
+            e.target == at && matches!(e.relation.as_str(), "method" | "defines" | "contains")
         });
-    let first = ids.iter().min_by_key(|id| text(id_file, id));
-    first.filter(|_| visible).cloned().unwrap_or_default()
+        let Some(up) = up else {
+            return String::new();
+        };
+        at = &up.source;
+    };
+    let qual = qual.strip_prefix("global::").unwrap_or(qual);
+    // A `using` alias of the first name written decides alone.
+    let head = qual.split('.').next().filter(|h| !h.is_empty());
+    let alias = format!("&{}=", head.unwrap_or(&t.name));
+    let sees = |e: &&String| {
+        let mut f = e.split(' ').skip(1);
+        let inner = f.next().unwrap_or("").strip_prefix(ns);
+        let codes: Vec<&str> = f.collect();
+        let open = if qual.is_empty() {
+            ns.is_empty()
+                || inner.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                || codes.iter().any(|c| c.strip_prefix('+') == Some(ns))
+        } else {
+            qual == ns
+        };
+        open && !codes.iter().any(|c| c.starts_with(&alias))
+    };
+    if !own.iter().all(sees) {
+        return String::new();
+    }
+    let dir = path::dir(&t.file);
+    let shared = |id: &String| {
+        let d = path::dir(text(id_file, id));
+        let same = dir.split('/').zip(d.split('/')).take_while(|(a, b)| a == b);
+        same.count()
+    };
+    (ids.iter())
+        .min_by_key(|id| (std::cmp::Reverse(shared(id)), text(id_file, id)))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Go `importedSet`: the set of corpus files a file imports, from the target lists of its
