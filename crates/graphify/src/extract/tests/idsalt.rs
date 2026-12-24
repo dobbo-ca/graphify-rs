@@ -416,3 +416,65 @@ fn test_markdown_index_contains_lands_on_salted_page() {
     assert!(!e.contains(&r("Install")), "{e:?}");
     assert!(!e.contains(&r("b.md")), "{e:?}");
 }
+
+// #535: `grpc/grpc.h` and `grpc++/grpc++.h` fold to one file id; each takes its own, and each
+// include edge ends on the header it names.
+#[test]
+fn test_c_headers_of_one_file_id_stay_two_nodes() {
+    let ext = run(&[
+        ("include/grpc/grpc.h", "void c_api(void);\n"),
+        ("include/grpc++/grpc++.h", "class Channel {};\n"),
+        ("src/use.c", "#include <grpc/grpc.h>\n"),
+        ("src/usecc.cc", "#include <grpc++/grpc++.h>\n"),
+    ]);
+    assert_unique_ids(&ext);
+    let imported: BTreeSet<(&str, &str)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "imports")
+        .map(|e| {
+            let label = |id: &str| {
+                let n = ext.nodes.iter().find(|n| n.id == id).expect("a node");
+                n.label.as_str()
+            };
+            (label(&e.source), label(&e.target))
+        })
+        .collect();
+    assert_eq!(
+        imported,
+        [("use.c", "grpc.h"), ("usecc.cc", "grpc++.h")].into()
+    );
+}
+
+// #535: in a file with a salted id a free function stays free, and a markdown link finds it.
+#[test]
+fn test_salted_c_files_keep_calls_and_links() {
+    let ext = run(&[
+        ("src/foo-bar.c", "int helper(void) { return 1; }\n"),
+        ("src/foo_bar.c", "int other(void) { return 2; }\n"),
+        (
+            "src/main.c",
+            "int helper(void);\nint run(void) { return helper(); }\n",
+        ),
+        ("README.md", "# T\n[src](src/foo-bar.c)\n"),
+    ]);
+    let label = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map_or("dangling", |n| n.label.as_str()).to_string()
+    };
+    let edges: BTreeSet<(String, &str, String)> = ext
+        .edges
+        .iter()
+        .filter(|e| matches!(e.relation.as_str(), "calls" | "references"))
+        .map(|e| (label(&e.source), e.relation.as_str(), label(&e.target)))
+        .collect();
+    let edge = |s: &str, r, t: &str| (s.to_string(), r, t.to_string());
+    assert!(
+        edges.contains(&edge("run()", "calls", "helper()")),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&edge("README.md", "references", "foo-bar.c")),
+        "{edges:?}"
+    );
+}

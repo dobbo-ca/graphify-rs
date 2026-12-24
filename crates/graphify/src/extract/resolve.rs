@@ -2104,6 +2104,13 @@ fn import_edges<'r>(
         file_type: "concept".to_string(),
         ..Node::default()
     };
+    // #535: the C-family files `idsalt` gave another id than their path's.
+    let salted: HashMap<&str, &str> = results
+        .iter()
+        .filter(|r| langfamily::of(&r.file) == "native")
+        .filter_map(|r| r.nodes.first().map(|n| (r.file.as_str(), n.id.as_str())))
+        .filter(|(f, id)| *id != make_id(&[f]))
+        .collect();
     for (r, tg) in results.iter().zip(targets) {
         // a file-level import hides dynamic_import
         let mut file_has: Option<HashSet<String>> = None;
@@ -2232,7 +2239,9 @@ fn import_edges<'r>(
                 let (tid, tnum) = match tgt_ids.get(target.as_str()) {
                     Some(v) => v.clone(),
                     None => {
-                        let id = make_id(&[target]);
+                        let id = salted
+                            .get(target.as_str())
+                            .map_or_else(|| make_id(&[target]), |id| (*id).to_string());
                         let next = tgt_num.len() as u32;
                         let num = *tgt_num.entry(id.clone()).or_insert(next);
                         tgt_ids.insert(target, (id.clone(), num));
@@ -4981,7 +4990,8 @@ fn resolve_markdown(
     let page_ids: HashMap<&str, &str> = results
         .iter()
         .filter_map(|r| r.nodes.first())
-        .filter(|n| is_markdown(&n.source_file))
+        // #535: a C-family file of a folded path has a salted id too.
+        .filter(|n| is_markdown(&n.source_file) || langfamily::of(&n.source_file) == "native")
         .map(|n| (n.source_file.as_str(), n.id.as_str()))
         .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
@@ -5348,7 +5358,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
                 if found.len() == 1 {
                     owner.insert(d.id.clone(), found.swap_remove(0));
                 }
-            } else if text(&owner, &d.id) == make_id(&[&d.file]) {
+            } else if is_plain_or_salted(text(&owner, &d.id), &make_id(&[&d.file])) {
                 owner.remove(&d.id);
             }
         }
