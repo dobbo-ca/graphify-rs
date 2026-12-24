@@ -2395,9 +2395,15 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (mut root, mut graph) = (".", None);
     let (mut push, mut user, mut password) = (None, None, None);
     let (mut labels, mut vault) = (None, None);
+    let (mut limit, mut no_viz) = (export::MAX_NODES_FOR_VIZ, false);
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
-        if a == "--dir" {
+        if a == "--node-limit" {
+            let v = rest.next().and_then(|v| v.parse().ok());
+            limit = v.ok_or_else(|| Error::Msg("--node-limit must be an integer".to_string()))?;
+        } else if a == "--no-viz" {
+            no_viz = true;
+        } else if a == "--dir" {
             vault = rest.next().cloned();
         } else if a == "--labels" {
             labels = rest.next().cloned();
@@ -2437,7 +2443,15 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             // D-310: only for the directory named, as `out_dir_for` never walks upward.
             if matches!(
                 format,
-                "graphml" | "dot" | "csv" | "okf" | "neo4j" | "falkordb" | "wiki" | "obsidian"
+                "graphml"
+                    | "dot"
+                    | "csv"
+                    | "okf"
+                    | "neo4j"
+                    | "falkordb"
+                    | "wiki"
+                    | "obsidian"
+                    | "html"
             ) && fs::metadata(&json_path).is_err()
                 && let Some(d) = worktree_to_build(root)
             {
@@ -2541,13 +2555,36 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 done.notes
             )
         }
+        "html" => {
+            let out = join(&[&out_dir, "graph.html"]);
+            if no_viz {
+                match fs::remove_file(&out) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(msg(e)),
+                    _ => return w!(stdout, "--no-viz: skipped graph.html\n"),
+                }
+            }
+            match export::html_from_json(jp, labels, Path::new(&out), limit).map_err(msg)? {
+                export::Html::Full => w!(
+                    stdout,
+                    "graph.html written - open in any browser, no server needed\n"
+                ),
+                export::Html::Aggregated { nodes, edges } => w!(
+                    stdout,
+                    "graph.html written (aggregated: {nodes} community nodes, {edges} cross-community edges)\nTip: run `graphify export obsidian` for full node-level detail.\n"
+                ),
+                export::Html::Skipped => w!(
+                    stdout,
+                    "Single community - aggregated view not useful. Skipping graph.html.\n"
+                ),
+            }
+        }
         "okf" => {
             let bundle = join(&[&out_dir, "okf"]);
             export::okf_from_json(jp, Path::new(&bundle)).map_err(msg)?;
             w!(stdout, "wrote OKF bundle to {bundle}\n")
         }
         _ => Err(Error::Msg(format!(
-            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian)",
+            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian, html)",
             quote(format.as_bytes())
         ))),
     }

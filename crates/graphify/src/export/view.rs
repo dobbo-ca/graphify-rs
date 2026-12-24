@@ -1,4 +1,4 @@
-//! A graph.json as upstream's `export wiki|obsidian` sees it: the `nx.Graph` (or `DiGraph`)
+//! A graph.json as upstream's `export wiki|obsidian|html` sees it: the `nx.Graph` (or `DiGraph`)
 //! with its communities and their names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,6 +24,8 @@ pub(super) struct View {
     pub(super) communities: BTreeMap<i64, Vec<usize>>,
     /// The names from the labels file, else from the nodes' `community_name`.
     pub(super) labels: BTreeMap<i64, String>,
+    /// The `hyperedges` of the graph, at the top or under `graph`.
+    pub(super) hyperedges: Vec<Value>,
 }
 
 impl View {
@@ -41,6 +43,13 @@ impl View {
             ins: Vec::new(),
             communities: BTreeMap::new(),
             labels: BTreeMap::new(),
+            hyperedges: match top.get("hyperedges").or_else(|| match top.get("graph") {
+                Some(Value::Object(g)) => g.get("hyperedges"),
+                _ => None,
+            }) {
+                Some(Value::Array(a)) => a.clone(),
+                _ => Vec::new(),
+            },
         };
         let mut index = HashMap::new();
         for n in rows {
