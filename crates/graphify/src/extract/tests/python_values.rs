@@ -123,3 +123,36 @@ fn a_value_never_takes_an_id_of_another_file() {
         .collect();
     assert_eq!(into, ["a/py.py"]);
 }
+
+/// #667: the value `Handle` of another file is no type, so the reference keeps its stub.
+#[test]
+fn a_value_hides_no_stub_of_another_file() {
+    for (value, ty) in [
+        ("class Buffer:\n    Handle = 1\n", "Buffer_Handle"),
+        ("Handle = 1\n", "Handle"),
+        (
+            "from enum import Enum\nclass Mode(Enum):\n    FAST = 1\n",
+            "Mode_FAST",
+        ),
+    ] {
+        let user = format!("class Sub({ty}):\n    pass\ndef run(x: {ty}):\n    pass\n");
+        let value_file = extract("gl/native.py", value);
+        let user_file = extract("gl_native.py", &user);
+        for rs in [
+            [value_file.clone(), user_file.clone()],
+            [user_file, value_file],
+        ] {
+            let files: Vec<String> = rs.iter().map(|r| r.file.clone()).collect();
+            let g = resolve(&rs, &files, 1);
+            let stub = (g.nodes.iter())
+                .find(|n| n.label == ty && n.source_file.is_empty())
+                .unwrap_or_else(|| panic!("no stub {ty}"));
+            let mut into: Vec<&str> = (g.edges.iter())
+                .filter(|e| e.target == stub.id)
+                .map(|e| e.relation.as_str())
+                .collect();
+            into.sort_unstable();
+            assert_eq!(into, ["inherits", "references"], "{ty}");
+        }
+    }
+}
