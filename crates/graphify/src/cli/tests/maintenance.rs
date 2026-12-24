@@ -460,3 +460,31 @@ fn hook_roots_at_top_under_exported_git_dir() {
     let got = hook_root(&repo, &hook, &wsub, &repo.join(".git/worktrees/wt"));
     assert_eq!(canon(Path::new(&got)), canon(&wt));
 }
+
+// #642: a read-only hook is rewritten with a warning, and keeps its mode.
+#[test]
+fn a_read_only_hook_is_rewritten_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    init(&root);
+    let hook = hook_file(&root, "post-commit");
+    write_exec(&hook, FOREIGN);
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    for sub in ["install", "uninstall"] {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        must(
+            sub,
+            cmd_hook(&hook_args(sub, root.path()), &mut out, &mut err),
+        );
+        let err = text(err);
+        assert!(err.contains("post-commit is read-only"), "{sub}: {err}");
+        let mode = std::fs::metadata(&hook).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o555);
+    }
+    assert_eq!(read(&hook).as_bytes(), FOREIGN);
+    // the warning stops nothing: the other hooks are installed too
+    install_ok(root.path());
+    for h in MANAGED_GIT_HOOKS {
+        assert!(read(&hook_file(&root, h)).contains(HOOK_MARKER), "{h}");
+    }
+}

@@ -16,6 +16,12 @@ This conflicts with `graphify-go`: both install a `graphify` binary. Or download
 
 `graphify hook install` adds post-commit, post-merge, post-checkout and post-rewrite hooks that update the graph in the background after `graphify build` made one (log: `~/.cache/graphify-rebuild.log`). A hook you already have keeps its commands. `GRAPHIFY_SKIP_HOOK=1` skips one git command; `graphify hook uninstall` removes graphify's part.
 
+## Other revisions
+
+`--ref <rev>` answers a query from the graph of another git revision, without a checkout.
+
+With a git older than 2.45 (Apple git 2.39 too), `--ref` refuses a partial clone, and the ignore rules do not read the git index: a tracked file that `.gitignore` matches is left out of the graph.
+
 ## Claude Code search hook
 
 Run `graphify claude install` inside a project to add the hook to its `.claude/settings.json` and a `## graphify` section to its `CLAUDE.md` (or the `AGENTS.md` Claude Code reads); `graphify claude uninstall` takes both out. Nothing outside the project is edited: a file that a link leads out of the project, or into `$CLAUDE_CONFIG_DIR` or `~/.claude`, is refused and nothing changes.

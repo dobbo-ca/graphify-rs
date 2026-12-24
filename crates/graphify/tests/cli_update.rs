@@ -189,3 +189,66 @@ fn test_update_path_in_another_graphed_tree() {
     ok_in(&a, &["update", "../b/vendor"], &[]);
     assert!(b.join("vendor/graphify-out/graph.json").exists());
 }
+
+// #642: a second writer says that it waits, and it scans only after the lock, so it cannot write
+// an older scan.
+#[cfg(unix)]
+#[test]
+fn update_waits_for_the_lock_before_its_scan() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let root = TempDir::new();
+    let r = root.path();
+    root.write("a.go", "package p\n\nfunc A() {}\n");
+    // old enough for the stat cache to trust it
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("a.go"))
+        .and_then(|f| f.set_modified(old))
+        .expect("set mtime");
+    ok_in(r, &["build", s(r)], &[]);
+    let held = std::fs::File::open(root.join("graphify-out")).expect("open");
+    held.lock().expect("lock");
+    // nothing to write: no wait
+    let mut idle = common::graphify(&["update", s(r)])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("run graphify");
+    let start = std::time::Instant::now();
+    while idle.try_wait().expect("wait").is_none() {
+        if start.elapsed().as_secs() > 60 {
+            let _ = idle.kill();
+            panic!("an update with nothing to do waits for the lock");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(idle.wait().expect("wait").success());
+    root.write("c.go", "package p\n\nfunc Early() {}\n");
+    let mut child = common::graphify(&["update", s(r)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run graphify");
+    let mut err = BufReader::new(child.stderr.take().expect("stderr"));
+    // read on a thread, so a child that blocks without a word fails the test and does not hang it
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = err.read_line(&mut line);
+        let _ = tx.send(line);
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(60));
+    if !line
+        .as_ref()
+        .is_ok_and(|l| l.contains("waiting for another graphify"))
+    {
+        let _ = child.kill();
+        panic!("no wait message: {line:?}");
+    }
+    root.write("b.go", "package p\n\nfunc Late() {}\n");
+    drop(held);
+    assert!(child.wait().expect("wait").success());
+    assert!(read(&root.join("graphify-out/graph.json")).contains("\"Late()\""));
+}

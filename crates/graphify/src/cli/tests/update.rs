@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::core_util::{graph_node_count, write_tree};
-use super::{VERSION, assemble, cache_stamp, cmd_build, cmd_update, write_outputs};
+use super::{VERSION, assemble, cache_stamp, cmd_build, cmd_update, lock_current, write_outputs};
 use crate::cache::{self, Cache, Entry, FILE_NAME, STAT_FILE_NAME, StatIndex};
 use crate::cli::maintenance::cmd_watch;
 use crate::cli::maintenance::maint_util::{args, names, text};
@@ -242,6 +242,7 @@ fn test_refused_shrink_aborts_all_outputs() {
             false,
             "",
             WORKERS,
+            None,
             &mut out,
             &mut err,
         )
@@ -466,4 +467,22 @@ fn test_build_and_watch_reject_unknown_options() {
         }
     }
     assert!(!dir.join("graphify-out").exists(), "nothing was written");
+}
+
+// #642: a lock held on a removed output directory is not reused: the new one is locked.
+#[test]
+fn a_lock_on_a_removed_directory_is_taken_again() {
+    let root = TempDir::new();
+    let out = root.path().join("out");
+    let dir = out.to_str().expect("UTF-8 temp path");
+    std::fs::create_dir(&out).expect("mkdir");
+    let stale = std::fs::File::open(&out).expect("open");
+    stale.lock().expect("lock");
+    std::fs::remove_dir(&out).expect("rmdir");
+    std::fs::create_dir(&out).expect("mkdir");
+    let mut err = Vec::<u8>::new();
+    let held = lock_current(Some(stale), dir, &mut err).expect("lock");
+    assert!(held.is_some());
+    let other = std::fs::File::open(&out).expect("open");
+    assert!(other.try_lock().is_err(), "the new directory is not locked");
 }
