@@ -202,6 +202,18 @@ pub(super) fn worktree_to_build(d: &str) -> Option<String> {
 /// D-310: builds the graph of the worktree directory `root`; its warnings go to `stderr`, its
 /// summary nowhere (stdout is the answer of the command that asked, or the MCP stream).
 pub(super) fn build_worktree(root: &str, stderr: Out<'_>) -> Result<(), Error> {
+    // A read must not write where a link committed on the branch points.
+    let out = join(&[root, "graphify-out"]);
+    let top = linked_top(root).map_or_else(|| root.to_string(), |(t, _)| t);
+    if let Some(link) = fs::canonicalize(&top)
+        .ok()
+        .and_then(|top| link_out_of(Path::new(&out), &top))
+    {
+        return Err(Error::Msg(format!(
+            "not building {out}: {} is a link that leaves the worktree; remove it, or run `graphify build`",
+            path_str(&link)
+        )));
+    }
     // Best effort: a closed stderr must not stop the build the answer needs.
     let _ = w!(
         stderr,
@@ -220,6 +232,22 @@ pub(super) fn build_worktree(root: &str, stderr: Out<'_>) -> Result<(), Error> {
         return Ok(());
     }
     built
+}
+
+/// The first link at or below `p` whose target is not inside `top`, a dangling one included.
+#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
+    let m = fs::symlink_metadata(p).ok()?;
+    if m.is_symlink() {
+        return (!fs::canonicalize(p).is_ok_and(|t| t.starts_with(top))).then(|| p.to_path_buf());
+    }
+    if !m.is_dir() {
+        return None;
+    }
+    fs::read_dir(p)
+        .ok()?
+        .flatten()
+        .find_map(|e| link_out_of(&e.path(), top))
 }
 
 /// The error of a read command with no graph at `graph`.
@@ -796,8 +824,13 @@ pub(crate) fn write_outputs(
     // GRAPHIFY_OUT) refreshes this graph.
     let abs_root = abs(Path::new(root)).map_or_else(|_| root.to_string(), |p| path_str(&p));
     let marker = join(&[&out_dir, ROOT_FILE_NAME]);
-    fs::write(&marker, format!("{abs_root}\n"))
-        .map_err(|e| path_error("open", Path::new(&marker), &e))?;
+    // Atomic: a link committed as the marker is replaced, not written through.
+    fsutil::write_file_atomic(
+        Path::new(&marker),
+        format!("{abs_root}\n").as_bytes(),
+        0o644,
+    )
+    .map_err(|e| path_error("open", Path::new(&marker), &e))?;
     Ok((g, communities))
 }
 
@@ -1149,17 +1182,17 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
             sr = root.to_string();
         }
         // D-310: a linked worktree below the scan root is another checkout, not a part of it.
-        // It takes its own graph above `root`, else the one `build` would make.
+        // It takes its own graph above `root`, else the one `build` would make; with neither, the
+        // scan root holds the worktree (a bare repository's layout) and is updated as before.
         if let Ok(a) = abs(Path::new(root))
             && let a = physical_in_worktree(path_str(&a))
             && let Some((top, _)) = linked_top(&a)
             && rel(&sr, &top).is_ok_and(|r| r != "." && !escapes(&r))
+            && let Some(t) = std::iter::successors(Some(a.clone()), |d| (*d != top).then(|| dir(d)))
+                .find(|d| fs::metadata(join(&[d, "graphify-out", "graph.json"])).is_ok())
+                .or_else(|| worktree_root(&a))
         {
-            let own = std::iter::successors(Some(a.clone()), |d| (*d != top).then(|| dir(d)))
-                .find(|d| fs::metadata(join(&[d, "graphify-out", "graph.json"])).is_ok());
-            return Ok(own
-                .or_else(|| worktree_root(&a).filter(|t| *t != a))
-                .unwrap_or_else(|| root.to_string()));
+            return Ok(if t == a { root.to_string() } else { t });
         }
         if let Ok(a) = abs(Path::new(root))
             && let Ok(r) = rel(&sr, &physical_in_worktree(path_str(&a)))

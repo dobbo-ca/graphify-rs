@@ -214,3 +214,72 @@ fn update_keeps_the_graph_a_worktree_has() {
     );
     assert!(!wt.join("sub/graphify-out").exists());
 }
+
+// A link committed on the branch must not send the automatic build's writes out of the worktree.
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_worktree_stops_the_automatic_build() {
+    use std::os::unix::fs::symlink;
+    let base = TempDir::new();
+    let wt = repo(&base, "wt", true);
+    let victim = base.join("victim");
+    base.write("victim", "keep\n");
+    std::fs::create_dir(base.join("elsewhere")).unwrap();
+    let out = wt.join("graphify-out");
+    for (link, target) in [
+        (out.join(".graphify_root"), victim.clone()),
+        (out.join("cache"), base.join("elsewhere")),
+        (out.join(".graphify_root"), base.join("missing")),
+        (out.clone(), base.join("elsewhere")),
+    ] {
+        let _ = std::fs::remove_dir_all(&out);
+        if link != out {
+            std::fs::create_dir(&out).unwrap();
+        }
+        symlink(&target, &link).unwrap();
+        let r = run_in(&wt, &["query", "Alpha"], &[]);
+        assert_eq!(r.code, Some(1), "{link:?}: {}", r.stdout);
+        assert!(r.stderr.contains("leaves the worktree"), "{}", r.stderr);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep\n");
+        assert!(!base.join("missing").exists() && !built(&wt), "{link:?}");
+        let written = std::fs::metadata(base.join("elsewhere/graph.json"));
+        assert!(written.is_err(), "{link:?}");
+    }
+}
+
+// `build` replaces a linked root marker instead of writing its target.
+#[cfg(unix)]
+#[test]
+fn build_does_not_write_through_a_linked_marker() {
+    let base = TempDir::new();
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    base.write("victim", "keep\n");
+    std::fs::create_dir(base.join("repo/graphify-out")).unwrap();
+    let marker = base.join("repo/graphify-out/.graphify_root");
+    std::os::unix::fs::symlink(base.join("victim"), &marker).unwrap();
+    ok_in(&base.join("repo"), &["build", "."], &[]);
+    assert_eq!(std::fs::read(base.join("victim")).unwrap(), b"keep\n");
+}
+
+// A graph in a directory that holds the worktrees of a bare repository is still the one
+// `update <subdirectory of a worktree>` refreshes from there.
+#[test]
+fn update_from_the_parent_of_a_bare_repository_layout_keeps_its_graph() {
+    let base = TempDir::new();
+    repo(&base, "seed", false);
+    let holder = base.join("holder");
+    std::fs::create_dir(&holder).unwrap();
+    git(
+        &base.join("repo"),
+        &["clone", "--bare", ".", s(&holder.join(".bare"))],
+    );
+    let wt = holder.join("wt");
+    git(
+        &holder.join(".bare"),
+        &["worktree", "add", "--detach", s(&wt)],
+    );
+    base.write("holder/h.go", "package h\n\nfunc Holder() {}\n");
+    ok_in(&holder, &["build", "."], &[]);
+    ok_in(&holder, &["update", "wt/sub"], &[]);
+    assert!(!wt.join("sub/graphify-out").exists() && !built(&wt));
+}
