@@ -349,3 +349,48 @@ fn show_takes_the_end_line_from_a_parse_of_the_file() {
         assert_eq!(r.stdout, want, "{}", r.stderr);
     }
 }
+
+/// A parse error in the body gives no parsed answer (not the signature alone), and a construct
+/// that opens on the symbol's line does not extend the symbol.
+#[test]
+fn show_parse_errors_and_wrappers_do_not_move_the_end() {
+    for (file, src, loc, label, want) in [
+        (
+            "a.c",
+            "int walk(struct list *h,\n         int n)\n{\n    struct node *p;\n    list_for_each_entry(p, h, node) {\n        n++;\n    }\n    return n;\n}\n",
+            "L1",
+            "walk()",
+            "a.c:1-9\n",
+        ),
+        (
+            "a.py",
+            "def walk(\n    a,\n    b,\n):\n    x = foo(1 2)\n    return x\n",
+            "L1",
+            "walk()",
+            "a.py:1-6\n",
+        ),
+        (
+            "a.cpp",
+            "namespace a { class B {\n  int x;\n};\nclass C {\n  int y;\n};\n}\n",
+            "L1",
+            "B",
+            "a.cpp:1-3\n",
+        ),
+    ] {
+        let d = TempDir::new();
+        d.write(file, src);
+        d.write(
+            "graphify-out/graph.json",
+            &format!(
+                r#"{{"directed":true,"multigraph":false,"graph":{{}},"nodes":[{{"id":"q","label":"{label}","file_type":"code","source_file":"{file}","source_location":"{loc}"}}],"links":[]}}"#
+            ),
+        );
+        let r = show(&d, label.trim_end_matches("()"));
+        assert!(
+            r.stdout.starts_with(want),
+            "{file}: {}{}",
+            r.stdout,
+            r.stderr
+        );
+    }
+}

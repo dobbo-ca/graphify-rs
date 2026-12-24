@@ -1022,9 +1022,11 @@ fn is_container(kind: &str, hcl: bool) -> bool {
 }
 
 /// The end line, from a parse of the file, of the definition that starts on line `start`: the
-/// largest node that starts there. `None` when there is no grammar for the file, the parse gives
-/// no error-free node over more than that line, or the parse runs out of budget.
-fn parsed_end(file: &str, lines: &[String], start: usize) -> Option<usize> {
+/// largest node named `name` that starts there, else the largest node that starts there (a
+/// wrapper such as `namespace a { class B {` has another name). `None` when there is no grammar
+/// for the file, the parse gives nothing over more than that line or runs out of budget, or a
+/// parse error reaches further than the answer (the clean nodes are then only its signature).
+fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<usize> {
     use arborist_grammars as g;
     let src = lines.join("\n");
     let ext = file.rsplit_once('.')?.1.to_lowercase();
@@ -1058,7 +1060,7 @@ fn parsed_end(file: &str, lines: &[String], start: usize) -> Option<usize> {
     let hcl = matches!(ext.as_str(), "tf" | "tfvars" | "hcl");
     let row = u32::try_from(start - 1).ok()?;
     let end = crate::ts::parse(src.as_bytes(), lang, |root| {
-        let mut end = 0;
+        let (mut any, mut named, mut broken) = (0, 0, 0);
         root.preorder(|n| {
             let (s, e) = (n.start_position(), n.end_position());
             // an end in column 0 is the line break of the line above
@@ -1066,18 +1068,23 @@ fn parsed_end(file: &str, lines: &[String], start: usize) -> Option<usize> {
                 e.row.saturating_sub(1)
             } else {
                 e.row
-            };
-            if s.row == row
-                && n != root
-                && n.is_named()
-                && !n.has_error()
-                && !is_container(n.kind(), hcl)
-            {
-                end = end.max(last as usize + 1);
+            } as usize
+                + 1;
+            if s.row == row && n != root && !is_container(n.kind(), hcl) {
+                if n.has_error() || n.parent().is_some_and(|p| p.is_error()) {
+                    broken = broken.max(last);
+                } else if n.is_named() {
+                    any = any.max(last);
+                    let own = n.child_by_field_name("name");
+                    if own.is_some_and(|c| c.utf8_text(src.as_bytes()) == name.as_bytes()) {
+                        named = named.max(last);
+                    }
+                }
             }
             s.row <= row && e.row >= row
         });
-        end
+        let end = if named > 0 { named } else { any };
+        if broken > end { 0 } else { end }
     })?;
     Some(end).filter(|e| *e > start)
 }
@@ -1097,7 +1104,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         .filter(|e| *e >= start);
     let exact = recorded.or_else(|| {
         (n.file_type == "code" && !is_file_node(n) && start <= lines.len())
-            .then(|| parsed_end(&n.source_file, lines, start))
+            .then(|| parsed_end(&n.source_file, lines, start, simple(symbol(&n.label))))
             .flatten()
     });
     let mut end = exact.unwrap_or_else(|| {
