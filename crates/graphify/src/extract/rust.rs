@@ -497,15 +497,21 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 /// The `path = ".."` of any other attribute (`#[utoipa::path(..)]`) mounts nothing.
 fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let text = |i: u32| t.child(i).map(|c| node_text(c, src));
+    // Whether a `#[path]` or `cfg_attr` path sits above the next `mod`.
+    let mut pathed = false;
     for i in 1..t.child_count() {
+        if let Some(a) = text(i).filter(|a| a.starts_with('[')) {
+            pathed |= a.contains("path");
+        }
         if text(i - 1).as_deref() == Some("mod")
             && let Some(name) = t.child(i).filter(|c| c.kind() == "identifier")
         {
             let name = node_text(name, src);
             match text(i + 1).as_deref() {
-                Some(";") => out.push(name.into_owned()),
+                Some(";") if !pathed => out.push(format!("~{name}")),
                 _ => out.push(format!("!{name}")),
             }
+            pathed = false;
         }
         if text(i - 1).as_deref() == Some("cfg_attr")
             && let Some(args) = t.child(i).filter(|c| c.kind() == "token_tree")

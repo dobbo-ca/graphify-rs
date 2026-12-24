@@ -4342,6 +4342,15 @@ fn test_rust_macro_tokens_mount_only_what_they_declare() {
             "{lib}"
         );
     }
+    // A quoted `mod app;` in another file does not make this one a second root.
+    let lib = "pub mod users;\nmod codegen;\npub fn root() {}\n";
+    let quoted = "pub fn g() { quote::quote! { mod users; }; }\n";
+    let ext = run(&[("src/lib.rs", lib), ("src/codegen.rs", quoted), users, app]);
+    assert_eq!(calls_from(&ext, "src/users/app.rs", "a()"), ["root()"]);
+    // `#[path] mod users;` in a macro may mount another file than `users/mod.rs`.
+    let lib = "items! { #[path = \"u.rs\"] pub mod users; }\npub fn root() {}\n";
+    let ext = run(&[("src/lib.rs", lib), users, app]);
+    assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
     let lib = "items! { #[cfg_attr(unix, path = \"users/app.rs\")] mod sys; }\n\
                pub mod users;\npub fn root() {}\n";
     let ext = run(&[("src/lib.rs", lib), users, app]);

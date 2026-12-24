@@ -2689,6 +2689,12 @@ impl RsCrates {
                 self.odd.extend(child(m));
             } else if m.contains('/') {
                 self.odd.extend(child(m));
+            } else if let Some(m) = m.strip_prefix('~') {
+                // From a macro (`quote!` too): a declaration, never a sign of another root.
+                self.decls
+                    .entry(r.file.clone())
+                    .or_default()
+                    .insert(m.to_string());
             } else if !m.starts_with('!') {
                 self.decls
                     .entry(r.file.clone())

@@ -464,7 +464,7 @@ pub struct Result {
     pub rb_classes: Vec<String>,
     /// D-300: what a Rust file mounts and binds: `x` for a plain `mod x;` at the top, `!x` for a
     /// top-level mod that is inline or has `#[path]`, `a/b` for `mod b;` in an inline `mod a`,
-    /// `?x` for one in a block or a macro, `=p` for a `#[path = "p"]`, `+n` for a name that a
+    /// `?x` for one in a block, `~x` for a plain one in a macro, `=p` for a `#[path = "p"]`, `+n` for a name that a
     /// top-level `use` or `type` binds.
     pub rs_mods: Vec<String>,
 }
