@@ -287,10 +287,7 @@ impl Walk<'_> {
         let mut n = start + 1;
         loop {
             // Optimize for long sequences of unescaped characters.
-            while n < src.len() && (b' '..0x80).contains(&src[n]) && !matches!(src[n], b'\\' | b'"')
-            {
-                n += 1;
-            }
+            n = plain_end(src, n);
             let Some(&c) = src.get(n) else {
                 return eof(n);
             };
@@ -424,6 +421,33 @@ impl Walk<'_> {
     }
 }
 
+/// Every byte of a word set to 1.
+const ONES: u64 = u64::MAX / 0xff;
+
+/// The first position at or after `n` that is a control byte, a non-ASCII byte, `\` or `"`, or
+/// `src.len()`. Eight bytes at a time: one at a time made `Valid` slower than Go's (#450, #451).
+fn plain_end(src: &[u8], mut n: usize) -> usize {
+    // The high bit of each byte of `w` that is below `c` (`c <= 0x80`). Bytes above the first
+    // such byte can be set in error, so only the lowest set bit is used.
+    let below = |w: u64, c: u8| w.wrapping_sub(ONES * u64::from(c)) & !w;
+    while let Some(w) = src[n..].first_chunk::<8>() {
+        let w = u64::from_le_bytes(*w);
+        let stop = (below(w, b' ')
+            | w
+            | below(w ^ (ONES * u64::from(b'"')), 1)
+            | below(w ^ (ONES * u64::from(b'\\')), 1))
+            & (ONES * 0x80);
+        if stop != 0 {
+            return n + stop.trailing_zeros() as usize / 8;
+        }
+        n += 8;
+    }
+    while n < src.len() && (b' '..0x80).contains(&src[n]) && !matches!(src[n], b'\\' | b'"') {
+        n += 1;
+    }
+    n
+}
+
 /// Go `hasEscapedUTF16Prefix(b, false)` (internal/jsonwire/decode.go:390): `b` may be a
 /// cut-off `\uXXXX` escape.
 fn has_escaped_utf16_prefix(b: &[u8]) -> bool {
@@ -531,4 +555,25 @@ fn replace_legacy(msg: &str) -> String {
         rest = &rest[c.len_utf8()..];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_end;
+
+    /// The 8-byte scan stops where a byte loop stops, for each byte value at each offset.
+    #[test]
+    fn plain_end_matches_a_byte_loop() {
+        for c in 0..=u8::MAX {
+            for at in 0..20 {
+                let mut src = [b'a'; 20];
+                src[at] = c;
+                let plain = (b' '..0x80).contains(&c) && c != b'\\' && c != b'"';
+                for start in 0..=at {
+                    let want = if plain { src.len() } else { at };
+                    assert_eq!(plain_end(&src, start), want, "{c:#x} at {at} from {start}");
+                }
+            }
+        }
+    }
 }
