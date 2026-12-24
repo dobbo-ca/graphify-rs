@@ -1090,3 +1090,19 @@ fn test_reference_definition_is_no_evidence() {
             .contains(&r.def("web/charts.js", "token"))
     );
 }
+
+/// The same for a definition whose path resolves only against the root, not the document.
+#[test]
+fn test_reference_definition_by_root_path_is_no_evidence() {
+    let r = run(&[
+        ("web/charts.js", "export function token(n) { return n; }\n"),
+        (
+            "docs/guide.md",
+            "# Charts\nSee [charts][c].\n\n# Authentication\nThe `token` is sent.\n\n[c]: web/charts.js\n",
+        ),
+    ]);
+    assert!(
+        !r.refs(&doc("docs/guide.md"))
+            .contains(&r.def("web/charts.js", "token"))
+    );
+}

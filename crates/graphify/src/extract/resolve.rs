@@ -5893,8 +5893,10 @@ fn resolve_markdown(
                 hits.push((tgt, String::new(), false));
                 continue;
             }
-            // Not a markdown link: a span quoting a corpus file is evidence, not an edge.
-            if m.target.contains('.')
+            // Not a markdown link: a span quoting a corpus file is evidence, not an edge. A
+            // definition that resolves only here cites nothing either.
+            if !m.definition
+                && m.target.contains('.')
                 && let Some(f) = match_cited_file(&m.file, &m.target, corpus, &by_base)
             {
                 cited_files.entry(sec).or_default().insert(f);
