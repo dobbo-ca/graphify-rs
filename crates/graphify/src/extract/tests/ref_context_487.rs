@@ -58,3 +58,58 @@ fn test_references_take_the_context_of_their_position() {
         }
     }
 }
+
+#[test]
+fn test_references_context_of_templates_components_and_callbacks() {
+    for (file, src, want) in [
+        (
+            "a.cpp",
+            "class Inner {};\nclass A {\n  std::vector<Inner> g;\n};\n",
+            ("Inner", "generic_arg"),
+        ),
+        (
+            "a.kt",
+            "class Repo\nclass A(val repo: Repo)\n",
+            ("Repo", "field"),
+        ),
+        (
+            "a.kt",
+            "class Ret\nfun m(): Ret = Ret()\n",
+            ("Ret", "return_type"),
+        ),
+        (
+            "a.scala",
+            "class Repo\nclass A(repo: Repo)\n",
+            ("Repo", "field"),
+        ),
+        (
+            "A.java",
+            "class Repo {}\nrecord A(Repo repo) {}\n",
+            ("Repo", "field"),
+        ),
+        (
+            "a.cs",
+            "class Repo {}\nclass A(Repo repo) {}\n",
+            ("Repo", "field"),
+        ),
+        (
+            "a.php",
+            "<?php\nclass Ret {}\nclass A {\n  function m(): Ret {}\n}\n",
+            ("Ret", "return_type"),
+        ),
+        (
+            "a.go",
+            "package a\n\ntype Ret struct{}\n\nfunc walk(fn func() Ret) {}\n",
+            ("Ret", "parameter_type"),
+        ),
+        (
+            "A.java",
+            "class F {}\nclass A {\n  F a;\n  java.util.List<F> b;\n}\n",
+            ("F", "generic_arg"),
+        ),
+    ] {
+        let got = contexts(file, src);
+        let want = (want.0.to_string(), want.1);
+        assert!(got.contains(&want), "{file}: {want:?} not in {got:?}");
+    }
+}
