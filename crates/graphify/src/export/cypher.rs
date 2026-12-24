@@ -6,8 +6,9 @@ use std::path::Path;
 use gostd::json::Value;
 use gostd::strings::{to_lower, to_upper};
 
-use super::export::{Error, write_file};
+use super::export::Error;
 use super::formats::{gml_text, read_object, rows};
+use crate::fsutil::write_file_atomic;
 
 pub(super) type Row = BTreeMap<String, Value>;
 
@@ -133,5 +134,6 @@ pub fn cypher_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> 
             "MATCH (a {{id: '{u}'}}), (b {{id: '{v}'}}) MERGE (a)-[{alias}:{rel} {{{identity}}}]->(b){suffix};\n"
         ));
     }
-    write_file(out_path, out.as_bytes())
+    // A linked cypher.txt is replaced, not written through: the labels are not trusted.
+    write_file_atomic(out_path, out.as_bytes(), 0o644).map_err(|e| Error::Other(e.to_string()))
 }
