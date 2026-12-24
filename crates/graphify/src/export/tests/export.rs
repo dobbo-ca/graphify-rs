@@ -10,6 +10,7 @@ use gostd::json::{Value, unmarshal};
 use super::to_json_at;
 use crate::export::export::{JsonGraph, norm_label, to_json_link};
 use crate::export::{Error, check_shrink};
+use crate::idutil::salt_id;
 use crate::model::{Confidence, Edge, Graph, Node, Relation, line, rel};
 use crate::testutil::TempDir;
 
@@ -973,4 +974,68 @@ fn test_shrink_guard_walk_excluded() {
     );
     let r = guard.check(&g, &none, root, &[pruned.as_slice(), ignored.as_slice()]);
     assert!(r.is_ok(), "walk-excluded lost nodes: {r:?}, want nil");
+}
+
+/// #545: the shrink guard refuses a failed file's loss that new nodes offset, and does not take
+/// an external project node or a re-salted Terraform anchor for content of the failed file.
+#[test]
+fn skipped_file_losses_and_derived_nodes() {
+    let root = TempDir::new();
+    let mut dirs = Vec::new();
+    let node = |id: &str, sf: &str| Node {
+        id: id.to_string(),
+        label: id.to_string(),
+        file_type: "code".to_string(),
+        source_file: sf.to_string(),
+        ..Node::default()
+    };
+    let keep = node("a", "a.go");
+    let lost = node("b", "b.go");
+    let fresh = node("tfmodule_d", "d/m.tf");
+    let r = check(
+        &seed(&mut dirs, &[&keep, &lost]),
+        &graph_with(&[&keep, &fresh]),
+        &["b.go"],
+        &root,
+        false,
+    );
+    assert!(
+        matches!(r, Err(Error::GraphShrink(_))),
+        "offset loss: {r:?}"
+    );
+    // a resource of a directory `tfmodule-vpc` is no anchor, though its id starts like one
+    let resource = node("tfmodule_vpc_aws_vpc_this", "tfmodule-vpc/main.tf");
+    let anchor = node("tfmodule_tfmodule_vpc", "tfmodule-vpc/main.tf");
+    let r = check(
+        &seed(&mut dirs, &[&keep, &resource, &anchor]),
+        &graph_with(&[&keep, &anchor]),
+        &["tfmodule-vpc/main.tf"],
+        &root,
+        false,
+    );
+    assert!(
+        matches!(r, Err(Error::GraphShrink(_))),
+        "tfmodule dir: {r:?}"
+    );
+    // an unreadable project file is still on disk
+    root.write("App.csproj", b"x");
+    for (old, new, skipped) in [
+        (node("ext_app_csproj", "App.csproj"), None, "App.csproj"),
+        (
+            node(&salt_id("tfmodule_a_b", "a_b"), "a_b/m.tf"),
+            Some(node("tfmodule_a_b", "a_b/m.tf")),
+            "a_b/m.tf",
+        ),
+    ] {
+        let mut after = vec![&keep];
+        after.extend(&new);
+        let r = check(
+            &seed(&mut dirs, &[&keep, &old, &lost]),
+            &graph_with(&after),
+            &[skipped],
+            &root,
+            false,
+        );
+        assert!(r.is_ok(), "{}: {r:?}", old.id);
+    }
 }

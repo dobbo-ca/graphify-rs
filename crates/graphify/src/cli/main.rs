@@ -331,7 +331,14 @@ pub(super) fn read_root_marker(path: &str) -> String {
         return String::new();
     }
     let s = go_lossy(&b);
-    trim_space(s.strip_prefix('\u{feff}').unwrap_or(&s)).to_string()
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
+    // A directory name can end in white space (#545): that exact one first.
+    let line = s.strip_suffix('\n').unwrap_or(s);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line != line.trim_end_matches(gostd::unicode::is_space) && Path::new(line).is_dir() {
+        return line.to_string();
+    }
+    trim_space(s).to_string()
 }
 
 /// Go `rootUsable`: whether a recorded scan root may be trusted.

@@ -103,3 +103,15 @@ fn lone_help_prints_usage() {
         }
     }
 }
+
+// #545: a scan root whose name ends in white space is read back as recorded.
+#[test]
+fn root_marker_keeps_a_trailing_space_of_a_directory() {
+    let d = crate::testutil::TempDir::new();
+    let root = d.join("proj ");
+    std::fs::create_dir(&root).unwrap();
+    let marker = d.join("m");
+    std::fs::write(&marker, format!("{}\n", root.display())).unwrap();
+    let got = super::read_root_marker(marker.to_str().unwrap());
+    assert_eq!(got, root.to_str().unwrap());
+}
