@@ -190,6 +190,9 @@ struct Js {
     js_exp_objs: Option<HashSet<String>>,
     js_proto: Vec<JsProto>,
     js_owners: Vec<JsProto>,
+    /// D-343: the methods a class field holds, as `(class id, field, method id)`; the field's
+    /// node, their owner, is made last.
+    js_field_methods: Vec<(String, String, String)>,
     /// D-340: the consts to make nodes of last, as `(id, name, location)`.
     js_values: Vec<(String, String, Loc)>,
     js_body_seen: HashSet<u32>,
@@ -360,6 +363,7 @@ fn extract_js_typed(
             js_exp_objs: None,
             js_proto: Vec::new(),
             js_owners: Vec::new(),
+            js_field_methods: Vec::new(),
             js_values: Vec::new(),
             js_body_seen: HashSet::new(),
             js_bodies: Vec::new(),
@@ -446,6 +450,10 @@ fn extract_js_typed(
         js.flush_iface_methods();
         js_rationale(&mut js.b, src);
         js.flush_field_nodes();
+        // A field that got no node: the file holds its methods.
+        for (_, _, mid) in std::mem::take(&mut js.js_field_methods) {
+            js.b.contains(&mid, Loc::default());
+        }
         for (id, name, loc) in std::mem::take(&mut js.js_values) {
             // The name has its node already (a class expression owns its methods).
             let fun = format!("{name}()");
@@ -1156,6 +1164,9 @@ impl Js {
         if !(fields.inst.is_empty() && fields.stat.is_empty()) {
             self.ts_fields.insert(class_id.clone(), fields);
         }
+        // D-343: the objects and type literals its fields hold, read after its own members, which
+        // keep the plain ids: (data field, owner id, owner label, members).
+        let mut lits: Vec<(Option<String>, String, String, Node<'_>)> = Vec::new();
         // Decorators written before the next member.
         let mut pending: Vec<Node<'_>> = Vec::new();
         // Method bodies to scan once every member has its node.
@@ -1212,7 +1223,23 @@ impl Js {
                         func = v;
                         field_fn = true;
                     }
-                    _ => continue,
+                    v => {
+                        if let Some(fname) = js_field_name(m, src) {
+                            let owner_id = self.b.plain_id(&[&name, &fname]);
+                            let owner = format!("{name}.{fname}");
+                            for members in
+                                v.and_then(js_members).into_iter().chain(js_type_literal(m))
+                            {
+                                lits.push((
+                                    Some(fname.clone()),
+                                    owner_id.clone(),
+                                    owner.clone(),
+                                    members,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                 }
                 decos.clear();
             } else if m.kind() != "method_definition"
@@ -1270,6 +1297,9 @@ impl Js {
             }
             if !field_fn {
                 self.js_signature(&mid, func, src);
+            } else if let Some(members) = js_type_literal(m) {
+                // D-343: `f: { m(): void } = () => {}`: the signatures are the field's.
+                lits.push((None, mid.clone(), format!("{name}.{mname}"), members));
             }
             // D-341 (#399): a field's function declares its nested functions too, so a bare call
             // there binds to them, not to another file's function of the same name.
@@ -1282,7 +1312,60 @@ impl Js {
         for (bd, id) in scans {
             self.js_member_scan(bd, &class_id, &name, &id, src);
         }
+        for (field, owner_id, owner, members) in lits {
+            for (id, at) in self.js_member_nodes(&owner_id, &owner, members, src) {
+                match &field {
+                    Some(f) => self
+                        .js_field_methods
+                        .push((class_id.clone(), f.clone(), id)),
+                    None => push_method(&mut self.b, &owner_id, &id, at),
+                }
+            }
+        }
         self.js_field_nodes(&class_id, &name, body, src);
+    }
+
+    /// D-343 (#401): a node `owner.m()` for each method directly in `members`, with its calls.
+    /// Returns `(id, location)` of each node made, for the caller to hang on its owner.
+    fn js_member_nodes(
+        &mut self,
+        owner_id: &str,
+        owner: &str,
+        members: Node<'_>,
+        src: &[u8],
+    ) -> Vec<(String, Loc)> {
+        let mut made = Vec::new();
+        for i in 0..members.named_child_count() {
+            let Some(m) = members.named_child(i) else {
+                continue;
+            };
+            if m.kind() != "method_definition" && m.kind() != "method_signature" {
+                continue;
+            }
+            let name = field_text(m, "name", src);
+            if degenerate_name(&name) {
+                continue;
+            }
+            let id = make_id(&[owner_id, &name]);
+            let label = format!("{owner}.{name}()");
+            // A getter and its setter are one node.
+            if self
+                .b
+                .res
+                .nodes
+                .iter()
+                .any(|n| n.id == id && n.label == label)
+            {
+                continue;
+            }
+            let Some(id) = self.b.member_id(id, "member") else {
+                continue;
+            };
+            self.b.add_node(&id, &label, line(m));
+            self.js_fn_body(m.child_by_field_name("body"), &id, src);
+            made.push((id, line(m)));
+        }
+        made
     }
 
     /// Keeps each data field and constructor parameter property of a class for
@@ -1417,6 +1500,13 @@ impl Js {
                 continue;
             }
             self.b.add_node(&id, &format!("{class}.{fname}"), loc);
+            for (c, f, mid) in std::mem::take(&mut self.js_field_methods) {
+                if c == class_id && f == fname {
+                    push_method(&mut self.b, &id, &mid, loc);
+                } else {
+                    self.js_field_methods.push((c, f, mid));
+                }
+            }
             self.b.res.edges.push(Edge {
                 source: class_id,
                 target: id,
@@ -1843,6 +1933,26 @@ impl Js {
                 && n.kind() == "lexical_declaration"
                 && self.js_const(d, val, exported, src)
             {
+                // D-342 (#396): the methods of the object or class expression the const holds.
+                let mut v = val;
+                while matches!(v.kind(), "as_expression" | "satisfies_expression")
+                    && let Some(c) = v.named_child(0)
+                {
+                    v = c;
+                }
+                let name = d
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier" && !degenerate_name(&node_text(*n, src)));
+                if let Some(members) = js_members(v).filter(|_| name.is_some()) {
+                    for i in 0..members.named_child_count() {
+                        if let Some(m) = members
+                            .named_child(i)
+                            .filter(|m| m.kind() == "method_definition")
+                        {
+                            self.js_lit_method(m, src);
+                        }
+                    }
+                }
                 continue;
             }
             if !top || !func {
@@ -1856,6 +1966,13 @@ impl Js {
             let id = self.b.id(&[&name]);
             self.b.def(&id, &name, &format!("{name}()"), line(d));
             self.js_fn_body(val.child_by_field_name("body"), &id, src);
+            // D-343 (#401): `var a: { m(): void } = () => {}`. After the body: a nested function
+            // of the same name keeps the id.
+            if let Some(members) = js_type_literal(d) {
+                for (m, at) in self.js_member_nodes(&id, &name, members, src) {
+                    push_method(&mut self.b, &id, &m, at);
+                }
+            }
             if n.kind() == "lexical_declaration" {
                 self.js_member_scan(val.child_by_field_name("body"), &id, &name, &id, src);
             }
@@ -3283,6 +3400,35 @@ fn js_requires(mut v: Node<'_>, src: &[u8]) -> bool {
         v = o;
     }
     js_require_call(v, src)
+}
+
+/// The node that holds the methods of the value `v`: an object or a class expression's body.
+fn js_members(v: Node<'_>) -> Option<Node<'_>> {
+    match v.kind() {
+        "object" => Some(v),
+        "class" => v.child_by_field_name("body"),
+        _ => None,
+    }
+}
+
+/// The name of the class field `m`, as [`Js::js_field_nodes`] reads it.
+fn js_field_name(m: Node<'_>, src: &[u8]) -> Option<String> {
+    let n = m
+        .child_by_field_name("name")
+        .or_else(|| m.child_by_field_name("property"))?;
+    let name = match n.kind() {
+        "property_identifier" | "private_property_identifier" | "identifier" => {
+            node_text(n, src).into_owned()
+        }
+        "string" => unquote(&node_text(n, src)),
+        _ => return None,
+    };
+    (!degenerate_name(&name)).then_some(name)
+}
+
+/// The type literal that annotates `n` (`x: { m(): void }`).
+fn js_type_literal(n: Node<'_>) -> Option<Node<'_>> {
+    first_named(n.child_by_field_name("type")?).filter(|t| t.kind() == "object_type")
 }
 
 /// Go `jsReceiver`: classifies the object of a member assignment: "this", "exports" (also
