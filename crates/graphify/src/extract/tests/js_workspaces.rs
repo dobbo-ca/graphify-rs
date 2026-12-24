@@ -597,3 +597,50 @@ fn resolving_a_package_takes_no_edge_away() {
         "{got:#?}"
     );
 }
+
+// #636: `#` subpath imports of the nearest package.json.
+#[test]
+fn a_subpath_import_binds_the_file_the_package_json_names() {
+    assert_edges(
+        &[
+            (
+                "package.json",
+                r##"{"imports":{"#services/*":"./app/services/*.js","#db":{"import":"./app/db.ts"},"#dep":"dep-node"}}"##,
+            ),
+            ("app/services/a.ts", HELLO),
+            ("app/db.ts", HELLO),
+            (
+                "app/main.ts",
+                "import { hello } from '#services/a';\nimport '#db';",
+            ),
+        ],
+        &[
+            "app/main.ts:main.ts imports_from app/services/a.ts:a.ts",
+            "app/main.ts:main.ts imports_from app/db.ts:db.ts",
+        ],
+    );
+}
+
+// #636: a key with a package or `null` target takes part in the choice: it is external, and a
+// less specific `*` pattern does not take its place.
+#[test]
+fn a_subpath_key_with_no_local_target_is_external() {
+    let got = edges(&[
+        (
+            "package.json",
+            r##"{"imports":{"#*":"./src/*.js","#config":"@acme/config","#lib/internal/*":null}}"##,
+        ),
+        ("src/config.js", HELLO),
+        ("src/lib/internal/x.js", HELLO),
+        ("src/ok.js", HELLO),
+        (
+            "app/main.js",
+            "import '#config';\nimport '#lib/internal/x';\nimport '#ok';",
+        ),
+    ]);
+    let local: Vec<&String> = got
+        .iter()
+        .filter(|e| e.starts_with("app/main.js") && !e.contains(" :ref_"))
+        .collect();
+    assert_eq!(local, ["app/main.js:main.js imports_from src/ok.js:ok.js"]);
+}
