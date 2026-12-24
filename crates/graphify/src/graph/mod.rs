@@ -2,6 +2,8 @@
 
 mod build;
 mod dedup;
+mod fuzzy;
+mod minhash;
 
 pub(crate) use build::is_file_node_label;
 pub use build::{build, build_parts};
