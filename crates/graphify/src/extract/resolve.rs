@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gostd::path;
@@ -628,6 +628,8 @@ fn resolve_all(
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
     let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
+    // #380: a Go file -> the directories of the packages it dot-imports.
+    let mut go_dots: HashMap<&str, BTreeSet<String>> = HashMap::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
@@ -640,6 +642,12 @@ fn resolve_all(
                 t.clone()
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
+            if im.file.ends_with(".go") && im.binds == ["."] {
+                go_dots
+                    .entry(r.file.as_str())
+                    .or_default()
+                    .extend(t.iter().map(|f| path::dir(f)));
+            }
             // function import() runs late
             if !t.is_empty()
                 && (im.dynamic == 0
@@ -1618,6 +1626,7 @@ fn resolve_all(
         supers: &supers,
         open_super: &open_super,
         imp_targets: &imp_targets,
+        go_dots: &go_dots,
         external: &external,
         cs: &cs,
         cpp: &cpp,
@@ -3086,6 +3095,7 @@ struct Binder<'a, 'j> {
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
+    go_dots: &'a HashMap<&'a str, BTreeSet<String>>,
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
     cpp: &'a CppTypes,
@@ -3920,16 +3930,26 @@ impl<'a> Binder<'a, '_> {
                     if c.recv.is_empty() && r.file.ends_with(".go") {
                         // A bare Go call names a function of its own package, never a method
                         // (B16) and never a function of another directory. One directory stands
-                        // for one package: an external `p_test` package and a dot import are
-                        // not told apart. So len, min, max, append and cap bind to nothing else.
+                        // for one package: an external `p_test` package is not told apart. So len,
+                        // min, max, append and cap bind to nothing else. A dot import (#380) adds
+                        // the exported functions of that package.
                         let dir = path::dir(&r.file);
                         let free = |id: &str| text(owner, id).is_empty();
+                        let dots = self
+                            .go_dots
+                            .get(r.file.as_str())
+                            .filter(|_| c.callee.starts_with(char::is_uppercase));
+                        let key = dots.map_or_else(String::new, |d| format!("{d:?}"));
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Borrowed(
                             bare_go
-                                .entry(format!("{}\x00{dir}", c.callee))
+                                .entry(format!("{}\x00{dir}\x00{key}", c.callee))
                                 .or_insert_with(|| {
-                                    keep(&all, |id| free(id) && path::dir(text(id_file, id)) == dir)
+                                    keep(&all, |id| {
+                                        let at = path::dir(text(id_file, id));
+                                        free(id)
+                                            && (at == dir || dots.is_some_and(|d| d.contains(&at)))
+                                    })
                                 })
                                 .as_slice(),
                         );

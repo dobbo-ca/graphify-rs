@@ -121,3 +121,27 @@ fn test_extract_golang_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+// #380: a dot import brings the exported functions of the package into the file's scope.
+#[test]
+fn test_go_bare_call_through_a_dot_import() {
+    let edges = crate::extract::tests::util::resolve_src(&[
+        ("go.mod", "example.com/m"),
+        (
+            "app/a.go",
+            "package app\nimport . \"example.com/m/lib\"\nfunc A() { Helper(); hidden() }\n",
+        ),
+        ("app/b.go", "package app\nfunc B() { Helper() }\n"),
+        (
+            "lib/lib.go",
+            "package lib\nfunc Helper() {}\nfunc hidden() {}\n",
+        ),
+    ])
+    .1;
+    let calls: Vec<_> = edges
+        .iter()
+        .filter(|[_, r, _]| r == "calls")
+        .map(|[s, _, t]| format!("{s} {t}"))
+        .collect();
+    assert_eq!(calls, ["app/a.go:A() lib/lib.go:Helper()"], "{edges:?}");
+}
