@@ -411,6 +411,10 @@ fn php_calls(
                 if let Some(f) = c.child_by_field_name("function") {
                     let name = php_name(f, src);
                     if !php_construct(&to_lower(&name)) {
+                        // `\json_encode()` in a namespaced `json_encode` is the global one.
+                        if f.kind() == "qualified_name" {
+                            b.res.no_recursion.push(format!("{caller_id}\0{name}"));
+                        }
                         b.call(caller_id, &name, line(c));
                     }
                 }

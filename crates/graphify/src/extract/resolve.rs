@@ -1596,6 +1596,10 @@ fn resolve_all(
     } else {
         java_arities(results)
     };
+    let no_recursion: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| r.no_recursion.iter().map(String::as_str))
+        .collect();
     let binder = Binder {
         anon: &anon,
         arities: &arities,
@@ -1639,6 +1643,7 @@ fn resolve_all(
         refd: &refd,
         jvm_imp: &jvm_imp,
         jovl: &jovl,
+        no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
         rs_crates: &rs_crates,
@@ -3110,6 +3115,8 @@ struct Binder<'a, 'j> {
     jvm_imp: &'a HashMap<Key2, String>,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
+    /// #442: see `Result::no_recursion`.
+    no_recursion: &'a HashSet<&'a str>,
     /// Rust `Def`s whose node is not a function: a type that took the id of a function.
     rs_not_fn: &'a HashSet<String>,
     rs_trait_method: &'a HashSet<String>,
@@ -4567,18 +4574,32 @@ impl<'a> Binder<'a, '_> {
                     };
                 }
                 // #442: a function that calls itself keeps the edge, where upstream does.
-                let recursion = !prop && !ind && {
-                    let recv = if c.recv.is_empty() {
-                        None
-                    } else {
-                        // Upstream defers PHP `self::f()` and `static::f()`.
-                        let deferred =
-                            r.file.ends_with(".php") && matches!(&*c.recv, "self" | "static");
-                        Some(is_self && !sup && !deferred)
-                    };
-                    let method = !text(owner, &c.caller_id).is_empty();
-                    keeps_recursion(&r.file, recv, method)
-                };
+                // An overload that calls its name calls another signature.
+                let recursion = tgt == c.caller_id
+                    && !prop
+                    && !ind
+                    && {
+                        let recv = if c.recv.is_empty() {
+                            None
+                        } else {
+                            // Upstream defers PHP `self::f()` and `static::f()`.
+                            let deferred =
+                                r.file.ends_with(".php") && matches!(&*c.recv, "self" | "static");
+                            Some(is_self && !sup && !deferred)
+                        };
+                        let method = !text(owner, &c.caller_id).is_empty();
+                        keeps_recursion(&r.file, recv, method)
+                    }
+                    && !self.no_recursion.contains(c.caller_id.as_str())
+                    && !self
+                        .no_recursion
+                        .contains(format!("{}\0{}", c.caller_id, c.callee).as_str())
+                    && !(r.file.ends_with(".cs") && self.cs.overloaded(&tgt))
+                    && !(r.file.ends_with(".java")
+                        && self
+                            .jovl
+                            .values()
+                            .any(|g| g.len() > 1 && g.iter().any(|o| o.0 == tgt)));
                 if tgt.is_empty()
                     || (tgt == c.caller_id && !recursion)
                     || (prop && !self.py_props.contains(tgt.as_str()))

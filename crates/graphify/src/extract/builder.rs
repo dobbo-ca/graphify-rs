@@ -283,6 +283,13 @@ impl Builder {
         self.call_recv_text(caller_id, callee, None, loc);
     }
 
+    /// #442: error recovery can put the calls of the next function in `body`'s function.
+    pub(crate) fn distrust_broken(&mut self, body: Option<Node<'_>>, caller_id: &str) {
+        if body.is_some_and(|b| b.parent().unwrap_or(b).has_error()) {
+            self.res.no_recursion.push(caller_id.to_string());
+        }
+    }
+
     /// Go `text`: the number of `s` in `res.call_text`, added on first use (0 is `""`).
     pub(crate) fn text(&mut self, s: &str) -> u32 {
         if self.strs.is_empty() {

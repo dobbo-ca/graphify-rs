@@ -1,15 +1,21 @@
 //! #442: a function that calls itself has a `calls` edge to itself where upstream 0.9.126 emits
 //! one, and a call on another value that only falls back to the caller's name has none.
 
-use crate::extract::tests::util::resolve_src;
+use crate::extract::{file_from_bytes, resolve};
+use crate::model::Relation;
 
-/// The labels of the functions of `src` that call themselves.
+/// The labels of the functions of `src` that call themselves, by node id: two overloads have one
+/// label.
 fn recursive(path: &str, src: &str) -> Vec<String> {
-    let mut found: Vec<String> = resolve_src(&[(path, src)])
-        .1
-        .into_iter()
-        .filter(|[s, r, t]| r == "calls" && s == t)
-        .map(|[s, ..]| s.rsplit(':').next().unwrap_or("").to_string())
+    crate::extract::kinds::register_kinds();
+    let results = [file_from_bytes(path, src.as_bytes())];
+    let ext = resolve(&results, &[path.to_string()], 1);
+    let mut found: Vec<String> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && e.source == e.target)
+        .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.source))
+        .map(|n| n.label.clone())
         .collect();
     found.sort();
     found
@@ -76,5 +82,34 @@ fn a_call_on_another_value_is_no_recursion() {
         ),
     ] {
         assert_eq!(recursive(path, src), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// Each of these calls looks like the caller's own name and is another function.
+#[test]
+fn an_untrusted_self_call_is_no_recursion() {
+    for (path, src) in [
+        (
+            "K.cs",
+            "class K { K With<T>() where T : new() { return With(new T()); }\n  K With(params object[] f) { return this; } }\n",
+        ),
+        ("K.cs", "class K { void m(int a) {} void m() { m(1); } }\n"),
+        (
+            "K.java",
+            "class K { void m(int a) { m(\"x\"); } void m(String s) {} }\n",
+        ),
+        (
+            "a.cpp",
+            "class File { int read(int fd) { return ::read(fd); } };\n",
+        ),
+        (
+            "a.php",
+            "<?php\nnamespace A;\nfunction json_encode($v) { return \\json_encode($v); }\n",
+        ),
+        // The parser recovered from an error: the call can be from the next function.
+        ("a.c", "int f(int n) { int x = ) ; return f(n); }\n"),
+        ("a.py", "def f(n):\n    x = )\n    return f(n)\n"),
+    ] {
+        assert_eq!(recursive(path, src), Vec::<String>::new(), "{path}: {src}");
     }
 }
