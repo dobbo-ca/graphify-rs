@@ -4566,8 +4566,21 @@ impl<'a> Binder<'a, '_> {
                         None => String::new(),
                     };
                 }
+                // #442: a function that calls itself keeps the edge, where upstream does.
+                let recursion = !prop && !ind && {
+                    let recv = if c.recv.is_empty() {
+                        None
+                    } else {
+                        // Upstream defers PHP `self::f()` and `static::f()`.
+                        let deferred =
+                            r.file.ends_with(".php") && matches!(&*c.recv, "self" | "static");
+                        Some(is_self && !sup && !deferred)
+                    };
+                    let method = !text(owner, &c.caller_id).is_empty();
+                    keeps_recursion(&r.file, recv, method)
+                };
                 if tgt.is_empty()
-                    || tgt == c.caller_id
+                    || (tgt == c.caller_id && !recursion)
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
@@ -5134,6 +5147,31 @@ fn self_recv(recv: &str) -> Option<bool> {
         "self" | "this" | "cls" | "$this" | "@self" | "Self" | "static" => Some(false),
         "super" | "super()" | "parent" | "base" => Some(true),
         _ => None,
+    }
+}
+
+/// #442: whether a call that binds to its own caller is an edge, in `file`. `self_recv` is
+/// `None` for a bare call, else whether the receiver is the object itself (not `super`, not
+/// another value: those only fell back to the caller by name). The languages are those whose
+/// upstream 0.9.126 extractor keeps such a call; Go, Rust, Zig and the rest drop it.
+fn keeps_recursion(file: &str, self_recv: Option<bool>, method: bool) -> bool {
+    let family = langfamily::of(file);
+    if !matches!(
+        family,
+        "jsts" | "py" | "jvm" | "native" | "dotnet" | "ruby" | "php" | "lua" | "julia"
+    ) || matches!(path::ext(file), ".m" | ".mm")
+    {
+        return false;
+    }
+    match self_recv {
+        // In these a bare name in a method is not the method: it needs `self.` or `this.`
+        // (the Ruby extractor records its own bare sends as `self`).
+        None => !(method && matches!(family, "py" | "jsts" | "php" | "ruby")),
+        // Upstream defers `this.f()` of Java, C# and C++.
+        Some(own) => {
+            own && !matches!(path::ext(file), ".java" | ".cs")
+                && (family != "native" || path::ext(file) == ".swift")
+        }
     }
 }
 

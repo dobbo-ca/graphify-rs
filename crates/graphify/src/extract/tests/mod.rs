@@ -67,6 +67,7 @@ mod recvtail;
 mod references;
 mod resolve;
 mod resultjson;
+mod self_recursion;
 mod sourceless_stubs;
 mod swift;
 mod ts_class_fields;
