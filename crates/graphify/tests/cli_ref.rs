@@ -19,6 +19,9 @@ const V2: &str = "package a\n\nfunc New() int { return 1 }\n\nfunc Use() int { r
 fn repo() -> TempDir {
     let d = TempDir::new();
     git(d.path(), &["init", "-q"]);
+    // `git commit` detaches `git maintenance run --auto`, and since git 2.52 or so that runs
+    // `worktree prune`: it could empty a linked `.git/worktrees` that a test makes right after.
+    git(d.path(), &["config", "maintenance.auto", "false"]);
     d.write("a.go", V1);
     git(d.path(), &["add", "."]);
     let mut c = COMMIT.to_vec();
