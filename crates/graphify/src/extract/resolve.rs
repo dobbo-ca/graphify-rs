@@ -1087,11 +1087,8 @@ fn resolve_all(
                         if tgt.is_empty() && t.file.ends_with(".py") {
                             // D-366: an imported type alias is no class of that name; else what
                             // the module's own imports make of it (#391).
-                            if r.imps.iter().filter(|im| im.loc == a.loc).any(|im| {
-                                import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets)
-                                    .iter()
-                                    .any(|f| py_alias.contains(&k2(f, &a.imported)))
-                            }) {
+                            let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                            if py_alias.contains(&k2(&module, &a.imported)) {
                                 stub_only = true;
                             } else if let PyName::Def(id) =
                                 py.imported(&t.file, a, &mut HashSet::new())
@@ -1235,8 +1232,13 @@ fn resolve_all(
                     && t.qual.is_empty()
                     && !t.scoped
                     && all.len() > 1
-                    && let Some(a) = alias.get(name.as_str()).and_then(|v| v.last())
-                    && stem_name(text(&id_file, &tgt)) != a.module_stem
+                    && let Some(imports) = alias.get(name.as_str())
+                    && let f = text(&id_file, &tgt)
+                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
+                    && !imports.iter().any(|a| {
+                        stem_name(f) == a.module_stem
+                            || path::base(&path::dir(f)) == a.module_stem
+                    })
                 {
                     tgt.clear();
                 }

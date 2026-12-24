@@ -76,3 +76,33 @@ fn test_parenthesised_qualifier() {
     );
     assert_eq!(got, [("references".into(), "ns.py".into(), "N".into())]);
 }
+
+#[test]
+fn test_import_with_a_fallback_or_a_sibling_alias_keeps_its_class() {
+    let main = "from types import N\ntry:\n    from fast import N\nexcept ImportError:\n    from extlib import N\n\ndef f(x: N):\n    pass\n";
+    let got = edges(
+        &[("app/fast.py", N), ("far/n.py", N), ("app/main.py", main)],
+        "app/main.py",
+    );
+    assert_eq!(
+        got,
+        [("references".into(), "app/fast.py".into(), "N".into())]
+    );
+    let main = "from pkg import N, kinds\n\ndef f(x: N):\n    pass\n";
+    let got = edges(
+        &[
+            ("pkg/__init__.py", "from .impl import N\n"),
+            ("pkg/impl.py", N),
+            (
+                "pkg/kinds.py",
+                "from typing import Union\nN = Union[int, str]\n",
+            ),
+            ("main.py", main),
+        ],
+        "main.py",
+    );
+    assert_eq!(
+        got,
+        [("references".into(), "pkg/impl.py".into(), "N".into())]
+    );
+}
