@@ -1,6 +1,7 @@
 //! Port of graphify-go `internal/semantic`. Filled by graphify-rs-ihc.1 (plan Task 19).
 
 mod bedrock;
+mod cleanup;
 #[allow(clippy::module_inception)]
 mod semantic;
 
