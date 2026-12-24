@@ -25,6 +25,7 @@ fn test_tree_builds_hierarchy_and_escapes_graph_strings() {
         leaf("z"),
     );
     assert!(html.contains(&data), "{html}");
+    assert!(html.contains(r#"d3@7.9.0/dist/d3.min.js" integrity="sha384-"#));
 
     ok_in(
         dir.path(),
