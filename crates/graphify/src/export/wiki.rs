@@ -1,0 +1,350 @@
+//! Upstream 0.9.126 `to_wiki` (`wiki.py`): `index.md`, one article per community and one per
+//! god node.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use gostd::filepath::{Walk, walk_dir};
+use gostd::strings::{to_lower, to_upper};
+
+use super::cypher::text;
+use super::export::{Error, path_err};
+use super::view::View;
+use crate::analyze::GodNode;
+use crate::fsutil::write_file_atomic;
+use crate::security::sanitize_label;
+
+const FOOTER: &str =
+    "---\n\n*Part of the graphify knowledge wiki. See [index](index.md) to navigate.*";
+
+/// Upstream `_safe_filename`: a file name that is also the link destination. Separators and
+/// control characters are replaced and edge dots stripped, so it stays in the wiki folder.
+pub(super) fn safe_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .filter(|c| !matches!(c, '(' | ')'))
+        .map(|c| match c {
+            '/' | ':' => '-',
+            ' ' => '_',
+            '<' | '>' | '"' | '\\' | '|' | '?' | '*' | '#' | '%' => '_',
+            c if c.is_ascii_control() => '_',
+            c => c,
+        })
+        .collect();
+    let s = s.trim_matches(['.', ' ']);
+    if s.is_empty() {
+        return "unnamed".to_string();
+    }
+    // At most 200 bytes, on a character boundary.
+    let cut = (0..=200.min(s.len()))
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    s[..cut].to_string()
+}
+
+/// Python `str.casefold`, near enough to tell names apart on a case-insensitive filesystem.
+// ponytail: simple case mapping plus ß; take a full folding table if ligature names collide.
+pub(super) fn fold(s: &str) -> String {
+    to_lower(&to_upper(s)).replace('ß', "ss")
+}
+
+/// `base`, or `base_2`, `base_3`, ... for the first name not `used` in any case.
+fn unique(used: &mut HashSet<String>, base: String) -> String {
+    let (mut slug, mut n) = (base.clone(), 2);
+    while !used.insert(fold(&slug)) {
+        slug = format!("{base}_{n}");
+        n += 1;
+    }
+    slug
+}
+
+fn link(label: &str, slug: Option<&String>) -> String {
+    let text = label.replace('[', "\\[").replace(']', "\\]");
+    match slug {
+        Some(s) => format!("[{text}]({s}.md)"),
+        None => text,
+    }
+}
+
+fn attr(row: &super::cypher::Row, k: &str) -> String {
+    sanitize_label(&text(row, k).unwrap_or_default())
+}
+
+fn community_article(v: &View, cid: i64, slugs: &BTreeMap<i64, String>) -> String {
+    let nodes = &v.communities[&cid];
+    let mut top = nodes.clone();
+    top.sort_by_key(|&n| Reverse(v.degree(n)));
+    top.truncate(25);
+    let member: HashMap<usize, i64> = v
+        .communities
+        .iter()
+        .flat_map(|(&c, ns)| ns.iter().map(move |&n| (n, c)))
+        .collect();
+    // Counts in first-seen order, as a Python Counter keeps them.
+    let mut cross: Vec<(i64, usize)> = Vec::new();
+    let mut conf: HashMap<String, usize> = HashMap::new();
+    let mut total = 0;
+    for (_, nb, e, _) in v.incident(nodes) {
+        let c = text(e, "confidence").unwrap_or_else(|| "EXTRACTED".to_string());
+        *conf.entry(c).or_default() += 1;
+        total += 1;
+        if let Some(&other) = member.get(&nb)
+            && other != cid
+        {
+            match cross.iter_mut().find(|(c, _)| *c == other) {
+                Some((_, n)) => *n += 1,
+                None => cross.push((other, 1)),
+            }
+        }
+    }
+    cross.sort_by_key(|&(_, n)| Reverse(n));
+
+    let mut out = format!(
+        "# {}\n\n> {} nodes · cohesion {:.2}\n\n## Key Concepts\n\n",
+        v.community_name(cid),
+        nodes.len(),
+        v.cohesion(nodes)
+    );
+    for &n in &top {
+        let src = attr(&v.nodes[n], "source_file");
+        let src = if src.is_empty() {
+            src
+        } else {
+            format!(" — `{src}`")
+        };
+        out.push_str(&format!(
+            "- **{}** ({} connections){src}\n",
+            v.label(n),
+            v.degree(n)
+        ));
+    }
+    if nodes.len() > top.len() {
+        let more = nodes.len() - top.len();
+        out.push_str(&format!(
+            "- *... and {more} more nodes in this community*\n"
+        ));
+    }
+    out.push_str("\n## Relationships\n\n");
+    for &(other, n) in cross.iter().take(12) {
+        let l = link(&v.community_name(other), slugs.get(&other));
+        out.push_str(&format!("- {l} ({n} shared connections)\n"));
+    }
+    if cross.is_empty() {
+        out.push_str("- No strong cross-community connections detected\n");
+    }
+    out.push('\n');
+    let mut sources: Vec<String> = nodes
+        .iter()
+        .map(|&n| attr(&v.nodes[n], "source_file"))
+        .filter(|s| !s.is_empty())
+        .collect();
+    sources.sort();
+    sources.dedup();
+    if !sources.is_empty() {
+        out.push_str("## Source Files\n\n");
+        for s in sources.iter().take(20) {
+            out.push_str(&format!("- `{s}`\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("## Audit Trail\n\n");
+    for c in ["EXTRACTED", "INFERRED", "AMBIGUOUS"] {
+        let n = conf.get(c).copied().unwrap_or(0);
+        let pct = (n as f64 / total.max(1) as f64 * 100.0).round_ties_even();
+        out.push_str(&format!("- {c}: {n} ({pct}%)\n"));
+    }
+    out.push('\n');
+    out.push_str(FOOTER);
+    out
+}
+
+fn god_article(
+    v: &View,
+    node: usize,
+    slugs: &BTreeMap<i64, String>,
+    gods: &HashMap<usize, String>,
+) -> String {
+    let mut out = format!(
+        "# {}\n\n> God node · {} connections · `{}`\n\n",
+        v.label(node),
+        v.degree(node),
+        attr(&v.nodes[node], "source_file")
+    );
+    if let Some((&c, _)) = v.communities.iter().find(|(_, ns)| ns.contains(&node)) {
+        let l = link(&v.community_name(c), slugs.get(&c));
+        out.push_str(&format!("**Community:** {l}\n\n"));
+    }
+    let mut found = v.incident(&[node]);
+    found.sort_by_key(|&(_, nb, _, _)| Reverse(v.degree(nb)));
+    let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, nb, e, incoming) in found {
+        let rel = text(e, "relation").map_or("related".to_string(), |r| sanitize_label(&r));
+        let conf = attr(e, "confidence");
+        let conf = if conf.is_empty() {
+            conf
+        } else {
+            format!(" `{conf}`")
+        };
+        let dir = if incoming { " _(incoming)_" } else { "" };
+        let l = link(&v.label(nb), gods.get(&nb));
+        by_relation
+            .entry(rel)
+            .or_default()
+            .push(format!("{l}{conf}{dir}"));
+    }
+    out.push_str("## Connections by Relation\n\n");
+    for (rel, targets) in by_relation {
+        out.push_str(&format!("### {rel}\n"));
+        for t in targets.iter().take(20) {
+            out.push_str(&format!("- {t}\n"));
+        }
+        if targets.len() > 20 {
+            let more = targets.len() - 20;
+            out.push_str(&format!(
+                "- *…and {more} more `{rel}` connection(s) not listed (lowest-degree first to go)*\n"
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str(FOOTER);
+    out
+}
+
+/// Refuses an output folder that is a symbolic link: the export deletes and replaces files in it,
+/// and a committed link could point it anywhere.
+pub(super) fn output_dir(dir: &Path) -> Result<(), Error> {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::Other(format!(
+            "{} is a symbolic link; refusing to write into it",
+            dir.display()
+        )));
+    }
+    fs::create_dir_all(dir).map_err(|e| path_err("mkdir", dir, &e))
+}
+
+/// Writes `text` unless the file already holds it. A link at `path` is replaced, not followed.
+pub(super) fn write_if_changed(path: &Path, text: &str) -> Result<(), Error> {
+    let plain = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if plain && fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    write_file_atomic(path, text.as_bytes(), 0o644).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// The names of the `.md` files and links directly in `dir`.
+pub(crate) fn md_files(dir: &Path) -> Result<Vec<String>, Error> {
+    let (mut names, mut failed) = (Vec::new(), None);
+    walk_dir(dir, |path, d, err| {
+        if let Some(e) = err {
+            failed = Some(path_err("read", path, e));
+        }
+        let Some(d) = d else {
+            return Walk::Continue;
+        };
+        if d.file_type.is_dir() {
+            return if path == dir {
+                Walk::Continue
+            } else {
+                Walk::SkipDir
+            };
+        }
+        if let Some(name) = d.name.to_str().filter(|n| n.ends_with(".md")) {
+            names.push(name.to_string());
+        }
+        Walk::Continue
+    })
+    .map_err(|e| path_err("read", dir, &e))?;
+    failed.map_or(Ok(names), Err)
+}
+
+/// `export wiki`: rewrites `dir`, which it owns (an `.md` file it did not produce is removed).
+/// Returns the number of articles, `index.md` not counted.
+pub fn wiki_from_json(
+    json_path: &Path,
+    labels: &Path,
+    dir: &Path,
+    gods: &[GodNode],
+) -> Result<usize, Error> {
+    let v = View::load(json_path, labels)?;
+    if v.communities.is_empty() {
+        return Err(Error::Other(
+            "graph.json has no communities — refusing to export wiki to prevent data loss. Run `graphify cluster-only .` first."
+                .to_string(),
+        ));
+    }
+    output_dir(dir)?;
+    // `index` belongs to the catalog.
+    let mut used = HashSet::from(["index".to_string()]);
+    let slugs: BTreeMap<i64, String> = v
+        .communities
+        .keys()
+        .map(|&c| (c, unique(&mut used, safe_filename(&v.community_name(c)))))
+        .collect();
+    let index_of: HashMap<&str, usize> = v
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let god_articles: Vec<(usize, String)> = gods
+        .iter()
+        .filter_map(|g| {
+            let &i = index_of.get(g.id.as_str())?;
+            Some((i, unique(&mut used, safe_filename(&g.label))))
+        })
+        .collect();
+    let god_slugs: HashMap<usize, String> = god_articles.iter().cloned().collect();
+
+    let mut pages: Vec<(String, String)> = slugs
+        .iter()
+        .map(|(&c, s)| (format!("{s}.md"), community_article(&v, c, &slugs)))
+        .collect();
+    for (i, s) in &god_articles {
+        let article = god_article(&v, *i, &slugs, &god_slugs);
+        pages.push((format!("{s}.md"), article));
+    }
+    let count = pages.len();
+
+    let mut index = format!(
+        "# Knowledge Graph Index\n\n> Auto-generated by graphify. Start here — read community articles for context, then drill into god nodes for detail.\n\n**{} nodes · {} edges · {} communities**\n\n---\n\n## Communities\n(sorted by size, largest first)\n\n",
+        v.nodes.len(),
+        v.edges.len(),
+        v.communities.len()
+    );
+    let mut by_size: Vec<_> = v.communities.iter().collect();
+    by_size.sort_by_key(|(_, ns)| Reverse(ns.len()));
+    for (c, ns) in by_size {
+        let l = link(&v.community_name(*c), slugs.get(c));
+        index.push_str(&format!("- {l} — {} nodes\n", ns.len()));
+    }
+    index.push('\n');
+    if !gods.is_empty() {
+        index.push_str(
+            "## God Nodes\n(most connected concepts — the load-bearing abstractions)\n\n",
+        );
+        for g in gods {
+            let slug = index_of.get(g.id.as_str()).and_then(|i| god_slugs.get(i));
+            let l = link(&sanitize_label(&g.label), slug);
+            index.push_str(&format!("- {l} — {} connections\n", g.degree));
+        }
+        index.push('\n');
+    }
+    index.push_str("---\n\n*Generated by [graphify](https://github.com/Graphify-Labs/graphify)*");
+    pages.push(("index.md".to_string(), index));
+
+    // Stale pages go first, a case-only rename among them, so each new name reaches the disk.
+    let produced: HashSet<&str> = pages.iter().map(|(n, _)| n.as_str()).collect();
+    for name in md_files(dir)? {
+        if !produced.contains(name.as_str()) {
+            let path = dir.join(name);
+            fs::remove_file(&path).map_err(|e| path_err("remove", &path, &e))?;
+        }
+    }
+    for (name, text) in &pages {
+        write_if_changed(&dir.join(name), text)?;
+    }
+    Ok(count)
+}
