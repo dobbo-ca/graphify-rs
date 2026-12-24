@@ -46,7 +46,13 @@ fn install_in(claude: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), E
     if !args.is_empty() {
         match skill_dir.to_str() {
             Some(d) => remove_all(d)?,
-            None => std::fs::remove_dir_all(skill_dir).map_err(msg)?,
+            // a missing directory is removed already, as for `remove_all`
+            None => std::fs::remove_dir_all(skill_dir)
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(e),
+                })
+                .map_err(msg)?,
         }
         return w!(stdout, "removed {}\n", shown(skill_dir));
     }

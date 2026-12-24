@@ -94,4 +94,10 @@ fn test_install_keeps_non_utf8_claude_dir() {
     let claude = root.path().join(std::ffi::OsStr::from_bytes(b"c\xff"));
     let _ = install_in(&claude, &[], &mut Vec::new());
     assert!(!root.path().join("c\u{fffd}").exists());
+    // with no skill there, `--uninstall` succeeds
+    let no_skill = root.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    must(
+        "uninstall",
+        install_in(&no_skill, &args(&["--uninstall"]), &mut Vec::new()),
+    );
 }
