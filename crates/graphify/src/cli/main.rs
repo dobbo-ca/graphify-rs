@@ -674,9 +674,7 @@ pub(crate) fn write_outputs(
         let _ = dir.lock();
     }
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
-    // Per process: two runs at once must not rename each other's file away.
-    let pending = format!("{cache_path}.{}.pending", std::process::id());
-    remove_old_pending(&out_dir);
+    let pending = format!("{cache_path}.pending");
     // Taken now: the cache encode below empties new_cache.
     let skipped = skipped_files(files, &new_cache);
     let mut over_budget = 0;
@@ -1336,26 +1334,6 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         communities.len(),
         out_dir_for(&root)
     )
-}
-
-/// Removes the pending cache files of interrupted runs: those not written for an hour. Not by
-/// pid: a live process of another user or container looks dead.
-#[allow(clippy::disallowed_methods)] // the order of the entries does not matter
-fn remove_old_pending(out_dir: &str) {
-    let prefix = format!("{}.", cache::FILE_NAME);
-    for e in fs::read_dir(out_dir).into_iter().flatten().flatten() {
-        let pending = e
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".pending"));
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 3600));
-        if pending && old {
-            let _ = fs::remove_file(e.path());
-        }
-    }
 }
 
 /// Go `query.Load`.
