@@ -61,7 +61,7 @@ No `cc`, `bindgen`, `-sys` crate or FFI to C. `deny.toml` bans `cc`, `cmake`, `b
 
 ## Building
 
-CI builds everything: see `ci/Dockerfile` and `.github/workflows/ci.yml` (BuildKit on GitHub-hosted runners). A PR needs the `test` job; `arm64` runs on main.
+CI builds everything: see `ci/Dockerfile` and `.github/workflows/ci.yml` (BuildKit on GitHub-hosted runners). A PR needs the `ci` status: post `/ci` on the PR (write access).
 
 ## Issue tracking
 
