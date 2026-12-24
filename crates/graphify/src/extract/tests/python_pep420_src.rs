@@ -60,8 +60,8 @@ fn test_namespace_distributions_under_src_resolve_across_each_other() {
         c.iter()
             .any(|(s, g, k)| s == "PrestoHook.get_records()" && g == t && k == conf)
     };
-    // The inherited self-call is INFERRED here, as in a layout with no `src/` (Go).
-    assert!(has("DbApiHook.strip_sql_string()", "INFERRED"), "{c:?}");
+    // D-361: the base is imported, so the inherited self-call is EXTRACTED, as upstream.
+    assert!(has("DbApiHook.strip_sql_string()", "EXTRACTED"), "{c:?}");
     assert!(has("free_fn()", "EXTRACTED"), "{c:?}");
     let sql = "pkgsql/src/airflow/sql/hooks/sql.py";
     let hook = node_id(&ext, "DbApiHook", sql);
@@ -76,7 +76,7 @@ fn test_namespace_distributions_under_src_resolve_across_each_other() {
         .filter(|e| e.relation == Relation::INHERITS)
         .map(|e| (e.source.clone(), e.target.clone(), e.confidence.as_str()))
         .collect();
-    assert_eq!(inh, [(sub, hook, "INFERRED")]);
+    assert_eq!(inh, [(sub, hook, "EXTRACTED")]);
     let file = node_id(&ext, "sql.py", sql);
     let imp: Vec<_> = ext
         .edges
