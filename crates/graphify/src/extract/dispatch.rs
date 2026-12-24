@@ -32,30 +32,35 @@ use crate::model::{Confidence, Edge, Node, Relation, file_of, is_value, loc_of, 
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new())
+    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new(), &HashSet::new())
 }
 
 /// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
 /// each language on its own: an `implements` edge is resolved by name, so a Java type and a
 /// Kotlin namesake are a collision.
-/// `later` holds the ids of the later Java overloads (D-128), which are no candidates. D-394: a
-/// Kotlin class in `nested` is no second implementer of a Java interface.
+/// `later` holds the ids of the later Java overloads (D-128), which are no candidates. D-394: the
+/// Kotlin types in `nested` implement an interface only when no other type does.
 pub(crate) fn resolve_jvm_dispatch(
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
     later: &HashSet<String>,
     nested: &HashSet<String>,
 ) -> Vec<Edge> {
-    let skip = later.union(nested).cloned().collect();
-    let mut made = resolve_dispatch(nodes, edges, &[".java"], &skip);
-    made.extend(resolve_dispatch(nodes, edges, &[".kt", ".kts"], later));
+    let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested);
+    made.extend(resolve_dispatch(
+        nodes,
+        edges,
+        &[".kt", ".kts"],
+        later,
+        nested,
+    ));
     made
 }
 
 /// D-204: the same pass for Swift protocols (upstream `swift_dispatch.py`), both ends in a
 /// `.swift` file.
 pub(crate) fn resolve_swift_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    resolve_dispatch(nodes, edges, &[".swift"], &HashSet::new())
+    resolve_dispatch(nodes, edges, &[".swift"], &HashSet::new(), &HashSet::new())
 }
 
 fn resolve_dispatch(
@@ -63,6 +68,7 @@ fn resolve_dispatch(
     edges: &[Vec<Edge>],
     sfx: &[&str],
     later: &HashSet<String>,
+    nested: &HashSet<String>,
 ) -> Vec<Edge> {
     let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
     // Both ends of every edge made here are nodes of one language.
@@ -89,9 +95,7 @@ fn resolve_dispatch(
     let mut methods: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
-            if !later.contains(&e.source) {
-                implementers.entry(&e.target).or_default().insert(&e.source);
-            }
+            implementers.entry(&e.target).or_default().insert(&e.source);
         // `defines`: a C# property (#340).
         } else if (e.relation == Relation::CONTAINS
             || e.relation == Relation::METHOD
@@ -117,7 +121,10 @@ fn resolve_dispatch(
     }
 
     let mut made = Vec::new();
-    for (iface_id, impls) in &implementers {
+    for (iface_id, impls) in &mut implementers {
+        if impls.iter().any(|id| !nested.contains(*id)) {
+            impls.retain(|id| !nested.contains(*id));
+        }
         if impls.len() != 1 {
             continue;
         }

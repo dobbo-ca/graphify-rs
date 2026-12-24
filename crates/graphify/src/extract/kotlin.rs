@@ -15,9 +15,23 @@ use super::golang::field_text;
 use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::model::{Confidence, Edge, Relation};
 
-/// D-394: the receiver mark of a bare call in a nested type of a name that is an instance method
-/// of a type around it, out of its reach: only its own type and the top level can have it.
-pub(super) const KT_OWN_RECV: &str = "\x00ko:";
+/// A type as its members see it.
+struct KtScope<'a> {
+    /// D-394: the type it is nested in.
+    outer: Option<&'a KtScope<'a>>,
+    id: &'a str,
+    /// The names that have no ref in it.
+    skip: Cow<'a, HashSet<String>>,
+    /// The declared types of its properties, see [`kt_props`].
+    props: HashMap<String, String>,
+}
+
+impl KtScope<'_> {
+    /// The declared type of the property `name` of the nearest type that has one.
+    fn declared(&self, name: &str) -> Option<&String> {
+        std::iter::successors(Some(self), |s| s.outer).find_map(|s| s.props.get(name))
+    }
+}
 
 /// Go `ktCallKinds`, named by [`register_kinds`].
 static KT_CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -52,7 +66,7 @@ impl Builder {
                 // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
                 "property_declaration" => {
                     let file_id = self.file_id.clone();
-                    self.kt_calls_in(n, Some(n), &file_id, true, src);
+                    self.kt_calls_in(n, Some(n), &file_id, true, None, src);
                 }
                 "import" => self.kt_import(n, src),
                 "package_header" => self.res.go_pkg = super::java::jvm_package(n, src),
@@ -71,20 +85,13 @@ impl Builder {
         let id = self.id(&[&name]);
         self.def(&id, &name, &format!("{name}()"), line(n));
         self.kt_signature(&id, n, &HashSet::new(), src);
-        self.kt_calls(n, &id, src);
+        self.kt_calls(n, &id, None, src);
     }
 
     /// Go `ktType` records a class/interface/enum/object and the methods declared in its body.
     /// Both `class_body` and `enum_class_body` hold `function_declaration` members directly.
-    /// D-394: `outer` is the id of the type a nested one is declared in and the names that have no
-    /// ref there.
-    fn kt_type(
-        &mut self,
-        n: Node<'_>,
-        err: bool,
-        outer: Option<(&str, &HashSet<String>)>,
-        src: &[u8],
-    ) {
+    /// D-394: `outer` is the type a nested one is declared in.
+    fn kt_type(&mut self, n: Node<'_>, err: bool, outer: Option<&KtScope<'_>>, src: &[u8]) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
@@ -96,11 +103,11 @@ impl Builder {
                 self.def(&id, &name, &name, line(n));
                 id
             }
-            Some((owner_id, _)) => {
-                let id = self.child_id(owner_id, &name);
+            Some(o) => {
+                let id = self.child_id(o.id, &name);
                 self.add_node(&id, &name, line(n));
                 self.res.edges.push(Edge {
-                    source: owner_id.to_string(),
+                    source: o.id.to_string(),
                     target: id.clone(),
                     relation: Relation::CONTAINS,
                     confidence: Confidence::EXTRACTED,
@@ -117,12 +124,32 @@ impl Builder {
                 id
             }
         };
-        let mut nested = outer.map_or_else(HashSet::new, |(_, skip)| skip.clone());
-        kt_nested_types(n, src, &mut nested);
-        let skip = list_type_params(n, "type_parameters", &nested, src);
-        self.kt_supertypes(&type_id, n, outer.is_some(), &skip, src);
+        let d = &mut self.res.defs[first];
+        d.is_static = n.kind() == "object_declaration";
+        d.inner = kt_first(n, "modifiers").is_some_and(|m| {
+            (0..m.named_child_count())
+                .filter_map(|i| m.named_child(i))
+                .any(|c| node_text(c, src) == "inner")
+        });
+        // The names of the outermost type hold those nested at any depth.
+        let nested = outer.map_or_else(
+            || {
+                let mut names = HashSet::new();
+                kt_nested_types(n, src, &mut names);
+                Cow::Owned(names)
+            },
+            |o| Cow::Borrowed(&*o.skip),
+        );
+        let scope = KtScope {
+            outer,
+            id: &type_id,
+            skip: list_type_params(n, "type_parameters", &nested, src),
+            props: kt_props(n, src),
+        };
+        let skip = &*scope.skip;
+        self.kt_supertypes(&type_id, n, skip, src);
         self.kt_annotations(&type_id, n, true, src);
-        self.kt_class_params(&type_id, n, &skip, src);
+        self.kt_class_params(&type_id, n, skip, src);
         // A bare call in class-level code of a class with a supertype could bind to an inherited
         // member the extractor cannot see; the resolver's D-106 guard looks at the caller's
         // owner, which for a type is its file, so emit none rather than a provably wrong edge.
@@ -137,18 +164,20 @@ impl Builder {
                 let Some(m) = body.child(j) else { continue };
                 match m.kind() {
                     "function_declaration" => {
-                        self.kt_member(&type_id, if err { "" } else { &name }, m, &skip, src);
+                        self.kt_member(&type_id, if err { "" } else { &name }, m, &scope, src);
                     }
                     "property_declaration" => {
-                        self.kt_property(&type_id, m, &skip, src);
-                        self.kt_calls_in(m, Some(m), &type_id, bare, src);
+                        self.kt_property(&type_id, m, skip, src);
+                        self.kt_calls_in(m, Some(m), &type_id, bare, Some(&scope), src);
                     }
-                    "anonymous_initializer" => self.kt_calls_in(m, Some(m), &type_id, bare, src),
+                    "anonymous_initializer" => {
+                        self.kt_calls_in(m, Some(m), &type_id, bare, Some(&scope), src)
+                    }
                     "class_declaration" | "object_declaration" => {
-                        self.kt_type(m, err, Some((&type_id, &skip)), src);
+                        self.kt_type(m, err, Some(&scope), src);
                     }
                     "type_alias" => self.kt_alias(m, src),
-                    "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
+                    "enum_entry" => self.kt_enum_entry(&type_id, m, &scope, src),
                     "companion_object" => {
                         // Its members belong to the enclosing type.
                         for k in 0..m.named_child_count() {
@@ -161,17 +190,31 @@ impl Builder {
                                 match p.kind() {
                                     // D-198: a companion `fun` is a method of the enclosing type.
                                     "function_declaration" => {
-                                        self.kt_companion_fun(&type_id, &name, p, &skip, src);
+                                        self.kt_companion_fun(&type_id, &name, p, &scope, src);
                                     }
                                     "property_declaration" => {
-                                        self.kt_property(&type_id, p, &skip, src);
-                                        self.kt_calls_in(p, Some(p), &type_id, bare, src);
+                                        self.kt_property(&type_id, p, skip, src);
+                                        self.kt_calls_in(
+                                            p,
+                                            Some(p),
+                                            &type_id,
+                                            bare,
+                                            Some(&scope),
+                                            src,
+                                        );
                                     }
                                     "anonymous_initializer" => {
-                                        self.kt_calls_in(p, Some(p), &type_id, bare, src);
+                                        self.kt_calls_in(
+                                            p,
+                                            Some(p),
+                                            &type_id,
+                                            bare,
+                                            Some(&scope),
+                                            src,
+                                        );
                                     }
                                     "class_declaration" | "object_declaration" => {
-                                        self.kt_type(p, err, Some((&type_id, &skip)), src);
+                                        self.kt_type(p, err, Some(&scope), src);
                                     }
                                     _ => {}
                                 }
@@ -211,7 +254,7 @@ impl Builder {
         owner_id: &str,
         owner_name: &str,
         m: Node<'_>,
-        skip: &HashSet<String>,
+        scope: &KtScope<'_>,
         src: &[u8],
     ) {
         let mname = field_text(m, "name", src);
@@ -235,8 +278,8 @@ impl Builder {
             file: (&self.file).into(),
             ..Def::default()
         });
-        self.kt_signature(&mid, m, skip, src);
-        self.kt_calls(m, &mid, src);
+        self.kt_signature(&mid, m, &scope.skip, src);
+        self.kt_calls(m, &mid, Some(scope), src);
     }
 
     /// D-202: a companion `fun` is a method of the enclosing type, but upstream draws no edge
@@ -246,11 +289,15 @@ impl Builder {
         type_id: &str,
         type_name: &str,
         m: Node<'_>,
-        skip: &HashSet<String>,
+        scope: &KtScope<'_>,
         src: &[u8],
     ) {
         let (nc, nt) = (self.res.calls.len(), self.res.type_refs.len());
-        self.kt_member(type_id, "", m, skip, src);
+        let nd = self.res.defs.len();
+        self.kt_member(type_id, "", m, scope, src);
+        for d in &mut self.res.defs[nd..] {
+            d.is_static = true;
+        }
         let texts = &self.res.call_text;
         let mut i = 0;
         self.res.calls.retain(|c| {
@@ -266,7 +313,7 @@ impl Builder {
 
     /// Go `ktEnumEntry` records an enum entry as a `case_of` the enum type; an entry's anonymous
     /// class body contributes its methods to the entry.
-    fn kt_enum_entry(&mut self, type_id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
+    fn kt_enum_entry(&mut self, type_id: &str, n: Node<'_>, scope: &KtScope<'_>, src: &[u8]) {
         let cname = kt_entry_name(n, src);
         if cname.is_empty() {
             return;
@@ -291,7 +338,7 @@ impl Builder {
                 if let Some(m) = body.child(j)
                     && m.kind() == "function_declaration"
                 {
-                    self.kt_member(&cid, &cname, m, skip, src);
+                    self.kt_member(&cid, &cname, m, scope, src);
                 }
             }
         }
@@ -314,19 +361,26 @@ impl Builder {
 
     /// Go `ktCalls` walks a function body and records each call site: `f()` by the identifier,
     /// `x.f()` by the trailing member name with its receiver.
-    fn kt_calls(&mut self, fun: Node<'_>, caller_id: &str, src: &[u8]) {
-        self.kt_calls_in(fun, kt_body(fun), caller_id, true, src);
+    fn kt_calls(
+        &mut self,
+        fun: Node<'_>,
+        caller_id: &str,
+        scope: Option<&KtScope<'_>>,
+        src: &[u8],
+    ) {
+        self.kt_calls_in(fun, kt_body(fun), caller_id, true, scope, src);
     }
 
     /// graphify-rs-0gc.43 (D-110): `kt_calls` over `body`, the part of `fun` that runs: a
     /// function body, or an `init {}` block or property initializer, with the class as caller.
-    /// `bare` false drops a bare `f()` call (see `kt_type`).
+    /// `bare` false drops a bare `f()` call (see `kt_type`). `scope` is the type around `fun`.
     fn kt_calls_in(
         &mut self,
         fun: Node<'_>,
         body: Option<Node<'_>>,
         caller_id: &str,
         bare: bool,
+        scope: Option<&KtScope<'_>>,
         src: &[u8],
     ) {
         let mask = *KT_CALL_KINDS
@@ -349,23 +403,22 @@ impl Builder {
                 "identifier" if !bare => {}
                 // Upstream binds no bare call to a builtin global's name (`set(x)`).
                 "identifier" if MD_BUILTIN_GLOBALS.contains(&&*node_text(callee, src)) => {}
-                "identifier" => {
-                    let name = node_text(callee, src);
-                    if kt_out_of_reach(c, &name, src) {
-                        self.call_recv(caller_id, &name, KT_OWN_RECV, line(c));
-                    } else {
-                        self.call(caller_id, &name, line(c));
-                    }
-                }
+                "identifier" => self.call(caller_id, &node_text(callee, src), line(c)),
                 "navigation_expression" => {
                     if let Some(nm) = kt_nav_name(callee) {
                         let mut recv = recv_text(Some(callee), Some(nm), src);
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
                         // that type.
-                        if let Some(t) = declared.get(&recv).filter(|t| !t.is_empty())
-                            && (!recv.starts_with("this.") || kt_this_is_the_type(c, src))
-                        {
-                            recv.clone_from(t);
+                        let t = match recv.strip_prefix("this.") {
+                            // The property of the innermost type, whatever a local shadows (#563).
+                            Some(p) if kt_this_is_the_type(c, src) => {
+                                scope.and_then(|s| s.props.get(p))
+                            }
+                            Some(_) => None,
+                            None => declared.get(&recv).or_else(|| scope?.declared(&recv)),
+                        };
+                        if let Some(t) = t.filter(|t| !t.is_empty()).cloned() {
+                            recv = t;
                         }
                         self.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                     }
@@ -383,12 +436,13 @@ impl Builder {
         match t.kind() {
             "integral_literal" | "boolean_literal" => {}
             "user_type" => {
-                let name = kt_user_type(t, src);
-                if !skip.contains(&name)
-                    && !KT_BUILTIN.contains(name.as_str())
-                    && !JAVA_BUILTIN.contains(name.as_str())
+                let path = kt_type_path(t, src);
+                let (q, name) = kt_split(&path);
+                if !skip.contains(name)
+                    && !KT_BUILTIN.contains(name)
+                    && !JAVA_BUILTIN.contains(name)
                 {
-                    self.ref_(id, &name, "references", false, line(t));
+                    self.ref_q(id, name, "references", q, line(t));
                 }
                 self.kt_type_args(id, t, skip, src);
             }
@@ -429,16 +483,8 @@ impl Builder {
     }
 
     /// Go `ktSupertypes` records the delegation specifiers of a type: a constructor call is a
-    /// superclass, anything else an interface. A builtin base still gets a stub. D-394: the base
-    /// of a `nested` type keeps the types that qualify it (`Left.Part`).
-    fn kt_supertypes(
-        &mut self,
-        type_id: &str,
-        n: Node<'_>,
-        nested: bool,
-        skip: &HashSet<String>,
-        src: &[u8],
-    ) {
+    /// superclass, anything else an interface. A builtin base still gets a stub.
+    fn kt_supertypes(&mut self, type_id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
         for i in 0..n.named_child_count() {
             let Some(list) = n.named_child(i) else {
                 continue;
@@ -468,13 +514,9 @@ impl Builder {
                     k += 1;
                 }
                 let Some(ut) = ut else { continue };
-                self.ref_(type_id, &kt_user_type(ut, src), relation, false, line(ut));
-                if nested
-                    && let Some((q, _)) = kt_type_path(ut, src).rsplit_once('.')
-                    && let Some(t) = self.res.type_refs.last_mut()
-                {
-                    t.qual = q.to_string();
-                }
+                let path = kt_type_path(ut, src);
+                let (q, name) = kt_split(&path);
+                self.ref_q(type_id, name, relation, q, line(ut));
                 self.kt_type_args(type_id, ut, skip, src);
             }
         }
@@ -506,10 +548,11 @@ impl Builder {
                 let Some(ut) = ut.filter(|u| u.kind() == "user_type") else {
                     continue;
                 };
-                let name = kt_user_type(ut, src);
-                if !name.is_empty() && !seen.contains(&name) {
-                    self.ref_(id, &name, "references", false, line(a));
-                    seen.insert(name);
+                let path = kt_type_path(ut, src);
+                let (q, name) = kt_split(&path);
+                if !name.is_empty() && !seen.contains(name) {
+                    self.ref_q(id, name, "references", q, line(a));
+                    seen.insert(name.to_string());
                 }
                 if lits && let Some(args) = ci.and_then(|c| kt_first(c, "value_arguments")) {
                     self.kt_class_literals(id, args, &mut seen, src);
@@ -541,14 +584,14 @@ impl Builder {
                     && let Some(lhs) = lhs
                 {
                     let text = node_text(lhs, src);
-                    let name = &text[text.rfind('.').map_or(0, |i| i + 1)..];
+                    let (q, name) = kt_split(kt_unpackaged(&text));
                     if !name.is_empty()
                         && !seen.contains(name)
                         && !KT_BUILTIN.contains(name)
                         && !JAVA_BUILTIN.contains(name)
                     {
                         seen.insert(name.to_string());
-                        self.ref_(id, name, "references", false, line(n));
+                        self.ref_q(id, name, "references", q, line(n));
                     }
                     continue;
                 }
@@ -632,80 +675,69 @@ impl Builder {
     }
 }
 
-/// graphify-rs-0gc.91 (D-105): the declared type of each name a function sees: its locals, then
-/// its parameters, then the properties of the types around it. A name declared twice with
-/// different types at one level has none.
-fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashMap<String, String> {
-    fn put(m: &mut HashMap<String, String>, d: Node<'_>, t: Option<Node<'_>>, src: &[u8]) {
-        let (name, ty) = (
-            kt_entry_name(d, src),
-            t.map(|t| kt_type_name(t, src)).unwrap_or_default(),
-        );
-        let tail = ty.rsplit('.').next().unwrap_or_default();
-        if name.is_empty() || ty.is_empty() || KT_BUILTIN.contains(tail) {
-            return;
-        }
-        let clash = m.get(&name).is_some_and(|o| *o != ty);
-        m.insert(name, if clash { String::new() } else { ty });
+/// graphify-rs-0gc.91 (D-105): the type `t` of the declaration `d` goes to `m` under its name, or
+/// "" when the name has another type there.
+fn kt_put(m: &mut HashMap<String, String>, d: Node<'_>, t: Option<Node<'_>>, src: &[u8]) {
+    let (name, ty) = (
+        kt_entry_name(d, src),
+        t.map(|t| kt_type_name(t, src)).unwrap_or_default(),
+    );
+    if name.is_empty() || ty.is_empty() || KT_BUILTIN.contains(kt_split(&ty).1) {
+        return;
     }
+    let clash = m.get(&name).is_some_and(|o| *o != ty);
+    m.insert(name, if clash { String::new() } else { ty });
+}
+
+/// graphify-rs-0gc.91 (D-105): the declared types of the properties of the type `t`.
+fn kt_props(t: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut kids = Vec::new();
+    if let Some(list) =
+        kt_first(t, "primary_constructor").and_then(|pc| kt_first(pc, "class_parameters"))
+    {
+        list.named_children(&mut kids);
+        for &p in &kids {
+            if p.kind() == "class_parameter"
+                && (0..p.child_count()).any(|j| {
+                    p.child(j)
+                        .is_some_and(|c| c.kind() == "val" || c.kind() == "var")
+                })
+            {
+                kt_put(&mut out, p, kt_type_of(p), src);
+            }
+        }
+    }
+    if let Some(body) = kt_first(t, "class_body") {
+        kids.clear();
+        body.named_children(&mut kids);
+        for &p in &kids {
+            if p.kind() == "property_declaration"
+                && let Some(v) = kt_first(p, "variable_declaration")
+            {
+                kt_put(&mut out, v, kt_type_of(v), src);
+            }
+        }
+    }
+    out
+}
+
+/// graphify-rs-0gc.91 (D-105): the declared type of each parameter and local of a function. A name
+/// declared twice with different types at one level has none; a local hides a parameter, which
+/// hides a property ([`KtScope::declared`]).
+fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashMap<String, String> {
     fn locals(n: Node<'_>, m: &mut HashMap<String, String>, src: &[u8]) {
         for i in 0..n.named_child_count() {
             let Some(c) = n.named_child(i) else { continue };
             if c.kind() == "property_declaration"
                 && let Some(v) = kt_first(c, "variable_declaration")
             {
-                put(m, v, kt_type_of(v), src);
+                kt_put(m, v, kt_type_of(v), src);
             }
             locals(c, m, src);
         }
     }
-    let mut out: HashMap<String, String> = HashMap::new();
-    // Outermost first: an inner declaration overrides.
-    let mut p = fun.parent();
-    let mut owners = Vec::new();
-    while let Some(x) = p {
-        if x.kind() == "class_declaration" || x.kind() == "object_declaration" {
-            owners.push(x);
-        }
-        p = x.parent();
-    }
-    for t in owners.into_iter().rev() {
-        let mut level = HashMap::new();
-        if let Some(list) =
-            kt_first(t, "primary_constructor").and_then(|pc| kt_first(pc, "class_parameters"))
-        {
-            for i in 0..list.named_child_count() {
-                if let Some(p) = list.named_child(i)
-                    && p.kind() == "class_parameter"
-                    && (0..p.child_count()).any(|j| {
-                        p.child(j)
-                            .is_some_and(|c| c.kind() == "val" || c.kind() == "var")
-                    })
-                {
-                    put(&mut level, p, kt_type_of(p), src);
-                }
-            }
-        }
-        for i in 0..t.named_child_count() {
-            let Some(cb) = t.named_child(i) else { continue };
-            if cb.kind() != "class_body" {
-                continue;
-            }
-            for j in 0..cb.named_child_count() {
-                if let Some(p) = cb.named_child(j)
-                    && p.kind() == "property_declaration"
-                    && let Some(v) = kt_first(p, "variable_declaration")
-                {
-                    put(&mut level, v, kt_type_of(v), src);
-                }
-            }
-        }
-        // `this.x` is the property of the innermost type, whatever a local `x` shadows (#563).
-        out.retain(|k, _| !k.starts_with("this."));
-        out.extend(level.iter().map(|(k, v)| (format!("this.{k}"), v.clone())));
-        out.extend(level);
-    }
-    let mut level = HashMap::new();
+    let mut out = HashMap::new();
     for i in 0..fun.child_count() {
         let Some(c) = fun.child(i) else { continue };
         if c.kind() != "function_value_parameters" {
@@ -715,11 +747,10 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
             if let Some(p) = c.named_child(j)
                 && p.kind() == "parameter"
             {
-                put(&mut level, p, kt_type_of(p), src);
+                kt_put(&mut out, p, kt_type_of(p), src);
             }
         }
     }
-    out.extend(level);
     let mut level = HashMap::new();
     if let Some(b) = body {
         locals(b, &mut level, src);
@@ -803,11 +834,6 @@ fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
         .rfind(|c| c.kind() == "identifier")
 }
 
-/// The `class_body` or `enum_class_body` of a type.
-fn kt_class_body(n: Node<'_>) -> Option<Node<'_>> {
-    kt_first(n, "class_body").or_else(|| kt_first(n, "enum_class_body"))
-}
-
 /// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. No ref to one
 /// is made (D-394), so none may bind to a namesake elsewhere.
 fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
@@ -833,69 +859,34 @@ fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
     }
 }
 
-/// Go `ktUserType`: the name a user_type ends in (`a.b.C<D>` -> `C`).
-fn kt_user_type(t: Node<'_>, src: &[u8]) -> String {
-    let mut name = String::new();
-    for i in 0..t.named_child_count() {
-        if let Some(c) = t.named_child(i)
-            && c.kind() == "identifier"
-        {
-            name = node_text(c, src).into_owned();
-        }
-    }
-    name
-}
-
-/// D-394: a user_type without its package and type arguments (`a.b.C<D>.E` -> `C.E`): a package
-/// segment does not start with an upper-case letter.
+/// The path of a user_type without its package and type arguments (`a.b.C<D>.E` -> `C.E`).
 fn kt_type_path(t: Node<'_>, src: &[u8]) -> String {
-    let ids = (0..t.named_child_count()).filter_map(|i| t.named_child(i));
-    let segs: Vec<_> = ids
+    let segs: Vec<_> = (0..t.named_child_count())
+        .filter_map(|i| t.named_child(i))
         .filter(|c| c.kind() == "identifier")
         .map(|c| node_text(c, src))
         .collect();
-    let package = |s: &&Cow<'_, str>| !s.starts_with(gostd::unicode::is_upper);
-    let at = segs.iter().take_while(package).count();
-    segs[at.min(segs.len().saturating_sub(1))..].join(".")
+    kt_unpackaged(&segs.join(".")).to_string()
 }
 
-/// D-394: whether the bare call `call` in a nested type names an instance method of a type around
-/// it that it cannot reach: only an `inner class` sees the instance of the type it is in, and a
-/// companion or a nested object sees none. The nearest type with a method of the name decides.
-fn kt_out_of_reach(call: Node<'_>, name: &str, src: &[u8]) -> bool {
-    let has = |body: Node<'_>| {
-        (0..body.named_child_count())
-            .filter_map(|i| body.named_child(i))
-            .any(|m| m.kind() == "function_declaration" && field_text(m, "name", src) == name)
-    };
-    let (mut own, mut reach) = (true, true);
-    let mut p = call.parent();
-    while let Some(x) = p {
-        match x.kind() {
-            "companion_object" => reach = false,
-            "class_declaration" | "object_declaration" => {
-                let body = kt_class_body(x);
-                let companion = body
-                    .and_then(|b| kt_first(b, "companion_object"))
-                    .and_then(kt_class_body);
-                if companion.is_some_and(has) {
-                    return false;
-                }
-                if body.is_some_and(has) {
-                    return !own && !reach && x.kind() == "class_declaration";
-                }
-                own = false;
-                reach &= kt_first(x, "modifiers").is_some_and(|m| {
-                    (0..m.named_child_count())
-                        .filter_map(|i| m.named_child(i))
-                        .any(|c| node_text(c, src) == "inner")
-                });
-            }
-            _ => {}
-        }
-        p = x.parent();
+/// D-394: `path` without its package, the segments before the first with an upper-case initial.
+fn kt_unpackaged(mut path: &str) -> &str {
+    while let Some((head, rest)) = path.split_once('.')
+        && !kt_upper(head)
+    {
+        path = rest;
     }
-    false
+    path
+}
+
+/// D-394: whether the name `s` is written as a type's.
+pub(super) fn kt_upper(s: &str) -> bool {
+    s.starts_with(gostd::unicode::is_upper)
+}
+
+/// The types that qualify the last name of `path`, and that name.
+fn kt_split(path: &str) -> (&str, &str) {
+    path.rsplit_once('.').unwrap_or(("", path))
 }
 
 /// Go `ktTypeOf`: the first type child of `n`.
@@ -914,13 +905,13 @@ fn kt_first<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
 
 /// Go `listTypeParams` (`csharp.go:1031`; private copy until graphify-rs-ihc.28 ports it):
 /// `skip` plus the names in the `list_kind` child of `n`.
-fn list_type_params(
+fn list_type_params<'s>(
     n: Node<'_>,
     list_kind: &str,
-    skip: &HashSet<String>,
+    skip: &'s HashSet<String>,
     src: &[u8],
-) -> HashSet<String> {
-    let mut out = skip.clone();
+) -> Cow<'s, HashSet<String>> {
+    let mut out = Cow::Borrowed(skip);
     for i in 0..n.child_count() {
         let Some(list) = n.child(i) else { continue };
         if list.kind() != list_kind {
@@ -934,7 +925,7 @@ fn list_type_params(
                 .filter_map(|k| p.named_child(k))
                 .find(|c| c.kind() == "identifier")
             {
-                out.insert(node_text(id, src).into_owned());
+                out.to_mut().insert(node_text(id, src).into_owned());
             }
         }
     }

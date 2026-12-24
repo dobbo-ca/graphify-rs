@@ -835,6 +835,109 @@ fn test_kotlin_nested_bases_bind_by_scope() {
     assert_eq!(got, set(&want));
 }
 
+/// #433 (D-394): a nested type that is no `inner class` has no instance of the outer type: not for
+/// a method the outer type inherits, nor has a companion `fun`; the statics of a base stay in reach.
+#[test]
+fn test_kotlin_nested_calls_skip_an_inherited_instance_method() {
+    let base = "fun log() {}\nopen class Base {\n fun log() {}\n companion object {\n  fun make() {}\n }\n}\n";
+    let main = "class Main : Base() {\n class S {\n  fun f() {\n   log()\n   make()\n  }\n }\n object O {\n  fun g() { log() }\n }\n inner class I {\n  fun h() { log() }\n }\n class C : Base() {\n  companion object {\n   fun k() { log() }\n  }\n }\n}\n";
+    let obj = "object Reg : Base() {\n class T {\n  fun f() { log() }\n }\n}\n";
+    let got = kt_edges(&[("A.kt", &format!("{base}{main}{obj}"))], &["calls"]);
+    let want = [
+        "main_s_f calls log",
+        "main_s_f calls base_make",
+        "main_o_g calls log",
+        "main_i_h calls base_log",
+        "main_c_k calls log",
+        "reg_t_f calls base_log",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): an import of a nested type, or of a member of an object, names that one; when it is
+/// outside the corpus a nested caller gets no edge to a namesake.
+#[test]
+fn test_kotlin_import_of_a_nested_type() {
+    let lib = "package lib\nclass Box {\n open class Item {\n  fun size() {}\n }\n companion object {\n  fun make() {}\n }\n}\n";
+    let other = "package b\nopen class Item {\n fun size() {}\n}\nopen class Builder {\n fun url() {}\n}\nclass Request {\n fun make() {}\n}\n";
+    let src = "package a\nimport lib.Box.Item\nimport lib.Box.Companion.make\nimport okhttp3.Request\nimport okhttp3.Request.Builder\nclass Client {\n class Call {\n  fun build(i: Item, q: Builder) {\n   Item()\n   i.size()\n   make()\n   Builder()\n   q.url()\n   Request.Builder()\n   Request.make()\n   val b: Request.Builder = x()\n   b.url()\n  }\n }\n class Sub : Item()\n class Own : Builder()\n}\nfun top() { Item() }\n";
+    let got = kt_edges(
+        &[("A.kt", src), ("B.kt", other), ("Lib.kt", lib)],
+        &["calls", "references", "inherits"],
+    );
+    let want = [
+        "client_call_build calls lib_kt_box_item",
+        "client_call_build calls lib_kt_box_item_size",
+        "client_call_build calls lib_kt_box_make",
+        "client_call_build references lib_kt_box_item",
+        "client_call_build references builder",
+        "client_sub inherits lib_kt_box_item",
+        "client_own inherits builder",
+        "top calls lib_kt_box_item",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a qualified type in a nested type is the one its path names, not a namesake.
+#[test]
+fn test_kotlin_nested_qualified_references() {
+    let src = "package a\nclass ListScreen {\n @Row.Mark(Row.Holder::class)\n class Adapter {\n  val all: List<Row.Holder> = x()\n  fun bind(h: Row.Holder, e: Map.Entry<String, Int>) {\n   h.show()\n   e.show()\n  }\n }\n}\nclass Row {\n class Holder {\n  fun show() {}\n }\n annotation class Mark\n}\n";
+    let other = "package z\nclass Holder {\n fun show() {}\n}\nclass Entry {\n fun show() {}\n}\nclass Mark\n";
+    let got = kt_edges(&[("A.kt", src), ("B.kt", other)], &["calls", "references"]);
+    let want = [
+        "listscreen_adapter references row_mark",
+        "listscreen_adapter references row_holder",
+        "listscreen_adapter_bind references row_holder",
+        "listscreen_adapter_bind references entry",
+        "listscreen_adapter_bind calls row_holder_show",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a nested implementer (a test double) counts only when no other type implements the
+/// interface, so an edge of the type outside stays.
+#[test]
+fn test_kotlin_nested_implementer_dispatch() {
+    let api = "interface Api {\n fun load()\n}\n";
+    let real = "class Real : Api {\n override fun load() {}\n}\n";
+    let fake = "class ATest {\n class Fake : Api {\n  override fun load() {}\n }\n}\n";
+    let two = "class BTest {\n class Fake : Api {\n  override fun load() {}\n }\n}\n";
+    for (srcs, want) in [
+        (
+            vec![api, real, fake, two],
+            &["api_load dispatches_to real_load"][..],
+        ),
+        (vec![api, fake], &["api_load dispatches_to atest_fake_load"]),
+        (vec![api, fake, two], &[]),
+    ] {
+        let src = srcs.concat();
+        assert_eq!(
+            kt_edges(&[("A.kt", &src)], &["dispatches_to"]),
+            set(want),
+            "{src}"
+        );
+    }
+}
+
+/// #433 (D-394): the scopes around a call are not read once per call: large and deep types stay
+/// fast (a debug build took 12 s for 1000 methods and 28 s for 400 levels).
+#[test]
+fn test_kotlin_large_and_deep_types_stay_fast() {
+    let calls = " a()\n b()\n c()\n d()\n e()\n".repeat(2);
+    let wide: String = (0..1000)
+        .map(|i| format!(" fun m{i}() {{\n{calls} }}\n"))
+        .collect();
+    let deep = 400;
+    let nest = |i| format!("class N{i} {{\n fun f{i}() {{ g{i}() }}\n");
+    let mut src = format!("class Wide {{\n{wide}}}\n");
+    src.extend((0..deep).map(nest));
+    src.push_str(&"}\n".repeat(deep));
+    let start = std::time::Instant::now();
+    let r = crate::extract::file_from_bytes("A.kt", src.as_bytes());
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(r.calls.len(), 10_000 + deep);
+}
+
 /// #433 (D-394): a nested Kotlin type is no rival of a Java, C++ or C# type of its name, nor of
 /// the one Java implementer of an interface.
 #[test]

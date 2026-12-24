@@ -40,6 +40,10 @@ pub struct Def {
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
     pub returns: Text,
+    /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
+    pub inner: bool,
+    /// D-394: a Kotlin `object`, or a `fun` of a companion: reached without an instance.
+    pub is_static: bool,
 }
 
 impl Def {
@@ -68,6 +72,8 @@ gostd::json_fields!(decode Def, "extract.Def", {
     mods => "Mods" omitempty,
     func => "Func" omitempty,
     returns => "Returns" omitempty,
+    inner => "Inner" omitempty,
+    is_static => "Static" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value
@@ -129,7 +135,8 @@ pub struct TypeRef {
     pub loc: Loc,
     pub stub: bool,
     pub deco: bool,
-    /// C# (D-393): the qualifier as written, then `` `n`` for n type arguments.
+    /// C# (D-393): the qualifier as written, then `` `n`` for n type arguments. Kotlin (D-394): the
+    /// types before the name, read only in a nested type.
     pub qual: Text,
     pub arg: bool,
     /// A C# stub shared by every file under the bare name's id.

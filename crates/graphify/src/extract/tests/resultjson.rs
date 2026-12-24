@@ -57,6 +57,8 @@ fn full() -> Result {
                 mods: s(6).into(),
                 func: false,
                 returns: s(7).into(),
+                inner: true,
+                is_static: true,
             },
             Def {
                 id: s(5).into(),
