@@ -918,7 +918,7 @@ fn resolve_all(
     // Names used as a base type: a stub for one is never bound to a function.
     // Upstream `_is_type_like_definition`: every sourced code node whose label has no `(` and no
     // `.` is one (a struct field too), by its label without punctuation.
-    let type_like: OnceCell<HashMap<String, Vec<&str>>> = OnceCell::new();
+    let type_like: OnceCell<HashMap<String, Vec<(&str, &str)>>> = OnceCell::new();
     let mut rb_consts: Option<RbConsts> = None;
     let base_names: HashSet<&str> = results
         .iter()
@@ -1240,7 +1240,7 @@ fn resolve_all(
                             java_anon.insert(&e.target);
                         }
                     }
-                    let mut m: HashMap<String, Vec<&str>> = HashMap::new();
+                    let mut m: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
                         if n.file_type != "code"
@@ -1260,15 +1260,21 @@ fn resolve_all(
                             continue;
                         }
                         let v = m.entry(alnum(l)).or_default();
-                        if !v.contains(&n.id.as_str()) {
-                            v.push(&n.id);
+                        if !v.iter().any(|(id, _)| *id == n.id) {
+                            v.push((&n.id, &n.source_file));
                         }
                     }
                     m
                 });
                 let all = tl.get(&alnum(&name)).map_or(&[][..], Vec::as_slice);
-                tgt = if let [one] = all {
-                    (*one).to_string()
+                tgt = if let [(one, file)] = all {
+                    // Another language family's lone node is no such type: a stub stays. The
+                    // node's own file says so, for a node with no definition.
+                    if langfamily::cross(&t.file, file) {
+                        String::new()
+                    } else {
+                        (*one).to_string()
+                    }
                 } else if base_names.contains(name.as_str()) {
                     String::new()
                 } else {
