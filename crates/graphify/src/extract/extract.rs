@@ -472,7 +472,9 @@ pub struct Result {
     /// (inherent or trait, its `self`, `pub`), `.s\tT.m` for one of an `impl` that writes the
     /// type as a path and `.t\tT` for a type the file declares. D-411: of the top of the file,
     /// `.T\tT\tpub\tcfg` for a type, `.u\tname\tpath\torig\tpub\tcfg` for a `use` binding and
-    /// `.g\tpath\tpub\tcfg` for a glob and `.x` for a macro call among its items.
+    /// `.g\tpath\tpub\tcfg` for a glob and `.x` for a macro call among its items. D-414:
+    /// `.f\tT\tfield\ttype` for a typed field of a struct at the top and `.o\tT\ttype` for an
+    /// `impl` there of a `T` from another file (`type` as `rust.rs` keys it).
     pub rs_mods: Vec<String>,
     /// #442: callers whose self call is not trusted: `id` when the parser recovered from an
     /// error in the function, `id\0callee` for a `::f()` or `\f()` call.

@@ -4957,3 +4957,75 @@ fn test_rust_marker_alone_cfg_spellings_and_cfg_on_a_macro() {
         assert!(files_go_calls(&files).is_empty(), "{attr}");
     }
 }
+
+/// The source files of what the calls of `caller` reach.
+fn call_files(files: &[(&str, &str)], caller: &str) -> Vec<String> {
+    let ext = run(files);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).unwrap();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == caller)
+        .map(|e| node(&e.target).source_file.clone())
+        .collect()
+}
+
+// D-414.
+#[test]
+fn test_rust_impl_in_another_file_than_its_type_binds() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod svc;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n",
+    );
+    let svc = (
+        "src/svc/mod.rs",
+        "pub mod ops;\nuse crate::db::Pg;\npub struct Service { db: Pg }\n",
+    );
+    for import in [
+        "use super::Service;",
+        "use super::*;",
+        "use crate::svc::Service;",
+    ] {
+        let ops = format!("{import}\nimpl Service {{ pub fn run(&self) {{ self.db.get(); }} }}\n");
+        let files = [
+            lib,
+            db,
+            svc,
+            ("src/svc/ops.rs", ops.as_str()),
+            (
+                "src/app.rs",
+                "use crate::svc::Service;\nfn go(s: &Service) { s.run(); }\n",
+            ),
+        ];
+        assert_eq!(
+            call_files(&files, "Service.run()"),
+            ["src/db.rs"],
+            "{import}"
+        );
+        assert_eq!(call_files(&files, "go()"), ["src/svc/ops.rs"], "{import}");
+    }
+}
+
+#[test]
+fn test_rust_method_that_two_files_give_a_type_makes_no_edge() {
+    let files = [
+        (
+            "src/lib.rs",
+            "pub mod db;\npub mod a;\npub mod b;\npub mod app;\n",
+        ),
+        ("src/db.rs", "pub struct Pg;\n"),
+        (
+            "src/a.rs",
+            "use crate::db::Pg;\npub trait A { fn get(&self); }\nimpl A for Pg { fn get(&self) {} }\n",
+        ),
+        (
+            "src/b.rs",
+            "use crate::db::Pg;\npub trait B { fn get(&self); }\nimpl B for Pg { fn get(&self) {} }\n",
+        ),
+        (
+            "src/app.rs",
+            "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+        ),
+    ];
+    assert!(call_files(&files, "go()").is_empty());
+}

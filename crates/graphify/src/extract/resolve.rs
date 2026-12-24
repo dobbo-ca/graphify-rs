@@ -37,7 +37,9 @@ use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
-use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV, rs_root_path};
+use super::rust::{
+    RS_LOCAL_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV, RS_USED_RECV, rs_root_path,
+};
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, file_of, rel};
@@ -337,6 +339,28 @@ fn resolve_all(
                     .or_default();
                 if !contains(ms, &e.target) && !jlater.contains(&e.target) {
                     ms.push(e.target.clone());
+                }
+            }
+        }
+    }
+
+    // D-414: a Rust method of an `impl` away from its type is one of that type too.
+    let outside = rs_crates.outside_methods(&corpus);
+    if !outside.is_empty() {
+        let mut types: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+            for d in r.defs.iter().filter(|d| text(&owner, &d.id).is_empty()) {
+                types
+                    .entry((r.file.as_str(), d.name.as_str()))
+                    .or_default()
+                    .push(&d.id);
+            }
+        }
+        for (file, ty, name, id) in &outside {
+            if let Some([cls]) = types.get(&(file.as_str(), ty.as_str())).map(Vec::as_slice) {
+                let ms = typed_methods.entry(format!("{cls}\x00{name}")).or_default();
+                if !contains(ms, id) {
+                    ms.push(id.clone());
                 }
             }
         }
@@ -2765,6 +2789,10 @@ struct RsCrates {
     globs: HashMap<String, Vec<RsUse>>,
     /// The files with a macro call among their items.
     macros: HashSet<String>,
+    /// A file, a struct at its top and a field to the key of the field's type.
+    fields: HashMap<(String, String, String), String>,
+    /// A file and the self type of an `impl` there that another file declares, to its key.
+    owners: HashMap<(String, String), String>,
     /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
     foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
 }
@@ -2906,6 +2934,15 @@ impl RsCrates {
                     };
                     let key = (r.file.clone(), name.to_string());
                     self.uses.entry(key).or_default().push(u);
+                }
+                (Some(".f"), Some(t)) => {
+                    let field = p.next().unwrap_or("").to_string();
+                    let key = (r.file.clone(), t.to_string(), field);
+                    self.fields.insert(key, p.next().unwrap_or("").to_string());
+                }
+                (Some(".o"), Some(t)) => {
+                    let key = (r.file.clone(), t.to_string());
+                    self.owners.insert(key, p.next().unwrap_or("").to_string());
                 }
                 (Some(".x"), None) => {
                     self.macros.insert(r.file.clone());
@@ -3149,6 +3186,30 @@ impl RsCrates {
             return None;
         }
         Some(files)
+    }
+
+    /// The one type that the key `path\x01name` of `from` names: its file and name there.
+    fn declared(&self, from: &str, key: &str, corpus: &Corpus) -> Option<(String, String)> {
+        let (path, name) = key.split_once('\x01')?;
+        let found = self.find_type(from, path, name, corpus)?;
+        (found.len() == 1).then(|| found.into_iter().next())?
+    }
+
+    /// D-414: each method of an `impl` in another file than its type, as the type's file and name,
+    /// the method name and id.
+    fn outside_methods(&self, corpus: &Corpus) -> Vec<(String, String, String, String)> {
+        let mut out: Vec<_> = self
+            .methods
+            .iter()
+            .filter_map(|(id, (file, label, _))| {
+                let (ty, m) = label.split_once('.')?;
+                let key = self.owners.get(&(file.clone(), ty.to_string()))?;
+                let (decl, name) = self.declared(file, key, corpus)?;
+                Some((decl, name, m.to_string(), id.clone()))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// The type `name` that `from` takes from the module or, after `*`, from the globs `path`: the
@@ -4157,6 +4218,28 @@ impl<'a> Binder<'a, '_> {
                         );
                     }
                 }
+                // D-414: `self.field.m()` in an `impl` away from its type: the field as the file of
+                // the type keys it, read from there.
+                if let Some(rest) = typed.strip_prefix('\x03')
+                    && let Some((owner_key, field)) = rest.split_once('\x03')
+                {
+                    let at = self.rs_crates.declared(&r.file, owner_key, corpus);
+                    let ty = at.and_then(|(file, name)| {
+                        let key = (file, name, field.to_string());
+                        self.rs_crates.fields.get_key_value(&key)
+                    });
+                    typed = match ty {
+                        Some(((file, ..), ty)) => {
+                            typed_file = file;
+                            ty.clone()
+                        }
+                        None => String::new(),
+                    };
+                    if typed.starts_with('\x02') && RS_POINTER_METHODS.contains(&c.callee.as_str())
+                    {
+                        continue;
+                    }
+                }
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
                     // Rust: `\x02` marks a type behind `Arc`, `Rc` or `Box`. A method that the
@@ -4188,7 +4271,7 @@ impl<'a> Binder<'a, '_> {
                     }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
-                        let Some(found) = self.rs_crates.find_type(&r.file, hint, typed, corpus)
+                        let Some(found) = self.rs_crates.find_type(typed_file, hint, typed, corpus)
                         else {
                             continue;
                         };
@@ -4223,6 +4306,15 @@ impl<'a> Binder<'a, '_> {
                     if rust
                         && wrapped
                         && (typed.is_empty() || self.rs_crates.pointer_methods.contains(&c.callee))
+                    {
+                        continue;
+                    }
+                    // Rust: two `impl`s give the type the method: neither is picked, by type or
+                    // by name.
+                    if rust
+                        && hits.is_empty()
+                        && cls.len() == 1
+                        && ids(self.typed_methods, &format!("{}\x00{}", cls[0], c.callee)).len() > 1
                     {
                         continue;
                     }

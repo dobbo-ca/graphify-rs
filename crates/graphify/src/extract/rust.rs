@@ -60,6 +60,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             field_types: HashMap::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
+            impl_owner: None,
             scopes: HashMap::new(),
             mod_depth: 0,
         };
@@ -128,6 +129,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .extend(types.iter().map(|t| format!(".t\t{t}")));
         rs_top_facts(root, src, &mut ex.b.res.rs_mods);
         ex.rust_field_pass(root);
+        ex.field_facts(root.start_byte());
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
         // Consts, then variants, then fields: a new kind never renames a node of an older kind.
@@ -1112,7 +1114,7 @@ fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
 
 /// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
 /// through a typed receiver may not reach the type inside.
-const RS_POINTER_METHODS: [&str; 17] = [
+pub(crate) const RS_POINTER_METHODS: [&str; 17] = [
     "to_string",
     "clone",
     "clone_from",
@@ -1205,6 +1207,8 @@ struct Ex<'a> {
     type_decls: HashMap<String, usize>,
     /// The scope of the impl being walked, when its self type may be typed by the field table.
     impl_scope: Option<u32>,
+    /// The key of the self type of the impl being walked, when another file declares it.
+    impl_owner: Option<String>,
     /// Each file or inline `mod` scope to the names it imports from this crate and the types it
     /// declares.
     scopes: HashMap<u32, Scope>,
@@ -1671,6 +1675,23 @@ impl Ex<'_> {
         self.scopes.insert(n.start_byte(), scope);
     }
 
+    /// The `.f` facts of the file: the fields of the structs at its top, for an `impl` elsewhere.
+    fn field_facts(&mut self, top: u32) {
+        let mut out: Vec<String> = self
+            .field_types
+            .iter()
+            .filter(|(_, ty)| !ty.is_empty())
+            .filter_map(|(k, ty)| {
+                let (scope, rest) = k.split_once('\0')?;
+                let (name, field) = rest.split_once('\0')?;
+                (scope == top.to_string() && self.type_decls.get(name) == Some(&1))
+                    .then(|| format!(".f\t{name}\t{field}\t{ty}"))
+            })
+            .collect();
+        out.sort();
+        self.b.res.rs_mods.append(&mut out);
+    }
+
     /// Whether only a glob of the scope can say what `ty` is.
     fn by_glob(&self, ty: &str, scope: &Scope) -> bool {
         !scope.globs.is_empty()
@@ -2034,8 +2055,21 @@ impl Ex<'_> {
             && self.type_decls.get(&type_name) == Some(&1))
         .then(|| field_scope(n))
         .flatten();
+        // D-414: a type that a `use` or a glob brings from another file.
+        self.impl_owner = (bare
+            && !self.tparams.contains(&type_name)
+            && !self.type_decls.contains_key(&type_name))
+        .then(|| field_scope(n))
+        .flatten()
+        .and_then(|s| self.scopes.get(&s))
+        .map(|s| self.type_key(type_name.clone(), s, mod_depth(n)))
+        .filter(|k| k.contains('\x01'));
+        if let Some(k) = self.impl_owner.as_ref().filter(|_| mod_depth(n) == 0) {
+            self.b.res.rs_mods.push(format!(".o\t{type_name}\t{k}"));
+        }
         self.rust_impl_body(n, &type_name);
         self.impl_scope = None;
+        self.impl_owner = None;
         self.tparams = outer;
     }
 
@@ -2123,7 +2157,7 @@ impl Ex<'_> {
 
     /// The declared type of the field `f` names when `f` is `self.field`: `f` is the callee of
     /// `self.field.m()`, so its `value` is the `self.field` expression.
-    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<&String> {
+    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<String> {
         let o = f.child_by_field_name("value")?;
         if o.kind() != "field_expression"
             || node_text(o.child_by_field_name("value")?, self.src) != "self"
@@ -2131,9 +2165,14 @@ impl Ex<'_> {
             return None;
         }
         let fname = node_text(o.child_by_field_name("field")?, self.src);
+        // `\x03`: the resolver reads the field from the file that declares the type.
+        if let Some(k) = &self.impl_owner {
+            return Some(format!("\x03{k}\x03{fname}"));
+        }
         self.field_types
             .get(&format!("{}\0{}\0{fname}", self.impl_scope?, owner?))
             .filter(|t| !t.is_empty())
+            .cloned()
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -2299,7 +2338,7 @@ impl Ex<'_> {
                                 if !nested_impl(c, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
-                                        .or_else(|| local_type(&locals, f, func, src))
+                                        .or_else(|| local_type(&locals, f, func, src).cloned())
                                 {
                                     // `\x02`: the pointer answers these itself, so a bare `\x02`
                                     // tells the resolver that the call binds to nothing.
@@ -2308,7 +2347,7 @@ impl Ex<'_> {
                                     {
                                         "\x02"
                                     } else {
-                                        t
+                                        &t
                                     };
                                     recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
                                 }
