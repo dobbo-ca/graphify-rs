@@ -88,9 +88,23 @@ const CASES: &[Case] = &[
         ],
     ),
     (
-        "ambiguous absolute drops",
+        "the module at the scan root wins over a nested one",
         &[("src/a.py", "import b\n"), ("src/b.py", ""), ("b.py", "")],
-        &["src_a_py imports b"],
+        &["src_a_py imports_from b_py"],
+    ),
+    (
+        "two nested holders and none at the root drop",
+        &[("x/y/a.py", "import b\n"), ("x/y/b.py", ""), ("x/b.py", "")],
+        &["x_y_a_py imports b"],
+    ),
+    (
+        "a stdlib name at the root and beside the importer drops",
+        &[
+            ("s/a.py", "import logging\n"),
+            ("s/logging.py", ""),
+            ("logging.py", ""),
+        ],
+        &["s_a_py imports logging"],
     ),
     (
         "the importer is no second root",
@@ -105,10 +119,11 @@ const CASES: &[Case] = &[
     (
         "a package's __init__ is a holder of its own name",
         &[
-            ("old/pkg/__init__.py", "import pkg\n"),
-            ("pkg/__init__.py", ""),
+            ("x/old/pkg/__init__.py", "import pkg\n"),
+            ("x/pkg/__init__.py", ""),
+            ("x/old/a.py", ""),
         ],
-        &["old_pkg_init_py imports pkg"],
+        &["x_old_pkg_init_py imports pkg"],
     ),
     (
         "a package before the module of its name",

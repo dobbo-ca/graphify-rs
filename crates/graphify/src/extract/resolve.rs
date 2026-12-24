@@ -6721,9 +6721,24 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
     if dots > 0 {
         return probe(&path::join(&[&dir, &"../".repeat(dots - 1)]));
     }
-    let mut found = probe(".");
+    let root = probe(".");
+    // D-362: the module at the scan root wins over a nested namesake, as upstream; a loose file
+    // of a stdlib name does not.
+    if !root.is_empty()
+        && root != from
+        && (root.ends_with("__init__.py")
+            || !PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")))
+    {
+        return root;
+    }
     // The importer alone holds the name.
     let mut own = false;
+    let mut found = String::new();
+    if root == from && !from.ends_with("__init__.py") {
+        own = true;
+    } else {
+        found = root;
+    }
     // Go loops until "."; an absolute path would loop forever at "/" there.
     while dir != "." && dir != "/" {
         // A package's siblings are not importable by bare name.
