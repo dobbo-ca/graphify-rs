@@ -240,6 +240,7 @@ fn full() -> Result {
         plain_c: true,
         rust_only: vec![s(24)],
         rb_classes: vec!["a_rb_point".to_string()],
+        no_recursion: vec!["a_f".to_string()],
         rs_mods: vec!["db".to_string()],
     }
 }

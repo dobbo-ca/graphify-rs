@@ -694,7 +694,12 @@ impl Ex<'_> {
         tps: &HashSet<String>,
     ) {
         let bodies = cs_bodies(fn_node);
+        self.b.distrust_broken(bodies.first().copied(), caller_id);
         let src = self.src;
+        // #442: a bare call of the method's own name whose arguments its parameters cannot take
+        // calls another function. Outside a type the overloads share one node.
+        let own_name = field_text(fn_node, "name", src);
+        let (low, arity, variadic) = cs_shape(fn_node.child_by_field_name("parameters"), src);
         let mut skip = tps.clone();
         skip.extend(self.own_nested.iter().cloned());
         let mask = *CALL_KINDS
@@ -721,6 +726,17 @@ impl Ex<'_> {
             let Some(f) = c.child_by_field_name("function") else {
                 return true;
             };
+            let bare = match f.kind() {
+                "identifier" => Some(f),
+                "generic_name" => named(f).find(|id| id.kind() == "identifier"),
+                _ => None,
+            };
+            if let Some(x) = bare
+                && node_text(x, src) == own_name
+                && (cs_argc(c) < low || (!variadic && cs_argc(c) > arity))
+            {
+                b.res.no_recursion.push(format!("{caller_id}\0{own_name}"));
+            }
             let mut name = None;
             let mut recv = None;
             match f.kind() {

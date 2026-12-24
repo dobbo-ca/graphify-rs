@@ -1601,6 +1601,10 @@ fn resolve_all(
     } else {
         java_arities(results)
     };
+    let no_recursion: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| r.no_recursion.iter().map(String::as_str))
+        .collect();
     let binder = Binder {
         anon: &anon,
         arities: &arities,
@@ -1650,6 +1654,7 @@ fn resolve_all(
         refd: &refd,
         jvm_imp: &jvm_imp,
         jovl: &jovl,
+        no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
         rs_crates: &rs_crates,
@@ -3123,6 +3128,8 @@ struct Binder<'a, 'j> {
     jvm_imp: &'a HashMap<Key2, String>,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
+    /// #442: see `Result::no_recursion`.
+    no_recursion: &'a HashSet<&'a str>,
     /// Rust `Def`s whose node is not a function: a type that took the id of a function.
     rs_not_fn: &'a HashSet<String>,
     rs_trait_method: &'a HashSet<String>,
@@ -4598,8 +4605,35 @@ impl<'a> Binder<'a, '_> {
                         None => String::new(),
                     };
                 }
+                // #442: a function that calls itself keeps the edge, where upstream does.
+                // An overload that calls its name calls another signature.
+                let recursion = tgt == c.caller_id
+                    && !prop
+                    && !ind
+                    && {
+                        let recv = if c.recv.is_empty() {
+                            None
+                        } else {
+                            // Upstream defers PHP `self::f()` and `static::f()`.
+                            let deferred =
+                                r.file.ends_with(".php") && matches!(&*c.recv, "self" | "static");
+                            Some(is_self && !sup && !deferred)
+                        };
+                        let method = !text(owner, &c.caller_id).is_empty();
+                        keeps_recursion(&r.file, recv, method)
+                    }
+                    && !self.no_recursion.contains(c.caller_id.as_str())
+                    && !self
+                        .no_recursion
+                        .contains(format!("{}\0{}", c.caller_id, c.callee).as_str())
+                    && !(r.file.ends_with(".cs") && self.cs.overloaded(&tgt))
+                    && !(r.file.ends_with(".java")
+                        && self
+                            .jovl
+                            .values()
+                            .any(|g| g.len() > 1 && g.iter().any(|o| o.0 == tgt)));
                 if tgt.is_empty()
-                    || tgt == c.caller_id
+                    || (tgt == c.caller_id && !recursion)
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
@@ -5166,6 +5200,31 @@ fn self_recv(recv: &str) -> Option<bool> {
         "self" | "this" | "cls" | "$this" | "@self" | "Self" | "static" => Some(false),
         "super" | "super()" | "parent" | "base" => Some(true),
         _ => None,
+    }
+}
+
+/// #442: whether a call that binds to its own caller is an edge, in `file`. `self_recv` is
+/// `None` for a bare call, else whether the receiver is the object itself (not `super`, not
+/// another value: those only fell back to the caller by name). The languages are those whose
+/// upstream 0.9.126 extractor keeps such a call; Go, Rust, Zig and the rest drop it.
+fn keeps_recursion(file: &str, self_recv: Option<bool>, method: bool) -> bool {
+    let family = langfamily::of(file);
+    if !matches!(
+        family,
+        "jsts" | "py" | "jvm" | "native" | "dotnet" | "ruby" | "php" | "lua" | "julia"
+    ) || matches!(path::ext(file), ".m" | ".mm")
+    {
+        return false;
+    }
+    match self_recv {
+        // In these a bare name in a method is not the method: it needs `self.` or `this.`
+        // (the Ruby extractor records its own bare sends as `self`).
+        None => !(method && matches!(family, "py" | "jsts" | "php" | "ruby")),
+        // Upstream defers `this.f()` of Java, C# and C++.
+        Some(own) => {
+            own && !matches!(path::ext(file), ".java" | ".cs")
+                && (family != "native" || path::ext(file) == ".swift")
+        }
     }
 }
 

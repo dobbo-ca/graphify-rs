@@ -1838,6 +1838,7 @@ impl Cpp {
         if body.is_none() {
             return;
         }
+        self.b.distrust_broken(body, caller_id);
         let mut path = self.nsp.clone();
         path.extend(
             self.qual
@@ -1929,6 +1930,11 @@ impl Cpp {
                     }
                     if let Some(nm) = nm {
                         let recv = recv_text(Some(func), Some(nm), src);
+                        // `::read()` in `File::read` is the global one, no recursion.
+                        if recv.is_empty() {
+                            let name = cpp_name_text(Some(nm), src);
+                            self.b.res.no_recursion.push(format!("{caller_id}\0{name}"));
+                        }
                         // A template parameter is no class: `T::template Tick<int>()` binds nothing.
                         if !self.t_params.contains(&recv) {
                             self.b.call_recv(

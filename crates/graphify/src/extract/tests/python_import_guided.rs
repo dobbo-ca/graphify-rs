@@ -92,24 +92,21 @@ fn test_import_guided_skips_member_call() {
     );
 }
 
-// TestImportGuidedSkipsSelfEdge checks that import evidence never emits a
-// self-edge when the imported symbol resolves back to the caller.
+// graphify-go TestImportGuidedSkipsSelfEdge, turned by #442: `def run` shadows the import of
+// itself, so `run()` in it is recursion. One edge, from the in-file binding (import evidence
+// adds none).
 #[test]
-fn test_import_guided_skips_self_edge() {
-    // run imports itself by name from its own module; the unique (main, run)
-    // def is run itself, so no edge may be emitted.
+fn test_import_of_itself_is_one_recursive_edge() {
     let ext = resolve_py(&[(
         "main.py",
         "from main import run\n\n\ndef run():\n    return run()\n",
     )]);
-    for e in &ext.edges {
-        assert!(
-            !(e.relation == Relation::CALLS && e.source == e.target),
-            "unexpected self calls edge {}->{}",
-            e.source,
-            e.target
-        );
-    }
+    let own: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && e.source == e.target)
+        .collect();
+    assert_eq!(own.len(), 1);
 }
 
 // TestImportGuidedNonAliased checks the plain `from M import N` form (local name
