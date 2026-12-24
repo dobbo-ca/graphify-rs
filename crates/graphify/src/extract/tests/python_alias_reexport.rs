@@ -116,3 +116,21 @@ fn test_call_qualifier_and_quoted_alias() {
     let got = edges(&[("a.py", a), ("b.py", N)], "a.py");
     assert_eq!(got, [("references".into(), "b.py".into(), "N".into())]);
 }
+
+#[test]
+fn test_class_passed_on_by_assignment_keeps_its_reference() {
+    let main = "from pkg.types import N\n\ndef f(x: N):\n    pass\n";
+    let got = edges(
+        &[
+            ("pkg/_impl.py", N),
+            ("pkg/types.py", "from pkg import _impl\nN = _impl.N\n"),
+            ("far/x.py", N),
+            ("pkg/main.py", main),
+        ],
+        "pkg/main.py",
+    );
+    assert_eq!(
+        got,
+        [("references".into(), "pkg/_impl.py".into(), "N".into())]
+    );
+}

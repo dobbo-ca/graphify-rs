@@ -716,15 +716,18 @@ fn resolve_all(
             classes.extend(not_fn.map(|n| n.id.as_str()));
         }
     }
-    // D-366: (file, name) of each Python module-level type alias.
-    let py_alias: HashSet<Key2> = results
-        .iter()
-        .flat_map(|r| {
-            (r.nodes.iter())
-                .filter(|n| n.attributes.get(PY_VALUE).is_some_and(|v| v == "alias"))
-                .map(|n| k2(&r.file, &n.label))
-        })
-        .collect();
+    // D-366: (file, name) of each Python module-level type alias, and of each other variable.
+    let py_values = |kind: &str| -> HashSet<Key2> {
+        results
+            .iter()
+            .flat_map(|r| {
+                (r.nodes.iter())
+                    .filter(|n| n.attributes.get(PY_VALUE).is_some_and(|v| v == kind))
+                    .map(|n| k2(&r.file, &n.label))
+            })
+            .collect()
+    };
+    let (py_alias, py_vars) = (py_values("alias"), py_values("var"));
     let py = Py {
         corpus: &corpus,
         local: &local,
@@ -1265,6 +1268,11 @@ fn resolve_all(
                     && all.len() > 1
                     && let Some(imports) = alias.get(name.as_str())
                     && let f = text(&id_file, &tgt)
+                    // a module that assigns the name (`N = _impl.N`) can pass any class on
+                    && !imports.iter().any(|a| {
+                        let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                        py_vars.contains(&k2(&module, &a.imported))
+                    })
                     // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
                     && !imports.iter().any(|a| {
                         // `from . import N` names no module to compare with
