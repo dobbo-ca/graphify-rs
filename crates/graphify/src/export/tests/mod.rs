@@ -8,6 +8,7 @@ use crate::model::Graph;
 
 mod export;
 mod formats;
+mod obsidian;
 mod okf;
 mod oldnodes;
 mod push;
