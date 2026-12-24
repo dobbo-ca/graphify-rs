@@ -1115,7 +1115,7 @@ fn subgraph_to_text(
 }
 
 /// Python `repr` of a str: single quotes unless the text has a `'` and no `"`.
-fn py_repr(s: &str) -> String {
+pub(crate) fn py_repr(s: &str) -> String {
     let q = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {

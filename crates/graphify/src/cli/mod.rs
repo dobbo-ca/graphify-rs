@@ -13,6 +13,7 @@ macro_rules! w {
 
 mod claude;
 mod clone;
+mod diagnose;
 mod githead;
 mod gitref;
 mod hook_guard;
@@ -165,6 +166,8 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"diff" => main::cmd_diff(rest, stdout, stderr),
         b"merge-driver" => main::cmd_merge_driver(rest, stdout, stderr),
         b"validate" => main::cmd_validate(rest, stdout, stderr),
+        b"diagnose" => diagnose::cmd_diagnose(rest, stdout),
+        b"benchmark" => diagnose::cmd_benchmark(rest, stdout),
         // Go `cmdServe` (`serve.go`): plan Task 22.
         b"serve" => serve::cmd_serve(rest, stdout, stderr),
         b"save-result" => save_result::cmd_save_result(rest, stdout, stderr),
@@ -230,6 +233,8 @@ usage:
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots
   graphify merge-driver <base> <current> <other>  git merge driver: union-merge two graph.json files
   graphify validate            check graph.json for structural problems
+  graphify diagnose multigraph report same-endpoint edge collapse risk [--graph path --json --max-examples N --directed|--undirected --extract-path path]
+  graphify benchmark [graph.json]  token reduction of graph queries against reading the whole corpus
   graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, Cypher (neo4j, falkordb) a Markdown wiki, an Obsidian vault, graph.html, graph.svg or a call-flow page (callflow-html: [--report f] [--sections f] [--output f] [--lang l] [--max-sections n] [--diagram-scale x] [--max-diagram-nodes n] [--max-diagram-edges n]) [--graph path] [--labels path] [--dir path] [--node-limit n] [--no-viz] [--push uri --user u --password p, loopback only]
