@@ -4646,10 +4646,12 @@ fn test_rust_method_that_rustc_may_not_pick_makes_no_edge() {
         let got = go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]);
         assert!(got.is_empty(), "{db}{extra}: {got:?}");
     }
-    // An inherent method of another file comes before the trait's.
+    // An inherent method of another file comes before the trait's (D-414 binds it).
     let db = format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n");
     let extra = "use crate::db::Pg;\nimpl Pg { pub fn m(&self) {} }\n";
-    assert!(go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]).is_empty());
+    let app = ("src/app.rs", call);
+    let files = [lib, ("src/db.rs", &db), ("src/extra.rs", extra), app];
+    assert_eq!(call_files(&files, "go()"), ["src/extra.rs"]);
     // `impl Tr for x::Pg` beside a `Pg` of the file is another type's.
     let db = format!("{tr}impl Tr for x::Pg {{ fn m(&self) {{}} }}\n");
     assert!(go_calls(call, &[lib, ("src/db.rs", &db)]).is_empty());
@@ -4956,4 +4958,249 @@ fn test_rust_marker_alone_cfg_spellings_and_cfg_on_a_macro() {
         let files = [("src/lib.rs", lib.as_str()), types, app];
         assert!(files_go_calls(&files).is_empty(), "{attr}");
     }
+}
+
+/// The source files of what the calls of `caller` reach.
+fn call_files(files: &[(&str, &str)], caller: &str) -> Vec<String> {
+    let ext = run(files);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).unwrap();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == caller)
+        .map(|e| node(&e.target).source_file.clone())
+        .collect()
+}
+
+// D-414.
+#[test]
+fn test_rust_impl_in_another_file_than_its_type_binds() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod svc;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n",
+    );
+    let svc = (
+        "src/svc/mod.rs",
+        "pub mod ops;\nuse crate::db::Pg;\npub struct Service { db: Pg }\n",
+    );
+    for import in [
+        "use super::Service;",
+        "use super::*;",
+        "use crate::svc::Service;",
+    ] {
+        let ops = format!("{import}\nimpl Service {{ pub fn run(&self) {{ self.db.get(); }} }}\n");
+        let files = [
+            lib,
+            db,
+            svc,
+            ("src/svc/ops.rs", ops.as_str()),
+            (
+                "src/app.rs",
+                "use crate::svc::Service;\nfn go(s: &Service) { s.run(); }\n",
+            ),
+        ];
+        assert_eq!(
+            call_files(&files, "Service.run()"),
+            ["src/db.rs"],
+            "{import}"
+        );
+        assert_eq!(call_files(&files, "go()"), ["src/svc/ops.rs"], "{import}");
+    }
+}
+
+#[test]
+fn test_rust_method_that_two_files_give_a_type_makes_no_edge() {
+    let files = [
+        (
+            "src/lib.rs",
+            "pub mod db;\npub mod a;\npub mod b;\npub mod app;\n",
+        ),
+        ("src/db.rs", "pub struct Pg;\n"),
+        (
+            "src/a.rs",
+            "use crate::db::Pg;\npub trait A { fn get(&self); }\nimpl A for Pg { fn get(&self) {} }\n",
+        ),
+        (
+            "src/b.rs",
+            "use crate::db::Pg;\npub trait B { fn get(&self); }\nimpl B for Pg { fn get(&self) {} }\n",
+        ),
+        (
+            "src/app.rs",
+            "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+        ),
+    ];
+    assert!(call_files(&files, "go()").is_empty());
+}
+
+#[test]
+fn test_rust_outside_impl_that_rustc_would_not_pick_makes_no_edge() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod a;\n#[cfg(test)]\npub mod fake;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let call = "use crate::db::Pg;\nuse crate::a::A;\nfn go(p: &Pg) { p.m(); }\n";
+    let head = "use crate::db::Pg;\npub trait B { fn m(&self); }\n";
+    for (a, fake) in [
+        // The trait is not in scope at the caller.
+        (format!("pub trait A {{}}\n{head}impl B for Pg {{ fn m(&self) {{}} }}\n"), String::new()),
+        // Another type's: a slice, a type argument, a `cfg`.
+        ("use crate::db::Pg;\npub trait A { fn m(&self) {} }\nimpl A for [Pg] { fn m(&self) {} }\n".to_string(), String::new()),
+        ("use crate::db::Pg;\npub trait A { fn m(&self) {} }\nimpl Pg<u8> { pub fn m(&self) {} }\n".to_string(), String::new()),
+        ("pub trait A { fn m(&self); }\n".to_string(), "use crate::db::Pg;\nimpl crate::a::A for Pg { fn m(&self) {} }\n".to_string()),
+        // A `pub(super)` method is not seen from `src/app.rs`'s sibling directory.
+        ("pub trait A {}\n".to_string(), String::new()),
+    ] {
+        let got = go_calls(call, &[lib, db, ("src/a.rs", &a), ("src/fake.rs", &fake)]);
+        assert!(got.is_empty(), "{a}{fake}: {got:?}");
+    }
+    // The inherent one comes before a trait's of the same `self`.
+    let files = [
+        lib,
+        (
+            "src/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+        ),
+        (
+            "src/a.rs",
+            "use crate::db::Pg;\npub trait A { fn m(&self); }\nimpl A for Pg { fn m(&self) {} }\n",
+        ),
+        ("src/app.rs", call),
+    ];
+    assert_eq!(call_files(&files, "go()"), ["src/db.rs"]);
+}
+
+#[test]
+fn test_rust_pub_super_method_of_an_outside_type_is_seen_in_the_parent_module() {
+    let s = "pub struct Store;\nimpl Store { pub(super) fn load(&self) {} }\n";
+    let used = "use self::store::Store;\npub struct S { store: Store }\nimpl S { pub fn run(&self) { self.store.load(); } }\n";
+    for (lib, store, parent) in [
+        ("mod a;\n", "src/a/store.rs", "src/a.rs"),
+        ("mod a;\n", "src/a/store/mod.rs", "src/a/mod.rs"),
+    ] {
+        let parent_text = format!("mod store;\n{used}");
+        let files = [("src/lib.rs", lib), (store, s), (parent, &parent_text)];
+        assert_eq!(call_files(&files, "S.run()"), [store], "{store}");
+    }
+    let files = [
+        ("src/lib.rs", "mod store;\nmod app;\n"),
+        (
+            "src/store/mod.rs",
+            &s.replace("pub(super)", "pub(in crate)"),
+        ),
+        (
+            "src/app.rs",
+            "use crate::store::Store;\nfn go(s: &Store) { s.load(); }\n",
+        ),
+    ];
+    assert_eq!(call_files(&files, "go()"), ["src/store/mod.rs"]);
+}
+
+#[test]
+fn test_rust_glob_out_of_the_crate_brings_no_trait_and_cfg_attr_keeps_an_impl() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub trait A { fn describe(&self) {} }\npub struct Pg;\nimpl A for Pg {}\n",
+    );
+    let b = "use crate::db::Pg;\npub trait B { fn describe(&self); }\nimpl B for Pg { fn describe(&self) {} }\n";
+    let app =
+        "use std::io::prelude::*;\nuse crate::db::{A, Pg};\nfn go(p: &Pg) { p.describe(); }\n";
+    let got = call_files(&[lib, db, ("src/b.rs", b), ("src/app.rs", app)], "go()");
+    assert!(!got.contains(&"src/b.rs".to_string()), "{got:?}");
+
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let b = "use crate::db::Pg;\n#[cfg_attr(feature = \"s\", allow(dead_code))]\nimpl Pg { pub fn get(&self) {} }\n";
+    let app = "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n";
+    let files = [lib, db, ("src/b.rs", b), ("src/app.rs", app)];
+    assert_eq!(call_files(&files, "go()"), ["src/b.rs"]);
+}
+
+#[test]
+fn test_rust_a_namesake_trait_or_a_glob_without_the_trait_brings_no_outside_method() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod b;\npub mod util;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let b = (
+        "src/b.rs",
+        "use crate::db::Pg;\npub trait Ext { fn describe(&self) {} }\nimpl Ext for Pg { fn describe(&self) {} }\n",
+    );
+    let util = ("src/util.rs", "pub trait Ext { fn describe(&self) {} }\n");
+    let go = |uses: &str| {
+        let app = format!("use crate::db::Pg;\n{uses}\nfn go(p: &Pg) {{ p.describe(); }}\n");
+        call_files(&[lib, db, b, util, ("src/app.rs", &app)], "go()")
+    };
+    for uses in [
+        "trait Ext { fn describe(&self) {} }",
+        "use crate::util::Ext;",
+        "use std::io::Ext;",
+        "use crate::util::*;",
+    ] {
+        assert!(!go(uses).contains(&"src/b.rs".to_string()), "{uses}");
+    }
+    for uses in [
+        "use crate::b::Ext;",
+        "use crate::b::Ext as E;",
+        "use crate::b::*;",
+    ] {
+        assert_eq!(go(uses), ["src/b.rs"], "{uses}");
+    }
+}
+
+#[test]
+fn test_rust_cfg_on_a_method_and_narrow_visibility_make_no_outside_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+    );
+    let call = |b: &str| {
+        let b = format!("use crate::db::Pg;\n{b}\n");
+        call_files(&[lib, db, ("src/b.rs", &b), app], "go()")
+    };
+    for b in [
+        "impl Pg { #[cfg(unix)] pub fn get(&self) {} }",
+        "impl Pg { pub(in self) fn get(&self) {} }",
+        "mod m { use super::Pg; impl Pg { pub(super) fn get(&self) {} } }",
+    ] {
+        assert!(call(b).is_empty(), "{b}");
+    }
+    for b in [
+        "impl Pg { #[inline] pub fn get(&self) {} }",
+        "impl Pg { pub ( crate ) fn get(&self) {} }",
+        "impl Pg { pub(in crate) fn get(&self) {} }",
+    ] {
+        assert_eq!(call(b), ["src/b.rs"], "{b}");
+    }
+}
+
+#[test]
+fn test_rust_outside_impl_beside_a_cfg_const_two_underscores_and_inline_traits() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod b;\npub mod util;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let util = (
+        "src/util.rs",
+        "pub trait A {}\npub trait Ext {}\npub mod v1 { pub trait Ext { fn get(&self) {} } }\npub mod v2 { pub trait Ext { fn get(&self) {} } }\n",
+    );
+    let go = |b: &str, uses: &str| {
+        let b = format!("use crate::db::Pg;\n{b}\n");
+        let app = format!("use crate::db::Pg;\n{uses}\nfn go(p: &Pg) {{ p.get(); }}\n");
+        call_files(
+            &[lib, db, util, ("src/b.rs", &b), ("src/app.rs", &app)],
+            "go()",
+        )
+    };
+    let cfg_const = "impl Pg { #[cfg(unix)] pub const A: u8 = 1; pub fn get(&self) {} }";
+    assert_eq!(go(cfg_const, ""), ["src/b.rs"]);
+    let ext = "pub trait Ext { fn get(&self); }\nimpl Ext for Pg { fn get(&self) {} }";
+    let two = "use crate::util::A as _;\nuse crate::b::Ext as _;";
+    assert_eq!(go(ext, two), ["src/b.rs"]);
+    let v1 = "use crate::util::v1::Ext;\nimpl Ext for Pg { fn get(&self) {} }";
+    assert!(go(v1, "use crate::util::v2::Ext;").is_empty());
 }

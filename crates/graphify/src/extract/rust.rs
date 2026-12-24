@@ -58,8 +58,10 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             roots: HashMap::new(),
             mods: Vec::new(),
             field_types: HashMap::new(),
+            no_cfg_items: HashSet::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
+            impl_owner: None,
             scopes: HashMap::new(),
             mod_depth: 0,
         };
@@ -127,7 +129,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .rs_mods
             .extend(types.iter().map(|t| format!(".t\t{t}")));
         rs_top_facts(root, src, &mut ex.b.res.rs_mods);
+        ex.no_cfg_items = rs_no_cfg_items(root, src);
         ex.rust_field_pass(root);
+        ex.field_facts(root.start_byte());
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
         // Consts, then variants, then fields: a new kind never renames a node of an older kind.
@@ -507,12 +511,19 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                         let name = field_text(c, "name", src);
                         out.push(format!(".T\t{name}\t{public}\t{cfg}"));
                     }
+                    "mod_item" if cfg == 1 => {
+                        out.push(format!(".c\t{}", field_text(c, "name", src)));
+                    }
                     "use_declaration" => {
                         let mut leaves = Vec::new();
                         if let Some(a) = c.child_by_field_name("argument") {
                             use_leaves(a, "", src, &mut leaves);
                         }
-                        for (name, path, orig) in leaves {
+                        for (mut name, path, orig) in leaves {
+                            // Two `as _` of one file are two traits, not one name.
+                            if name == "_" {
+                                name = format!("_{orig}");
+                            }
                             let path = rs_rooted(&path, &mods).unwrap_or_default();
                             out.push(match name.as_str() {
                                 "*" => format!(".g\t{path}\t{public}\t{cfg}"),
@@ -1081,6 +1092,28 @@ fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
     head == format!("crate::{module}") || head == "crate" && matches!(&*module, "lib" | "main")
 }
 
+/// The start bytes of the items of the file `root` under no `cfg`: none from an attribute right
+/// above them, none from an inner one of the file.
+fn rs_no_cfg_items(root: Node<'_>, src: &[u8]) -> HashSet<u32> {
+    let mut items = Vec::new();
+    root.children(&mut items);
+    let mut out = HashSet::new();
+    let mut cfg = false;
+    for c in items {
+        match c.kind() {
+            "attribute_item" => cfg |= rs_names_cfg(c, src),
+            "inner_attribute_item" if rs_names_cfg(c, src) => return HashSet::new(),
+            "line_comment" | "block_comment" => {}
+            _ => {
+                if !std::mem::take(&mut cfg) {
+                    out.insert(c.start_byte());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
 fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
     let Some(ps) = m.child_by_field_name("parameters") else {
@@ -1112,7 +1145,7 @@ fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
 
 /// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
 /// through a typed receiver may not reach the type inside.
-const RS_POINTER_METHODS: [&str; 17] = [
+pub(crate) const RS_POINTER_METHODS: [&str; 17] = [
     "to_string",
     "clone",
     "clone_from",
@@ -1201,10 +1234,14 @@ struct Ex<'a> {
     /// `Struct\0field` to the name of the type the field is declared with, for `self.field.m()`
     /// calls. A struct declared twice with different types for a field clears it.
     field_types: HashMap<String, String>,
+    /// The items of the file under no `cfg` ([`rs_no_cfg_items`]).
+    no_cfg_items: HashSet<u32>,
     /// How often the file declares each type name, in any scope and as any kind.
     type_decls: HashMap<String, usize>,
     /// The scope of the impl being walked, when its self type may be typed by the field table.
     impl_scope: Option<u32>,
+    /// The key of the self type of the impl being walked, when another file declares it.
+    impl_owner: Option<String>,
     /// Each file or inline `mod` scope to the names it imports from this crate and the types it
     /// declares.
     scopes: HashMap<u32, Scope>,
@@ -1671,6 +1708,23 @@ impl Ex<'_> {
         self.scopes.insert(n.start_byte(), scope);
     }
 
+    /// The `.f` facts of the file: the fields of the structs at its top, for an `impl` elsewhere.
+    fn field_facts(&mut self, top: u32) {
+        let mut out: Vec<String> = self
+            .field_types
+            .iter()
+            .filter(|(_, ty)| !ty.is_empty())
+            .filter_map(|(k, ty)| {
+                let (scope, rest) = k.split_once('\0')?;
+                let (name, field) = rest.split_once('\0')?;
+                (scope == top.to_string() && self.type_decls.get(name) == Some(&1))
+                    .then(|| format!(".f\t{name}\t{field}\t{ty}"))
+            })
+            .collect();
+        out.sort();
+        self.b.res.rs_mods.append(&mut out);
+    }
+
     /// Whether only a glob of the scope can say what `ty` is.
     fn by_glob(&self, ty: &str, scope: &Scope) -> bool {
         !scope.globs.is_empty()
@@ -2034,8 +2088,18 @@ impl Ex<'_> {
             && self.type_decls.get(&type_name) == Some(&1))
         .then(|| field_scope(n))
         .flatten();
+        // D-414: a type that a `use` or a glob brings from another file.
+        self.impl_owner = (bare
+            && !self.tparams.contains(&type_name)
+            && !self.type_decls.contains_key(&type_name))
+        .then(|| field_scope(n))
+        .flatten()
+        .and_then(|s| self.scopes.get(&s))
+        .map(|s| self.type_key(type_name.clone(), s, mod_depth(n)))
+        .filter(|k| k.contains('\x01'));
         self.rust_impl_body(n, &type_name);
         self.impl_scope = None;
+        self.impl_owner = None;
         self.tparams = outer;
     }
 
@@ -2054,20 +2118,71 @@ impl Ex<'_> {
         let written = written.as_deref().unwrap_or("");
         let path = written.split('<').next().unwrap_or("");
         let scoped = path.contains("::") && !rs_own_path(path, &self.b.file, mod_depth(n));
+        // No concrete type argument (`impl Conn<Open>`) and no `cfg`.
+        let plain = self.no_cfg_items.contains(&n.start_byte())
+            && n.child_by_field_name("type")
+                .and_then(|t| t.child_by_field_name("type_arguments"))
+                .is_none_or(|a| {
+                    (0..a.named_child_count())
+                        .filter_map(|i| a.named_child(i))
+                        .all(|a| {
+                            a.kind() == "lifetime"
+                                || self.tparams.contains(&*node_text(a, self.src))
+                        })
+                });
+        // A `cfg` above a method, or an inner one of the body.
+        let (mut cfg, mut cfg_body) = (false, false);
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
+            match m.kind() {
+                "attribute_item" => cfg |= rs_names_cfg(m, self.src),
+                "inner_attribute_item" => cfg_body |= rs_names_cfg(m, self.src),
+                "function_item" | "line_comment" | "block_comment" => {}
+                // Another item took the attribute.
+                _ => cfg = false,
+            }
             if m.kind() == "function_item" {
+                let cfg = std::mem::take(&mut cfg) || cfg_body;
                 self.rust_method(type_name, &type_id, m, false);
                 let name = field_text(m, "name", self.src);
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
-                let public = u8::from(
-                    (0..m.child_count())
-                        .filter_map(|i| m.child(i))
-                        .any(|c| c.kind() == "visibility_modifier"),
-                );
+                let seen_by = (0..m.child_count())
+                    .filter_map(|i| m.child(i))
+                    .find(|c| c.kind() == "visibility_modifier")
+                    .map(|c| {
+                        let mut v = node_text(c, self.src).into_owned();
+                        v.retain(|c| !gostd::unicode::is_space(c));
+                        v
+                    });
+                // 1: the crate and beyond; 2: the parent module; 0: the module of the file.
+                let public = match seen_by.as_deref() {
+                    Some("pub" | "pub(crate)" | "pub(incrate)") => 1,
+                    Some("pub(self)" | "pub(inself)") => 0,
+                    // `super` in an inline `mod` does not leave the file. A path names an
+                    // ancestor module: the parent at least.
+                    Some(v)
+                        if mod_depth(n) == 0 && (v == "pub(super)" || v.starts_with("pub(in")) =>
+                    {
+                        2
+                    }
+                    _ => 0,
+                };
+                let of = trait_.as_deref().unwrap_or("");
+                // D-414: only a plain `impl` of the type, at the top and under no `cfg`, gives
+                // the type of another file its methods.
+                let owner = self
+                    .impl_owner
+                    .as_ref()
+                    .filter(|_| plain && !cfg && mod_depth(n) == 0)
+                    .cloned();
                 let mods = &mut self.b.res.rs_mods;
-                mods.push(format!(".m\t{type_name}.{name}\t{kind}\t{on}\t{public}"));
+                mods.push(format!(
+                    ".m\t{type_name}.{name}\t{kind}\t{on}\t{public}\t{of}"
+                ));
+                if let Some(k) = owner {
+                    mods.push(format!(".o\t{type_name}.{name}\t{k}"));
+                }
                 if scoped {
                     mods.push(format!(".s\t{type_name}.{name}"));
                 }
@@ -2123,7 +2238,7 @@ impl Ex<'_> {
 
     /// The declared type of the field `f` names when `f` is `self.field`: `f` is the callee of
     /// `self.field.m()`, so its `value` is the `self.field` expression.
-    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<&String> {
+    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<String> {
         let o = f.child_by_field_name("value")?;
         if o.kind() != "field_expression"
             || node_text(o.child_by_field_name("value")?, self.src) != "self"
@@ -2131,9 +2246,14 @@ impl Ex<'_> {
             return None;
         }
         let fname = node_text(o.child_by_field_name("field")?, self.src);
+        // `\x03`: the resolver reads the field from the file that declares the type.
+        if let Some(k) = &self.impl_owner {
+            return Some(format!("\x03{k}\x03{fname}"));
+        }
         self.field_types
             .get(&format!("{}\0{}\0{fname}", self.impl_scope?, owner?))
             .filter(|t| !t.is_empty())
+            .cloned()
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -2299,7 +2419,7 @@ impl Ex<'_> {
                                 if !nested_impl(c, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
-                                        .or_else(|| local_type(&locals, f, func, src))
+                                        .or_else(|| local_type(&locals, f, func, src).cloned())
                                 {
                                     // `\x02`: the pointer answers these itself, so a bare `\x02`
                                     // tells the resolver that the call binds to nothing.
@@ -2308,7 +2428,7 @@ impl Ex<'_> {
                                     {
                                         "\x02"
                                     } else {
-                                        t
+                                        &t
                                     };
                                     recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
                                 }
