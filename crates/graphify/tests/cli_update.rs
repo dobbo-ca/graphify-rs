@@ -200,9 +200,31 @@ fn update_waits_for_the_lock_before_its_scan() {
     let root = TempDir::new();
     let r = root.path();
     root.write("a.go", "package p\n\nfunc A() {}\n");
+    // old enough for the stat cache to trust it
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("a.go"))
+        .and_then(|f| f.set_modified(old))
+        .expect("set mtime");
     ok_in(r, &["build", s(r)], &[]);
     let held = std::fs::File::open(root.join("graphify-out")).expect("open");
     held.lock().expect("lock");
+    // nothing to write: no wait
+    let mut idle = common::graphify(&["update", s(r)])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("run graphify");
+    let start = std::time::Instant::now();
+    while idle.try_wait().expect("wait").is_none() {
+        if start.elapsed().as_secs() > 60 {
+            let _ = idle.kill();
+            panic!("an update with nothing to do waits for the lock");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(idle.wait().expect("wait").success());
+    root.write("c.go", "package p\n\nfunc Early() {}\n");
     let mut child = common::graphify(&["update", s(r)])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

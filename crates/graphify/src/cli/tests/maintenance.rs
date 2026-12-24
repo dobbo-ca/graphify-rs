@@ -482,4 +482,9 @@ fn a_read_only_hook_is_rewritten_with_a_warning() {
         assert_eq!(mode & 0o777, 0o555);
     }
     assert_eq!(read(&hook).as_bytes(), FOREIGN);
+    // the warning stops nothing: the other hooks are installed too
+    install_ok(root.path());
+    for h in MANAGED_GIT_HOOKS {
+        assert!(read(&hook_file(&root, h)).contains(HOOK_MARKER), "{h}");
+    }
 }

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -666,6 +667,35 @@ fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File>, Error> {
     Ok(Some(dir))
 }
 
+/// [`lock_out`] that does not wait: `None` also when another process holds the lock.
+fn try_lock_out(out_dir: &str) -> Option<fs::File> {
+    let dir = fs::File::open(out_dir).ok()?;
+    match dir.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => None,
+        _ => Some(dir),
+    }
+}
+
+/// Whether `dir` is still the directory at `path`: a lock on a removed one guards nothing.
+fn still_at(dir: &fs::File, path: &str) -> bool {
+    match (dir.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// The lock on the directory now at `out_dir`: `held`, else a new one.
+pub(crate) fn lock_current(
+    held: Option<fs::File>,
+    out_dir: &str,
+    stderr: Out<'_>,
+) -> Result<Option<fs::File>, Error> {
+    match held.filter(|dir| still_at(dir, out_dir)) {
+        Some(dir) => Ok(Some(dir)),
+        None => lock_out(out_dir, stderr),
+    }
+}
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -691,10 +721,7 @@ pub(crate) fn write_outputs(
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
     // A first build has no directory before its scan, so it locks only here.
-    let _lock = match held {
-        Some(dir) => Some(dir),
-        None => lock_out(&out_dir, stderr)?,
-    };
+    let _lock = lock_current(held, &out_dir, stderr)?;
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
     let pending = format!("{cache_path}.pending");
     // Taken now: the cache encode below empties new_cache.
@@ -1292,37 +1319,54 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
     let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
-    let held = lock_out(&out_dir_for(&root), stderr)?;
-    // Started here so the walk and the cache load hide it.
-    let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
-    let mut manifests = start_manifests(&root, no_manifests);
-    let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
-    let files = &rep.files;
-    warn_walk_report(&rep, stderr)?;
-    if files.is_empty() {
-        return Err(no_files(&root));
-    }
-    let (prev_stat, out) = check.map(|h| joined(h.join())).unwrap_or_default();
-    if let Some(out) = &out
-        && same_files(files, &prev_stat)
-        // Fall through on a manifest error: the full path reports it.
-        && let Ok(mres) = manifests.append(Vec::new())
-        && let flags = out_flags(no_manifests, cargo, no_cluster, &mres)
-        && (outputs_current(&root, &rep, out, &flags)
-            || move_commit(&root, &rep, out, &prev_stat, &flags))
-    {
-        return w!(
-            stdout,
-            "updated graph: {} files (0 reparsed, {} reused, 0 removed) · {} nodes · {} edges · {} communities → {}\n",
-            files.len(),
-            files.len(),
-            out.nodes,
-            out.edges,
-            out.communities,
-            out_dir_for(&root)
-        );
-    }
     let out_dir = out_dir_for(&root);
+    // Does not wait here: a run with nothing to write needs no lock.
+    let mut held = try_lock_out(&out_dir);
+    let (mut manifests, rep) = loop {
+        // Started here so the walk and the cache load hide it.
+        let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
+        let mut manifests = start_manifests(&root, no_manifests);
+        let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
+        let files = &rep.files;
+        if files.is_empty() {
+            warn_walk_report(&rep, stderr)?;
+            return Err(no_files(&root));
+        }
+        let (prev_stat, out) = check.map(|h| joined(h.join())).unwrap_or_default();
+        if let Some(out) = &out
+            && same_files(files, &prev_stat)
+            // Fall through on a manifest error: the full path reports it.
+            && let Ok(mres) = manifests.append(Vec::new())
+            && let flags = out_flags(no_manifests, cargo, no_cluster, &mres)
+            && (outputs_current(&root, &rep, out, &flags)
+                // this one writes, so only under the lock
+                || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
+                    && move_commit(&root, &rep, out, &prev_stat, &flags)))
+        {
+            warn_walk_report(&rep, stderr)?;
+            return w!(
+                stdout,
+                "updated graph: {} files (0 reparsed, {} reused, 0 removed) · {} nodes · {} edges · {} communities → {}\n",
+                files.len(),
+                files.len(),
+                out.nodes,
+                out.edges,
+                out.communities,
+                out_dir
+            );
+        }
+        // Something to write: wait for the other writer, then scan again, so that an older scan
+        // cannot write last.
+        if held.is_none() {
+            held = lock_out(&out_dir, stderr)?;
+            if held.is_some() {
+                continue;
+            }
+        }
+        warn_walk_report(&rep, stderr)?;
+        break (manifests, rep);
+    };
+    let files = &rep.files;
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
     let mut prev = Some(cache::load(Path::new(&cache_path), &cache_stamp(), workers));
     if cache::stale(Path::new(&cache_path), &cache_stamp()) {
