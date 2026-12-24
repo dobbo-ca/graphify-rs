@@ -823,7 +823,7 @@ impl<'t> Py<'t> {
         let mut parent: HashMap<String, String> = HashMap::new();
         // Types and bound names cover the whole function, so a receiver is resolved only after
         // the walk.
-        struct Site {
+        struct Site<'n> {
             caller: String,
             callee: String,
             recv: String,
@@ -833,6 +833,8 @@ impl<'t> Py<'t> {
             at: u32,
             /// D-137: an attribute read, not a call.
             prop: bool,
+            /// D-364: the node of a bare call.
+            call: Option<Node<'n>>,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
@@ -958,6 +960,7 @@ impl<'t> Py<'t> {
                         local: inn.local,
                         at: c.start_byte(),
                         prop: true,
+                        call: None,
                     });
                 }
                 return true;
@@ -987,6 +990,7 @@ impl<'t> Py<'t> {
                     local: false,
                     at: c.start_byte(),
                     prop: false,
+                    call: Some(c),
                 }),
                 "attribute" => {
                     if let Some(a) = f.child_by_field_name("attribute") {
@@ -999,6 +1003,7 @@ impl<'t> Py<'t> {
                             local: inn.local,
                             at: c.start_byte(),
                             prop: false,
+                            call: None,
                         });
                     }
                 }
@@ -1030,6 +1035,7 @@ impl<'t> Py<'t> {
             (val, false)
         };
         let mut reads: HashSet<(String, String, String)> = HashSet::new();
+        let mut shadows = PyShadows::new();
         'sites: for c in &sites {
             let n = self.b.res.calls.len();
             let mut modname;
@@ -1046,6 +1052,16 @@ impl<'t> Py<'t> {
                         );
                         continue 'sites;
                     }
+                }
+                // D-364: a parameter, or a local over a module import, names no definition.
+                let aliased = || {
+                    let a = &self.b.res.import_aliases;
+                    a.iter().any(|a| !a.in_func && a.local == c.callee)
+                };
+                if c.call
+                    .is_some_and(|n| py_shadowed(n, &c.callee, aliased, src, &mut shadows))
+                {
+                    continue;
                 }
                 let (val, in_fn) = imported(&c.caller, &c.callee, c.at);
                 // A builtin names nothing of another file unless an import or a def of this
@@ -1903,6 +1919,99 @@ fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) 
             }
         }
     }
+}
+
+/// The names a def or lambda binds: by a def, class, import or `global`; by a parameter; and as
+/// a plain local.
+#[derive(Default)]
+struct PyShadow {
+    rebound: HashSet<String>,
+    params: HashSet<String>,
+    locals: HashSet<String>,
+}
+
+/// By the start byte of the def or lambda.
+type PyShadows = HashMap<u32, PyShadow>;
+
+fn py_shadow(scope: Node<'_>, src: &[u8]) -> PyShadow {
+    let mut s = PyShadow::default();
+    if let Some(p) = scope.child_by_field_name("parameters") {
+        py_bind(p, src, true, &mut s.params);
+    }
+    super::builder::walk(scope.child_by_field_name("body"), |c| {
+        match c.kind() {
+            "function_definition" | "class_definition" => {
+                py_plain_targets(c.child_by_field_name("name"), src, &mut s.rebound);
+                return false;
+            }
+            "lambda" => return false,
+            "global_statement" => py_plain_targets(Some(c), src, &mut s.rebound),
+            "import_statement" | "import_from_statement" => {
+                py_bind(c, src, true, &mut s.rebound);
+            }
+            "assignment" | "augmented_assignment" | "for_statement" => {
+                py_plain_targets(c.child_by_field_name("left"), src, &mut s.locals);
+            }
+            "named_expression" => {
+                py_plain_targets(c.child_by_field_name("name"), src, &mut s.locals);
+            }
+            "as_pattern" => py_plain_targets(c.child_by_field_name("alias"), src, &mut s.locals),
+            _ => {}
+        }
+        true
+    });
+    s
+}
+
+/// D-364 (#389, upstream #5418 for parameters): whether the bare call `call` of `name` reads a
+/// parameter of a def or lambda around it, or a local or comprehension variable where a module
+/// import has that name (`aliased`). A def, import or `global` in a nearer scope ends the search,
+/// and a default or decorator is read outside its def.
+fn py_shadowed<'t>(
+    call: Node<'t>,
+    name: &str,
+    aliased: impl Fn() -> bool,
+    src: &[u8],
+    scopes: &mut PyShadows,
+) -> bool {
+    let mut node = call;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "function_definition" | "lambda"
+                if parent.child_by_field_name("body") == Some(node) =>
+            {
+                let s = scopes
+                    .entry(parent.start_byte())
+                    .or_insert_with(|| py_shadow(parent, src));
+                if s.rebound.contains(name) {
+                    return false;
+                }
+                if s.params.contains(name) || s.locals.contains(name) && aliased() {
+                    return true;
+                }
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let mut targets = HashSet::new();
+                for i in 0..parent.named_child_count() {
+                    let Some(c) = parent.named_child(i) else {
+                        continue;
+                    };
+                    if c.kind() == "for_in_clause" {
+                        py_plain_targets(c.child_by_field_name("left"), src, &mut targets);
+                    }
+                }
+                if targets.contains(name) && aliased() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    false
 }
 
 /// D-236: the names the body of `func` binds anew in its own scope. Imports are not among them.
