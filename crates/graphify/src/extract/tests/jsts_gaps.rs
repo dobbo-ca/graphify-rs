@@ -184,3 +184,33 @@ fn a_fields_method_never_takes_a_class_methods_id() {
         );
     }
 }
+
+#[test]
+fn a_member_call_on_a_functions_own_require_binds_through_the_module() {
+    let (_, calls) = graph(&[
+        (
+            "a.js",
+            "function run() { const k = require('./g'); k.go(); }\n\
+             function other(k) { k.go(); }\n\
+             function far() { if (x) { const k = require('./h'); } k.go(); }",
+        ),
+        ("g.js", "export function go() {}"),
+        ("h.js", "export function go() {}"),
+    ]);
+    assert_eq!(calls, [call("run()", "g.js:go()")].into(), "{calls:?}");
+}
+
+#[test]
+fn a_local_require_hides_a_default_import_of_the_same_name() {
+    let (_, calls) = graph(&[
+        (
+            "a.js",
+            "import k from './m';\n\
+             function run() { const k = require('./g'); k.go(); }\n\
+             function miss() { const k = require('./none'); k.go(); }",
+        ),
+        ("m.js", "export default { go() {} };"),
+        ("g.js", "export function go() {}"),
+    ]);
+    assert_eq!(calls, [call("run()", "g.js:go()")].into(), "{calls:?}");
+}

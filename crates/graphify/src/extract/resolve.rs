@@ -29,7 +29,8 @@ use super::java::{
     java_without_later, resolve_java_chains,
 };
 use super::javascript::{
-    JS_NEW_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV,
+    JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV,
+    TS_TYPED_RECV,
 };
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
@@ -3449,6 +3450,14 @@ impl<'a> Binder<'a, '_> {
                 if returned {
                     c.recv.clear();
                 }
+                // #569: the receiver is a function's own `require`.
+                let mut required = None;
+                if let Some(rest) = c.recv.strip_prefix(JS_REQUIRE_RECV)
+                    && let Some((spec, orig)) = rest.split_once('\0')
+                {
+                    required = Some(spec.to_string());
+                    c.recv = orig.to_string();
+                }
                 let destructured = c.recv.starts_with(TS_DESTRUCTURED_RECV);
                 if let Some(rest) = c
                     .recv
@@ -3697,27 +3706,36 @@ impl<'a> Binder<'a, '_> {
                 }
                 // graphify-rs-0gc.2: a receiver that is a whole module binds to a callable
                 // definition the module exports; failing that, only to a non-value of its file.
-                let mod_file: Option<&String> = (langfamily::of(&r.file) == "jsts"
-                    && !c.recv.is_empty())
-                .then(|| {
-                    modules
-                        .get_or_init(|| {
-                            let mut jm = self
-                                .jm
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            jm.modules(r, false)
+                let required_file = required.as_deref().and_then(|spec| {
+                    self.jm
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .required(r, spec)
+                });
+                let mod_file: Option<&String> =
+                    (langfamily::of(&r.file) == "jsts" && !c.recv.is_empty() && required.is_none())
+                        .then(|| {
+                            modules
+                                .get_or_init(|| {
+                                    let mut jm = self
+                                        .jm
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    jm.modules(r, false)
+                                })
+                                .get(&c.recv)
                         })
-                        .get(&c.recv)
-                })
-                .flatten();
+                        .flatten();
                 let mut from_mod = false;
                 // D-240: the module of a workspace package binds the members it has; a call of
                 // any other binds as it did.
                 if tgt.is_empty()
                     && langfamily::of(&r.file) == "jsts"
                     && !c.recv.is_empty()
-                    && let Some(file) = mod_file.or_else(|| {
+                    && let Some(file) = required_file.as_ref().or(mod_file).or_else(|| {
+                        if required.is_some() {
+                            return None;
+                        }
                         ws_modules
                             .get_or_init(|| {
                                 let mut jm = self

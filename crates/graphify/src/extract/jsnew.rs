@@ -12,7 +12,11 @@ use std::collections::{HashMap, HashSet};
 use arborist::Node;
 
 use super::builder::{bind_type, node_text};
+use super::golang::unquote;
 use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
+
+/// Marks a name a function binds to a relative module: `REQUIRE\0spec@end`.
+const REQUIRE: &str = "\x00rm:";
 
 /// Marks a name destructured from `this`: `THIS_FIELD\0field@end`.
 const THIS_FIELD: &str = "\x00th:";
@@ -74,6 +78,24 @@ fn annotated_class(n: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
     let t = n.child_by_field_name("type")?;
     let t = t.named_child(0).filter(|t| t.kind() == "type_identifier")?;
     Some(format!("{TS_TYPED_RECV}{}", node_text(t, src)))
+}
+
+/// The specifier of `require('./m')`, the value `v` of the declarator `d`, when `d` is not at
+/// module level: there the `require` is an import with names of its own (D-091).
+fn local_require(d: Node<'_>, v: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut p = d.parent()?.parent()?;
+    if p.kind() == "export_statement" {
+        p = p.parent()?;
+    }
+    let args = v.child_by_field_name("arguments")?;
+    let arg = args.named_child(0).filter(|a| a.kind() == "string")?;
+    let spec = unquote(&node_text(arg, src));
+    (p.kind() != "program"
+        && v.kind() == "call_expression"
+        && args.named_child_count() == 1
+        && node_text(v.child_by_field_name("function")?, src) == "require"
+        && spec.starts_with('.'))
+    .then_some(spec)
 }
 
 /// Every name a binding or assignment pattern holds. A property or element target
@@ -322,6 +344,8 @@ impl JsNews {
         // a chain followed to its root where it is declared.
         let typ = if !typ.is_empty() {
             typ
+        } else if let Some(spec) = value.and_then(|v| local_require(n, v, src)) {
+            format!("{REQUIRE}\0{spec}@{}", n.end_byte())
         } else if value.is_some_and(|v| {
             matches!(
                 v.kind(),
@@ -422,7 +446,15 @@ impl JsNews {
                 && *t != "!fn"
                 && !t.starts_with(TS_DESTRUCTURED_RECV)
                 && !t.starts_with(THIS_FIELD)
+                && !t.starts_with(REQUIRE)
         })
+    }
+
+    /// The specifier `name` was bound to by a `require` in a function or block around `call`.
+    pub(super) fn require_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
+        let t = self.lookup(call, name)?.strip_prefix(REQUIRE)?;
+        let (spec, end) = t.strip_prefix('\0')?.rsplit_once('@')?;
+        (end.parse::<u32>().ok()? <= call.start_byte()).then_some(spec)
     }
 
     /// The `this` field that `name`, destructured from `this` before `call`, holds there.

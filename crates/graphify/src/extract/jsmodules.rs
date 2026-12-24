@@ -364,6 +364,12 @@ impl<'a> JsMods<'a> {
         out
     }
 
+    /// #569: the file of the relative `require(spec)` in `r`.
+    pub(crate) fn required(&self, r: &Result, spec: &str) -> Option<String> {
+        let im = r.imps.iter().find(|im| !im.export && im.spec == spec)?;
+        self.target(im).filter(|(_, ws)| !ws).map(|(f, _)| f)
+    }
+
     /// graphify-rs-0gc.2: whether `id` is a value def (a const) of a JS/TS file.
     pub(crate) fn is_value(&self, id: &str) -> bool {
         self.values.contains(id)
