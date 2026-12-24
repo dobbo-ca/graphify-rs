@@ -59,6 +59,7 @@ mod yaml;
 mod zig;
 
 pub use cargo::introspect_cargo;
+pub(crate) use extract::is_cpp_header;
 pub use extract::{
     Call, Def, Imp, ImportAlias, LabelInputs, MdRef, ModInvoke, ModRef, NullLabelRef, Result,
     SegVal, TypeRef, file, file_from_bytes,

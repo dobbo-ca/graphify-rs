@@ -27,6 +27,7 @@ use super::gitref::{self, Rev};
 use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
 use super::{Error, Out};
 use crate::detect::go_lossy;
+use crate::extract::is_cpp_header;
 use crate::idutil::make_id;
 use crate::query::{Graph, Link, Node, prefer_named};
 
@@ -1010,8 +1011,79 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 /// How many lines `show` prints before it says where to read on.
 const SHOW_CAP: usize = 200;
 
+/// A node that holds a run of definitions or statements. It can start on the line of its first
+/// member, so it says nothing about where that member ends.
+fn is_container(kind: &str, hcl: bool) -> bool {
+    kind.contains("body")
+        || kind.ends_with("_list")
+        || kind.ends_with("statements")
+        || kind.ends_with("_members")
+        || (kind == "block" && !hcl)
+}
+
+/// The end line, from a parse of the file, of the definition that starts on line `start`: the
+/// largest node that starts there. `None` when there is no grammar for the file, the parse gives
+/// no error-free node over more than that line, or the parse runs out of budget.
+fn parsed_end(file: &str, lines: &[String], start: usize) -> Option<usize> {
+    use arborist_grammars as g;
+    let src = lines.join("\n");
+    let ext = file.rsplit_once('.')?.1.to_lowercase();
+    let lang = match ext.as_str() {
+        "c" => g::c::language(),
+        "h" if !is_cpp_header(src.as_bytes()) => g::c::language(),
+        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" => {
+            g::cpp::language()
+        }
+        "cs" => g::csharp::language(),
+        "go" => g::golang::language(),
+        "java" => g::java::language(),
+        "js" | "jsx" | "mjs" | "cjs" => g::javascript::language(),
+        "ts" | "mts" | "cts" => g::typescript::language(),
+        "tsx" => g::tsx::language(),
+        "tf" | "tfvars" | "hcl" => g::hcl::language(),
+        "jl" => g::julia::language(),
+        "kt" | "kts" => g::kotlin::language(),
+        "lua" | "luau" => g::lua::language(),
+        "php" | "phtml" => g::php::language(),
+        "py" => g::python::language(),
+        "rb" | "rake" => g::ruby::language(),
+        "rs" => g::rust::language(),
+        "scala" | "sc" => g::scala::language(),
+        "sh" | "bash" => g::bash::language(),
+        "swift" => g::swift::language(),
+        "v" | "sv" | "svh" | "vh" => g::verilog::language(),
+        "zig" => g::zig::language(),
+        _ => return None,
+    };
+    let hcl = matches!(ext.as_str(), "tf" | "tfvars" | "hcl");
+    let row = u32::try_from(start - 1).ok()?;
+    let end = crate::ts::parse(src.as_bytes(), lang, |root| {
+        let mut end = 0;
+        root.preorder(|n| {
+            let (s, e) = (n.start_position(), n.end_position());
+            // an end in column 0 is the line break of the line above
+            let last = if e.column == 0 {
+                e.row.saturating_sub(1)
+            } else {
+                e.row
+            };
+            if s.row == row
+                && n != root
+                && n.is_named()
+                && !n.has_error()
+                && !is_container(n.kind(), hcl)
+            {
+                end = end.max(last as usize + 1);
+            }
+            s.row <= row && e.row >= row
+        });
+        end
+    })?;
+    Some(end).filter(|e| *e > start)
+}
+
 /// The 1-based inclusive end line of `n`: the recorded `end_line` attribute (a string in
-/// `attributes`), else the line before the next symbol of its file that is not one of its own
+/// `attributes`), else [`parsed_end`] for a code symbol, else the line before the next symbol of its file that is not one of its own
 /// descendants (`contains`, `method`, `case_of`, `defines` edges), else the end of the file.
 /// A code symbol's estimate is then cut to its own body: it ends at the first line that is
 /// indented less than the symbol, or at a `}` or `end` in the symbol's own column, and
@@ -1023,7 +1095,12 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         .get("end_line")
         .and_then(|e| e.parse::<usize>().ok())
         .filter(|e| *e >= start);
-    let mut end = recorded.unwrap_or_else(|| {
+    let exact = recorded.or_else(|| {
+        (n.file_type == "code" && !is_file_node(n) && start <= lines.len())
+            .then(|| parsed_end(&n.source_file, lines, start))
+            .flatten()
+    });
+    let mut end = exact.unwrap_or_else(|| {
         let mut kids: HashSet<&str> = HashSet::from([n.id.as_str()]);
         loop {
             let before = kids.len();
@@ -1054,7 +1131,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         next.map_or(lines.len(), |l| l - 1)
     });
     end = end.min(lines.len());
-    if recorded.is_none() && n.file_type == "code" && start >= 1 && start <= end {
+    if exact.is_none() && n.file_type == "code" && start >= 1 && start <= end {
         end = own_body(lines, start, end);
     }
     while end > start && lines[end - 1].trim().is_empty() {

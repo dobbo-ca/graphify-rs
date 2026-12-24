@@ -312,3 +312,40 @@ fn show_does_not_print_a_binary_file() {
     assert_eq!(r.code, Some(4), "{}", r.stdout);
     assert_eq!(r.stdout, "");
 }
+
+/// #319: text in column 0 inside a multi-line string does not end the body.
+#[test]
+fn show_takes_the_end_line_from_a_parse_of_the_file() {
+    for (file, src, loc, want) in [
+        (
+            "a.py",
+            "def q():\n    s = \"\"\"\nSELECT 1\n\"\"\"\n    return s\n\n\ndef r():\n    pass\n",
+            "L1",
+            "a.py:1-5\ndef q():\n    s = \"\"\"\nSELECT 1\n\"\"\"\n    return s\n",
+        ),
+        (
+            "a.go",
+            "package a\n\nfunc q() string {\n\ts := `\nSELECT 1\n`\n\treturn s\n}\n",
+            "L3",
+            "a.go:3-8\nfunc q() string {\n\ts := `\nSELECT 1\n`\n\treturn s\n}\n",
+        ),
+        // a method that opens a class body: the body's block starts on its line too
+        (
+            "b.py",
+            "class W:\n    def q(self): pass\n    def r(self):\n        pass\n",
+            "L2",
+            "b.py:2-2\n    def q(self): pass\n",
+        ),
+    ] {
+        let d = TempDir::new();
+        d.write(file, src);
+        d.write(
+            "graphify-out/graph.json",
+            &format!(
+                r#"{{"directed":true,"multigraph":false,"graph":{{}},"nodes":[{{"id":"q","label":"q()","file_type":"code","source_file":"{file}","source_location":"{loc}"}},{{"id":"r","label":"r()","file_type":"code","source_file":"{file}","source_location":"L3"}}],"links":[]}}"#
+            ),
+        );
+        let r = show(&d, "q");
+        assert_eq!(r.stdout, want, "{}", r.stderr);
+    }
+}
