@@ -165,12 +165,15 @@ pub struct Output {
     pub nodes: i64,
     pub edges: i64,
     pub communities: i64,
+    /// The commit the outputs name (#432); "" for none.
+    pub commit: String,
 }
 gostd::json_fields!(decode Output, "cache.Output", {
     fp => "fp",
     nodes => "nodes",
     edges => "edges",
     communities => "communities",
+    commit => "commit" omitempty,
 });
 
 /// Go `io.ReadFull`: reads until `buf` is full or the reader ends (a short count). `Err` is an

@@ -175,3 +175,28 @@ fn test_over_budget_update_repeats_warning() {
         );
     }
 }
+
+/// #432: with only `HEAD` moved, `update` rewrites the commit and leaves the cache alone, and
+/// the outputs are those of a full update.
+#[test]
+fn head_only_update_equals_a_full_update() {
+    let root = fp_root();
+    let r = root.path();
+    run_out(r, "build", &[]);
+    // no hooks: a developer's global hook would rebuild the graph itself
+    let mut c = vec!["-c", "core.hooksPath=/dev/null"];
+    c.extend_from_slice(&COMMIT);
+    c.extend_from_slice(&["--allow-empty", "-m", "y"]);
+    git(r, &c);
+    let cache = out_mtime(r, ".graphify_cache.json");
+    let (_, _, g1, r1) = run_out(r, "update", &[]);
+    assert_eq!(
+        out_mtime(r, ".graphify_cache.json"),
+        cache,
+        "full path taken"
+    );
+    // a lost stat sidecar forces the full path
+    std::fs::remove_file(r.join("graphify-out/.graphify_stat.json")).unwrap();
+    let (_, _, g2, r2) = run_out(r, "update", &[]);
+    assert_eq!((g1, r1), (g2, r2));
+}

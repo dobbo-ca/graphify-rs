@@ -23,7 +23,9 @@ use gostd::strings::trim_space;
 
 use super::githead::{git_head, linked_common_dir};
 use super::lookup::Filter;
-use super::outfp::{out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check};
+use super::outfp::{
+    move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
+};
 use super::semantic::{SemanticOpts, enrich};
 use super::{Error, Out, msg, path_error};
 use crate::cache::{self, Cache, Entry, Output, StatEntry, StatIndex};
@@ -810,6 +812,7 @@ pub(crate) fn write_outputs(
             nodes: g.num_nodes() as i64,
             edges: g.num_edges() as i64,
             communities: communities.len() as i64,
+            commit: commit.clone(),
         });
     cache::save_stat(
         Path::new(&join(&[&out_dir, cache::STAT_FILE_NAME])),
@@ -1281,12 +1284,9 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         && same_files(files, &prev_stat)
         // Fall through on a manifest error: the full path reports it.
         && let Ok(mres) = manifests.append(Vec::new())
-        && outputs_current(
-            &root,
-            &rep,
-            out,
-            &out_flags(no_manifests, cargo, no_cluster, &mres),
-        )
+        && let flags = out_flags(no_manifests, cargo, no_cluster, &mres)
+        && (outputs_current(&root, &rep, out, &flags)
+            || move_commit(&root, &rep, out, &prev_stat, &flags))
     {
         return w!(
             stdout,
