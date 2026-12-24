@@ -4536,3 +4536,50 @@ fn test_rust_plain_typed_receiver_keeps_its_own_clone() {
                 pub fn f(p: &Pool<Arc<Pg>>) { p.clone(); }";
     assert_eq!(typed_calls(body), ["Pool.clone()"]);
 }
+
+/// The calls of `S.f()` in `src/app.rs`, a struct with the field `store: Pg` that `import` names.
+fn use_field_calls(import: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let app = format!(
+        "{import}\npub struct S {{ store: Pg }}\nimpl S {{ pub fn f(&self) {{ self.store.own(); }} }}\n"
+    );
+    let mut all = files.to_vec();
+    all.push(("src/app.rs", &app));
+    calls_from(&run(&all), "src/app.rs", "S.f()")
+}
+
+const ROOT_PG: &str = "pub mod app;\npub struct Pg;\nimpl Pg { pub fn own(&self) {} }\n";
+
+// D-302.
+#[test]
+fn test_rust_field_type_from_a_root_or_nested_use_binds() {
+    let nested = [
+        ("src/lib.rs", "pub mod db;\npub mod app;\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+    ];
+    for import in ["use crate::{db::{Pg}};", "use crate::{db::{Pg, Mem}};"] {
+        assert_eq!(use_field_calls(import, &nested), ["Pg.own()"], "{import}");
+    }
+    for import in ["use crate::Pg;", "use crate::{Pg};", "use super::Pg;"] {
+        let got = use_field_calls(import, &[("src/lib.rs", ROOT_PG)]);
+        assert_eq!(got, ["Pg.own()"], "{import}");
+    }
+}
+
+#[test]
+fn test_rust_field_type_from_an_ambiguous_crate_root_makes_no_edge() {
+    let other = "pub struct Mem;\nimpl Mem { pub fn own(&self) {} }\n";
+    // Both roots mount the caller.
+    let both = [
+        ("src/lib.rs", ROOT_PG),
+        ("src/main.rs", ROOT_PG),
+        ("src/o.rs", other),
+    ];
+    assert!(use_field_calls("use crate::Pg;", &both).is_empty());
+    // `main.rs` mounts the caller and has a `db` of its own: `src/db.rs` is the library's.
+    let split = [
+        ("src/lib.rs", "pub mod db;\n"),
+        ("src/main.rs", "mod app;\nmod db { pub struct Pg; }\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+    ];
+    assert!(use_field_calls("use crate::db::Pg;", &split).is_empty());
+}
