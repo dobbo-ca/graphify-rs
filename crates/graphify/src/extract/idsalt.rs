@@ -208,10 +208,10 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
         rename(r, old, canon);
         for p in &mut r.cs_nested {
             let mut f: Vec<&str> = p.split(' ').collect();
-            if f.len() > 2 && f[1] == old {
+            if f.len() > 1 && f[1] == old && f[0] != "P" {
                 f[1] = canon;
             }
-            if matches!(f[0], "M" | "R" | "T") && f.len() > 1 {
+            if matches!(f[0], "M" | "R" | "T" | "H" | "O") && f.len() > 1 {
                 *p = f.join(" ");
             }
         }

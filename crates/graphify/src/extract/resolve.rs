@@ -5818,6 +5818,7 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                     // D-127: a bare C# call picks among overloads by its argument count.
+                    let mut cs_bare = None;
                     if c.recv.is_empty()
                         && let Some(n) = argc
                         && equal_fold(path::ext(&r.file), ".cs")
@@ -5831,17 +5832,13 @@ impl<'a> Binder<'a, '_> {
                         {
                             all = Cow::Owned(k);
                         }
-                        // D-252: no method in the file, so the caller's own type, whose other
-                        // halves declare it, comes before a namesake elsewhere. Only a half in
-                        // the caller's directory: a half elsewhere can be another assembly's.
-                        if here.is_empty() {
-                            let own = self.cs.own(text(owner, &c.caller_id), &c.callee, n);
-                            let own = keep(&own, |id| {
-                                path::dir(text(id_file, id)) == path::dir(&r.file)
-                            });
-                            if let [one] = own.as_slice() {
-                                all = Cow::Owned(vec![one.into()]);
-                            }
+                        // D-252, D-392: the methods C# name lookup finds; none is no other's.
+                        cs_bare = self.cs.bare(&r.file, &c.caller_id, &c.callee, n);
+                        if let Some((ids, true)) = &cs_bare
+                            && ids.len() == 1
+                        {
+                            here = Cow::Borrowed(&[]);
+                            all = Cow::Owned(ids.clone());
                         }
                     }
                     // graphify-rs-0gc.26 (D-125): `crate::util::tool()`, `b::c::deep()`: the free
@@ -6048,6 +6045,9 @@ impl<'a> Binder<'a, '_> {
                                 }
                             }
                         }
+                    }
+                    if cs_bare.is_some_and(|(ids, _)| !contains(&ids, &tgt)) {
+                        tgt.clear();
                     }
                     if rs_surv && !tgt.is_empty() {
                         conf = Confidence::EXTRACTED;
