@@ -9,9 +9,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use gostd::json::Value;
+use gostd::strings::to_upper;
 
 use super::cypher::{Row, arc, capitalize, identifier, py_str, read_graph, text};
 use super::export::Error;
+use crate::detect::go_lossy;
 
 /// The parameters of one query, in the order they are sent.
 type Params = Vec<(&'static str, Value)>;
@@ -113,7 +115,7 @@ impl Falkor {
 fn reply(r: &mut impl BufRead, depth: u8) -> io::Result<Result<(), String>> {
     let mut line = Vec::new();
     r.read_until(b'\n', &mut line)?;
-    let line = String::from_utf8_lossy(&line);
+    let line = go_lossy(&line);
     let line = line
         .strip_suffix("\r\n")
         .ok_or_else(|| bad("connection closed by the server"))?;
@@ -329,7 +331,7 @@ fn failure(msg: &[u8]) -> String {
             ),
             _ => return None,
         };
-        let s = String::from_utf8_lossy(rest.get(..n)?).into_owned();
+        let s = go_lossy(rest.get(..n)?);
         b = rest.get(n..)?;
         Some(s)
     };
@@ -388,9 +390,8 @@ fn node_label(n: &Row) -> String {
 
 /// Upstream `_safe_rel`.
 fn relation(e: &Row) -> String {
-    let r: String = text(e, "relation")
-        .unwrap_or_default()
-        .to_uppercase()
+    let r = text(e, "relation").unwrap_or_default();
+    let r: String = to_upper(&r)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
