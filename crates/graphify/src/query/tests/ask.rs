@@ -765,3 +765,29 @@ fn test_ask_heading_does_not_hide_the_function() {
         "{out}"
     );
 }
+
+/// #437: a NODE line names the community and lists the attributes, and neighbours are walked
+/// in link order, as upstream.
+#[test]
+fn test_ask_node_line_and_link_order() {
+    let g = load_str(&format!(
+        r#"{{"nodes":[
+        {{"id":"a","label":"alpha()","community":3,"community_name":"parser","attributes":{{"b":"{}","a":"x"}}}},
+        {{"id":"b","label":"bravo()"}},
+        {{"id":"z","label":"zulu()","community":4}}
+        ],"links":[{{"source":"a","target":"z","relation":"calls"}},{{"source":"a","target":"b","relation":"calls"}}]}}"#,
+        "y".repeat(70)
+    ));
+    let out = ask(&g, "alpha", false, 1, 2000, &[]);
+    let line = format!(
+        r#"NODE alpha() [src= loc= community=parser attrs={{a="x", b="{}...}}]"#,
+        "y".repeat(56)
+    );
+    assert_eq!(first_node_line(&out), line, "{out}");
+    assert!(out.contains("NODE zulu() [src= loc= community=4]"), "{out}");
+    let edges: Vec<&str> = out.lines().filter(|l| l.starts_with("EDGE ")).collect();
+    assert!(
+        edges[0].ends_with("zulu()") && edges[1].ends_with("bravo()"),
+        "{out}"
+    );
+}
