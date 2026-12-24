@@ -4356,3 +4356,183 @@ fn test_rust_macro_tokens_mount_only_what_they_declare() {
     let ext = run(&[("src/lib.rs", lib), users, app]);
     assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
 }
+
+const TYPED_DB_SRC: &str = "\
+pub trait Repo { fn get(&self) -> u8; }\n\
+pub struct Pg;\n\
+impl Pg { pub fn own(&self) -> u8 { 1 }\n\
+pub fn clone(&self) -> u8 { 2 } }\n\
+pub struct Mem;\n\
+impl Mem { pub fn own(&self) -> u8 { 3 } }\n";
+
+/// The calls of `f()` in `src/app.rs`, which holds `body`.
+fn typed_calls(body: &str) -> Vec<String> {
+    let src = format!("use std::sync::Arc;\nuse crate::db::{{Mem, Pg, Repo}};\n{body}\n");
+    let ext = run(&[
+        ("src/lib.rs", "pub mod db;\npub mod app;\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+        ("src/app.rs", &src),
+    ]);
+    calls_from(&ext, "src/app.rs", "f()")
+}
+
+// D-301.
+#[test]
+fn test_rust_typed_params_and_lets_bind_their_method_calls() {
+    for (body, want) in [
+        ("pub fn f(r: &dyn Repo) { r.get(); }", "Repo.get()"),
+        ("pub fn f<R: Repo>(r: &R) { r.get(); }", "Repo.get()"),
+        (
+            "pub fn f<R>(r: &R) where R: Repo + Send { r.get(); }",
+            "Repo.get()",
+        ),
+        ("pub fn f(r: &impl Repo) { r.get(); }", "Repo.get()"),
+        ("pub fn f(p: &Pg) { p.own(); }", "Pg.own()"),
+        ("pub fn f(p: &Pg) where Pg: Repo { p.own(); }", "Pg.own()"),
+        (
+            "pub fn f() { let p: Arc<Pg> = make(); p.own(); }",
+            "Pg.own()",
+        ),
+    ] {
+        assert_eq!(typed_calls(body), [want], "{body}");
+    }
+}
+
+#[test]
+fn test_rust_uncertain_receiver_types_make_no_edge() {
+    for body in [
+        "pub fn f(p: &Pg) { let p = other(); p.own(); }",
+        "pub fn f(p: &Pg, o: Option<u8>) { if let Some(p) = o { p.own(); } }",
+        "pub fn f(p: &Pg, v: &[u8]) { for p in v { p.own(); } }",
+        "pub fn f(p: &Pg, v: &[u8]) { v.iter().map(|p| p.own()); }",
+        "pub fn f(p: &Pg, c: C) { let C { p } = c; p.own(); }",
+        "pub fn f(p: &Pg) { let p: Mem = make(); p.own(); }",
+        "pub fn f(p: Vec<Pg>) { p.own(); }",
+        "pub fn f<Pg>(p: Pg) { p.own(); }",
+        "pub fn f<R: Repo + Pg>(p: &R) { p.own(); }",
+        "use ext::Pg;\npub fn f(p: &Pg) { p.own(); }",
+        "pub fn f(p: Arc<Pg>) { p.clone(); }",
+    ] {
+        let calls = typed_calls(body);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("Pg.") || c.starts_with("Mem.")),
+            "{body}: {calls:?}"
+        );
+    }
+}
+
+// D-301: each layout where a `cfg`, a second root or a pointer `impl` hides the real method.
+#[test]
+fn test_rust_typed_receiver_from_an_uncertain_module_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = ("src/db.rs", TYPED_DB_SRC);
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\npub fn f(p: &Pg) { p.own(); }\n",
+    );
+    let cases: [&[(&str, &str)]; 6] = [
+        // The caller is in a binary of its own: `crate::db` is not `src/db.rs`.
+        &[lib, db, ("src/server/app.rs", app.1)],
+        // The module is mounted from another file under one `cfg`.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg(windows)]\n#[path = \"mem.rs\"]\npub mod db;\n#[cfg(unix)]\npub mod db;\npub mod app;\n",
+            ),
+            db,
+            app,
+        ],
+        // The module file re-exports the name under one `cfg`.
+        &[
+            lib,
+            (
+                "src/db.rs",
+                "#[cfg(unix)]\npub use x::Pg;\n#[cfg(windows)]\npub struct Pg;\nimpl Pg { pub fn own(&self) {} }\n",
+            ),
+            app,
+        ],
+        // A chosen import and a glob.
+        &[
+            lib,
+            db,
+            (
+                "src/app.rs",
+                "#[cfg(unix)]\nuse x::*;\n#[cfg(windows)]\nuse crate::db::Pg;\npub fn f(p: &Pg) { p.own(); }\n",
+            ),
+        ],
+        // An import and a declaration of one name.
+        &[
+            lib,
+            db,
+            (
+                "src/app.rs",
+                "#[cfg(unix)]\nuse crate::db::Pg;\n#[cfg(windows)]\npub struct Pg;\nimpl Pg { pub fn own(&self) {} }\npub fn f(p: &Pg) { p.own(); }\n",
+            ),
+        ],
+        // The pointer has the method itself.
+        &[
+            lib,
+            (
+                "src/db.rs",
+                "pub struct Pg;\nimpl Pg { pub fn own(&self) {} }\npub trait T { fn own(&self); }\nimpl T for Arc<Pg> { fn own(&self) {} }\n",
+            ),
+            (
+                "src/app.rs",
+                "use crate::db::Pg;\npub fn f(p: Arc<Pg>) { p.own(); }\n",
+            ),
+        ],
+    ];
+    for files in cases {
+        let ext = run(files);
+        let caller = files.iter().find(|f| f.0.ends_with("app.rs")).unwrap().0;
+        let calls = calls_from(&ext, caller, "f()");
+        assert!(
+            !calls.iter().any(|c| c == "Pg.own()"),
+            "{files:?}: {calls:?}"
+        );
+    }
+}
+
+// D-301: two crate roots that mount the same files agree on what `crate::pool` names.
+#[test]
+fn test_rust_typed_receiver_under_two_crate_roots() {
+    let pool = (
+        "src/pool.rs",
+        "pub struct Conn;\nimpl Conn { pub fn get(&self) {} }\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use crate::pool::Conn;\npub fn f(pool: &Conn) { pool.get(); }\n",
+    );
+    let mods = "mod app;\nmod pool;\n";
+    let ext = run(&[("src/lib.rs", mods), ("src/main.rs", mods), pool, app]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "f()"), ["Conn.get()"]);
+    // `main.rs` has another `pool`: no edge, and no guess by the one `get` of the corpus.
+    let main = "mod app;\nmod pool { pub struct Conn; }\n";
+    let ext = run(&[("src/lib.rs", mods), ("src/main.rs", main), pool, app]);
+    assert!(calls_from(&ext, "src/app.rs", "f()").is_empty());
+}
+
+// D-301: only a receiver behind `Arc`, `Rc` or `Box` leaves `clone` to the pointer.
+#[test]
+fn test_rust_plain_typed_receiver_keeps_its_own_clone() {
+    assert_eq!(
+        typed_calls("pub fn f(p: &Pg) { p.clone(); }"),
+        ["Pg.clone()"]
+    );
+    let app = "use crate::db::Pg;\npub struct S { p: Pg }\n\
+               impl S { pub fn f(&self) { self.p.clone(); } }\n";
+    let ext = run(&[
+        ("src/lib.rs", "pub mod db;\npub mod app;\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+        ("src/p.rs", "pub fn clone() {}\n"),
+        ("src/app.rs", app),
+    ]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "S.f()"), ["Pg.clone()"]);
+    // An `Arc` in a type argument makes no pointer of the receiver.
+    let body = "pub struct Pool<T>(T);\nimpl<T> Pool<T> { pub fn clone(&self) {} }\n\
+                pub fn f(p: &Pool<Arc<Pg>>) { p.clone(); }";
+    assert_eq!(typed_calls(body), ["Pool.clone()"]);
+}
