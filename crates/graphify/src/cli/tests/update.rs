@@ -242,6 +242,7 @@ fn test_refused_shrink_aborts_all_outputs() {
             false,
             "",
             WORKERS,
+            None,
             &mut out,
             &mut err,
         )

@@ -648,6 +648,24 @@ impl PendingCache {
     }
 }
 
+/// One writer of the outputs at a time: the hooks' detached `update` overlaps a manual one, and
+/// both use the one pending cache file (upstream watch.py flocks its rebuild). The lock is on the
+/// directory, so it leaves no file, and ends when the result is dropped. `None` when there is no
+/// directory yet. A file system with no locks writes unlocked.
+fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File>, Error> {
+    let Ok(dir) = fs::File::open(out_dir) else {
+        return Ok(None);
+    };
+    if let Err(fs::TryLockError::WouldBlock) = dir.try_lock() {
+        w!(
+            stderr,
+            "[graphify] waiting for another graphify process that is using {out_dir}\n"
+        )?;
+        let _ = dir.lock();
+    }
+    Ok(Some(dir))
+}
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -664,20 +682,19 @@ pub(crate) fn write_outputs(
     keep_cache: bool,
     flags: &str,
     workers: usize,
+    // The [`lock_out`] the caller took before its scan, so an older scan cannot write last.
+    held: Option<fs::File>,
     stdout: Out<'_>,
     stderr: Out<'_>,
 ) -> Result<(Graph, BTreeMap<i64, Vec<String>>), Error> {
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
-    // One writer of the outputs at a time: the hooks' detached `update` overlaps a manual one,
-    // and both use the one pending cache file (upstream watch.py flocks its rebuild). The lock
-    // is on the directory, so it leaves no file, and ends with this function.
-    let lock = fs::File::open(&out_dir);
-    if let Ok(dir) = &lock {
-        // A file system with no locks writes unlocked.
-        let _ = dir.lock();
-    }
+    // A first build has no directory before its scan, so it locks only here.
+    let _lock = match held {
+        Some(dir) => Some(dir),
+        None => lock_out(&out_dir, stderr)?,
+    };
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
     let pending = format!("{cache_path}.pending");
     // Taken now: the cache encode below empties new_cache.
@@ -929,6 +946,7 @@ pub(crate) fn cmd_build_with(
     reject_update_args("build", args, stderr)?;
     let opts = parse_build_opts(args)?;
     let root = &opts.root;
+    let held = lock_out(&out_dir_for(root), stderr)?;
     let rep = detect::collect_files_report(Path::new(root), workers).map_err(msg)?;
     let files = &rep.files;
     warn_walk_report(&rep, stderr)?;
@@ -964,6 +982,7 @@ pub(crate) fn cmd_build_with(
         false,
         &flags,
         workers,
+        held,
         stdout,
         stderr,
     )?;
@@ -1273,6 +1292,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
     let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
+    let held = lock_out(&out_dir_for(&root), stderr)?;
     // Started here so the walk and the cache load hide it.
     let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
     let mut manifests = start_manifests(&root, no_manifests);
@@ -1350,6 +1370,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         keep_cache,
         &flags,
         workers,
+        held,
         stdout,
         stderr,
     )?;

@@ -189,3 +189,44 @@ fn test_update_path_in_another_graphed_tree() {
     ok_in(&a, &["update", "../b/vendor"], &[]);
     assert!(b.join("vendor/graphify-out/graph.json").exists());
 }
+
+// #642: a second writer says that it waits, and it scans only after the lock, so it cannot write
+// an older scan.
+#[cfg(unix)]
+#[test]
+fn update_waits_for_the_lock_before_its_scan() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let root = TempDir::new();
+    let r = root.path();
+    root.write("a.go", "package p\n\nfunc A() {}\n");
+    ok_in(r, &["build", s(r)], &[]);
+    let held = std::fs::File::open(root.join("graphify-out")).expect("open");
+    held.lock().expect("lock");
+    let mut child = common::graphify(&["update", s(r)])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run graphify");
+    let mut err = BufReader::new(child.stderr.take().expect("stderr"));
+    // read on a thread, so a child that blocks without a word fails the test and does not hang it
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = err.read_line(&mut line);
+        let _ = tx.send(line);
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(60));
+    if !line
+        .as_ref()
+        .is_ok_and(|l| l.contains("waiting for another graphify"))
+    {
+        let _ = child.kill();
+        panic!("no wait message: {line:?}");
+    }
+    root.write("b.go", "package p\n\nfunc Late() {}\n");
+    drop(held);
+    assert!(child.wait().expect("wait").success());
+    assert!(read(&root.join("graphify-out/graph.json")).contains("\"Late()\""));
+}

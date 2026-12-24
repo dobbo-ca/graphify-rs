@@ -460,3 +460,21 @@ fn hook_roots_at_top_under_exported_git_dir() {
     let got = hook_root(&repo, &hook, &wsub, &repo.join(".git/worktrees/wt"));
     assert_eq!(canon(Path::new(&got)), canon(&wt));
 }
+
+// #642: a read-only hook is an error, not a silent replacement.
+#[test]
+fn a_read_only_hook_is_not_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    init(&root);
+    let hook = hook_file(&root, "post-commit");
+    // the user's line stays on uninstall, so the file is rewritten and not removed
+    write_exec(&hook, FOREIGN);
+    install_ok(root.path());
+    let kept = read(&hook);
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    let r = cmd_hook(&hook_args("uninstall", root.path()), &mut out, &mut err);
+    assert!(r.is_err(), "a read-only hook was rewritten");
+    assert_eq!(read(&hook), kept);
+}

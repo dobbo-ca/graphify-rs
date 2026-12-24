@@ -244,9 +244,19 @@ pub(super) fn write_file(path: &Path, data: &[u8], perm: u32) -> Result<(), Erro
 }
 
 /// Writes a hook file through a rename, so a full disk or a kill leaves the user's old one. An
-/// existing file keeps its mode. The caller has skipped symbolic links.
+/// existing file keeps its mode, and a read-only one is an error, not a silent replacement. The
+/// caller has skipped symbolic links.
+// The new file has its own inode: hard links and ACLs of the old one do not move to it. A write
+// in place would keep them and could leave half a hook.
 fn write_hook(path: &Path, data: &[u8]) -> Result<(), Error> {
-    let mode = fs::metadata(path).map_or(0o755, |m| m.permissions().mode());
+    let mode = match fs::metadata(path) {
+        Ok(m) if m.permissions().readonly() => {
+            let e = io::Error::from(io::ErrorKind::PermissionDenied);
+            return Err(path_error("write", path, &e));
+        }
+        Ok(m) => m.permissions().mode(),
+        Err(_) => 0o755,
+    };
     write_file_atomic(path, data, mode).map_err(msg)
 }
 
