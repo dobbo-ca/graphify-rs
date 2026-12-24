@@ -156,11 +156,17 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
     // `checkout` can exit 0 and leave a file out (`A` beside `a/` on a case-insensitive disk).
     // Its `error:` lines are no test: some leave the file complete (`working-tree-encoding`).
     // Removed or another type: a directory in a file's place counts, content is not compared.
-    let gone = run(&["diff-files", "-z", "--name-only", "--diff-filter=DT"])?;
-    if let Some(first) = gone.split(|&c| c == 0).find(|n| !n.is_empty()) {
+    let gone = run(&["diff-files", "-z", "--diff-filter=DT"])?;
+    // `:<mode> <mode> <oid> <oid> <status>\0<path>\0` for each
+    let mut parts = gone.split(|&c| c == 0);
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        // A file in a link's place (`Util.c -> util.c` beside `util.c`) loses no source.
+        if meta.starts_with(b":120000 ") && meta.ends_with(b"T") {
+            continue;
+        }
         return Err(fail(format!(
             "{} was not written",
-            String::from_utf8_lossy(first)
+            String::from_utf8_lossy(path)
         )));
     }
     Ok(())

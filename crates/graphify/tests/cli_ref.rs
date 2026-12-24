@@ -598,3 +598,37 @@ fn a_subdirectory_named_like_a_cache_file_does_not_collide_with_its_parent() {
         assert_eq!(r.code, Some(0), "{cwd}: {}", r.stderr);
     }
 }
+
+/// `Util.c -> util.c` beside `util.c`: the file takes the link's place, and no source is lost.
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_takes_a_link_and_a_file_that_differ_only_in_case() {
+    let d = repo();
+    d.write("target", "util.go");
+    git(d.path(), &["hash-object", "-w", "target"]);
+    let link = sha_of_file(d.path(), "target");
+    let blob = sha(d.path(), "HEAD:a.go");
+    for entry in [
+        format!("120000,{link},Util.go"),
+        format!("100644,{blob},util.go"),
+    ] {
+        git(d.path(), &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "links"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+/// The id of the blob a file would be.
+#[cfg(target_os = "macos")]
+fn sha_of_file(d: &Path, file: &str) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(["hash-object", file])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
