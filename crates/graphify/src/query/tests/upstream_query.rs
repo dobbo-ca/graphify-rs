@@ -496,7 +496,7 @@ fn upstream_test_explain_cut_names_the_total_and_the_option() {
     assert_eq!(
         lines[20..],
         [
-            "  ... 5 more connections. Grouped by file:".to_string(),
+            "  ... 5 more connections (--all lists all 25). Grouped by file:".to_string(),
             group("app/mod0.py", 2),
             group("app/mod2.py", 2),
             group("app/mod1.py", 1),

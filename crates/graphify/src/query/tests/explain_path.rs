@@ -38,7 +38,7 @@ fn test_explain_lines_caps_and_groups() {
         lines.len()
     );
     assert_eq!(
-        lines[EXPLAIN_CONN_CAP], "  ... 8 more connections. Grouped by file:",
+        lines[EXPLAIN_CONN_CAP], "  ... 8 more connections (--all lists all 28). Grouped by file:",
         "summary"
     );
     // Highest count first: 5 cut neighbours in a.go, then 3 in b.go.

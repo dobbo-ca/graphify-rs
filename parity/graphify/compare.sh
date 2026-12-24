@@ -41,7 +41,10 @@ same() {
       [ "$c" = path ] && d='/^Shortest path \([0-9]+ hops\):$/d;s/^  //'
       t=$(mktemp); g=$(mktemp)
       sed -E -e "$d" "$1" > "$g"
-      sed -E -e "$d" -e 's/^(  (->|<-) .*) \[[A-Z]+( [0-9.]+)?\]$/\1/' \
+      # D-383: explain's `ID`, `Community` and `Degree` lines and its `--all` hint, Rust only
+      x=
+      [ "$c" = explain ] && x='/^  (ID|Community|Degree): /d;s/ \(--all lists all [0-9]+\)//'
+      sed -E -e "$d" -e "$x" -e 's/^(  (->|<-) .*) \[[A-Z]+( [0-9.]+)?\]$/\1/' \
         -e 's/((-->|<--|--\\u003e|\\u003c--) [^\\]* \[[^]\\]*\]) \[[A-Z]+( [0-9.]+)?\]/\1/g' \
         -e '/^Path confidence: /d' "$2" > "$t"
       cmp -s "$g" "$t"; r=$?; rm -f "$t" "$g"; [ $r = 0 ] && return 0 ;;
