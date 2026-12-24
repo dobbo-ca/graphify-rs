@@ -244,19 +244,20 @@ pub(super) fn write_file(path: &Path, data: &[u8], perm: u32) -> Result<(), Erro
 }
 
 /// Writes a hook file through a rename, so a full disk or a kill leaves the user's old one. An
-/// existing file keeps its mode, and a read-only one is an error, not a silent replacement. The
-/// caller has skipped symbolic links.
-// The new file has its own inode: hard links and ACLs of the old one do not move to it. A write
-// in place would keep them and could leave half a hook.
-fn write_hook(path: &Path, data: &[u8]) -> Result<(), Error> {
-    let mode = match fs::metadata(path) {
-        Ok(m) if m.permissions().readonly() => {
-            let e = io::Error::from(io::ErrorKind::PermissionDenied);
-            return Err(path_error("write", path, &e));
-        }
-        Ok(m) => m.permissions().mode(),
-        Err(_) => 0o755,
-    };
+/// existing file keeps its mode; a read-only one is rewritten too, with a warning. The caller has
+/// skipped symbolic links.
+// The new file has its own inode: hard links, ACLs and the owner of the old one do not move to
+// it. A write in place would keep them and could leave half a hook.
+fn write_hook(path: &Path, data: &[u8], stderr: Out<'_>) -> Result<(), Error> {
+    let old = fs::metadata(path).ok().map(|m| m.permissions());
+    if old.as_ref().is_some_and(|p| p.readonly()) {
+        w!(
+            stderr,
+            "  warning: {} is read-only; rewriting it\n",
+            path.display()
+        )?;
+    }
+    let mode = old.map_or(0o755, |p| p.mode());
     write_file_atomic(path, data, mode).map_err(msg)
 }
 
@@ -622,7 +623,7 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
                 }
             }
         };
-        write_hook(&path, &new)?;
+        write_hook(&path, &new, stderr)?;
         installed.push(h);
     }
     w!(
@@ -755,7 +756,7 @@ fn hook_uninstall(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), E
             fs::remove_file(&path).map_err(|e| path_error("remove", &path, &e))?;
             w!(stdout, "removed {h}\n")?;
         } else {
-            write_hook(&path, &rest)?;
+            write_hook(&path, &rest, stderr)?;
             w!(stdout, "removed graphify from {h}\n")?;
         }
     }
