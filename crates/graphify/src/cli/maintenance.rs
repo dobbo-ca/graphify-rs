@@ -348,6 +348,17 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
 
 /// Go `cmdWatch`: `watch [path]` (`args[0]`, default `.`).
 pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    // #570, D-323: `watch` takes no option; Go watches a path named like one, or drops it.
+    let bad = args.iter().find(|a| a.as_encoded_bytes().starts_with(b"-"));
+    if let Some(a) = bad {
+        let a = go_lossy(a.as_encoded_bytes());
+        w!(stderr, "error: unknown watch option: {a}\n")?;
+        return Err(Error::Exit(2));
+    }
+    if args.len() > 1 {
+        w!(stderr, "error: watch accepts at most one path argument\n")?;
+        return Err(Error::Exit(2));
+    }
     let arg = args
         .first()
         .map_or_else(String::new, |a| go_lossy(a.as_encoded_bytes()));
