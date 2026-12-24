@@ -866,17 +866,20 @@ const RS_POINTER_METHODS: [&str; 17] = [
     "to_owned",
 ];
 
-/// Whether the type `t` holds an `Arc`, `Rc` or `Box`.
-fn rs_wrapped(t: Node<'_>, src: &[u8]) -> bool {
-    let mut hit = false;
-    walk(Some(t), |n| {
-        if n.kind() == "generic_type" {
-            let base = field_text(n, "type", src);
-            hit |= matches!(base.rsplit("::").next(), Some("Arc" | "Rc" | "Box"));
-        }
-        !hit
-    });
-    hit
+/// Whether a receiver of the type `t` is an `Arc`, `Rc` or `Box`, or a reference to one. One in
+/// a type argument (`Pool<Arc<T>>`) is not.
+fn rs_wrapped(mut t: Node<'_>, src: &[u8]) -> bool {
+    while t.kind() == "reference_type" {
+        let Some(inner) = t.child_by_field_name("type") else {
+            return false;
+        };
+        t = inner;
+    }
+    t.kind() == "generic_type"
+        && matches!(
+            field_text(t, "type", src).rsplit("::").next(),
+            Some("Arc" | "Rc" | "Box")
+        )
 }
 
 /// Whether `n` sits inside an `impl` or a trait declared within `body`: there `self` is another

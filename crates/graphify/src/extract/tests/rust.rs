@@ -4504,7 +4504,7 @@ fn test_rust_typed_receiver_under_two_crate_roots() {
     );
     let app = (
         "src/app.rs",
-        "use crate::pool::Conn;\npub fn f(p: &Conn) { p.get(); }\n",
+        "use crate::pool::Conn;\npub fn f(pool: &Conn) { pool.get(); }\n",
     );
     let mods = "mod app;\nmod pool;\n";
     let ext = run(&[("src/lib.rs", mods), ("src/main.rs", mods), pool, app]);
@@ -4531,4 +4531,8 @@ fn test_rust_plain_typed_receiver_keeps_its_own_clone() {
         ("src/app.rs", app),
     ]);
     assert_eq!(calls_from(&ext, "src/app.rs", "S.f()"), ["Pg.clone()"]);
+    // An `Arc` in a type argument makes no pointer of the receiver.
+    let body = "pub struct Pool<T>(T);\nimpl<T> Pool<T> { pub fn clone(&self) {} }\n\
+                pub fn f(p: &Pool<Arc<Pg>>) { p.clone(); }";
+    assert_eq!(typed_calls(body), ["Pool.clone()"]);
 }
