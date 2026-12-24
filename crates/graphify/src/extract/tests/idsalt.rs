@@ -478,3 +478,23 @@ fn test_salted_c_files_keep_calls_and_links() {
         "{edges:?}"
     );
 }
+
+// #650: one name in two such headers is two symbols, each in its own file.
+#[test]
+fn test_symbols_of_headers_of_one_file_id_stay_two_nodes() {
+    let body = "static inline int init(void) { return 1; }\nstruct Opt { int x; };\n";
+    let ext = run(&[
+        ("include/grpc/grpc.h", body),
+        ("include/grpc++/grpc++.h", body),
+    ]);
+    assert_unique_ids(&ext);
+    for name in ["init()", "Opt"] {
+        let files: BTreeSet<&str> = ext
+            .nodes
+            .iter()
+            .filter(|n| n.label == name)
+            .map(|n| n.source_file.as_str())
+            .collect();
+        assert_eq!(files.len(), 2, "{name}: {files:?}");
+    }
+}

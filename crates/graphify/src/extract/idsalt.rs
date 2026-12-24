@@ -88,6 +88,28 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
             .any(|&i| results[i].file != results[same[0]].file)
         {
             renames.extend(same.iter().map(|&i| (i, id, salt_id(id, &results[i].file))));
+            // #650: a symbol id is built from the file id, so one name in two of these files is
+            // one id too. An id that does not start with the file id is shared on purpose.
+            let prefix = format!("{id}_");
+            let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
+            for &i in &same {
+                for n in &results[i].nodes {
+                    if n.id.starts_with(&prefix) && n.source_file == results[i].file {
+                        holders.entry(&n.id).or_default().push(i);
+                    }
+                }
+            }
+            for (sym, held) in holders {
+                if held
+                    .iter()
+                    .any(|&i| results[i].file != results[held[0]].file)
+                {
+                    renames.extend(
+                        held.iter()
+                            .map(|&i| (i, sym, salt_id(sym, &results[i].file))),
+                    );
+                }
+            }
         }
     }
     if renames.is_empty() {
