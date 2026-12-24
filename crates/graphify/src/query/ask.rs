@@ -1,7 +1,6 @@
 //! Port of `ask.go`: answer a question by TF-IDF seeding and a bounded BFS or DFS, rendered as a
 //! token-budgeted text block. The IDF uses `gostd::math::log` (plan R10, Go's amd64 `archLog`).
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -12,7 +11,7 @@ use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
 use crate::security::sanitize_label;
 
 /// Go `map[string]map[string]bool` adjacency: node id to its neighbour ids.
-pub(super) type Adj = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Adj = BTreeMap<String, Vec<String>>;
 
 /// What `bfs_traverse` and `dfs_traverse` return: the visited node set and the traversed
 /// (then induced) edges, in Go's order.
@@ -752,28 +751,23 @@ fn relation_set(relations: &[String]) -> Option<BTreeSet<String>> {
 }
 
 /// Go `relationAdj`: the adjacency and degree to traverse, the whole graph's when `want` is
-/// `None` (Go `nil`), otherwise only the links whose relation is in `want`.
-pub(super) fn relation_adj<'g>(
-    g: &'g Graph,
+/// `None` (Go `nil`), otherwise only the links whose relation is in `want`. D-382: the neighbours
+/// of a node are in link order, as upstream's adjacency, where Go sorts them by id.
+pub(super) fn relation_adj(
+    g: &Graph,
     want: Option<&BTreeSet<String>>,
-) -> (Cow<'g, Adj>, BTreeMap<String, i64>) {
-    let mut adj = match want {
-        None => Cow::Borrowed(g.adj()),
-        Some(_) => Cow::Owned(Adj::new()),
-    };
+) -> (Adj, BTreeMap<String, i64>) {
+    let mut adj = Adj::new();
     let mut deg: BTreeMap<String, i64> = BTreeMap::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for l in &g.links {
-        if let Some(want) = want {
-            if !want.contains(&l.relation) {
-                continue;
+        if want.is_some_and(|w| !w.contains(&l.relation)) {
+            continue;
+        }
+        for (a, b) in [(&l.source, &l.target), (&l.target, &l.source)] {
+            if seen.insert((a, b)) {
+                adj.entry(a.clone()).or_default().push(b.clone());
             }
-            let adj = adj.to_mut();
-            adj.entry(l.source.clone())
-                .or_default()
-                .insert(l.target.clone());
-            adj.entry(l.target.clone())
-                .or_default()
-                .insert(l.source.clone());
         }
         *deg.entry(l.source.clone()).or_default() += 1;
         *deg.entry(l.target.clone()).or_default() += 1;
@@ -1014,12 +1008,16 @@ fn subgraph_to_text(
     let overlay = crate::reflect::load_overlay(&g.path, None);
     for id in ordered {
         let (mut label, mut src, mut loc, mut comm) = (id, "", "", String::new());
+        let mut attrs = String::new();
         if let Some(nd) = g.node(id) {
             label = label_of(nd);
             (src, loc) = (nd.source_file.as_str(), nd.source_location.as_str());
-            if let Some(c) = nd.community {
+            if !nd.community_name.is_empty() {
+                comm.clone_from(&nd.community_name);
+            } else if let Some(c) = nd.community {
                 comm = c.to_string();
             }
+            attrs = attrs_suffix(nd);
         }
         let learning = match overlay.get(id) {
             Some(e) if !e.status.is_empty() => {
@@ -1029,7 +1027,7 @@ fn subgraph_to_text(
             _ => String::new(),
         };
         lines.push(format!(
-            "NODE {} [src={} loc={} community={}{learning}]",
+            "NODE {} [src={} loc={} community={}{learning}{attrs}]",
             sanitize_label(label),
             sanitize_label(src),
             sanitize_label(loc),
@@ -1157,6 +1155,25 @@ fn attributes_text(n: &Node) -> String {
     to_lower(&parts.join(" "))
 }
 
+/// Upstream's ` attrs={k="v", ...}` of a NODE line: at most 10 attributes, 60 characters each
+/// and 200 in all.
+fn attrs_suffix(n: &Node) -> String {
+    let cut = |s: String, max: usize| match s.chars().nth(max) {
+        Some(_) => format!("{}...", s.chars().take(max - 3).collect::<String>()),
+        None => s,
+    };
+    if n.attributes.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<String> = (n.attributes.iter().take(10))
+        .map(|(k, v)| format!("{k}={}", cut(format!("\"{v}\""), 60)))
+        .collect();
+    if n.attributes.len() >= 10 {
+        pairs.push("...".to_string());
+    }
+    format!(" attrs={{{}}}", sanitize_label(&cut(pairs.join(", "), 200)))
+}
+
 /// Go `normLabel`: the lowercase norm_label, else the lowercased label.
 fn norm_label(n: &Node) -> String {
     if !n.norm_label.is_empty() {
@@ -1175,7 +1192,7 @@ fn node_label<'a>(g: &'a Graph, id: &'a str) -> &'a str {
     g.node(id).map_or(id, label_of)
 }
 
-/// Go `neighbors`: a node's neighbour ids in sorted order (a `BTreeSet` already is).
+/// Go `neighbors`: a node's neighbour ids, in link order.
 fn neighbors<'a>(adj: &'a Adj, id: &str) -> impl Iterator<Item = &'a String> {
     adj.get(id).into_iter().flatten()
 }
