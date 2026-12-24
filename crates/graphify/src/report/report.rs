@@ -246,8 +246,10 @@ fn isolated_nodes(g: &Graph) -> Vec<String> {
             // concept node or file hub
             continue;
         }
-        if n.attributes.contains_key(crate::model::PY_VALUE) {
-            // D-265: always a leaf, so no sign of a missing edge
+        if n.attributes.contains_key(crate::model::PY_VALUE)
+            || n.attributes.contains_key(crate::model::JS_VALUE)
+        {
+            // D-265, D-340: always a leaf, so no sign of a missing edge
             continue;
         }
         if !base(&n.source_file).contains('.') {

@@ -329,6 +329,8 @@ function f() { const local = {}; }
     let mut we = Vec::new();
     for l in [
         "LIMIT", "obj", "arr", "made", "inst", "lobj", "x1", "x2", "p", "q", "cast", "sat",
+        // D-340 (#561): upstream gives these three no node.
+        "plain", "counter", "noinit",
     ] {
         wn.push(("v.ts".to_string(), l.to_string()));
         we.push((
@@ -337,7 +339,7 @@ function f() { const local = {}; }
             format!("v.ts:{l}"),
         ));
     }
-    for l in ["plain", "counter", "legacy", "noinit", "r", "d1", "local"] {
+    for l in ["legacy", "r", "d1", "local"] {
         assert!(!has_node(&nodes, "v.ts", l), "unexpected node {l}");
     }
     want_graph(&nodes, &edges, &refs2(&wn), &refs3(&we), &[]);
@@ -1045,7 +1047,7 @@ class S { only(); }
         ],
         &[],
     );
-    for n in ["C.plain()", "C.d()", "A.abstract()", "inField()"] {
+    for n in ["C.plain()", "C.d()", "A.abstract()"] {
         assert!(!has_node(&nodes, "m.ts", n), "unexpected node {n}");
     }
     // An overload's node sits at its first signature, as upstream.

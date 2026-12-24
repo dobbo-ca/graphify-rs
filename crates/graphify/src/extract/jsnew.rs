@@ -14,6 +14,9 @@ use arborist::Node;
 use super::builder::{bind_type, node_text};
 use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
 
+/// Marks a name destructured from `this`: `THIS_FIELD\0field@end`.
+const THIS_FIELD: &str = "\x00th:";
+
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
 
@@ -352,20 +355,25 @@ impl JsNews {
     /// nested pattern and a string or computed key hold nothing.
     fn destructured(&self, n: Node<'_>, pattern: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        let Some(o) = n
-            .child_by_field_name("value")
-            .filter(|v| v.kind() == "identifier" && pattern.kind() == "object_pattern")
-        else {
+        let Some(o) = n.child_by_field_name("value").filter(|v| {
+            matches!(v.kind(), "identifier" | "this") && pattern.kind() == "object_pattern"
+        }) else {
             return out;
         };
-        let o = node_text(o, src);
-        let Some(t) = self
-            .lookup(n, &o)
-            .and_then(|t| t.strip_prefix(TS_TYPED_RECV))
-        else {
-            return out;
+        // #430: `const { repo } = this`: the name holds the field `repo`.
+        let this = o.kind() == "this";
+        let recv = if this {
+            THIS_FIELD.to_string()
+        } else {
+            let o = node_text(o, src);
+            let Some(t) = self
+                .lookup(n, &o)
+                .and_then(|t| t.strip_prefix(TS_TYPED_RECV))
+            else {
+                return out;
+            };
+            format!("{TS_DESTRUCTURED_RECV}{t}\0{o}")
         };
-        let recv = format!("{TS_DESTRUCTURED_RECV}{t}\0{o}");
         for i in 0..pattern.named_child_count() {
             let Some(p) = pattern.named_child(i) else {
                 continue;
@@ -409,8 +417,19 @@ impl JsNews {
     /// The class `name` holds at `call`, or `None` when the innermost scope that binds it does
     /// not bind it to exactly one class.
     pub(super) fn type_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
-        self.lookup(call, name)
-            .filter(|t| !t.starts_with('=') && *t != "!fn" && !t.starts_with(TS_DESTRUCTURED_RECV))
+        self.lookup(call, name).filter(|t| {
+            !t.starts_with('=')
+                && *t != "!fn"
+                && !t.starts_with(TS_DESTRUCTURED_RECV)
+                && !t.starts_with(THIS_FIELD)
+        })
+    }
+
+    /// The `this` field that `name`, destructured from `this` before `call`, holds there.
+    pub(super) fn field_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
+        let t = self.lookup(call, name)?.strip_prefix(THIS_FIELD)?;
+        let (key, end) = t.strip_prefix('\0')?.rsplit_once('@')?;
+        (end.parse::<u32>().ok()? <= call.start_byte()).then_some(key)
     }
 
     /// Whether the innermost scope that binds `name` at `call` binds it to a function.
