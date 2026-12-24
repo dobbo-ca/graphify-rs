@@ -167,6 +167,9 @@ impl Result {
             if m.cite_only {
                 b.extend_from_slice(br#","CiteOnly":true"#);
             }
+            if m.definition {
+                b.extend_from_slice(br#","Definition":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;

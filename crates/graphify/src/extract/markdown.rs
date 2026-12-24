@@ -122,6 +122,9 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         }
         if let Some(m) = MD_REF_DEF.find_string_submatch(line_text) {
             add_ref(refs, &concept_id, rel, m[2].unwrap_or(""), loc, false);
+            if let Some(r) = refs.last_mut() {
+                r.definition = true;
+            }
         }
         // #567 (upstream `evidence_owner`): a reference used here is evidence here, though
         // its definition line lies in another section.
@@ -235,6 +238,7 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
             loc,
             wiki,
             cite_only: false,
+            definition: false,
         });
     }
 }

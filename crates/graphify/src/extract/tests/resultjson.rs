@@ -205,6 +205,7 @@ fn full() -> Result {
                 loc: line(4),
                 wiki: true,
                 cite_only: false,
+                definition: false,
             },
             MdRef {
                 from_id: s(5),

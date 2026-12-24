@@ -5781,15 +5781,16 @@ fn md_evidence(
     id: &str,
     defs: &HashMap<&str, &Def>,
     owner: &HashMap<String, String>,
-    cited_ids: &HashSet<String>,
-    cited_files: &HashSet<String>,
+    cited_ids: &[&HashSet<String>],
+    cited_files: &[&HashSet<String>],
 ) -> bool {
+    let cited = |id: &str| cited_ids.iter().any(|s| s.contains(id));
     let Some(d) = defs.get(id) else {
         return false;
     };
     let o = text(owner, id);
     if defs.contains_key(o) {
-        return cited_ids.contains(o);
+        return cited(o);
     }
     // A Go method, or a method whose class sits in its own file: the owner is "dir\0Type".
     if let Some((dir, ty)) = o.split_once('\0') {
@@ -5797,13 +5798,15 @@ fn md_evidence(
             t.name == ty
                 && t.owner.is_empty()
                 && path::dir(&t.file) == dir.trim_end_matches('\x02')
-                && cited_ids.contains(&t.id)
+                && cited(&t.id)
         });
     }
     distinct_identifier(&d.name, &d.file)
-        || cited_files.contains(&d.file)
+        || cited_files.iter().any(|s| s.contains(&d.file))
         || cited_ids
             .iter()
+            .copied()
+            .flatten()
             .any(|c| defs.get(c.as_str()).is_some_and(|s| s.file == d.file))
 }
 
@@ -5883,7 +5886,10 @@ fn resolve_markdown(
         for (m, &sec) in r.md_refs.iter().zip(&sections) {
             let tgt = resolve_md_target(&m.file, &m.target, m.wiki, corpus);
             if !tgt.is_empty() {
-                cited_files.entry(sec).or_default().insert(tgt.clone());
+                // Upstream: a definition cites nothing; its uses do (#4804).
+                if !m.definition {
+                    cited_files.entry(sec).or_default().insert(tgt.clone());
+                }
                 hits.push((tgt, String::new(), false));
                 continue;
             }
@@ -5954,23 +5960,20 @@ fn resolve_markdown(
                 });
                 continue;
             }
-            let chain = || std::iter::successors(Some(sec), |s| parent.get(s).copied());
-            let in_chain = |cited: &HashMap<&str, HashSet<String>>| -> HashSet<String> {
-                chain()
-                    .filter_map(|s| cited.get(s))
-                    .flatten()
-                    .cloned()
-                    .collect()
-            };
+            // Upstream `_section_chain`: the section and those enclosing it, each once (a
+            // repeated heading title can close a loop).
+            let mut chain: Vec<&str> = Vec::new();
+            let mut next = gated.then_some(sec);
+            while let Some(s) = next.filter(|s| !chain.contains(s)) {
+                chain.push(s);
+                next = parent.get(s).copied();
+            }
+            let ids: Vec<&HashSet<String>> =
+                chain.iter().filter_map(|s| cited_ids.get(s)).collect();
+            let files: Vec<&HashSet<String>> =
+                chain.iter().filter_map(|s| cited_files.get(s)).collect();
             if id.is_empty()
-                || (gated
-                    && !md_evidence(
-                        &id,
-                        &defs,
-                        owner,
-                        &in_chain(&cited_ids),
-                        &in_chain(&cited_files),
-                    ))
+                || (gated && !md_evidence(&id, &defs, owner, &ids, &files))
                 || !seen_sym.insert(format!("{}\x00{id}", m.from_id))
             {
                 continue;

@@ -364,6 +364,8 @@ pub struct MdRef {
     pub wiki: bool,
     /// #567: the use of a reference definition: evidence for its section, no edge.
     pub cite_only: bool,
+    /// A reference definition line: an edge, no evidence.
+    pub definition: bool,
 }
 
 gostd::json_fields!(decode MdRef, "extract.MDRef", {
@@ -373,6 +375,7 @@ gostd::json_fields!(decode MdRef, "extract.MDRef", {
     loc => "Loc",
     wiki => "Wiki" omitempty,
     cite_only => "CiteOnly" omitempty,
+    definition => "Definition" omitempty,
 });
 
 /// Go `extract.Result`: one file's extraction plus the facts the resolver binds.

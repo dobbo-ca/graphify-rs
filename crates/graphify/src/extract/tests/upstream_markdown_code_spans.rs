@@ -862,8 +862,7 @@ fn test_reference_style_use_licenses_its_own_section() {
     assert!(refs.contains(&make_id(&["web/charts.js"])), "{refs:?}");
 }
 
-// pins Go v0.12.0 (the document binds token with no evidence); upstream 0.9.107 emits no edge
-// from the Authentication section -> P3 (B08)
+// #567: a definition nothing uses is no evidence (upstream 0.9.107)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_reference_definition_section_does_not_license_bare_mention() {
@@ -884,7 +883,7 @@ fn test_reference_definition_section_does_not_license_bare_mention() {
         ),
     ]);
     assert!(
-        r.refs(&doc("docs/guide.md"))
+        !r.refs(&doc("docs/guide.md"))
             .contains(&r.def("web/charts.js", "token"))
     );
 }
@@ -1063,5 +1062,31 @@ fn test_type_const_span_never_binds_a_free_function_d092() {
     assert_eq!(
         r.refs(&doc("README.md")),
         set(&[&r.def("src/Services/Mailer.php", "send")])
+    );
+}
+
+/// A repeated heading title can make a heading its own parent: the walk still ends.
+#[test]
+fn test_evidence_walk_ends_on_a_self_parented_heading() {
+    let r = run(&[
+        ("a.js", "export function token() {}\n"),
+        ("doc.md", "# B\n## B 4\n\n### B\n\nUse `token`.\n"),
+    ]);
+    assert!(r.refs(&doc("doc.md")).is_empty());
+}
+
+/// A definition line in another section cites nothing there.
+#[test]
+fn test_reference_definition_is_no_evidence() {
+    let r = run(&[
+        ("web/charts.js", "export function token(n) { return n; }\n"),
+        (
+            "guide.md",
+            "# Charts\nSee [charts][c].\n\n# Authentication\nThe `token` is sent.\n\n[c]: web/charts.js\n",
+        ),
+    ]);
+    assert!(
+        !r.refs(&doc("guide.md"))
+            .contains(&r.def("web/charts.js", "token"))
     );
 }
