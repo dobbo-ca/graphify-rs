@@ -252,12 +252,6 @@ impl<'a> DecodeState<'a> {
         }
     }
 
-    /// Reads a JSON number and returns its literal text, e.g. `"1e400"`. `null` yields `None`;
-    /// another kind records a type error against the current type and yields `None`.
-    pub fn read_number_literal(&mut self) -> Result<Option<&'a str>, Error> {
-        Ok(self.number(None))
-    }
-
     /// Reads a JSON number as `f64`, Go's float arshaler (`v2/arshal_default.go:698-774`):
     /// `strconv.ParseFloat`; out of range (`1e400`) records `"number 1e400"` against `go_type`
     /// (`v2_inject.go:114-136`) and yields `None`, as does another kind (`"string"`, ...).
@@ -476,14 +470,6 @@ impl<'a> DecodeState<'a> {
         self.skip();
         let data: &'a [u8] = self.data;
         Ok(&data[start..self.off])
-    }
-
-    /// Records a type error at the bytes read so far, with the root name and field path
-    /// described on [`DecodeState`] and `err: None`; only the first error is kept. `value` is
-    /// Go's description (`"bool"`, `"array"`, `"number -5"`); `go_type` is the target's Go type
-    /// string. Decoding continues and [`unmarshal_into`] returns the saved error at the end.
-    pub fn save_type_error(&mut self, value: &str, go_type: &str) {
-        self.record(value.to_string(), go_type.to_string(), self.off);
     }
 }
 
