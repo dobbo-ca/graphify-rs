@@ -47,3 +47,23 @@ fn callflow_escapes_every_name_and_reads_the_whole_graph() {
     assert!(!row[..row.find("</tr>").unwrap()].contains("External entry"));
     assert_eq!((done.diagrams, done.tables), (3, 2));
 }
+
+#[test]
+fn callflow_names_sections_by_community_name_without_a_labels_file() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    fs::write(
+        p("graph.json"),
+        r#"{"nodes":[{"id":"a","label":"Alpha","community":0,"community_name":"InvoiceLedger"},
+        {"id":"b","label":"Beta","community":1,"community_name":"Warehouse"}],
+        "links":[{"source":"a","target":"b","relation":"calls"}]}"#,
+    )
+    .unwrap();
+    let o = CallflowOptions::default();
+    let done = callflow_from_json(&p("graph.json"), &p("labels.json"), d.path(), &o).unwrap();
+    let html = fs::read_to_string(&done.path).unwrap();
+    assert!(
+        html.contains("InvoiceLedger") && html.contains("Warehouse"),
+        "{html}"
+    );
+}

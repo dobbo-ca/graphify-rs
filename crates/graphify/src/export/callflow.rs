@@ -66,6 +66,7 @@ struct Node {
     id: String,
     label: String,
     community: String,
+    community_name: String,
     source_file: String,
     node_type: String,
     file_type: String,
@@ -144,6 +145,7 @@ fn load(json_path: &Path) -> Result<(Row, Vec<Node>, Vec<Edge>), Error> {
             Node {
                 label: first(row, &["label", "name"]).unwrap_or_else(|| id.clone()),
                 community: first(row, &["community"]).unwrap_or_else(|| "unknown".to_string()),
+                community_name: get(&["community_name"]),
                 node_type: get(&["node_type", "kind", "type", "category"]),
                 importance: first(row, &["pagerank", "centrality", "score"])
                     .and_then(|s| s.parse().ok())
@@ -1442,6 +1444,7 @@ pub fn callflow_from_json(
             .collect(),
         _ => Vec::new(),
     };
+    // This tool writes no labels file, so the names in graph.json stand in for it.
     let labels: HashMap<String, String> = if labels.exists() {
         read_object(labels)?
             .into_iter()
@@ -1450,7 +1453,12 @@ pub fn callflow_from_json(
             .filter(|(_, v)| !v.is_empty())
             .collect()
     } else {
-        HashMap::new()
+        nodes
+            .iter()
+            .map(|n| (n.community.clone(), trim_space(&n.community_name)))
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k, v.to_string()))
+            .collect()
     };
     let lang = if o.lang.is_empty() || o.lang.eq_ignore_ascii_case("auto") {
         let chinese = labels
