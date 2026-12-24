@@ -164,6 +164,9 @@ impl Result {
             if m.wiki {
                 b.extend_from_slice(br#","Wiki":true"#);
             }
+            if m.cite_only {
+                b.extend_from_slice(br#","CiteOnly":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;

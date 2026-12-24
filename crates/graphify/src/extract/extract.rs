@@ -362,6 +362,8 @@ pub struct MdRef {
     pub loc: Loc,
     /// D-158: the reference is a `[[wikilink]]`, which also resolves anywhere in the vault.
     pub wiki: bool,
+    /// #567: the use of a reference definition: evidence for its section, no edge.
+    pub cite_only: bool,
 }
 
 gostd::json_fields!(decode MdRef, "extract.MDRef", {
@@ -370,6 +372,7 @@ gostd::json_fields!(decode MdRef, "extract.MDRef", {
     file => "File",
     loc => "Loc",
     wiki => "Wiki" omitempty,
+    cite_only => "CiteOnly" omitempty,
 });
 
 /// Go `extract.Result`: one file's extraction plus the facts the resolver binds.

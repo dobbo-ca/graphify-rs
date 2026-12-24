@@ -702,8 +702,8 @@ fn test_single_word_lowercase_function_still_needs_evidence() {
     assert!(r.refs(&doc("docs/guide.md")).is_empty());
 }
 
-// D-044 and D-158: `palette()` binds; the document, not the section, holds the evidence, so the
-// bare `token` binds too (upstream 0.9.107 binds palette() from the first section only)
+// D-044 and D-158: `palette()` binds from its own section; the bare `token` of a sibling section
+// does not (#567, as upstream 0.9.107)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
@@ -725,10 +725,7 @@ fn test_bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
     ]);
     assert_eq!(
         r.refs(&doc("docs/guide.md")),
-        set(&[
-            r.def("web/charts.js", "palette"),
-            r.def("web/charts.js", "token")
-        ])
+        set(&[r.def("web/charts.js", "palette")])
     );
 
     // ...and the bare `palette` is the same edge.
@@ -801,8 +798,7 @@ fn test_file_span_is_evidence_but_not_a_doc_file_edge() {
     assert_eq!(refs, 1, "a span is evidence, not a link: no doc->file edge");
 }
 
-// pins Go v0.12.0 (the document binds token with no evidence); upstream 0.9.107 emits no edge
-// from the Authentication section -> P3 (B08)
+// #567: a link in one section does not license a mention in a sibling one (upstream 0.9.107)
 // nogrammar test (ihc.17): parses javascript (ihc.26); also needs resolve (ihc.18)
 #[test]
 fn test_source_file_link_in_heading_does_not_license_sibling_heading() {
@@ -822,7 +818,7 @@ fn test_source_file_link_in_heading_does_not_license_sibling_heading() {
         ),
     ]);
     assert!(
-        r.refs(&doc("docs/guide.md"))
+        !r.refs(&doc("docs/guide.md"))
             .contains(&r.def("web/charts.js", "token"))
     );
 }
@@ -976,9 +972,8 @@ fn test_b08_bare_builtin_name_never_binds() {
 }
 
 // D-044 (B08), fixture v105adv/mdcite2: a Go PascalCase function is exported by convention. Evidence
-// is document-wide, not section-scoped (deferred, B48/vi5.9): the cited class `Widget` is a
-// sibling of `Render` in web/charts.js, so `Render` binds too. Upstream binds only Widget and
-// Serve.
+// is section-scoped (#567): the cited class `Widget` of web/charts.js sits in a sibling section
+// of `Render`, so `Render` does not bind.
 #[test]
 fn test_b08_pascal_case_function_in_javascript_needs_evidence() {
     let r = run(&[
@@ -995,11 +990,34 @@ fn test_b08_pascal_case_function_in_javascript_needs_evidence() {
     assert_eq!(
         r.refs(&doc("docs/guide.md")),
         set(&[
-            &r.def("web/charts.js", "Render"),
             &r.def("web/charts.js", "Widget"),
             &r.def("gopkg/s.go", "Serve")
         ])
     );
+}
+
+// #567: evidence reaches the section it is in and those nested in it, not a sibling.
+#[test]
+fn test_evidence_is_scoped_to_the_section_chain() {
+    let files = |doc: &'static str| {
+        run(&[
+            (
+                "srv/s.go",
+                "package srv\ntype Server struct{}\nfunc (s *Server) Close() {}\n",
+            ),
+            ("notes.md", doc),
+        ])
+    };
+    let r = files("# N\n\nUse `Server`.\n\n## Sub\n\nThen `Close`.\n");
+    let close = r.def("srv/s.go", "Close");
+    assert!(r.refs(&doc("notes.md")).contains(&close));
+    for d in [
+        "# A\n\nUse `Server`.\n\n# B\n\nThen `Close`.\n",
+        "# A\n\n## Sub\n\nUse `Server`.\n\n## Other\n\nThen `Close`.\n",
+    ] {
+        let r = files(d);
+        assert!(!r.refs(&doc("notes.md")).contains(&close), "{d}");
+    }
 }
 
 // D-044: a Go method binds only when its receiver type is cited.
