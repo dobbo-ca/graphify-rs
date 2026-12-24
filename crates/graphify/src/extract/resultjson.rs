@@ -198,6 +198,7 @@ impl Result {
             (r#","JsWorkspaces":"#, &self.js_workspaces),
             (r#","RustOnly":"#, &self.rust_only),
             (r#","RbClasses":"#, &self.rb_classes),
+            (r#","RsMods":"#, &self.rs_mods),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

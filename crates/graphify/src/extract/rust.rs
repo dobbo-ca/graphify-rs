@@ -89,6 +89,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                     }
                 }
                 for name in names {
+                    ex.b.res.rs_mods.push(format!("+{name}"));
                     let mut path = rooted.get(&name).cloned().unwrap_or_default();
                     if matches!(path.as_str(), "crate" | "self" | "super") {
                         path.clear();
@@ -98,6 +99,15 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                         _ => ex.used.insert(name, path),
                     };
                 }
+            }
+            match cv.kind() {
+                "mod_item" => rust_mod_decl(cv, src, &mut ex.b.res.rs_mods),
+                "token_tree" => rust_macro_mods(cv, src, &mut ex.b.res.rs_mods),
+                "type_item" if cv.parent().is_some_and(|p| p.kind() == "source_file") => {
+                    let name = field_text(cv, "name", src);
+                    ex.b.res.rs_mods.push(format!("+{name}"));
+                }
+                _ => {}
             }
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
@@ -421,6 +431,123 @@ fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
         up = a.parent();
     }
     false
+}
+
+/// Whether every segment of the path is `crate`, `self` or `super`.
+pub(crate) fn rs_root_path(path: &str) -> bool {
+    path.split("::")
+        .all(|s| matches!(s, "crate" | "self" | "super"))
+}
+
+/// Records what the `mod` item `n` mounts, as [`Result::rs_mods`].
+fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let Some(parent) = n.parent() else { return };
+    // The `path = ".."` of the attributes right above `n`, `cfg_attr` ones included.
+    let mut paths = Vec::new();
+    for s in (0..parent.child_count()).filter_map(|i| parent.child(i)) {
+        if same(s, n) {
+            break;
+        }
+        match s.kind() {
+            "attribute_item" => {
+                for after in node_text(s, src).split("path").skip(1) {
+                    let lit = after
+                        .trim_start_matches(gostd::unicode::is_space)
+                        .strip_prefix('=')
+                        .map(|l| l.trim_start_matches(gostd::unicode::is_space));
+                    if let Some(p) = lit
+                        .and_then(|l| l.trim_start_matches(['r', '#']).strip_prefix('"'))
+                        .and_then(|l| l.split('"').next())
+                    {
+                        paths.push(format!("={p}"));
+                    }
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => paths.clear(),
+        }
+    }
+    let name = field_text(n, "name", src);
+    let name = name.strip_prefix("r#").unwrap_or(&name);
+    let top = parent.kind() == "source_file";
+    let body = n.child_by_field_name("body").is_some();
+    if top && (body || !paths.is_empty()) {
+        out.push(format!("!{name}"));
+    } else if top {
+        out.push(name.to_string());
+    } else if !body {
+        let mut at = vec![name.to_string()];
+        let mut up = n.parent();
+        while let Some(p) = up {
+            if p.kind() == "mod_item" {
+                at.insert(0, field_text(p, "name", src).into_owned());
+            }
+            up = p.parent();
+        }
+        out.push(match at.len() {
+            1 => format!("?{name}"),
+            _ => at.join("/"),
+        });
+    }
+    out.append(&mut paths);
+}
+
+/// What the tokens of a macro (`cfg_if!`) may mount, as [`Result::rs_mods`]: `mod x;` counts as
+/// a declaration, `mod x {` as an inline module, and a `#[path]` or `cfg_attr` path as a mount.
+/// The `path = ".."` of any other attribute (`#[utoipa::path(..)]`) mounts nothing.
+fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let text = |i: u32| t.child(i).map(|c| node_text(c, src));
+    // Whether a `#[path]` or `cfg_attr` path sits above the next `mod`.
+    let mut pathed = false;
+    for i in 1..t.child_count() {
+        if let Some(a) = text(i).filter(|a| a.starts_with('[')) {
+            pathed |= a.contains("path");
+        }
+        if text(i - 1).as_deref() == Some("mod")
+            && let Some(name) = t.child(i).filter(|c| c.kind() == "identifier")
+        {
+            let name = node_text(name, src);
+            match text(i + 1).as_deref() {
+                Some(";") if !pathed => out.push(format!("~{name}")),
+                _ => out.push(format!("!{name}")),
+            }
+            pathed = false;
+        }
+        if text(i - 1).as_deref() == Some("cfg_attr")
+            && let Some(args) = t.child(i).filter(|c| c.kind() == "token_tree")
+        {
+            rust_path_tokens(args, src, out);
+        }
+    }
+    if text(0).as_deref() == Some("[") && text(1).as_deref() == Some("path") {
+        rust_path_tokens(t, src, out);
+    }
+}
+
+/// Each `path = ".."` directly in the token tree `t`.
+fn rust_path_tokens(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    for i in 1..t.child_count() {
+        if let (Some(kw), Some(eq), Some(lit)) = (t.child(i - 1), t.child(i), t.child(i + 1))
+            && node_text(kw, src) == "path"
+            && eq.kind() == "="
+            && lit.kind() == "string_literal"
+        {
+            out.push(format!("={}", node_text(lit, src).trim_matches('"')));
+        }
+    }
+}
+
+/// A call path of only `crate`, `self` and `super`, written under `depth` inline `mod`s, as the
+/// path seen from the module of the file; `None` when it names an inline module.
+fn file_root(path: &str, depth: usize) -> Option<String> {
+    if path.starts_with("crate") {
+        return Some("crate".to_string());
+    }
+    let ups = path.split("::").filter(|s| *s == "super").count();
+    Some(match ups.checked_sub(depth)? {
+        0 => "self".to_string(),
+        n => vec!["super"; n].join("::"),
+    })
 }
 
 /// Whether `n` sits inside a `mod` with a body.
@@ -1534,11 +1661,17 @@ impl Ex<'_> {
                         "scoped_identifier" => {
                             if let Some(name) = f.child_by_field_name("name") {
                                 let mut recv = recv_text(Some(f), Some(name), src);
-                                // `task::f()`, `crate::task::f()`: the path ends in a module.
+                                if rs_root_path(&recv) {
+                                    let Some(root) = file_root(&recv, mod_depth(c)) else {
+                                        return true;
+                                    };
+                                    recv = root;
+                                }
+                                // `task::f()`, `crate::task::f()`, `crate::f()`: the path ends
+                                // in a module.
                                 if recv.rsplit("::").next().is_some_and(|l| {
                                     l.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-                                }) && !matches!(recv.as_str(), "self" | "super" | "crate")
-                                {
+                                }) {
                                     recv = format!("{RS_MODULE_RECV}{recv}");
                                 }
                                 self.b

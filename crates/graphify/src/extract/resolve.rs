@@ -36,7 +36,7 @@ use super::jsworkspace::Workspaces;
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
-use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV};
+use super::rust::{RS_LOCAL_RECV, RS_MODULE_RECV, RS_TYPED_RECV, RS_USED_RECV, rs_root_path};
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, file_of, rel};
@@ -2556,6 +2556,17 @@ struct RsCrates {
     /// (manifest directory, name) to the directories of the packages a bare `pub use` of the
     /// crate takes the name from.
     imported: HashMap<(String, String), Vec<String>>,
+    /// A file to the modules it declares with a plain `mod x;` (D-300).
+    decls: HashMap<String, HashSet<String>>,
+    /// The `#[path]` targets of the corpus, without `.` and `..` segments.
+    paths: HashSet<String>,
+    /// Files that something beside a plain `mod` from `lib.rs` or `main.rs` may mount: another
+    /// crate root, a `mod` in an inline module or in a macro.
+    odd: HashSet<String>,
+    /// A file and a name that a top-level `use` or `type` of it binds.
+    rebound: HashSet<(String, String)>,
+    /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
+    twice: HashSet<String>,
 }
 
 impl RsCrates {
@@ -2607,6 +2618,13 @@ impl RsCrates {
             for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {
                 me.mods.insert(d.id.clone(), d.mods.clone());
             }
+            me.mount(r, corpus);
+            let mut seen = HashSet::new();
+            for d in &r.defs {
+                if !seen.insert(&d.id) {
+                    me.twice.insert(d.id.clone());
+                }
+            }
             // A name that the crate takes from another package of the corpus may be a re-export.
             let at = me.of(&r.file);
             for im in r.imps.iter().filter(|im| im.export) {
@@ -2638,6 +2656,134 @@ impl RsCrates {
             }
         }
         me
+    }
+
+    /// Reads the mounts and bindings of one file ([`Result::rs_mods`]).
+    fn mount(&mut self, r: &Result, corpus: &Corpus) {
+        let base = path::base(&r.file);
+        let dir = r.file.strip_suffix(base.as_str()).unwrap_or("");
+        let root = matches!(base.as_str(), "lib.rs" | "main.rs");
+        // Where the children of the file sit.
+        let under = if root || base == "mod.rs" {
+            dir.to_string()
+        } else {
+            format!("{}/", r.file.trim_end_matches(".rs"))
+        };
+        let child = |m: &str| [format!("{under}{m}.rs"), format!("{under}{m}/mod.rs")];
+        for m in &r.rs_mods {
+            if let Some(p) = m.strip_prefix('=') {
+                let mut at: Vec<&str> = Vec::new();
+                for s in p.split('/') {
+                    match s {
+                        "" | "." => {}
+                        ".." => {
+                            at.pop();
+                        }
+                        s => at.push(s),
+                    }
+                }
+                self.paths.insert(at.join("/"));
+            } else if let Some(n) = m.strip_prefix('+') {
+                self.rebound.insert((r.file.clone(), n.to_string()));
+            } else if let Some(m) = m.strip_prefix('?') {
+                self.odd.extend(child(m));
+            } else if m.contains('/') {
+                self.odd.extend(child(m));
+            } else if let Some(m) = m.strip_prefix('~') {
+                // From a macro (`quote!` too): a declaration, never a sign of another root.
+                self.decls
+                    .entry(r.file.clone())
+                    .or_default()
+                    .insert(m.to_string());
+            } else if !m.starts_with('!') {
+                self.decls
+                    .entry(r.file.clone())
+                    .or_default()
+                    .insert(m.clone());
+                // A `mod x;` with no file below this one but one beside it: this file is a
+                // crate root of its own (a `[[bin]]` or `[lib]` path).
+                let beside = format!("{dir}{m}.rs");
+                if base == "main.rs" && m == "lib"
+                    || !root
+                        && base != "mod.rs"
+                        && corpus.contains(&beside)
+                        && !child(m).iter().any(|f| corpus.contains(f))
+                {
+                    self.odd.insert(beside);
+                }
+            }
+        }
+        // `#[cfg]` pairs: a name that is also mounted inline or by `#[path]` says nothing.
+        if let Some(d) = self.decls.get_mut(&r.file) {
+            for m in r.rs_mods.iter().filter_map(|m| m.strip_prefix('!')) {
+                d.remove(m);
+            }
+        }
+    }
+
+    /// Whether a `#[path]` may mount `file`: its place in the tree then says nothing.
+    fn path_mounted(&self, file: &str) -> bool {
+        let file = format!("/{file}/");
+        self.paths.iter().any(|p| file.contains(&format!("/{p}/")))
+    }
+
+    /// Each way that `mod` declarations lead from `lib.rs` or `main.rs` to `file`: the files
+    /// from the crate root down to `file`.
+    fn chains(&self, file: &str, corpus: &Corpus) -> Vec<Vec<String>> {
+        if self.path_mounted(file) || self.odd.contains(file) {
+            return Vec::new();
+        }
+        let base = path::base(file);
+        if matches!(base.as_str(), "lib.rs" | "main.rs")
+            && rs_module_files(file, "crate", corpus)
+                .iter()
+                .any(|f| f == file)
+        {
+            return vec![vec![file.to_string()]];
+        }
+        let name = match base.as_str() {
+            "mod.rs" => path::base(&path::dir(file)),
+            b => b.trim_end_matches(".rs").to_string(),
+        };
+        let mut out = Vec::new();
+        for p in rs_module_files(file, "super", corpus) {
+            if self.decls.get(&p).is_some_and(|d| d.contains(&name)) {
+                for mut chain in self.chains(&p, corpus) {
+                    chain.push(file.to_string());
+                    out.push(chain);
+                }
+            }
+        }
+        out
+    }
+
+    /// The file whose module `path` (only `crate`, `self`, `super`) names, seen from `from`.
+    /// `None` for a `#[path]` file, and unless the `mod` declarations lead to exactly one: a file
+    /// that both `lib.rs` and `main.rs` mount has two crate roots.
+    fn root_file(&self, from: &str, path: &str, corpus: &Corpus) -> Option<String> {
+        if self.path_mounted(from) {
+            return None;
+        }
+        let ups = path.split("::").filter(|s| *s == "super").count();
+        let in_crate = path.starts_with("crate");
+        if !in_crate && ups == 0 {
+            return Some(from.to_string());
+        }
+        let mut found: Vec<String> = self
+            .chains(from, corpus)
+            .into_iter()
+            .filter_map(|c| {
+                let at = if in_crate {
+                    0
+                } else {
+                    c.len().checked_sub(ups + 1)?
+                };
+                c.into_iter().nth(at)
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        (found.len() == 1).then(|| found.remove(0))
     }
 
     /// Whether the corpus has a manifest.
@@ -3323,6 +3469,10 @@ impl<'a> Binder<'a, '_> {
                     Some(s) => (s, true),
                     None => (false, false),
                 };
+                // `self::f()` names a free function, never the method `f` of the impl.
+                if module_path {
+                    is_self = false;
+                }
                 let lr = lang_recv(&c.recv);
                 if !lr.is_empty() && path::ext(&r.file) != lr {
                     is_self = false;
@@ -4049,8 +4199,30 @@ impl<'a> Binder<'a, '_> {
                                     )
                             })
                         };
-                        let mut surv = if outside { Vec::new() } else { on(true) };
-                        if surv.is_empty() && !outside {
+                        // D-300: `crate::f()`, `self::f()`, `super::f()`: a free function at
+                        // the top of the one file the path names, or nothing.
+                        let at_root = rs_root_path(&c.recv);
+                        let mut surv = if at_root {
+                            let crates = self.rs_crates;
+                            // A caller id that an inline and a top-level `fn` share would
+                            // give the call to the wrong one.
+                            let shared = crates.twice.contains(&c.caller_id)
+                                && crates.mods.contains_key(&c.caller_id);
+                            // A name the file also binds by `use` is a `cfg` choice.
+                            let file = crates.root_file(&r.file, &c.recv, corpus).filter(|f| {
+                                !shared && !crates.rebound.contains(&(f.clone(), c.callee.clone()))
+                            });
+                            keep(&rs_cands, |id| {
+                                free(id)
+                                    && !self.rs_crates.mods.contains_key(id)
+                                    && file.as_deref() == Some(text(id_file, id))
+                            })
+                        } else if outside {
+                            Vec::new()
+                        } else {
+                            on(true)
+                        };
+                        if surv.is_empty() && !outside && !at_root {
                             surv = on(false);
                         }
                         if surv.len() != 1 {

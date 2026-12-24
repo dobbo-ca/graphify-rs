@@ -4182,3 +4182,177 @@ fn test_private_use_in_a_sibling_file_does_not_bind_across_crates_b05() {
     );
     assert!(edges_between(&ext, "b", "a").is_empty());
 }
+
+// D-300.
+#[test]
+fn test_rust_crate_self_and_super_paths_bind_the_file_level_function() {
+    let ext = run(&[
+        ("src/lib.rs", "pub mod app;\npub fn root() {}\n"),
+        (
+            "src/app.rs",
+            "pub fn local() {}\n\
+             pub fn a() { crate::root(); }\n\
+             pub fn b() { self::local(); }\n\
+             pub fn c() { super::root(); }\n\
+             mod tests { fn d() { super::local(); } fn g() { self::local(); } }\n\
+             pub struct Foo;\n\
+             impl Foo { fn local(&self) {}\n\
+             fn e(&self) { self::local(); } }\n",
+        ),
+        // A module of a module.
+        ("src/app/deep.rs", "pub fn f() { super::super::root(); }\n"),
+    ]);
+    let from = |l: &str| calls_from(&ext, "src/app.rs", l);
+    assert_eq!(from("a()"), ["root()"]);
+    assert_eq!(from("b()"), ["local()"]);
+    assert_eq!(from("c()"), ["root()"]);
+    assert_eq!(from("d()"), ["local()"]);
+    assert!(from("g()").is_empty());
+    // Not the method `Foo.local()`.
+    assert_eq!(from("Foo.e()"), ["local()"]);
+    // `app.rs` declares no `mod deep;`: nothing says where the file is mounted.
+    assert!(calls_from(&ext, "src/app/deep.rs", "f()").is_empty());
+}
+
+// D-300: each layout where the file tree does not say which function the path names.
+#[test]
+fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
+    let app = (
+        "src/app.rs",
+        "pub fn a() { crate::root(); super::root(); }\n",
+    );
+    let f = "pub mod app;\npub fn root() {}\n";
+    let cases: [&[(&str, &str)]; 12] = [
+        // A `#[path]` inside a macro mounts the caller.
+        &[
+            ("src/lib.rs", f),
+            (
+                "src/sys/mod.rs",
+                "items! { #[path = \"../app.rs\"] mod a; }\n",
+            ),
+            app,
+        ],
+        // `server.rs` is a second crate root (a `[[bin]]` path).
+        &[
+            ("src/lib.rs", f),
+            ("src/server.rs", "mod app;\nfn root() {}\n"),
+            app,
+        ],
+        // `main.rs` mounts the caller through a macro.
+        &[
+            ("src/lib.rs", f),
+            ("src/main.rs", "items! { mod app; }\n"),
+            app,
+        ],
+        // The `#[path]` value holds a `..`.
+        &[
+            ("src/lib.rs", f),
+            ("src/sys/mod.rs", "#[path = \"../sys/../app.rs\"]\nmod a;\n"),
+            app,
+        ],
+        // A `cfg` pair: the file or an inline module.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg(unix)]\npub mod app;\n#[cfg(windows)]\nmod app {}\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // A `cfg` pair: a re-export or a local function.
+        &[
+            (
+                "src/lib.rs",
+                "pub mod app;\n#[cfg(unix)]\npub use x::root;\n#[cfg(windows)]\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // `main.rs` mounts `a/b.rs` through an inline module.
+        &[
+            ("src/lib.rs", "pub mod app;\npub fn root() {}\n"),
+            (
+                "src/main.rs",
+                "mod x { #[path = \"../app.rs\"] mod app; }\n",
+            ),
+            app,
+        ],
+        // Both crate roots mount the caller.
+        &[("src/lib.rs", f), ("src/main.rs", f), app],
+        // The only root that has the function does not mount the caller.
+        &[
+            ("src/lib.rs", "pub mod app;\n"),
+            ("src/main.rs", "fn root() {}\n"),
+            app,
+        ],
+        // The caller is mounted with `#[path]`, so `src/app.rs` is not the child it looks like.
+        &[
+            ("src/lib.rs", f),
+            ("src/other.rs", "#[path = \"app.rs\"]\nmod app2;\n"),
+            app,
+        ],
+        // The same, through `cfg_attr`.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg_attr(unix, path = \"app.rs\")]\nmod sys;\npub mod app;\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // A file under a `#[path]` directory.
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"app.rs\"]\npub mod app;\npub fn root() {}\n",
+            ),
+            app,
+        ],
+    ];
+    for files in cases {
+        let ext = run(files);
+        assert!(
+            calls_from(&ext, "src/app.rs", "a()").is_empty(),
+            "{files:?}"
+        );
+    }
+    // The root the caller is mounted in wins over the other one.
+    let ext = run(&[("src/lib.rs", f), ("src/main.rs", "fn root() {}\n"), app]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "a()"), ["root()", "root()"]);
+    // `mod tests { fn t() }` shares the id of the top-level `t()`: neither draws the edge.
+    let ext = run(&[(
+        "src/lib.rs",
+        "pub fn root() {}\npub fn t() {}\nmod tests { fn t() { super::root(); } }\n",
+    )]);
+    assert!(calls_from(&ext, "src/lib.rs", "t()").is_empty());
+}
+
+// D-300: a `path` argument of another attribute mounts nothing, and a `mod` that only a macro
+// declares is still mounted.
+#[test]
+fn test_rust_macro_tokens_mount_only_what_they_declare() {
+    let app = ("src/users/app.rs", "pub fn a() { crate::root(); }\n");
+    let users = ("src/users/mod.rs", "pub mod app;\n");
+    for lib in [
+        "pub mod users;\npub fn root() {}\n\
+         #[utoipa::path(get, path = \"/users\")]\npub fn list() {}\n",
+        "items! { pub mod users; }\npub fn root() {}\n",
+    ] {
+        let ext = run(&[("src/lib.rs", lib), users, app]);
+        assert_eq!(
+            calls_from(&ext, "src/users/app.rs", "a()"),
+            ["root()"],
+            "{lib}"
+        );
+    }
+    // A quoted `mod app;` in another file does not make this one a second root.
+    let lib = "pub mod users;\nmod codegen;\npub fn root() {}\n";
+    let quoted = "pub fn g() { quote::quote! { mod users; }; }\n";
+    let ext = run(&[("src/lib.rs", lib), ("src/codegen.rs", quoted), users, app]);
+    assert_eq!(calls_from(&ext, "src/users/app.rs", "a()"), ["root()"]);
+    // `#[path] mod users;` in a macro may mount another file than `users/mod.rs`.
+    let lib = "items! { #[path = \"u.rs\"] pub mod users; }\npub fn root() {}\n";
+    let ext = run(&[("src/lib.rs", lib), users, app]);
+    assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
+    let lib = "items! { #[cfg_attr(unix, path = \"users/app.rs\")] mod sys; }\n\
+               pub mod users;\npub fn root() {}\n";
+    let ext = run(&[("src/lib.rs", lib), users, app]);
+    assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
+}
