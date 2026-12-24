@@ -566,19 +566,18 @@ fn two_states() -> Graph {
 #[test]
 fn upstream_test_affected_seed_reference_forms() {
     let g = two_states();
-    // pins Go v0.12.0 (no match: `::state` must equal the label `state()`, and Go has no dotted
-    // form); upstream 0.9.107 resolves pkg_auth_mfa_state -> P3 (B52)
+    // as upstream 0.9.126 (D-380)
     assert_resolves(
         "test_resolve_seed_accepts_path_scoped_symbol",
         &g,
         "pkg/auth/mfa.py::state",
-        &Want::NoMatch,
+        &Want::Resolves("pkg_auth_mfa_state"),
     );
     assert_resolves(
         "test_resolve_seed_accepts_dotted_python_name",
         &g,
         "pkg.auth.mfa.state",
-        &Want::NoMatch,
+        &Want::Resolves("pkg_auth_mfa_state"),
     );
     // Holds for Go: a bare name shared by two modules is not guessed; the error names both.
     const RIVALS: &[&str] = &[

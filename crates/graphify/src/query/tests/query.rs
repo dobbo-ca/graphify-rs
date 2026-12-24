@@ -369,3 +369,63 @@ fn without_nodes_rebuilds_the_lazy_indexes() {
         ex.neighbors
     );
 }
+
+/// #409: `pkg.mod.func`, `pkg.mod:func` and `path::Symbol` without `()`.
+#[test]
+fn a_dotted_python_name_resolves() {
+    let g = load_str(
+        r#"{"nodes":[
+        {"id":"mod","label":"mod.py","file_type":"code","source_file":"src/pkg/mod.py","source_location":"L1"},
+        {"id":"helper","label":"helper()","file_type":"code","source_file":"src/pkg/mod.py","source_location":"L1"},
+        {"id":"w","label":"W","file_type":"code","source_file":"src/pkg/mod.py","source_location":"L4"},
+        {"id":"run","label":".run()","file_type":"code","source_file":"src/pkg/mod.py","source_location":"L5"},
+        {"id":"init","label":"boot()","file_type":"code","source_file":"src/pkg/__init__.py","source_location":"L1"},
+        {"id":"other","label":"helper()","file_type":"code","source_file":"other.py","source_location":"L1"}
+        ],"links":[]}"#,
+    );
+    let id = |s: &str| {
+        explain(&g, s)
+            .map(|e| e.node.id.clone())
+            .map_err(|e| e.to_string())
+    };
+    for s in [
+        "pkg.mod.helper",
+        "pkg.mod:helper",
+        "pkg.mod.helper()",
+        "pkg/mod.py::helper",
+        "mod.py::helper",
+        "pkg/mod.py::helper()",
+    ] {
+        assert_eq!(id(s).as_deref(), Ok("helper"), "{s}");
+    }
+    assert_eq!(id("pkg.boot").as_deref(), Ok("init"));
+    assert_eq!(id("pkg/mod.py::run").as_deref(), Ok("run"));
+    // a method is no name of its module
+    assert!(id("pkg.mod.run").is_err());
+}
+
+/// #409 review: the dotted Python form takes nothing from `Type.Member`, and prefers the
+/// exact-case symbol.
+#[test]
+fn a_dotted_name_keeps_type_members_and_the_case() {
+    let g = load_str(
+        r#"{"nodes":[
+        {"id":"cls","label":"Config","file_type":"code","source_file":"pkg/config.py","source_location":"L1"},
+        {"id":"method","label":".load()","file_type":"code","source_file":"pkg/config.py","source_location":"L2"},
+        {"id":"func","label":"load()","file_type":"code","source_file":"pkg/config.py","source_location":"L5"},
+        {"id":"token_cls","label":"Token","file_type":"code","source_file":"pkg/mod.py","source_location":"L1"},
+        {"id":"token_fn","label":"token()","file_type":"code","source_file":"pkg/mod.py","source_location":"L4"}
+        ],"links":[{"source":"cls","target":"method","relation":"method"}]}"#,
+    );
+    for (q, want) in [
+        ("Config.load", "method"),
+        ("pkg.config.load", "func"),
+        ("pkg.mod.token", "token_fn"),
+        ("pkg.mod.token()", "token_fn"),
+        ("pkg.mod.Token", "token_cls"),
+        ("pkg/mod.py::token", "token_fn"),
+    ] {
+        let got = explain(&g, q).map(|e| e.node.id.clone());
+        assert_eq!(got.map_err(|e| e.to_string()).as_deref(), Ok(want), "{q}");
+    }
+}
