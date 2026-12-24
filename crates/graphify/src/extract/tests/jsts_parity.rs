@@ -1436,3 +1436,19 @@ export function f(form, ls) {
     got.sort();
     assert_eq!(got, ["lib.ts:add()", "lib.ts:deep()", "lib.ts:good()"]);
 }
+
+/// #563: an exported const of a namespace is one node, under the namespace's name.
+#[test]
+fn an_exported_namespace_const_is_one_node() {
+    let src = "export namespace NS {\n  export const Q = 1\n  export var R = 2\n}\n";
+    let res = file_from_bytes("ns.ts", src.as_bytes());
+    for name in ["Q", "R"] {
+        let ids: Vec<&str> = res
+            .nodes
+            .iter()
+            .filter(|n| n.label == name)
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 1, "{name}: {ids:?}");
+    }
+}
