@@ -417,6 +417,28 @@ fn test_razor_apex_unicode_names() {
     );
 }
 
+/// A `<Name>` tag leaves only its `calls` edge to the stub, and two `@inject` lines of one name
+/// share it: each line still binds its own type.
+#[test]
+fn test_razor_inject_binds_each_line_beside_a_tag() {
+    let got = corpus(&[
+        ("Data/Svc.cs", "namespace App.Data;\npublic class Svc {}\n"),
+        ("Other/Svc.cs", "namespace Other;\npublic class Svc {}\n"),
+        ("A.razor", "@using App.Data\n@inject Svc S\n<Svc />\n"),
+        (
+            "B.razor",
+            "@using App.Data\n@inject Other.Svc A\n@inject Svc B\n",
+        ),
+    ]);
+    for want in [
+        "E A.razor|A.razor references Svc|Data/Svc.cs @L2",
+        "E B.razor|B.razor references Svc|Other/Svc.cs @L2",
+        "E B.razor|B.razor references Svc|Data/Svc.cs @L3",
+    ] {
+        assert!(got.contains(&want.to_string()), "{want}: {got:?}");
+    }
+}
+
 // #489: an `@inject` type binds the C# type that its qualifier, the global namespace or a
 // `@using` proves, and a `@using` imports the namespace's node.
 #[test]

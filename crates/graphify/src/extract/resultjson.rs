@@ -200,7 +200,7 @@ impl Result {
             (r#","RbClasses":"#, &self.rb_classes),
             (r#","RsMods":"#, &self.rs_mods),
             (r#","NoRecursion":"#, &self.no_recursion),
-            (r#","RazorQuals":"#, &self.razor_quals),
+            (r#","RazorInjects":"#, &self.razor_injects),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());
