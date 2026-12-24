@@ -4848,3 +4848,76 @@ fn test_rust_type_through_an_uncertain_glob_or_reexport_makes_no_edge() {
         assert!(got.is_empty(), "{import} {db}: {got:?}");
     }
 }
+
+/// The files of the methods that `go()` calls.
+fn files_go_calls(files: &[(&str, &str)]) -> Vec<String> {
+    let ext = run(files);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).unwrap();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == "go()")
+        .map(|e| node(&e.target))
+        .filter(|n| n.label.contains('.'))
+        .map(|n| n.source_file.clone())
+        .collect()
+}
+
+#[test]
+fn test_rust_cfg_attr_and_std_markers_keep_the_type_of_a_glob() {
+    let lib = "mod types;\npub mod repo;\npub mod util;\npub mod app;\npub use types::*;\n";
+    let repo = ("src/repo.rs", "pub trait Repo { fn fetch(&self) {} }\n");
+    let util = ("src/util.rs", "pub fn help() {}\n");
+    for attr in [
+        "#[cfg_attr(feature = \"s\", derive(Debug))]",
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"s\")))]",
+    ] {
+        let lib = format!(
+            "{lib}{attr}\npub struct Config;\nimpl Config {{ pub fn check(&self) {{}} }}\n"
+        );
+        let app = (
+            "src/app.rs",
+            "use crate::Config;\nfn go(c: &Config) { c.check(); }\n",
+        );
+        let files = [("src/lib.rs", lib.as_str()), repo, util, app];
+        assert_eq!(files_go_calls(&files), ["src/lib.rs"], "{attr}");
+    }
+    for go in [
+        "fn go<R: Repo + Unpin>(r: R) { r.fetch(); }",
+        "fn go<R>(r: R) where R: Repo + Any + Serialize { r.fetch(); }",
+        "fn go(r: Box<dyn Repo + Unpin>) { r.fetch(); }",
+    ] {
+        let app = format!("use crate::repo::Repo;\nuse crate::util::*;\n{go}\n");
+        let files = [("src/lib.rs", lib), repo, util, ("src/app.rs", &app)];
+        assert_eq!(files_go_calls(&files), ["src/repo.rs"], "{go}");
+    }
+}
+
+#[test]
+fn test_rust_block_use_shadows_the_glob_of_the_file() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod config;\npub mod proto;\npub mod app;\n",
+    );
+    let config = (
+        "src/config.rs",
+        "pub struct Config;\nimpl Config { pub fn check(&self) {} }\n",
+    );
+    let proto = (
+        "src/proto.rs",
+        "pub struct Config;\nimpl Config { pub fn check(&self) {} }\n",
+    );
+    for go in [
+        "fn go() { use crate::proto::Config; let c: Config = make(); c.check(); }",
+        "fn go() { use crate::proto::*; let c: Config = make(); c.check(); }",
+        "fn go() { use crate::proto::Config; { let c: &Config = make(); c.check(); } }",
+        "fn go() { let c: Config = make(); use crate::proto::Config; c.check(); }",
+        "mod inner { use crate::config::*; fn f() {} }\nfn go() { use crate::proto::Config; let c: Config = make(); c.check(); }",
+    ] {
+        let app = format!("use crate::config::*;\n{go}\n");
+        let got = files_go_calls(&[lib, config, proto, ("src/app.rs", &app)]);
+        assert!(!got.contains(&"src/config.rs".to_string()), "{go}: {got:?}");
+    }
+    let app = "use crate::config::*;\nfn go(c: &Config) { c.check(); }\n";
+    let files = [lib, config, proto, ("src/app.rs", app)];
+    assert_eq!(files_go_calls(&files), ["src/config.rs"]);
+}
