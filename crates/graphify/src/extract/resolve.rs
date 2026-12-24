@@ -4958,7 +4958,8 @@ fn resolve_markdown(
     let page_ids: HashMap<&str, &str> = results
         .iter()
         .filter_map(|r| r.nodes.first())
-        .filter(|n| is_markdown(&n.source_file))
+        // #535: a C-family file of a folded path has a salted id too.
+        .filter(|n| is_markdown(&n.source_file) || langfamily::of(&n.source_file) == "native")
         .map(|n| (n.source_file.as_str(), n.id.as_str()))
         .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
@@ -5325,7 +5326,7 @@ fn def_owners(results: &[Result]) -> HashMap<String, String> {
                 if found.len() == 1 {
                     owner.insert(d.id.clone(), found.swap_remove(0));
                 }
-            } else if text(&owner, &d.id) == make_id(&[&d.file]) {
+            } else if is_plain_or_salted(text(&owner, &d.id), &make_id(&[&d.file])) {
                 owner.remove(&d.id);
             }
         }
