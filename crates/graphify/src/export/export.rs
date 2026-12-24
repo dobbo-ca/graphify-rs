@@ -15,6 +15,7 @@ use gostd::xtext::norm::nfkd;
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::fsutil::write_atomic;
+use crate::idutil::make_id;
 use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
 use crate::security::sanitize_label;
 
@@ -618,8 +619,10 @@ impl ShrinkGuard {
             )));
         }
         let new_n = g.num_nodes();
-        if new_n >= existing.len() {
-            // Growth (or same size): never a shrink.
+        // Growth (or same size) is a shrink only when a file failed: new nodes can offset the
+        // ones it lost (#545).
+        let grew = new_n >= existing.len();
+        if grew && skipped.is_empty() {
             return Ok(());
         }
         // Sources present in the freshly built graph: a lost node from one of these is a normal
@@ -644,15 +647,19 @@ impl ShrinkGuard {
             }
             // Before `current_sources`: a derived node can carry the path of a file that
             // failed (a Terraform directory anchor, D-244).
-            if skipped.contains(&n.source_file) {
+            if skipped.contains(&n.source_file) && !is_renamed_or_external(n, g) {
+                let net = if grew {
+                    String::new()
+                } else {
+                    format!(" (net -{})", existing.len() - new_n)
+                };
                 return Err(Error::GraphShrink(format!(
-                    "{ERR_GRAPH_SHRINK}: existing has {} nodes, new has {new_n} (net -{}); a lost node belongs to {}, which failed to process this run; pass --force to override",
+                    "{ERR_GRAPH_SHRINK}: existing has {} nodes, new has {new_n}{net}; a lost node belongs to {}, which failed to process this run; pass --force to override",
                     existing.len(),
-                    existing.len() - new_n,
                     n.source_file
                 )));
             }
-            if current_sources.contains(n.source_file.as_str()) {
+            if grew || current_sources.contains(n.source_file.as_str()) {
                 continue; // source rebuilt in place
             }
             // Only a real file on disk is eviction evidence. A synthetic node whose SourceFile
@@ -676,6 +683,21 @@ impl ShrinkGuard {
         }
         Ok(())
     }
+}
+
+/// Whether a lost node is no content of its `source_file`: the node a `.sln` or a project file
+/// makes for a project outside the root (`ext_<name>`, its bare name as `source_file`), or a
+/// Terraform directory anchor whose id changed while the directory still has one (#545).
+fn is_renamed_or_external(n: &OldNode, g: &Graph) -> bool {
+    if n.id == make_id(&["ext", &n.source_file]) {
+        return true;
+    }
+    let anchor = |id: &str, sf: &str| id.starts_with("tfmodule_") && sf.ends_with(".tf");
+    anchor(&n.id, &n.source_file)
+        && g.node_ids().iter().filter_map(|id| g.node(id)).any(|new| {
+            anchor(&new.id, &new.source_file)
+                && gostd::filepath::dir(&new.source_file) == gostd::filepath::dir(&n.source_file)
+        })
 }
 
 /// Go `ReadShrinkGuard` (`export.go:355`). Go reads on a goroutine while the caller builds the
