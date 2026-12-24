@@ -1449,7 +1449,28 @@ fn resolve_all(
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         for r in results {
             let mut seen: HashSet<String> = HashSet::new();
+            let mut reexported: HashSet<String> = HashSet::new();
             for a in &r.import_aliases {
+                // D-363 (#390): what a package's `__init__.py` imports, it re-exports.
+                if path::base(&r.file) == "__init__.py" && !a.in_func {
+                    let f = resolve_py_module(&r.file, &a.spec, &corpus);
+                    let stem = a.spec.strip_suffix('.').unwrap_or(&a.spec);
+                    // `from . import sub` names a module, not a symbol the package passes on.
+                    let submodule = path::base(&f) == "__init__.py"
+                        && !resolve_py_module(&r.file, &format!("{stem}.{}", a.imported), &corpus)
+                            .is_empty();
+                    if !f.is_empty() && f != r.file && !submodule && reexported.insert(f.clone()) {
+                        py_syms.push(Edge {
+                            source: make_id(&[&r.file]),
+                            target: make_id(&[&f]),
+                            relation: Relation::RE_EXPORTS,
+                            confidence: Confidence::EXTRACTED,
+                            source_file: file_of(&r.file),
+                            source_location: a.loc,
+                            ..Edge::default()
+                        });
+                    }
+                }
                 let tgt = py.symbol(&r.file, &a.spec, &a.imported, &mut py_mod);
                 if tgt.is_empty() || text(&id_file, &tgt) == r.file || seen.contains(&tgt) {
                     continue;
@@ -5838,8 +5859,8 @@ impl Py<'_> {
         mods: &mut HashMap<Key2, String>,
     ) -> String {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
-        // Bounded so a cyclic re-export can't hang.
-        for _ in 0..8 {
+        let mut seen: HashSet<Key2> = HashSet::new();
+        loop {
             let key = k2(&from, &spec);
             let f = match mods.get(&key) {
                 Some(f) => f.clone(),
@@ -5866,12 +5887,16 @@ impl Py<'_> {
                     hit.to_string()
                 };
             }
-            let Some(a) = self.reexports.get(&k2(&f, &name)).and_then(|a| a.last()) else {
+            let key = k2(&f, &name);
+            let Some(a) = self.reexports.get(&key).and_then(|a| a.last()) else {
                 return String::new();
             };
+            // A cycle of re-exports names nothing.
+            if !seen.insert(key) {
+                return String::new();
+            }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
         }
-        String::new()
     }
 
     /// D-235: the file of the module `spec` that the file `from` imports.
@@ -6681,13 +6706,14 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
     let rel = rel.replace('.', "/");
     let probe = |dir: &str| -> String {
         let base = path::join(&[dir, &rel]);
-        let py = format!("{base}.py");
-        if !rel.is_empty() && corpus.contains(&py) {
-            return py;
-        }
+        // Python loads the package `m/` before the module `m.py`.
         let init = path::join(&[&base, "__init__.py"]);
         if corpus.contains(&init) {
             return init;
+        }
+        let py = format!("{base}.py");
+        if !rel.is_empty() && corpus.contains(&py) {
+            return py;
         }
         String::new()
     };
@@ -6696,16 +6722,24 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
         return probe(&path::join(&[&dir, &"../".repeat(dots - 1)]));
     }
     let mut found = probe(".");
+    let beside = dir.clone();
+    let stdlib = PY_STDLIB.contains(&rel.split('/').next().unwrap_or(""));
     // Go loops until "."; an absolute path would loop forever at "/" there.
     while dir != "." && dir != "/" {
         // A package's siblings are not importable by bare name.
         if !corpus.contains(&path::join(&[&dir, "__init__.py"])) {
             let hit = probe(&dir);
             if !hit.is_empty() {
-                if !found.is_empty() {
+                // D-362: a script puts its own directory first on `sys.path`.
+                if dir == beside && hit != from && !stdlib {
+                    return hit;
+                }
+                if found.is_empty() {
+                    found = hit;
+                } else if hit != from {
+                    // The importer is no second holder of the name.
                     return String::new();
                 }
-                found = hit;
             }
         }
         dir = path::dir(&dir);
