@@ -455,44 +455,23 @@ fn detect_prunes_venv_names_without_markers() {
     }
 }
 
-/// `test_nested_graphify_out_prunes_only_configured_path` (#2273, 4 params). Go's `skipDir`
-/// prunes every dir named like `$GRAPHIFY_OUT`'s base, and does not resolve a symlinked out dir.
+/// `test_nested_graphify_out_prunes_only_configured_path` (#2273, 4 params).
 #[test]
 fn nested_graphify_out_prunes_only_configured_path() {
-    // (id, configured_out, absolute, symlink_target, Go: source kept, Go: generated kept)
-    type OutCase = (
-        &'static str,
-        &'static str,
-        bool,
-        Option<&'static str>,
-        bool,
-        bool,
-    );
+    // (id, configured_out, absolute, symlink_target)
+    type OutCase = (&'static str, &'static str, bool, Option<&'static str>);
     const CASES: &[OutCase] = &[
-        // pins Go v0.12.0 (source pruned: src/.../nlp shares the base name); upstream 0.9.107 emits the source -> P3
-        (
-            "default-parent",
-            "graphify-out/nlp",
-            false,
-            None,
-            false,
-            false,
-        ),
-        // pins Go v0.12.0 (source pruned); upstream 0.9.107 emits the source -> P3
-        ("custom-parent", "artifacts/nlp", false, None, false, false),
-        // pins Go v0.12.0 (source pruned); upstream 0.9.107 emits the source -> P3
-        ("absolute", "artifacts/nlp", true, None, false, false),
-        // pins Go v0.12.0 (generated.py collected: the real out dir is not named output-link); upstream 0.9.107 prunes it -> P3
+        ("default-parent", "graphify-out/nlp", false, None),
+        ("custom-parent", "artifacts/nlp", false, None),
+        ("absolute", "artifacts/nlp", true, None),
         (
             "in-root-symlink",
             "aliases/output-link",
             false,
             Some("artifacts/nlp"),
-            true,
-            true,
         ),
     ];
-    for &(id, configured, absolute, link_target, source_kept, generated_kept) in CASES {
+    for &(id, configured, absolute, link_target) in CASES {
         let t = TempDir::new();
         let configured_out = if absolute {
             t.join(configured).into_os_string()
@@ -517,12 +496,8 @@ fn nested_graphify_out_prunes_only_configured_path() {
             ..Env::process()
         };
         let got = collected_env(t.path(), &env);
-        assert_eq!(got.contains(source), source_kept, "{id}: source {got:?}");
-        assert_eq!(
-            got.contains(&generated),
-            generated_kept,
-            "{id}: generated {got:?}"
-        );
+        assert!(got.contains(source), "{id}: source {got:?}");
+        assert!(!got.contains(&generated), "{id}: generated {got:?}");
     }
 }
 
@@ -2336,6 +2311,10 @@ fn workspace_with_worktree(t: &Path) -> std::path::PathBuf {
     mk_git(&ws.join("app"));
     must_write(&ws.join("app/src/a.py"), "x = 1\n");
     must_write(
+        &ws.join("app/.git/worktrees/app-feature/commondir"),
+        "../..\n",
+    );
+    must_write(
         &ws.join("app-feature/.git"),
         &format!(
             "gitdir: {}\n",
@@ -2367,20 +2346,20 @@ fn detect_indexes_worktree_as_scan_root() {
     assert!(collected(&ws.join("app-feature")).contains("src/a.py"));
 }
 
-/// `test_detect_keeps_worktree_whose_main_is_outside_root` (#4683): Go prunes every dir that
-/// holds a `.git` file.
+/// `test_detect_keeps_worktree_whose_main_is_outside_root` (#4683).
 #[test]
 fn detect_keeps_worktree_whose_main_is_outside_root() {
     let t = TempDir::new();
     mk_git(&t.join("main"));
     must_write(&t.join("main/src/a.py"), "x = 1\n");
+    // A real worktree: its gitdir names the main checkout, which is outside the scan root.
+    must_write(&t.join("main/.git/worktrees/wt/commondir"), "../..\n");
     must_write(
         &t.join("only/wt/.git"),
         &format!("gitdir: {}\n", t.join("main/.git/worktrees/wt").display()),
     );
     must_write(&t.join("only/wt/src/a.py"), "x = 1\n");
-    // pins Go v0.12.0 (wt/src/a.py not collected); upstream 0.9.107 emits it -> P3
-    assert!(!any_has(&collected(&t.join("only")), "src/a.py"));
+    assert!(any_has(&collected(&t.join("only")), "wt/src/a.py"));
 }
 
 /// `test_detect_keeps_submodule_gitdir_without_commondir` (#4683).
@@ -2395,7 +2374,7 @@ fn detect_keeps_submodule_gitdir_without_commondir() {
         &format!("gitdir: {}\n", gitdir.display()),
     );
     must_write(&ws.join("vendor/sub/mod.py"), "x = 1\n");
-    // pins Go v0.12.0 (sub/mod.py not collected: vendor is a skip dir and sub holds a .git file); upstream 0.9.107 emits it -> P3
+    // D-257: not collected because `vendor/` is a skip dir; upstream emits it.
     assert!(!any_has(&collected(&ws), "sub/mod.py"));
 }
 

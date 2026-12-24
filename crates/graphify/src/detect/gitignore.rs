@@ -229,6 +229,37 @@ fn info_exclude_of(dir: &Path) -> Option<PathBuf> {
     Some(excl)
 }
 
+/// Upstream `_linked_worktree_main_root` (#4683): the main checkout of the linked worktree at
+/// `dir`, or `None`. A submodule's gitdir has no `commondir`, and a bare repo's common dir is
+/// not named `.git`.
+pub(super) fn linked_worktree_main_root(dir: &Path) -> Option<PathBuf> {
+    let git_file = join(&[bytes(dir), b".git"]);
+    let data = read_regular(&git_file)?;
+    let gd = bytes_trim_space(bytes_trim_space(&data).strip_prefix(b"gitdir:")?);
+    if is_network_path(gd) {
+        return None;
+    }
+    let git_dir = if gd.first() == Some(&b'/') {
+        path_of(gd)
+    } else {
+        join(&[bytes(dir), gd])
+    };
+    let data = read_regular(&join(&[bytes(&git_dir), b"commondir"]))?;
+    let cd = bytes_trim_space(&data);
+    if cd.is_empty() || is_network_path(cd) {
+        return None;
+    }
+    let common = clean(&if cd.first() == Some(&b'/') {
+        path_of(cd)
+    } else {
+        join(&[bytes(&git_dir), cd])
+    });
+    if common.file_name() != Some(".git".as_ref()) || !common.is_dir() {
+        return None;
+    }
+    Some(dir_of(&common))
+}
+
 /// D-107 (GHSA-g6c9-j4vm-mwq4): a `gitdir:` or `commondir` value that names a UNC or
 /// backslash-rooted share (`\\host\x`, `//host/x`) or a drive path is never stat-ed: a hostile
 /// `.git` file must not make the scan reach a remote host.

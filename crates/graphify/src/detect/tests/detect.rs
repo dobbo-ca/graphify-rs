@@ -336,8 +336,8 @@ fn test_collect_files_skips_renamed_graphify_out() {
     assert_eq!(files, ["main.go"], "expected only main.go, got {files:?}");
 }
 
-/// Go `TestCollectFilesSkipsNestedWorktrees`: a dot-dir's `worktrees/` and a dir holding a `.git`
-/// file are pruned; other dot-dirs are not.
+/// Go `TestCollectFilesSkipsNestedWorktrees`: a dot-dir's `worktrees/` is pruned; other dot-dirs
+/// are not, nor (D-331) a dir whose `.git` file names no linked worktree.
 #[test]
 fn test_collect_files_skips_nested_worktrees() {
     let root = TempDir::new();
@@ -349,10 +349,14 @@ fn test_collect_files_skips_nested_worktrees() {
     must_write(&root.join(".github/g.md"), "# g\n");
 
     let got = collected(root.path());
-    for bad in [".claude/worktrees/x/a.go", "linked/b.go"] {
-        assert!(!got.contains(bad), "{bad} should be skipped");
-    }
-    for want in ["main.go", ".claude/workflows/w.md", ".github/g.md"] {
+    let bad = ".claude/worktrees/x/a.go";
+    assert!(!got.contains(bad), "{bad} should be skipped");
+    for want in [
+        "main.go",
+        "linked/b.go",
+        ".claude/workflows/w.md",
+        ".github/g.md",
+    ] {
         assert!(got.contains(want), "{want} should be indexed: {got:?}");
     }
 }
