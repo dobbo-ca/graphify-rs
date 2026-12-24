@@ -125,6 +125,11 @@ impl Node {
         Some((file, loc))
     }
 
+    /// D-420: a package node of the manifest pass: a `code` node that names no code symbol.
+    pub(crate) fn is_package(&self) -> bool {
+        self.attributes.get("type").is_some_and(|t| t == "package")
+    }
+
     /// D-265, D-340: a Python variable, field or Enum member, or a JS/TS const that is no
     /// definition. It answers a name only when no other node does.
     pub(crate) fn is_value(&self) -> bool {

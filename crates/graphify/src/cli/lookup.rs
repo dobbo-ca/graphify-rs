@@ -1118,7 +1118,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         .and_then(|e| e.parse::<usize>().ok())
         .filter(|e| *e >= start);
     let exact = recorded.or_else(|| {
-        (n.file_type == "code" && !is_file_node(n) && start <= lines.len())
+        (n.file_type == "code" && !n.is_package() && !is_file_node(n) && start <= lines.len())
             .then(|| parsed_end(&n.source_file, lines, start, simple(symbol(&n.label))))
             .flatten()
             .map(|(end, _)| end)
@@ -1154,7 +1154,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
         next.map_or(lines.len(), |l| l - 1)
     });
     end = end.min(lines.len());
-    if exact.is_none() && n.file_type == "code" && start >= 1 && start <= end {
+    if exact.is_none() && n.file_type == "code" && !n.is_package() && start >= 1 && start <= end {
         end = own_body(lines, start, end);
     }
     while end > start && lines[end - 1].trim().is_empty() {
@@ -1268,6 +1268,7 @@ fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     let end = end_line(v, node, &lines);
     let name = simple(symbol(&node.label));
     if node.file_type == "code"
+        && !node.is_package()
         && !is_file_node(node)
         && !name.is_empty()
         && !lines[start - 1].contains(name)

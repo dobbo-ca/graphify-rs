@@ -3,8 +3,8 @@
 //!
 //! Upstream's `extract_package_manifest(path)` parses one manifest; Go's pass is
 //! `IntrospectManifests` over the manifests of a root, so each case runs `introspect_manifests`
-//! on the manifest it wrote. Go's nodes differ in fields upstream reads: `file_type` "package"
-//! (upstream: "code" plus `type` "package"), no `version` or `ecosystem`, `source_file` relative
+//! on the manifest it wrote. The nodes differ in fields upstream reads: `type`, `ecosystem` and
+//! `version` sit in `attributes` (D-420), `source_file` is relative
 //! to the root (upstream: the path as given), and a stub node per external dependency (upstream
 //! emits only the edge). Ids are `make_id("pkg", name)` in both.
 //!
@@ -94,15 +94,24 @@ fn test_pom_namespace_spellings_preserve_identity_properties_and_scopes() {
 
         let result = introspect(root.path(), &["pom.xml"]);
 
-        // Go v0.12.0 emits the module node and a stub per dependency (no version attribute;
-        // source_file relative); upstream 0.9.107 emits 1 node, version "1.2" and the path as given
-        // -> P3. B06 / D-042 drops the stubs of the foreign, managed and plugin dependencies, so
+        // Go v0.12.0 emits the module node and a stub per dependency (source_file relative);
+        // upstream 0.9.107 emits 1 node and the path as given -> P3. B06 / D-042 drops the stubs of the foreign, managed and plugin dependencies, so
         // 3 nodes: app and the stubs of core and profile.
         assert_eq!(result.nodes.len(), 3, "{case}: {:?}", result.nodes);
         let package = &result.nodes[0];
         assert_eq!(package.id, pkg("com.acme:app"), "{case}");
         assert_eq!(package.label, "com.acme:app", "{case}");
         assert_eq!(package.source_file, "pom.xml", "{case}");
+        // D-420: upstream's node shape, its three keys in `attributes`
+        assert_eq!(package.file_type, "code", "{case}");
+        for (key, want) in [
+            ("type", "package"),
+            ("ecosystem", "maven"),
+            ("version", "1.2"),
+        ] {
+            assert_eq!(package.attributes[key], want, "{case} {key}");
+        }
+        assert!(result.nodes[1..].iter().all(|n| n.attributes.is_empty()));
         // B06 / D-042: upstream 0.9.107 emits com.acme:core and com.acme:profile only (Go v0.12.0
         // also gave other:foreign, com.acme:managed, com.acme:plugin)
         let want: BTreeSet<String> = ["com.acme:core", "com.acme:profile"]

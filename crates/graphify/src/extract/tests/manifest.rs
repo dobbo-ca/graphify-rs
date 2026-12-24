@@ -45,8 +45,8 @@ fn assert_package_graph(root: &Path, files: &[&str], module: &str, deps: &[&str]
         panic!("missing module node {mod_id:?}; have {:?}", res.nodes);
     };
     assert!(
-        m.file_type == "package" && m.label == module,
-        "module node = {m:?}, want file_type=package label={module:?}"
+        m.file_type == "code" && m.is_package() && m.label == module,
+        "module node = {m:?}, want a code package node label={module:?}"
     );
 
     let mut edges = BTreeSet::new();
@@ -359,4 +359,13 @@ fn apm_map_and_nested_deps() {
         "name: m\ndependencies:\n  - x: 1\n  - y\n",
     );
     assert_package_graph(root.path(), &["apm.yml"], "m", &["x", "y"]);
+}
+
+/// An unquoted numeric `version` is kept, as upstream.
+#[test]
+fn apm_numeric_version() {
+    let root = TempDir::new();
+    write_manifest_file(&root, "apm.yml", "name: m\nversion: 1.0\n");
+    let res = introspect(root.path(), &["apm.yml"]);
+    assert_eq!(res.nodes[0].attributes["version"], "1.0");
 }

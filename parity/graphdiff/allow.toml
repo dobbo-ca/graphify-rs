@@ -285,3 +285,10 @@ op = "add"
 kind = "edge"
 source_file = "*.metal"
 corpus = "upstream"
+
+# D-420: a package node of the manifest pass is a code node, as upstream (#418).
+[[rule]]
+id = "D-420"
+op = "change"
+kind = "node"
+node_id = "pkg_*"

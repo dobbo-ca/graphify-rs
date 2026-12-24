@@ -503,3 +503,19 @@ fn usage_on_missing_argument() {
     assert_eq!(r.code, Some(2));
     assert!(r.stderr.contains("usage: graphify chain"), "{}", r.stderr);
 }
+
+/// #418: a package node is a `code` node, but `show` prints its whole manifest, with no warning.
+#[test]
+fn show_of_a_package_node_prints_the_manifest() {
+    let dir = TempDir::new();
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"mypkg\"\nversion = \"1.0.0\"\n",
+    );
+    dir.write("src/lib.rs", "pub fn f() {}\n");
+    let b = run_in(dir.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    let r = run_in(dir.path(), &["show", "mypkg"], &[]);
+    assert!(r.stdout.contains("version = \"1.0.0\""), "{}", r.stdout);
+    assert!(!r.stderr.contains("does not mention"), "{}", r.stderr);
+}

@@ -28,6 +28,13 @@ pub struct Node {
     pub attributes: BTreeMap<String, String>,
 }
 
+impl Node {
+    /// A node of the manifest pass: a package (D-420) or the stub of an external dependency.
+    pub fn is_package(&self) -> bool {
+        self.file_type == "package" || self.attributes.get("type").is_some_and(|t| t == "package")
+    }
+}
+
 gostd::json_fields!(decode Node, "model.Node", {
     id => "id",
     label => "label",
