@@ -50,3 +50,34 @@ fn fields_and_constants_are_nodes() {
         .collect();
     assert_eq!(dispatch, [(id("Limits.size()"), id("Impl.size()"))]);
 }
+
+/// `A.x` of `a-b.java` and the class `A.X` of `a_b.java` share an id: the field takes a salted one,
+/// in either file order.
+#[test]
+fn field_with_an_id_of_another_file_is_salted() {
+    crate::extract::kinds::register_kinds();
+    let mut srcs = [
+        ("a-b.java", "class A { int x; }"),
+        ("a_b.java", "class A { class X { void q() {} } int y; }"),
+    ];
+    for _ in 0..2 {
+        let rs: Vec<_> = (srcs.iter())
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let g = resolve(&rs, &srcs.map(|(f, _)| f.to_string()), 1);
+        let id = |label: &str| {
+            let n = g.nodes.iter().find(|n| n.label == label);
+            n.map_or("", |n| n.id.as_str())
+        };
+        assert_eq!(id("X"), "a_b_java_a_x");
+        assert_eq!(id("A.x"), "a_b_java_a_x_386204620c37");
+        let defines = |e: &&crate::model::Edge| e.relation.as_str() == "defines";
+        assert!(
+            g.edges
+                .iter()
+                .filter(defines)
+                .any(|e| e.target == id("A.x"))
+        );
+        srcs.reverse();
+    }
+}
