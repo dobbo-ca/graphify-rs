@@ -6,7 +6,9 @@ use std::path::Path;
 use super::maint_util::{
     git_run, hook_args, install_ok, is_exec, must, status_ok, text, uninstall_ok, write_exec,
 };
-use super::{HOOK_MARKER, cmd_hook, hook_install, hook_script, watch_tick};
+use super::{
+    HOOK_END, HOOK_MARKER, MANAGED_GIT_HOOKS, cmd_hook, hook_install, hook_script, watch_tick,
+};
 use crate::cli::main::{cmd_build, cmd_update};
 use crate::testutil::TempDir;
 
@@ -28,7 +30,7 @@ fn read(path: &Path) -> String {
 fn test_hook_install() {
     let root = TempDir::new();
     init(&root);
-    // A pre-existing, non-graphify hook must not be clobbered.
+    // A pre-existing, non-graphify hook keeps its commands (D-321).
     let foreign = hook_file(&root, "post-merge");
     write_exec(&foreign, FOREIGN);
 
@@ -46,9 +48,8 @@ fn test_hook_install() {
         "post-commit missing marker or update call:\n{data}"
     );
     assert!(is_exec(&pc), "post-commit is not executable");
-    assert_eq!(
-        std::fs::read(&foreign).unwrap(),
-        FOREIGN,
+    assert!(
+        std::fs::read(&foreign).unwrap().ends_with(b"\necho mine\n"),
         "foreign post-merge hook was overwritten"
     );
 }
@@ -181,23 +182,12 @@ fn test_watch_tick() {
 
 #[test]
 fn hook_script_quotes_exe_path() {
-    // Review Focus 5: the hook text is Go `strconv.Quote` (`%q`) of `os.Executable()`.
-    // Quote rules for `/tmp/a b"/é<0x01>/graphify`: the space and `/` are printable ASCII and stay;
-    // `"` becomes `\"`; U+00E9 is printable and stays as UTF-8; U+0001 becomes the four characters
-    // `\x01`.
-    let exe = "/tmp/a b\"/é\x01/graphify";
-    assert!(exe.contains('\u{1}'), "the input holds a real 0x01 byte");
-    let want = r#""/tmp/a b\"/é\x01/graphify" update"#;
-    assert!(
-        !want.contains('\u{1}'),
-        "the expected text holds the four characters \\x01, not a 0x01 byte"
-    );
-    for h in ["post-commit", "post-merge", "post-checkout"] {
-        let got = hook_script(h, exe);
-        assert!(
-            got.contains(want),
-            "hook_script({h:?}) = {got:?}, want it to contain {want:?}"
-        );
+    // D-320: one single-quoted `sh` word, so `$`, backticks and quotes in the path stay text.
+    let exe = "/tmp/a $(b) `c` 'd'/é/graphify";
+    for h in MANAGED_GIT_HOOKS {
+        let got = hook_script(h, exe, "");
+        let want = r#"graphify-hook '/tmp/a $(b) `c` '\''d'\''/é/graphify' "$PWD""#;
+        assert!(got.contains(want), "{h}: {got}");
     }
 }
 
@@ -222,8 +212,8 @@ fn test_install_is_executable() {
     assert!(is_exec(&hook_file(&root, "post-commit")));
 }
 
-// Go rewrites its own whole-file hook on reinstall (it prints "installed git hooks" again, not
-// "already installed"); the marker still appears once.
+// Reinstall rewrites the block in place (it prints "installed git hooks" again, not
+// "already installed"); the block still appears once.
 #[test]
 fn test_install_idempotent() {
     let root = TempDir::new();
@@ -231,7 +221,7 @@ fn test_install_idempotent() {
     install_ok(root.path());
     install_ok(root.path());
     let hook = hook_file(&root, "post-commit");
-    assert_eq!(read(&hook).matches(HOOK_MARKER).count(), 1);
+    assert_eq!(read(&hook).matches(HOOK_END).count(), 1);
 }
 
 #[test]
@@ -417,16 +407,28 @@ fn hook_root(repo: &TempDir, hook: &Path, cwd: &Path, git_dir: &Path) -> String 
     let stub = repo.join("stub.sh");
     write_exec(&stub, b"#!/bin/sh\nprintf %s \"$2\" > \"$0.out\"\n");
     let exe = stub.to_str().unwrap_or_else(|| panic!("utf8 path"));
-    write_exec(hook, hook_script("post-commit", exe).as_bytes());
+    let block = hook_script("post-commit", exe, "");
+    write_exec(hook, format!("#!/bin/sh\n{block}").as_bytes());
     let _ = std::fs::remove_file(repo.join("stub.sh.out"));
     let st = std::process::Command::new("/bin/sh")
         .arg(hook)
         .current_dir(cwd)
         .env("GIT_DIR", git_dir)
+        .env("GRAPHIFY_REBUILD_LOG", repo.join("log"))
+        .env_remove("GRAPHIFY_OUT")
+        .env_remove("GRAPHIFY_SKIP_HOOK")
         .status()
         .unwrap_or_else(|e| panic!("run hook: {e}"));
     assert!(st.success(), "hook exit {st}");
-    read(&repo.join("stub.sh.out"))
+    // The hook starts the rebuild detached.
+    let out = repo.join("stub.sh.out");
+    for _ in 0..1000 {
+        if std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    read(&out)
 }
 
 fn canon(p: &Path) -> std::path::PathBuf {
@@ -440,6 +442,7 @@ fn hook_roots_at_top_under_exported_git_dir() {
     git_run(repo.path(), &["config", "user.email", "a@b.c"]);
     git_run(repo.path(), &["config", "user.name", "t"]);
     git_run(repo.path(), &["commit", "--allow-empty", "-m", "x"]);
+    std::fs::create_dir(repo.join("graphify-out")).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let sub = repo.join("sub");
     std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let hook = repo.join("hook.sh");
@@ -451,6 +454,7 @@ fn hook_roots_at_top_under_exported_git_dir() {
     // Linked worktree: the worktree, not the main checkout.
     let wt = repo.join("wt");
     git_run(repo.path(), &["worktree", "add", "-q", "wt"]);
+    std::fs::create_dir(wt.join("graphify-out")).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let wsub = wt.join("sub");
     std::fs::create_dir_all(&wsub).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let got = hook_root(&repo, &hook, &wsub, &repo.join(".git/worktrees/wt"));

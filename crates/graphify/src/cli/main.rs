@@ -526,6 +526,14 @@ pub(crate) fn write_outputs(
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
+    // One writer of the outputs at a time: the hooks' detached `update` overlaps a manual one,
+    // and both use the one pending cache file (upstream watch.py flocks its rebuild). The lock
+    // is on the directory, so it leaves no file, and ends with this function.
+    let lock = fs::File::open(&out_dir);
+    if let Ok(dir) = &lock {
+        // A file system with no locks writes unlocked.
+        let _ = dir.lock();
+    }
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
     let pending = format!("{cache_path}.pending");
     // Taken now: the cache encode below empties new_cache.

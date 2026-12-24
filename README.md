@@ -12,6 +12,10 @@ brew install dobbo-ca/taps/graphify-rs
 
 This conflicts with `graphify-go`: both install a `graphify` binary. Or download `graphify-rs-<version>-<os>-<arch>.tar.gz` (os `darwin` or `linux`, arch `arm64` or `amd64`) from the [releases](https://github.com/dobbo-ca/graphify-rs/releases), check it against the `.sha256` file, and put `graphify` on your PATH. A release is a pushed `vX.Y.Z` tag (`.github/workflows/release.yml`).
 
+## Git hooks
+
+`graphify hook install` adds post-commit, post-merge, post-checkout and post-rewrite hooks that update the graph in the background after `graphify build` made one (log: `~/.cache/graphify-rebuild.log`). A hook you already have keeps its commands. `GRAPHIFY_SKIP_HOOK=1` skips one git command; `graphify hook uninstall` removes graphify's part.
+
 ## Claude Code search hook
 
 Run `graphify claude install` inside a project to add the hook to its `.claude/settings.json` and a `## graphify` section to its `CLAUDE.md` (or the `AGENTS.md` Claude Code reads); `graphify claude uninstall` takes both out. Nothing outside the project is edited: a file that a link leads out of the project, or into `$CLAUDE_CONFIG_DIR` or `~/.claude`, is refused and nothing changes.
