@@ -423,7 +423,12 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
         self.cs_delegate_ctor(&id, &name, n);
-        self.b.res.cs_types.push(format!("{id} {ns}"));
+        // D-393: `H` and `H<T>` are two types.
+        let arity = match cs_type_params(n, &HashSet::new(), self.src).len() {
+            0 => String::new(),
+            n => format!(" `{n}"),
+        };
+        self.b.res.cs_types.push(format!("{id} {ns}{arity}"));
     }
 
     /// D-200: the phantom constructor of a delegate, a `method` of the delegate type.
@@ -2813,6 +2818,10 @@ mod csharp_preproc_bodies_tests;
 #[cfg(test)]
 #[path = "tests/csharp_ext_methods.rs"]
 mod csharp_ext_methods_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_bare_calls.rs"]
+mod csharp_bare_calls_tests;
 
 #[cfg(test)]
 #[path = "tests/csharp_overloads.rs"]
