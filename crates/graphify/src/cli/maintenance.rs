@@ -254,6 +254,15 @@ fn write_hook(path: &Path, data: &[u8]) -> Result<(), Error> {
     write_file_atomic(path, data, mode).map_err(msg)
 }
 
+/// Go `filepath.Join` of two paths. A name that is not UTF-8 is joined as it is, not cleaned:
+/// its raw bytes must reach the file system (#382).
+pub(super) fn join_raw(base: &Path, p: &Path) -> PathBuf {
+    match (base.to_str(), p.to_str()) {
+        (Some(base), Some(p)) => join(&[base, p]).into(),
+        _ => base.join(p),
+    }
+}
+
 /// Go `os.MkdirAll(path, 0o755)`: stat, recurse on the parent (its error names the parent), then
 /// `Mkdir`; a failed `Mkdir` of a path that is now a directory is not an error.
 pub(super) fn mkdir_all(path: &Path) -> Result<(), Error> {
