@@ -400,6 +400,7 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     for n in nodes.iter().flatten() {
         let l = n.label.as_str();
         if n.file_type == "code"
+            && !n.is_package()
             && !n.source_file.is_empty()
             && !l.ends_with(')')
             && !l.starts_with('.')

@@ -196,8 +196,15 @@ fn parse_apm(src: &[u8]) -> Parsed {
             .collect(),
         _ => Vec::new(),
     };
-    let version = get("version").and_then(yaml_rs::Value::as_str);
-    (name.to_string(), deps, version.unwrap_or("").to_string())
+    // Upstream keeps any scalar: `version: 1.0` is a float to YAML.
+    let version = match get("version") {
+        Some(yaml_rs::Value::Str(s)) => s.clone(),
+        Some(yaml_rs::Value::Int(i)) => i.to_string(),
+        Some(yaml_rs::Value::Float(f)) if f.fract() == 0.0 => format!("{f:.1}"),
+        Some(yaml_rs::Value::Float(f)) => f.to_string(),
+        _ => String::new(),
+    };
+    (name.to_string(), deps, version)
 }
 
 static GO_MODULE_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^module\s+(\S+)"));
