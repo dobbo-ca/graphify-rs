@@ -1,15 +1,15 @@
 //! Port of `save_result.go`: `save-result`.
 
 use std::collections::hash_map::RandomState;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, Hasher};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gostd::filepath::join;
 use gostd::strconv::quote;
 
-use super::maintenance::{mkdir_all, write_file};
+use super::maintenance::{join_raw, mkdir_all, write_file};
 use super::{Error, Out};
 use crate::detect::go_lossy;
 
@@ -35,6 +35,17 @@ fn value(args: &[String], i: &mut usize, name: &str, val: Option<&str>) -> Resul
     Ok(args[*i].clone())
 }
 
+/// The bytes of the value [`value`] just read from `args[i]`, for a path: the Go string is the
+/// raw bytes (#382).
+fn raw(args: &[OsString], i: usize, inline: bool) -> PathBuf {
+    let b = args[i].as_bytes();
+    let start = match b.iter().position(|&c| c == b'=') {
+        Some(eq) if inline => eq + 1,
+        _ => 0,
+    };
+    PathBuf::from(OsStr::from_bytes(&b[start..]))
+}
+
 /// Go `cmdSaveResult` with the working directory replaced by `cwd`, so a test does not
 /// `set_current_dir` (Go's `t.Chdir`, process-global, races the other tests). `cmd_save_result` is
 /// this with `.`.
@@ -46,7 +57,7 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
     let (mut question, mut answer, mut correction, mut outcome) =
         (String::new(), String::new(), String::new(), String::new());
     let mut query_type = "query".to_string();
-    let (mut answer_file, mut memory_dir) = (String::new(), MEMORY_DIR_PATH.to_string());
+    let (mut answer_file, mut memory_dir) = (PathBuf::new(), PathBuf::from(MEMORY_DIR_PATH));
     let mut nodes: Vec<String> = Vec::new();
     let mut i = 0;
     while i < strs.len() {
@@ -58,8 +69,14 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
         match name {
             "--question" => question = value(&strs, &mut i, name, val)?,
             "--answer" => answer = value(&strs, &mut i, name, val)?,
-            "--answer-file" => answer_file = value(&strs, &mut i, name, val)?,
-            "--memory-dir" => memory_dir = value(&strs, &mut i, name, val)?,
+            "--answer-file" => {
+                value(&strs, &mut i, name, val)?;
+                answer_file = raw(args, i, val.is_some());
+            }
+            "--memory-dir" => {
+                value(&strs, &mut i, name, val)?;
+                memory_dir = raw(args, i, val.is_some());
+            }
             "--type" => query_type = value(&strs, &mut i, name, val)?,
             "--outcome" => outcome = value(&strs, &mut i, name, val)?,
             "--correction" => correction = value(&strs, &mut i, name, val)?,
@@ -86,17 +103,18 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
         return Err(Error::Msg(format!("--question is required\n{USAGE}")));
     }
     // Upstream (#411, cli.py:2465-2468): the file's stripped text overrides --answer.
-    let cwd_s = go_lossy(cwd.as_os_str().as_encoded_bytes());
-    let in_cwd = |p: &str| {
-        if Path::new(p).is_absolute() {
-            p.to_string()
+    let in_cwd = |p: &Path| {
+        if p.is_absolute() {
+            p.to_path_buf()
         } else {
-            join(&[&cwd_s, p])
+            join_raw(cwd, p)
         }
     };
-    if !answer_file.is_empty() {
-        let text = std::fs::read_to_string(in_cwd(&answer_file))
-            .map_err(|e| Error::Msg(format!("--answer-file {answer_file}: {e}")))?;
+    if !answer_file.as_os_str().is_empty() {
+        let text = std::fs::read_to_string(in_cwd(&answer_file)).map_err(|e| {
+            let shown = go_lossy(answer_file.as_os_str().as_bytes());
+            Error::Msg(format!("--answer-file {shown}: {e}"))
+        })?;
         answer = gostd::strings::trim_space(&text).to_string();
     } else if answer.is_empty() {
         return Err(Error::Msg(format!(
@@ -113,7 +131,7 @@ fn cmd_save_result_in(cwd: &Path, args: &[OsString], stdout: Out<'_>) -> Result<
     let dir = in_cwd(&memory_dir);
     let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
     let path = save_result(
-        Path::new(&dir),
+        &dir,
         &question,
         &answer,
         &query_type,
@@ -152,7 +170,7 @@ fn save_result(
         "query_{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{rnd:08x}_{}.md",
         slugify(question)
     );
-    let path = join(&[&go_lossy(dir.as_os_str().as_encoded_bytes()), &name]);
+    let path = join_raw(dir, Path::new(&name));
 
     let mut b = String::from("---\n");
     b += &format!("type: {}\n", yaml_str(query_type));

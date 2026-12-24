@@ -3,9 +3,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use gostd::filepath::{dir, join};
-
-use super::maintenance::{mkdir_all, remove_all};
+use super::maintenance::{join_raw, mkdir_all, remove_all};
 use super::{Error, Out, msg};
 use crate::detect::go_lossy;
 use crate::fsutil;
@@ -42,18 +40,20 @@ fn usage(args: &[OsString]) -> Result<(), Error> {
 fn install_in(claude: &Path, args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     usage(args)?;
     // Go `skillPath`.
-    let claude = go_lossy(claude.as_os_str().as_encoded_bytes());
-    let path = join(&[&claude, "skills", "graphify", "SKILL.md"]);
-    let skill_dir = dir(&path);
+    let path = join_raw(claude, Path::new("skills/graphify/SKILL.md"));
+    let skill_dir = path.parent().unwrap_or(claude);
+    let shown = |p: &Path| go_lossy(p.as_os_str().as_encoded_bytes());
     if !args.is_empty() {
-        remove_all(&skill_dir)?;
-        return w!(stdout, "removed {skill_dir}\n");
+        match skill_dir.to_str() {
+            Some(d) => remove_all(d)?,
+            None => std::fs::remove_dir_all(skill_dir).map_err(msg)?,
+        }
+        return w!(stdout, "removed {}\n", shown(skill_dir));
     }
-    mkdir_all(Path::new(&skill_dir))?;
+    mkdir_all(skill_dir)?;
     // D-112: temp file + rename, so a symlink planted at SKILL.md is replaced, not written through.
-    fsutil::write_file_atomic(Path::new(&path), crate::skills::GRAPHIFY.as_bytes(), 0o644)
-        .map_err(msg)?;
-    w!(stdout, "installed skill to {path}\n")
+    fsutil::write_file_atomic(&path, crate::skills::GRAPHIFY.as_bytes(), 0o644).map_err(msg)?;
+    w!(stdout, "installed skill to {}\n", shown(&path))
 }
 
 #[cfg(test)]

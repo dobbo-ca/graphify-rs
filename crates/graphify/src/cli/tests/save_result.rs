@@ -193,3 +193,15 @@ fn test_cmd_save_result_answer_file_and_memory_dir() {
         "{e}"
     );
 }
+
+/// #382: a `--memory-dir` that is not UTF-8 is used as its bytes, not as its U+FFFD form. APFS
+/// refuses such a name, so only the wrong directory is asserted absent.
+#[test]
+fn test_save_result_keeps_non_utf8_memory_dir() {
+    use std::os::unix::ffi::OsStrExt;
+    let cwd = TempDir::new();
+    let mut a = args(&["--question", "q", "--answer", "a", "--memory-dir"]);
+    a.push(std::ffi::OsStr::from_bytes(b"mem\xff").to_os_string());
+    let _ = cmd_save_result_in(cwd.path(), &a, &mut Vec::new());
+    assert!(!cwd.path().join("mem\u{fffd}").exists());
+}

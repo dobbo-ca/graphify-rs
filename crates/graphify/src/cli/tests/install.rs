@@ -84,3 +84,14 @@ fn test_install_does_not_write_through_symlink() {
             .contains("name: graphify")
     );
 }
+
+/// #382: a Claude directory that is not UTF-8 is used as its bytes, not as its U+FFFD form. APFS
+/// refuses such a name, so only the wrong directory is asserted absent.
+#[test]
+fn test_install_keeps_non_utf8_claude_dir() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = TempDir::new();
+    let claude = root.path().join(std::ffi::OsStr::from_bytes(b"c\xff"));
+    let _ = install_in(&claude, &[], &mut Vec::new());
+    assert!(!root.path().join("c\u{fffd}").exists());
+}
