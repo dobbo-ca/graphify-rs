@@ -4,13 +4,16 @@
 //! Go's `runtime.NumCPU()` worker counts are a parameter here (R5): these pass 8.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
 
 use super::core_util::{graph_node_count, write_tree};
 use super::{VERSION, assemble, cache_stamp, cmd_build, cmd_update, write_outputs};
 use crate::cache::{self, Cache, Entry, FILE_NAME, STAT_FILE_NAME, StatIndex};
-use crate::cli::maintenance::maint_util::{args, names};
+use crate::cli::maintenance::cmd_watch;
+use crate::cli::maintenance::maint_util::{args, names, text};
 use crate::cli::semantic::SemanticOpts;
+use crate::cli::{Error, Out};
 use crate::detect::{WalkReport, collect_files};
 use crate::extract;
 use crate::testutil::TempDir;
@@ -436,4 +439,31 @@ fn test_update_waits_for_the_lock_on_the_output_directory() {
         held.unlock().expect("unlock");
         run.join().expect("update");
     });
+}
+
+// #570, D-323: a typo in an option is not a path.
+#[test]
+fn test_build_and_watch_reject_unknown_options() {
+    let dir = TempDir::new();
+    dir.write("a.go", b"package p\n\nfunc A() {}\n");
+    let r = dir.path().to_str().expect("utf8 path");
+    type Cmd = fn(&[OsString], Out<'_>, Out<'_>) -> Result<(), Error>;
+    for (cmd, name) in [(cmd_build as Cmd, "build"), (cmd_watch as Cmd, "watch")] {
+        for (extra, want) in [
+            (
+                "--no-clustr",
+                format!("error: unknown {name} option: --no-clustr\n"),
+            ),
+            (
+                "x",
+                format!("error: {name} accepts at most one path argument\n"),
+            ),
+        ] {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let got = cmd(&args(&[r, extra]), &mut out, &mut err);
+            assert!(matches!(got, Err(Error::Exit(2))), "{name} {extra}");
+            assert_eq!(text(err), want);
+        }
+    }
+    assert!(!dir.join("graphify-out").exists(), "nothing was written");
 }

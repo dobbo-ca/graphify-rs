@@ -776,6 +776,7 @@ pub(crate) fn cmd_build_with(
     stdout: Out<'_>,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
+    reject_update_args("build", args, stderr)?;
     let opts = parse_build_opts(args)?;
     let root = &opts.root;
     let rep = detect::collect_files_report(Path::new(root), workers).map_err(msg)?;
@@ -1042,8 +1043,9 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
 }
 
 /// Upstream `update` (cli.py:2779-2797): an unknown option or a second path exits 2 (#412);
-/// Go takes either as the root. The `build` flags Go's update accepts stay valid.
-fn reject_update_args(args: &[OsString], stderr: Out<'_>) -> Result<(), Error> {
+/// Go takes either as the root. The `build` flags Go's update accepts stay valid, and `build`
+/// is held to the same (#570, D-323).
+fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let mut paths = 0;
     let mut i = 0;
@@ -1054,13 +1056,13 @@ fn reject_update_args(args: &[OsString], stderr: Out<'_>) -> Result<(), Error> {
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
-                w!(stderr, "error: unknown update option: {a}\n")?;
+                w!(stderr, "error: unknown {cmd} option: {a}\n")?;
                 return Err(Error::Exit(2));
             }
             _ => paths += 1,
         }
         if paths > 1 {
-            w!(stderr, "error: update accepts at most one path argument\n")?;
+            w!(stderr, "error: {cmd} accepts at most one path argument\n")?;
             return Err(Error::Exit(2));
         }
         i += 1;
@@ -1071,7 +1073,7 @@ fn reject_update_args(args: &[OsString], stderr: Out<'_>) -> Result<(), Error> {
 /// Go `cmdUpdate`: `update [path]` with the `build` flags.
 pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let workers = workers();
-    reject_update_args(args, stderr)?;
+    reject_update_args("update", args, stderr)?;
     let (opts, _) = parse_build_opts_partial(args);
     let (cargo, no_manifests, force, no_cluster) =
         (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
