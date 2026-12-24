@@ -186,16 +186,6 @@ RUN /out/oracle -gen /inputs \
     && find "$(go env GOROOT)/src/net/http" -maxdepth 1 -name '*.go' | sort | xargs cat | head -n 20000 > /corpus.txt \
     && wc -l /corpus.txt
 
-# The Go oracle and the Rust bench example in one image; `sh parity/bench.sh` runs both.
-FROM src AS bench
-COPY --from=go-oracle /out/oracle /usr/local/bin/oracle
-COPY --from=bench-data /inputs /inputs
-COPY --from=bench-data /corpus.txt /corpus.txt
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo build --locked --release -p gostd --example bench \
-    && cp target/release/examples/bench /usr/local/bin/bench
-
 # ---- graphify parity gate (plan Task 23; parity/graphify/README.md) -------------------------------
 
 # The Go oracle binary: graphify-go v0.12.0 at its pinned commit, built with Go 1.27.4 on amd64 with
@@ -220,6 +210,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && cargo build --locked --release -p graphify -p graphdiff \
     && mkdir -p /out && cp target/release/graphify target/release/graphdiff /out/
+
+# The benchmark image (bench.yml): `sh parity/bench.sh` times the Go oracle against the Rust bench
+# example, then graphify-go against graphify on the seven corpora of the P4 gate (#371). The script
+# fetches those corpora when it runs: as layers they would be gigabytes of build cache.
+FROM toolchain AS bench
+RUN apt-get update && apt-get install -y --no-install-recommends time jq && rm -rf /var/lib/apt/lists/*
+COPY . .
+COPY --from=go-oracle /out/oracle /usr/local/bin/oracle
+COPY --from=bench-data /inputs /inputs
+COPY --from=bench-data /corpus.txt /corpus.txt
+COPY --from=graphify-go /out/graphify /usr/local/bin/graphify-go
+COPY --from=graphify-rs-bin /out/graphify /usr/local/bin/graphify
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,sharing=private \
+    sh ci/fresh.sh && cargo build --locked --release -p gostd --example bench \
+    && cp target/release/examples/bench /usr/local/bin/bench
 
 # Corpora: one stage each, one RUN holding the URL and the full SHA, no repo file copied in, so
 # the BuildKit cache key is the SHA alone.
