@@ -4222,7 +4222,16 @@ fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
         "pub fn a() { crate::root(); super::root(); }\n",
     );
     let f = "pub mod app;\npub fn root() {}\n";
-    let cases: [&[(&str, &str)]; 11] = [
+    let cases: [&[(&str, &str)]; 12] = [
+        // A `#[path]` inside a macro mounts the caller.
+        &[
+            ("src/lib.rs", f),
+            (
+                "src/sys/mod.rs",
+                "items! { #[path = \"../app.rs\"] mod a; }\n",
+            ),
+            app,
+        ],
         // `server.rs` is a second crate root (a `[[bin]]` path).
         &[
             ("src/lib.rs", f),

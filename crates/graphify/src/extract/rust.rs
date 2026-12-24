@@ -489,7 +489,8 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     out.append(&mut paths);
 }
 
-/// The `mod x` among the tokens of a macro (`cfg_if!`): it may mount `x`, as [`Result::rs_mods`].
+/// The `mod x` and `path = ".."` among the tokens of a macro (`cfg_if!`): they may mount a file,
+/// as [`Result::rs_mods`].
 fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     for i in 1..t.child_count() {
         if let (Some(kw), Some(name)) = (t.child(i - 1), t.child(i))
@@ -497,6 +498,13 @@ fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             && name.kind() == "identifier"
         {
             out.push(format!("?{}", node_text(name, src)));
+        }
+        if let (Some(kw), Some(eq), Some(lit)) = (t.child(i - 1), t.child(i), t.child(i + 1))
+            && node_text(kw, src) == "path"
+            && eq.kind() == "="
+            && lit.kind() == "string_literal"
+        {
+            out.push(format!("={}", node_text(lit, src).trim_matches('"')));
         }
     }
 }
