@@ -47,6 +47,11 @@ const NON_SYMBOL: [&str; 8] = [
     "video",
     "url",
 ];
+/// The functions Go predeclares.
+const GO_BUILTINS: [&str; 18] = [
+    "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
+    "min", "new", "panic", "print", "println", "real", "recover",
+];
 /// How many rg misses `callers` prints.
 const MISS_CAP: usize = 50;
 
@@ -679,7 +684,11 @@ fn callers(
         ),
         Some((m, partial)) => {
             if m.is_empty() {
-                w!(stdout, "{tool} agrees\n")?;
+                // A const, field or other value that nothing calls has no call to agree on
+                // (#563).
+                if !sites.is_empty() || can_be_called(v, node) {
+                    w!(stdout, "{tool} agrees\n")?;
+                }
             } else {
                 w!(
                     stdout,
@@ -1513,6 +1522,9 @@ fn rg_misses(
                     .filter_map(|(f, l)| l.map(|l| (f, l))),
             )
             .collect();
+    // A bare `len(x)` in Go is the builtin, never the method `T.len()` (#563).
+    let builtin = ext == "go" && symbol(&target.label).contains('.') && GO_BUILTINS.contains(&name);
+    let selected = format!(".{name}(");
     let mut misses = Vec::new();
     for (file, line, text) in &hits {
         let (file, line) = (file.as_str(), *line);
@@ -1522,6 +1534,10 @@ fn rg_misses(
             || (!v.filter.tests && is_test_path(file))
             || is_comment(text, hash_comment)
             || is_definition(text, name, typed)
+            || (builtin
+                && !text.contains(&selected)
+                // `c.store().` + `delete(k)` on the next line is the method
+                && !v.text(file, line.checked_sub(1)).ends_with('.'))
         {
             continue;
         }
@@ -1529,6 +1545,32 @@ fn rg_misses(
     }
     misses.sort();
     Some((misses, partial))
+}
+
+/// A function, or a type by the keyword on its definition line. Go marks no const or field, so
+/// the node alone does not tell them from a class.
+fn can_be_called(v: &View<'_>, n: &Node) -> bool {
+    const TYPES: [&str; 8] = [
+        "class",
+        "enum",
+        "interface",
+        "object",
+        "record",
+        "struct",
+        "trait",
+        "type",
+    ];
+    if n.label.ends_with(')') {
+        return true;
+    }
+    if n.is_value() {
+        return false;
+    }
+    let def = v.text(&n.source_file, line_of(&n.source_location));
+    def.contains("=>")
+        || def
+            .split(|c: char| !is_ident(c))
+            .any(|w| TYPES.contains(&w))
 }
 
 fn is_comment(text: &str, hash: bool) -> bool {
