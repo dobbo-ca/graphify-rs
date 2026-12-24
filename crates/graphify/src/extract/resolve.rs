@@ -566,7 +566,9 @@ fn resolve_all(
                 let own_ref = r.type_refs.iter().any(|t| t.bare && t.name == name);
                 let target = match (stem, defs) {
                     _ if own_ref => None,
-                    (_, [(id, _, _)]) if stubbed.contains(name) => Some((*id).to_string()),
+                    (_, [(id, d, _)]) if d.file != r.file && stubbed.contains(name) => {
+                        Some((*id).to_string())
+                    }
                     ([(f, _)], _) if *f == r.file => {
                         jvm_hit.insert(k2(&r.file, &im.spec));
                         continue;

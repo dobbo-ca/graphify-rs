@@ -435,6 +435,15 @@ fn import_binds_a_type_referenced_elsewhere_d195() {
         import_of(&[imp, def, stem]),
         ["X.groovy -imports-> Util.groovy@L1"]
     );
+    // The file's own class of the name: no edge to it.
+    let own = (
+        "a/X.groovy",
+        "import b.X as BaseX\nclass X extends BaseX {}\n",
+    );
+    assert_eq!(
+        import_of(&[own, ("c/Y.java", "class Y extends X {}\n")]),
+        Vec::<String>::new()
+    );
     // Two types of the name bind nothing: the node the reference made.
     let other = ("d/Other.groovy", "package d\nclass Util {}\n");
     let (_, edges) = run(&[imp, def, other, ("c/Z.groovy", "class Z extends Util {}\n")]);
