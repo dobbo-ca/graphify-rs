@@ -4646,10 +4646,12 @@ fn test_rust_method_that_rustc_may_not_pick_makes_no_edge() {
         let got = go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]);
         assert!(got.is_empty(), "{db}{extra}: {got:?}");
     }
-    // An inherent method of another file comes before the trait's.
+    // An inherent method of another file comes before the trait's (D-414 binds it).
     let db = format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n");
     let extra = "use crate::db::Pg;\nimpl Pg { pub fn m(&self) {} }\n";
-    assert!(go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]).is_empty());
+    let app = ("src/app.rs", call);
+    let files = [lib, ("src/db.rs", &db), ("src/extra.rs", extra), app];
+    assert_eq!(call_files(&files, "go()"), ["src/extra.rs"]);
     // `impl Tr for x::Pg` beside a `Pg` of the file is another type's.
     let db = format!("{tr}impl Tr for x::Pg {{ fn m(&self) {{}} }}\n");
     assert!(go_calls(call, &[lib, ("src/db.rs", &db)]).is_empty());
@@ -5028,4 +5030,42 @@ fn test_rust_method_that_two_files_give_a_type_makes_no_edge() {
         ),
     ];
     assert!(call_files(&files, "go()").is_empty());
+}
+
+#[test]
+fn test_rust_outside_impl_that_rustc_would_not_pick_makes_no_edge() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod a;\n#[cfg(test)]\npub mod fake;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let call = "use crate::db::Pg;\nuse crate::a::A;\nfn go(p: &Pg) { p.m(); }\n";
+    let head = "use crate::db::Pg;\npub trait B { fn m(&self); }\n";
+    for (a, fake) in [
+        // The trait is not in scope at the caller.
+        (format!("pub trait A {{}}\n{head}impl B for Pg {{ fn m(&self) {{}} }}\n"), String::new()),
+        // Another type's: a slice, a type argument, a `cfg`.
+        ("use crate::db::Pg;\npub trait A { fn m(&self) {} }\nimpl A for [Pg] { fn m(&self) {} }\n".to_string(), String::new()),
+        ("use crate::db::Pg;\npub trait A { fn m(&self) {} }\nimpl Pg<u8> { pub fn m(&self) {} }\n".to_string(), String::new()),
+        ("pub trait A { fn m(&self); }\n".to_string(), "use crate::db::Pg;\nimpl crate::a::A for Pg { fn m(&self) {} }\n".to_string()),
+        // A `pub(super)` method is not seen from `src/app.rs`'s sibling directory.
+        ("pub trait A {}\n".to_string(), String::new()),
+    ] {
+        let got = go_calls(call, &[lib, db, ("src/a.rs", &a), ("src/fake.rs", &fake)]);
+        assert!(got.is_empty(), "{a}{fake}: {got:?}");
+    }
+    // The inherent one comes before a trait's of the same `self`.
+    let files = [
+        lib,
+        (
+            "src/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+        ),
+        (
+            "src/a.rs",
+            "use crate::db::Pg;\npub trait A { fn m(&self); }\nimpl A for Pg { fn m(&self) {} }\n",
+        ),
+        ("src/app.rs", call),
+    ];
+    assert_eq!(call_files(&files, "go()"), ["src/db.rs"]);
 }

@@ -509,6 +509,9 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                         let name = field_text(c, "name", src);
                         out.push(format!(".T\t{name}\t{public}\t{cfg}"));
                     }
+                    "mod_item" if cfg == 1 => {
+                        out.push(format!(".c\t{}", field_text(c, "name", src)));
+                    }
                     "use_declaration" => {
                         let mut leaves = Vec::new();
                         if let Some(a) = c.child_by_field_name("argument") {
@@ -1081,6 +1084,26 @@ fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
         .trim_end_matches("/mod")
         .replace('/', "::");
     head == format!("crate::{module}") || head == "crate" && matches!(&*module, "lib" | "main")
+}
+
+/// Whether an attribute right above `n`, or an inner one of its file, names `cfg`.
+fn rs_under_cfg(n: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = n.parent() else {
+        return false;
+    };
+    let mut cfg = false;
+    for c in (0..parent.child_count()).filter_map(|i| parent.child(i)) {
+        if same(c, n) {
+            break;
+        }
+        match c.kind() {
+            "attribute_item" => cfg |= node_text(c, src).contains("cfg"),
+            "inner_attribute_item" if node_text(c, src).contains("cfg(") => return true,
+            "line_comment" | "block_comment" => {}
+            _ => cfg = false,
+        }
+    }
+    cfg
 }
 
 /// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
@@ -2064,9 +2087,6 @@ impl Ex<'_> {
         .and_then(|s| self.scopes.get(&s))
         .map(|s| self.type_key(type_name.clone(), s, mod_depth(n)))
         .filter(|k| k.contains('\x01'));
-        if let Some(k) = self.impl_owner.as_ref().filter(|_| mod_depth(n) == 0) {
-            self.b.res.rs_mods.push(format!(".o\t{type_name}\t{k}"));
-        }
         self.rust_impl_body(n, &type_name);
         self.impl_scope = None;
         self.impl_owner = None;
@@ -2088,6 +2108,18 @@ impl Ex<'_> {
         let written = written.as_deref().unwrap_or("");
         let path = written.split('<').next().unwrap_or("");
         let scoped = path.contains("::") && !rs_own_path(path, &self.b.file, mod_depth(n));
+        // No concrete type argument (`impl Conn<Open>`) and no `cfg`.
+        let plain = !rs_under_cfg(n, self.src)
+            && n.child_by_field_name("type")
+                .and_then(|t| t.child_by_field_name("type_arguments"))
+                .is_none_or(|a| {
+                    (0..a.named_child_count())
+                        .filter_map(|i| a.named_child(i))
+                        .all(|a| {
+                            a.kind() == "lifetime"
+                                || self.tparams.contains(&*node_text(a, self.src))
+                        })
+                });
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             if m.kind() == "function_item" {
@@ -2095,13 +2127,31 @@ impl Ex<'_> {
                 let name = field_text(m, "name", self.src);
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
-                let public = u8::from(
-                    (0..m.child_count())
-                        .filter_map(|i| m.child(i))
-                        .any(|c| c.kind() == "visibility_modifier"),
-                );
+                let seen_by = (0..m.child_count())
+                    .filter_map(|i| m.child(i))
+                    .find(|c| c.kind() == "visibility_modifier")
+                    .map(|c| node_text(c, self.src));
+                // 1: the crate and beyond; 2: the parent module; 0: the module of the file.
+                let public = match seen_by.as_deref() {
+                    Some("pub" | "pub(crate)") => 1,
+                    Some("pub(super)") => 2,
+                    _ => 0,
+                };
+                let of = trait_.as_deref().unwrap_or("");
+                // D-414: only a plain `impl` of the type, at the top and under no `cfg`, gives
+                // the type of another file its methods.
+                let owner = self
+                    .impl_owner
+                    .as_ref()
+                    .filter(|_| plain && mod_depth(n) == 0)
+                    .cloned();
                 let mods = &mut self.b.res.rs_mods;
-                mods.push(format!(".m\t{type_name}.{name}\t{kind}\t{on}\t{public}"));
+                mods.push(format!(
+                    ".m\t{type_name}.{name}\t{kind}\t{on}\t{public}\t{of}"
+                ));
+                if let Some(k) = owner {
+                    mods.push(format!(".o\t{type_name}.{name}\t{k}"));
+                }
                 if scoped {
                     mods.push(format!(".s\t{type_name}.{name}"));
                 }
