@@ -98,6 +98,12 @@ fn an_untrusted_self_call_is_no_recursion() {
             "K.java",
             "class K { void m(int a) { m(\"x\"); } void m(String s) {} }\n",
         ),
+        // Functions outside a type: the overloads share a node, the argument count tells them.
+        ("a.cs", "void m(int p) { }\nvoid m() { m(1); }\n"),
+        (
+            "a.cs",
+            "int With<T>() where T : new() { return With(new T()); }\n",
+        ),
         (
             "a.cpp",
             "class File { int read(int fd) { return ::read(fd); } };\n",
