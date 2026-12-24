@@ -23,17 +23,24 @@ fn log_path() -> Option<PathBuf> {
     if flag("GRAPHIFY_QUERY_LOG_DISABLE") {
         return None;
     }
-    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // D-467: with no HOME these paths would be relative, so inside the scanned repository.
+    let home = || {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        home.map(PathBuf::from)
+    };
     let over = std::env::var_os("GRAPHIFY_QUERY_LOG").unwrap_or_default();
     let over = over.to_string_lossy();
     let over = trim_space(&over);
     if !over.is_empty() {
-        return Some(match over.strip_prefix("~/") {
-            Some(rest) => home().join(rest),
-            None => PathBuf::from(over),
-        });
+        return match over.strip_prefix("~/") {
+            Some(rest) => Some(home()?.join(rest)),
+            None => Some(PathBuf::from(over)),
+        };
     }
-    flag("GRAPHIFY_QUERY_LOG_ENABLE").then(|| home().join(".cache/graphify-queries.log"))
+    if !flag("GRAPHIFY_QUERY_LOG_ENABLE") {
+        return None;
+    }
+    Some(home()?.join(".cache/graphify-queries.log"))
 }
 
 /// The fields of a traversal record.
