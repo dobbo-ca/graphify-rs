@@ -52,7 +52,7 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
     // Go's error here is os.Getwd's `*os.SyscallError`: "getwd: <errno>".
     let abs_out = filepath::abs(out_dir)
         .map_err(|e| Error::Other(format!("getwd: {}", crate::goerr::errno_text(&e))))?;
-    mkdir_all(&abs_out)?;
+    mkdir_in_bundle(&abs_out, &abs_out)?;
 
     // Place every node at a bundle path derived from its source file, then index by ID so
     // relation links can resolve endpoints.
@@ -83,7 +83,7 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
                 .unwrap_or_default(),
         );
         let full = safe_join(&abs_out, &c.dir, &format!("{}.md", c.file))?;
-        mkdir_all(full.parent().unwrap_or(Path::new(".")))?;
+        mkdir_in_bundle(&abs_out, full.parent().unwrap_or(Path::new(".")))?;
         write_file(&full, body.as_bytes())?;
         let mut d = c.dir.as_str();
         loop {
@@ -96,6 +96,20 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
     }
 
     write_indexes(&abs_out, &dirs, &concepts)
+}
+
+/// `mkdir_all(dir)` for a directory of the bundle `out`, refused when `out` or a directory
+/// below it on the way is a symbolic link: the files would land where the link leads (#728,
+/// D-450).
+fn mkdir_in_bundle(out: &Path, dir: &Path) -> Result<(), Error> {
+    let mut inside = dir.ancestors().take_while(|a| a.starts_with(out));
+    if let Some(link) = inside.find(|a| a.is_symlink()) {
+        return Err(Error::Other(format!(
+            "export okf: {} is a symbolic link; remove it and run again",
+            link.display()
+        )));
+    }
+    mkdir_all(dir)
 }
 
 /// Go `relation` (`okf.go:97`): one edge as seen from a node: its direction marker, relation
@@ -244,7 +258,7 @@ fn write_indexes(
         }
 
         let full = safe_join(abs_out, d, "index.md")?;
-        mkdir_all(full.parent().unwrap_or(Path::new(".")))?;
+        mkdir_in_bundle(abs_out, full.parent().unwrap_or(Path::new(".")))?;
         write_file(&full, b.as_bytes())?;
     }
     Ok(())
