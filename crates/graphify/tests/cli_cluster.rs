@@ -42,3 +42,40 @@ fn knobs_recluster_and_cluster_only_keeps_ids() {
         assert_ne!(r.code, Some(0), "{args:?}");
     }
 }
+
+#[test]
+fn cluster_only_writes_beside_the_right_graph_and_never_shrinks_one() {
+    let t = TempDir::new();
+    for (dir, src) in [
+        ("mine", "def mine():\n    pass\n\ndef more():\n    mine()\n"),
+        ("other", "def other():\n    pass\n"),
+    ] {
+        write(&t.join(&format!("{dir}/a.py")), src);
+        let r = run_in(&t.join(dir), &["build", "."], &[("GRAPHIFY_OUT", ".gf")]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+    }
+    let mine = t.join("mine/.gf/graph.json");
+    let read = || fs::read_to_string(&mine).expect("graph.json");
+    let before = read();
+
+    // #1747: the other project's out directory has the configured name.
+    let r = run_in(
+        &t.join("mine"),
+        &["cluster-only", "--graph", "../other/.gf/graph.json"],
+        &[("GRAPHIFY_OUT", ".gf")],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(read(), before);
+
+    // #479: a smaller graph from elsewhere is restored into place, but never over a larger one.
+    let other = fs::read_to_string(t.join("other/.gf/graph.json")).expect("other");
+    write(&t.join("mine/backup/graph.json"), &other);
+    let r = run_in(
+        &t.join("mine"),
+        &["cluster-only", "--graph", "backup/graph.json"],
+        &[("GRAPHIFY_OUT", ".gf")],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stdout);
+    assert!(r.stderr.contains("refusing to overwrite"), "{}", r.stderr);
+    assert_eq!(read(), before);
+}

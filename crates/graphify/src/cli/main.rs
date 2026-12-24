@@ -1565,10 +1565,12 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         i += 1;
     }
     let root = root.unwrap_or_else(|| ".".to_string());
-    // Upstream: beside a `--graph` inside a graphify-out directory, else under `path`.
+    // Upstream: beside a `--graph` inside an out directory of the configured name (#1747), else
+    // under `path`.
+    let own = out_dir_for(&root);
     let out_dir = match &graph {
-        Some(g) if Path::new(&dir(g)).file_name() == Some("graphify-out".as_ref()) => dir(g),
-        _ => out_dir_for(&root),
+        Some(g) if Path::new(&dir(g)).file_name() == Path::new(&own).file_name() => dir(g),
+        _ => own,
     };
     let graph = graph.unwrap_or_else(|| join(&[&out_dir, "graph.json"]));
     if fs::metadata(&graph).is_err() {
@@ -1617,7 +1619,8 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         &communities,
         Path::new(&graph_path),
         commit,
-        true,
+        // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
+        false,
         workers(),
     )
     .map_err(msg)?;
