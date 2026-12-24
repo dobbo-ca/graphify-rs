@@ -25,6 +25,7 @@ use crate::model::{Confidence, Edge, Loc, PY_VALUE, Relation, rel};
 /// Go `extractPython`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::python::language(), |root| {
+        let (py_singletons, py_objects) = py_singletons(root, src);
         let mut p = Py {
             b: Builder::new(rel),
             py_mods: py_modules(root, src),
@@ -33,7 +34,8 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_bodies: Vec::new(),
             py_tops: Vec::new(),
             py_classes: Vec::new(),
-            py_singletons: py_singletons(root, src),
+            py_singletons,
+            py_objects,
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
             in_err: false,
@@ -141,6 +143,8 @@ struct Py<'t> {
     py_classes: Vec<(Node<'t>, String, String)>,
     /// D-137: a module-level `g = Ctor()` bound once in the file: name -> class.
     py_singletons: HashMap<String, String>,
+    /// #679: the module-level names bound once, to an object (`py_is_object`).
+    py_objects: HashSet<String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
     py_fields: HashMap<u32, HashMap<String, String>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
@@ -600,11 +604,15 @@ impl<'t> Py<'t> {
         for v in py_scope_values(root, src) {
             let plain = self.b.plain_id(&[&v.name]);
             let id = self.py_value_node(plain, &v.name, "var", v.loc, &stubs);
-            if v.alias
+            let kind = if v.alias {
+                Some("alias")
+            } else {
+                self.py_objects.contains(&v.name).then_some("object")
+            };
+            if let Some(kind) = kind
                 && let Some(n) = self.b.res.nodes.last_mut()
             {
-                n.attributes
-                    .insert(PY_VALUE.to_string(), "alias".to_string());
+                n.attributes.insert(PY_VALUE.to_string(), kind.to_string());
             }
             self.b.res.rust_only.push(id.clone());
             self.b.contains(&id, v.loc);
@@ -821,6 +829,9 @@ impl<'t> Py<'t> {
         let mut bscopes: Vec<(u32, u32)> = vec![(func.start_byte(), func.end_byte())];
         // function, name -> what an import inside it binds
         let mut mods: HashMap<(String, String), String> = HashMap::new();
+        // #679: (function, local) -> the function whose imports its class name is read with: a
+        // parameter's annotation is read around the def, a return annotation in the module.
+        let mut typed_in: HashMap<(String, String), String> = HashMap::new();
         // ids of the defs inside fn
         let mut made: HashSet<String> = HashSet::new();
         // The defs inside fn by function and name, and the function around each. They are of
@@ -853,11 +864,21 @@ impl<'t> Py<'t> {
         }];
         let mask = *PY_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
-            py_local_typer(c, &mut types, src, &ret, &self.py_scoped);
+            let named = py_local_typer(c, &mut types, src, &ret, &self.py_scoped);
             while scopes.len() > 1 && c.start_byte() >= scopes[scopes.len() - 1].end {
                 scopes.pop();
             }
             let inn = scopes[scopes.len() - 1].clone();
+            if let Some((n, own)) = named
+                && inn.id == inn.func
+            {
+                let at = match c.kind() {
+                    "assignment" if own => inn.func.clone(),
+                    "assignment" => String::new(),
+                    _ => inn.outer.clone(),
+                };
+                typed_in.insert((inn.func.clone(), node_text(n, src).into_owned()), at);
+            }
             if within(c, Some(body))
                 && py_import_names(c, src, &mut |local, val| {
                     py_in_func_alias(&mut self.b, local, val, line(c));
@@ -1108,7 +1129,16 @@ impl<'t> Py<'t> {
                 }
                 let mut typed = false;
                 if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
-                    recv = t.clone();
+                    let at = py_chain(&parent, &c.caller)
+                        .find_map(|s| typed_in.get(&(s.to_string(), recv.clone())));
+                    match at.map(|at| imported(at, t, c.at)) {
+                        // #679: an import inside a function names the class.
+                        Some((val, true)) if val.contains(':') => {
+                            modname = format!("{val}:");
+                            recv = format!("{TS_TYPED_RECV}{t}\0{t}");
+                        }
+                        _ => recv = t.clone(),
+                    }
                     typed = true;
                 } else if let Some(t) = recv
                     .strip_prefix("self.")
@@ -1580,14 +1610,14 @@ static PY_DOTTED_CLASS: LazyLock<Regexp> =
 /// (assignment, unpacking, for, with, except, `:=`) maps to "". A parameter annotation in `scoped`
 /// names a nested class of the class around: its class has the mark [`PY_NESTED_RECV`] (D-235), as
 /// has one that `ret` finds so.
-fn py_local_typer(
-    c: Node<'_>,
+fn py_local_typer<'t>(
+    c: Node<'t>,
     types: &mut HashMap<String, String>,
     src: &[u8],
     ret: &dyn Fn(Node<'_>) -> String,
     scoped: &HashSet<(u32, String)>,
-) {
-    let mut name: Option<Node<'_>> = None;
+) -> Option<(Node<'t>, bool)> {
+    let mut name: Option<Node<'t>> = None;
     match c.kind() {
         "typed_parameter" => name = c.named_child(0),
         "typed_default_parameter" => name = c.child_by_field_name("name"),
@@ -1604,13 +1634,13 @@ fn py_local_typer(
         "named_expression" => py_untype(c.child_by_field_name("name"), types, src),
         _ => {}
     }
-    let Some(name) = name.filter(|nm| nm.kind() == "identifier") else {
-        return;
-    };
+    let name = name.filter(|nm| nm.kind() == "identifier")?;
     let mut typ = field_text(c, "type", src);
+    // #679: the class name is written in this statement, not in a return annotation.
+    let mut own = true;
     if let Some(r) = c.child_by_field_name("right").filter(|_| typ.is_empty()) {
         if r.kind() == "none" {
-            return;
+            return None;
         }
         if r.kind() == "call" {
             typ = field_text(r, "function", src);
@@ -1619,6 +1649,7 @@ fn py_local_typer(
                 && let Some(f) = r.child_by_field_name("function")
             {
                 typ = ret(f);
+                own = false;
             }
         }
     }
@@ -1631,6 +1662,7 @@ fn py_local_typer(
         typ.insert_str(0, PY_NESTED_RECV);
     }
     bind_type(types, &node_text(name, src), &typ);
+    Some((name, own))
 }
 
 /// D-137: the class a call of `f` returns, from the return annotation of the one def of that
@@ -2382,9 +2414,11 @@ fn py_is_call_or_store(a: Node<'_>) -> bool {
 
 /// D-137: the module-level `g = Ctor()` whose name the file binds nowhere else (upstream's
 /// module singleton): name -> `Ctor`.
-fn py_singletons(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+/// The second set is the names bound once, to an object (`py_is_object`).
+fn py_singletons(root: Node<'_>, src: &[u8]) -> (HashMap<String, String>, HashSet<String>) {
     let mut count: HashMap<String, u32> = HashMap::new();
     let mut typ: HashMap<String, String> = HashMap::new();
+    let mut objects: HashSet<String> = HashSet::new();
     for i in 0..root.child_count() {
         let Some(st) = root.child(i) else { continue };
         let mut names: HashSet<String> = HashSet::new();
@@ -2400,16 +2434,59 @@ fn py_singletons(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                 a.child_by_field_name("right"),
             )
             && l.kind() == "identifier"
-            && r.kind() == "call"
         {
-            let t = field_text(r, "function", src);
-            if PY_CLASS_NAME.match_string(&t) {
-                typ.insert(node_text(l, src).into_owned(), t);
+            let name = node_text(l, src).into_owned();
+            if py_is_object(r, src) {
+                objects.insert(name.clone());
+            }
+            if r.kind() == "call" {
+                let t = field_text(r, "function", src);
+                if PY_CLASS_NAME.match_string(&t) {
+                    typ.insert(name, t);
+                }
             }
         }
     }
     typ.retain(|n, _| count.get(n) == Some(&1));
-    typ
+    objects.retain(|n| count.get(n) == Some(&1));
+    // An import of `pkg.n`, anywhere in the file, puts the module in place of the object.
+    if !objects.is_empty() {
+        let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+        walk_kinds(Some(root), mask, |c| {
+            let mut drop = |m: Option<Node<'_>>| {
+                if let Some(m) = m {
+                    let m = node_text(m.child_by_field_name("name").unwrap_or(m), src);
+                    objects.remove(m.rsplit('.').next().unwrap_or(""));
+                }
+            };
+            match c.kind() {
+                "import_from_statement" => drop(c.child_by_field_name("module_name")),
+                "import_statement" => {
+                    for i in 0..c.named_child_count() {
+                        drop(c.named_child(i));
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+    (typ, objects)
+}
+
+/// #679: the value r is an object the file makes itself, so no module. A call with a string
+/// argument can be a lazy loader (`LazyLoader('pkg.sub')`).
+fn py_is_object(r: Node<'_>, src: &[u8]) -> bool {
+    match r.kind() {
+        "string" | "integer" | "float" | "true" | "false" | "list" | "dictionary" | "set"
+        | "tuple" => true,
+        "call" => {
+            let f = field_text(r, "function", src);
+            (f == "object" || PY_CLASS_NAME.match_string(&f))
+                && !field_text(r, "arguments", src).contains(['\'', '"'])
+        }
+        _ => false,
+    }
 }
 
 impl Py<'_> {

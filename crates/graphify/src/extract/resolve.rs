@@ -756,7 +756,10 @@ fn resolve_all(
             })
             .collect()
     };
-    let (py_alias, py_vars) = (py_values("alias"), py_values("var"));
+    // #679: an object is a variable too.
+    let (py_alias, mut py_vars) = (py_values("alias"), py_values("var"));
+    let py_objects = py_values("object");
+    py_vars.extend(py_objects.iter().cloned());
     let py = Py {
         corpus: &corpus,
         local: &local,
@@ -766,6 +769,7 @@ fn resolve_all(
         nested: &nested,
         classes: &classes,
         imps: &py_imps,
+        objects: &py_objects,
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -4290,9 +4294,15 @@ impl<'a> Binder<'a, '_> {
                         }) {
                             tgt = self.py.symbol(&r.file, &sub, &c.callee, &mut py_mod);
                         }
+                        // D-368: the package holds an object of that name, not the submodule.
+                        // By name alone the submodule's function would win again.
+                        if !tgt.is_empty() && self.py.objects.contains(&k2(&pkg, name)) {
+                            continue;
+                        }
                     }
                     if !tgt.is_empty() {
-                        conf = if ind {
+                        // #679: a typed receiver is inferred, as by name.
+                        conf = if ind || !typed.is_empty() {
                             Confidence::INFERRED
                         } else {
                             Confidence::EXTRACTED
@@ -6518,6 +6528,8 @@ struct Py<'a> {
     classes: &'a HashSet<&'a str>,
     /// D-235: file -> its module-level imports.
     imps: &'a HashMap<&'a str, &'a [Imp]>,
+    /// D-368: (file, name) of each Python module-level name bound once, to an object.
+    objects: &'a HashSet<Key2>,
 }
 
 impl Py<'_> {
