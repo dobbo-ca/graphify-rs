@@ -47,6 +47,11 @@ const NON_SYMBOL: [&str; 8] = [
     "video",
     "url",
 ];
+/// The functions Go predeclares.
+const GO_BUILTINS: [&str; 18] = [
+    "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
+    "min", "new", "panic", "print", "println", "real", "recover",
+];
 /// How many rg misses `callers` prints.
 const MISS_CAP: usize = 50;
 
@@ -679,7 +684,11 @@ fn callers(
         ),
         Some((m, partial)) => {
             if m.is_empty() {
-                w!(stdout, "{tool} agrees\n")?;
+                // A const, field or other value that nothing calls has no call to agree on
+                // (#563).
+                if !sites.is_empty() || node.label.ends_with(')') {
+                    w!(stdout, "{tool} agrees\n")?;
+                }
             } else {
                 w!(
                     stdout,
@@ -1513,6 +1522,9 @@ fn rg_misses(
                     .filter_map(|(f, l)| l.map(|l| (f, l))),
             )
             .collect();
+    // A bare `len(x)` in Go is the builtin, never the method `T.len()` (#563).
+    let builtin = ext == "go" && symbol(&target.label).contains('.') && GO_BUILTINS.contains(&name);
+    let selected = format!(".{name}(");
     let mut misses = Vec::new();
     for (file, line, text) in &hits {
         let (file, line) = (file.as_str(), *line);
@@ -1522,6 +1534,7 @@ fn rg_misses(
             || (!v.filter.tests && is_test_path(file))
             || is_comment(text, hash_comment)
             || is_definition(text, name, typed)
+            || (builtin && !text.contains(&selected))
         {
             continue;
         }
