@@ -703,6 +703,27 @@ pub(crate) fn lock_current(
     }
 }
 
+/// Upstream `count_words` over the collected files: whitespace-separated words, an unreadable
+/// file counting none.
+// ponytail: reads every file again on each written report; keep the counts in the stat sidecar
+// if that shows in a profile.
+fn count_words(root: &str, walk: &WalkReport, workers: usize) -> usize {
+    let count = |rel: &String| {
+        let path = walk.raw.get(rel).map_or(Path::new(rel), PathBuf::as_path);
+        fs::read(Path::new(root).join(path))
+            .map_or(0, |b| gostd::strings::fields(&detect::go_lossy(&b)).len())
+    };
+    let chunk = walk.files.len().div_ceil(workers.max(1)).max(1);
+    thread::scope(|s| {
+        let parts: Vec<_> = walk
+            .files
+            .chunks(chunk)
+            .map(|files| s.spawn(move || files.iter().map(count).sum::<usize>()))
+            .collect();
+        parts.into_iter().map(|p| joined(p.join())).sum()
+    })
+}
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -816,7 +837,15 @@ pub(crate) fn write_outputs(
     let (mut res, md) = thread::scope(|s| {
         let md = thread::Builder::new()
             .stack_size(STACK_BYTES)
-            .spawn_scoped(s, || report::generate(&g, &communities, root, &commit))
+            .spawn_scoped(s, || {
+                let corpus = report::Corpus {
+                    files: files.len(),
+                    words: count_words(root, walk, workers),
+                    unclassified: walk.unclassified.clone(),
+                    unclassified_warning: walk.unclassified_warning(),
+                };
+                report::generate(&g, &communities, root, &commit, &corpus)
+            })
             .unwrap_or_else(|e| panic!("start the report thread: {e}"));
         let res = export::to_json(
             &g,
@@ -923,19 +952,8 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
             rep.skipped
         )?;
     }
-    let seen = rep.files.len() as i64 + rep.unclassified;
-    if rep.unclassified >= UNCLASSIFIED_WARN_MIN_FILES && rep.unclassified * 5 >= seen {
-        // Python `round`: half to even.
-        let q = rep.unclassified * 100;
-        let (mut pct, r) = (q / seen, q % seen);
-        if r * 2 > seen || (r * 2 == seen && pct % 2 == 1) {
-            pct += 1;
-        }
-        w!(
-            stderr,
-            "[graphify] warning: {} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.\n",
-            rep.unclassified
-        )?;
+    if let Some(warning) = rep.unclassified_warning() {
+        w!(stderr, "[graphify] warning: {warning}\n")?;
     }
     if !rep.ignored.is_empty() {
         let mut ignored: Vec<&str> = rep.ignored.iter().map(String::as_str).collect();
@@ -954,9 +972,6 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
-
-/// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
-const UNCLASSIFIED_WARN_MIN_FILES: i64 = 20;
 
 /// The error of a walk that found nothing.
 fn no_files(root: &str) -> Error {

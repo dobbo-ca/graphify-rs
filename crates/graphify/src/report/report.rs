@@ -3,13 +3,29 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::analyze::{god_nodes, import_cycles, surprising};
+use crate::analyze::{god_nodes, import_cycles, suggest_questions, surprising};
 use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
 use crate::model::{Confidence, Edge, Graph};
 
 /// Go `minCommunitySize` (report.go:17).
 const MIN_COMMUNITY_SIZE: usize = 3;
+
+/// Upstream `detect.py` `CORPUS_WARN_THRESHOLD`, `CORPUS_UPPER_THRESHOLD`, `FILE_COUNT_UPPER`.
+const CORPUS_WARN_WORDS: usize = 50_000;
+const CORPUS_UPPER_WORDS: usize = 500_000;
+const FILE_COUNT_UPPER: usize = 500;
+
+/// What the walk and the word count found, for `## Corpus Check`.
+#[derive(Debug, Default)]
+pub struct Corpus {
+    pub files: usize,
+    pub words: usize,
+    /// Files no extractor handles, by lowercased extension.
+    pub unclassified: BTreeMap<String, i64>,
+    /// Set when those files are a large share of the files seen.
+    pub unclassified_warning: Option<String>,
+}
 
 /// Go `Generate` (report.go:20): builds the GRAPH_REPORT.md body. A commit is shortened to 8
 /// bytes; `""` omits the freshness section. Go runs the analyses on goroutines; they only read
@@ -19,6 +35,7 @@ pub fn generate(
     c: &BTreeMap<i64, Vec<String>>,
     root: &str,
     built_at_commit: &str,
+    corpus: &Corpus,
 ) -> String {
     let scores = scores(g, c);
     let gods = god_nodes(g, 10, 0);
@@ -41,6 +58,8 @@ pub fn generate(
     let mut b = String::new();
 
     writeln!(b, "# Graph Report - {root}").unwrap();
+    writeln!(b).unwrap();
+    corpus_check(&mut b, corpus);
     writeln!(b).unwrap();
     writeln!(b, "## Summary").unwrap();
     writeln!(
@@ -225,7 +244,100 @@ pub fn generate(
             .unwrap();
         }
     }
+
+    let questions = suggest_questions(g, c, &names, 7);
+    writeln!(b).unwrap();
+    writeln!(b, "## Suggested Questions").unwrap();
+    if let [q] = &questions[..]
+        && q.kind == "no_signal"
+    {
+        writeln!(b, "_{}_", q.why).unwrap();
+        return b;
+    }
+    writeln!(
+        b,
+        "_Questions this graph is uniquely positioned to answer:_"
+    )
+    .unwrap();
+    writeln!(b).unwrap();
+    let (low, high): (Vec<_>, Vec<_>) = questions.iter().partition(|q| q.kind == "ambiguous_edge");
+    for q in high {
+        writeln!(b, "- **{}**\n  _{}_", q.question, q.why).unwrap();
+    }
+    if !low.is_empty() {
+        writeln!(b).unwrap();
+        writeln!(b, "### Low-confidence Hints").unwrap();
+        writeln!(
+            b,
+            "_AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._"
+        )
+        .unwrap();
+        writeln!(b).unwrap();
+        for q in low {
+            writeln!(b, "- **{}**\n  _{}_", q.question, q.why).unwrap();
+        }
+    }
     b
+}
+
+/// Upstream `report.py`'s `## Corpus Check`, with the size warning of `detect.py`.
+fn corpus_check(b: &mut String, c: &Corpus) {
+    let (files, words) = (c.files, commas(c.words));
+    writeln!(b, "## Corpus Check").unwrap();
+    if c.words < CORPUS_WARN_WORDS {
+        writeln!(
+            b,
+            "- Corpus is ~{words} words - fits in a single context window. You may not need a graph."
+        )
+        .unwrap();
+        return;
+    }
+    if c.words >= CORPUS_UPPER_WORDS || files >= FILE_COUNT_UPPER {
+        writeln!(
+            b,
+            "- Large corpus: {files} files · ~{words} words. Semantic extraction will be expensive (many Claude tokens). Consider running on a subfolder."
+        )
+        .unwrap();
+        return;
+    }
+    writeln!(b, "- {files} files · ~{words} words").unwrap();
+    writeln!(
+        b,
+        "- Verdict: corpus is large enough that graph structure adds value."
+    )
+    .unwrap();
+    let unclassified: i64 = c.unclassified.values().sum();
+    if unclassified > 0 {
+        let mut top: Vec<(&String, &i64)> = c.unclassified.iter().collect();
+        top.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let top: Vec<String> = top
+            .iter()
+            .take(3)
+            .map(|(ext, n)| format!("{ext} {n}"))
+            .collect();
+        writeln!(
+            b,
+            "- Unclassified: {unclassified} file(s) not represented in the graph (top: {})",
+            top.join(", ")
+        )
+        .unwrap();
+    }
+    if let Some(w) = &c.unclassified_warning {
+        writeln!(b, "- WARNING: {w}").unwrap();
+    }
+}
+
+/// Python `f"{n:,}"`.
+fn commas(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// `g.Nodes[id].Label`; Go would panic on a missing node (nil `*Node`), as `unwrap` does.
