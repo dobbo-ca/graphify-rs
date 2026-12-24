@@ -26,6 +26,8 @@ pub struct Corpus {
     pub unclassified: BTreeMap<String, i64>,
     /// Set when those files are a large share of the files seen.
     pub unclassified_warning: Option<String>,
+    /// Printed in place of the counts when no file was walked.
+    pub warning: Option<&'static str>,
 }
 
 /// Go `Generate` (report.go:20): builds the GRAPH_REPORT.md body. A commit is shortened to 8
@@ -38,8 +40,21 @@ pub fn generate(
     built_at_commit: &str,
     corpus: &Corpus,
 ) -> String {
+    generate_excluding(g, c, root, built_at_commit, corpus, 0)
+}
+
+/// [`generate`] with the god nodes above the degree percentile `exclude_hubs` left out (0 keeps
+/// all).
+pub fn generate_excluding(
+    g: &Graph,
+    c: &BTreeMap<i64, Vec<String>>,
+    root: &str,
+    built_at_commit: &str,
+    corpus: &Corpus,
+    exclude_hubs: i64,
+) -> String {
     let scores = scores(g, c);
-    let gods = god_nodes(g, 10, 0);
+    let gods = god_nodes(g, 10, exclude_hubs);
     let surprises = surprising(g, c, 5);
     // Real labels per community, read three times below.
     let labels: BTreeMap<i64, Vec<String>> = c
@@ -285,6 +300,10 @@ pub fn generate(
 fn corpus_check(b: &mut String, c: &Corpus) {
     let (files, words) = (c.files, commas(c.words));
     writeln!(b, "## Corpus Check").unwrap();
+    if let Some(warning) = c.warning {
+        writeln!(b, "- {warning}").unwrap();
+        return;
+    }
     if c.words < CORPUS_WARN_WORDS {
         writeln!(
             b,

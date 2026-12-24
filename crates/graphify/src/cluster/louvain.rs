@@ -28,13 +28,18 @@ struct Level {
 /// Go `modularize` (louvain.go:37): Louvain over a deduplicated, self-loop-free undirected
 /// adjacency on nodes `0..n`, as node-index groups. Reproduces gonum v0.15.1
 /// `community.Modularize(g, 1, rand.NewSource(seed))` on an unweighted graph exactly.
-pub(super) fn modularize(adj: &[Vec<i64>]) -> Vec<Vec<i64>> {
-    modularize_with(adj, false)
+pub(super) fn modularize(adj: &[Vec<i64>], resolution: f64) -> Vec<Vec<i64>> {
+    modularize_at(adj, resolution, false)
 }
 
 /// Go `modularize` with the package variable `lookAtAll` as an argument: `true` turns the skip in
 /// `localMove` off.
+#[cfg(test)]
 pub(super) fn modularize_with(adj: &[Vec<i64>], look_at_all: bool) -> Vec<Vec<i64>> {
+    modularize_at(adj, 1.0, look_at_all)
+}
+
+fn modularize_at(adj: &[Vec<i64>], resolution: f64, look_at_all: bool) -> Vec<Vec<i64>> {
     let n = adj.len();
     let mut l = Level {
         off: vec![0; n + 1],
@@ -53,7 +58,7 @@ pub(super) fn modularize_with(adj: &[Vec<i64>], look_at_all: bool) -> Vec<Vec<i6
     }
     let mut r = Rand::new(PcgSource::new(SEED));
     let mut rnd = |n: usize| r.intn(n as i64) as usize;
-    while l.local_move(&mut rnd, look_at_all) {
+    while l.local_move(&mut rnd, resolution, look_at_all) {
         l = l.reduce();
     }
     l.expand()
@@ -110,7 +115,12 @@ impl Level {
 
     /// Go `(*level).localMove` (louvain.go:71): moves nodes between communities until no move
     /// improves modularity, and reports whether any node moved.
-    fn local_move(&mut self, rnd: &mut dyn FnMut(usize) -> usize, look_at_all: bool) -> bool {
+    fn local_move(
+        &mut self,
+        rnd: &mut dyn FnMut(usize) -> usize,
+        resolution: f64,
+        look_at_all: bool,
+    ) -> bool {
         let n = self.self_w.len();
         let mut degree = vec![0.0f64; n]; // weighted, internal weight included
         let mut m2 = 0.0f64;
@@ -185,6 +195,8 @@ impl Level {
                     }
                 }
                 let k = degree[u];
+                // The degree as the expected-weight terms see it (1.0 leaves it as it is).
+                let gk = resolution * k;
                 let mut remove = 0.0f64;
                 let mut k_own = 0.0f64;
                 let mut add = f64::NEG_INFINITY;
@@ -198,9 +210,9 @@ impl Level {
                     cand_k.push(kc);
                     if c == own {
                         k_own = kc;
-                        remove = kc - k * (tot - k) / m2;
+                        remove = kc - gk * (tot - k) / m2;
                     } else {
-                        let dq = kc - k * tot / m2;
+                        let dq = kc - gk * tot / m2;
                         // The lowest index wins a tie, as when gonum scans the candidates in
                         // ascending order.
                         if dq > add || (dq == add && c < dst) {
@@ -217,18 +229,18 @@ impl Level {
                         own_limit[u] = f64::INFINITY;
                         lost_limit[u] = f64::INFINITY;
                     } else {
-                        let slack = ((remove - add) * m2 / k / 2.0).floor();
+                        let slack = ((remove - add) * m2 / gk / 2.0).floor();
                         if slack >= 1.0 {
                             // Half the room real arithmetic leaves to each side, whole so the
                             // sums stay exact; kept only if the test agrees.
                             let mut worst = f64::NEG_INFINITY;
                             for (i, &c) in candidates.iter().enumerate() {
                                 if c != own {
-                                    worst =
-                                        worst.max(cand_k[i] - k * (total[c as usize] - slack) / m2);
+                                    worst = worst
+                                        .max(cand_k[i] - gk * (total[c as usize] - slack) / m2);
                                 }
                             }
-                            if 2.0 * (worst - (k_own - k * (total[own_u] + slack - k) / m2)) / m2
+                            if 2.0 * (worst - (k_own - gk * (total[own_u] + slack - k) / m2)) / m2
                                 <= DELTA_Q_TOL
                             {
                                 own_limit[u] = total[own_u] + slack;

@@ -3,7 +3,7 @@
 #[allow(clippy::module_inception)]
 mod report;
 
-pub use report::{Corpus, generate};
+pub use report::{Corpus, generate, generate_excluding};
 
 #[cfg(test)]
 mod tests;
