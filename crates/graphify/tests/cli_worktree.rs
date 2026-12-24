@@ -56,6 +56,7 @@ fn update_and_export_build_the_worktree_graph() {
         ("", &["update", "sub"]),
         ("", &["export", "dot"]),
         ("", &["god-nodes"]),
+        ("", &["tree"]),
         ("sub", &["affected", "a.go"]),
     ] {
         let base = TempDir::new();
@@ -88,6 +89,7 @@ fn bad_arguments_build_nothing() {
         &["affected", "--depth=x", "a.go"],
         &["affected", "--depth"],
         &["affected", "--bogus"],
+        &["tree", "--max-children", "-1"],
         &["explain", "--graph"],
         &["explain", "--bogus"],
         &["path", "a", "--bogus"],

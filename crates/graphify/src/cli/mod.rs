@@ -162,7 +162,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             );
         }
         b"export" => main::cmd_export(rest, stdout, stderr),
-        b"tree" => main::cmd_tree(rest, stdout),
+        b"tree" => main::cmd_tree(rest, stdout, stderr),
         b"affected" => main::cmd_affected(rest, stdout, stderr),
         b"diff" => main::cmd_diff(rest, stdout, stderr),
         b"merge-driver" => main::cmd_merge_driver(rest, stdout, stderr),

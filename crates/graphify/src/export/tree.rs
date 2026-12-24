@@ -12,6 +12,9 @@ use super::export::{Error, mkdir_all, path_err, write_file};
 /// Upstream `_HTML_TEMPLATE` with `svg_width` 6000, `svg_height` 8000 filled in.
 const TEMPLATE: &str = include_str!("tree.html");
 
+/// The most components of a `source_file`.
+const MAX_DEPTH: usize = 1000;
+
 type Fields = BTreeMap<String, Value>;
 
 /// A tree node in an arena; `dir` marks the nodes `--max-children` truncates in [`finalise`].
@@ -112,24 +115,33 @@ fn common_root(paths: &[&str]) -> String {
     }
 }
 
-/// The directory node of `p`, made with its parents; a path that is its own parent is the root.
+/// The directory node of `p`, made with its parents. `p` starts with `strip`, or is above it (a
+/// source file that is the root itself). Directories are keyed by (parent, name), so a deep path
+/// costs its length, not its square.
 fn ensure_dir<'a>(
     t: &mut Vec<Node>,
-    dirs: &mut HashMap<Vec<&'a str>, usize>,
+    dirs: &mut HashMap<(usize, &'a str), usize>,
     root: usize,
+    strip: &[&str],
     p: &[&'a str],
 ) -> usize {
-    if let Some(&d) = dirs.get(p) {
-        return d;
+    // The chain above the root has a key of its own, apart from the directories under it.
+    let (rest, mut key) = if p.starts_with(strip) {
+        (&p[strip.len()..], root)
+    } else {
+        (p, usize::MAX)
+    };
+    let mut up = root;
+    // An anchor is not a directory.
+    for &c in rest.iter().filter(|c| !c.starts_with('/')) {
+        up = *dirs.entry((key, c)).or_insert_with(|| {
+            let d = add(t, c.to_string(), 0, true);
+            t[up].children.push(d);
+            d
+        });
+        key = up;
     }
-    if parent(p) == p {
-        return root;
-    }
-    let up = ensure_dir(t, dirs, root, parent(p));
-    let d = add(t, p[p.len() - 1].to_string(), 0, true);
-    t[up].children.push(d);
-    dirs.insert(p.to_vec(), d);
-    d
+    up
 }
 
 /// One directory tree of `nodes` (`(source_file, node)`): its root, how many files sit under
@@ -152,14 +164,14 @@ fn attach_files<'a: 'r, 'r>(
         .or(Some(root).filter(|s| !s.is_empty()))
         .unwrap_or("/");
     let root_node = add(t, name.to_string(), 0, true);
-    let mut dirs = HashMap::from([(root_parts.clone(), root_node)]);
+    let mut dirs = HashMap::new();
     let mut matched = 0;
     for (&src, syms) in &by_file {
         let p = parts(src);
         let under = p.starts_with(&root_parts) && src.starts_with('/') == root.starts_with('/');
         matched += usize::from(under);
         let dir = if under { parent(&p) } else { &root_parts };
-        let dir = ensure_dir(t, &mut dirs, root_node, dir);
+        let dir = ensure_dir(t, &mut dirs, root_node, &root_parts, dir);
 
         let mut names: Vec<String> = syms
             .iter()
@@ -231,6 +243,12 @@ fn build_tree(
             _ => None,
         })
         .collect();
+    // The tree is sorted and written by recursion; upstream's `RecursionError` comes at about here.
+    if file_nodes.iter().any(|n| parts(n.0).len() > MAX_DEPTH) {
+        return Err(Error::Other(format!(
+            "a source_file has more than {MAX_DEPTH} path components"
+        )));
+    }
     let mut t = Vec::new();
     if file_nodes.is_empty() {
         let root = add(&mut t, "(empty graph)".to_string(), 0, false);

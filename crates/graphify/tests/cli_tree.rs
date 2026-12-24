@@ -43,3 +43,39 @@ fn test_tree_builds_hierarchy_and_escapes_graph_strings() {
         run.stderr
     );
 }
+
+#[test]
+fn test_tree_splits_a_merged_graph_and_refuses_bad_input() {
+    let dir = TempDir::new();
+    dir.write(
+        "graphify-out/graph.json",
+        r#"{"nodes":[
+          {"id":"a","label":"A","repo":"one","source_file":"src/a.py"},
+          {"id":"b","label":"B","repo":"two","source_file":"src/a.py"},
+          {"id":"c","label":"C","source_file":"c.py"}]}"#,
+    );
+    // A link at the output path is replaced, not written through.
+    dir.write("victim", "kept");
+    std::os::unix::fs::symlink("../victim", dir.join("graphify-out/GRAPH_TREE.html")).unwrap();
+    ok_in(dir.path(), &["tree"], &[]);
+    assert_eq!(read(&dir.join("victim")), "kept");
+    let html = read(&dir.join("graphify-out/GRAPH_TREE.html"));
+    for repo in ["(merged graph)", "one", "two", "(no repo)"] {
+        let name = format!(r#"{{"name":"{repo}","total_count":"#);
+        assert!(html.contains(&name), "{repo}: {html}");
+    }
+
+    let args = ["tree", "--max-children", "-1", "--output", "n.html"];
+    let run = run_in(dir.path(), &args, &[]);
+    assert_eq!(run.code, Some(1));
+    assert!(!dir.join("n.html").exists());
+
+    let deep = format!(
+        r#"{{"nodes":[{{"id":"d","source_file":"{}d.py"}}]}}"#,
+        "a/".repeat(20_000)
+    );
+    dir.write("deep.json", &deep);
+    let run = run_in(dir.path(), &["tree", "--graph", "deep.json"], &[]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("path components"), "{}", run.stderr);
+}

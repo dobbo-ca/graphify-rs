@@ -2710,7 +2710,7 @@ fn callflow_flag<'a>(
 }
 
 /// Upstream `tree` (0.9.126 `cli.py`): a D3 collapsible-tree HTML of graph.json.
-pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
+pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let (mut graph, mut out, mut root, mut label) = (None, None, None, None);
     let mut max = 200;
@@ -2748,6 +2748,7 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> 
     let max = usize::try_from(max)
         .map_err(|_| Error::Msg("--max-children must be nonnegative".to_string()))?;
     let graph = graph.unwrap_or_else(default_graph_path);
+    ensure_graph(&graph, &[], stderr)?;
     if !Path::new(&graph).is_file() {
         return Err(no_graph(&graph));
     }
