@@ -295,6 +295,9 @@ fn show_does_not_warn_when_the_name_is_below_the_start_line() {
     let c = "static int\nfoo(int a)\n{\n    return a;\n}\n";
     let d = repo("f.c", c, &[("f", "foo()", 1)], &[]);
     assert_eq!(show(&d, "foo").stderr, "");
+    let cpp = "static const Foo&\nbar(int a)\n{\n    return g[a];\n}\n";
+    let d = repo("f.cpp", cpp, &[("b", "bar()", 1)], &[]);
+    assert_eq!(show(&d, "bar").stderr, "");
     let java = "class A {\n    @Override\n    public void run() {\n    }\n}\n";
     let d = repo("A.java", java, &[("r", ".run()", 2)], &[]);
     assert_eq!(show(&d, "run").stderr, "");

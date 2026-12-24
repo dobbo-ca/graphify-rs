@@ -1076,14 +1076,19 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
                     broken = broken.max(last);
                 } else if n.is_named() {
                     any = any.max(last);
-                    // C and C++ hold the name under `declarator`
+                    // C and C++ hold the name under `declarator`; a C++ `&` or `&&` declarator
+                    // holds its child under no field.
                     let mut own = None;
-                    while let Some(c) = own
-                        .as_ref()
-                        .unwrap_or(&n)
-                        .child_by_field_name("name")
-                        .or_else(|| own.as_ref().unwrap_or(&n).child_by_field_name("declarator"))
-                    {
+                    while let Some(c) = {
+                        let at = own.as_ref().unwrap_or(&n);
+                        at.child_by_field_name("name")
+                            .or_else(|| at.child_by_field_name("declarator"))
+                            .or_else(|| {
+                                (at.kind() == "reference_declarator")
+                                    .then(|| at.named_child(0))
+                                    .flatten()
+                            })
+                    } {
                         own = Some(c);
                     }
                     if own.is_some_and(|c| c.utf8_text(src.as_bytes()) == name.as_bytes()) {
