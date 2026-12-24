@@ -103,6 +103,10 @@ pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
 /// classes the class inherits from (#491).
 pub(crate) const TS_BASE_RECV: &str = "\x00tb:";
 
+/// Prefix of a call receiver a function binds by `require('./m')` (#569): `\0rq:` + the
+/// specifier + `\0` + the receiver text.
+pub(crate) const JS_REQUIRE_RECV: &str = "\x00rq:";
+
 /// Go `jsNewRecv`: marks the call of a `new X()`, which binds only with import evidence.
 pub(crate) const JS_NEW_RECV: &str = "\x00new";
 
@@ -2726,6 +2730,16 @@ impl Js {
                         // resolve from binding it through the import (the qualifier is the
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
+                    }
+                    // #569: `const k = require('./g'); k.go()` in a function binds through
+                    // the module, as a module-level `require` does.
+                    if let Some(o) = f
+                        .child_by_field_name("object")
+                        .filter(|o| o.kind() == "identifier")
+                        && let Some(spec) = self.js_news.require_of(c, &node_text(o, src))
+                    {
+                        // `recv` keeps its `#`, so a default import of the name stays hidden.
+                        recv = format!("{JS_REQUIRE_RECV}{spec}\0{recv}");
                     }
                     // `this.field.m()` (also `this.field!.m()`): the resolver binds to the
                     // declared type's `m`.
