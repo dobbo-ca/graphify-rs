@@ -71,7 +71,6 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         source_location: "L1".to_string(),
         computed_name: computed_meta(&fm),
         attributes: kind("page"),
-        ..Node::default()
     });
 
     // body is an exact suffix of s, so the count of newlines dropped with the frontmatter is the
