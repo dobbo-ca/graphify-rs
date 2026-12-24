@@ -1423,6 +1423,19 @@ fn resolve_all(
         &open_super,
     );
 
+    // #466: the Julia methods that extend `Base` (`Base.length(x::Mine) = 1`).
+    let jl_base: HashSet<&str> = results
+        .iter()
+        .filter(|r| r.file.ends_with(".jl"))
+        .flat_map(|r| r.nodes.iter().map(move |n| (r, n)))
+        // `Base.length(..)`, or `length(..)` after `import Base: length`.
+        .filter(|(r, n)| {
+            let name = n.label.strip_suffix("()");
+            n.label.starts_with("Base.") || name.is_some_and(|l| r.jl_base.iter().any(|x| x == l))
+        })
+        .map(|(_, n)| n.id.as_str())
+        .collect();
+
     // A Python file imports each top-level definition its from-imports name.
     let mut py_syms: Vec<Edge> = Vec::new();
     {
@@ -1644,6 +1657,7 @@ fn resolve_all(
         go_dots: &go_dots,
         external: &external,
         cs: &cs,
+        jl_base: &jl_base,
         cpp: &cpp,
         js_alias: &js_alias,
         ws_names: &ws_names,
@@ -3126,6 +3140,7 @@ struct Binder<'a, 'j> {
     go_dots: &'a HashMap<&'a str, BTreeSet<String>>,
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
+    jl_base: &'a HashSet<&'a str>,
     cpp: &'a CppTypes,
     js_alias: &'a HashMap<Key2, String>,
     ws_names: &'a WsNames,
@@ -4644,6 +4659,12 @@ impl<'a> Binder<'a, '_> {
                             .any(|g| g.len() > 1 && g.iter().any(|o| o.0 == tgt)));
                 if tgt.is_empty()
                     || (tgt == c.caller_id && !recursion)
+                    // A bare `length(xs)` is Base's own generic, not the one method that some
+                    // file adds to it for its type: no edge to it from another file, nor from
+                    // that method itself.
+                    || (self.jl_base.contains(tgt.as_str())
+                        && r.file.ends_with(".jl")
+                        && (tgt == c.caller_id || text(id_file, &tgt) != r.file))
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
