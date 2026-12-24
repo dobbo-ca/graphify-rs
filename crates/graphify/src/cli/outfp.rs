@@ -201,7 +201,9 @@ fn marker_current(root: &str) -> bool {
 
 /// #432: the whole update when only `HEAD` moved (a commit hook with no source change): the
 /// outputs differ from a full update's only in the commit they name, so that text is replaced
-/// and the fingerprint recorded again. `false`, also on any failure, takes the full path.
+/// and the fingerprint recorded again. `false`, also on any failure, takes the full path. The
+/// caller holds the lock on the output directory: a second lock here, on another handle, would
+/// wait for that one for ever.
 pub(crate) fn move_commit(
     root: &str,
     rep: &WalkReport,
@@ -216,11 +218,6 @@ pub(crate) fn move_commit(
         return false;
     }
     let dir = out_dir_for(root);
-    // the one-writer lock of `write_outputs`
-    let lock = fs::File::open(&dir);
-    if let Ok(d) = &lock {
-        let _ = d.lock();
-    }
     if !marker_current(root) || out_fp(root, rep, old, flags) != out.fp {
         return false;
     }
