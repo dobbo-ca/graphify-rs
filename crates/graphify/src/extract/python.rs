@@ -1035,6 +1035,10 @@ impl<'t> Py<'t> {
             let n = self.b.res.calls.len();
             let mut modname;
             if !c.member {
+                // D-364: before the defs, as a nearer parameter hides an enclosing def.
+                if py_shadowed(&shadows, &c.callee, c.at as usize) {
+                    continue;
+                }
                 // A def of an enclosing function hides every other of its name.
                 for s in py_chain(&parent, &c.caller) {
                     if let Some(id) = nested.get(&(s.to_string(), c.callee.clone())) {
@@ -1047,9 +1051,6 @@ impl<'t> Py<'t> {
                         );
                         continue 'sites;
                     }
-                }
-                if py_shadowed(&shadows, &c.callee, c.at as usize) {
-                    continue;
                 }
                 let (val, in_fn) = imported(&c.caller, &c.callee, c.at);
                 // A builtin names nothing of another file unless an import or a def of this

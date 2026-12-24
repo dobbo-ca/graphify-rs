@@ -49,6 +49,7 @@ fn test_call_of_a_shadowed_name_has_no_edge() {
         "def assigned():\n    handler = make()\n    handler()\n",
         "def loop(xs):\n    for handler in xs:\n        handler()\n",
         "def comp(xs):\n    [handler() for handler in xs]\n",
+        "def outer():\n    def handler():\n        pass\n    def inner(handler):\n        handler()\n",
         "def walrus(x):\n    if handler := x.get:\n        handler()\n",
     ] {
         assert_eq!(callers(body), Vec::<String>::new(), "{body}");
