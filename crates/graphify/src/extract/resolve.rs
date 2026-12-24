@@ -6606,27 +6606,29 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
         return probe(&path::join(&[&dir, &"../".repeat(dots - 1)]));
     }
     let mut found = probe(".");
-    let beside = dir.clone();
-    let stdlib = PY_STDLIB.contains(&rel.split('/').next().unwrap_or(""));
+    // The importer alone holds the name.
+    let mut own = false;
     // Go loops until "."; an absolute path would loop forever at "/" there.
     while dir != "." && dir != "/" {
         // A package's siblings are not importable by bare name.
         if !corpus.contains(&path::join(&[&dir, "__init__.py"])) {
             let hit = probe(&dir);
             if !hit.is_empty() {
-                // D-362: a script puts its own directory first on `sys.path`.
-                if dir == beside && hit != from && !stdlib {
-                    return hit;
-                }
-                if found.is_empty() {
+                // D-362: a module is no second holder of its own name. A package's
+                // `__init__.py` is: the name it imports can be its own.
+                if hit == from && !from.ends_with("__init__.py") {
+                    own = true;
+                } else if found.is_empty() {
                     found = hit;
-                } else if hit != from {
-                    // The importer is no second holder of the name.
+                } else {
                     return String::new();
                 }
             }
         }
         dir = path::dir(&dir);
+    }
+    if found.is_empty() && own {
+        return from.to_string();
     }
     if found.is_empty() {
         return resolve_py_src_namespace(&rel, corpus);

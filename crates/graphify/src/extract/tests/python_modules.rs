@@ -48,12 +48,7 @@ fn test_init_re_exports_the_modules_it_imports_from() {
 #[test]
 fn test_re_export_chain_of_any_length_and_a_cycle() {
     let mut srcs: Vec<(String, String)> = (0..12)
-        .map(|i| {
-            (
-                format!("m{i}.py"),
-                format!("from m{} import go\n", i + 1),
-            )
-        })
+        .map(|i| (format!("m{i}.py"), format!("from m{} import go\n", i + 1)))
         .collect();
     srcs.push(("m12.py".into(), "def go():\n    pass\n".into()));
     srcs.push(("far/other.py".into(), "def go():\n    pass\n".into()));
