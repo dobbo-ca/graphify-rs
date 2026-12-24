@@ -408,3 +408,31 @@ fn a_directory_named_at_does_not_share_the_top_cache() {
         }
     }
 }
+
+#[test]
+fn a_subdirectory_named_like_a_cache_file_does_not_collide_with_its_parent() {
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write("a/a.go", "package a\n\nfunc A() int { return 1 }\n");
+    d.write(
+        "a/graph.json/g.go",
+        "package g\n\nfunc G() int { return 2 }\n",
+    );
+    d.write("a/version/v.go", "package v\n\nfunc V() int { return 3 }\n");
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    let out = TempDir::new();
+    let out_dir = out.join("o");
+    let env = [("GRAPHIFY_OUT", out_dir.to_str().unwrap())];
+    for (cwd, name) in [
+        ("a", "A"),
+        ("a/graph.json", "G"),
+        ("a/version", "V"),
+        ("a", "A"),
+    ] {
+        let r = run_in(&d.join(cwd), &["def", name, "--ref", "HEAD"], &env);
+        assert_eq!(r.code, Some(0), "{cwd}: {}", r.stderr);
+    }
+}
