@@ -3736,32 +3736,18 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                 }
-                // D-365: a function imports the receiver from a module outside the corpus, so
-                // a class of that name elsewhere is not it.
+                // D-365: an import from outside the corpus of a name the module imports from
+                // elsewhere (a function's own import) is not that one.
                 if tgt.is_empty()
-                    && !cm.is_empty()
                     && !c.recv.is_empty()
-                    && let Some((spec, name)) = cm.strip_suffix(':').unwrap_or(cm).split_once(':')
+                    && let Some((spec, _)) = cm.strip_suffix(':').unwrap_or(cm).split_once(':')
                     && !spec.starts_with('.')
-                    && self.py.body_import(r, &c.recv).is_some()
+                    && r.import_aliases
+                        .iter()
+                        .any(|a| !a.in_func && a.local == c.recv && a.spec != spec)
                     && resolve_py_module(&r.file, spec, corpus).is_empty()
                 {
-                    let cls = unique(ids(self.global, name), |id| {
-                        text(owner, id).is_empty() && py_file_is_module(text(id_file, id), spec)
-                    });
-                    tgt = self_target(
-                        &cls,
-                        &c.callee,
-                        false,
-                        self.methods,
-                        self.supers,
-                        self.open_super,
-                        [self.nested, self.stubs],
-                    );
-                    if ind || tgt.is_empty() {
-                        continue;
-                    }
-                    conf = Confidence::EXTRACTED;
+                    continue;
                 }
                 // D-240: a receiver that a workspace import names, or types, is that declaration,
                 // when the declaration has the member; else it binds as it did.

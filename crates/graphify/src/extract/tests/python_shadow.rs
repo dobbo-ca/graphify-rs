@@ -49,6 +49,7 @@ fn test_call_of_a_shadowed_name_has_no_edge() {
         "def assigned():\n    handler = make()\n    handler()\n",
         "def loop(xs):\n    for handler in xs:\n        handler()\n",
         "def comp(xs):\n    [handler() for handler in xs]\n",
+        "def walrus(x):\n    if handler := x.get:\n        handler()\n",
     ] {
         assert_eq!(callers(body), Vec::<String>::new(), "{body}");
     }
@@ -77,6 +78,14 @@ fn test_call_that_reads_the_import_keeps_its_edge() {
         (
             "def comp(xs):\n    [x for handler in xs]\n    handler()\n",
             "comp()",
+        ),
+        (
+            "def it():\n    [handler for handler in handler()]\n",
+            "it()",
+        ),
+        (
+            "def same(mod):\n    handler = mod.handler\n    handler()\n",
+            "same()",
         ),
     ] {
         assert!(callers(body).contains(&want.to_string()), "{body}");

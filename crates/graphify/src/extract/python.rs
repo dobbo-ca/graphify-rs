@@ -822,7 +822,7 @@ impl<'t> Py<'t> {
         let mut parent: HashMap<String, String> = HashMap::new();
         // Types and bound names cover the whole function, so a receiver is resolved only after
         // the walk.
-        struct Site<'n> {
+        struct Site {
             caller: String,
             callee: String,
             recv: String,
@@ -832,8 +832,6 @@ impl<'t> Py<'t> {
             at: u32,
             /// D-137: an attribute read, not a call.
             prop: bool,
-            /// D-364: the node of a bare call.
-            call: Option<Node<'n>>,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
@@ -959,7 +957,6 @@ impl<'t> Py<'t> {
                         local: inn.local,
                         at: c.start_byte(),
                         prop: true,
-                        call: None,
                     });
                 }
                 return true;
@@ -989,7 +986,6 @@ impl<'t> Py<'t> {
                     local: false,
                     at: c.start_byte(),
                     prop: false,
-                    call: Some(c),
                 }),
                 "attribute" => {
                     if let Some(a) = f.child_by_field_name("attribute") {
@@ -1002,7 +998,6 @@ impl<'t> Py<'t> {
                             local: inn.local,
                             at: c.start_byte(),
                             prop: false,
-                            call: None,
                         });
                     }
                 }
@@ -1034,7 +1029,7 @@ impl<'t> Py<'t> {
             (val, false)
         };
         let mut reads: HashSet<(String, String, String)> = HashSet::new();
-        let mut shadows = PyShadows::new();
+        let shadows = py_shadows(func, src);
         'sites: for c in &sites {
             let n = self.b.res.calls.len();
             let mut modname;
@@ -1052,14 +1047,7 @@ impl<'t> Py<'t> {
                         continue 'sites;
                     }
                 }
-                // D-364: a parameter, or a local over a module import, names no definition.
-                let aliased = || {
-                    let a = &self.b.res.import_aliases;
-                    a.iter().any(|a| !a.in_func && a.local == c.callee)
-                };
-                if c.call
-                    .is_some_and(|n| py_shadowed(n, &c.callee, aliased, src, &mut shadows))
-                {
+                if py_shadowed(&shadows, &c.callee, c.at as usize) {
                     continue;
                 }
                 let (val, in_fn) = imported(&c.caller, &c.callee, c.at);
@@ -1920,97 +1908,124 @@ fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) 
     }
 }
 
-/// The names a def or lambda binds: by a def, class, import or `global`; by a parameter; and as
-/// a plain local.
-#[derive(Default)]
-struct PyShadow {
-    rebound: HashSet<String>,
-    params: HashSet<String>,
-    locals: HashSet<String>,
-}
+/// D-364: for one name, the byte ranges where a binding of it starts to decide what a bare call
+/// reads: `true`, a parameter or local that hides every definition; `false`, a def, import or
+/// `global` that the ordinary lookup reads.
+type PyShadows = HashMap<String, Vec<(usize, usize, bool)>>;
 
-/// By the start byte of the def or lambda.
-type PyShadows = HashMap<u32, PyShadow>;
-
-fn py_shadow(scope: Node<'_>, src: &[u8]) -> PyShadow {
-    let mut s = PyShadow::default();
-    if let Some(p) = scope.child_by_field_name("parameters") {
-        py_bind(p, src, true, &mut s.params);
-    }
-    super::builder::walk(scope.child_by_field_name("body"), |c| {
+/// D-364 (#389, upstream #5418 for parameters): the ranges of every def, lambda and
+/// comprehension of `func`, in one walk. A parameter hides a name; so does a local or
+/// comprehension variable, unless an assignment takes it from that very name
+/// (`core = nx.core`). Defaults and decorators are outside the range of their def.
+fn py_shadows(func: Node<'_>, src: &[u8]) -> PyShadows {
+    let mut out = PyShadows::new();
+    super::builder::walk(Some(func), |c| {
         match c.kind() {
-            "function_definition" | "class_definition" => {
-                py_plain_targets(c.child_by_field_name("name"), src, &mut s.rebound);
-                return false;
-            }
-            "lambda" => return false,
-            "global_statement" => py_plain_targets(Some(c), src, &mut s.rebound),
-            "import_statement" | "import_from_statement" => {
-                py_bind(c, src, true, &mut s.rebound);
-            }
-            "assignment" | "augmented_assignment" | "for_statement" => {
-                py_plain_targets(c.child_by_field_name("left"), src, &mut s.locals);
-            }
-            "named_expression" => {
-                py_plain_targets(c.child_by_field_name("name"), src, &mut s.locals);
-            }
-            "as_pattern" => py_plain_targets(c.child_by_field_name("alias"), src, &mut s.locals),
-            _ => {}
-        }
-        true
-    });
-    s
-}
-
-/// D-364 (#389, upstream #5418 for parameters): whether the bare call `call` of `name` reads a
-/// parameter of a def or lambda around it, or a local or comprehension variable where a module
-/// import has that name (`aliased`). A def, import or `global` in a nearer scope ends the search,
-/// and a default or decorator is read outside its def.
-fn py_shadowed<'t>(
-    call: Node<'t>,
-    name: &str,
-    aliased: impl Fn() -> bool,
-    src: &[u8],
-    scopes: &mut PyShadows,
-) -> bool {
-    let mut node = call;
-    while let Some(parent) = node.parent() {
-        match parent.kind() {
-            "function_definition" | "lambda"
-                if parent.child_by_field_name("body") == Some(node) =>
-            {
-                let s = scopes
-                    .entry(parent.start_byte())
-                    .or_insert_with(|| py_shadow(parent, src));
-                if s.rebound.contains(name) {
-                    return false;
-                }
-                if s.params.contains(name) || s.locals.contains(name) && aliased() {
-                    return true;
-                }
-            }
+            "function_definition" | "lambda" => py_scope_shadows(c, src, &mut out),
             "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
             | "generator_expression" => {
                 let mut targets = HashSet::new();
-                for i in 0..parent.named_child_count() {
-                    let Some(c) = parent.named_child(i) else {
-                        continue;
-                    };
-                    if c.kind() == "for_in_clause" {
-                        py_plain_targets(c.child_by_field_name("left"), src, &mut targets);
+                let mut first = None;
+                for i in 0..c.named_child_count() {
+                    let Some(f) = c.named_child(i) else { continue };
+                    if f.kind() == "for_in_clause" {
+                        py_plain_targets(f.child_by_field_name("left"), src, &mut targets);
+                        first = first.or_else(|| f.child_by_field_name("right"));
                     }
                 }
-                if targets.contains(name) && aliased() {
-                    return true;
+                // The first iterable is read outside the comprehension.
+                let (lo, hi) = (c.start_byte() as usize, c.end_byte() as usize);
+                let skip = first.map_or((hi, hi), |f| {
+                    (f.start_byte() as usize, f.end_byte() as usize)
+                });
+                for n in targets {
+                    let r = out.entry(n).or_default();
+                    r.push((lo, skip.0, true));
+                    r.push((skip.1, hi, true));
                 }
             }
             _ => {}
         }
-        node = parent;
+        true
+    });
+    out
+}
+
+/// The ranges of the def or lambda `scope`, over its body.
+fn py_scope_shadows(scope: Node<'_>, src: &[u8], out: &mut PyShadows) {
+    let Some(body) = scope.child_by_field_name("body") else {
+        return;
+    };
+    let (mut rebound, mut hidden, mut same) = (HashSet::new(), HashSet::new(), HashSet::new());
+    if let Some(p) = scope.child_by_field_name("parameters") {
+        py_bind(p, src, true, &mut hidden);
     }
-    false
+    let params = hidden.clone();
+    super::builder::walk(Some(body), |c| {
+        let target = match c.kind() {
+            "function_definition" | "class_definition" => {
+                py_plain_targets(c.child_by_field_name("name"), src, &mut rebound);
+                return false;
+            }
+            "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return false,
+            "global_statement" => {
+                py_plain_targets(Some(c), src, &mut rebound);
+                None
+            }
+            "import_statement" | "import_from_statement" => {
+                py_bind(c, src, true, &mut rebound);
+                None
+            }
+            "assignment" | "augmented_assignment" | "for_statement" => {
+                c.child_by_field_name("left")
+            }
+            "named_expression" => c.child_by_field_name("name"),
+            "as_pattern" => c.child_by_field_name("alias"),
+            _ => None,
+        };
+        let mut names = HashSet::new();
+        py_plain_targets(target, src, &mut names);
+        if let Some(value) = c
+            .child_by_field_name("right")
+            .or_else(|| c.child_by_field_name("value"))
+            && !names.is_empty()
+        {
+            super::builder::walk(Some(value), |v| {
+                if v.kind() == "identifier" && names.contains(node_text(v, src).as_ref()) {
+                    same.insert(node_text(v, src).into_owned());
+                }
+                true
+            });
+        }
+        hidden.extend(names);
+        true
+    });
+    let range = (body.start_byte() as usize, body.end_byte() as usize);
+    for n in &hidden {
+        if !rebound.contains(n) && (params.contains(n) || !same.contains(n)) {
+            out.entry(n.clone())
+                .or_default()
+                .push((range.0, range.1, true));
+        }
+    }
+    for n in rebound {
+        out.entry(n).or_default().push((range.0, range.1, false));
+    }
+}
+
+/// Whether the innermost binding around the byte `at` hides `name`.
+fn py_shadowed(shadows: &PyShadows, name: &str, at: usize) -> bool {
+    let around = shadows.get(name).into_iter().flatten();
+    around
+        .filter(|(lo, hi, _)| *lo <= at && at < *hi)
+        .min_by_key(|(lo, hi, _)| hi - lo)
+        .is_some_and(|r| r.2)
 }
 
 /// D-236: the names the body of `func` binds anew in its own scope. Imports are not among them.
