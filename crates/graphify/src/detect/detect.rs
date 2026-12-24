@@ -12,7 +12,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use gostd::filepath::{DirEntry, Walk, base_bytes, clean_bytes, eval_symlinks, join_bytes};
 use gostd::regexp::Regexp;
 
-use super::gitignore::new_ignorer;
+use super::gitignore::{linked_worktree_main_root, new_ignorer};
 use crate::goerr::path_error;
 
 /// The bytes of a path (Go holds a path as a byte string).
@@ -258,8 +258,6 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
     ".git",
-    ".hg",
-    ".svn",
     "dist",
     "build",
     "target",
@@ -314,9 +312,10 @@ fn in_memory_dir(slash_rel: &str) -> bool {
             .is_some_and(|r| r.starts_with('/'))
 }
 
-/// Go `isNestedWorktree`: whether `dir` is a dot-dir's `worktrees/` folder (`.claude/worktrees`)
-/// or holds a `.git` file (linked worktree or submodule).
-fn is_nested_worktree(dir: &Path, slash_rel: &str, env: &Env) -> bool {
+/// Upstream's worktree prunes (D-331): a dot-dir's `worktrees/` folder (`.claude/worktrees`), or
+/// a linked worktree whose main checkout is inside the scan root, so it is a second copy. A
+/// submodule, or a worktree of a repo elsewhere, is walked.
+fn is_nested_worktree(dir: &Path, slash_rel: &str, real_root: &Path, env: &Env) -> bool {
     let parent = gostd::path::base(&gostd::path::dir(slash_rel));
     if base_bytes(bytes(dir)) == b"worktrees"
         && parent != "."
@@ -325,7 +324,95 @@ fn is_nested_worktree(dir: &Path, slash_rel: &str, env: &Env) -> bool {
     {
         return true;
     }
-    fs::symlink_metadata(join(&[bytes(&env.io(dir)), b".git"])).is_ok_and(|fi| !fi.is_dir())
+    linked_worktree_main_root(&env.io(dir))
+        .is_some_and(|main| resolve_root(&main, env).starts_with(real_root))
+}
+
+/// Upstream `_NESTED_SKILL_HOLDERS`: holders of a `skills/` dir that are not hidden dirs
+/// themselves.
+const NESTED_SKILL_HOLDERS: &[(&[u8], &[u8])] = &[(b".pi", b"agent"), (b".config", b"kilo")];
+
+/// D-332: whether `parent/graphify` is the skill folder `graphify install --project` writes:
+/// `<hidden dir>/skills/graphify`, one of `NESTED_SKILL_HOLDERS`, or `.aider/graphify`. A
+/// `skills/graphify` of the project's own stays.
+fn is_installed_skill_dir(parent: &Path, env: &Env) -> bool {
+    let parent = resolve_root(parent, env); // "." has no useful base name
+    let name = base_bytes(bytes(&parent));
+    if name == b".aider" {
+        return true;
+    }
+    if name != b"skills" {
+        return false;
+    }
+    let holder = dir_of(&parent);
+    let h = base_bytes(bytes(&holder));
+    if h.starts_with(b".") && h != b"." && h != b".." {
+        return true;
+    }
+    let above = dir_of(&holder);
+    let a = base_bytes(bytes(&above));
+    NESTED_SKILL_HOLDERS.contains(&(a, h))
+}
+
+/// Upstream `_GRAPHIFY_INSTALLED_FILES`: the single files `graphify install` writes whole into a
+/// project.
+const INSTALLED_FILES: &[&str] = &[
+    "/.agents/rules/graphify.md",
+    "/.agents/workflows/graphify.md",
+    "/.cursor/rules/graphify.mdc",
+    "/.kilo/plugins/graphify.js",
+    "/.kiro/steering/graphify.md",
+    "/.opencode/plugins/graphify.js",
+    "/.windsurf/rules/graphify.md",
+];
+
+/// D-332: whether the file `path` is one of `INSTALLED_FILES`, matched on its last three parts.
+fn is_installed_file(path: &Path, env: &Env) -> bool {
+    let name = base_bytes(bytes(path));
+    if !matches!(name, b"graphify.md" | b"graphify.mdc" | b"graphify.js") {
+        return false;
+    }
+    let full = join(&[bytes(&resolve_root(&dir_of(path), env)), name]);
+    INSTALLED_FILES
+        .iter()
+        .any(|f| bytes(&full).ends_with(f.as_bytes()))
+}
+
+/// D-333: whether `dir` is the out directory `$GRAPHIFY_OUT` names, under the scan root or under
+/// the cwd (where the CLI writes a relative one). Symlinks are resolved. A directory that only
+/// shares the base name is source.
+fn is_configured_out(dir: &Path, real_root: &Path, env: &Env) -> bool {
+    let Some(out) = env.graphify_out.as_ref().filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let out = out.as_bytes();
+    let under_root = if out.first() == Some(&b'/') {
+        path_of(out)
+    } else {
+        join(&[bytes(real_root), out])
+    };
+    let outs = [
+        resolve_root(&under_root, env),
+        resolve_root(&path_of(out), env),
+    ];
+    let name = base_bytes(bytes(dir));
+    if !outs.iter().any(|o| base_bytes(bytes(o)) == name) && base_bytes(out) != name {
+        return false;
+    }
+    outs.contains(&resolve_root(dir, env))
+}
+
+/// D-334: `graphify-out/memory` when it is a symlink to a directory under the scan root (not one
+/// holding `graphify-out`, which would loop): the walk enters it.
+fn linked_memory(root: &Path, real_root: &Path, env: &Env) -> Option<PathBuf> {
+    let memory = join(&[bytes(root), MEMORY_DIR.as_bytes()]);
+    let io = env.io(&memory);
+    if !fs::symlink_metadata(&io).is_ok_and(|m| m.file_type().is_symlink()) || !stat_is_dir(&io) {
+        return None;
+    }
+    let target = resolve_root(&memory, env);
+    let out = join(&[bytes(real_root), GRAPHIFY_OUT.as_bytes()]);
+    (target.starts_with(real_root) && !out.starts_with(&target)).then_some(memory)
 }
 
 /// The error of a walk (Display = Go's text, R6). Go's `CollectFilesReport` never fails and
@@ -394,19 +481,15 @@ impl Env {
     }
 }
 
-/// Go `skipDir`: whether directory `n` under `parent` is pruned (a skip name, `$GRAPHIFY_OUT`'s
-/// base, a skip suffix, or an evidence-gated name: `env`, `coverage`, `out`, `snapshots`).
+/// Go `skipDir`: whether directory `n` under `parent` is pruned (a skip name, a skip suffix,
+/// graphify's installed skill folder, or an evidence-gated name: `env`, `coverage`, `out`,
+/// `snapshots`). `$GRAPHIFY_OUT` needs the scan root: `is_configured_out`.
 pub(super) fn skip_dir(parent: &Path, n: &OsStr, env: &Env) -> bool {
     let nb = n.as_bytes();
     if SKIP_DIRS.iter().any(|s| s.as_bytes() == nb) {
         return true;
     }
-    // Mirrors upstream's GRAPHIFY_OUT_NAME: a renamed out directory inside the scanned tree is
-    // not ingested as source.
-    if let Some(v) = &env.graphify_out
-        && !v.is_empty()
-        && nb == base_bytes(v.as_bytes())
-    {
+    if nb == b"graphify" && is_installed_skill_dir(parent, env) {
         return true;
     }
     let full = || env.io(&join(&[bytes(parent), nb]));
@@ -940,8 +1023,8 @@ pub struct WalkReport {
     /// Paths the ignore rules dropped, relative to the root; a pruned directory counts once and
     /// ends in `/` (D-119). In walk order, not sorted.
     pub ignored: Vec<String>,
-    /// Directories pruned as a skip dir or a nested worktree, relative to the root, ending in `/`
-    /// (D-122). Not in `ignored`, which drives the build summary. Walk order.
+    /// Directories pruned as a skip dir or a nested worktree, relative to the root, ending in
+    /// `/`, and the installed graphify files (D-122, D-332). Not in `ignored`, which drives the build summary. Walk order.
     pub pruned: Vec<String>,
     /// The part of `skipped` that is neither ignored nor sensitive: upstream's `unclassified`
     /// (D-119). Drives the build summary's warning; the `skipped` note stays Go's.
@@ -1011,7 +1094,10 @@ pub(super) fn collect_files_report_in(
             if slash_rel == GRAPHIFY_OUT || in_memory_dir(slash_rel) {
                 return Walk::Continue;
             }
-            if skip_dir(&dir_of(path), &d.name, env) || is_nested_worktree(path, slash_rel, env) {
+            if skip_dir(&dir_of(path), &d.name, env)
+                || is_configured_out(path, &real_root, env)
+                || is_nested_worktree(path, slash_rel, &real_root, env)
+            {
                 rep.pruned.push(format!("{slash_rel}/"));
                 return Walk::SkipDir;
             }
@@ -1026,6 +1112,11 @@ pub(super) fn collect_files_report_in(
         }
         let name = d.name.as_bytes();
         if SKIP_FILES.iter().any(|s| s.as_bytes() == name) {
+            return Walk::Continue;
+        }
+        if is_installed_file(path, env) {
+            // Recorded as pruned, so the shrink guard (D-122) lets its old nodes go.
+            rep.pruned.push(rel);
             return Walk::Continue;
         }
         if slash_rel.starts_with("graphify-out/") && !in_memory_dir(slash_rel) {
@@ -1068,7 +1159,8 @@ pub(super) fn collect_files_report_in(
         rep.files.push(rel);
         Walk::Continue
     };
-    Ok(walk_tree_in(root, workers, env, &f))
+    let linked = linked_memory(root, &real_root, env);
+    Ok(walk_tree_in(root, workers, env, linked.as_deref(), &f))
 }
 
 /// Go `walkNode`: what one directory adds to the walk: its own files and diagnostics, and its
@@ -1166,7 +1258,7 @@ impl Drop for AbortOnPanic<'_> {
 }
 
 /// One walker: takes pending directories until none is left and no walker is busy.
-fn walker(q: &Mutex<Queue>, cv: &Condvar, env: &Env, f: &WalkFn<'_>) {
+fn walker(q: &Mutex<Queue>, cv: &Condvar, env: &Env, linked: Option<&Path>, f: &WalkFn<'_>) {
     let _abort = AbortOnPanic(q, cv);
     let mut g = lock(q);
     loop {
@@ -1183,7 +1275,7 @@ fn walker(q: &Mutex<Queue>, cv: &Condvar, env: &Env, f: &WalkFn<'_>) {
         g.busy += 1;
         let mut node = std::mem::take(&mut g.nodes[t.node]);
         drop(g);
-        let subs = walk_one(&mut node, &t.dir, &t.d, env, f);
+        let subs = walk_one(&mut node, &t.dir, &t.d, env, linked, f);
         g = lock(q);
         g.busy -= 1;
         for (at, dir, d) in subs {
@@ -1198,12 +1290,14 @@ fn walker(q: &Mutex<Queue>, cv: &Condvar, env: &Env, f: &WalkFn<'_>) {
 }
 
 /// Go `walkTree`'s `walk` for one directory: reads `dir` (sorted), calls `f` for each entry and
-/// returns the subdirectories to walk, each with `len(n.rep.files)` when it was met.
+/// returns the subdirectories to walk, each with `len(n.rep.files)` when it was met. The entry
+/// at `linked` is a symlink that stands for its directory.
 fn walk_one(
     n: &mut WalkNode,
     dir: &Path,
     d: &DirEntry,
     env: &Env,
+    linked: Option<&Path>,
     f: &WalkFn<'_>,
 ) -> Vec<(usize, PathBuf, DirEntry)> {
     // On an error ReadDir still returns the entries it could read.
@@ -1217,8 +1311,13 @@ fn walk_one(
         return Vec::new();
     }
     let mut subs = Vec::new();
-    for e in entries {
+    for mut e in entries {
         let p = join(&[bytes(dir), e.name.as_bytes()]);
+        if linked == Some(p.as_path())
+            && let Ok(target) = fs::metadata(env.io(&p))
+        {
+            e.file_type = target.file_type();
+        }
         if !matches!(f(&mut n.rep, &p, Some(&e), None), Walk::Continue) || !e.file_type.is_dir() {
             continue;
         }
@@ -1232,11 +1331,17 @@ fn walk_one(
 /// `WalkDir` order (detect.go:642-679).
 #[cfg(test)]
 pub(super) fn walk_tree(root: &Path, workers: usize, f: &WalkFn<'_>) -> WalkReport {
-    walk_tree_in(root, workers, &Env::default(), f)
+    walk_tree_in(root, workers, &Env::default(), None, f)
 }
 
 /// `walk_tree` with the I/O of a relative root under `env.cwd` (`Env::io`).
-fn walk_tree_in(root: &Path, workers: usize, env: &Env, f: &WalkFn<'_>) -> WalkReport {
+fn walk_tree_in(
+    root: &Path,
+    workers: usize,
+    env: &Env,
+    linked: Option<&Path>,
+    f: &WalkFn<'_>,
+) -> WalkReport {
     let mut top = WalkNode::default();
     let info = match fs::symlink_metadata(env.io(root)) {
         Ok(info) => info,
@@ -1272,9 +1377,9 @@ fn walk_tree_in(root: &Path, workers: usize, env: &Env, f: &WalkFn<'_>) -> WalkR
     let n = workers.clamp(1, WALKERS);
     std::thread::scope(|s| {
         for _ in 1..n {
-            s.spawn(|| walker(&q, &cv, env, f));
+            s.spawn(|| walker(&q, &cv, env, linked, f));
         }
-        walker(&q, &cv, env, f);
+        walker(&q, &cv, env, linked, f);
     });
     let nodes = q.into_inner().unwrap_or_else(PoisonError::into_inner).nodes;
     join_nodes(nodes)
@@ -1348,7 +1453,8 @@ pub fn collect_manifests(root: &Path) -> Result<Vec<String>, Error> {
                 return Walk::Continue;
             }
             if skip_dir(&dir_of(path), &d.name, env)
-                || is_nested_worktree(path, &rel, env)
+                || is_configured_out(path, &real_root, env)
+                || is_nested_worktree(path, &rel, &real_root, env)
                 || ign.ignored(&rel, true)
             {
                 return Walk::SkipDir;
