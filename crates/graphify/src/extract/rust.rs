@@ -846,7 +846,8 @@ fn local_type<'l>(
 
 /// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
 /// through a typed receiver may not reach the type inside.
-const RS_POINTER_METHODS: [&str; 16] = [
+const RS_POINTER_METHODS: [&str; 17] = [
+    "to_string",
     "clone",
     "clone_from",
     "clone_into",
@@ -864,6 +865,19 @@ const RS_POINTER_METHODS: [&str; 16] = [
     "into",
     "to_owned",
 ];
+
+/// Whether the type `t` holds an `Arc`, `Rc` or `Box`.
+fn rs_wrapped(t: Node<'_>, src: &[u8]) -> bool {
+    let mut hit = false;
+    walk(Some(t), |n| {
+        if n.kind() == "generic_type" {
+            let base = field_text(n, "type", src);
+            hit |= matches!(base.rsplit("::").next(), Some("Arc" | "Rc" | "Box"));
+        }
+        !hit
+    });
+    hit
+}
 
 /// Whether `n` sits inside an `impl` or a trait declared within `body`: there `self` is another
 /// type than the one of the method that holds `body`.
@@ -1268,7 +1282,23 @@ impl Ex<'_> {
         let mut imports = HashMap::new();
         let mut bound = HashSet::new();
         let mut twice = Vec::new();
+        let (mut cfg, mut glob, mut chosen) = (false, false, Vec::new());
         for i in 0..n.child_count() {
+            if let Some(c) = n.child(i) {
+                match c.kind() {
+                    "attribute_item" => cfg |= node_text(c, self.src).contains("cfg"),
+                    "line_comment" | "block_comment" => {}
+                    "use_declaration" => {
+                        glob |= node_text(c, self.src).contains('*');
+                        if std::mem::take(&mut cfg) {
+                            let mut names = HashSet::new();
+                            use_names(c.child_by_field_name("argument"), self.src, &mut names);
+                            chosen.extend(names);
+                        }
+                    }
+                    _ => cfg = false,
+                }
+            }
             if let Some(c) = n.child(i)
                 && c.kind() == "use_declaration"
                 && let Some(arg) = c.child_by_field_name("argument")
@@ -1279,10 +1309,7 @@ impl Ex<'_> {
                 twice.extend(names.into_iter().filter_map(|name| bound.replace(name)));
             }
         }
-        // Two imports of a name (two `cfg`s): which type it names is not known.
-        for name in &twice {
-            imports.remove(name);
-        }
+
         // The types this scope declares: a declaration of another scope never counts.
         let mut decls: HashSet<String> = HashSet::new();
         for i in 0..n.child_count() {
@@ -1294,6 +1321,16 @@ impl Ex<'_> {
             {
                 decls.insert(field_text(c, "name", self.src).into_owned());
             }
+        }
+        // Under `cfg`s a name can have two sources: two imports, an import and a declaration,
+        // or a chosen import and a glob. Which type it names is then not known.
+        twice.extend(bound.intersection(&decls).cloned());
+        if glob {
+            twice.extend(chosen);
+        }
+        for name in &twice {
+            imports.remove(name);
+            decls.remove(name);
         }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
@@ -1383,6 +1420,7 @@ impl Ex<'_> {
         let corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
         let known: HashSet<String> = corpus.iter().chain(bounds.keys()).cloned().collect();
         let type_of = |t: Node<'_>| -> String {
+            let written = t;
             let Some(mut ty) = field_type_name(t, &none, &known, src) else {
                 return String::new();
             };
@@ -1398,7 +1436,11 @@ impl Ex<'_> {
                 }
                 ty = hits.swap_remove(0);
             }
-            self.type_key(ty, imports, decls, mod_depth(f))
+            let key = self.type_key(ty, imports, decls, mod_depth(f));
+            if !key.is_empty() && rs_wrapped(written, src) {
+                return format!("\x02{key}");
+            }
+            key
         };
         let mut rest = Vec::new();
         walk(Some(f), |n| {
@@ -1412,10 +1454,14 @@ impl Ex<'_> {
                     ) {
                         (Some(p), Some(t)) => {
                             let mut ty = type_of(t);
-                            let bare = ty.rsplit('\x01').next().unwrap_or("");
-                            // The body may bind the type name itself.
+                            let bare = ty.rsplit(['\x01', '\x02']).next().unwrap_or("");
+                            let written = rust_type_name(Some(t), src);
+                            // The body may bind the type name, or the type parameter, itself.
                             if n.kind() == "let_declaration"
                                 && (use_in_scope(n, bare, src)
+                                    || use_in_scope(n, &written, src)
+                                    || bounds.contains_key(&written)
+                                        && self.type_decls.contains_key(&written)
                                     || !decls.contains(bare) && self.type_decls.contains_key(bare))
                             {
                                 ty.clear();
@@ -1474,7 +1520,13 @@ impl Ex<'_> {
                 .child_by_field_name("type")
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
-            let ty = self.type_key(ty, imports, decls, self.mod_depth as usize);
+            let mut ty = self.type_key(ty, imports, decls, self.mod_depth as usize);
+            if !ty.is_empty()
+                && f.child_by_field_name("type")
+                    .is_some_and(|t| rs_wrapped(t, self.src))
+            {
+                ty.insert(0, '\x02');
+            }
             bind_type(
                 &mut self.field_types,
                 &format!("{scope}\0{name}\0{fname}"),

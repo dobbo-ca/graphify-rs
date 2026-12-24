@@ -4422,3 +4422,75 @@ fn test_rust_uncertain_receiver_types_make_no_edge() {
         );
     }
 }
+
+// D-301: each layout where a `cfg`, a second root or a pointer `impl` hides the real method.
+#[test]
+fn test_rust_typed_receiver_from_an_uncertain_module_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = ("src/db.rs", TYPED_DB_SRC);
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\npub fn f(p: &Pg) { p.own(); }\n",
+    );
+    let cases: [&[(&str, &str)]; 6] = [
+        // The caller is in a binary of its own: `crate::db` is not `src/db.rs`.
+        &[lib, db, ("src/server/app.rs", app.1)],
+        // The module is mounted from another file under one `cfg`.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg(windows)]\n#[path = \"mem.rs\"]\npub mod db;\n#[cfg(unix)]\npub mod db;\npub mod app;\n",
+            ),
+            db,
+            app,
+        ],
+        // The module file re-exports the name under one `cfg`.
+        &[
+            lib,
+            (
+                "src/db.rs",
+                "#[cfg(unix)]\npub use x::Pg;\n#[cfg(windows)]\npub struct Pg;\nimpl Pg { pub fn own(&self) {} }\n",
+            ),
+            app,
+        ],
+        // A chosen import and a glob.
+        &[
+            lib,
+            db,
+            (
+                "src/app.rs",
+                "#[cfg(unix)]\nuse x::*;\n#[cfg(windows)]\nuse crate::db::Pg;\npub fn f(p: &Pg) { p.own(); }\n",
+            ),
+        ],
+        // An import and a declaration of one name.
+        &[
+            lib,
+            db,
+            (
+                "src/app.rs",
+                "#[cfg(unix)]\nuse crate::db::Pg;\n#[cfg(windows)]\npub struct Pg;\nimpl Pg { pub fn own(&self) {} }\npub fn f(p: &Pg) { p.own(); }\n",
+            ),
+        ],
+        // The pointer has the method itself.
+        &[
+            lib,
+            (
+                "src/db.rs",
+                "pub struct Pg;\nimpl Pg { pub fn own(&self) {} }\npub trait T { fn own(&self); }\nimpl T for Arc<Pg> { fn own(&self) {} }\n",
+            ),
+            (
+                "src/app.rs",
+                "use crate::db::Pg;\npub fn f(p: Arc<Pg>) { p.own(); }\n",
+            ),
+        ],
+    ];
+    for files in cases {
+        let ext = run(files);
+        let caller = files.iter().find(|f| f.0.ends_with("app.rs")).unwrap().0;
+        let calls = calls_from(&ext, caller, "f()");
+        assert!(
+            !calls.iter().any(|c| c == "Pg.own()"),
+            "{files:?}: {calls:?}"
+        );
+    }
+}

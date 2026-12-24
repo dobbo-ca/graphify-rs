@@ -2567,6 +2567,8 @@ struct RsCrates {
     rebound: HashSet<(String, String)>,
     /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
     twice: HashSet<String>,
+    /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
+    pointer_methods: HashSet<String>,
 }
 
 impl RsCrates {
@@ -2619,6 +2621,12 @@ impl RsCrates {
                 me.mods.insert(d.id.clone(), d.mods.clone());
             }
             me.mount(r, corpus);
+            me.pointer_methods.extend(r.nodes.iter().filter_map(|n| {
+                let m = ["Arc.", "Rc.", "Box."]
+                    .iter()
+                    .find_map(|p| n.label.strip_prefix(p))?;
+                Some(m.strip_suffix("()")?.to_string())
+            }));
             let mut seen = HashSet::new();
             for d in &r.defs {
                 if !seen.insert(&d.id) {
@@ -2784,6 +2792,33 @@ impl RsCrates {
         found.sort();
         found.dedup();
         (found.len() == 1).then(|| found.remove(0))
+    }
+
+    /// The files that may declare the type `name` that `from` imports through the module `path`
+    /// (D-301). The `mod` declarations of one crate root must lead to `from` and to the file, and
+    /// the file must not also bind the name by `use` or `type`.
+    fn type_files(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Vec<String> {
+        // With no `lib.rs` or `main.rs` in the corpus there is no declaration to follow.
+        let rootless =
+            rs_module_files(from, "crate", corpus).is_empty() && !self.path_mounted(from);
+        let mut files: Vec<String> = if rootless {
+            rs_module_files(from, path, corpus)
+        } else if rs_root_path(path) {
+            self.root_file(from, path, corpus).into_iter().collect()
+        } else {
+            let roots = |f: &str| -> HashSet<String> {
+                self.chains(f, corpus)
+                    .into_iter()
+                    .filter_map(|c| c.into_iter().next())
+                    .collect()
+            };
+            let mine = roots(from);
+            let mut files = rs_module_files(from, path, corpus);
+            files.retain(|f| mine.len() == 1 && !mine.is_disjoint(&roots(f)));
+            files
+        };
+        files.retain(|f| !self.rebound.contains(&(f.clone(), name.to_string())));
+        files
     }
 
     /// Whether the corpus has a manifest.
@@ -3587,7 +3622,11 @@ impl<'a> Binder<'a, '_> {
                 }
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
-                    let (hint, typed) = typed.split_once('\x01').unwrap_or(("", &typed));
+                    // Rust: `\x02` marks a type behind `Arc`, `Rc` or `Box`. A method that the
+                    // corpus implements on one of them is the pointer's, not the type's.
+                    let wrapped = typed.starts_with('\x02');
+                    let typed = typed.trim_start_matches('\x02');
+                    let (hint, typed) = typed.split_once('\x01').unwrap_or(("", typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<String> = ids2(self.local, typed_file, typed).to_vec();
@@ -3607,11 +3646,7 @@ impl<'a> Binder<'a, '_> {
                     }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
-                        // D-301: a `#[path]` may mount the caller anywhere.
-                        let mut files = rs_module_files(&r.file, hint, corpus);
-                        if self.rs_crates.path_mounted(&r.file) {
-                            files.clear();
-                        }
+                        let files = self.rs_crates.type_files(&r.file, hint, typed, corpus);
                         cls = keep(&cls, |id| {
                             !self.nested.contains(id)
                                 && files.iter().any(|f| f == text(id_file, id))
@@ -3634,7 +3669,10 @@ impl<'a> Binder<'a, '_> {
                         })
                         .filter(|t| !t.is_empty())
                         .collect();
-                    if cls.len() == 1 && hits.len() == 1 {
+                    if cls.len() == 1
+                        && hits.len() == 1
+                        && !(wrapped && self.rs_crates.pointer_methods.contains(&c.callee))
+                    {
                         tgt.clone_from(&hits[0]);
                     }
                 }
