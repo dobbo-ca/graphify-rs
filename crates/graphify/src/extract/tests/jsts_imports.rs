@@ -706,8 +706,8 @@ export let sys = (() => { function nf() { return import('./i1.js'); } const o = 
         &[
             "main.ts:inner() imports_from g.ts:g.ts deferred", // bodies stay
             "main.ts:main.ts dynamic_import h.ts:h.ts",
-            "main.ts:sys imports_from i1.ts:i1.ts deferred", // var IIFE body stays
-            "main.ts:sys imports_from i4.ts:i4.ts deferred",
+            "main.ts:nf() imports_from i1.ts:i1.ts deferred", // D-370: nf is a node
+            "main.ts:g() imports_from i4.ts:i4.ts deferred",
         ],
         &[
             "main.ts:sys imports_from i2.ts:i2.ts deferred",

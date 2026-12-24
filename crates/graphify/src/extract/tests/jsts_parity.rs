@@ -280,8 +280,8 @@ ok && foo(() => e());
     want_graph(&Nodes::new(), &edges, &[], &[], &refs3(&no));
 }
 
-// A const initialised by a call, array or object makes no declaration
-// nodes; a ternary or var initializer still does.
+// D-370 (#621): a function declared in the closure of a const's call is a node.
+// A const array still makes none; a ternary or var initializer does.
 #[test]
 fn test_js_const_initializer_no_recursion() {
     let src = r#"const w1 = wrap(() => { function g1() {} });
@@ -291,13 +291,16 @@ const w2 = cond ? function () { function g2() {} } : null;
 var w6 = wrap(function () { function g7() {} });
 "#;
     let (nodes, _) = resolve_src(&[("k.ts", src)]);
-    for l in ["g1()", "g3()", "g10()"] {
-        assert!(!has_node(&nodes, "k.ts", l), "unexpected node {l}");
-    }
+    assert!(!has_node(&nodes, "k.ts", "g3()"), "unexpected node g3()");
     want_graph(
         &nodes,
         &Edges::new(),
-        &[("k.ts", "g2()"), ("k.ts", "g7()")],
+        &[
+            ("k.ts", "g1()"),
+            ("k.ts", "g2()"),
+            ("k.ts", "g7()"),
+            ("k.ts", "g10()"),
+        ],
         &[],
         &[],
     );
@@ -657,10 +660,10 @@ p.then(() => helper());
     );
 }
 
-// A member-assigned function has no nested nodes; calls in its inner
-// declarations are its own.
+// D-370 (#621): a member-assigned function declares its nested functions, as
+// every function body does.
 #[test]
-fn test_js_member_assign_no_nested() {
+fn test_js_member_assign_nested() {
     let src = r#"function helper() {}
 exports.run = function () { function inRun() { helper(); } inRun(); };
 module.exports.go = () => { function inGo() { helper(); } };
@@ -668,17 +671,13 @@ Ctor.prototype.m = function () { function inM() { helper(); } };
 exports.gen = async function* () { helper(); };
 "#;
     let (nodes, edges) = resolve_src(&[("e.ts", src)]);
-    for l in ["inRun()", "inGo()", "inM()"] {
-        assert!(!has_node(&nodes, "e.ts", l), "unexpected node {l}");
-    }
     want_graph(
         &nodes,
         &edges,
-        &[],
+        &[("e.ts", "inRun()"), ("e.ts", "inGo()"), ("e.ts", "inM()")],
         &[
-            ("e.ts:run()", "calls", "e.ts:helper()"),
-            ("e.ts:go()", "calls", "e.ts:helper()"),
-            ("e.ts:Ctor.m()", "calls", "e.ts:helper()"),
+            ("e.ts:run()", "calls", "e.ts:inRun()"),
+            ("e.ts:inRun()", "calls", "e.ts:helper()"),
             ("e.ts:gen()", "calls", "e.ts:helper()"),
         ],
         &[],
