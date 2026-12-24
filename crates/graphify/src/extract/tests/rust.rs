@@ -4494,3 +4494,41 @@ fn test_rust_typed_receiver_from_an_uncertain_module_makes_no_edge() {
         );
     }
 }
+
+// D-301: two crate roots that mount the same files agree on what `crate::pool` names.
+#[test]
+fn test_rust_typed_receiver_under_two_crate_roots() {
+    let pool = (
+        "src/pool.rs",
+        "pub struct Conn;\nimpl Conn { pub fn get(&self) {} }\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use crate::pool::Conn;\npub fn f(p: &Conn) { p.get(); }\n",
+    );
+    let mods = "mod app;\nmod pool;\n";
+    let ext = run(&[("src/lib.rs", mods), ("src/main.rs", mods), pool, app]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "f()"), ["Conn.get()"]);
+    // `main.rs` has another `pool`: no edge, and no guess by the one `get` of the corpus.
+    let main = "mod app;\nmod pool { pub struct Conn; }\n";
+    let ext = run(&[("src/lib.rs", mods), ("src/main.rs", main), pool, app]);
+    assert!(calls_from(&ext, "src/app.rs", "f()").is_empty());
+}
+
+// D-301: only a receiver behind `Arc`, `Rc` or `Box` leaves `clone` to the pointer.
+#[test]
+fn test_rust_plain_typed_receiver_keeps_its_own_clone() {
+    assert_eq!(
+        typed_calls("pub fn f(p: &Pg) { p.clone(); }"),
+        ["Pg.clone()"]
+    );
+    let app = "use crate::db::Pg;\npub struct S { p: Pg }\n\
+               impl S { pub fn f(&self) { self.p.clone(); } }\n";
+    let ext = run(&[
+        ("src/lib.rs", "pub mod db;\npub mod app;\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+        ("src/p.rs", "pub fn clone() {}\n"),
+        ("src/app.rs", app),
+    ]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "S.f()"), ["Pg.clone()"]);
+}

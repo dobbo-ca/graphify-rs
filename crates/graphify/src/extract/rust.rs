@@ -1905,11 +1905,13 @@ impl Ex<'_> {
                         "field_expression" => {
                             if let Some(fld) = f.child_by_field_name("field") {
                                 let mut recv = recv_text(Some(f), Some(fld), src);
-                                if !RS_POINTER_METHODS.contains(&&*node_text(fld, src))
-                                    && !nested_impl(c, body)
+                                if !nested_impl(c, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
                                         .or_else(|| local_type(&locals, f, func, src))
+                                    // `\x02`: the pointer answers these itself.
+                                    && !(t.starts_with('\x02')
+                                        && RS_POINTER_METHODS.contains(&&*node_text(fld, src)))
                                 {
                                     recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
                                 }

@@ -2796,29 +2796,39 @@ impl RsCrates {
 
     /// The files that may declare the type `name` that `from` imports through the module `path`
     /// (D-301). The `mod` declarations of one crate root must lead to `from` and to the file, and
-    /// the file must not also bind the name by `use` or `type`.
-    fn type_files(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Vec<String> {
+    /// the file must not also bind the name by `use` or `type`. `None` when `from` has two crate
+    /// roots and the path does not name one file under both: then no guess by name either.
+    fn type_files(
+        &self,
+        from: &str,
+        path: &str,
+        name: &str,
+        corpus: &Corpus,
+    ) -> Option<Vec<String>> {
         // With no `lib.rs` or `main.rs` in the corpus there is no declaration to follow.
         let rootless =
             rs_module_files(from, "crate", corpus).is_empty() && !self.path_mounted(from);
+        let roots = |f: &str| -> HashSet<String> {
+            self.chains(f, corpus)
+                .into_iter()
+                .filter_map(|c| c.into_iter().next())
+                .collect()
+        };
+        let mine = roots(from);
         let mut files: Vec<String> = if rootless {
             rs_module_files(from, path, corpus)
         } else if rs_root_path(path) {
             self.root_file(from, path, corpus).into_iter().collect()
         } else {
-            let roots = |f: &str| -> HashSet<String> {
-                self.chains(f, corpus)
-                    .into_iter()
-                    .filter_map(|c| c.into_iter().next())
-                    .collect()
-            };
-            let mine = roots(from);
             let mut files = rs_module_files(from, path, corpus);
-            files.retain(|f| mine.len() == 1 && !mine.is_disjoint(&roots(f)));
+            files.retain(|f| !mine.is_empty() && mine.is_subset(&roots(f)));
             files
         };
+        if files.is_empty() && mine.len() > 1 {
+            return None;
+        }
         files.retain(|f| !self.rebound.contains(&(f.clone(), name.to_string())));
-        files
+        Some(files)
     }
 
     /// Whether the corpus has a manifest.
@@ -3646,7 +3656,10 @@ impl<'a> Binder<'a, '_> {
                     }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
-                        let files = self.rs_crates.type_files(&r.file, hint, typed, corpus);
+                        let Some(files) = self.rs_crates.type_files(&r.file, hint, typed, corpus)
+                        else {
+                            continue;
+                        };
                         cls = keep(&cls, |id| {
                             !self.nested.contains(id)
                                 && files.iter().any(|f| f == text(id_file, id))
