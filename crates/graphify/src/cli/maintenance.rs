@@ -417,15 +417,18 @@ fn git_path(root: &str, arg: &[&str]) -> Result<String, Error> {
 /// there must lead back to the same git directory.
 fn own_top(root: &str) -> Option<String> {
     let top = git_path(root, &["--show-toplevel"]).ok()?;
+    // The user's own `GIT_WORK_TREE` overrides `core.worktree`: that top is their choice, and
+    // it needs no `.git` (a dotfiles repository).
+    if std::env::var_os("GIT_WORK_TREE").is_some() {
+        return Some(top);
+    }
     let ours = git_path(root, &["--absolute-git-dir"]).ok()?;
     let mut ask = git(&top);
     // an exported `GIT_DIR` would answer for any directory
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
         ask.env_remove(k);
     }
-    let out = ask
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
+    let out = run(ask.args(["rev-parse", "--absolute-git-dir"]))
         .ok()
         .filter(|o| o.status.success())?;
     let theirs = go_lossy(&out.stdout);

@@ -82,3 +82,28 @@ fn a_linked_gitattributes_is_left_alone() {
         assert_eq!(common::read(&outside.join("victim")), before, "{verb}");
     }
 }
+
+/// A work tree the user names with `GIT_DIR` and `GIT_WORK_TREE` has no `.git`, and is still
+/// the top from a subdirectory.
+#[test]
+fn an_exported_work_tree_is_the_top() {
+    let home = TempDir::new();
+    let dot = TempDir::new();
+    let git_dir = dot.join("dotfiles");
+    git(dot.path(), &["init", "-q", "--bare", "dotfiles"]);
+    let hooks = home.join(".githooks");
+    git(&git_dir, &["config", "core.bare", "false"]);
+    git(
+        &git_dir,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    home.write("sub/a.go", "package a\n");
+    let env = [
+        ("GIT_DIR", git_dir.to_str().unwrap()),
+        ("GIT_WORK_TREE", home.path().to_str().unwrap()),
+    ];
+    let r = run_in(&home.join("sub"), &["hook", "install"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(hooks.join("post-commit").exists(), "{}", r.stdout);
+    assert!(common::read(&home.join(".gitattributes")).contains("merge=graphify"));
+}
