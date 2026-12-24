@@ -61,6 +61,10 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             no_cfg_items: HashSet::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
+            layered: HashMap::new(),
+            generic_fields: HashMap::new(),
+            declared: HashMap::new(),
+            impl_args: Vec::new(),
             impl_owner: None,
             scopes: HashMap::new(),
             mod_depth: 0,
@@ -988,6 +992,28 @@ const RS_PLAIN_BOUNDS: [&str; 28] = [
     "DeserializeOwned",
 ];
 
+/// Whether the bound `b` is one of [`RS_PLAIN_BOUNDS`]: bare, or under `std`, `core`, `alloc`
+/// or `serde`. `traits::Debug` is another trait.
+fn rs_plain_bound(b: Node<'_>, src: &[u8]) -> bool {
+    // `Fn(u8)` and `AsRef<str>` are named by their base.
+    let text = node_text(b, src);
+    let mut written = &*text;
+    // `for<'a> Fn(&'a str)`
+    if let Some(bound) = written.strip_prefix("for<") {
+        written = bound
+            .split_once('>')
+            .map_or("", |(_, t)| t.trim_ascii_start());
+    }
+    let base = written.split(['<', '(', ' ']).next().unwrap_or("");
+    let (path, last) = base.rsplit_once("::").unwrap_or(("", base));
+    let root = path
+        .trim_start_matches(':')
+        .split("::")
+        .next()
+        .unwrap_or("");
+    matches!(root, "" | "std" | "core" | "alloc" | "serde") && RS_PLAIN_BOUNDS.contains(&last)
+}
+
 /// The type a struct field is declared with, as far as a call through the field reaches it: a
 /// type of the corpus, through `&`, `Box`, `Rc` and `Arc` (they deref to it) and `dyn Trait`.
 /// `local` holds the names that are known to name a type of the corpus: the types the file
@@ -1040,14 +1066,27 @@ fn field_type_name(
             field_type_name(t.child_by_field_name("trait")?, tparams, local, src)
         }
         "bounded_type" => {
-            // `dyn A + Send`: the one trait that is not a marker.
+            // `dyn A + Send`: the one trait, beside markers only.
             let mut found = None;
-            for i in 0..t.named_child_count() {
-                if let Some(n) = field_type_name(t.named_child(i)?, tparams, local, src) {
-                    if found.is_some() {
-                        return None;
+            let mut parts = vec![t];
+            while let Some(p) = parts.pop() {
+                match p.kind() {
+                    "bounded_type" => {
+                        for i in 0..p.named_child_count() {
+                            parts.push(p.named_child(i)?);
+                        }
                     }
-                    found = Some(n);
+                    "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment" => {}
+                    _ => match field_type_name(p, tparams, local, src) {
+                        Some(n) => {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(n);
+                        }
+                        None if rs_plain_bound(p, src) => {}
+                        None => return None,
+                    },
                 }
             }
             found
@@ -1112,6 +1151,102 @@ fn rs_no_cfg_items(root: Node<'_>, src: &[u8]) -> HashSet<u32> {
         }
     }
     out
+}
+
+/// Whether the child of a type parameter or argument list is one of them.
+fn rs_argument(n: Node<'_>) -> bool {
+    !matches!(
+        n.kind(),
+        "lifetime" | "line_comment" | "block_comment" | "attribute_item"
+    )
+}
+
+/// Methods that the guard of a lock answers itself.
+const RS_GUARD_METHODS: [&str; 9] = [
+    "to_string",
+    "into",
+    "try_into",
+    "borrow",
+    "borrow_mut",
+    "deref",
+    "deref_mut",
+    "type_id",
+    "downgrade",
+];
+
+/// What is behind the `&`, `Arc`, `Rc` or `Box` that `t` is.
+fn rs_behind<'t>(t: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    match t.kind() {
+        "reference_type" => t.child_by_field_name("type"),
+        "generic_type" if rs_wrapped(t, src) => {
+            let args = t.child_by_field_name("type_arguments")?;
+            (0..args.named_child_count())
+                .filter_map(|i| args.named_child(i))
+                .find(|a| a.kind() != "lifetime")
+        }
+        _ => None,
+    }
+}
+
+/// Whether the calls, `await`s and `?`s of `ops`, from the field on, take off exactly the layers:
+/// `m`/`M` a `std` `Mutex`/`RwLock`, `p`/`P` a `parking_lot` one, `t`/`T` a `tokio` one, `o` an
+/// `Option`.
+fn rs_opens(layers: &str, ops: &[String]) -> bool {
+    let mut ops = ops.iter().map(String::as_str).peekable();
+    let taken = |op: Option<&str>| matches!(op, Some("unwrap" | "expect" | "unwrap_or_else" | "?"));
+    for layer in layers.chars() {
+        let ok = match layer {
+            'm' | 'p' | 't' => ops.next() == Some("lock"),
+            'M' | 'P' | 'T' => matches!(ops.next(), Some("read" | "write")),
+            _ => {
+                ops.next_if(|op| matches!(*op, "as_ref" | "as_mut" | "take"));
+                taken(ops.next())
+            }
+        };
+        let ok = ok
+            && match layer {
+                'm' | 'M' => taken(ops.next()),
+                't' | 'T' => ops.next() == Some("await"),
+                _ => true,
+            };
+        if !ok {
+            return false;
+        }
+    }
+    ops.next().is_none()
+}
+
+/// Each type parameter that the items declare to its bounds, `<R: Repo>` and `where R: Repo`. A
+/// `where` clause of any other type (`where Pg: Other`) renames nothing.
+fn rs_bounds<'t>(items: &[Option<Node<'t>>], src: &[u8]) -> HashMap<String, Vec<Node<'t>>> {
+    let mut bounds: HashMap<String, Vec<Node<'t>>> = HashMap::new();
+    for kind in ["type_parameters", "where_clause"] {
+        for g in items.iter().flatten() {
+            for l in (0..g.named_child_count()).filter_map(|i| g.named_child(i)) {
+                if l.kind() != kind {
+                    continue;
+                }
+                for p in (0..l.named_child_count()).filter_map(|i| l.named_child(i)) {
+                    let Some(name) = p
+                        .child_by_field_name("name")
+                        .or(p.child_by_field_name("left"))
+                    else {
+                        continue;
+                    };
+                    let name = node_text(name, src).into_owned();
+                    if kind == "type_parameters" {
+                        bounds.entry(name.clone()).or_default();
+                    }
+                    if let Some(b) = bounds.get_mut(&name)
+                        && let Some(bs) = p.child_by_field_name("bounds")
+                    {
+                        b.extend((0..bs.named_child_count()).filter_map(|i| bs.named_child(i)));
+                    }
+                }
+            }
+        }
+    }
+    bounds
 }
 
 /// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
@@ -1240,6 +1375,17 @@ struct Ex<'a> {
     type_decls: HashMap<String, usize>,
     /// The scope of the impl being walked, when its self type may be typed by the field table.
     impl_scope: Option<u32>,
+    /// `scope\0Struct\0field` of a field behind locks or an `Option` to those layers (see
+    /// [`rs_opens`]) and the key of the type inside.
+    layered: HashMap<String, (String, String)>,
+    /// `scope\0Struct\0field` of a field of a type parameter to the place of the parameter, and
+    /// whether an `Arc`, `Rc` or `Box` holds it.
+    generic_fields: HashMap<String, (usize, bool)>,
+    /// What each field of the table was declared as: one declared twice differently (`cfg`)
+    /// has no type.
+    declared: HashMap<String, String>,
+    /// The type each type argument of the impl being walked stands for; empty when not certain.
+    impl_args: Vec<String>,
     /// The key of the self type of the impl being walked, when another file declares it.
     impl_owner: Option<String>,
     /// Each file or inline `mod` scope to the names it imports from this crate and the types it
@@ -1725,6 +1871,173 @@ impl Ex<'_> {
         self.b.res.rs_mods.append(&mut out);
     }
 
+    /// The locks and `Option`s around the type `t`, outermost first (see [`rs_opens`]), and the
+    /// type inside. A lock counts only when a path or one `use` says whose it is.
+    fn layers<'t>(&self, mut t: Node<'t>, scope: &Scope) -> (String, Node<'t>) {
+        let mut out = String::new();
+        loop {
+            // Past a pointer to the next layer only: the one inside the last layer stays.
+            let mut u = t;
+            while let Some(x) = rs_behind(u, self.src) {
+                u = x;
+            }
+            if u.kind() != "generic_type" {
+                break;
+            }
+            let Some(base) = u.child_by_field_name("type") else {
+                break;
+            };
+            let written = node_text(base, self.src);
+            let (path, name) = written.rsplit_once("::").unwrap_or(("", &written));
+            if scope.decls.contains(name) || self.type_decls.contains_key(name) {
+                break;
+            }
+            let from = match path.split("::").next() {
+                Some("") | None => self.roots.get(name).map_or("", String::as_str),
+                Some(root) => root,
+            };
+            let layer = match (name, from) {
+                ("Mutex", "std") => 'm',
+                ("Mutex", "parking_lot") => 'p',
+                ("Mutex", "tokio") => 't',
+                ("RwLock", "std") => 'M',
+                ("RwLock", "parking_lot") => 'P',
+                ("RwLock", "tokio") => 'T',
+                ("Option", "" | "std" | "core") if !scope.bound.contains(name) => 'o',
+                _ => break,
+            };
+            let Some(arg) = u.child_by_field_name("type_arguments").and_then(|a| {
+                (0..a.named_child_count())
+                    .filter_map(|i| a.named_child(i))
+                    .find(|a| rs_argument(*a))
+            }) else {
+                break;
+            };
+            out.push(layer);
+            t = arg;
+        }
+        (out, t)
+    }
+
+    /// The type of `self.f.lock().unwrap()` and the like, the value of the callee `f`: the chain
+    /// takes off each layer of the field's type, and no more.
+    fn layered_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<String> {
+        let mut x = f.child_by_field_name("value")?;
+        let mut ops = Vec::new();
+        loop {
+            match x.kind() {
+                "call_expression" => {
+                    let callee = x.child_by_field_name("function")?;
+                    if callee.kind() != "field_expression" {
+                        return None;
+                    }
+                    ops.push(field_text(callee, "field", self.src).into_owned());
+                    x = callee.child_by_field_name("value")?;
+                }
+                "await_expression" => {
+                    ops.push("await".to_string());
+                    x = x.named_child(0)?;
+                }
+                "try_expression" => {
+                    ops.push("?".to_string());
+                    x = x.named_child(0)?;
+                }
+                _ => break,
+            }
+        }
+        if ops.is_empty()
+            || x.kind() != "field_expression"
+            || node_text(x.child_by_field_name("value")?, self.src) != "self"
+        {
+            return None;
+        }
+        let fname = node_text(x.child_by_field_name("field")?, self.src);
+        let at = format!("{}\0{}\0{fname}", self.impl_scope?, owner?);
+        let (layers, inner) = self.layered.get(&at)?;
+        ops.reverse();
+        // `\x04`: the type inside or nothing.
+        let guard = !layers.ends_with('o')
+            && f.child_by_field_name("field")
+                .is_some_and(|m| RS_GUARD_METHODS.contains(&&*node_text(m, self.src)));
+        rs_opens(layers, &ops).then(|| format!("\x04{}", if guard { "" } else { inner }))
+    }
+
+    /// The type that the one bound of `bounds` naming a trait of the corpus gives, as a key;
+    /// empty when there is none, or a bound beside it may have the method too.
+    fn bound_key(
+        &self,
+        bounds: &[Node<'_>],
+        scope: &Scope,
+        corpus: &HashSet<String>,
+        depth: usize,
+    ) -> String {
+        let none = HashSet::new();
+        let mut hits = Vec::new();
+        for b in bounds {
+            if matches!(
+                b.kind(),
+                "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
+            ) {
+                continue;
+            }
+            match field_type_name(*b, &none, corpus, self.src) {
+                Some(t) => hits.push(t),
+                None if rs_plain_bound(*b, self.src) => {}
+                None => return String::new(),
+            }
+        }
+        hits.dedup();
+        match hits.as_slice() {
+            [t] => self.type_key(t.clone(), scope, depth),
+            _ => String::new(),
+        }
+    }
+
+    /// The type each type argument of the self type of the impl `n` stands for: a type of the
+    /// corpus, or for a type parameter of the impl its one bound.
+    fn type_args(&self, n: Node<'_>) -> Vec<String> {
+        let Some(scope) = field_scope(n).and_then(|s| self.scopes.get(&s)) else {
+            return Vec::new();
+        };
+        let bounds = rs_bounds(&[Some(n)], self.src);
+        let none = HashSet::new();
+        let mut corpus: HashSet<String> = scope
+            .decls
+            .iter()
+            .chain(scope.imports.keys())
+            .cloned()
+            .collect();
+        for b in bounds.values().flatten() {
+            self.glob_known(*b, scope, &mut corpus);
+        }
+        let Some(args) = n
+            .child_by_field_name("type")
+            .and_then(|t| t.child_by_field_name("type_arguments"))
+        else {
+            return Vec::new();
+        };
+        (0..args.named_child_count())
+            .filter_map(|i| args.named_child(i))
+            .filter(|a| rs_argument(*a))
+            .map(|a| {
+                let written = node_text(a, self.src);
+                // A parameter comes first: it can share its name with an imported type.
+                if let Some(b) = bounds.get(&*written) {
+                    return self.bound_key(b, scope, &corpus, mod_depth(n));
+                }
+                let mut known = corpus.clone();
+                self.glob_known(a, scope, &mut known);
+                let mut key = field_type_name(a, &none, &known, self.src)
+                    .map(|t| self.type_key(t, scope, mod_depth(n)))
+                    .unwrap_or_default();
+                if !key.is_empty() && rs_wrapped(a, self.src) {
+                    key.insert(0, '\x02');
+                }
+                key
+            })
+            .collect()
+    }
+
     /// Whether only a glob of the scope can say what `ty` is.
     fn by_glob(&self, ty: &str, scope: &Scope) -> bool {
         !scope.globs.is_empty()
@@ -1789,35 +2102,7 @@ impl Ex<'_> {
             return out;
         };
         let (imports, decls) = (&scope.imports, &scope.decls);
-        // Each type parameter to its bounds, `<R: Repo>` and `where R: Repo`. A `where` clause
-        // of any other type (`where Pg: Other`) renames nothing.
-        let mut bounds: HashMap<String, Vec<Node<'_>>> = HashMap::new();
-        for kind in ["type_parameters", "where_clause"] {
-            for g in [item, Some(f)].into_iter().flatten() {
-                for l in (0..g.named_child_count()).filter_map(|i| g.named_child(i)) {
-                    if l.kind() != kind {
-                        continue;
-                    }
-                    for p in (0..l.named_child_count()).filter_map(|i| l.named_child(i)) {
-                        let Some(name) = p
-                            .child_by_field_name("name")
-                            .or(p.child_by_field_name("left"))
-                        else {
-                            continue;
-                        };
-                        let name = node_text(name, src).into_owned();
-                        if kind == "type_parameters" {
-                            bounds.entry(name.clone()).or_default();
-                        }
-                        if let Some(b) = bounds.get_mut(&name)
-                            && let Some(bs) = p.child_by_field_name("bounds")
-                        {
-                            b.extend((0..bs.named_child_count()).filter_map(|i| bs.named_child(i)));
-                        }
-                    }
-                }
-            }
-        }
+        let bounds = rs_bounds(&[item, Some(f)], src);
         let none = HashSet::new();
         let mut corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
         for b in bounds.values().flatten() {
@@ -1828,20 +2113,17 @@ impl Ex<'_> {
             let written = t;
             let mut known = known.clone();
             self.glob_known(t, scope, &mut known);
-            let Some(mut ty) = field_type_name(t, &none, &known, src) else {
+            let Some(ty) = field_type_name(t, &none, &known, src) else {
                 return String::new();
             };
             if let Some(bs) = bounds.get(&ty) {
-                // ponytail: one corpus bound only; `R: A + B` could try each.
-                let mut hits: Vec<String> = bs
-                    .iter()
-                    .filter_map(|b| field_type_name(*b, &none, &corpus, src))
-                    .collect();
-                hits.dedup();
-                if hits.len() != 1 {
-                    return String::new();
-                }
-                ty = hits.swap_remove(0);
+                let key = self.bound_key(bs, scope, &corpus, mod_depth(f));
+                // `\x02`: a generic receiver with no certain trait binds to nothing by name.
+                return match key.is_empty() {
+                    true => "\x02".to_string(),
+                    false if rs_wrapped(written, src) => format!("\x02{key}"),
+                    false => key,
+                };
             }
             let key = self.type_key(ty, scope, mod_depth(f));
             if !key.is_empty() && rs_wrapped(written, src) {
@@ -1931,6 +2213,17 @@ impl Ex<'_> {
             .cloned()
             .collect();
         self.glob_known(body, names, &mut known);
+        // The type parameters in the order a use of the struct gives its arguments.
+        let params: Vec<String> = n
+            .child_by_field_name("type_parameters")
+            .into_iter()
+            .flat_map(|l| (0..l.named_child_count()).filter_map(move |i| l.named_child(i)))
+            .filter(|p| rs_argument(*p) && p.kind() != "lifetime_parameter")
+            .map(|p| {
+                let name = p.child_by_field_name("name").unwrap_or(p);
+                node_text(name, self.src).into_owned()
+            })
+            .collect();
         for i in 0..body.named_child_count() {
             let Some(f) = body.named_child(i) else {
                 continue;
@@ -1950,11 +2243,46 @@ impl Ex<'_> {
             {
                 ty.insert(0, '\x02');
             }
-            bind_type(
-                &mut self.field_types,
-                &format!("{scope}\0{name}\0{fname}"),
-                &ty,
-            );
+            let at = format!("{scope}\0{name}\0{fname}");
+            let written = f
+                .child_by_field_name("type")
+                .map(|t| node_text(t, self.src).into_owned())
+                .unwrap_or_default();
+            let clash = self
+                .declared
+                .insert(at.clone(), written.clone())
+                .is_some_and(|old| old != written);
+            if let Some(t) = f.child_by_field_name("type") {
+                let (layers, inner) = self.layers(t, names);
+                if !layers.is_empty() {
+                    let inner = field_type_name(inner, &own, &known, self.src)
+                        .map(|ty| {
+                            let mut key = self.type_key(ty, names, self.mod_depth as usize);
+                            if !key.is_empty() && rs_wrapped(inner, self.src) {
+                                key.insert(0, '\x02');
+                            }
+                            key
+                        })
+                        .unwrap_or_default();
+                    self.layered.insert(at.clone(), (layers, inner));
+                }
+                let mut base = t;
+                while let Some(x) = rs_behind(base, self.src) {
+                    base = x;
+                }
+                let base = node_text(base, self.src);
+                if let Some(i) = params.iter().position(|p| *p == base) {
+                    let wrapped = rs_wrapped(t, self.src);
+                    self.generic_fields.insert(at.clone(), (i, wrapped));
+                }
+            }
+            if clash {
+                self.layered.remove(&at);
+                self.generic_fields.remove(&at);
+                self.field_types.insert(at, String::new());
+            } else {
+                bind_type(&mut self.field_types, &at, &ty);
+            }
         }
     }
 
@@ -2097,7 +2425,9 @@ impl Ex<'_> {
         .and_then(|s| self.scopes.get(&s))
         .map(|s| self.type_key(type_name.clone(), s, mod_depth(n)))
         .filter(|k| k.contains('\x01'));
+        self.impl_args = self.type_args(n);
         self.rust_impl_body(n, &type_name);
+        self.impl_args.clear();
         self.impl_scope = None;
         self.impl_owner = None;
         self.tparams = outer;
@@ -2250,10 +2580,15 @@ impl Ex<'_> {
         if let Some(k) = &self.impl_owner {
             return Some(format!("\x03{k}\x03{fname}"));
         }
-        self.field_types
-            .get(&format!("{}\0{}\0{fname}", self.impl_scope?, owner?))
-            .filter(|t| !t.is_empty())
-            .cloned()
+        let at = format!("{}\0{}\0{fname}", self.impl_scope?, owner?);
+        // A field of a type parameter is what this impl says of it, or nothing.
+        if let Some(&(i, wrapped)) = self.generic_fields.get(&at) {
+            let key = self.impl_args.get(i).map_or("", String::as_str);
+            let pointer = wrapped && !key.is_empty() && !key.starts_with('\x02');
+            let pointer = if pointer { "\x02" } else { "" };
+            return Some(format!("\x04{pointer}{key}"));
+        }
+        self.field_types.get(&at).filter(|t| !t.is_empty()).cloned()
     }
 
     /// Go `rustUse`: the module path of a `use` declaration as an import. Grouped
@@ -2419,11 +2754,12 @@ impl Ex<'_> {
                                 if !nested_impl(c, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
+                                        .or_else(|| self.layered_type(owner, f))
                                         .or_else(|| local_type(&locals, f, func, src).cloned())
                                 {
                                     // `\x02`: the pointer answers these itself, so a bare `\x02`
                                     // tells the resolver that the call binds to nothing.
-                                    let t = if t.starts_with('\x02')
+                                    let t = if t.trim_start_matches('\x04').starts_with('\x02')
                                         && RS_POINTER_METHODS.contains(&&*node_text(fld, src))
                                     {
                                         "\x02"

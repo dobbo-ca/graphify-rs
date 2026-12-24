@@ -4380,6 +4380,14 @@ impl<'a> Binder<'a, '_> {
                         continue;
                     }
                 }
+                // Rust: `\x04` marks a type found behind layers or a type parameter: that or nothing.
+                let strict = typed.starts_with('\x04');
+                if strict {
+                    typed.remove(0);
+                    if typed.is_empty() {
+                        continue;
+                    }
+                }
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
                     // Rust: `\x02` marks a type behind `Arc`, `Rc` or `Box`. A method that the
@@ -4465,7 +4473,7 @@ impl<'a> Binder<'a, '_> {
                         tgt.clone_from(&hits[0]);
                     }
                 }
-                if destructured && tgt.is_empty() {
+                if (destructured || strict) && tgt.is_empty() {
                     continue;
                 }
                 // graphify-rs-0gc.2: a receiver that is a whole module binds to a callable

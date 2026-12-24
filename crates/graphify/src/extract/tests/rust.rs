@@ -2468,8 +2468,20 @@ fn test_rust_typed_field_calls_bind_to_the_field_type() {
 #[test]
 fn test_rust_typed_field_calls_skip_generics_and_containers() {
     let ext = run(&[("lib.rs", FIELD_CALLS_SRC)]);
-    // A type parameter is no type of the corpus, a Vec or an Option owns the method itself.
-    for caller in ["Svc.by_generic()", "Svc.by_vec()", "Svc.by_option()"] {
+    // D-415: a type parameter is its bound. A Vec or an Option owns the method itself.
+    assert!(has_edge(
+        &ext,
+        "Svc.by_generic()",
+        "calls",
+        "Store.fetch_rows()"
+    ));
+    assert!(!has_edge(
+        &ext,
+        "Svc.by_generic()",
+        "calls",
+        "Mem.fetch_rows()"
+    ));
+    for caller in ["Svc.by_vec()", "Svc.by_option()"] {
         let out: Vec<_> = ext
             .edges
             .iter()
@@ -5203,4 +5215,171 @@ fn test_rust_outside_impl_beside_a_cfg_const_two_underscores_and_inline_traits()
     assert_eq!(go(ext, two), ["src/b.rs"]);
     let v1 = "use crate::util::v1::Ext;\nimpl Ext for Pg { fn get(&self) {} }";
     assert!(go(v1, "use crate::util::v2::Ext;").is_empty());
+}
+
+// D-415.
+#[test]
+fn test_rust_field_of_a_type_parameter_binds_to_its_one_bound() {
+    for (imp, want) in [
+        ("impl<R: Repo> S<R>", vec!["Repo.get()"]),
+        (
+            "impl<T: Repo + Clone + Send + 'static> S<T>",
+            vec!["Repo.get()"],
+        ),
+        ("impl<R> S<R> where R: Repo", vec!["Repo.get()"]),
+        ("impl S<Pg>", vec!["Pg.get()"]),
+        ("impl S<std::sync::Arc<Pg>>", vec!["Pg.get()"]),
+        // A second trait that may have the method, no bound, and a parameter named as a type.
+        ("impl<R: Repo + Write> S<R>", vec![]),
+        ("impl<R> S<R>", vec![]),
+        ("impl<Pg> S<Pg>", vec![]),
+    ] {
+        let src = format!(
+            "use std::io::Write;\npub trait Repo {{ fn get(&self); }}\npub struct Pg;\nimpl Pg {{ pub fn get(&self) {{}} }}\n\
+             pub struct S<R> {{ repo: R }}\n{imp} {{ pub fn f(&self) {{ self.repo.get(); }} }}\n"
+        );
+        let ext = run(&[
+            ("src/lib.rs", &src),
+            (
+                "src/repo.rs",
+                "pub struct PgRepo;\nimpl PgRepo { pub fn get(&self) {} }\n",
+            ),
+        ]);
+        assert_eq!(calls_from(&ext, "src/lib.rs", "S.f()"), want, "{imp}");
+    }
+}
+
+// D-416.
+#[test]
+fn test_rust_field_behind_a_lock_or_an_option_binds_past_it() {
+    for (uses, ty, chain, hit) in [
+        (
+            "use std::sync::Mutex;",
+            "Mutex<Pg>",
+            "lock().unwrap()",
+            true,
+        ),
+        (
+            "use std::sync::{Arc, Mutex};",
+            "Arc<Mutex<Pg>>",
+            "lock().expect(\"p\")",
+            true,
+        ),
+        ("use parking_lot::RwLock;", "RwLock<Pg>", "read()", true),
+        ("use tokio::sync::Mutex;", "Mutex<Pg>", "lock().await", true),
+        ("", "std::sync::RwLock<Pg>", "write()?", true),
+        ("", "Option<Pg>", "as_ref().unwrap()", true),
+        (
+            "use std::sync::Mutex;",
+            "Mutex<Option<Pg>>",
+            "lock().unwrap().as_mut()?",
+            true,
+        ),
+        // Not the chain of that lock, a layer left, or not surely that lock.
+        ("use std::sync::Mutex;", "Mutex<Pg>", "lock()", false),
+        (
+            "use std::sync::Mutex;",
+            "Mutex<Option<Pg>>",
+            "lock().unwrap()",
+            false,
+        ),
+        (
+            "use crate::own::Mutex;",
+            "Mutex<Pg>",
+            "lock().unwrap()",
+            false,
+        ),
+        ("", "Mutex<Pg>", "lock().unwrap()", false),
+        ("", "Option<Pg>", "iter().next().unwrap()", false),
+    ] {
+        let src = format!(
+            "{uses}\npub struct Pg;\nimpl Pg {{ pub fn get(&self) {{}} }}\n\
+             pub struct S {{ db: {ty} }}\nimpl S {{ pub async fn f(&self) {{ self.db.{chain}.get(); }} }}\n"
+        );
+        let ext = run(&[("src/lib.rs", &src)]);
+        let got = calls_from(&ext, "src/lib.rs", "S.f()");
+        assert_eq!(
+            got.contains(&"Pg.get()".to_string()),
+            hit,
+            "{ty} {chain}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_pointer_comment_cfg_and_guard_keep_their_meaning() {
+    let head = "use std::sync::{Arc, Mutex, RwLock};\npub trait Repo { fn get(&self); }\npub trait Cache { fn get(&self); }\n\
+                pub struct Pg;\nimpl Pg { pub fn get(&self) {} pub fn clone(&self) {} pub fn to_string(&self) {} }\n";
+    for (rest, want) in [
+        (
+            "pub struct S { db: RwLock<Arc<Pg>> }\nimpl S { pub fn f(&self) { self.db.read().unwrap().clone(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S { db: Option<Arc<Pg>> }\nimpl S { pub fn f(&self) { self.db.as_ref().unwrap().clone(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S<R> { db: Arc<R> }\nimpl S<Pg> { pub fn f(&self) { self.db.clone(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S { db: Mutex<Pg> }\nimpl S { pub fn f(&self) { self.db.lock().unwrap().to_string(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S { #[cfg(unix)] db: Mutex<Pg>, #[cfg(windows)] db: Mutex<Mem> }\nimpl S { pub fn f(&self) { self.db.lock().unwrap().get(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S<\n// one\nR, C> { r: R, c: C }\nimpl<R: Repo /* x */ + Send, C: Cache> S<R, C> { pub fn f(&self) { self.r.get(); } }",
+            vec!["Repo.get()"],
+        ),
+        (
+            "pub struct S<R> { r: R }\nimpl<R: Repo + Ord> S<R> { pub fn f(&self) { self.r.get(); } }",
+            vec![],
+        ),
+        (
+            "pub struct S<R> { r: R }\nimpl<R: Repo + Hash + Fn(u8)> S<R> { pub fn f(&self) { self.r.get(); } }",
+            vec!["Repo.get()"],
+        ),
+    ] {
+        let ext = run(&[("src/lib.rs", &format!("{head}{rest}\n"))]);
+        assert_eq!(calls_from(&ext, "src/lib.rs", "S.f()"), want, "{rest}");
+    }
+}
+
+#[test]
+fn test_rust_a_bound_named_like_a_std_one_is_not_skipped() {
+    let repo = (
+        "src/repo.rs",
+        "pub trait Repo { fn fetch(&mut self) {} }\npub trait Error { fn fetch(&self) {} }\npub trait Debug { fn fetch(&self) {} }\n",
+    );
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    for go in [
+        "use crate::repo::*;\nfn go<R: Repo + Error>(r: R) { r.fetch(); }",
+        "use crate::repo::{self, Repo};\nfn go<R: Repo + repo::Debug>(r: R) { r.fetch(); }",
+        "use crate::repo::{self, Repo};\nfn go(r: impl Repo + repo::Debug) { r.fetch(); }",
+    ] {
+        let app = format!("{go}\n");
+        let got = call_files(&[lib, repo, ("src/app.rs", &app)], "go()");
+        assert!(got.is_empty(), "{go}: {got:?}");
+    }
+    let app =
+        "use crate::repo::Repo;\nfn go(r: Box<dyn Repo + Send + std::fmt::Debug>) { r.fetch(); }\n";
+    assert_eq!(
+        call_files(&[lib, repo, ("src/app.rs", app)], "go()"),
+        ["src/repo.rs"]
+    );
+}
+
+#[test]
+fn test_rust_higher_ranked_marker_keeps_the_trait() {
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    let repo = ("src/repo.rs", "pub trait Repo { fn fetch(&self) {} }\n");
+    let app = "use crate::repo::Repo;\nfn go(r: impl Repo + for<'a> Fn(&'a str)) { r.fetch(); }\n";
+    assert_eq!(
+        call_files(&[lib, repo, ("src/app.rs", app)], "go()"),
+        ["src/repo.rs"]
+    );
 }
