@@ -10,7 +10,7 @@ use gostd::strings::trim_space;
 use super::builder::{go_text, itoa};
 use super::extract::{MdRef, Result};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line};
+use crate::model::{Confidence, Edge, Loc, NODE_KIND, Node, Relation, file_of, line};
 
 /// Go `mdLink`: an inline link `[text](target)`; the target is `<...>` or runs to the first
 /// space or `)`.
@@ -42,6 +42,11 @@ fn fence(line: &str) -> Option<(u8, usize, &str)> {
 static MD_CODE_SPAN: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile("`([^`\n]+)`"));
 
 /// Go `extractMarkdown` (no parse, so no parse budget).
+/// D-421: upstream's `node_kind`, under `attributes`.
+fn kind(k: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(NODE_KIND.to_string(), k.to_string())])
+}
+
 pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     let rel_f = file_of(rel);
     let ext = gostd::filepath::ext(rel);
@@ -65,6 +70,7 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         source_file: rel.to_string(),
         source_location: "L1".to_string(),
         computed_name: computed_meta(&fm),
+        attributes: kind("page"),
         ..Node::default()
     });
 
@@ -129,7 +135,8 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             res.nodes.push(Node {
                 id: hid.clone(),
                 label: title.to_string(),
-                file_type: "heading".to_string(),
+                file_type: "document".to_string(),
+                attributes: kind("heading"),
                 source_file: rel.to_string(),
                 source_location: loc.to_string(),
                 ..Node::default()

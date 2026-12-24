@@ -78,11 +78,7 @@ fn test_extract_markdown() {
         .iter()
         .map(|n| (n.id.as_str(), (n.file_type.as_str(), n.label.as_str())))
         .collect();
-    let concepts = ext
-        .nodes
-        .iter()
-        .filter(|n| n.file_type != "heading")
-        .count();
+    let concepts = ext.nodes.iter().filter(|n| !n.is_heading()).count();
     assert_eq!(
         concepts,
         want_nodes.len(),
@@ -274,23 +270,23 @@ fn test_extract_markdown_headings_refs() {
 
     let r = extract_markdown("notes.md", doc.as_bytes());
 
-    // Heading nodes, typed "heading", one per ATX heading.
+    // Heading nodes (D-421), one per ATX heading.
     let nodes: BTreeMap<&str, &Node> = r.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     for (id, label) in [("notes_top", "Top"), ("notes_nested", "Nested")] {
         let Some(n) = nodes.get(id) else {
             panic!("missing heading node {id:?}");
         };
-        assert_eq!(
-            n.file_type, "heading",
-            "heading {id:?} file_type = {:?}, want heading",
-            n.file_type
-        );
+        // D-421
+        assert_eq!(n.file_type, "document", "heading {id:?}");
+        assert!(n.is_heading(), "heading {id:?}: {:?}", n.attributes);
         assert_eq!(
             n.label, label,
             "heading {id:?} label = {:?}, want {label:?}",
             n.label
         );
     }
+
+    assert_eq!(nodes["notes"].attributes["node_kind"], "page");
 
     let has_contain = |src: &str, tgt: &str| {
         r.edges
@@ -489,7 +485,7 @@ fn test_markdown_atx_headings_and_fences() {
     let labels: Vec<&str> = r
         .nodes
         .iter()
-        .filter(|n| n.file_type == "heading")
+        .filter(|n| n.is_heading())
         .map(|n| n.label.as_str())
         .collect();
     assert_eq!(

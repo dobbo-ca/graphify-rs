@@ -130,6 +130,15 @@ impl Node {
         self.attributes.get("type").is_some_and(|t| t == "package")
     }
 
+    /// A Markdown heading (D-421). A graph.json of an older version says so in `file_type`.
+    pub(crate) fn is_heading(&self) -> bool {
+        self.file_type == "heading"
+            || self
+                .attributes
+                .get(crate::model::NODE_KIND)
+                .is_some_and(|k| k == "heading")
+    }
+
     /// D-265, D-340: a Python variable, field or Enum member, or a JS/TS const that is no
     /// definition. It answers a name only when no other node does.
     pub(crate) fn is_value(&self) -> bool {
@@ -662,7 +671,7 @@ pub struct Explanation {
 /// Whether `n` is a Markdown heading, the only node `section` can read.
 pub fn is_section_node(n: &Node) -> bool {
     let ext = gostd::filepath::ext(&n.source_file).to_ascii_lowercase();
-    n.file_type == "heading" && matches!(ext.as_str(), ".md" | ".mdx" | ".markdown" | ".skill")
+    n.is_heading() && matches!(ext.as_str(), ".md" | ".mdx" | ".markdown" | ".skill")
 }
 
 /// The node a `section` query names: [`Graph::resolve`], retried over the heading nodes alone so a
@@ -1083,16 +1092,12 @@ fn file_nodes<'g>(in_: &[&'g Node]) -> Vec<&'g Node> {
         if is_file_label(n) {
             lab.push(n);
         }
-        if n.file_type != "heading" && n.source_location == "L1" {
+        if !n.is_heading() && n.source_location == "L1" {
             top.push(n);
         }
     }
     if lab.len() > 1 {
-        let non_head: Vec<&Node> = lab
-            .iter()
-            .copied()
-            .filter(|n| n.file_type != "heading")
-            .collect();
+        let non_head: Vec<&Node> = lab.iter().copied().filter(|n| !n.is_heading()).collect();
         if !non_head.is_empty() {
             lab = non_head;
         }

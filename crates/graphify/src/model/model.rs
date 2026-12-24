@@ -28,10 +28,22 @@ pub struct Node {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// The attribute of a Markdown node: `page` or `heading` (D-421).
+pub const NODE_KIND: &str = "node_kind";
+
 impl Node {
     /// A node of the manifest pass: a package (D-420) or the stub of an external dependency.
     pub fn is_package(&self) -> bool {
         self.file_type == "package" || self.attributes.get("type").is_some_and(|t| t == "package")
+    }
+
+    /// A Markdown heading. A graph.json of an older version says so in `file_type`.
+    pub fn is_heading(&self) -> bool {
+        self.file_type == "heading"
+            || self
+                .attributes
+                .get(NODE_KIND)
+                .is_some_and(|k| k == "heading")
     }
 }
 
