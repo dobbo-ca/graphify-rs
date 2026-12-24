@@ -774,7 +774,8 @@ fn normalize_sections(raw: Vec<Section>, lang: &str) -> Vec<Section> {
         .map(str::to_string)
         .collect();
     for mut s in raw {
-        if to_lower(&s.id) == "overview" {
+        // A community named "Overview" has nodes of its own: it stays a section.
+        if to_lower(&s.id) == "overview" && s.communities.is_empty() {
             out[0].name = s.name;
             continue;
         }

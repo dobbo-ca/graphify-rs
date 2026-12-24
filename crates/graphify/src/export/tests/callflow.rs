@@ -67,3 +67,24 @@ fn callflow_names_sections_by_community_name_without_a_labels_file() {
         "{html}"
     );
 }
+
+#[test]
+fn callflow_keeps_a_community_named_overview() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    fs::write(
+        p("graph.json"),
+        r#"{"nodes":[{"id":"a","label":"Overview","community":0,"community_name":"Overview"},
+        {"id":"b","label":"Beta","community":1,"community_name":"Warehouse"}],
+        "links":[{"source":"a","target":"b","relation":"calls"}]}"#,
+    )
+    .unwrap();
+    let o = CallflowOptions::default();
+    let done = callflow_from_json(&p("graph.json"), &p("labels.json"), d.path(), &o).unwrap();
+    let html = fs::read_to_string(&done.path).unwrap();
+    assert_eq!(done.tables, 2);
+    assert!(
+        html.contains("<td><code>Overview</code><br>") && html.contains("Architecture Overview"),
+        "{html}"
+    );
+}
