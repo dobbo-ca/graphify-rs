@@ -1,22 +1,15 @@
 #!/bin/sh
 # Runs commands.txt against /usr/local/bin/graphify and writes the transcripts (plan "Parity gate").
-# usage: SIDE=go|rs sh run.sh <out> [allow-file]
-# With an allow-file only the lines whose subcommand (first argument) is listed in it run (an empty
-# file runs nothing); without one, every line runs. Runs only in CI (docker build stages).
+# usage: SIDE=go|rs sh run.sh <out>
+# Runs only in CI (docker build stages).
 # Line format: <n> <corpus> <args...> [< <stdin file under parity/graphify>]
 #   corpus = a name under /corpus, or an absolute directory (/work/<kind> is made from the built
 #   graph.json files on first use, /hookrepo is a fresh git repo). Comments: whole lines starting #.
 out=$1
-allow=${2:-}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out/t" /home/gate /work
 git init -q /hookrepo
 : > "$out/times.raw"
-
-sel() {
-  [ -z "$allow" ] && return 0
-  grep -v '^[[:space:]]*#' "$allow" | grep -qx -- "$1"
-}
 
 # The damaged and cross-corpus inputs, made from the built graph.json of ggo / ggo-testdata.
 prep() {
@@ -50,7 +43,6 @@ while IFS= read -r line; do
   corpus=${rest%% *}; rest=${rest#* }
   stdin=/dev/null
   case $rest in *' < '*) stdin=$here/${rest##* < }; rest=${rest%% < *} ;; esac
-  sel "${rest%% *}" || continue
   case $corpus in
     /work/*) prep "$corpus"; dir=$corpus ;;
     /*) dir=$corpus ;;

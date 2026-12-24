@@ -111,10 +111,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # The scalar SHA-256 tier on its own (GOSTD_SIMD=scalar), after the default run above.
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
-    --mount=type=bind,from=testinputs,source=/gotest,target=/gotest \
-    --mount=type=bind,from=ucd,source=/ucd,target=/ucd \
     sh ci/fresh.sh && { grep -o -m1 -w sha_ni /proc/cpuinfo || echo "cpu: no sha_ni"; } \
-    && GOSTD_SIMD=scalar GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked -p gostd
+    && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers
 
 # qemu-user and the aarch64 cross toolchain, for the arm64 stage.
 FROM toolchain AS qemu-tools
@@ -141,9 +139,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # The scalar SHA-256 tier on aarch64 (the default run above uses the ARMv8 tier).
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
-    --mount=type=bind,from=testinputs,source=/gotest,target=/gotest \
-    --mount=type=bind,from=ucd,source=/ucd,target=/ucd \
-    sh ci/fresh.sh && GOSTD_SIMD=scalar GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked -p gostd --target aarch64-unknown-linux-gnu
+    sh ci/fresh.sh && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers --target aarch64-unknown-linux-gnu
 
 # gostd against the Go oracle: the two output trees must be equal. A difference is a Rust bug.
 # The Go trees are rw bind mounts from go-run (as in deflate-rs: keyed by go-run's cache key, not by
@@ -309,7 +305,7 @@ RUN grep -v '^#' /filter/groups.map | awk '{print $2}' | sort -u > /filter/group
 FROM debian:bookworm-slim AS gate-base
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 
-# Go runs every command line; the Rust side only those in rs-commands.txt (the switch).
+# Both sides run every command line.
 FROM gate-base AS gate-go
 COPY --from=graphify-go /out/graphify /usr/local/bin/graphify
 COPY --from=graphify-corpus /corpus /corpus
@@ -320,14 +316,14 @@ FROM gate-base AS gate-rs
 COPY --from=graphify-rs-bin /out/graphify /usr/local/bin/graphify
 COPY --from=graphify-corpus /corpus /corpus
 COPY parity/graphify /parity/graphify
-RUN SIDE=rs sh /parity/graphify/run.sh /out /parity/graphify/rs-commands.txt
+RUN SIDE=rs sh /parity/graphify/run.sh /out
 
 # What the `graphify-parity` job uploads as the artifact graphify-gate-go: Go's transcripts, per-corpus
 # times and the corpus MANIFEST.
 FROM scratch AS gate-go-export
 COPY --from=gate-go /out /
 
-# Go's tree against Rust's, for what rs-commands.txt lists. A difference is a Rust bug unless a D-id
+# Go's tree against Rust's. A difference is a Rust bug unless a D-id
 # in parity/DIVERGENCES.md covers it, and then the corpus or command list must avoid it.
 FROM debian:bookworm-slim AS graphify-parity
 COPY --from=gate-go /out /go
@@ -343,7 +339,7 @@ RUN sh /parity/graphify/compare.sh /go /rs
 FROM graphify-rs-bin AS graphdiff-bin
 
 # Go's graph.json against Rust's, per corpus, with the allowlist parity/graphdiff/allow.toml. Every
-# difference must match a rule and every rule must match something. Needs `build` in rs-commands.txt.
+# difference must match a rule and every rule must match something.
 FROM debian:bookworm-slim AS graphdiff
 COPY --from=graphdiff-bin /out/graphdiff /usr/local/bin/graphdiff
 COPY --from=gate-go /out /go
