@@ -1,6 +1,5 @@
 name: ci
 on:
-  pull_request: {}
   # A "/ci" PR comment: pr.yml calls this workflow with the PR head.
   workflow_call:
     inputs:
@@ -8,31 +7,26 @@ on:
         description: PR head to test
         type: string
         required: true
-  push: { branches: [main] }
   workflow_dispatch: {}
-  # The heavy main stages (arm64, parity, parity-arm64) run on this schedule against the newest
-  # main, not on every push: with several streams merging, per-push main runs queued behind PR
-  # runs and were replaced while pending, so none finished.
+  # The heavy main stages (arm64, parity, parity-arm64, macos) run on this schedule against the
+  # newest main. Nothing runs on a push; the scheduled run also saves the caches that /ci reads.
   schedule: [{ cron: '23 */3 * * *' }]
 permissions:
   contents: read
 concurrency:
-  # One group per ref for push, PR and branch-dispatch runs (a PR's newer run cancels its older
-  # one; main pushes never cancel). Scheduled runs and dispatches ON MAIN share the 'heavy' group,
-  # so a push never replaces a pending one and a branch dispatch never waits behind or replaces
-  # them. A bead closes on a green scheduled or dispatched main run at or after its commit.
-  # A /ci call gets its own group: its ref is main, and pr.yml cancels superseded runs per PR.
+  # Scheduled runs and dispatches ON MAIN share the 'heavy' group, so a branch dispatch never
+  # waits behind or replaces them. A bead closes on a green scheduled or dispatched main run at or
+  # after its commit. A /ci call gets its own group: its ref is main, and pr.yml cancels
+  # superseded runs per PR.
   group: ${{ github.workflow }}-${{ github.event_name == 'issue_comment' && github.run_id || (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && 'heavy' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 jobs:
   # The checks run inside ci/Dockerfile with BuildKit on GitHub-hosted runners (pattern from
   # dobbo-ca/deflate-rs).
-  # A PR runs test, graphify-parity and upstream (the required check is `test`). A push to main
-  # runs only macos: the PR run already tested the same merge result. The scheduled run (and
-  # dispatch) runs every Linux job on the newest main, except gen, which runs on dispatch only. A
-  # bead is done when that run is green.
+  # /ci on a PR runs test, graphify-parity and upstream (the required check is the `ci` status
+  # that pr.yml writes). The scheduled run (and dispatch) runs every job on the newest main,
+  # except gen, which runs on dispatch only. A bead is done when that run is green.
   test:
-    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     permissions: { contents: read }
     timeout-minutes: 30
@@ -55,7 +49,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-test
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=graphify-rs-test' || '' }}
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=graphify-rs-test' || '' }}
 
   # The gostd Unicode tables, generated from the pinned UCD files (ci/Dockerfile `gen`), as an
   # artifact. To change them: run it (`gh workflow run ci.yml --ref <branch>`), download it
@@ -83,7 +77,7 @@ jobs:
           push: false
           outputs: type=local,dest=gen-out
           cache-from: type=gha,scope=graphify-rs-gen
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=graphify-rs-gen' || '' }}
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=graphify-rs-gen' || '' }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: ucd-tables, path: gen-out, if-no-files-found: error }
 
@@ -163,10 +157,9 @@ jobs:
   # P3: this byte gate stays the proof for the go-parity-v0.12.0 tag. As D-entries land and a corpus
   # can no longer be byte-equal, it is disabled for that corpus (corpus upstream since D-178; the output trees of curl, ggo, gositter, redis since D-179); the step
   # `graphdiff` below, with its allowlist, is then the gate for it (parity/README.md).
-  # It runs on PRs too (#458 turned main red unseen when it ran only on schedule); PR runs read
+  # It runs on /ci too (#458 turned main red unseen when it ran only on schedule); /ci runs read
   # the caches but do not write them.
   graphify-parity:
-    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     permissions: { contents: read }
     timeout-minutes: 60
@@ -187,7 +180,7 @@ jobs:
           push: false
           outputs: type=local,dest=gate-go-out
           cache-from: type=gha,scope=graphify-rs-gate-go
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
       - id: gate-go
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: graphify-gate-go, path: gate-go-out, if-no-files-found: error }
@@ -199,7 +192,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-graphify-parity
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphify-parity' || '' }}
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphify-parity' || '' }}
       # graphdiff: node and edge sets, Go against Rust, with parity/graphdiff/allow.toml (empty
       # today, so it passes exactly when the byte diff above does). It runs even when the byte diff
       # fails, so the log shows whether each difference is a recorded one. Read the step
@@ -215,7 +208,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-graphdiff
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphdiff' || '' }}
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphdiff' || '' }}
 
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
   # by label and source_file: counts of nodes and edges only on one side, per relation. It runs
@@ -254,10 +247,11 @@ jobs:
       # The gate: no count in the summary may grow against parity/upstream-baseline.txt.
       - run: cat upstream-out/gate.txt; test "$(cat upstream-out/status)" = 0
 
-  # The graphify tests on GitHub-hosted macOS (spec section 7, P2 on). Main and workflow_dispatch
-  # only. gostd's tests need the Linux-only /gotest and /ucd inputs, so only graphify runs here.
+  # The graphify tests on GitHub-hosted macOS (spec section 7, P2 on). Schedule and
+  # workflow_dispatch only. gostd's tests need the Linux-only /gotest and /ucd inputs, so only
+  # graphify runs here.
   macos:
-    if: github.event_name != 'pull_request' && github.event_name != 'issue_comment'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
