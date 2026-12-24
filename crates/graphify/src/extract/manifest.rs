@@ -19,6 +19,9 @@ struct ManifestInfo {
     pkg_id: String,
     name: String,
     rel: String,
+    eco: &'static str,
+    /// "" when the manifest states none.
+    version: String,
     deps: Vec<String>,
 }
 
@@ -35,7 +38,8 @@ fn manifest_ecosystem(base: &str) -> Option<&'static str> {
     })
 }
 
-/// Go `extract.IntrospectManifests`: one `package` node per manifest (keyed by package name), a
+/// Go `extract.IntrospectManifests`: one package node per manifest (keyed by package name; D-420:
+/// upstream's `code` node with `type`, `ecosystem` and `version` in `attributes`), a
 /// stub `package` node per external dependency, and `depends_on` edges. `files` are the manifests
 /// under `root` as `detect::collect_manifests` lists them (Go calls it here; the caller passes
 /// the list, so this pass has no error). A malformed or nameless manifest is skipped.
@@ -51,7 +55,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         let Some(eco) = manifest_ecosystem(&gostd::filepath::base(rel)) else {
             continue;
         };
-        let (name, deps) = parse_manifest(eco, &root.join(rel));
+        let (name, deps, version) = parse_manifest(eco, &root.join(rel));
         if name.is_empty() {
             continue;
         }
@@ -65,6 +69,8 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                 pkg_id: id,
                 name,
                 rel: rel.clone(),
+                eco,
+                version,
                 deps,
             },
         );
@@ -77,7 +83,18 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     };
     // Module nodes first, then dependency stubs, for a deterministic node order.
     for m in modules.values() {
-        res.nodes.push(package_node(&m.pkg_id, &m.name, &m.rel));
+        let mut n = stub_node(&m.pkg_id, &m.name, &m.rel);
+        n.file_type = "code".to_string();
+        for (k, v) in [
+            ("type", "package"),
+            ("ecosystem", m.eco),
+            ("version", &m.version),
+        ] {
+            if !v.is_empty() {
+                n.attributes.insert(k.to_string(), v.to_string());
+            }
+        }
+        res.nodes.push(n);
     }
     let mut stubbed: HashSet<String> = HashSet::new(); // external dep ids already emitted
     for m in modules.values() {
@@ -97,7 +114,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         for dep in dep_names {
             let dep_id = make_id(&["pkg", dep]);
             if !modules.contains_key(&dep_id) && stubbed.insert(dep_id.clone()) {
-                res.nodes.push(package_node(&dep_id, dep, &m.rel));
+                res.nodes.push(stub_node(&dep_id, dep, &m.rel));
             }
             res.edges.push(Edge {
                 source: m.pkg_id.clone(),
@@ -114,8 +131,8 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     res
 }
 
-/// A `package` node anchored to line 1 of `rel`.
-fn package_node(id: &str, label: &str, rel: &str) -> Node {
+/// A dependency stub: a `package` node anchored to line 1 of `rel`.
+fn stub_node(id: &str, label: &str, rel: &str) -> Node {
     Node {
         id: id.to_string(),
         label: label.to_string(),
@@ -126,18 +143,25 @@ fn package_node(id: &str, label: &str, rel: &str) -> Node {
     }
 }
 
+/// Name, dependency names, version.
+type Parsed = (String, Vec<String>, String);
+
 /// Go `parseManifest`: the package name and dependency names; a read or parse failure gives an
-/// empty name, so the caller skips the manifest.
-fn parse_manifest(eco: &str, path: &Path) -> (String, Vec<String>) {
+/// empty name, so the caller skips the manifest. The third value is the version, "" for none.
+fn parse_manifest(eco: &str, path: &Path) -> Parsed {
     let Ok(src) = std::fs::read(path) else {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     };
     match eco {
-        "go" => parse_go_mod(&super::builder::go_text(&src)),
+        // upstream reads no version from `go.mod`
+        "go" => {
+            let (name, deps) = parse_go_mod(&super::builder::go_text(&src));
+            (name, deps, String::new())
+        }
         "python" | "cargo" => match toml::decode(&src) {
             Ok(data) if eco == "python" => parse_pyproject(&data),
             Ok(data) => parse_cargo(&data),
-            Err(_) => (String::new(), Vec::new()),
+            Err(_) => Parsed::default(),
         },
         "apm" => parse_apm(&src),
         _ => parse_pom(&src),
@@ -146,12 +170,12 @@ fn parse_manifest(eco: &str, path: &Path) -> (String, Vec<String>) {
 
 /// Upstream `_parse_apm`: `name` and the `dependencies` list or map (`_coerce_deps`); a file that
 /// is not a YAML map gives an empty name.
-fn parse_apm(src: &[u8]) -> (String, Vec<String>) {
+fn parse_apm(src: &[u8]) -> Parsed {
     let Ok(text) = std::str::from_utf8(src) else {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     };
     let Ok(yaml_rs::Value::Map(map)) = yaml_rs::load(text) else {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     };
     let get = |key: &str| {
         map.iter()
@@ -172,7 +196,8 @@ fn parse_apm(src: &[u8]) -> (String, Vec<String>) {
             .collect(),
         _ => Vec::new(),
     };
-    (name.to_string(), deps)
+    let version = get("version").and_then(yaml_rs::Value::as_str);
+    (name.to_string(), deps, version.unwrap_or("").to_string())
 }
 
 static GO_MODULE_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^module\s+(\S+)"));
@@ -231,11 +256,11 @@ fn as_str(v: Option<&Value>) -> &str {
 
 /// Go `parseCargo`: `[package].name` and the runtime dependency names of `[dependencies]` and
 /// every `[target.<cfg>.dependencies]` (cfgs sorted). A virtual workspace root has no name.
-fn parse_cargo(data: &Table) -> (String, Vec<String>) {
+fn parse_cargo(data: &Table) -> Parsed {
     let pkg = as_table(data.get("package"));
     let name = as_str(pkg.and_then(|p| p.get("name")));
     if name.is_empty() {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     }
     let mut deps = cargo_dep_names(data.get("dependencies"));
     if let Some(targets) = as_table(data.get("target")) {
@@ -245,7 +270,9 @@ fn parse_cargo(data: &Table) -> (String, Vec<String>) {
             }
         }
     }
-    (name.to_string(), deps)
+    // `version.workspace = true` is a table: no version, as upstream
+    let version = as_str(pkg.and_then(|p| p.get("version")));
+    (name.to_string(), deps, version.to_string())
 }
 
 /// Go `cargoDepNames`: the keys of a dependency table, sorted; nothing for a non-table.
@@ -269,7 +296,7 @@ fn pep508_name(spec: &str) -> &str {
 
 /// Go `parsePyproject`: the name and dependency names of PEP 621 `[project]` or Poetry
 /// `[tool.poetry]`.
-fn parse_pyproject(data: &Table) -> (String, Vec<String>) {
+fn parse_pyproject(data: &Table) -> Parsed {
     let proj = as_table(data.get("project"));
     let poetry = as_table(as_table(data.get("tool")).and_then(|t| t.get("poetry")));
     let mut name = as_str(proj.and_then(|p| p.get("name")));
@@ -277,7 +304,11 @@ fn parse_pyproject(data: &Table) -> (String, Vec<String>) {
         name = as_str(poetry.and_then(|p| p.get("name")));
     }
     if name.is_empty() {
-        return (String::new(), Vec::new());
+        return Parsed::default();
+    }
+    let mut version = as_str(proj.and_then(|p| p.get("version")));
+    if version.is_empty() {
+        version = as_str(poetry.and_then(|p| p.get("version")));
     }
     let mut deps = Vec::new();
     if let Some(Value::Array(arr)) = proj.and_then(|p| p.get("dependencies")) {
@@ -298,7 +329,7 @@ fn parse_pyproject(data: &Table) -> (String, Vec<String>) {
             }
         }
     }
-    (name.to_string(), deps)
+    (name.to_string(), deps, version.to_string())
 }
 
 /// Go `xmlElem.childText`: the trimmed text of the first child named `local`, else "".
@@ -314,13 +345,13 @@ static POM_PLACEHOLDER: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile
 /// Go `parsePom`: `groupId:artifactId` (or the bare artifactId) and the coordinates of every
 /// `project/dependencies/dependency` and `project/profiles/profile/dependencies/dependency` in
 /// the root's namespace, `${...}` properties resolved.
-fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
+fn parse_pom(text: &[u8]) -> Parsed {
     let Ok(root) = gostd::xml::unmarshal_element(text) else {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     };
     let aid = child_text(&root, "artifactId");
     if aid.is_empty() {
-        return (String::new(), Vec::new());
+        return Parsed::default();
     }
     let mut parent: Option<&Element> = None;
     let mut props: BTreeMap<String, String> = BTreeMap::new();
@@ -371,6 +402,11 @@ fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
         })
     };
     let gid = resolve(gid);
+    let mut version = child_text(&root, "version");
+    if version.is_empty() {
+        version = parent_text("version");
+    }
+    let version = resolve(version);
     let name = if gid.is_empty() {
         aid.to_string()
     } else {
@@ -405,7 +441,7 @@ fn parse_pom(text: &[u8]) -> (String, Vec<String>) {
             }
         }
     }
-    (name, deps)
+    (name, deps, version)
 }
 
 #[cfg(test)]

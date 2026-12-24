@@ -1189,6 +1189,8 @@ fn resolve_all(
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
                         if n.file_type != "code"
+                            // a package name is no type
+                            || n.is_package()
                             || n.source_file.is_empty()
                             || l.ends_with(')')
                             || l.starts_with('.')
@@ -2754,7 +2756,7 @@ impl RsCrates {
         let pkgs: Vec<&Node> = results
             .iter()
             .flat_map(|r| &r.nodes)
-            .filter(|n| n.file_type == "package" && path::base(&n.source_file) == "Cargo.toml")
+            .filter(|n| n.is_package() && path::base(&n.source_file) == "Cargo.toml")
             .collect();
         for n in &pkgs {
             dirs.insert(path::dir(&n.source_file));

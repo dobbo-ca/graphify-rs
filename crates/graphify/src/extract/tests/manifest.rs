@@ -45,8 +45,8 @@ fn assert_package_graph(root: &Path, files: &[&str], module: &str, deps: &[&str]
         panic!("missing module node {mod_id:?}; have {:?}", res.nodes);
     };
     assert!(
-        m.file_type == "package" && m.label == module,
-        "module node = {m:?}, want file_type=package label={module:?}"
+        m.file_type == "code" && m.is_package() && m.label == module,
+        "module node = {m:?}, want a code package node label={module:?}"
     );
 
     let mut edges = BTreeSet::new();
