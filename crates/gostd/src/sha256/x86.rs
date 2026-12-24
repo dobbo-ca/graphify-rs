@@ -25,29 +25,35 @@ unsafe fn compress_ni(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 
     for block in blocks {
         let (save0, save1) = (s0, s1);
-        let mut m = [_mm_setzero_si128(); 4];
-        for i in 0..16 {
-            let cur = i % 4;
-            if i < 4 {
-                // SAFETY: 16 bytes at offset 16 * i < 64 of the 64-byte block.
-                let v = unsafe { _mm_loadu_si128(block[16 * i..].as_ptr().cast()) };
-                m[cur] = _mm_shuffle_epi8(v, mask);
-            }
-            // SAFETY: K has 64 words; 4 * i + 4 <= 64.
-            let k = unsafe { _mm_loadu_si128(K[4 * i..].as_ptr().cast()) };
-            let wk = _mm_add_epi32(m[cur], k);
-            s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
-            if (3..15).contains(&i) {
-                let next = (i + 1) % 4;
-                let t = _mm_alignr_epi8::<4>(m[cur], m[(i + 3) % 4]);
-                m[next] = _mm_sha256msg2_epu32(_mm_add_epi32(m[next], t), m[cur]);
-            }
-            s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32::<0x0E>(wk));
-            if (1..13).contains(&i) {
-                let prev = (i + 3) % 4;
-                m[prev] = _mm_sha256msg1_epu32(m[prev], m[cur]);
-            }
+        // A reference: the dead last branches of `rounds!` would else raise `unused_assignments`.
+        let m = &mut [_mm_setzero_si128(); 4];
+        for (j, mj) in m.iter_mut().enumerate() {
+            // SAFETY: 16 bytes at offset 16 * j < 64 of the 64-byte block.
+            let v = unsafe { _mm_loadu_si128(block[16 * j..].as_ptr().cast()) };
+            *mj = _mm_shuffle_epi8(v, mask);
         }
+        // Four rounds per step, written out 16 times. As a `for` loop, LLVM left rounds 16..64
+        // as a runtime loop with branches and the message words on the stack (#448).
+        macro_rules! rounds {
+            ($($i:literal)*) => {$({
+                let cur = $i % 4;
+                // SAFETY: K has 64 words; 4 * i + 4 <= 64.
+                let k = unsafe { _mm_loadu_si128(K[4 * $i..].as_ptr().cast()) };
+                let wk = _mm_add_epi32(m[cur], k);
+                s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
+                if (3..15).contains(&$i) {
+                    let next = ($i + 1) % 4;
+                    let t = _mm_alignr_epi8::<4>(m[cur], m[($i + 3) % 4]);
+                    m[next] = _mm_sha256msg2_epu32(_mm_add_epi32(m[next], t), m[cur]);
+                }
+                s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32::<0x0E>(wk));
+                if (1..13).contains(&$i) {
+                    let prev = ($i + 3) % 4;
+                    m[prev] = _mm_sha256msg1_epu32(m[prev], m[cur]);
+                }
+            })*};
+        }
+        rounds!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
         s0 = _mm_add_epi32(s0, save0);
         s1 = _mm_add_epi32(s1, save1);
     }
