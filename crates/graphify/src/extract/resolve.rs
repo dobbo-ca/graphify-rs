@@ -38,8 +38,8 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV,
-    RS_USED_RECV, rs_root_path,
+    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_SHADOWED_RECV,
+    RS_TYPED_RECV, RS_USED_RECV, rs_root_path,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -4103,9 +4103,9 @@ impl<'a> Binder<'a, '_> {
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 // D-152: a function passed or listed as a value.
-                let macro_arg = c.recv == RS_MACRO_ARG_RECV;
+                let macro_arg = c.recv.starts_with(RS_MACRO_ARG_RECV);
                 if macro_arg {
-                    c.recv.clear();
+                    c.recv.drain(..RS_MACRO_ARG_RECV.len());
                 }
                 let ind = c.recv.starts_with(INDIRECT_RECV);
                 if ind {
@@ -4271,7 +4271,8 @@ impl<'a> Binder<'a, '_> {
                     c.recv = orig.to_string();
                 }
                 // `module::f()`: the callee is a free function.
-                let local_var = c.recv == RS_LOCAL_RECV;
+                let shadowed_name = c.recv == RS_SHADOWED_RECV;
+                let local_var = shadowed_name || c.recv == RS_LOCAL_RECV;
                 if local_var {
                     c.recv.clear();
                 }
@@ -5525,7 +5526,11 @@ impl<'a> Binder<'a, '_> {
                 // D-423 (#339): a call that the file's own names resolve is EXTRACTED, as
                 // upstream: a bare call (in Rust, of no method), or `self.m()` of the caller's
                 // own class. A Go receiver call, a PHP `self::f()` and a macro-argument call stay guesses.
-                if relation == Relation::CALLS && !macro_arg && text(id_file, &tgt) == r.file {
+                if relation == Relation::CALLS
+                    && !macro_arg
+                    && !shadowed_name
+                    && text(id_file, &tgt) == r.file
+                {
                     let lexical_call = if c.recv.is_empty() {
                         !r.file.ends_with(".rs") || text(owner, &tgt).is_empty()
                     } else {
