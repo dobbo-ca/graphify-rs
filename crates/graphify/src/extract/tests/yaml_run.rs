@@ -1,0 +1,67 @@
+//! #566: the `run:` steps of a workflow are read as bash.
+
+use crate::extract::extract::file_from_bytes;
+use crate::extract::kinds;
+use crate::extract::resolve::resolve;
+
+#[test]
+fn run_steps_reach_the_scripts_they_run_and_source() {
+    kinds::register_kinds();
+    let ci = "on: push
+defaults:
+  run:
+    working-directory: scripts
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          source ./lib.sh
+          ./build.sh ${{ matrix.x }}
+      - run: python3 \"$GITHUB_WORKSPACE/tools/gen.py\"
+      - run: ./skipped.sh
+        shell: pwsh
+  b:
+    runs-on: windows-latest
+    steps:
+      - run: ./skipped.sh
+";
+    let files = [
+        (".github/workflows/ci.yml", ci),
+        ("scripts/lib.sh", "x() { :; }\n"),
+        ("scripts/build.sh", "echo\n"),
+        ("scripts/skipped.sh", "echo\n"),
+        ("tools/gen.py", "x = 1\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = resolve(&results, &rels, 1);
+    let file = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.source_file.clone())
+    };
+    let mut got: Vec<(String, String, Option<String>)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.source_file.to_string() == ".github/workflows/ci.yml")
+        .filter(|e| e.relation.as_str() != "contains")
+        .map(|e| (e.relation.to_string(), e.loc().to_string(), file(&e.target)))
+        .collect();
+    got.sort();
+    let want =
+        |rel: &str, loc: &str, f: &str| (rel.to_string(), loc.to_string(), Some(f.to_string()));
+    assert_eq!(
+        got,
+        [
+            want("calls", "L11", "scripts/build.sh"),
+            want("imports_from", "L10", "scripts/lib.sh"),
+            want("invokes", "L12", "tools/gen.py"),
+        ],
+        "{got:?}"
+    );
+}

@@ -17,6 +17,16 @@ static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `extractBash`: `None` when the parse budget stops the parse (see `builder`). Function
 /// definitions, `source`/`.` includes and call edges out of a shell script.
 pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
+    extract_bash_with(rel, src, HashMap::new())
+}
+
+/// [`extract_bash`] with directory variables set from outside, each relative to the script's
+/// own directory (a workflow step's `GITHUB_WORKSPACE`).
+pub(super) fn extract_bash_with(
+    rel: &str,
+    src: &[u8],
+    vars: HashMap<String, String>,
+) -> Option<Result> {
     parse_root(src, bash::language(), |root| {
         let mut b = Builder::new(rel);
         // Collect all function names first so a command that invokes a script is not
@@ -28,7 +38,7 @@ pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
         let label = format!("{} script", gostd::filepath::base(rel));
         b.add_node(&entry, &label, model_line(1));
         b.contains(&entry, model_line(1));
-        bash_items(&mut b, root, src, &funcs, &set);
+        bash_items(&mut b, root, src, &funcs, &set, vars);
         b.res
     })
 }
@@ -162,13 +172,13 @@ fn bash_items(
     src: &[u8],
     funcs: &HashSet<String>,
     set: &HashSet<String>,
+    // D-145: file-scope variables holding a directory relative to the script's own.
+    mut vars: HashMap<String, String>,
 ) {
     // callers[0] is file scope; each stack entry is a statement with its caller's index.
     let mut callers: Vec<String> = vec![String::new()];
     let mut stack: Vec<(Node<'_>, usize)> = Vec::new();
     let mut buf: Vec<Node<'_>> = Vec::new();
-    // D-145: file-scope variables holding a directory relative to the script's own.
-    let mut vars: HashMap<String, String> = HashMap::new();
     n.children(&mut buf);
     // D-184: `export`/`readonly`/`declare`/`local` commands directly under the program.
     let top: HashSet<u32> = buf
