@@ -3641,8 +3641,11 @@ impl<'a> Binder<'a, '_> {
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<String> = ids2(self.local, typed_file, typed).to_vec();
                     if cls.is_empty() {
+                        // A Rust `use` path picks its files below, whatever the import
+                        // graph holds: a root or nested `use` list gives it no edge.
                         cls = keep(ids(self.global, typed), |id| {
-                            typed_file == r.file && sym_imp(id)
+                            !hint.is_empty()
+                                || typed_file == r.file && sym_imp(id)
                                 || imported.has(typed_file, text(id_file, id))
                         });
                     }
