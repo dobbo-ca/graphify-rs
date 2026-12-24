@@ -1,10 +1,11 @@
 //! Go 1.27.4 regexp (RE2): the leftmost-first matcher over `regexp::syntax` programs. A match
-//! runs on `backtrack` or on the NFA machine of `exec`, as in Go; the onepass engine is deferred
-//! (#383). All Go engines give the same results. Strings and byte slices are searched as bytes; the `str` methods slice the subject at
+//! runs on `onepass`, on `backtrack` or on the NFA machine of `exec`, as in Go. All three give
+//! the same results. Strings and byte slices are searched as bytes; the `str` methods slice the subject at
 //! match positions, which are always rune boundaries.
 
 mod backtrack;
 mod exec;
+mod onepass;
 pub mod syntax;
 
 use crate::strconv;
@@ -29,6 +30,10 @@ pub struct Regexp {
     min_input_len: usize,
     /// Shorter inputs run on `backtrack` (Go `maxBitStateLen`).
     max_bit_state_len: usize,
+    /// The one-pass program, if the pattern has one (Go `onepass`).
+    one_pass: Option<onepass::OnePass>,
+    /// The pc after the literal prefix of a one-pass program (Go `prefixEnd`).
+    prefix_end: u32,
 }
 
 impl Regexp {
@@ -41,9 +46,15 @@ impl Regexp {
         let min_input_len = min_input_len(&re);
         let prog = syntax::compile(&re)?;
         let cond = prog.start_cond();
-        let prefix = prog.prefix().0;
+        let one_pass = onepass::compile(&prog);
+        let (prefix, prefix_end, max_bit_state_len) = match one_pass {
+            Some(_) => {
+                let (prefix, end) = onepass::prefix(&prog);
+                (prefix, end, 0)
+            }
+            None => (prog.prefix().0, 0, backtrack::max_bit_state_len(&prog)),
+        };
         let prefix_rune = prefix.chars().next();
-        let max_bit_state_len = backtrack::max_bit_state_len(&prog);
         Ok(Regexp {
             expr: expr.to_string(),
             prog,
@@ -54,6 +65,8 @@ impl Regexp {
             cond,
             min_input_len,
             max_bit_state_len,
+            one_pass,
+            prefix_end,
         })
     }
 
@@ -80,11 +93,14 @@ impl Regexp {
         &self.subexp_names
     }
 
-    /// Go `Regexp.find` (exec.go:521) without the reader and onepass paths: the
+    /// Go `Regexp.find` (exec.go:521) without the reader path: the
     /// leftmost-first match in `b` from `pos`, as `ncap` positions (-1 for an unset group).
     fn find(&self, b: &[u8], pos: usize, ncap: usize) -> Option<Vec<isize>> {
         if b.len() < self.min_input_len {
             return None;
+        }
+        if let Some(p) = &self.one_pass {
+            return onepass::find(self, p, b, pos, ncap);
         }
         if b.len() < self.max_bit_state_len {
             return backtrack::find(self, b, pos, ncap);
