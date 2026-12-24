@@ -155,7 +155,8 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
     run(&["checkout", "-q", "--detach", sha])?;
     // `checkout` can exit 0 and leave a file out (`A` beside `a/` on a case-insensitive disk).
     // Its `error:` lines are no test: some leave the file complete (`working-tree-encoding`).
-    let gone = run(&["ls-files", "-z", "--deleted"])?;
+    // Removed or another type: a directory in a file's place counts, content is not compared.
+    let gone = run(&["diff-files", "-z", "--name-only", "--diff-filter=DT"])?;
     if let Some(first) = gone.split(|&c| c == 0).find(|n| !n.is_empty()) {
         return Err(fail(format!(
             "{} was not written",
