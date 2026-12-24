@@ -838,3 +838,32 @@ fn test_js_import_declaration_when_alone() {
         &[],
     );
 }
+
+// #637: a destructured require in a function draws its imports edges, and binds no name for
+// the rest of the file.
+#[test]
+fn a_destructured_require_in_a_function_imports_the_names() {
+    crate::extract::kinds::register_kinds();
+    let got = edge_set(
+        &[
+            ("m.js", "export function a() {}\nexport function b() {}\n"),
+            (
+                "n.js",
+                "function f() { const { a, b: c } = require('./m'); }\nfunction g() { a(); }\n\
+                 function h() { const { a: { x }, b: y = 1 } = require('./m'); }\n",
+            ),
+        ],
+        &["imports", "imports_from", "calls"],
+    );
+    check_edges(
+        &got,
+        &[
+            "n.js:f() imports_from m.js:m.js",
+            "n.js:f() imports m.js:a()",
+            "n.js:f() imports m.js:b()",
+            "n.js:h() imports m.js:a()",
+            "n.js:h() imports m.js:b()",
+        ],
+        &["n.js:n.js imports m.js:a()"],
+    );
+}
