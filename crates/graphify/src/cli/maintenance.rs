@@ -362,6 +362,31 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     }
 }
 
+/// Upstream `check-update` (`watch.py` `check_update`): reports the `needs_update` flag of
+/// `<path>`'s out directory. Cron-safe: a pending update is not a failure.
+pub(super) fn cmd_check_update(
+    args: &[OsString],
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let Some(arg) = args.first() else {
+        w!(stderr, "Usage: graphify check-update <path>\n")?;
+        return Err(Error::Exit(1));
+    };
+    let path = std::fs::canonicalize(arg)
+        .or_else(|_| std::path::absolute(arg))
+        .map_err(msg)?;
+    let root = go_lossy(path.as_os_str().as_encoded_bytes());
+    if Path::new(&out_dir_for(&root)).join("needs_update").exists() {
+        w!(
+            stdout,
+            "[graphify check-update] Pending non-code changes in {root}.\n\
+             [graphify check-update] Run `/graphify --update` to apply semantic re-extraction.\n"
+        )?;
+    }
+    Ok(())
+}
+
 /// Go `cmdWatch`: `watch [path]` (`args[0]`, default `.`).
 pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     // #570, D-323: `watch` takes no option; Go watches a path named like one, or drops it.

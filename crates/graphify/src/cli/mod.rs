@@ -179,6 +179,8 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"reflect" => reflect::cmd_reflect(rest, stdout),
         // Upstream `prs.py` (#446).
         b"prs" => prs::cmd_prs(rest, stdout, stderr),
+        b"check-update" => maintenance::cmd_check_update(rest, stdout, stderr),
+        b"provider" => cmd_provider(rest, stdout, stderr),
         b"-h" | b"--help" | b"help" => usage(stdout),
         other => Err(Error::Msg(format!(
             "unknown command {}",
@@ -200,6 +202,22 @@ fn must_arg(stderr: Out<'_>, usage: &str) -> i32 {
     match w!(stderr, "usage: graphify {usage}\n") {
         Err(_) => 0,
         Ok(()) => 2,
+    }
+}
+
+/// Upstream `provider`, D-493: no semantic backend here takes a registered provider.
+fn cmd_provider(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    const ONLY: &str = "the only semantic backend is bedrock, with a fixed model and region";
+    let sub = args.first().map(|a| a.as_encoded_bytes());
+    match sub {
+        Some(b"list") => w!(stdout, "No custom providers: {ONLY}.\n"),
+        Some(b"add" | b"show" | b"remove") => Err(Error::Msg(format!(
+            "custom providers are not supported: {ONLY}"
+        ))),
+        _ => {
+            w!(stderr, "Usage: graphify provider [add|list|show|remove]\n")?;
+            sub.map_or(Ok(()), |_| Err(Error::Exit(1)))
+        }
     }
 }
 
@@ -252,6 +270,8 @@ usage:
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
+  graphify check-update <path>  say if <path>/graphify-out/needs_update flags a pending semantic re-extraction; always exits 0
+  graphify provider list       custom LLM providers are not supported (the only semantic backend is bedrock)
   graphify version             print version"#
     )
 }
