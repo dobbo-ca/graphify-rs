@@ -75,6 +75,8 @@ skip="$skip 008 026 057 058 "
 # D-196: .md page labels are file names and curl keeps more .md pages: ggo-testdata god-nodes
 # (033) and the curl build, update and validate counts (046, 047, 050)
 skip="$skip 033 046 047 050 "
+# D-320: `hook install` names four hooks and `hook status` lists four
+skip="$skip 063 064 "
 
 # transcripts: every one the Rust side wrote
 for f in "$rs"/t/*; do
@@ -100,21 +102,11 @@ diff -r -I "$mg" -I "$cn" $ex --exclude=upstream --exclude=curl --exclude=ggo --
 g=corpus/nonutf8/graph.json
 diff -a -I "$mg" -I "$cn" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
 
-# hook files
-# D-117: the Rust hooks resolve the root with a ROOT_SNIPPET and run `update "$_gfy_root"`; strip the
-# snippet and restore Go's `$(git rev-parse --show-toplevel)` before the byte comparison
-# D-245: the Rust hooks run `reflect` after the update, so the update is not `exec`ed; strip the
-# reflect suffix and restore Go's `exec `
-hk=$(mktemp -d)
-cp -R "$rs/hook" "$hk/hook"
-for f in post-commit post-merge post-checkout; do
-  [ -f "$hk/hook/$f" ] || continue
-  sed -e 's/^\(.* update "\$_gfy_root" .*\) && cd "\$_gfy_root" && ls .* reflect >\/dev\/null 2>&1/exec \1/' \
-    -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
-    -e 's/"\$_gfy_root"/"$(git rev-parse --show-toplevel)"/' "$hk/hook/$f" > "$hk/hook/$f.n" && mv "$hk/hook/$f.n" "$hk/hook/$f"
+# git config of `hook install`. D-320, D-321: the hook files and the `hook` transcripts differ from
+# Go's on purpose and are not compared (063, 064 in the skip list above)
+for f in gitattributes gitconfig.txt; do
+  diff "$go/hook/$f" "$rs/hook/$f" || bad "hook/$f"
 done
-diff -r "$go/hook" "$hk/hook" || bad hook
-rm -rf "$hk"
 
 # /work copies the Rust side made (the merge-driver result). D-179: all are made from the ggo
 # graph.json, whose colliding .md file labels differ from Go's, so none is compared byte for byte

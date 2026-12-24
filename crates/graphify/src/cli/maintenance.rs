@@ -5,22 +5,25 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join, rel};
 use gostd::strconv::quote;
-use gostd::strings::trim_space;
+use gostd::strings::{fields, trim_space};
 
 use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy};
 
-/// Go `hookMarker`: tags hook scripts graphify wrote.
+/// Go `hookMarker`: the first line of graphify's block in a hook script.
 const HOOK_MARKER: &str = "# graphify-managed hook";
+
+/// D-321: the last line of the block, so the rest of a shared hook file stays the user's.
+const HOOK_END: &str = "# graphify-managed hook end";
 
 /// Go `mergeAttrLine`: wires `graphify-out/graph.json` to the union merge driver.
 const MERGE_ATTR_LINE: &str = "graphify-out/graph.json merge=graphify";
@@ -44,12 +47,68 @@ fi
 [ -n \"$_gfy_root\" ] || _gfy_root=$(git rev-parse --show-toplevel)
 ";
 
-/// Upstream `hooks.py` (#356): after the rebuild, refresh LESSONS.md when saved outcomes exist.
-const REFLECT_SNIPPET: &str =
-    " && cd \"$_gfy_root\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && ";
+/// D-320 (upstream `_HOOK_SCRIPT`): a rebase or merge in progress rebuilds at its end.
+const COMMIT_GUARDS: &str = "\
+[ -d \"$_gfy_gd/rebase-merge\" ] && exit 0
+[ -d \"$_gfy_gd/rebase-apply\" ] && exit 0
+[ -f \"$_gfy_gd/MERGE_HEAD\" ] && exit 0
+_gfy_todo=$_gfy_gd/sequencer/todo
+if [ -f \"$_gfy_todo\" ]; then
+  # A range cherry-pick or revert rebuilds after its last step only. The first todo line must be
+  # the commit just made: `git reset` can leave a stale sequencer/ behind.
+  IFS= read -r _gfy_step < \"$_gfy_todo\"
+  _gfy_subj=${_gfy_step#* }
+  _gfy_subj=${_gfy_subj#* }
+  _gfy_head=$(git log -1 --format=%s 2>/dev/null)
+  case ${_gfy_step%% *} in
+    pick) [ \"$_gfy_head\" = \"$_gfy_subj\" ] ;;
+    revert) [ \"$_gfy_head\" = \"Revert \\\"$_gfy_subj\\\"\" ] ;;
+    *) false ;;
+  esac && [ \"$(grep -c . \"$_gfy_todo\")\" -gt 1 ] && exit 0
+fi
+";
 
-/// Go `managedGitHooks`.
-const MANAGED_GIT_HOOKS: [&str; 3] = ["post-commit", "post-merge", "post-checkout"];
+/// D-320 (upstream `_CHECKOUT_SCRIPT`).
+const CHECKOUT_STATE_GUARDS: &str = "\
+[ -d \"$_gfy_gd/rebase-merge\" ] && exit 0
+[ -d \"$_gfy_gd/rebase-apply\" ] && exit 0
+[ -f \"$_gfy_gd/MERGE_HEAD\" ] && exit 0
+[ -f \"$_gfy_gd/CHERRY_PICK_HEAD\" ] && exit 0
+";
+
+/// D-320 (upstream `_MERGE_SCRIPT`): no `MERGE_HEAD` check, git deletes it after this hook.
+const MERGE_GUARDS: &str = "\
+[ -d \"$_gfy_gd/rebase-merge\" ] && exit 0
+[ -d \"$_gfy_gd/rebase-apply\" ] && exit 0
+[ -f \"$_gfy_gd/CHERRY_PICK_HEAD\" ] && exit 0
+";
+
+/// D-320 (upstream `_REWRITE_SCRIPT`): git feeds the rewritten commits on stdin; `amend` already
+/// ran post-commit. No `rebase-merge` check: git removes that directory after this hook.
+const REWRITE_GUARDS: &str = "[ -t 0 ] || cat >/dev/null\n[ \"${1:-}\" = \"rebase\" ] || exit 0\n";
+
+/// D-320: the detached rebuild (`$1` graphify, `$2` the tree). One runs per output directory; a
+/// hook that fires meanwhile leaves `.hook-pending` and the running one goes again. A lock whose
+/// process is gone is removed. Holds no single quote: it is a single-quoted `sh -c` argument.
+const RUNNER: &str = "\
+o=${GRAPHIFY_OUT:-graphify-out}
+true >\"$o/.hook-pending\"
+while [ -e \"$o/.hook-pending\" ]; do
+  if ! mkdir \"$o/.hook-lock\" 2>/dev/null; then
+    p=$(cat \"$o/.hook-lock/pid\" 2>/dev/null)
+    [ -n \"$p\" ] && ! kill -0 \"$p\" 2>/dev/null || exit 0
+    rm -rf \"$o/.hook-lock\"
+    continue
+  fi
+  echo $$ >\"$o/.hook-lock/pid\"
+  rm -f \"$o/.hook-pending\"
+  \"$1\" update \"$2\" && ls \"$o\"/memory/*.md >/dev/null 2>&1 && \"$1\" reflect
+  rm -rf \"$o/.hook-lock\"
+done
+";
+
+/// Go `managedGitHooks`, plus `post-rewrite` (D-320).
+const MANAGED_GIT_HOOKS: [&str; 4] = ["post-commit", "post-merge", "post-checkout", "post-rewrite"];
 
 const HOOK_USAGE: &str = "usage: graphify hook <install|uninstall|status> [path]";
 
@@ -85,10 +144,57 @@ fn self_exe() -> Result<String, Error> {
         .map_err(|e| path_error("readlink", Path::new("/proc/self/exe"), &e))
 }
 
-/// Go `strings.Contains(string(b), hookMarker)`.
+/// `s` as one `sh` word that nothing expands.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The byte range of graphify's block: the `HOOK_MARKER` line through the `HOOK_END` line.
+fn block_span(b: &[u8]) -> Option<(usize, usize)> {
+    let (mut at, mut start) = (0, None);
+    for line in b.split_inclusive(|&c| c == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        if text == HOOK_MARKER.as_bytes() {
+            start = Some(at);
+        }
+        at += line.len();
+        if text == HOOK_END.as_bytes() {
+            return start.map(|s| (s, at));
+        }
+    }
+    None
+}
+
+/// Whether a line of `b` starts graphify's block.
 fn has_marker(b: &[u8]) -> bool {
-    b.windows(HOOK_MARKER.len())
-        .any(|w| w == HOOK_MARKER.as_bytes())
+    b.split(|&c| c == b'\n')
+        .any(|l| l == HOOK_MARKER.as_bytes())
+}
+
+/// A hook file graphify wrote before the block had an end: the whole file is graphify's.
+fn is_old_hook(b: &[u8]) -> bool {
+    block_span(b).is_none() && b.starts_with(format!("#!/bin/sh\n{HOOK_MARKER}\n").as_bytes())
+}
+
+/// Whether a `sh` block can be appended to this hook: no `#!` line (git and husky then run it
+/// with `sh`), or a shell's.
+fn is_shell(b: &[u8]) -> bool {
+    if b.contains(&0) {
+        return false;
+    }
+    let first = b.split(|&c| c == b'\n').next().unwrap_or_default();
+    let Some(line) = first.strip_prefix(b"#!") else {
+        return true;
+    };
+    let line = go_lossy(line);
+    let mut words = fields(&line).into_iter().map(|w| w.rsplit('/').next());
+    let mut name = words.next().flatten();
+    if name == Some("env") {
+        name = words
+            .find(|w| !w.is_some_and(|w| w.starts_with('-')))
+            .flatten();
+    }
+    matches!(name, Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"))
 }
 
 /// Go `strings.TrimSpace(line) == mergeAttrLine`.
@@ -279,43 +385,115 @@ fn resolve_hooks_dir(root: &Path) -> Result<(PathBuf, PathBuf), Error> {
     if inside || real_path(&effective) == real_path(&dir) {
         dir.clone_from(&effective);
     }
+    let mut effective = effective;
+    // Upstream `_user_hooks_dir`: husky 9 points core.hooksPath at `.husky/_`, wrappers it
+    // rewrites; the user's hooks are one directory up.
+    if dir == effective && base(&dir) == "_" {
+        dir = self::dir(&dir);
+        effective.clone_from(&dir);
+    }
     Ok((PathBuf::from(dir), PathBuf::from(effective)))
 }
 
-/// Go `hookScript`: the exact text `hook_install` writes for hook `h`; `self_` is Go's `self`.
-fn hook_script(h: &str, self_: &str) -> String {
+/// Go `hookScript`, D-320/D-321: the block `hook_install` puts in hook `h`. `self_` is Go's
+/// `self`; `sub` is the directory to update, relative to the work tree (empty: all of it).
+fn hook_script(h: &str, self_: &str, sub: &str) -> String {
+    let (args, state) = match h {
+        "post-commit" => ("", COMMIT_GUARDS),
+        "post-merge" => ("", MERGE_GUARDS),
+        "post-checkout" => (POST_CHECKOUT_GUARDS, CHECKOUT_STATE_GUARDS),
+        _ => (REWRITE_GUARDS, ""),
+    };
     // Root resolved at hook time: shared hooks serve every worktree.
     // D-117: with GIT_DIR exported from a subdirectory `--show-toplevel` echoes that subdirectory,
     // so derive the root from the git dir first: the parent of a primary `.git`, the dirname of a
     // linked worktree's `gitdir` file, else git's own answer.
-    let body = format!(
-        "{ROOT_SNIPPET}{exe} update \"$_gfy_root\" >/dev/null 2>&1{REFLECT_SNIPPET}{exe} reflect >/dev/null 2>&1 || true\n",
-        exe = quote(self_.as_bytes())
-    );
-    if h == "post-checkout" {
-        return format!("#!/bin/sh\n{HOOK_MARKER}\n{POST_CHECKOUT_GUARDS}{body}");
-    }
-    format!("#!/bin/sh\n{HOOK_MARKER}\n{body}")
+    // The subshell keeps each `exit` inside the block, and `(exit ...)` keeps the status of the
+    // commands before it.
+    format!(
+        r#"{HOOK_MARKER}
+_gfy_rc=$?
+(
+set +eu
+[ "${{GRAPHIFY_SKIP_HOOK:-0}}" = "1" ] && exit 0
+{args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
+cd "$_gfy_root${{_gfy_sub:+/$_gfy_sub}}" 2>/dev/null || exit 0
+# Nothing to update until a graph was built here.
+[ -d "${{GRAPHIFY_OUT:-graphify-out}}" ] || exit 0
+[ -z "${{GIT_DIR:-}}" ] || GIT_DIR=$_gfy_gd
+_gfy_log=${{GRAPHIFY_REBUILD_LOG:-$HOME/.cache/graphify-rebuild.log}}
+mkdir -p "$(dirname "$_gfy_log")" 2>/dev/null
+true >>"$_gfy_log" 2>/dev/null || _gfy_log=/dev/null
+echo "graphify: updating the graph in the background (log: $_gfy_log)" >&2
+nohup /bin/sh -c '{RUNNER}' graphify-hook {exe} "$PWD" >>"$_gfy_log" 2>&1 </dev/null &
+)
+(exit "$_gfy_rc")
+{HOOK_END}
+"#,
+        sub = sh_quote(sub),
+        exe = sh_quote(self_),
+    )
 }
 
-/// Go `hookInstall`.
+/// `root` relative to the top of its work tree, so `hook install pkg` updates `pkg` (#384).
+fn work_tree_prefix(root: &str) -> Result<String, Error> {
+    let out = match git(root).args(["rev-parse", "--show-prefix"]).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        // Inside `.git` there is no work tree, so no subdirectory of one.
+        _ => return Ok(String::new()),
+    };
+    let p = String::from_utf8(out)
+        .map_err(|_| Error::Msg(format!("{root}: the directory name is not UTF-8")))?;
+    let p = p.strip_suffix('\n').unwrap_or(&p);
+    Ok(p.strip_suffix('/').unwrap_or(p).to_string())
+}
+
+/// Go `hookInstall`. D-321: a hook the user already has gets the block appended.
 fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (hooks_dir, _) = resolve_hooks_dir(root)?;
     mkdir_all(&hooks_dir)?;
     let self_ = self_exe()?;
     let abs_root = abs(root).map_err(msg)?;
+    let sub = work_tree_prefix(&s(root))?;
     let mut installed = Vec::new();
     for h in MANAGED_GIT_HOOKS {
-        let script = hook_script(h, &self_);
+        let block = hook_script(h, &self_, &sub);
         let path = hooks_dir.join(h);
-        if fs::read(&path).is_ok_and(|b| !has_marker(&b)) {
-            w!(
-                stderr,
-                "  warning: {h} already exists and was not written by graphify — skipping\n"
-            )?;
-            continue;
-        }
-        write_file(&path, script.as_bytes(), 0o755)?;
+        let new = format!("#!/bin/sh\n{block}").into_bytes();
+        let new = match fs::read(&path) {
+            Err(_) => new,
+            Ok(b) if is_old_hook(&b) => new,
+            Ok(b) => {
+                if let Some((from, to)) = block_span(&b) {
+                    [&b[..from], block.as_bytes(), &b[to..]].concat()
+                } else if has_marker(&b) {
+                    w!(
+                        stderr,
+                        "  warning: {h} has a graphify block with no end line — skipping\n"
+                    )?;
+                    continue;
+                } else if !is_shell(&b) || fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+                {
+                    w!(
+                        stderr,
+                        "  warning: {h} already exists and is a link or not a shell script — skipping\n"
+                    )?;
+                    continue;
+                } else {
+                    w!(stdout, "appending to the existing {h} hook\n")?;
+                    if fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 == 0) {
+                        w!(
+                            stderr,
+                            "  warning: {h} is not executable, so git does not run it\n"
+                        )?;
+                    }
+                    let mut new = b.trim_ascii_end().to_vec();
+                    new.extend_from_slice(format!("\n\n{block}").as_bytes());
+                    new
+                }
+            }
+        };
+        write_file(&path, &new, 0o755)?;
         installed.push(h);
     }
     w!(
@@ -393,15 +571,32 @@ fn hook_uninstall(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), E
         let Ok(existing) = fs::read(&path) else {
             continue; // no such hook — nothing to remove
         };
-        if !has_marker(&existing) {
+        let rest = if let Some((from, to)) = block_span(&existing) {
+            let mut rest = existing[..from].trim_ascii_end().to_vec();
+            if !rest.is_empty() {
+                rest.push(b'\n');
+            }
+            rest.extend_from_slice(&existing[to..]);
+            rest
+        } else if is_old_hook(&existing) {
+            Vec::new()
+        } else {
             w!(
                 stderr,
                 "  warning: {h} was not written by graphify — skipping\n"
             )?;
             continue;
+        };
+        if matches!(
+            rest.trim_ascii(),
+            b"" | b"#!/bin/sh" | b"#!/bin/bash" | b"#!/usr/bin/env sh" | b"#!/usr/bin/env bash"
+        ) {
+            fs::remove_file(&path).map_err(|e| path_error("remove", &path, &e))?;
+            w!(stdout, "removed {h}\n")?;
+        } else {
+            write_file(&path, &rest, 0o755)?;
+            w!(stdout, "removed graphify from {h}\n")?;
         }
-        fs::remove_file(&path).map_err(|e| path_error("remove", &path, &e))?;
-        w!(stdout, "removed {h}\n")?;
     }
     unregister_merge_driver(&s(root), stderr)
 }
@@ -454,10 +649,18 @@ fn hook_status(root: &Path, stdout: Out<'_>) -> Result<(), Error> {
     for h in MANAGED_GIT_HOOKS {
         let mut state = "not installed".to_string();
         if let Ok(existing) = fs::read(join(&[&hooks_dir, h]))
-            && has_marker(&existing)
+            && (block_span(&existing).is_some() || is_old_hook(&existing))
         {
             state = "installed".to_string();
-            if existing != hook_script(h, &self_).as_bytes() {
+            let block = block_span(&existing).map_or(&[][..], |(a, b)| &existing[a..b]);
+            // The subdirectory of `hook install <dir>` is not part of being up to date.
+            let without_sub = |b: &[u8]| -> Vec<u8> {
+                b.split(|&c| c == b'\n')
+                    .filter(|l| !l.starts_with(b"_gfy_sub="))
+                    .collect::<Vec<_>>()
+                    .join(&b'\n')
+            };
+            if without_sub(block) != without_sub(hook_script(h, &self_, "").as_bytes()) {
                 state += " (out of date: run graphify hook install)";
             }
             if effective != hooks_dir {
@@ -529,6 +732,9 @@ mod hook_mergedriver_tests;
 #[cfg(test)]
 #[path = "tests/hook_postcheckout.rs"]
 mod hook_postcheckout_tests;
+#[cfg(test)]
+#[path = "tests/hook_run.rs"]
+mod hook_run_tests;
 #[cfg(test)]
 #[path = "tests/maint_util.rs"]
 pub(crate) mod maint_util;
