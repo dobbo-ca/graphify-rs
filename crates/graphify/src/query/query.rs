@@ -284,25 +284,23 @@ impl Graph {
         if let Some(i) = s.rfind("::")
             && i > 0
             && i + 2 < s.len()
+            && let Some(r) = one_of(s, in_file(nodes(), &s[..i], &s[i + 2..]))?
         {
-            let (path, sym) = (to_lower(&s[..i]), to_lower(&s[i + 2..]));
-            let suffix = format!("/{path}");
-            let hits: Vec<&Node> = nodes()
-                .filter(|n| {
-                    let at = |f: &str| {
-                        let sf = to_lower(f);
-                        sf == path || sf.ends_with(&suffix)
-                    };
-                    to_lower(&n.label) == sym
-                        && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
-                })
-                .collect();
-            let hits = prefer_named(hits);
-            if !hits.is_empty() {
-                if hits.len() > 1 {
-                    return Err(Error::Ambiguous(ambiguous(s, &hits, hits.len())));
+            return Ok(Some(r));
+        }
+        // D-380: `pkg.mod.func` or `pkg.mod:func` is `func` of `pkg/mod.py`, else of
+        // `pkg/mod/__init__.py`, unless a node has the whole of `s` as its label.
+        if let Some((module, sym)) = py_qualified(s) {
+            let lq = to_lower(member_name(s));
+            if !nodes().any(|n| to_lower(member_name(&n.label)) == lq) {
+                let module = module.replace('.', "/");
+                for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
+                    // a method (`.run()`) is no name of its module
+                    let top = nodes().filter(|n| !n.label.starts_with('.'));
+                    if let Some(r) = one_of(s, in_file(top, &file, sym))? {
+                        return Ok(Some(r));
+                    }
                 }
-                return Ok(Some(hits[0]));
             }
         }
         let low = to_lower(s);
@@ -761,6 +759,37 @@ fn member_name(s: &str) -> &str {
 /// The part after the last `.`.
 fn member_tail(s: &str) -> &str {
     s.rsplit('.').next().unwrap_or(s)
+}
+
+/// The nodes named `sym`, with or without `()` or a leading `.`, in the source file `path` or
+/// a file whose path ends in it. A label spelled as `sym` goes first.
+fn in_file<'a>(nodes: impl Iterator<Item = &'a Node>, path: &str, sym: &str) -> Vec<&'a Node> {
+    let (path, whole) = (to_lower(path), to_lower(sym));
+    let (suffix, bare) = (format!("/{path}"), member_name(&whole));
+    let at = |f: &str| {
+        let sf = to_lower(f);
+        sf == path || sf.ends_with(&suffix)
+    };
+    let hits: Vec<&Node> = nodes
+        .filter(|n| {
+            to_lower(member_name(&n.label)) == bare
+                && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
+        })
+        .collect();
+    prefer_named(prefer_case(hits, |n| to_lower(&n.label) == whole))
+}
+
+/// The module and symbol of a dotted Python name: `a.b.sym` or `a.b:sym`, `()` optional.
+fn py_qualified(s: &str) -> Option<(&str, &str)> {
+    let s = gostd::strings::trim_space(s);
+    let s = s.strip_suffix("()").unwrap_or(s);
+    let (module, sym) = s.rsplit_once(':').or_else(|| s.rsplit_once('.'))?;
+    let ident = |p: &str| {
+        let mut c = p.chars();
+        c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
+            && c.all(|c| c.is_alphanumeric() || c == '_')
+    };
+    (module.split('.').all(ident) && ident(sym)).then_some((module, sym))
 }
 
 /// Of several hits, the ones passing `exact` when any do (hits differing only by case).
