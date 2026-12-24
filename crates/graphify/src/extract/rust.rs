@@ -60,6 +60,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             field_types: HashMap::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
+            scopes: HashMap::new(),
             mod_depth: 0,
         };
         walk(Some(root), |cv| {
@@ -634,7 +635,7 @@ fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
 fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
     let Some(n) = n else { return false };
     match n.kind() {
-        "identifier" => node_text(n, src) == name,
+        "identifier" | "shorthand_field_identifier" => node_text(n, src) == name,
         "scoped_identifier"
         | "scoped_type_identifier"
         | "generic_type"
@@ -804,7 +805,9 @@ fn field_type_name(
                 field_type_name(base, tparams, local, src)
             }
         }
-        "dynamic_type" => field_type_name(t.child_by_field_name("trait")?, tparams, local, src),
+        "dynamic_type" | "abstract_type" => {
+            field_type_name(t.child_by_field_name("trait")?, tparams, local, src)
+        }
         "bounded_type" => {
             // `dyn A + Send`: the one trait that is not a marker.
             let mut found = None;
@@ -821,6 +824,46 @@ fn field_type_name(
         _ => None,
     }
 }
+
+/// The type of the receiver of the callee `f` (`x.m`) when `x` is a typed name of `func` itself.
+fn local_type<'l>(
+    locals: &'l HashMap<String, String>,
+    f: Node<'_>,
+    func: Option<Node<'_>>,
+    src: &[u8],
+) -> Option<&'l String> {
+    let x = f.child_by_field_name("value")?;
+    if x.kind() != "identifier" {
+        return None;
+    }
+    let t = locals.get(&*node_text(x, src)).filter(|t| !t.is_empty())?;
+    let mut p = x.parent();
+    while let Some(n) = p.filter(|n| n.kind() != "function_item") {
+        p = n.parent();
+    }
+    (p == func).then_some(t)
+}
+
+/// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
+/// through a typed receiver may not reach the type inside.
+const RS_POINTER_METHODS: [&str; 16] = [
+    "clone",
+    "clone_from",
+    "clone_into",
+    "as_ref",
+    "as_mut",
+    "borrow",
+    "borrow_mut",
+    "deref",
+    "deref_mut",
+    "downcast",
+    "eq",
+    "cmp",
+    "partial_cmp",
+    "hash",
+    "into",
+    "to_owned",
+];
 
 /// Whether `n` sits inside an `impl` or a trait declared within `body`: there `self` is another
 /// type than the one of the method that holds `body`.
@@ -865,6 +908,9 @@ struct Ex<'a> {
     type_decls: HashMap<String, usize>,
     /// The scope of the impl being walked, when its self type may be typed by the field table.
     impl_scope: Option<u32>,
+    /// Each file or inline `mod` scope to the names it imports from this crate and the types it
+    /// declares.
+    scopes: HashMap<u32, (HashMap<String, String>, HashSet<String>)>,
     /// How many inline `mod` bodies enclose the item being walked.
     mod_depth: u32,
 }
@@ -1220,13 +1266,22 @@ impl Ex<'_> {
     /// its own scope only.
     fn rust_field_pass(&mut self, n: Node<'_>) {
         let mut imports = HashMap::new();
+        let mut bound = HashSet::new();
+        let mut twice = Vec::new();
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i)
                 && c.kind() == "use_declaration"
                 && let Some(arg) = c.child_by_field_name("argument")
             {
                 crate_imports(arg, None, self.src, &mut imports);
+                let mut names = HashSet::new();
+                use_names(Some(arg), self.src, &mut names);
+                twice.extend(names.into_iter().filter_map(|name| bound.replace(name)));
             }
+        }
+        // Two imports of a name (two `cfg`s): which type it names is not known.
+        for name in &twice {
+            imports.remove(name);
         }
         // The types this scope declares: a declaration of another scope never counts.
         let mut decls: HashSet<String> = HashSet::new();
@@ -1254,6 +1309,136 @@ impl Ex<'_> {
                 _ => {}
             }
         }
+        self.scopes.insert(n.start_byte(), (imports, decls));
+    }
+
+    /// The table entry of the type `ty` named in a scope: `crate::a\x01Type` for an imported one,
+    /// empty when the name is not certain.
+    fn type_key(
+        &self,
+        ty: String,
+        imports: &HashMap<String, String>,
+        decls: &HashSet<String>,
+        depth: usize,
+    ) -> String {
+        // Two declarations of one name share one node id, so the scope is lost: no binding.
+        if self.type_decls.get(&ty).is_some_and(|&c| c > 1) {
+            return String::new();
+        }
+        match imports.get(&ty).filter(|_| !decls.contains(&ty)) {
+            // Inside an inline `mod`, `self::` and `super::` start at that module, not at the
+            // module of the file: the path names no file.
+            Some(h) if depth > 0 && matches!(h.split("::").next(), Some("self" | "super")) => {
+                String::new()
+            }
+            Some(h) => format!("{h}\x01{ty}"),
+            None => ty,
+        }
+    }
+
+    /// The parameters and annotated `let`s of the function `f` to their type, as `field_types`.
+    /// A name with a second binding of another or an unknown type is cleared.
+    fn local_types(&self, f: Node<'_>) -> HashMap<String, String> {
+        let src = self.src;
+        let mut out = HashMap::new();
+        let item = f
+            .parent()
+            .and_then(|p| p.parent())
+            .filter(|p| matches!(p.kind(), "impl_item" | "trait_item"));
+        let Some((imports, decls)) =
+            field_scope(item.unwrap_or(f)).and_then(|s| self.scopes.get(&s))
+        else {
+            return out;
+        };
+        // Each type parameter to its bounds, `<R: Repo>` and `where R: Repo`. A `where` clause
+        // of any other type (`where Pg: Other`) renames nothing.
+        let mut bounds: HashMap<String, Vec<Node<'_>>> = HashMap::new();
+        for kind in ["type_parameters", "where_clause"] {
+            for g in [item, Some(f)].into_iter().flatten() {
+                for l in (0..g.named_child_count()).filter_map(|i| g.named_child(i)) {
+                    if l.kind() != kind {
+                        continue;
+                    }
+                    for p in (0..l.named_child_count()).filter_map(|i| l.named_child(i)) {
+                        let Some(name) = p
+                            .child_by_field_name("name")
+                            .or(p.child_by_field_name("left"))
+                        else {
+                            continue;
+                        };
+                        let name = node_text(name, src).into_owned();
+                        if kind == "type_parameters" {
+                            bounds.entry(name.clone()).or_default();
+                        }
+                        if let Some(b) = bounds.get_mut(&name)
+                            && let Some(bs) = p.child_by_field_name("bounds")
+                        {
+                            b.extend((0..bs.named_child_count()).filter_map(|i| bs.named_child(i)));
+                        }
+                    }
+                }
+            }
+        }
+        let none = HashSet::new();
+        let corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
+        let known: HashSet<String> = corpus.iter().chain(bounds.keys()).cloned().collect();
+        let type_of = |t: Node<'_>| -> String {
+            let Some(mut ty) = field_type_name(t, &none, &known, src) else {
+                return String::new();
+            };
+            if let Some(bs) = bounds.get(&ty) {
+                // ponytail: one corpus bound only; `R: A + B` could try each.
+                let mut hits: Vec<String> = bs
+                    .iter()
+                    .filter_map(|b| field_type_name(*b, &none, &corpus, src))
+                    .collect();
+                hits.dedup();
+                if hits.len() != 1 {
+                    return String::new();
+                }
+                ty = hits.swap_remove(0);
+            }
+            self.type_key(ty, imports, decls, mod_depth(f))
+        };
+        let mut rest = Vec::new();
+        walk(Some(f), |n| {
+            match n.kind() {
+                "function_item" => return n == f,
+                "parameter" | "let_declaration" => {
+                    let pat = n.child_by_field_name("pattern");
+                    match (
+                        pat.filter(|p| p.kind() == "identifier"),
+                        n.child_by_field_name("type"),
+                    ) {
+                        (Some(p), Some(t)) => {
+                            let mut ty = type_of(t);
+                            let bare = ty.rsplit('\x01').next().unwrap_or("");
+                            // The body may bind the type name itself.
+                            if n.kind() == "let_declaration"
+                                && (use_in_scope(n, bare, src)
+                                    || !decls.contains(bare) && self.type_decls.contains_key(bare))
+                            {
+                                ty.clear();
+                            }
+                            bind_type(&mut out, &node_text(p, src), &ty);
+                        }
+                        _ => rest.extend(pat),
+                    }
+                }
+                "let_condition" | "match_arm" | "for_expression" => {
+                    rest.extend(n.child_by_field_name("pattern"));
+                }
+                "closure_parameters" => rest.push(n),
+                _ => {}
+            }
+            true
+        });
+        for (name, ty) in &mut out {
+            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src)) {
+                ty.clear();
+            }
+        }
+        out
     }
 
     /// Records the declared type of each named field of the struct `n` (see [`field_type_name`]).
@@ -1285,26 +1470,11 @@ impl Ex<'_> {
             if f.kind() != "field_declaration" || fname.is_empty() {
                 continue;
             }
-            let mut ty = f
+            let ty = f
                 .child_by_field_name("type")
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
-            // Two declarations of one name share one node id, so the scope is lost: no binding.
-            if self.type_decls.get(&ty).is_some_and(|&c| c > 1) {
-                ty.clear();
-            }
-            // A type the file imports names the module path: `crate::a\x01Type`.
-            if !decls.contains(&ty)
-                && let Some(h) = imports.get(&ty)
-            {
-                // Inside an inline `mod`, `self::` and `super::` start at that module, not at
-                // the module of the file: the path names no file.
-                if self.mod_depth > 0 && matches!(h.split("::").next(), Some("self" | "super")) {
-                    ty.clear();
-                } else {
-                    ty = format!("{h}\x01{ty}");
-                }
-            }
+            let ty = self.type_key(ty, imports, decls, self.mod_depth as usize);
             bind_type(
                 &mut self.field_types,
                 &format!("{scope}\0{name}\0{fname}"),
@@ -1650,6 +1820,8 @@ impl Ex<'_> {
             .expect("kinds::register_kinds not called before extract_rust");
         // B44: macro-argument calls come after every parsed call, so a parsed call wins the dedupe.
         let mut deferred = Vec::new();
+        let func = body.and_then(|b| b.parent());
+        let locals = func.map(|f| self.local_types(f)).unwrap_or_default();
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -1681,8 +1853,11 @@ impl Ex<'_> {
                         "field_expression" => {
                             if let Some(fld) = f.child_by_field_name("field") {
                                 let mut recv = recv_text(Some(f), Some(fld), src);
-                                if !nested_impl(c, body)
-                                    && let Some(t) = self.self_field_type(owner, f)
+                                if !RS_POINTER_METHODS.contains(&&*node_text(fld, src))
+                                    && !nested_impl(c, body)
+                                    && let Some(t) = self
+                                        .self_field_type(owner, f)
+                                        .or_else(|| local_type(&locals, f, func, src))
                                 {
                                     recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
                                 }

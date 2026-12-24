@@ -3607,7 +3607,11 @@ impl<'a> Binder<'a, '_> {
                     }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
-                        let files = rs_module_files(&r.file, hint, corpus);
+                        // D-301: a `#[path]` may mount the caller anywhere.
+                        let mut files = rs_module_files(&r.file, hint, corpus);
+                        if self.rs_crates.path_mounted(&r.file) {
+                            files.clear();
+                        }
                         cls = keep(&cls, |id| {
                             !self.nested.contains(id)
                                 && files.iter().any(|f| f == text(id_file, id))

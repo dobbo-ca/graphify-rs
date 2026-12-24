@@ -4356,3 +4356,69 @@ fn test_rust_macro_tokens_mount_only_what_they_declare() {
     let ext = run(&[("src/lib.rs", lib), users, app]);
     assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
 }
+
+const TYPED_DB_SRC: &str = "\
+pub trait Repo { fn get(&self) -> u8; }\n\
+pub struct Pg;\n\
+impl Pg { pub fn own(&self) -> u8 { 1 }\n\
+pub fn clone(&self) -> u8 { 2 } }\n\
+pub struct Mem;\n\
+impl Mem { pub fn own(&self) -> u8 { 3 } }\n";
+
+/// The calls of `f()` in `src/app.rs`, which holds `body`.
+fn typed_calls(body: &str) -> Vec<String> {
+    let src = format!("use std::sync::Arc;\nuse crate::db::{{Mem, Pg, Repo}};\n{body}\n");
+    let ext = run(&[
+        ("src/lib.rs", "pub mod db;\npub mod app;\n"),
+        ("src/db.rs", TYPED_DB_SRC),
+        ("src/app.rs", &src),
+    ]);
+    calls_from(&ext, "src/app.rs", "f()")
+}
+
+// D-301.
+#[test]
+fn test_rust_typed_params_and_lets_bind_their_method_calls() {
+    for (body, want) in [
+        ("pub fn f(r: &dyn Repo) { r.get(); }", "Repo.get()"),
+        ("pub fn f<R: Repo>(r: &R) { r.get(); }", "Repo.get()"),
+        (
+            "pub fn f<R>(r: &R) where R: Repo + Send { r.get(); }",
+            "Repo.get()",
+        ),
+        ("pub fn f(r: &impl Repo) { r.get(); }", "Repo.get()"),
+        ("pub fn f(p: &Pg) { p.own(); }", "Pg.own()"),
+        ("pub fn f(p: &Pg) where Pg: Repo { p.own(); }", "Pg.own()"),
+        (
+            "pub fn f() { let p: Arc<Pg> = make(); p.own(); }",
+            "Pg.own()",
+        ),
+    ] {
+        assert_eq!(typed_calls(body), [want], "{body}");
+    }
+}
+
+#[test]
+fn test_rust_uncertain_receiver_types_make_no_edge() {
+    for body in [
+        "pub fn f(p: &Pg) { let p = other(); p.own(); }",
+        "pub fn f(p: &Pg, o: Option<u8>) { if let Some(p) = o { p.own(); } }",
+        "pub fn f(p: &Pg, v: &[u8]) { for p in v { p.own(); } }",
+        "pub fn f(p: &Pg, v: &[u8]) { v.iter().map(|p| p.own()); }",
+        "pub fn f(p: &Pg, c: C) { let C { p } = c; p.own(); }",
+        "pub fn f(p: &Pg) { let p: Mem = make(); p.own(); }",
+        "pub fn f(p: Vec<Pg>) { p.own(); }",
+        "pub fn f<Pg>(p: Pg) { p.own(); }",
+        "pub fn f<R: Repo + Pg>(p: &R) { p.own(); }",
+        "use ext::Pg;\npub fn f(p: &Pg) { p.own(); }",
+        "pub fn f(p: Arc<Pg>) { p.clone(); }",
+    ] {
+        let calls = typed_calls(body);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("Pg.") || c.starts_with("Mem.")),
+            "{body}: {calls:?}"
+        );
+    }
+}
