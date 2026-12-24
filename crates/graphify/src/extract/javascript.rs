@@ -21,7 +21,9 @@ use super::jsnew::JsNews;
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
 use crate::idutil::{make_id, normalize_id};
-use crate::model::{Confidence, Edge, Loc, Node as ModelNode, Relation, line as model_line, rel};
+use crate::model::{
+    Confidence, Edge, JS_VALUE, Loc, Node as ModelNode, Relation, line as model_line, rel,
+};
 
 /// Go `init()` (`javascript.go:22`): the masks of `call_expression`, `new_expression`,
 /// `method_definition` and `export_statement` for js, ts and tsx, in that order, then (D-229)
@@ -188,6 +190,8 @@ struct Js {
     js_exp_objs: Option<HashSet<String>>,
     js_proto: Vec<JsProto>,
     js_owners: Vec<JsProto>,
+    /// D-340: the consts to make nodes of last, as `(id, name, location)`.
+    js_values: Vec<(String, String, Loc)>,
     js_body_seen: HashSet<u32>,
     js_bodies: Vec<JsBody>,
     /// Go `jsNested`: (parent, name) to the id of the function declared inside parent.
@@ -356,6 +360,7 @@ fn extract_js_typed(
             js_exp_objs: None,
             js_proto: Vec::new(),
             js_owners: Vec::new(),
+            js_values: Vec::new(),
             js_body_seen: HashSet::new(),
             js_bodies: Vec::new(),
             js_nested: HashMap::new(),
@@ -441,6 +446,28 @@ fn extract_js_typed(
         js.flush_iface_methods();
         js_rationale(&mut js.b, src);
         js.flush_field_nodes();
+        for (id, name, loc) in std::mem::take(&mut js.js_values) {
+            // The name has its node already (a class expression owns its methods).
+            let fun = format!("{name}()");
+            if js
+                .b
+                .res
+                .nodes
+                .iter()
+                .any(|n| n.id == id && (n.label == name || n.label == fun))
+            {
+                continue;
+            }
+            // Another spelling or a decorator's stub holds the id: step aside.
+            let Some(id) = js.b.member_id(id, "const") else {
+                continue;
+            };
+            js.const_node(&id, &name, loc);
+            if let Some(n) = js.b.res.nodes.last_mut() {
+                n.attributes
+                    .insert(JS_VALUE.to_string(), "const".to_string());
+            }
+        }
         (js.b.res, js.js_type_imports)
     })
 }
@@ -1243,11 +1270,12 @@ impl Js {
             }
             if !field_fn {
                 self.js_signature(&mid, func, src);
-                self.js_fn_body(func.child_by_field_name("body"), &mid, src);
+            }
+            // D-341 (#399): a field's function declares its nested functions too, so a bare call
+            // there binds to them, not to another file's function of the same name.
+            self.js_fn_body(func.child_by_field_name("body"), &mid, src);
+            if !field_fn {
                 scans.push((func.child_by_field_name("body"), mid));
-            } else {
-                // Upstream scans no declarations in a field's function.
-                self.js_calls(func.child_by_field_name("body"), &mid);
             }
         }
         // `this.x = fn` is the class's; a local object stays the method's.
@@ -1774,6 +1802,24 @@ impl Js {
                 self.js_bare.insert(id);
             }
             let val = d.child_by_field_name("value");
+            // D-340 (#561): a module-level const or let that nothing else makes a node is one,
+            // with no Def: it is no call target. It waits for the end of the file, so any other node
+            // of the same id wins.
+            if top
+                && n.kind() == "lexical_declaration"
+                && val.is_none_or(|v| {
+                    !js_func_value(v)
+                        && !js_const_value(d, v, exported, src)
+                        && !js_requires(v, src)
+                })
+                && let Some(nm) = d.child_by_field_name("name")
+                && nm.kind() == "identifier"
+                && !degenerate_name(&node_text(nm, src))
+            {
+                let name = node_text(nm, src).into_owned();
+                let id = self.b.plain_id(&[&name]);
+                self.js_values.push((id, name, line(d)));
+            }
             // A type literal's method signatures are the walk's too, where no
             // value takes the declarator.
             if let Some(t) = d.child_by_field_name("type") {
@@ -1930,7 +1976,7 @@ impl Js {
         ) else {
             return false;
         };
-        if l.kind() != "member_expression" || !js_func_value(r) {
+        if l.kind() != "member_expression" {
             return false;
         }
         let name = field_text(l, "property", src);
@@ -1941,6 +1987,13 @@ impl Js {
             return false;
         }
         let (kind, owner) = js_receiver(o, src);
+        if !js_func_value(r) {
+            if kind == "exports" {
+                self.js_export_wrapped(&name, r, line(n), src);
+            }
+            // The walk still reads the value: its classes, functions and methods keep nodes.
+            return false;
+        }
         let id;
         if kind == "exports" {
             id = self.b.id(&[&name]);
@@ -1987,6 +2040,39 @@ impl Js {
         }
         self.js_calls(r.child_by_field_name("body"), &id);
         true
+    }
+
+    /// #400: `exports.x = wrap(async () => {})` is a file function `x` that makes the calls of
+    /// the closures (upstream `engine.py:7381-7413`). A closure that declares `x` itself (an IIFE
+    /// that returns its class) keeps that node, and no other is made.
+    fn js_export_wrapped(&mut self, name: &str, value: Node<'_>, loc: Loc, src: &[u8]) {
+        let mut inner = value;
+        while matches!(inner.kind(), "as_expression" | "satisfies_expression")
+            && let Some(c) = inner.named_child(0)
+        {
+            inner = c;
+        }
+        if !matches!(inner.kind(), "call_expression" | "new_expression") {
+            return;
+        }
+        let mut closures = Vec::new();
+        js_top_closures(inner, &mut closures);
+        closures.retain(|c| c.child_by_field_name("body").is_some());
+        let declares = |c: &Node<'_>| {
+            c.child_by_field_name("body").is_some_and(|b| {
+                (0..b.named_child_count())
+                    .filter_map(|i| b.named_child(i))
+                    .any(|d| field_text(d, "name", src) == name)
+            })
+        };
+        if closures.is_empty() || closures.iter().any(declares) {
+            return;
+        }
+        let id = self.b.id(&[name]);
+        self.b.def(&id, name, &format!("{name}()"), loc);
+        for c in closures {
+            self.js_calls(c.child_by_field_name("body"), &id);
+        }
     }
 
     /// Go `jsProtoOwners`: hangs each prototype member on its owner, or on the file when the
@@ -2530,19 +2616,27 @@ impl Js {
                     if let Some(x) = o.filter(|x| x.kind() == "non_null_expression") {
                         o = x.named_child(0);
                     }
-                    if let Some(o) = o
+                    let field = o.and_then(|o| match o.kind() {
+                        "member_expression" => o
+                            .child_by_field_name("object")
+                            .filter(|t| t.kind() == "this")
+                            .and_then(|_| o.child_by_field_name("property"))
+                            .map(|p| node_text(p, src).into_owned()),
+                        // #430: `const { repo } = this; repo.save()` is `this.repo.save()`.
+                        "identifier" if !body.returned => self
+                            .js_news
+                            .field_of(c, &node_text(o, src))
+                            .map(str::to_string),
+                        _ => None,
+                    });
+                    if let Some(f) = field
                         && !js_this_rebound(c, body.start, src)
-                        && o.kind() == "member_expression"
-                        && o.child_by_field_name("object")
-                            .is_some_and(|t| t.kind() == "this")
-                        && let Some(fp) = o.child_by_field_name("property")
                         && let Some((cls, st)) = self.ts_class_of.get(caller_id)
                     {
-                        let f = node_text(fp, src);
                         match self
                             .ts_fields
                             .get(cls)
-                            .and_then(|fs| (if *st { &fs.stat } else { &fs.inst }).get(f.as_ref()))
+                            .and_then(|fs| (if *st { &fs.stat } else { &fs.inst }).get(&f))
                         {
                             Some(ty) => recv = format!("{TS_TYPED_RECV}{ty}\x00{recv}"),
                             None => {
@@ -3181,6 +3275,16 @@ fn js_require_call(v: Node<'_>, src: &[u8]) -> bool {
         })
 }
 
+/// Whether `v` is `require('lit')` or a member of one: the declarator binds an import.
+fn js_requires(mut v: Node<'_>, src: &[u8]) -> bool {
+    while v.kind() == "member_expression"
+        && let Some(o) = v.child_by_field_name("object")
+    {
+        v = o;
+    }
+    js_require_call(v, src)
+}
+
 /// Go `jsReceiver`: classifies the object of a member assignment: "this", "exports" (also
 /// module.exports), "prototype" with the owner of Foo.prototype, "object" with an identifier's
 /// name, or "" for any other.
@@ -3472,3 +3576,7 @@ mod jsts_imports_tests;
 #[cfg(test)]
 #[path = "tests/js_type_only.rs"]
 mod js_type_only_tests;
+
+#[cfg(test)]
+#[path = "tests/jsts_gaps.rs"]
+mod jsts_gaps_tests;

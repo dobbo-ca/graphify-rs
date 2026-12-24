@@ -123,10 +123,11 @@ impl Node {
         Some((file, loc))
     }
 
-    /// D-265: a Python variable, field or Enum member. It answers a name only when no other node
-    /// does.
+    /// D-265, D-340: a Python variable, field or Enum member, or a JS/TS const that is no
+    /// definition. It answers a name only when no other node does.
     pub(crate) fn is_value(&self) -> bool {
         self.attributes.contains_key(crate::model::PY_VALUE)
+            || self.attributes.contains_key(crate::model::JS_VALUE)
     }
 }
 
