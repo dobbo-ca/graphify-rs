@@ -2,8 +2,8 @@
 //! `input` of regexp.go:365-465. Go's `-1` "end of text" rune is `None`; positions that Go keeps
 //! in `[]int` with -1 for "unset" are `isize` here.
 //!
-//! `backtrack` takes the short inputs of small programs and this machine takes the rest; the
-//! onepass engine is not ported (#383). `longest` is always false (`Compile`, not `CompilePOSIX`).
+//! `onepass` takes the one-pass programs, `backtrack` the short inputs of other small programs,
+//! and this machine the rest. `longest` is always false (`Compile`, not `CompilePOSIX`).
 
 use super::Regexp;
 use super::syntax::{EmptyOp, InstOp, Prog, is_word_char};
@@ -42,7 +42,7 @@ pub(super) fn index(b: &[u8], prefix: &[u8], pos: usize) -> Option<usize> {
 /// Go `lazyFlag` (exec.go:122): the runes around a position, from which the empty-width flags
 /// (`^ $ \A \z \B \b`) are computed only if needed.
 #[derive(Clone, Copy)]
-pub(super) struct LazyFlag(Option<char>, Option<char>);
+pub(super) struct LazyFlag(pub(super) Option<char>, pub(super) Option<char>);
 
 impl LazyFlag {
     /// Go `lazyFlag.match` (exec.go:128).
