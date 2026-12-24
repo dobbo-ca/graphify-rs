@@ -494,7 +494,11 @@ fn resolve_all(
         let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
         // D-195: the types by simple name with their file and line, for a Groovy import.
         let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::new();
-        for r in results.iter().filter(|r| is_jvm(&r.file)) {
+        let groovy = |f: &str| matches!(path::ext(f), ".groovy" | ".gradle");
+        for r in results
+            .iter()
+            .filter(|r| is_jvm(&r.file) || groovy(&r.file))
+        {
             let label: HashMap<&str, &Node> = r.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
             for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
                 if let Some(n) = label.get(d.id.as_str()).filter(|n| n.label == d.name) {
@@ -503,7 +507,10 @@ fn resolve_all(
                     } else {
                         format!("{}.{}", r.go_pkg, d.name)
                     };
-                    fqn.entry(q).or_default().push(d.id.clone());
+                    // A Java or Kotlin import of a Groovy type is not given the file edge.
+                    if is_jvm(&r.file) {
+                        fqn.entry(q).or_default().push(d.id.clone());
+                    }
                     let at = crate::model::loc_of(&n.source_location);
                     simple
                         .entry(d.name.clone())
@@ -517,7 +524,8 @@ fn resolve_all(
         // or binds (the edge is added once the references are resolved). Else the alias index
         // of `build.py` names the one file of the corpus whose stem is `T` (the file itself, or
         // a file of another known language family, binds nothing), else a type `T` defined
-        // after a reference to it in its own file. Any other is an external node. A repeated
+        // after a reference to it in its own file. The one type `T` of the corpus comes before
+        // the file stem when any JVM file references `T` without a definition of it. Any other is an external node. A repeated
         // import of one target keeps the last line.
         let mut by_stem: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
         for n in results.iter().flat_map(|r| &r.nodes) {
@@ -528,10 +536,22 @@ fn resolve_all(
                     .push((&n.source_file, &n.id));
             }
         }
+        // The names that a JVM file references and does not define: upstream has a corpus-wide
+        // stub of each, which it rewires to the one type, and every import of the name with it.
+        let mut stubbed: HashSet<&str> = HashSet::new();
         for r in results
             .iter()
-            .filter(|r| matches!(path::ext(&r.file), ".groovy" | ".gradle"))
+            .filter(|r| is_jvm(&r.file) || groovy(&r.file))
         {
+            let own: HashSet<&str> = r.defs.iter().map(|d| d.name.as_str()).collect();
+            stubbed.extend(
+                r.type_refs
+                    .iter()
+                    .filter(|t| t.qual.is_empty() && !own.contains(t.name.as_str()))
+                    .map(|t| t.name.as_str()),
+            );
+        }
+        for r in results.iter().filter(|r| groovy(&r.file)) {
             for im in r.imps.iter().filter(|im| im.dynamic == 0) {
                 let name = im.spec.rsplit('.').next().unwrap_or_default();
                 let stem = by_stem
@@ -541,6 +561,7 @@ fn resolve_all(
                 let own_ref = r.type_refs.iter().any(|t| t.bare && t.name == name);
                 let target = match (stem, defs) {
                     _ if own_ref => None,
+                    (_, [(id, _, _)]) if stubbed.contains(name) => Some((*id).to_string()),
                     ([(f, _)], _) if *f == r.file => {
                         jvm_hit.insert(k2(&r.file, &im.spec));
                         continue;
