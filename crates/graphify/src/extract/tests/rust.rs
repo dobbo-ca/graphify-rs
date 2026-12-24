@@ -2994,8 +2994,33 @@ fn assert_no_foo_go(ext: &Extraction, caller: &str) {
     );
 }
 
+/// `caller` calls the `Foo.go()` of the file `of`, and no namesake.
+fn assert_foo_go_of(ext: &Extraction, caller: &str, of: &str) {
+    let labels: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    let files: BTreeMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let got: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| {
+            e.relation == Relation::CALLS
+                && labels[e.source.as_str()] == caller
+                && labels[e.target.as_str()] == "Foo.go()"
+        })
+        .map(|e| files[e.target.as_str()])
+        .collect();
+    assert_eq!(got, [of], "{caller}");
+}
+
 #[test]
-fn test_rust_typed_field_call_through_a_crate_root_reexport_binds_nothing() {
+fn test_rust_typed_field_call_through_a_crate_root_reexport_binds_that_type() {
     // fx4: `crate::Foo` is `pub use crate::c::Foo` in lib.rs; b.rs declares another `Foo`.
     let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
     let ext = run(&[
@@ -3011,12 +3036,12 @@ fn test_rust_typed_field_call_through_a_crate_root_reexport_binds_nothing() {
              impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "H1.run()");
+    assert_foo_go_of(&ext, "H1.run()", "src/c.rs");
     assert!(has_edge(&ext, "H1.run()", "calls", "Bar.bar()"));
 }
 
 #[test]
-fn test_rust_typed_field_call_through_a_super_reexport_binds_nothing() {
+fn test_rust_typed_field_call_through_a_super_reexport_binds_that_type() {
     // fx5: `super::Foo` is a re-export in m/mod.rs.
     let b = format!("{FOO_GO}pub struct Bar;\nimpl Bar {{\n    pub fn bar(&self) {{}}\n}}\n");
     let ext = run(&[
@@ -3030,7 +3055,7 @@ fn test_rust_typed_field_call_through_a_super_reexport_binds_nothing() {
              impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "H1.run()");
+    assert_foo_go_of(&ext, "H1.run()", "src/c.rs");
 }
 
 #[test]
@@ -3050,7 +3075,7 @@ fn test_rust_typed_field_call_hint_is_not_matched_against_the_crate_directory() 
              impl H1 {\n    pub fn run(&self) { self.f.go(); }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "H1.run()");
+    assert_foo_go_of(&ext, "H1.run()", "server/src/c.rs");
 }
 
 #[test]
@@ -3071,7 +3096,7 @@ fn test_rust_typed_field_call_hint_is_not_matched_against_a_sibling_module() {
              impl H1 {\n    pub fn run(&self) { self.f.go(); self.b.bar(); }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "H1.run()");
+    assert_foo_go_of(&ext, "H1.run()", "src/a/inner.rs");
 }
 
 #[test]
@@ -4717,4 +4742,218 @@ fn test_rust_two_crate_roots_and_a_lib_directory_bind_by_their_own_tree() {
         .map(|e| e.target.as_str())
         .collect();
     assert_eq!(callee, ["src_lib_db_rs_pg_m"]);
+}
+
+// D-411.
+#[test]
+fn test_rust_type_through_an_alias_a_glob_or_a_reexport_binds() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod app;\npub mod store;\npub mod prelude;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+    );
+    let store = ("src/store/mod.rs", "mod pg;\npub use pg::Pg as Store;\n");
+    let pg = (
+        "src/store/pg.rs",
+        "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+    );
+    let prelude = ("src/prelude.rs", "pub use crate::db::*;\n");
+    let files = [lib, db, store, pg, prelude];
+    for (import, ty, file) in [
+        ("use crate::db::Pg as Db;", "Db", "src/db.rs"),
+        (
+            "use crate::{db::{Pg as Db}};",
+            "std::sync::Arc<Db>",
+            "src/db.rs",
+        ),
+        ("use crate::db::*;", "Pg", "src/db.rs"),
+        ("use crate::db::*;\nuse other::*;", "Pg", "src/db.rs"),
+        ("use crate::prelude::*;", "Pg", "src/db.rs"),
+        ("use crate::store::Store;", "Store", "src/store/pg.rs"),
+        ("use crate::store::*;", "Store", "src/store/pg.rs"),
+    ] {
+        let ty = if ty.starts_with("std") {
+            "std::sync::Arc<Db>"
+        } else {
+            ty
+        };
+        for body in [
+            format!("fn go(p: &{ty}) {{ p.m(); }}"),
+            format!("struct S {{ p: {ty} }}\nimpl S {{ fn go(&self) {{ self.p.m(); }} }}"),
+        ] {
+            let mut all = files.to_vec();
+            let app = format!("{import}\n{body}\n");
+            all.push(("src/app.rs", &app));
+            let ext = run(&all);
+            let got: Vec<&str> = ext
+                .edges
+                .iter()
+                .filter(|e| e.relation == Relation::CALLS)
+                .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
+                .map(|n| n.source_file.as_str())
+                .collect();
+            assert_eq!(got, [file], "{app}");
+        }
+    }
+}
+
+#[test]
+fn test_rust_type_through_an_uncertain_glob_or_reexport_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\npub mod two;\n");
+    let pg = "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n";
+    let private = "struct Pg;\nimpl Pg { pub fn m(&self) {} }\n";
+    for (import, db) in [
+        // Private: the glob does not bring it.
+        ("use crate::db::*;", private.to_string()),
+        // Two globs give two types.
+        ("use crate::db::*;\nuse crate::two::*;", pg.to_string()),
+        // A `cfg` chooses.
+        ("#[cfg(test)]\nuse crate::db::*;", pg.to_string()),
+        ("use crate::db::*;\nmake!();", pg.to_string()),
+        // Named from outside the crate.
+        ("use crate::db::*;\nuse sqlx::Pg;", pg.to_string()),
+        (
+            "use crate::db::Pg;",
+            format!("pub use sqlx::*;\n#[cfg(test)]\n{pg}"),
+        ),
+        ("use crate::db::Pg;", "pub use sqlx::Pg;\n".to_string()),
+        (
+            "use crate::db::Pg;",
+            "#[cfg(test)]\npub use crate::two::Pg;\n#[cfg(not(test))]\npub use sqlx::Pg;\n"
+                .to_string(),
+        ),
+        ("use crate::db::Pg as Db;\nstruct Db;", pg.to_string()),
+        // A macro beside a glob can declare the name.
+        (
+            "use crate::db::Pg;",
+            "pub use crate::two::*;\ndef!(Pg);\n".to_string(),
+        ),
+        // A `use` of the name comes before a glob, also one the asker may not see.
+        (
+            "use crate::db::Pg;",
+            "pub use crate::two::*;\npub(super) use sqlx::Pg;\n".to_string(),
+        ),
+        // One glob that leaves the answer open cancels the other.
+        (
+            "use crate::two::*;\nuse crate::db::*;",
+            "#[cfg(windows)]\npub use sqlx::Pg;\n".to_string(),
+        ),
+    ] {
+        let ty = if import.contains("as Db") { "Db" } else { "Pg" };
+        let app = format!("{import}\nfn go(p: &{ty}) {{ p.m(); }}\n");
+        let got = go_calls(&app, &[lib, ("src/db.rs", &db), ("src/two.rs", pg)]);
+        assert!(got.is_empty(), "{import} {db}: {got:?}");
+    }
+}
+
+/// The files of the methods that `go()` calls.
+fn files_go_calls(files: &[(&str, &str)]) -> Vec<String> {
+    let ext = run(files);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).unwrap();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == "go()")
+        .map(|e| node(&e.target))
+        .filter(|n| n.label.contains('.'))
+        .map(|n| n.source_file.clone())
+        .collect()
+}
+
+#[test]
+fn test_rust_cfg_attr_and_std_markers_keep_the_type_of_a_glob() {
+    let lib = "mod types;\npub mod repo;\npub mod util;\npub mod app;\npub use types::*;\n";
+    let repo = ("src/repo.rs", "pub trait Repo { fn fetch(&self) {} }\n");
+    let util = ("src/util.rs", "pub fn help() {}\n");
+    for attr in [
+        "#[cfg_attr(feature = \"s\", derive(Debug))]",
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"s\")))]",
+    ] {
+        let lib = format!(
+            "{lib}{attr}\npub struct Config;\nimpl Config {{ pub fn check(&self) {{}} }}\n"
+        );
+        let app = (
+            "src/app.rs",
+            "use crate::Config;\nfn go(c: &Config) { c.check(); }\n",
+        );
+        let files = [("src/lib.rs", lib.as_str()), repo, util, app];
+        assert_eq!(files_go_calls(&files), ["src/lib.rs"], "{attr}");
+    }
+    for go in [
+        "fn go<R: Repo + Unpin>(r: R) { r.fetch(); }",
+        "fn go<R>(r: R) where R: Repo + Any + Serialize { r.fetch(); }",
+        "fn go(r: Box<dyn Repo + Unpin>) { r.fetch(); }",
+    ] {
+        let app = format!("use crate::repo::Repo;\nuse crate::util::*;\n{go}\n");
+        let files = [("src/lib.rs", lib), repo, util, ("src/app.rs", &app)];
+        assert_eq!(files_go_calls(&files), ["src/repo.rs"], "{go}");
+    }
+}
+
+#[test]
+fn test_rust_block_use_shadows_the_glob_of_the_file() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod config;\npub mod proto;\npub mod app;\n",
+    );
+    let config = (
+        "src/config.rs",
+        "pub struct Config;\nimpl Config { pub fn check(&self) {} }\n",
+    );
+    let proto = (
+        "src/proto.rs",
+        "pub struct Config;\nimpl Config { pub fn check(&self) {} }\n",
+    );
+    for go in [
+        "fn go() { use crate::proto::Config; let c: Config = make(); c.check(); }",
+        "fn go() { use crate::proto::*; let c: Config = make(); c.check(); }",
+        "fn go() { use crate::proto::Config; { let c: &Config = make(); c.check(); } }",
+        "fn go() { let c: Config = make(); use crate::proto::Config; c.check(); }",
+        "mod inner { use crate::config::*; fn f() {} }\nfn go() { use crate::proto::Config; let c: Config = make(); c.check(); }",
+    ] {
+        let app = format!("use crate::config::*;\n{go}\n");
+        let got = files_go_calls(&[lib, config, proto, ("src/app.rs", &app)]);
+        assert!(!got.contains(&"src/config.rs".to_string()), "{go}: {got:?}");
+    }
+    let app = "use crate::config::*;\nfn go(c: &Config) { c.check(); }\n";
+    let files = [lib, config, proto, ("src/app.rs", app)];
+    assert_eq!(files_go_calls(&files), ["src/config.rs"]);
+}
+
+#[test]
+fn test_rust_marker_alone_cfg_spellings_and_cfg_on_a_macro() {
+    let repo = (
+        "src/repo.rs",
+        "pub trait Any { fn fetch(&self) {} }\npub trait Repo { fn fetch(&mut self) {} }\npub trait Error { fn fetch(&self) {} }\n",
+    );
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    let go = |g: &str| {
+        let app = format!("use crate::repo::*;\n{g}\n");
+        files_go_calls(&[lib, repo, ("src/app.rs", &app)])
+    };
+    assert_eq!(go("fn go<R: Any>(r: &R) { r.fetch(); }"), ["src/repo.rs"]);
+
+    let lib = "mod types;\npub mod app;\npub use types::*;\n#[cfg(unix)]\nthread_local! { static K: u8 = 1 }\npub struct Config;\nimpl Config { pub fn check(&self) {} }\n";
+    let app = (
+        "src/app.rs",
+        "use crate::Config;\nfn go(c: &Config) { c.check(); }\n",
+    );
+    let types = ("src/types.rs", "pub struct Z;\n");
+    assert_eq!(
+        files_go_calls(&[("src/lib.rs", lib), types, app]),
+        ["src/lib.rs"]
+    );
+    for attr in [
+        "#[cfg (unix)]",
+        "# [ cfg(unix) ]",
+        "#[cfg_attr(all(), /* a */ cfg (unix))]",
+    ] {
+        let lib = format!(
+            "mod types;\npub mod app;\npub use types::*;\n{attr}\npub struct Config;\nimpl Config {{ pub fn check(&self) {{}} }}\n"
+        );
+        let files = [("src/lib.rs", lib.as_str()), types, app];
+        assert!(files_go_calls(&files).is_empty(), "{attr}");
+    }
 }

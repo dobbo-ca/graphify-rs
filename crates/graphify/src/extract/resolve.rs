@@ -2713,6 +2713,15 @@ fn rs_scope(file: &str) -> Option<&str> {
         .find_map(|d| at(d))
 }
 
+/// Whether `file` is in the module of `of` or below it, where the private items of `of` are seen.
+fn rs_below(file: &str, of: &str) -> bool {
+    let below = match path::base(of).as_str() {
+        base @ ("mod.rs" | "lib.rs" | "main.rs") => of.trim_end_matches(base).to_string(),
+        _ => format!("{}/", of.trim_end_matches(".rs")),
+    };
+    file == of || file.starts_with(&below)
+}
+
 /// Whether a free function in `callee` is a candidate for a bare call made in `caller`: the same
 /// file, or a file of the same scope (the package `src/`, or the target tree of a test).
 fn rs_visible(caller: &str, callee: &str) -> bool {
@@ -2748,8 +2757,25 @@ struct RsCrates {
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
+    /// A file and a type at its top, to whether it is `pub` and whether it is under `cfg`.
+    top: HashMap<(String, String), (bool, bool)>,
+    /// A file and a name a `use` at its top binds, to each such binding.
+    uses: HashMap<(String, String), Vec<RsUse>>,
+    /// The globs at the top of each file.
+    globs: HashMap<String, Vec<RsUse>>,
+    /// The files with a macro call among their items.
+    macros: HashSet<String>,
     /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
     foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
+}
+
+/// A binding of a `use` at the top of a file: the path (empty out of the crate) and the name
+/// there, `pub` and under `cfg`.
+struct RsUse {
+    path: String,
+    orig: String,
+    public: bool,
+    cfg: bool,
 }
 
 /// One `impl` of a method: a trait's, its `self` (see `rust_self_kind`), `pub`, and whether the
@@ -2867,6 +2893,32 @@ impl RsCrates {
                 (Some(".t"), Some(t)) => {
                     self.types.insert((r.file.clone(), t.to_string()));
                 }
+                (Some(".T"), Some(t)) => {
+                    let flags = (p.next() == Some("1"), p.next() == Some("1"));
+                    self.top.insert((r.file.clone(), t.to_string()), flags);
+                }
+                (Some(".u"), Some(name)) => {
+                    let u = RsUse {
+                        path: p.next().unwrap_or("").to_string(),
+                        orig: p.next().unwrap_or("").to_string(),
+                        public: p.next() == Some("1"),
+                        cfg: p.next() == Some("1"),
+                    };
+                    let key = (r.file.clone(), name.to_string());
+                    self.uses.entry(key).or_default().push(u);
+                }
+                (Some(".x"), None) => {
+                    self.macros.insert(r.file.clone());
+                }
+                (Some(".g"), Some(path)) => {
+                    let g = RsUse {
+                        path: path.to_string(),
+                        orig: String::new(),
+                        public: p.next() == Some("1"),
+                        cfg: p.next() == Some("1"),
+                    };
+                    self.globs.entry(r.file.clone()).or_default().push(g);
+                }
                 (Some(".m"), Some(label)) => {
                     let kind = p.next();
                     let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
@@ -2934,12 +2986,7 @@ impl RsCrates {
         {
             return false;
         }
-        // A private method is seen in the module of its file and below.
-        let below = match path::base(file).as_str() {
-            "mod.rs" | "lib.rs" | "main.rs" => file.trim_end_matches(&path::base(file)).to_string(),
-            _ => format!("{}/", file.trim_end_matches(".rs")),
-        };
-        impls.iter().any(|i| i.of_trait || i.public) || caller == file || caller.starts_with(&below)
+        impls.iter().any(|i| i.of_trait || i.public) || rs_below(caller, file)
     }
 
     /// The crate roots whose `mod` declarations lead to `file`.
@@ -3081,22 +3128,15 @@ impl RsCrates {
         (found.len() == 1).then(|| found.remove(0))
     }
 
-    /// The files that may declare the type `name` that `from` imports through the module `path`
-    /// (D-301). The `mod` declarations of one crate root must lead to `from` and to the file, and
-    /// the file must not also bind the name by `use` or `type`. `None` when `from` has two crate
-    /// roots and the path does not name one file under both: then no guess by name either.
-    fn type_files(
-        &self,
-        from: &str,
-        path: &str,
-        name: &str,
-        corpus: &Corpus,
-    ) -> Option<Vec<String>> {
+    /// The files whose module `path` names, seen from `from` (D-301). The `mod` declarations of
+    /// one crate root must lead to `from` and to the file. `None` when `from` has two crate roots
+    /// and the path does not name one file under both: then no guess by name either.
+    fn module_of(&self, from: &str, path: &str, corpus: &Corpus) -> Option<Vec<String>> {
         // With no `lib.rs` or `main.rs` in the corpus there is no declaration to follow.
         let rootless =
             rs_module_files(from, "crate", corpus).is_empty() && !self.path_mounted(from);
         let mine = self.roots(from, corpus);
-        let mut files: Vec<String> = if rootless {
+        let files: Vec<String> = if rootless {
             rs_module_files(from, path, corpus)
         } else if rs_root_path(path) {
             self.root_file(from, path, corpus).into_iter().collect()
@@ -3108,8 +3148,113 @@ impl RsCrates {
         if files.is_empty() && mine.len() > 1 {
             return None;
         }
-        files.retain(|f| !self.rebound.contains(&(f.clone(), name.to_string())));
         Some(files)
+    }
+
+    /// The type `name` that `from` takes from the module or, after `*`, from the globs `path`: the
+    /// files that declare it, each with its name there; none when one of them leaves the answer
+    /// open. `None` as [`RsCrates::module_of`].
+    fn find_type(
+        &self,
+        from: &str,
+        path: &str,
+        name: &str,
+        corpus: &Corpus,
+    ) -> Option<HashSet<(String, String)>> {
+        let mut out = HashSet::new();
+        let mut seen = HashSet::new();
+        let (glob, paths) = match path.strip_prefix('*') {
+            Some(p) => (true, p),
+            None => (false, path),
+        };
+        for p in paths.split('|') {
+            let files = match self.module_of(from, p, corpus) {
+                Some(files) => files,
+                // A glob of no file (an enum, an inline module) brings nothing from one.
+                None if glob => continue,
+                None => return None,
+            };
+            for f in files {
+                let asker = glob.then_some(from);
+                if self
+                    .in_file(&f, name, asker, &mut seen, &mut out, corpus)
+                    .is_none()
+                {
+                    return Some(HashSet::new());
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Puts into `out` what `file` gives for `name`: what it declares, what its `use` of the name
+    /// names, or what its globs bring. Through a glob (`glob` holds who asks) only what is `pub`,
+    /// or seen from the asker, comes. `None` when that is not certain: a choice under `cfg`, a
+    /// name from outside the crate, a macro beside the globs, or too long a way.
+    fn in_file(
+        &self,
+        file: &str,
+        name: &str,
+        glob: Option<&str>,
+        seen: &mut HashSet<(String, String)>,
+        out: &mut HashSet<(String, String)>,
+        corpus: &Corpus,
+    ) -> Option<()> {
+        let key = (file.to_string(), name.to_string());
+        // A cycle ends here.
+        if !seen.insert(key.clone()) {
+            return Some(());
+        }
+        if seen.len() > 64 {
+            return None;
+        }
+        let shown = |public: bool| public || glob.is_none_or(|from| rs_below(from, file));
+        let globs = self.globs.get(file).map_or(&[][..], Vec::as_slice);
+        if let Some(&(public, cfg)) = self.top.get(&key) {
+            // A `use` or a `type` of the name, or a glob beside a `cfg`, is another choice.
+            if self.rebound.contains(&key) || cfg && globs.iter().any(|g| g.public) {
+                return None;
+            }
+            if shown(public) {
+                out.insert(key);
+            }
+            return Some(());
+        }
+        // A `use` of the name comes before every glob, whoever may see it.
+        if let Some(uses) = self.uses.get(&key) {
+            let [u] = uses.as_slice() else {
+                return None;
+            };
+            if !shown(u.public) {
+                return Some(());
+            }
+            if u.cfg || u.path.is_empty() {
+                return None;
+            }
+            for f in self.module_of(file, &u.path, corpus)? {
+                self.in_file(&f, &u.orig, None, seen, out, corpus)?;
+            }
+            return Some(());
+        }
+        // A `type` alias, whose target is not read.
+        if self.rebound.contains(&key) {
+            return None;
+        }
+        if globs.is_empty() {
+            return Some(());
+        }
+        if self.macros.contains(file) || globs.iter().any(|g| g.cfg) {
+            return None;
+        }
+        for g in globs
+            .iter()
+            .filter(|g| !g.path.is_empty() && shown(g.public))
+        {
+            for f in self.module_of(file, &g.path, corpus).unwrap_or_default() {
+                self.in_file(&f, name, Some(file), seen, out, corpus)?;
+            }
+        }
+        Some(())
     }
 
     /// Whether the corpus has a manifest.
@@ -4022,7 +4167,9 @@ impl<'a> Binder<'a, '_> {
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<String> = ids2(self.local, typed_file, typed).to_vec();
-                    if cls.is_empty() {
+                    // Rust: with a path, the file it names picks the class below, also past a
+                    // namesake of the caller's file (`use crate::db::Pg as Db; struct Pg;`).
+                    if cls.is_empty() || !hint.is_empty() {
                         // A Rust `use` path picks its files below, whatever the import
                         // graph holds: a root or nested `use` list gives it no edge.
                         cls = keep(ids(self.global, typed), |id| {
@@ -4041,14 +4188,17 @@ impl<'a> Binder<'a, '_> {
                     }
                     // The file the path names declares it: a re-export hides the real type.
                     if !hint.is_empty() {
-                        let Some(files) = self.rs_crates.type_files(&r.file, hint, typed, corpus)
+                        let Some(found) = self.rs_crates.find_type(&r.file, hint, typed, corpus)
                         else {
                             continue;
                         };
-                        cls = keep(&cls, |id| {
-                            !self.nested.contains(id)
-                                && files.iter().any(|f| f == text(id_file, id))
-                        });
+                        cls = found
+                            .iter()
+                            .filter(|_| found.len() == 1)
+                            .flat_map(|(f, name)| ids2(self.local, f, name))
+                            .filter(|id| !self.nested.contains(*id))
+                            .cloned()
+                            .collect();
                     }
                     // Exactly one visible type, as upstream: two of one name bind to nothing.
                     // The class or interface that has the method, itself or by inheritance.
