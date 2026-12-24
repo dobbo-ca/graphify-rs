@@ -15,7 +15,7 @@ use gostd::xtext::norm::nfkd;
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::fsutil::write_atomic;
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
 use crate::security::sanitize_label;
 
@@ -642,12 +642,12 @@ impl ShrinkGuard {
             if g.node(&n.id).is_some() {
                 continue; // node survived
             }
-            if n.source_file.is_empty() {
+            if n.source_file.is_empty() || is_renamed_or_external(n, g) {
                 continue; // derived node: not an eviction
             }
-            // Before `current_sources`: a derived node can carry the path of a file that
-            // failed (a Terraform directory anchor, D-244).
-            if skipped.contains(&n.source_file) && !is_renamed_or_external(n, g) {
+            // Before `current_sources`: a Terraform directory anchor (D-244) puts the path of a
+            // failed file among them.
+            if skipped.contains(&n.source_file) {
                 let net = if grew {
                     String::new()
                 } else {
@@ -692,7 +692,13 @@ fn is_renamed_or_external(n: &OldNode, g: &Graph) -> bool {
     if n.id == make_id(&["ext", &n.source_file]) {
         return true;
     }
-    let anchor = |id: &str, sf: &str| id.starts_with("tfmodule_") && sf.ends_with(".tf");
+    // The id of the anchor itself, plain or salted: a resource of a directory `tfmodule-x`
+    // starts with `tfmodule_` too.
+    let anchor = |id: &str, sf: &str| {
+        let dir = gostd::filepath::dir(sf);
+        let plain = make_id(&["tfmodule", &dir]);
+        sf.ends_with(".tf") && (id == plain || id == salt_id(&plain, &dir))
+    };
     anchor(&n.id, &n.source_file)
         && g.node_ids().iter().filter_map(|id| g.node(id)).any(|new| {
             anchor(&new.id, &new.source_file)

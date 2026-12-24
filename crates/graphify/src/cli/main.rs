@@ -335,7 +335,7 @@ pub(super) fn read_root_marker(path: &str) -> String {
     // A directory name can end in white space (#545): that exact one first.
     let line = s.strip_suffix('\n').unwrap_or(s);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    if line != line.trim_end() && Path::new(line).is_dir() {
+    if line != line.trim_end_matches(gostd::unicode::is_space) && Path::new(line).is_dir() {
         return line.to_string();
     }
     trim_space(s).to_string()
