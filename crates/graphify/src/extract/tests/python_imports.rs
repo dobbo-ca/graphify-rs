@@ -88,9 +88,51 @@ const CASES: &[Case] = &[
         ],
     ),
     (
-        "ambiguous absolute drops",
+        "the module at the scan root wins over a nested one",
         &[("src/a.py", "import b\n"), ("src/b.py", ""), ("b.py", "")],
-        &["src_a_py imports b"],
+        &["src_a_py imports_from b_py"],
+    ),
+    (
+        "two nested holders and none at the root drop",
+        &[("x/y/a.py", "import b\n"), ("x/y/b.py", ""), ("x/b.py", "")],
+        &["x_y_a_py imports b"],
+    ),
+    (
+        "a stdlib name at the root and beside the importer drops",
+        &[
+            ("s/a.py", "import logging\n"),
+            ("s/logging.py", ""),
+            ("logging.py", ""),
+        ],
+        &["s_a_py imports logging"],
+    ),
+    (
+        "the importer is no second root",
+        &[("pkg/util.py", "import util\n"), ("util.py", "")],
+        &["pkg_util_py imports_from util_py"],
+    ),
+    (
+        "the importer is no second holder below the root",
+        &[("x/y/util.py", "import util\n"), ("x/util.py", "")],
+        &["x_y_util_py imports_from x_util_py"],
+    ),
+    (
+        "a package's __init__ is a holder of its own name",
+        &[
+            ("x/old/pkg/__init__.py", "import pkg\n"),
+            ("x/pkg/__init__.py", ""),
+            ("x/old/a.py", ""),
+        ],
+        &["x_old_pkg_init_py imports pkg"],
+    ),
+    (
+        "a package before the module of its name",
+        &[
+            ("main.py", "import pkg\n"),
+            ("pkg.py", ""),
+            ("pkg/__init__.py", ""),
+        ],
+        &["main_py imports_from pkg_init_py"],
     ),
     (
         "sibling of a package stays external",
