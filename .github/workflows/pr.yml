@@ -12,8 +12,8 @@ jobs:
     permissions: { contents: read, pull-requests: read, statuses: write }
     with:
       runner: ubuntu-latest
-      # The gate counts .md as docs, but crates compile and test some (skills/graphify/SKILL.md).
-      filters: '{"crates_md": "^crates/.*\\.md$"}'
+      # The gate counts .md as docs, but crates compile and test some (skills/graphify/SKILL.md, parity/DIVERGENCES.md).
+      filters: '{"crates_md": "^(crates/.*|parity/DIVERGENCES)\\.md$"}'
 
   test:
     needs: gate
