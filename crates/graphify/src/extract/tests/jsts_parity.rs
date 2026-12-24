@@ -1452,3 +1452,14 @@ fn an_exported_namespace_const_is_one_node() {
         assert_eq!(ids.len(), 1, "{name}: {ids:?}");
     }
 }
+
+/// A C type name that only a TypeScript file declares keeps its stub and its edge.
+#[test]
+fn a_c_type_named_like_a_ts_const_keeps_its_stub() {
+    let (_, edges) = resolve_src(&[
+        ("a.c", "void f(V *v) {}\n"),
+        ("b.ts", "export const V = 1\n"),
+    ]);
+    let e = ("a.c:f()", "references", ":V");
+    assert!(has_edge(&edges, &e), "{edges:?}");
+}

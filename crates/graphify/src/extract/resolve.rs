@@ -1281,6 +1281,11 @@ fn resolve_all(
                         String::new()
                     }
                 };
+                // Upstream rewires a stub within one language family: a type that only another
+                // family declares leaves the reference on its stub.
+                if !tgt.is_empty() && langfamily::cross(&t.file, text(&id_file, &tgt)) {
+                    tgt.clear();
+                }
             }
             // D-254: no type or function upstream has, so the struct the typedef names.
             if tgt.is_empty() && !stub_only && plain_c.contains(t.file.as_str()) {
