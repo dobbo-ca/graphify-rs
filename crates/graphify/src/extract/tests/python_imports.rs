@@ -88,9 +88,37 @@ const CASES: &[Case] = &[
         ],
     ),
     (
-        "ambiguous absolute drops",
+        "the module beside the importer wins over the root",
         &[("src/a.py", "import b\n"), ("src/b.py", ""), ("b.py", "")],
-        &["src_a_py imports b"],
+        &["src_a_py imports_from src_b_py"],
+    ),
+    (
+        "two roots above the importer drop",
+        &[("x/y/a.py", "import b\n"), ("x/b.py", ""), ("b.py", "")],
+        &["x_y_a_py imports b"],
+    ),
+    (
+        "the importer is no second root",
+        &[("pkg/util.py", "import util\n"), ("util.py", "")],
+        &["pkg_util_py imports_from util_py"],
+    ),
+    (
+        "a stdlib name beside the importer is not preferred",
+        &[
+            ("s/a.py", "import logging\n"),
+            ("s/logging.py", ""),
+            ("logging.py", ""),
+        ],
+        &["s_a_py imports logging"],
+    ),
+    (
+        "a package before the module of its name",
+        &[
+            ("main.py", "import pkg\n"),
+            ("pkg.py", ""),
+            ("pkg/__init__.py", ""),
+        ],
+        &["main_py imports_from pkg_init_py"],
     ),
     (
         "sibling of a package stays external",
