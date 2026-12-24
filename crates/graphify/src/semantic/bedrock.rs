@@ -71,6 +71,11 @@ impl Backend for BedrockBackend {
         "bedrock"
     }
 
+    /// The request for an empty note: the model, the system prompt and the tool schema.
+    fn prompt(&self) -> String {
+        ::bedrock::request_body("", b"")
+    }
+
     /// Go `Extract` (bedrock.go:102): asks Claude to record the concepts the note is about and
     /// turns the tool call into concept nodes and edges. A note with no usable tool call yields
     /// nothing rather than an error. Go checks `ctx` only inside the SDK call; it is dropped.

@@ -120,6 +120,18 @@ fn test_enrich_cache_skips_unchanged_notes() {
     );
 }
 
+/// A changed prompt is a cache miss (upstream #1939).
+#[test]
+fn test_enrich_cache_repays_changed_prompt() {
+    let mut be = FakeBackend::default();
+    let cfg = Config { backend: Some(&be) };
+    let (_, c1) = enrich(&cfg, base_extraction(), &notes(), Cache::new()).expect("first Enrich");
+    be.prompt = "another prompt";
+    let cfg = Config { backend: Some(&be) };
+    enrich(&cfg, base_extraction(), &notes(), c1).expect("second Enrich");
+    assert_eq!(be.call_cnt(), 2);
+}
+
 #[test]
 fn test_enrich_cache_repays_changed_note() {
     let base = base_extraction();

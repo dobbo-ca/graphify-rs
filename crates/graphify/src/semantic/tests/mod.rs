@@ -19,6 +19,7 @@ struct FakeBackend {
     calls: RefCell<Vec<String>>,
     result: Option<ResultFn>,
     fail_on: BTreeSet<String>,
+    prompt: &'static str,
 }
 
 impl FakeBackend {
@@ -37,6 +38,10 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     fn name(&self) -> &str {
         "fake"
+    }
+
+    fn prompt(&self) -> String {
+        self.prompt.to_string()
     }
 
     fn extract(&self, n: &Note) -> Result<Fragments, Error> {

@@ -67,6 +67,11 @@ pub struct Fragments {
 pub trait Backend {
     /// Go `Name`: identifies the backend (e.g. "bedrock"), for diagnostics.
     fn name(&self) -> &str;
+    /// What the backend asks besides the note. It is part of the cache key (upstream
+    /// `prompt_fingerprint`, #1939).
+    fn prompt(&self) -> String {
+        String::new()
+    }
     /// Go `Extract`: nodes, edges and hyperedges inferred from one note. An `Err` is a per-note failure:
     /// that note contributes nothing, but the run continues.
     fn extract(&self, n: &Note) -> Result<Fragments, Error>;
@@ -81,7 +86,8 @@ pub struct Config<'a> {
 /// Go `Cache`: note id to its content hash and last extracted fragments.
 pub type Cache = BTreeMap<String, Entry>;
 
-/// Go `Entry` (JSON keys `hash`, `nodes`, `edges`), plus upstream's `hyperedges`.
+/// Go `Entry` (JSON keys `hash`, `nodes`, `edges`), plus upstream's `hyperedges`. `hash` covers
+/// the backend's prompt and the note.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub hash: String,
@@ -118,6 +124,7 @@ pub fn enrich(
     // Concept-node IDs emitted this run, so edges to them resolve and a concept is not appended
     // twice.
     let mut emitted: HashSet<String> = HashSet::new();
+    let prompt = backend.prompt();
 
     for note in notes {
         if is_sensitive(&note.file) {
@@ -127,7 +134,7 @@ pub fn enrich(
             continue;
         }
 
-        let hash = hash_bytes(note.content.as_bytes());
+        let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
 
         if let Some(e) = prev.get(&note.id)
             && e.hash == hash
