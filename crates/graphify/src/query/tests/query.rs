@@ -403,3 +403,29 @@ fn a_dotted_python_name_resolves() {
     // a method is no name of its module
     assert!(id("pkg.mod.run").is_err());
 }
+
+/// #409 review: the dotted Python form takes nothing from `Type.Member`, and prefers the
+/// exact-case symbol.
+#[test]
+fn a_dotted_name_keeps_type_members_and_the_case() {
+    let g = load_str(
+        r#"{"nodes":[
+        {"id":"cls","label":"Config","file_type":"code","source_file":"pkg/config.py","source_location":"L1"},
+        {"id":"method","label":".load()","file_type":"code","source_file":"pkg/config.py","source_location":"L2"},
+        {"id":"func","label":"load()","file_type":"code","source_file":"pkg/config.py","source_location":"L5"},
+        {"id":"token_cls","label":"Token","file_type":"code","source_file":"pkg/mod.py","source_location":"L1"},
+        {"id":"token_fn","label":"token()","file_type":"code","source_file":"pkg/mod.py","source_location":"L4"}
+        ],"links":[{"source":"cls","target":"method","relation":"method"}]}"#,
+    );
+    for (q, want) in [
+        ("Config.load", "method"),
+        ("pkg.config.load", "func"),
+        ("pkg.mod.token", "token_fn"),
+        ("pkg.mod.token()", "token_fn"),
+        ("pkg.mod.Token", "token_cls"),
+        ("pkg/mod.py::token", "token_fn"),
+    ] {
+        let got = explain(&g, q).map(|e| e.node.id.clone());
+        assert_eq!(got.map_err(|e| e.to_string()).as_deref(), Ok(want), "{q}");
+    }
+}

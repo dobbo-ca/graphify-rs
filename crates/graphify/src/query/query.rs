@@ -288,21 +288,6 @@ impl Graph {
         {
             return Ok(Some(r));
         }
-        // D-380: `pkg.mod.func` or `pkg.mod:func` is `func` of `pkg/mod.py`, else of
-        // `pkg/mod/__init__.py`, unless a node has the whole of `s` as its label.
-        if let Some((module, sym)) = py_qualified(s) {
-            let lq = to_lower(member_name(s));
-            if !nodes().any(|n| to_lower(member_name(&n.label)) == lq) {
-                let module = module.replace('.', "/");
-                for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
-                    // a method (`.run()`) is no name of its module
-                    let top = nodes().filter(|n| !n.label.starts_with('.'));
-                    if let Some(r) = one_of(s, in_file(top, &file, sym))? {
-                        return Ok(Some(r));
-                    }
-                }
-            }
-        }
         let low = to_lower(s);
         if low.is_empty() {
             return Ok(None);
@@ -425,6 +410,22 @@ impl Graph {
             && let Some(r) = prefix(&values)?
         {
             return Ok(Some(r));
+        }
+        // D-380: `pkg.mod.func` or `pkg.mod:func` is `func` of `pkg/mod.py`, else of
+        // `pkg/mod/__init__.py`, unless a node has the whole of `s` as its label. It is asked
+        // after `Type.Member`: `Config.load` is the method, not `load()` of `config.py`.
+        if let Some((module, sym)) = py_qualified(s) {
+            let lq = to_lower(member_name(s));
+            if !nodes().any(|n| to_lower(member_name(&n.label)) == lq) {
+                let module = module.replace('.', "/");
+                for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
+                    // a method (`.run()`) is no name of its module
+                    let top = nodes().filter(|n| !n.label.starts_with('.'));
+                    if let Some(r) = one_of(s, in_file(top, &file, sym))? {
+                        return Ok(Some(r));
+                    }
+                }
+            }
         }
         // A substring never resolves: list what it hits.
         let mut subs = Vec::new();
@@ -765,18 +766,19 @@ fn member_tail(s: &str) -> &str {
 /// a file whose path ends in it. A label spelled as `sym` goes first.
 fn in_file<'a>(nodes: impl Iterator<Item = &'a Node>, path: &str, sym: &str) -> Vec<&'a Node> {
     let (path, whole) = (to_lower(path), to_lower(sym));
-    let (suffix, bare) = (format!("/{path}"), member_name(&whole));
+    let (suffix, low) = (format!("/{path}"), member_name(&whole));
     let at = |f: &str| {
         let sf = to_lower(f);
         sf == path || sf.ends_with(&suffix)
     };
     let hits: Vec<&Node> = nodes
         .filter(|n| {
-            to_lower(member_name(&n.label)) == bare
+            to_lower(member_name(&n.label)) == low
                 && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
         })
         .collect();
-    prefer_named(prefer_case(hits, |n| to_lower(&n.label) == whole))
+    let bare = member_name(sym);
+    prefer_named(prefer_case(hits, |n| member_name(&n.label) == bare))
 }
 
 /// The module and symbol of a dotted Python name: `a.b.sym` or `a.b:sym`, `()` optional.
