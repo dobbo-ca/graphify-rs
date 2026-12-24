@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gostd::json::{self, Value};
@@ -24,6 +24,8 @@ struct Simple {
     nodes: HashMap<String, Attrs>,
     edges: Vec<(String, String, Attrs)>,
     pairs: HashMap<(String, String), usize>,
+    /// The links a loaded `multigraph` file lists, before parallel ones collapse.
+    multi_links: Option<usize>,
 }
 
 impl Simple {
@@ -88,6 +90,15 @@ fn string(s: impl Into<String>) -> Value {
     Value::String(s.into())
 }
 
+/// A node id. Another writer's numeric one reads as its text.
+fn id_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn read_json(path: &Path) -> Result<Attrs, Error> {
     crate::security::check_graph_file_size(path).map_err(|e| Error::Other(e.to_string()))?;
     let v: Value = json::unmarshal(&read_file(path)?).map_err(|e| parsing(path, &e))?;
@@ -114,20 +125,25 @@ fn load(path: &Path) -> Result<Simple, Error> {
     }
     for n in array(doc.get("nodes")) {
         let mut attrs = object(Some(n));
-        let Some(Value::String(id)) = &attrs.remove("id") else {
-            return Err(bad("a node without a string id"));
+        let Some(id) = attrs.remove("id").as_ref().and_then(id_text) else {
+            return Err(bad("a node without an id"));
         };
-        g.add_node(id, attrs);
+        g.add_node(&id, attrs);
     }
     // `--no-cluster` graphs of other writers say `edges`.
-    for l in array(doc.get("links").or_else(|| doc.get("edges"))) {
+    let links = array(doc.get("links").or_else(|| doc.get("edges")));
+    if matches!(doc.get("multigraph"), Some(Value::Bool(true))) {
+        g.multi_links = Some(links.len());
+    }
+    for l in links {
         let mut attrs = object(Some(l));
         let mut end = |mark: &str, key: &str| {
             let (marked, plain) = (attrs.remove(mark), attrs.remove(key));
-            match &marked.or(plain) {
-                Some(Value::String(s)) => Ok(s.clone()),
-                _ => Err(bad("a link without a string source and target")),
-            }
+            marked
+                .or(plain)
+                .as_ref()
+                .and_then(id_text)
+                .ok_or_else(|| bad("a link without a source and target"))
         };
         let (u, v) = (end("_src", "source")?, end("_tgt", "target")?);
         g.add_edge(u, v, attrs);
@@ -185,16 +201,15 @@ fn prefixed(mut g: Simple, tag: &str, community_offset: f64) -> Simple {
                 if let Some(Value::Array(members)) = m.get("nodes") {
                     let members = members
                         .iter()
-                        .map(|n| match n {
-                            Value::String(s) => string(rename(s)),
-                            other => other.clone(),
+                        .map(|n| match id_text(n) {
+                            Some(s) if has.contains(&s) => string(rename(&s)),
+                            _ => n.clone(),
                         })
                         .collect();
                     m.insert("nodes".to_string(), Value::Array(members));
                 }
-                if !text(&m, "id").is_empty() {
-                    let id = format!("{tag}::{}", text(&m, "id"));
-                    m.insert("id".to_string(), string(id));
+                if let Some(id) = m.get("id").and_then(id_text).filter(|s| !s.is_empty()) {
+                    m.insert("id".to_string(), string(format!("{tag}::{id}")));
                 }
                 Value::Object(m)
             })
@@ -205,7 +220,9 @@ fn prefixed(mut g: Simple, tag: &str, community_offset: f64) -> Simple {
 }
 
 /// networkx `node_link_data`, plus the top-level `hyperedges` slot when `hyperedges` is given.
-fn save(path: &Path, g: &Simple, hyperedges: Option<Value>) -> Result<(), Error> {
+/// `markers` adds `_src`/`_tgt`: upstream reloads the global graph without restoring direction
+/// from `source`/`target`, so without them its next save reverses links.
+fn save(path: &Path, g: &Simple, hyperedges: Option<Value>, markers: bool) -> Result<(), Error> {
     let nodes = g.ids.iter().map(|id| {
         let mut a = g.nodes[id].clone();
         a.insert("id".to_string(), string(id.as_str()));
@@ -215,6 +232,10 @@ fn save(path: &Path, g: &Simple, hyperedges: Option<Value>) -> Result<(), Error>
         let mut a = attrs.clone();
         a.insert("source".to_string(), string(u.as_str()));
         a.insert("target".to_string(), string(v.as_str()));
+        if markers {
+            a.insert("_src".to_string(), string(u.as_str()));
+            a.insert("_tgt".to_string(), string(v.as_str()));
+        }
         Value::Object(a)
     });
     let mut doc = Attrs::from([
@@ -237,6 +258,8 @@ fn write_json(path: &Path, v: &Value, indent: bool) -> Result<(), Error> {
         json::marshal(v)
     }
     .map_err(|e| Error::Other(e.to_string()))?;
+    // Write through a symlink, as upstream `_atomic_replace` does.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     write_file_atomic(path, &data, 0o644).map_err(|e| Error::Other(e.to_string()))
 }
 
@@ -244,8 +267,14 @@ fn write_json(path: &Path, v: &Value, indent: bool) -> Result<(), Error> {
 /// with its parent and then numbered until no two graphs share a tag.
 pub fn distinct_repo_tags(paths: &[PathBuf]) -> Vec<String> {
     let name = |p: Option<&Path>| {
-        p.and_then(Path::file_name)
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        // pathlib names a trailing `..` as itself; `file_name` has none for it.
+        p.and_then(|p| p.components().next_back())
+            .and_then(|c| match c {
+                Component::Normal(_) | Component::ParentDir => c.as_os_str().to_str(),
+                _ => None,
+            })
+            .unwrap_or_default()
+            .to_string()
     };
     let dirs: Vec<Option<&Path>> = paths
         .iter()
@@ -295,7 +324,13 @@ pub fn merge_graphs(
 ) -> Result<Merged, Error> {
     let mut community = HashMap::new();
     if let Some(p) = previous {
-        for n in array(read_json(p)?.get("nodes")) {
+        let doc = read_json(p).map_err(|e| {
+            Error::Other(format!(
+                "--previous file is not readable JSON: {} ({e})",
+                p.display()
+            ))
+        })?;
+        for n in array(doc.get("nodes")) {
             let n = object(Some(n));
             if let Some(c) = int(n.get("community"))
                 && !text(&n, "id").is_empty()
@@ -352,7 +387,7 @@ pub fn merge_graphs(
             .graph
             .insert("hyperedges".to_string(), Value::Array(hyperedges.clone()));
     }
-    save(out, &merged, Some(Value::Array(hyperedges)))?;
+    save(out, &merged, Some(Value::Array(hyperedges)), false)?;
     Ok(Merged {
         nodes: merged.ids.len(),
         edges: merged.edges.len(),
@@ -383,21 +418,33 @@ impl Global {
         self.dir.join("global-manifest.json")
     }
 
-    /// Upstream `_load_manifest`: the `repos` map. A file that does not parse is moved aside, not
-    /// overwritten; a malformed repo entry is dropped alone.
+    /// The manifest's `repos` map.
     pub fn repos(&self, warn: &mut dyn Write) -> BTreeMap<String, Value> {
+        object(self.manifest(warn).get("repos"))
+    }
+
+    /// Upstream `_load_manifest`: the whole object, so that an add or remove keeps its other keys.
+    /// A file that does not parse is moved aside, not overwritten; a malformed repo entry is
+    /// dropped alone.
+    fn manifest(&self, warn: &mut dyn Write) -> Attrs {
+        let fresh = || {
+            Attrs::from([
+                ("version".to_string(), Value::Number(1.0)),
+                ("repos".to_string(), Value::Object(Attrs::new())),
+            ])
+        };
         let path = self.manifest_path();
         if !path.exists() {
-            return BTreeMap::new();
+            return fresh();
         }
-        let repos = read_json(&path).and_then(|m| match m.get("repos") {
-            Some(Value::Object(r)) => Ok(r.clone()),
+        let read = read_json(&path).and_then(|m| match m.get("repos") {
+            Some(Value::Object(r)) => Ok((r.clone(), m)),
             _ => Err(Error::Other(
                 "expected a manifest object with a repos map".to_string(),
             )),
         });
-        match repos {
-            Ok(mut repos) => {
+        match read {
+            Ok((mut repos, mut manifest)) => {
                 repos.retain(|name, info| {
                     let ok = matches!(info, Value::Object(_));
                     if !ok {
@@ -409,7 +456,8 @@ impl Global {
                     }
                     ok
                 });
-                repos
+                manifest.insert("repos".to_string(), Value::Object(repos));
+                manifest
             }
             Err(e) => {
                 let mut backup = path.clone().into_os_string();
@@ -424,17 +472,14 @@ impl Global {
                     "[graphify global] manifest at {} failed to parse ({e}); {moved}; starting fresh.",
                     path.display()
                 );
-                BTreeMap::new()
+                fresh()
             }
         }
     }
 
-    fn save_repos(&self, repos: BTreeMap<String, Value>) -> Result<(), Error> {
-        let manifest = Value::Object(Attrs::from([
-            ("version".to_string(), Value::Number(1.0)),
-            ("repos".to_string(), Value::Object(repos)),
-        ]));
-        write_json(&self.manifest_path(), &manifest, true)
+    fn save_repos(&self, mut manifest: Attrs, repos: Attrs) -> Result<(), Error> {
+        manifest.insert("repos".to_string(), Value::Object(repos));
+        write_json(&self.manifest_path(), &Value::Object(manifest), true)
     }
 
     fn graph(&self) -> Result<Simple, Error> {
@@ -454,7 +499,8 @@ impl Global {
                 source.display()
             )));
         }
-        let mut repos = self.repos(warn);
+        let manifest = self.manifest(warn);
+        let mut repos = object(manifest.get("repos"));
         crate::security::check_graph_file_size(source).map_err(|e| Error::Other(e.to_string()))?;
         let hash: String = gostd::sha256::sum256(&read_file(source)?)[..8]
             .iter()
@@ -480,7 +526,9 @@ impl Global {
                 nodes_removed: 0,
             });
         }
-        let mut src = prefixed(load(source)?, tag, 0.0);
+        let loaded = load(source)?;
+        let multi_links = loaded.multi_links;
+        let mut src = prefixed(loaded, tag, 0.0);
         let mut g = self.graph()?;
         let removed = prune(&mut g, tag);
 
@@ -502,7 +550,7 @@ impl Global {
             })
             .collect();
         let added = src.ids.len() - remap.len();
-        let edge_count = src.edges.len();
+        let edge_count = multi_links.unwrap_or(src.edges.len());
         for id in &src.ids {
             if !remap.contains_key(id) {
                 g.add_node(id, src.nodes.remove(id).unwrap_or_default());
@@ -517,7 +565,7 @@ impl Global {
             }
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::Other(e.to_string()))?;
-        save(&self.graph_path(), &g, None)?;
+        save(&self.graph_path(), &g, None, true)?;
 
         let entry = Attrs::from([
             ("added_at".to_string(), string(timestamp())),
@@ -527,7 +575,7 @@ impl Global {
             ("source_hash".to_string(), string(hash)),
         ]);
         repos.insert(tag.to_string(), Value::Object(entry));
-        self.save_repos(repos)?;
+        self.save_repos(manifest, repos)?;
         Ok(Added {
             skipped: false,
             nodes_added: added,
@@ -537,7 +585,8 @@ impl Global {
 
     /// Upstream `global_remove`: the count of nodes pruned.
     pub fn remove(&self, tag: &str, warn: &mut dyn Write) -> Result<usize, Error> {
-        let mut repos = self.repos(warn);
+        let manifest = self.manifest(warn);
+        let mut repos = object(manifest.get("repos"));
         if repos.remove(tag).is_none() {
             return Err(Error::Other(format!(
                 "\"repo '{tag}' not in global graph\""
@@ -546,8 +595,8 @@ impl Global {
         let mut g = self.graph()?;
         let removed = prune(&mut g, tag);
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::Other(e.to_string()))?;
-        save(&self.graph_path(), &g, None)?;
-        self.save_repos(repos)?;
+        save(&self.graph_path(), &g, None, true)?;
+        self.save_repos(manifest, repos)?;
         Ok(removed)
     }
 }

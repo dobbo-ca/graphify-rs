@@ -1,7 +1,7 @@
 //! `merge-graphs` and `global` (#446): the arguments and messages of upstream 0.9.126 `cli.py`.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::maintenance::mkdir_all;
 use super::{Error, Out};
@@ -126,7 +126,13 @@ pub fn cmd_global(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 return Err(usage(stderr, "global add <graph.json> [--as <repo-tag>]"));
             };
             let tag = tag.filter(|t| !t.is_empty()).unwrap_or_else(|| {
-                let abs = std::path::absolute(&source).unwrap_or_else(|_| source.clone());
+                // Past a `..` the lexical parent is not the repo directory: resolve it.
+                let abs = if source.components().any(|c| c == Component::ParentDir) {
+                    std::fs::canonicalize(&source)
+                } else {
+                    std::path::absolute(&source)
+                }
+                .unwrap_or_else(|_| source.clone());
                 distinct_repo_tags(&[abs]).remove(0)
             });
             let added = global

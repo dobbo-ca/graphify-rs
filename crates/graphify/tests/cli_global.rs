@@ -71,3 +71,109 @@ fn global_add_list_remove() {
         again.stderr
     );
 }
+
+#[test]
+fn merge_graphs_externals_hyperedges_tags_and_previous() {
+    let dir = TempDir::new();
+    // Same directory names twice over, and mixed `directed`/`multigraph` flags.
+    let a = dir.write(
+        "1/p/src/graphify-out/graph.json",
+        r#"{"directed":true,"nodes":[{"id":1,"community":0},{"id":"ext","external":true}],
+"links":[],"hyperedges":[{"id":5,"nodes":[1,"ext"]},{"id":5,"nodes":[1]}]}"#,
+    );
+    let b = dir.write(
+        "2/p/src/graphify-out/graph.json",
+        r#"{"multigraph":true,"graph":{},"nodes":[{"id":"new","community":0},
+{"id":"ext","external":true}],"links":[]}"#,
+    );
+    let previous = dir.write(
+        "previous.json",
+        r#"{"nodes":[{"id":"p_src::1","community":7},{"id":"gone","community":9}]}"#,
+    );
+    let out = dir.join("merged.json");
+    let args = [
+        "merge-graphs",
+        s(&a),
+        s(&b),
+        "--out",
+        s(&out),
+        "--previous",
+        s(&previous),
+    ];
+    let r = ok_in(dir.path(), &args, &[]).stdout;
+    for want in [
+        "using distinct tags: p_src, p_src-2",
+        "restored the previous merged community on 1 node(s)",
+        "unified 1 external node(s)",
+        "Merged 2 graphs -> 3 nodes",
+    ] {
+        assert!(r.contains(want), "{want} in {r}");
+    }
+    let merged = read(&out);
+    assert!(
+        merged.contains(r#"{"id":"p_src::5","nodes":["p_src::1","ext"]}"#),
+        "{merged}"
+    );
+    assert!(merged.contains(r#""id":"ext""#), "{merged}");
+    assert!(merged.contains(r#""community":7"#), "{merged}");
+    assert!(!merged.contains(r#""community":1"#), "{merged}");
+    ok_in(dir.path(), &args, &[]);
+    assert_eq!(read(&out), merged);
+
+    dir.write("previous.json", "{ not json");
+    let bad = run_in(dir.path(), &args, &[]);
+    assert_eq!(bad.code, Some(1));
+    assert!(
+        bad.stderr.contains("--previous file is not readable JSON"),
+        "{}",
+        bad.stderr
+    );
+}
+
+#[test]
+fn global_store_keeps_what_it_did_not_write() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    dir.write(
+        "a/graphify-out/graph.json",
+        r#"{"multigraph":true,"nodes":[{"id":"callee","source_file":"a.py"},
+{"id":"caller","source_file":"a.py"}],"links":[
+{"source":"caller","target":"callee","relation":"calls"},
+{"source":"caller","target":"callee","relation":"uses"}]}"#,
+    );
+    let manifest = dir.join(".graphify/global-manifest.json");
+    let linked = dir.write("elsewhere/manifest.json", "not json");
+    std::fs::create_dir_all(dir.join(".graphify")).unwrap();
+    std::fs::rename(&linked, &manifest).unwrap();
+    let list = run_in(dir.path(), &["global", "list"], &home);
+    assert!(list.stderr.contains("failed to parse"), "{}", list.stderr);
+    let backup = std::fs::read_dir(dir.join(".graphify"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| s(p).contains(".corrupt."))
+        .expect("a backup");
+    assert_eq!(read(&backup), "not json");
+
+    dir.write(
+        "elsewhere/manifest.json",
+        r#"{"version":2,"note":"mine","repos":{}}"#,
+    );
+    std::os::unix::fs::symlink(&linked, &manifest).unwrap();
+    // `a/graphify-out/..` is the repo `a`, not `..`.
+    let add = ok_in(
+        &dir.join("a/graphify-out"),
+        &["global", "add", "../graphify-out/graph.json"],
+        &home,
+    );
+    assert!(add.stdout.contains("Added 'a'"), "{}", add.stdout);
+    assert!(manifest.is_symlink());
+    let saved = read(&linked);
+    for want in [r#""note": "mine""#, r#""version": 2"#, r#""edge_count": 2"#] {
+        assert!(saved.contains(want), "{want} in {saved}");
+    }
+    let graph = read(&dir.join(".graphify/global-graph.json"));
+    assert!(
+        graph.contains(r#""_src":"a::caller","_tgt":"a::callee""#),
+        "{graph}"
+    );
+}
