@@ -139,8 +139,8 @@ impl Node {
                 .is_some_and(|k| k == "heading")
     }
 
-    /// D-265, D-340, D-390: a Python variable, field or Enum member, a JS/TS const that is no
-    /// definition, or a Java field. It answers a name only when no other node does.
+    /// D-265, D-340, D-390, D-391: a Python variable, field or Enum member, a JS/TS const that is
+    /// no definition, or a Java or C# field. It answers a name only when no other node does.
     pub(crate) fn is_value(&self) -> bool {
         crate::model::is_value(&self.attributes)
     }

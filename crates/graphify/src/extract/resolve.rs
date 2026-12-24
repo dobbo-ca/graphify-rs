@@ -2452,9 +2452,9 @@ fn resolve_all(
     (nodes, edges)
 }
 
-/// D-265, D-390: takes out a Python variable, field or Enum member, or a Java field, whose id a
-/// node of another file or a stub also has (`a.py`'s `b_py` and the file `a/py/b.py`), with its
-/// edge: an earlier node never loses its id to one.
+/// D-265, D-390, D-391: takes out a Python variable, field or Enum member, or a Java or C# field,
+/// whose id a node of another file or a stub also has (`a.py`'s `b_py` and the file `a/py/b.py`),
+/// with its edge: an earlier node never loses its id to one.
 fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     // JS/TS consts (D-340) do not step aside here.
     let is_value =

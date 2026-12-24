@@ -80,6 +80,7 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ex.cs_twins();
         ex.b.flush_nested_calls();
+        ex.b.flush_fields();
         ex.b.res
     })
 }
@@ -537,6 +538,11 @@ impl Ex<'_> {
                             );
                         }
                     }
+                    self.cs_fields(&type_id, &name, m);
+                    continue;
+                }
+                "event_field_declaration" | "event_declaration" => {
+                    self.cs_fields(&type_id, &name, m);
                     continue;
                 }
                 "property_declaration" | "indexer_declaration" => {
@@ -927,6 +933,10 @@ impl Ex<'_> {
                     self.cs_enum_member(&type_id, m);
                     continue;
                 }
+                "field_declaration" | "event_field_declaration" | "event_declaration" => {
+                    self.cs_fields(&type_id, &name, m);
+                    continue;
+                }
                 _ => continue,
             };
             if mname.is_empty() {
@@ -954,6 +964,29 @@ impl Ex<'_> {
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
             self.cs_calls(m, &mid, &HashMap::new(), &tps);
+        }
+    }
+
+    /// D-391: keeps each name the field or event declaration `m` of the type `owner` declares.
+    fn cs_fields(&mut self, owner_id: &str, owner: &str, m: Node<'_>) {
+        let src = self.src;
+        let kind = if m.kind() != "field_declaration" {
+            "event"
+        } else if kids(m).any(|k| k.kind() == "modifier" && node_text(k, src) == "const") {
+            "const"
+        } else {
+            "field"
+        };
+        // An event with accessors has no declarator.
+        if m.kind() == "event_declaration" {
+            let name = field_text(m, "name", src);
+            self.b.field(owner_id, owner, &name, kind, line(m));
+        }
+        for v in named(m).filter(|v| v.kind() == "variable_declaration") {
+            for d in named(v).filter(|d| d.kind() == "variable_declarator") {
+                let name = cs_decl_name(d, src);
+                self.b.field(owner_id, owner, &name, kind, line(d));
+            }
         }
     }
 
