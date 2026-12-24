@@ -613,13 +613,7 @@ impl McpServer {
             return None;
         }
         let graph = std::path::absolute(&self.ctx.g.path).ok()?;
-        let d = graph.parent()?;
-        let root = if d.ends_with("graphify-out") {
-            d.parent()?
-        } else {
-            d
-        };
-        Some(root.to_path_buf())
+        Some(super::main::graph_root_for(graph.to_str()?).into())
     }
 
     /// Upstream `_tool_list_prs`.

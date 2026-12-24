@@ -342,10 +342,10 @@ fn fetch_worktrees(cwd: Option<&Path>) -> BTreeMap<String, String> {
 }
 
 /// The communities and the node count of the graph's files that `files` name.
-fn impact(files: &[String], g: &query::Graph) -> (Vec<i64>, usize) {
+fn impact(files: &[String], graph: &[query::Node]) -> (Vec<i64>, usize) {
     let same = |a: &str, b: &str| a == b || a.strip_suffix(b).is_some_and(|p| p.ends_with('/'));
     let (mut communities, mut nodes) = (BTreeSet::new(), 0);
-    for n in &g.nodes {
+    for n in graph {
         let src = n.source_file.as_str();
         if !src.is_empty() && files.iter().any(|f| same(src, f) || same(f, src)) {
             communities.extend(n.community);
@@ -356,7 +356,7 @@ fn impact(files: &[String], g: &query::Graph) -> (Vec<i64>, usize) {
 }
 
 /// Fetches the file lists, eight at a time, and sets each PR's impact.
-fn attach_impact(prs: &mut [&mut Pr], g: &query::Graph, repo: Option<&str>, cwd: Option<&Path>) {
+fn attach_impact(prs: &mut [&mut Pr], g: &[query::Node], repo: Option<&str>, cwd: Option<&Path>) {
     for chunk in prs.chunks_mut(8) {
         std::thread::scope(|s| {
             for pr in chunk {
@@ -369,10 +369,40 @@ fn attach_impact(prs: &mut [&mut Pr], g: &query::Graph, repo: Option<&str>, cwd:
     }
 }
 
+/// The graph's nodes, read as upstream `_load_graph_json`: a value of the wrong type drops only
+/// itself, where [`query::load`] refuses the whole graph.
+fn load_nodes(path: &Path) -> Result<Vec<query::Node>, String> {
+    crate::security::check_graph_file_size(path).map_err(|e| e.to_string())?;
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    let graph = unmarshal(data).map_err(|e| e.to_string())?;
+    let Value::Object(graph) = &graph else {
+        return Err("not a JSON object".to_string());
+    };
+    let Some(Value::Array(nodes)) = graph.get("nodes") else {
+        return Ok(Vec::new());
+    };
+    let node = |v: &Value| {
+        let Value::Object(o) = v else { return None };
+        Some(query::Node {
+            id: text(o.get("id")),
+            label: text(o.get("label")),
+            source_file: text(o.get("source_file")),
+            community: match o.get("community") {
+                Some(Value::Number(n)) if n.fract() == 0.0 => Some(*n as i64),
+                Some(Value::String(s)) => s.trim().parse().ok(),
+                _ => None,
+            },
+            ..Default::default()
+        })
+    };
+    Ok(nodes.iter().filter_map(node).collect())
+}
+
 /// Up to four node labels of each community.
-fn community_labels(g: &query::Graph) -> BTreeMap<i64, Vec<String>> {
+fn community_labels(graph: &[query::Node]) -> BTreeMap<i64, Vec<String>> {
     let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for n in &g.nodes {
+    for n in graph {
         let Some(c) = n.community else { continue };
         let label = if n.label.is_empty() { &n.id } else { &n.label };
         let label = clean(label.trim());
@@ -764,8 +794,18 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
         w!(stderr, "{}\n", p.red(&format!("  Error: {NO_GH}")))?;
         return Err(Error::Exit(1));
     };
-    // An unreadable or absent graph only means no impact.
-    let load = || graph.exists().then(|| query::load(&graph).ok()).flatten();
+    // An absent or unreadable graph only means no impact; the second is said.
+    let mut load = || {
+        if !graph.exists() {
+            return None;
+        }
+        load_nodes(&graph)
+            .map_err(|e| {
+                let t = format!("  warning: no graph impact, {}: {e}", graph.display());
+                let _ = w!(stderr, "{}\n", clean(&t));
+            })
+            .ok()
+    };
 
     if let Some(number) = number {
         let found = prs.iter().position(|pr| pr.number == number);
@@ -854,7 +894,7 @@ pub(super) fn impact_text(
     if files.is_empty() {
         return format!("PR #{number}: no changed files found (may require gh auth).");
     }
-    let (communities, nodes) = impact(&files, g);
+    let (communities, nodes) = impact(&files, &g.nodes);
     let mut lines = vec![
         format!("PR #{number}: {}", pr.title),
         format!(
@@ -899,7 +939,7 @@ pub(super) fn triage_text(
     if actionable.is_empty() {
         return format!("No actionable PRs targeting {base}.");
     }
-    attach_impact(&mut actionable, g, repo, cwd);
+    attach_impact(&mut actionable, &g.nodes, repo, cwd);
     actionable.sort_by_key(|p| p.rank());
     let mut lines = vec![format!(
         "Actionable PRs targeting {base}: {}\nRank these by review priority. Higher blast_radius = more graph communities affected = higher merge risk.\n",

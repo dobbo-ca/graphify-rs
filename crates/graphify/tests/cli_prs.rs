@@ -11,14 +11,19 @@ use std::process::Stdio;
 
 use common::{TempDir, graphify, s, write};
 
-/// PR 1 has an escape sequence and a newline in its title; PR 2 targets another base.
+/// PR 1 has an escape sequence and a newline in its title; PR 2 targets another base, PR 4 fails
+/// CI, PR 5 is old and PR 6 is pending. Each call is logged with its directory and git settings.
 const GH: &str = r#"#!/bin/sh
+echo "gh pwd=$(pwd -P) lazy=$GIT_NO_LAZY_FETCH allow=${GIT_ALLOW_PROTOCOL-unset} n=$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1=$GIT_CONFIG_VALUE_1 dir=${GIT_DIR-unset} args=$*" >> "$HOME/calls.log"
 case "$1 $2" in
 "repo view") echo '{"defaultBranchRef":{"name":"main"}}' ;;
 "pr list") cat <<'END'
 [{"number":1,"title":"evil\u001b[2J\ntitle","headRefName":"a","baseRefName":"main","author":{"login":"ann"},"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]},
  {"number":2,"title":"other","headRefName":"b","baseRefName":"dev","author":null},
- {"number":3,"title":"second","headRefName":"c","baseRefName":"main","reviewDecision":"APPROVED"}]
+ {"number":3,"title":"second","headRefName":"c","baseRefName":"main","reviewDecision":"APPROVED"},
+ {"number":4,"title":"red","headRefName":"d","baseRefName":"main","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]},
+ {"number":5,"title":"old","headRefName":"e","baseRefName":"main","updatedAt":"2000-01-01T00:00:00Z"},
+ {"number":6,"title":"wait","headRefName":"f","baseRefName":"main","statusCheckRollup":[{"status":"IN_PROGRESS"}]}]
 END
 ;;
 "pr view") echo '{"number":1,"title":"one","baseRefName":"main","author":{"login":"ann"}}' ;;
@@ -27,17 +32,36 @@ END
 esac
 "#;
 
-const GRAPH: &str =
+const GIT: &str = r#"#!/bin/sh
+echo "git pwd=$(pwd -P) lazy=$GIT_NO_LAZY_FETCH allow=${GIT_ALLOW_PROTOCOL-unset} dir=${GIT_DIR-unset} args=$*" >> "$HOME/calls.log"
+case "$*" in
+*"worktree list"*) printf 'worktree /wt/a\nbranch refs/heads/a\n\n' ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// The second node's values have the wrong types: only they are dropped.
+const GRAPH: &str = r#"{"nodes":[{"id":"a","label":"Alpha","source_file":"src/a.py","community":"7"},
+{"id":"b","label":404,"source_file":123,"community":true},"junk"],"links":[]}"#;
+const SERVED: &str =
     r#"{"nodes":[{"id":"a","label":"Alpha","source_file":"src/a.py","community":7}],"links":[]}"#;
 
 #[test]
 fn prs_dashboard_conflicts_triage_and_mcp() {
     let dir = TempDir::new();
     let root = dir.path();
-    write(&root.join("bin/gh"), GH);
-    std::fs::set_permissions(root.join("bin/gh"), std::fs::Permissions::from_mode(0o755))
-        .expect("chmod");
+    for (name, script) in [("gh", GH), ("git", GIT)] {
+        let p = root.join("bin").join(name);
+        write(&p, script);
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
     write(&root.join("graphify-out/graph.json"), GRAPH);
+    // The graph of another project, in a shared output directory outside it.
+    let proj = root.join("proj");
+    std::fs::create_dir(&proj).expect("proj");
+    let proj = proj.canonicalize().expect("canonicalize");
+    write(&root.join("ext/graph.json"), SERVED);
+    write(&root.join("ext/.graphify_root"), s(&proj));
     let path = format!(
         "{}:{}",
         s(&root.join("bin")),
@@ -75,6 +99,7 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
             .env("HOME", root)
             .env("PATH", &path)
             .env_remove("GRAPHIFY_OUT")
+            .env("GIT_DIR", root.join("elsewhere"))
             .env("AWS_BEARER_TOKEN_BEDROCK", "x")
             .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", &url)
             .env("NO_PROXY", "127.0.0.1")
@@ -95,14 +120,29 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
     };
 
     let out = run(&["prs", "--conflicts"], "");
-    assert!(out.contains("base: main  ·  2 PRs"), "{out}");
+    assert!(out.contains("base: main  ·  5 PRs"), "{out}");
     assert!(out.contains("1 node / 1 community"), "{out}");
     assert!(out.contains("evil[2Jtitle"), "{out}");
     assert!(!out.contains('\u{1b}'), "{out}");
     assert!(
-        out.contains("Community 7  — Alpha  (2 PRs overlap)"),
+        out.contains("Community 7  — Alpha  (5 PRs overlap)"),
         "{out}"
     );
+
+    for status in ["CI-FAIL", "STALE", "PENDING", "APPROVED", "READY"] {
+        assert!(out.contains(status), "{status}: {out}");
+    }
+
+    let out = run(&["prs", "--worktrees"], "");
+    assert!(
+        out.contains("/wt/a\n    branch: a  ->  PR #1  [READY]"),
+        "{out}"
+    );
+    let out = run(&["prs", "1"], "");
+    assert!(out.contains("PR #1  ·  READY"), "{out}");
+    assert!(out.contains("worktree: /wt/a"), "{out}");
+    assert!(out.contains("1 node / 1 community"), "{out}");
+    run(&["prs", "--repo", "-x"], "");
 
     let out = run(&["prs", "--triage"], "");
     assert!(out.contains("  #1 [31mfirst\n"), "{out}");
@@ -122,14 +162,43 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
         )
     })
     .collect();
-    let out = run(&["serve"], &calls);
+    assert!(!body.contains("PR #5"), "{body}");
+
+    // What `gh` and `git` were given, and no flag from `--repo` in `gh repo view`.
+    let log = || std::fs::read_to_string(root.join("calls.log")).expect("log");
+    for line in log().lines() {
+        assert!(line.contains(" lazy=1 allow= "), "{line}");
+        if line.starts_with("gh ") {
+            assert!(
+                line.contains(" n=2 core.fsmonitor=false core.hooksPath=/dev/null "),
+                "{line}"
+            );
+        } else {
+            assert!(line.contains("-c core.fsmonitor=false"), "{line}");
+        }
+    }
+    assert!(log().contains("args=repo view --json"), "{}", log());
+    assert!(!log().contains("repo view -x"), "{}", log());
+
+    std::fs::remove_file(root.join("calls.log")).expect("remove log");
+    let out = run(&["serve", s(&root.join("ext/graph.json"))], &calls);
+    // In the marked project, without the server's own `GIT_DIR`.
+    let (gh, git) = (format!("gh pwd={} ", s(&proj)), format!("-C {} ", s(&proj)));
+    for line in log().lines() {
+        assert!(
+            line.starts_with(&gh) || (line.starts_with("git ") && line.contains(&git)),
+            "{line}"
+        );
+        assert!(line.contains(" dir=unset "), "{line}");
+    }
+
     assert!(
-        out.contains("Open PRs targeting main: 2  (1 on wrong base"),
+        out.contains("Open PRs targeting main: 5  (1 on wrong base"),
         "{out}"
     );
     assert!(
         out.contains("Graph impact: 1 nodes across 1 communities"),
         "{out}"
     );
-    assert!(out.contains("Actionable PRs targeting main: 2"), "{out}");
+    assert!(out.contains("Actionable PRs targeting main: 4"), "{out}");
 }
