@@ -103,6 +103,10 @@ pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
 /// classes the class inherits from (#491).
 pub(crate) const TS_BASE_RECV: &str = "\x00tb:";
 
+/// Prefix of a call receiver that holds what a function returns (D-373): `\0fr:` + the
+/// function's name + `\0` + the receiver.
+pub(crate) const JS_FACTORY_RECV: &str = "\x00fr:";
+
 /// Prefix of a call receiver a function binds by `require('./m')` (#569): `\0rq:` + the
 /// specifier + `\0` + the receiver text.
 pub(crate) const JS_REQUIRE_RECV: &str = "\x00rq:";
@@ -1118,6 +1122,16 @@ impl Js {
         }
     }
 
+    /// D-373: records on the def `id` the class the function `f`, called `name`, returns.
+    fn js_returns(&mut self, id: &str, f: Node<'_>, name: &str, src: &[u8]) {
+        if let Some(class) = self.js_news.returned_class(f, name, src)
+            && !JS_NEW_BUILTINS.contains(class.as_str())
+            && let Some(d) = self.b.res.defs.last_mut().filter(|d| d.id == id)
+        {
+            d.returns = class;
+        }
+    }
+
     /// Go `jsFunc`.
     fn js_func(&mut self, n: Node<'_>, src: &[u8]) {
         let name = field_text(n, "name", src);
@@ -1126,6 +1140,7 @@ impl Js {
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
+        self.js_returns(&id, n, &name, src);
         self.js_fn_body(n.child_by_field_name("body"), &id, src);
         self.js_member_scan(n.child_by_field_name("body"), &id, &name, &id, src);
     }
@@ -1973,6 +1988,7 @@ impl Js {
             }
             let id = self.b.id(&[&name]);
             self.b.def(&id, &name, &format!("{name}()"), line(d));
+            self.js_returns(&id, val, &name, src);
             self.js_fn_body(val.child_by_field_name("body"), &id, src);
             // D-343 (#401): `var a: { m(): void } = () => {}`. After the body: a nested function
             // of the same name keeps the id.
@@ -2754,6 +2770,15 @@ impl Js {
                         // resolve from binding it through the import (the qualifier is the
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
+                    }
+                    // D-373 (#321): `const s = makeSvc(); s.run()`: the resolver reads what
+                    // `makeSvc` returns.
+                    if let Some(o) = f
+                        .child_by_field_name("object")
+                        .filter(|o| o.kind() == "identifier")
+                        && let Some(g) = self.js_news.factory_of(c, &node_text(o, src))
+                    {
+                        recv = format!("{JS_FACTORY_RECV}{g}\0{recv}");
                     }
                     // #569: `const k = require('./g'); k.go()` in a function binds through
                     // the module, as a module-level `require` does.

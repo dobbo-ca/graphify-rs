@@ -38,6 +38,8 @@ pub struct Def {
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
     /// still needs evidence to bind it.
     pub func: bool,
+    /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
+    pub returns: String,
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -52,6 +54,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     nested => "Nested",
     mods => "Mods" omitempty,
     func => "Func" omitempty,
+    returns => "Returns" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value
