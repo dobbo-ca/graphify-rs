@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 use super::{WORKERS, entry};
 use crate::cache::cache::{CacheFile, load_split, write_cache};
-use crate::cache::{Cache, Entry, FILE_NAME, load, save};
+use crate::cache::{Cache, Entry, FILE_NAME, Hashes, load, save, save_results};
 use crate::extract::{Call, Result as ExtractResult};
 use crate::model::{Edge, Node, Relation, append_json_string};
 use crate::testutil::TempDir;
@@ -48,7 +48,7 @@ fn key_needle(k: &str) -> Vec<u8> {
 }
 
 /// Go `TestWriteCacheMatchesMarshal`: `write_cache` writes the stamped document `loadSplit`
-/// reads: head, entries in sorted key order, the same bytes when draining, and what a whole
+/// reads: head, entries in sorted key order, the same file from `save_results`, and what a whole
 /// decode reads back is what was written.
 #[test]
 fn test_write_cache_matches_marshal() {
@@ -115,7 +115,7 @@ fn test_write_cache_matches_marshal() {
     for (name, c) in &cases {
         for stamp in ["v0.10.1-s12", "", "<dev>\"x"] {
             let mut got = Vec::new();
-            write_cache(&mut got, stamp, &mut c.clone(), false).unwrap();
+            write_cache(&mut got, stamp, c).unwrap();
 
             // The head: `{"v":<stamp>,"files":{`, then the entries, then `}}`.
             let mut head = br#"{"v":"#.to_vec();
@@ -147,14 +147,18 @@ fn test_write_cache_matches_marshal() {
                 "{name}, stamp {stamp:?}: decoded cache differs"
             );
 
-            // Draining writes the same bytes and empties the map.
-            let mut d = c.clone();
-            let mut drained = Vec::new();
-            write_cache(&mut drained, stamp, &mut d, true).unwrap();
+            // The hashes over the results in another order write the same file.
+            let results: Vec<_> = c.values().rev().map(|e| e.result.clone()).collect();
+            let hashes: Hashes = (c.iter().zip((0..c.len()).rev()))
+                .map(|((k, e), i)| (k.clone(), (e.hash.clone(), i)))
+                .collect();
+            let dir = TempDir::new();
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            save(&a, stamp, c).unwrap();
+            save_results(&b, stamp, &hashes, &results).unwrap();
             assert!(
-                drained == got && d.is_empty(),
-                "{name}, stamp {stamp:?}: drained cache differs or {} entries left",
-                d.len()
+                fs::read(a).unwrap() == fs::read(b).unwrap(),
+                "{name}, stamp {stamp:?}: save_results differs"
             );
         }
     }
@@ -185,7 +189,7 @@ fn test_write_cache_write_error() {
     let c: Cache = (0..50).map(|i| (format!("f{i}.go"), entry("h"))).collect();
     for n in [0, 1, 7, 51] {
         assert!(
-            write_cache(&mut FailWriter { n }, "s", &mut c.clone(), true).is_err(),
+            write_cache(&mut FailWriter { n }, "s", &c).is_err(),
             "writer failing after {n} writes: no error"
         );
     }
@@ -239,7 +243,7 @@ fn test_load_split_matches_whole_decode() {
         );
     }
     let mut buf = Vec::new();
-    write_cache(&mut buf, "s1", &mut c.clone(), false).unwrap();
+    write_cache(&mut buf, "s1", &c).unwrap();
     let Some(got) = load_split(buf.as_slice(), "s1", WORKERS) else {
         panic!("loadSplit gave up on a file writeCache wrote");
     };
@@ -274,7 +278,7 @@ fn test_load_split_matches_whole_decode() {
         Cache::from([("a.go".to_string(), entry("h"))]),
     ] {
         buf.clear();
-        write_cache(&mut buf, "s1", &mut e.clone(), false).unwrap();
+        write_cache(&mut buf, "s1", &e).unwrap();
         let got = load_split(OneByteReader(buf.as_slice()), "s1", WORKERS);
         assert!(
             got.as_ref().is_some_and(|g| *g == whole(&buf)),

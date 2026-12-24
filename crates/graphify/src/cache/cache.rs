@@ -1,12 +1,10 @@
 //! Port of `cache.go`: the extraction cache and the stat index. Byte parity of the cache files
 //! with Go is a non-goal (spec section 1); the files must round-trip through this port.
 
-use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read, Write};
-use std::iter;
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,40 +389,39 @@ fn write_zlib(
 
 /// Go `cache.Save` (cache.go:321): writes the cache as compact JSON under `stamp`, zlib-compressed.
 pub fn save(path: &Path, stamp: &str, c: &Cache) -> Result<(), Error> {
-    write_zlib(path, |w| write_entries(w, stamp, c.iter()))
+    write_zlib(path, |w| write_cache(w, stamp, c))
 }
 
-/// Go `cache.SaveDrain` (cache.go:330): [`save`], deleting each entry from `c` once it is
-/// written. `c` is left empty, or partly emptied on an error.
-pub fn save_drain(path: &Path, stamp: &str, c: &mut Cache) -> Result<(), Error> {
-    write_zlib(path, |w| write_cache(w, stamp, c, true))
+/// The entries of a run that go to the cache file: each file's content hash and the place of its
+/// result in the run's results, which [`save_results`] reads and no entry copies (#371).
+pub type Hashes = BTreeMap<String, (String, usize)>;
+
+/// [`save`] for a run's [`Hashes`] over its `results`.
+pub fn save_results(
+    path: &Path,
+    stamp: &str,
+    hashes: &Hashes,
+    results: &[ExtractResult],
+) -> Result<(), Error> {
+    write_zlib(path, |w| {
+        let entries = hashes.iter().map(|(k, (h, i))| (k, h, &results[*i]));
+        write_entries(w, stamp, entries)
+    })
 }
 
 /// Go `writeCache` (cache.go:340): streams the cache, entry by entry in sorted key order, as
-/// `{"v":<stamp>,"files":{"<key>":{"hash":<hash>,"result":<Result::append_json>},...}}`. With
-/// `drain` each entry is removed from `c` as it is written. Go's nil `Cache` (`"files":null`)
-/// has no `BTreeMap` form: an empty one is written as `{}`. A `Save` has only `&Cache`, so the
-/// loop is [`write_entries`], over an iterator of entries; here `drain` makes it `pop_first`,
-/// which removes each entry before it is encoded, as Go's `delete` does.
-pub(super) fn write_cache(
-    w: &mut dyn Write,
-    stamp: &str,
-    c: &mut Cache,
-    drain: bool,
-) -> Result<(), Error> {
-    if drain {
-        write_entries(w, stamp, iter::from_fn(|| c.pop_first()))
-    } else {
-        write_entries(w, stamp, c.iter())
-    }
+/// `{"v":<stamp>,"files":{"<key>":{"hash":<hash>,"result":<Result::append_json>},...}}`. Go's nil
+/// `Cache` (`"files":null`) has no `BTreeMap` form: an empty one is written as `{}`.
+pub(super) fn write_cache(w: &mut dyn Write, stamp: &str, c: &Cache) -> Result<(), Error> {
+    write_entries(w, stamp, c.iter().map(|(k, e)| (k, &e.hash, &e.result)))
 }
 
-/// The body of Go `writeCache` over `entries`, which are in sorted key order: one `Write` call
-/// for the head, one for each entry and one for the tail.
-fn write_entries<K: AsRef<str>, E: Borrow<Entry>>(
+/// The body of Go `writeCache` over `entries` (key, hash, result), which are in sorted key order:
+/// one `Write` call for the head, one for each entry and one for the tail.
+fn write_entries<'a>(
     w: &mut dyn Write,
     stamp: &str,
-    entries: impl Iterator<Item = (K, E)>,
+    entries: impl Iterator<Item = (&'a String, &'a String, &'a ExtractResult)>,
 ) -> Result<(), Error> {
     // Go's head ends in `"files":null}`; the entries replace the null.
     let mut b = br#"{"v":"#.to_vec();
@@ -433,15 +430,14 @@ fn write_entries<K: AsRef<str>, E: Borrow<Entry>>(
     w.write_all(&b).map_err(err)?;
     // One buffer, one thread: the direct encoder outruns the writes.
     let mut sep = b'{';
-    for (k, e) in entries {
-        let e: &Entry = e.borrow();
+    for (k, hash, result) in entries {
         b.clear();
         b.push(sep);
-        append_json_string(&mut b, k.as_ref());
+        append_json_string(&mut b, k);
         b.extend_from_slice(br#":{"hash":"#);
-        append_json_string(&mut b, &e.hash);
+        append_json_string(&mut b, hash);
         b.extend_from_slice(br#","result":"#);
-        e.result.append_json(&mut b).map_err(err)?;
+        result.append_json(&mut b).map_err(err)?;
         b.push(b'}');
         w.write_all(&b).map_err(err)?;
         sep = b',';

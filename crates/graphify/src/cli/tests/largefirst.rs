@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::{BIG_FILE, BIG_IN_FLIGHT, assemble, assemble_with, large_first};
 use crate::cache::StatIndex;
-use crate::extract::Result as ExtractResult;
+use crate::extract::{Result as ExtractResult, file};
 use crate::testutil::TempDir;
 
 const WORKERS: usize = 8;
@@ -51,7 +51,7 @@ fn test_assemble_large_first() {
         .enumerate()
     {
         assert!(
-            results[i] == new_cache[*f].result,
+            results[i] == file(root.path(), f).unwrap() && new_cache[*f].1 == i,
             "result {i} is not the result of {f}"
         );
     }

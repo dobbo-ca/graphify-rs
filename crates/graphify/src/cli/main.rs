@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use super::outfp::{
 };
 use super::semantic::{SemanticOpts, enrich};
 use super::{Error, Out, msg, path_error};
-use crate::cache::{self, Cache, Entry, Output, StatEntry, StatIndex};
+use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::extract::{self, Result as ExtractResult};
 use crate::model::Graph;
@@ -398,7 +398,7 @@ pub(crate) fn assemble(
     prev: Option<&Cache>,
     prev_stat: &StatIndex,
     workers: usize,
-) -> (Vec<ExtractResult>, Cache, StatIndex, AssembleStats) {
+) -> (Vec<ExtractResult>, Hashes, StatIndex, AssembleStats) {
     assemble_with(
         root,
         files,
@@ -470,7 +470,7 @@ pub(crate) fn assemble_with(
     prev_stat: &StatIndex,
     workers: usize,
     parse: &ParseFn<'_>,
-) -> (Vec<ExtractResult>, Cache, StatIndex, AssembleStats) {
+) -> (Vec<ExtractResult>, Hashes, StatIndex, AssembleStats) {
     // Every kind is named before any worker parses (plan hazard "KindMask registration order").
     extract::kinds::register_kinds();
     extract::set_scan(root, files);
@@ -567,7 +567,7 @@ pub(crate) fn assemble_with(
     });
 
     let mut results = Vec::with_capacity(files.len());
-    let mut new_cache = Cache::new();
+    let mut new_cache = Hashes::new();
     let mut new_stat = StatIndex::new();
     let mut stats = AssembleStats::default();
     for (key, slot) in files.iter().zip(slots) {
@@ -575,8 +575,8 @@ pub(crate) fn assemble_with(
             None => {}
             Some(Slot::Skipped(w)) => stats.warnings.push(w),
             Some(Slot::Done(entry, stat, reused)) => {
-                results.push(entry.result.clone());
-                new_cache.insert(key.clone(), *entry);
+                new_cache.insert(key.clone(), (entry.hash, results.len()));
+                results.push(entry.result);
                 // Skip files hash_file could not stat (empty hash) so the index keeps only
                 // entries that can match on a later run.
                 if !stat.hash.is_empty() {
@@ -711,7 +711,7 @@ pub(crate) fn write_outputs(
     root: &str,
     walk: &WalkReport,
     results: Vec<ExtractResult>,
-    mut new_cache: Cache,
+    new_cache: Hashes,
     new_stat: StatIndex,
     sem: &SemanticOpts,
     force: bool,
@@ -731,7 +731,7 @@ pub(crate) fn write_outputs(
     let _lock = lock_current(held, &out_dir, stderr)?;
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
     let pending = format!("{cache_path}.pending");
-    // Taken now: the cache encode below empties new_cache.
+    // Taken now: the cache encode below takes new_cache.
     let skipped = skipped_files(files, &new_cache);
     let mut over_budget = 0;
     for r in &results {
@@ -745,19 +745,19 @@ pub(crate) fn write_outputs(
             )?;
         }
     }
-    let (mut nodes, mut edges) = extract::resolve_parts(&results, files, workers);
-    drop(results);
-    // The cache is encoded beside build and cluster; the file is only moved into place after
+    let results = Arc::new(results);
+    // The cache is encoded beside resolve, build and cluster; the file is only moved into place after
     // graph.json and the report are written, and a run that writes nothing drops it.
     let mut saved = PendingCache(if keep_cache {
-        new_cache.clear();
         None
     } else {
-        let pending = pending.clone();
+        let (pending, results) = (pending.clone(), Arc::clone(&results));
         Some(thread::spawn(move || {
-            cache::save_drain(Path::new(&pending), &cache_stamp(), &mut new_cache)
+            cache::save_results(Path::new(&pending), &cache_stamp(), &new_cache, &results)
         }))
     });
+    let (mut nodes, mut edges) = extract::resolve_parts(&results, files, workers);
+    drop(results);
     let drop_cache = |saved: &mut PendingCache| {
         let _ = saved.wait();
         let _ = fs::remove_file(&pending);
@@ -899,7 +899,7 @@ pub(super) fn env_force() -> bool {
 
 /// Go `skippedFiles`: the files of the walk with no entry in `new_cache` (they failed to process
 /// this run).
-fn skipped_files(files: &[String], new_cache: &Cache) -> BTreeSet<String> {
+fn skipped_files(files: &[String], new_cache: &Hashes) -> BTreeSet<String> {
     files
         .iter()
         .filter(|f| !new_cache.contains_key(*f))
