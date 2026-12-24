@@ -2054,12 +2054,26 @@ const SHEBANG_HOLDS: &[ShebangCase] = &[
     ("test_shebang_interpreter_env_long_split_assignment_before_interpreter", b"#!/usr/bin/env --split-string='PYTHONPATH=/opt/custom:${PYTHONPATH} python3 -u'\nprint('x')\n", Some("python3"), Some(".py")),
     ("test_shebang_interpreter_env_long_split_flag_before_interpreter", b"#!/usr/bin/env --split-string='-i python3 -u'\nprint('x')\n", Some("python3"), Some(".py")),
     ("test_shebang_interpreter_env_vs_assignment_before_interpreter", b"#!/usr/bin/env -vS DEBUG=1 python3 -u\nprint('x')\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_quoted_path", b"#!\"/usr/local/bin/python3\"\nprint(\"x\")\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_unset_with_operand", b"#!/usr/bin/env -u PYTHONPATH python3\nprint('x')\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_chdir_with_operand", b"#!/usr/bin/env -C /tmp python3\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_path_with_operand", b"#!/usr/bin/env -P /bin python3\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_gnu_argv0_operand", b"#!/usr/bin/env -a alias python3\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_long_unset_separate_operand", b"#!/usr/bin/env --unset PYTHONPATH python3\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_long_chdir_separate_operand", b"#!/usr/bin/env --chdir /tmp python3\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_dash_s_after_flag", b"#!/usr/bin/env -i -S \"python3 -u\"\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_gnu_split_string_separate", b"#!/usr/bin/env --split-string \"python3 -u\"\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_gnu_split_string_equals", b"#!/usr/bin/env --split-string='python3 -u'\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_compact_dash_s", b"#!/usr/bin/env -Spython3 -u\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_compact_v_then_s", b"#!/usr/bin/env -vSpython3 -u\n", Some("python3"), Some(".py")),
+    ("test_shebang_interpreter_env_unknown_option_returns_none", b"#!/usr/bin/env --no-such-flag python3\n", Some(""), Some("")),
+    ("test_shebang_interpreter_env_nested_split_string_rejected", b"#!/usr/bin/env -S -S python3 -u\n", Some(""), Some("")),
+    ("test_shebang_interpreter_open_quote_returns_none", b"#!\"/usr/bin/python3\n", Some(""), Some("")),
 ];
 
-/// Go's `env` parsing skips every `-word` and `NAME=value` word and takes the next one as the
-/// interpreter, with no operands, quoting or `-S` splitting.
+/// D-109: a versioned name keeps its interpreter; `shebang_ext` falls back to the unversioned
+/// extractor (upstream `_shebang_interpreter` drops the suffix itself).
 const SHEBANG_PINNED: &[ShebangCase] = &[
-    // D-109: the versioned name keeps its interpreter, but ShebangExt falls back to the unversioned extractor
     (
         "test_shebang_interpreter_drops_version_suffix",
         b"#!/usr/bin/env python3.12\nx = 1\n",
@@ -2089,95 +2103,6 @@ const SHEBANG_PINNED: &[ShebangCase] = &[
         b"#!/usr/bin/env php8.2\nx = 1\n",
         Some("php8.2"),
         Some(".php"),
-    ),
-    // pins Go v0.12.0 (`python3"`: no shlex quoting); upstream 0.9.107 emits python3 -> P3
-    (
-        "test_shebang_interpreter_quoted_path",
-        b"#!\"/usr/local/bin/python3\"\nprint(\"x\")\n",
-        Some("python3\""),
-        None,
-    ),
-    // pins Go v0.12.0 (the option's operand, and no extractor); upstream 0.9.107 emits python3 and CODE -> P3
-    (
-        "test_shebang_interpreter_env_unset_with_operand",
-        b"#!/usr/bin/env -u PYTHONPATH python3\nprint('x')\n",
-        Some("PYTHONPATH"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_chdir_with_operand",
-        b"#!/usr/bin/env -C /tmp python3\nprint('x')\n",
-        Some("tmp"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_path_with_operand",
-        b"#!/usr/bin/env -P /bin python3\nprint('x')\n",
-        Some("bin"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_gnu_argv0_operand",
-        b"#!/usr/bin/env -a alias python3\nprint('x')\n",
-        Some("alias"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_long_unset_separate_operand",
-        b"#!/usr/bin/env --unset PYTHONPATH python3\nprint('x')\n",
-        Some("PYTHONPATH"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_long_chdir_separate_operand",
-        b"#!/usr/bin/env --chdir /tmp python3\nprint('x')\n",
-        Some("tmp"),
-        Some(""),
-    ),
-    // pins Go v0.12.0 (`"python3`: the quote stays on the word); upstream 0.9.107 emits python3 and CODE -> P3
-    (
-        "test_shebang_interpreter_env_dash_s_after_flag",
-        b"#!/usr/bin/env -i -S \"python3 -u\"\nprint(\"x\")\n",
-        Some("\"python3"),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_gnu_split_string_separate",
-        b"#!/usr/bin/env --split-string \"python3 -u\"\nprint(\"x\")\n",
-        Some("\"python3"),
-        Some(""),
-    ),
-    // pins Go v0.12.0 (""; every word starts with `-`); upstream 0.9.107 emits python3 and CODE -> P3
-    (
-        "test_shebang_interpreter_env_gnu_split_string_equals",
-        b"#!/usr/bin/env --split-string='python3 -u'\nprint('x')\n",
-        Some(""),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_compact_dash_s",
-        b"#!/usr/bin/env -Spython3 -u\nprint('x')\n",
-        Some(""),
-        Some(""),
-    ),
-    (
-        "test_shebang_interpreter_env_compact_v_then_s",
-        b"#!/usr/bin/env -vSpython3 -u\nprint('x')\n",
-        Some(""),
-        Some(""),
-    ),
-    // pins Go v0.12.0 (python3); upstream 0.9.107 emits None -> P3
-    (
-        "test_shebang_interpreter_env_unknown_option_returns_none",
-        b"#!/usr/bin/env --no-such-flag python3\n",
-        Some("python3"),
-        None,
-    ),
-    (
-        "test_shebang_interpreter_env_nested_split_string_rejected",
-        b"#!/usr/bin/env -S -S python3 -u\nprint('x')\n",
-        Some("python3"),
-        None,
     ),
 ];
 
