@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::extract::Result;
+use super::extract::{Result, is_kotlin};
 use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -323,6 +323,7 @@ pub(crate) fn preferred(plain: &str) -> Option<String> {
 /// whatever the declaration order; with none or several, the first declared keeps it. D-235: a
 /// nested class of a Python file, and what is declared in it, takes a plain id only when nothing
 /// else of the file spells it; a method under a class-body `if` is never the first declared.
+/// D-394: a type nested in a Kotlin type likewise (`class Builder` beside `fun builder()`).
 pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Result> {
     SCAN.with(|s| *s.borrow_mut() = Scan::default());
     SCAN.with(|s| s.borrow_mut().record = Some(Vec::new()));
@@ -331,9 +332,9 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .with(|s| s.borrow_mut().record.take())
         .unwrap_or_default();
     let go = rel.ends_with(".go");
-    // Python: the spellings of the nested classes, and of the conditional methods.
+    // Python, Kotlin: the spellings of the nested classes, and of the conditional methods.
     let (mut nested, mut cond) = (HashSet::new(), HashSet::new());
-    if let Some(r) = first.as_ref().filter(|_| rel.ends_with(".py")) {
+    if let Some(r) = (first.as_ref()).filter(|_| rel.ends_with(".py") || is_kotlin(rel)) {
         let ids = |nested: bool| -> HashSet<&str> {
             let defs = r.defs.iter().filter(|d| d.nested == nested);
             defs.map(|d| d.id.as_str()).collect()

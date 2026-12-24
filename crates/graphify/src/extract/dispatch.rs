@@ -38,13 +38,16 @@ pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>])
 /// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
 /// each language on its own: an `implements` edge is resolved by name, so a Java type and a
 /// Kotlin namesake are a collision.
-/// `later` holds the ids of the later Java overloads (D-128), which are no candidates.
+/// `later` holds the ids of the later Java overloads (D-128), which are no candidates. D-394: a
+/// Kotlin class in `nested` is no second implementer of a Java interface.
 pub(crate) fn resolve_jvm_dispatch(
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
     later: &HashSet<String>,
+    nested: &HashSet<String>,
 ) -> Vec<Edge> {
-    let mut made = resolve_dispatch(nodes, edges, &[".java"], later);
+    let skip = later.union(nested).cloned().collect();
+    let mut made = resolve_dispatch(nodes, edges, &[".java"], &skip);
     made.extend(resolve_dispatch(nodes, edges, &[".kt", ".kts"], later));
     made
 }
@@ -86,7 +89,9 @@ fn resolve_dispatch(
     let mut methods: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
-            implementers.entry(&e.target).or_default().insert(&e.source);
+            if !later.contains(&e.source) {
+                implementers.entry(&e.target).or_default().insert(&e.source);
+            }
         // `defines`: a C# property (#340).
         } else if (e.relation == Relation::CONTAINS
             || e.relation == Relation::METHOD

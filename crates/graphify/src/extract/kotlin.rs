@@ -3,6 +3,7 @@
 //! are both `class_declaration` nodes; objects are `object_declaration`. Methods nested in a type
 //! body are scoped under the type.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
@@ -13,6 +14,10 @@ use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::model::{Confidence, Edge, Relation};
+
+/// D-394: the receiver mark of a bare call in a nested type of a name that is an instance method
+/// of a type around it, out of its reach: only its own type and the top level can have it.
+pub(super) const KT_OWN_RECV: &str = "\x00ko:";
 
 /// Go `ktCallKinds`, named by [`register_kinds`].
 static KT_CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -42,7 +47,7 @@ impl Builder {
             let Some(n) = parent.child(i) else { continue };
             match n.kind() {
                 "function_declaration" => self.kt_func(n, src),
-                "class_declaration" | "object_declaration" => self.kt_type(n, err, src),
+                "class_declaration" | "object_declaration" => self.kt_type(n, err, None, src),
                 "type_alias" => self.kt_alias(n, src),
                 // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
                 "property_declaration" => {
@@ -71,17 +76,51 @@ impl Builder {
 
     /// Go `ktType` records a class/interface/enum/object and the methods declared in its body.
     /// Both `class_body` and `enum_class_body` hold `function_declaration` members directly.
-    fn kt_type(&mut self, n: Node<'_>, err: bool, src: &[u8]) {
+    /// D-394: `outer` is the id of the type a nested one is declared in and the names that have no
+    /// ref there.
+    fn kt_type(
+        &mut self,
+        n: Node<'_>,
+        err: bool,
+        outer: Option<(&str, &HashSet<String>)>,
+        src: &[u8],
+    ) {
         let name = field_text(n, "name", src);
         if name.is_empty() {
             return;
         }
-        let type_id = self.id(&[&name]);
-        self.def(&type_id, &name, &name, line(n));
-        let mut nested = HashSet::new();
+        let first = self.res.defs.len();
+        let type_id = match outer {
+            None => {
+                let id = self.id(&[&name]);
+                self.def(&id, &name, &name, line(n));
+                id
+            }
+            Some((owner_id, _)) => {
+                let id = self.child_id(owner_id, &name);
+                self.add_node(&id, &name, line(n));
+                self.res.edges.push(Edge {
+                    source: owner_id.to_string(),
+                    target: id.clone(),
+                    relation: Relation::CONTAINS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: self.src,
+                    source_location: line(n),
+                    ..Edge::default()
+                });
+                self.res.defs.push(Def {
+                    id: id.clone(),
+                    name: name.clone(),
+                    file: self.file.clone(),
+                    ..Def::default()
+                });
+                id
+            }
+        };
+        let mut nested = outer.map_or_else(HashSet::new, |(_, skip)| skip.clone());
         kt_nested_types(n, src, &mut nested);
         let skip = list_type_params(n, "type_parameters", &nested, src);
-        self.kt_supertypes(&type_id, n, &skip, src);
+        self.kt_supertypes(&type_id, n, outer.is_some(), &skip, src);
         self.kt_annotations(&type_id, n, true, src);
         self.kt_class_params(&type_id, n, &skip, src);
         // A bare call in class-level code of a class with a supertype could bind to an inherited
@@ -106,7 +145,7 @@ impl Builder {
                     }
                     "anonymous_initializer" => self.kt_calls_in(m, Some(m), &type_id, bare, src),
                     "class_declaration" | "object_declaration" => {
-                        self.kt_nested_init(&type_id, m, src);
+                        self.kt_type(m, err, Some((&type_id, &skip)), src);
                     }
                     "type_alias" => self.kt_alias(m, src),
                     "enum_entry" => self.kt_enum_entry(&type_id, m, &skip, src),
@@ -132,7 +171,7 @@ impl Builder {
                                         self.kt_calls_in(p, Some(p), &type_id, bare, src);
                                     }
                                     "class_declaration" | "object_declaration" => {
-                                        self.kt_nested_init(&type_id, p, src);
+                                        self.kt_type(p, err, Some((&type_id, &skip)), src);
                                     }
                                     _ => {}
                                 }
@@ -141,6 +180,11 @@ impl Builder {
                     }
                     _ => {}
                 }
+            }
+        }
+        if outer.is_some() {
+            for d in &mut self.res.defs[first..] {
+                d.nested = true;
             }
         }
     }
@@ -305,7 +349,14 @@ impl Builder {
                 "identifier" if !bare => {}
                 // Upstream binds no bare call to a builtin global's name (`set(x)`).
                 "identifier" if MD_BUILTIN_GLOBALS.contains(&&*node_text(callee, src)) => {}
-                "identifier" => self.call(caller_id, &node_text(callee, src), line(c)),
+                "identifier" => {
+                    let name = node_text(callee, src);
+                    if kt_out_of_reach(c, &name, src) {
+                        self.call_recv(caller_id, &name, KT_OWN_RECV, line(c));
+                    } else {
+                        self.call(caller_id, &name, line(c));
+                    }
+                }
                 "navigation_expression" => {
                     if let Some(nm) = kt_nav_name(callee) {
                         let mut recv = recv_text(Some(callee), Some(nm), src);
@@ -323,41 +374,6 @@ impl Builder {
             }
             true
         });
-    }
-
-    /// graphify-rs-0gc.43 (D-110): a type nested in `owner_id` has no node in Go. When its
-    /// `init {}` blocks or property initializers (or those of a type nested in it) hold a call,
-    /// it gets a node under its owner and is the caller of them.
-    fn kt_nested_init(&mut self, owner_id: &str, n: Node<'_>, src: &[u8]) {
-        let Some(body) = kt_class_body(n) else {
-            return;
-        };
-        let has_calls = kt_has_init_calls(n);
-        let name = field_text(n, "name", src);
-        if !has_calls || name.is_empty() {
-            return;
-        }
-        let id = self.child_id(owner_id, &name);
-        self.add_node(&id, &name, line(n));
-        self.res.edges.push(Edge {
-            source: owner_id.into(),
-            target: (&id).into(),
-            relation: Relation::CONTAINS,
-            confidence: Confidence::EXTRACTED,
-            source_file: self.src,
-            source_location: line(n),
-            ..Edge::default()
-        });
-        let bare = kt_first(n, "delegation_specifiers").is_none();
-        for m in kt_members(body) {
-            match m.kind() {
-                "property_declaration" | "anonymous_initializer" => {
-                    self.kt_calls_in(m, Some(m), &id, bare, src);
-                }
-                "class_declaration" | "object_declaration" => self.kt_nested_init(&id, m, src),
-                _ => {}
-            }
-        }
     }
 
     /// Go `ktTypeRefs` records a reference from `id` to each type `t` names, generic arguments
@@ -413,8 +429,16 @@ impl Builder {
     }
 
     /// Go `ktSupertypes` records the delegation specifiers of a type: a constructor call is a
-    /// superclass, anything else an interface. A builtin base still gets a stub.
-    fn kt_supertypes(&mut self, type_id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
+    /// superclass, anything else an interface. A builtin base still gets a stub. D-394: the base
+    /// of a `nested` type keeps the types that qualify it (`Left.Part`).
+    fn kt_supertypes(
+        &mut self,
+        type_id: &str,
+        n: Node<'_>,
+        nested: bool,
+        skip: &HashSet<String>,
+        src: &[u8],
+    ) {
         for i in 0..n.named_child_count() {
             let Some(list) = n.named_child(i) else {
                 continue;
@@ -445,6 +469,12 @@ impl Builder {
                 }
                 let Some(ut) = ut else { continue };
                 self.ref_(type_id, &kt_user_type(ut, src), relation, false, line(ut));
+                if nested
+                    && let Some((q, _)) = kt_type_path(ut, src).rsplit_once('.')
+                    && let Some(t) = self.res.type_refs.last_mut()
+                {
+                    t.qual = q.to_string();
+                }
                 self.kt_type_args(type_id, ut, skip, src);
             }
         }
@@ -611,7 +641,8 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
             kt_entry_name(d, src),
             t.map(|t| kt_type_name(t, src)).unwrap_or_default(),
         );
-        if name.is_empty() || ty.is_empty() || KT_BUILTIN.contains(ty.as_str()) {
+        let tail = ty.rsplit('.').next().unwrap_or_default();
+        if name.is_empty() || ty.is_empty() || KT_BUILTIN.contains(tail) {
             return;
         }
         let clash = m.get(&name).is_some_and(|o| *o != ty);
@@ -731,10 +762,11 @@ fn kt_rebinds_this(lambda: Node<'_>, src: &[u8]) -> bool {
     head.starts_with(b"with(") || [&b".apply"[..], b".run"].iter().any(|f| head.ends_with(f))
 }
 
-/// graphify-rs-0gc.91: the name of the type `t` stands for (`Foo?` and `a.Foo<B>` are `Foo`).
+/// graphify-rs-0gc.91: the name of the type `t` stands for (`Foo?` and `a.Foo<B>` are `Foo`),
+/// after the types that qualify it (D-394: `Box.Item`).
 fn kt_type_name(t: Node<'_>, src: &[u8]) -> String {
     if t.kind() == "user_type" {
-        return kt_user_type(t, src);
+        return kt_type_path(t, src);
     }
     (0..t.named_child_count())
         .filter_map(|i| t.named_child(i))
@@ -771,51 +803,13 @@ fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
         .rfind(|c| c.kind() == "identifier")
 }
 
-/// graphify-rs-0gc.43: whether a type's `init {}` blocks or property initializers, or those of a
-/// type nested in it, hold a call.
-fn kt_has_init_calls(n: Node<'_>) -> bool {
-    let mask = *KT_CALL_KINDS
-        .get()
-        .expect("kinds::register_kinds not called before extract_kotlin");
-    let Some(body) = kt_class_body(n) else {
-        return false;
-    };
-    kt_members(body).into_iter().any(|m| match m.kind() {
-        "property_declaration" | "anonymous_initializer" => {
-            let mut hit = false;
-            walk_kinds(Some(m), mask, |_| {
-                hit = true;
-                false
-            });
-            hit
-        }
-        "class_declaration" | "object_declaration" => kt_has_init_calls(m),
-        _ => false,
-    })
-}
-
 /// The `class_body` or `enum_class_body` of a type.
 fn kt_class_body(n: Node<'_>) -> Option<Node<'_>> {
     kt_first(n, "class_body").or_else(|| kt_first(n, "enum_class_body"))
 }
 
-/// The members of a type body, a `companion object` being transparent as upstream treats it.
-fn kt_members(body: Node<'_>) -> Vec<Node<'_>> {
-    let mut out = Vec::new();
-    for m in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
-        if m.kind() == "companion_object" {
-            if let Some(cb) = kt_first(m, "class_body") {
-                out.extend((0..cb.named_child_count()).filter_map(|i| cb.named_child(i)));
-            }
-        } else {
-            out.push(m);
-        }
-    }
-    out
-}
-
-/// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. They have no node, so
-/// a ref to one must not bind to a namesake elsewhere.
+/// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. No ref to one
+/// is made (D-394), so none may bind to a namesake elsewhere.
 fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
     for i in 0..n.named_child_count() {
         let Some(body) = n.named_child(i) else {
@@ -850,6 +844,58 @@ fn kt_user_type(t: Node<'_>, src: &[u8]) -> String {
         }
     }
     name
+}
+
+/// D-394: a user_type without its package and type arguments (`a.b.C<D>.E` -> `C.E`): a package
+/// segment does not start with an upper-case letter.
+fn kt_type_path(t: Node<'_>, src: &[u8]) -> String {
+    let ids = (0..t.named_child_count()).filter_map(|i| t.named_child(i));
+    let segs: Vec<_> = ids
+        .filter(|c| c.kind() == "identifier")
+        .map(|c| node_text(c, src))
+        .collect();
+    let package = |s: &&Cow<'_, str>| !s.starts_with(gostd::unicode::is_upper);
+    let at = segs.iter().take_while(package).count();
+    segs[at.min(segs.len().saturating_sub(1))..].join(".")
+}
+
+/// D-394: whether the bare call `call` in a nested type names an instance method of a type around
+/// it that it cannot reach: only an `inner class` sees the instance of the type it is in, and a
+/// companion or a nested object sees none. The nearest type with a method of the name decides.
+fn kt_out_of_reach(call: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let has = |body: Node<'_>| {
+        (0..body.named_child_count())
+            .filter_map(|i| body.named_child(i))
+            .any(|m| m.kind() == "function_declaration" && field_text(m, "name", src) == name)
+    };
+    let (mut own, mut reach) = (true, true);
+    let mut p = call.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "companion_object" => reach = false,
+            "class_declaration" | "object_declaration" => {
+                let body = kt_class_body(x);
+                let companion = body
+                    .and_then(|b| kt_first(b, "companion_object"))
+                    .and_then(kt_class_body);
+                if companion.is_some_and(has) {
+                    return false;
+                }
+                if body.is_some_and(has) {
+                    return !own && !reach && x.kind() == "class_declaration";
+                }
+                own = false;
+                reach &= kt_first(x, "modifiers").is_some_and(|m| {
+                    (0..m.named_child_count())
+                        .filter_map(|i| m.named_child(i))
+                        .any(|c| node_text(c, src) == "inner")
+                });
+            }
+            _ => {}
+        }
+        p = x.parent();
+    }
+    false
 }
 
 /// Go `ktTypeOf`: the first type child of `n`.

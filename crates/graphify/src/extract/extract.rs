@@ -31,7 +31,7 @@ pub struct Def {
     pub trait_method: bool,
     /// A Rust type declared inside an inline `mod`: a `crate::m::T` path does not name it. Python
     /// (D-235): a class nested in a class, its methods, and a method under a class-body `if`: no
-    /// name alone reaches it.
+    /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
     pub mods: Text,
@@ -40,6 +40,19 @@ pub struct Def {
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
     pub returns: Text,
+}
+
+impl Def {
+    /// D-235, D-394: a nested Python or Kotlin definition is no rival of another language's type
+    /// of its name.
+    pub(crate) fn no_rival(&self) -> bool {
+        self.nested && (self.file.ends_with(".py") || is_kotlin(&self.file))
+    }
+}
+
+/// A Kotlin file.
+pub(crate) fn is_kotlin(file: &str) -> bool {
+    file.ends_with(".kt") || file.ends_with(".kts")
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {

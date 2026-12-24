@@ -687,3 +687,191 @@ fn test_csharp_scala_nested_member_calls_out() {
         ["Helper.assist()"]
     );
 }
+
+const KT: &str = "class OWNER {\n class Builder {\n fun setEnabled(v: Boolean) {}\n }\n}\n";
+
+#[test]
+fn test_kotlin_same_named_nested_types_preserve_both_owners() {
+    same_named_nested("Types.kt", KT, "Builder", "Builder.setEnabled()", true);
+}
+
+/// The `source relation target` of every edge of the given relations, by id, without the file
+/// prefix of an id in `A.kt`.
+fn kt_edges(srcs: &[(&str, &str)], rels: &[&str]) -> BTreeSet<String> {
+    let short = |id: &str| id.strip_prefix("a_kt_").unwrap_or(id).to_string();
+    let (_, edges) = run(srcs);
+    edges
+        .iter()
+        .filter(|e| rels.contains(&e.relation.as_str()))
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                short(&e.source),
+                e.relation.as_str(),
+                short(&e.target)
+            )
+        })
+        .collect()
+}
+
+fn set(want: &[&str]) -> BTreeSet<String> {
+    want.iter().map(|w| (*w).to_string()).collect()
+}
+
+/// #433 (D-394): each kind of nested type, in a companion too, is a node its owner contains.
+#[test]
+fn test_kotlin_nested_kinds_have_nodes() {
+    let src = "class Box {\n class Item {\n  fun size() {}\n  class Deep\n }\n object Obj\n interface Shape\n enum class Mode {\n  ON;\n  fun flip() {}\n }\n companion object {\n  class Made\n }\n fun mode() {}\n}\n";
+    let got = kt_edges(&[("A.kt", src)], &["contains", "method", "case_of"]);
+    // `Box.mode()` keeps the id it had before `Mode` was a node.
+    let mode = got
+        .iter()
+        .find_map(|e| e.strip_prefix("box contains box_mode_"))
+        .expect("the salted Mode")
+        .to_string();
+    let mut want = set(&[
+        "a_kt contains box",
+        "box contains box_item",
+        "box_item method box_item_size",
+        "box_item contains box_item_deep",
+        "box contains box_obj",
+        "box contains box_shape",
+        "box contains box_made",
+        "box method box_mode",
+    ]);
+    want.insert(format!("box contains box_mode_{mode}"));
+    want.insert(format!("box_mode_{mode} case_of box_mode_{mode}_on"));
+    want.insert(format!("box_mode_{mode} method box_mode_{mode}_flip"));
+    assert_eq!(got, want);
+}
+
+/// #433 (D-394): the calls of and to nested members bind by scope, not to a namesake elsewhere.
+#[test]
+fn test_kotlin_nested_calls_bind_by_scope() {
+    let other = "object Obj {\n fun make() {}\n}\nclass Item {\n fun size() {}\n}\nclass Prefs {\n fun getString(i: Int) {}\n fun log() {}\n}\n";
+    for (src, want) in [
+        (
+            "class Box {\n object Obj {\n  fun make() {}\n }\n class Item {\n  fun size() {}\n }\n fun f(i: Item) {\n  Obj.make()\n  i.size()\n  Item()\n }\n}\n",
+            &[
+                "box_f calls box_obj_make",
+                "box_f calls box_item_size",
+                "box_f calls box_item",
+            ][..],
+        ),
+        // Through the outer type, from a function of its package.
+        (
+            "class Box {\n object Obj {\n  fun make() {}\n }\n class Item {\n  fun size() {}\n }\n}\nfun main(i: Box.Item) {\n Box.Obj.make()\n i.size()\n Box.Item()\n}\n",
+            &[
+                "main calls box_obj_make",
+                "main calls box_item_size",
+                "main calls box_item",
+            ],
+        ),
+        // A sibling, an inherited member, a member of the companion, one of an outer instance.
+        (
+            "open class Base {\n fun low() {}\n}\nclass Box {\n class Item : Base() {\n  fun size() {}\n  fun f() {\n   size()\n   low()\n   make()\n   top()\n  }\n }\n inner class In {\n  fun g() { own() }\n }\n fun own() {}\n companion object {\n  fun make() {}\n }\n}\nfun top() {}\n",
+            &[
+                "box_item_f calls box_item_size",
+                "box_item_f calls base_low",
+                "box_item_f calls box_make",
+                "box_item_f calls top",
+                "box_in_g calls box_own",
+            ],
+        ),
+        // Only an `inner class` sees the instance members of the type around it.
+        (
+            "class Box {\n fun own() {}\n class Item {\n  fun f() { own() }\n }\n object Obj {\n  fun f() { own() }\n }\n}\nfun own() {}\n",
+            &["box_item_f calls own", "box_obj_f calls own"],
+        ),
+        // `log` and `getString` may be members of the bases outside the corpus, or of a receiver
+        // Kotlin infers: no method of another class by name alone.
+        (
+            "class Main : Activity() {\n inner class H {\n  fun f() { getString(1) }\n }\n class S {\n  fun f() { log() }\n }\n}\n",
+            &[],
+        ),
+        // A default method of an interface goes before the outer type's.
+        (
+            "interface Shape {\n fun area() {}\n}\nclass Box {\n fun area() {}\n inner class Item : Shape {\n  fun f() { area() }\n }\n}\n",
+            &["box_item_f calls shape_area"],
+        ),
+        // In an initializer the caller is the type itself.
+        (
+            "class Box {\n fun size() {}\n inner class Item {\n  init { this.size() }\n  val n = size()\n  fun size() {}\n }\n}\n",
+            &["box_item calls box_item_size"],
+        ),
+        // A constant's body is in the scope of its enum.
+        (
+            "class Box {\n enum class Mode {\n  ON {\n   override fun f() { log() }\n  };\n  open fun f() {}\n  fun log() {}\n }\n}\n",
+            &["box_mode_on_f calls box_mode_log"],
+        ),
+        // A receiver named like a function of the type is no type.
+        (
+            "class Box {\n fun Prefs() {}\n inner class Item {\n  fun f() { Prefs.log() }\n }\n}\n",
+            &["box_item_f calls other_kt_prefs_log"],
+        ),
+    ] {
+        let got = kt_edges(&[("A.kt", src), ("Other.kt", other)], &["calls"]);
+        assert_eq!(got, set(want), "{src}");
+    }
+}
+
+/// #433 (D-394): a base nested in a type around the nested type is that one, a qualified base the
+/// one its path names, and neither a namesake elsewhere.
+#[test]
+fn test_kotlin_nested_bases_bind_by_scope() {
+    let other = "open class State {\n fun show() {}\n}\nopen class ViewHolder\nclass Left {\n open class Part\n}\n";
+    let src = "class Vm {\n sealed class State {\n  fun show() {}\n  object Loading : State() {\n   fun f() { show() }\n  }\n }\n class Row : RecyclerView.ViewHolder()\n class Bit : Left.Part()\n class Part\n}\nsealed class Res {\n object Ok : Res()\n}\n";
+    let got = kt_edges(
+        &[("A.kt", src), ("Other.kt", other)],
+        &["calls", "inherits"],
+    );
+    let want = [
+        "vm_state_loading inherits vm_state",
+        "vm_state_loading_f calls vm_state_show",
+        "vm_row inherits viewholder",
+        "vm_bit inherits other_kt_left_part",
+        "res_ok inherits res",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a nested Kotlin type is no rival of a Java, C++ or C# type of its name, nor of
+/// the one Java implementer of an interface.
+#[test]
+fn test_kotlin_nested_types_take_no_namesake_edge() {
+    let srcs = [
+        (
+            "Builder.java",
+            "class Builder {\n Builder size(int n) { return this; }\n void setEnabled(boolean b) {}\n}\n",
+        ),
+        (
+            "Loader.java",
+            "class Loader {\n void run() { new Builder().size(1).setEnabled(true); }\n}\n",
+        ),
+        (
+            "Repo.java",
+            "interface Repo {\n void save();\n}\nclass Real implements Repo {\n public void save() {}\n}\n",
+        ),
+        ("b.hpp", "struct Shape { int x; };\n"),
+        ("u.cpp", "struct Use { Shape b; };\nvoid g(Shape b) {}\n"),
+        (
+            "a/Unit.cs",
+            "namespace A { public class Unit { public void Go() {} } }\n",
+        ),
+        (
+            "b/Use.cs",
+            "namespace B { public class Use { public Unit F; public void M(Unit q) {} } }\n",
+        ),
+    ];
+    let kt = "fun go() {}\nclass Box {\n class Builder {\n  val x = go()\n  fun setEnabled() {}\n }\n class Shape {\n  val x = go()\n }\n class Unit {\n  val x = go()\n }\n class Fake : Repo {\n  override fun save() {}\n }\n}\n";
+    let rels = ["calls", "references", "implements", "dispatches_to"];
+    let without = kt_edges(&srcs, &rels);
+    assert!(without.contains("loader_java_loader_run calls builder_java_builder_setenabled"));
+    assert!(without.contains("u_cpp_use references b_hpp_shape"));
+    assert!(without.contains("repo_java_repo_save dispatches_to repo_java_real_save"));
+    let mut all = srcs.to_vec();
+    all.push(("A.kt", kt));
+    let with = kt_edges(&all, &rels);
+    let lost: Vec<_> = without.difference(&with).collect();
+    assert!(lost.is_empty(), "{lost:?}");
+}

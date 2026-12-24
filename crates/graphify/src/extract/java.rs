@@ -1758,8 +1758,8 @@ pub(crate) fn resolve_java_chains(
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
-    // A Rust const is not a type; a nested Python class (D-235) is no rival of a Java one; nor is
-    // an anonymous class (D-242), labelled with its base.
+    // A Rust const is not a type; a nested Python or Kotlin class (D-235, D-394) is no rival
+    // of a Java one; nor is an anonymous class (D-242), labelled with its base.
     let anon = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1768,7 +1768,7 @@ pub(crate) fn resolve_java_chains(
     let consts: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.defs)
-        .filter(|d| d.value && d.name.is_empty() || d.nested && d.file.ends_with(".py"))
+        .filter(|d| d.value && d.name.is_empty() || d.no_rival())
         .map(|d| d.id.as_str())
         .chain(anon)
         .collect();
