@@ -893,13 +893,18 @@ impl Builder {
                 } else {
                     alias
                 };
-                if name == "." {
+                let dot = name == ".";
+                if dot {
                     // Any unqualified type may come from that package.
                     self.go_imps.insert(".".into(), spec.clone());
                 } else if !name.is_empty() && name != "_" {
                     self.go_imps.insert(name, spec.clone());
                 }
                 self.imp(&spec, line(c));
+                // The resolver reads the mark: a bare call may name a function of the package.
+                if dot && let Some(im) = self.res.imps.last_mut() {
+                    im.binds = vec![".".into()];
+                }
             }
             true
         });
