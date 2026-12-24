@@ -158,3 +158,34 @@ fn test_update_keeps_null_label_computed_name() {
     ok_in(r, &["update", s(r)], &[]);
     assert_eq!(computed(), built);
 }
+
+/// #613: `update` of a path in another graphed tree updates that tree's graph; a git repository
+/// of its own inside it still takes its own.
+#[test]
+fn test_update_path_in_another_graphed_tree() {
+    let holder = TempDir::new();
+    for t in ["a", "b"] {
+        std::fs::create_dir_all(holder.join(t).join("sub")).expect("mkdir");
+        common::write(
+            &holder.join(t).join("sub/x.go"),
+            "package p\n\nfunc A() {}\n",
+        );
+        ok_in(&holder.join(t), &["build", "."], &[]);
+    }
+    let (a, b) = (holder.join("a"), holder.join("b"));
+    common::write(&b.join("sub/y.go"), "package p\n\nfunc Added() {}\n");
+    // from a tree with a graph, and from a directory with none
+    for (cwd, arg) in [(a.as_path(), "../b/sub"), (holder.path(), "b/sub")] {
+        ok_in(cwd, &["update", arg], &[]);
+        assert!(!b.join("sub/graphify-out").exists(), "{arg}");
+        assert!(!holder.join("graphify-out").exists(), "{arg}");
+        assert!(
+            read(&b.join("graphify-out/graph.json")).contains("Added()"),
+            "{arg}"
+        );
+    }
+    std::fs::create_dir_all(b.join("vendor/.git")).expect("mkdir");
+    common::write(&b.join("vendor/z.go"), "package v\n\nfunc Z() {}\n");
+    ok_in(&a, &["update", "../b/vendor"], &[]);
+    assert!(b.join("vendor/graphify-out/graph.json").exists());
+}

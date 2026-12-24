@@ -1179,6 +1179,17 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         if !getenv("GRAPHIFY_OUT").is_empty() && !marked {
             sr = root.to_string();
         }
+        // D-385: a path outside the cwd's graph takes the graph of its own tree (#613).
+        if getenv("GRAPHIFY_OUT").is_empty()
+            && Path::new(root).is_dir()
+            && let Ok(a) = abs(Path::new(root))
+            && let a = physical_in_worktree(path_str(&a))
+            && (fs::metadata(default_graph_path()).is_err()
+                || rel(&sr, &a).is_ok_and(|r| escapes(&r)))
+            && let Some(t) = graphed_above(&a)
+        {
+            return Ok(t);
+        }
         // D-310: a linked worktree below the scan root is another checkout, not a part of it.
         // It takes its own graph above `root`, else the one `build` would make; with neither, the
         // scan root holds the worktree (a bare repository's layout) and is updated as before.
@@ -1201,6 +1212,23 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         }
     }
     Ok(root.to_string())
+}
+
+/// The nearest directory above `d` with a graph, in the same git repository: the walk ends at
+/// the first directory, `d` included, that holds `.git`.
+fn graphed_above(d: &str) -> Option<String> {
+    let mut d = d.to_string();
+    while fs::symlink_metadata(join(&[&d, ".git"])).is_err() {
+        let parent = dir(&d);
+        if parent == d {
+            break;
+        }
+        d = parent;
+        if fs::metadata(join(&[&d, "graphify-out", "graph.json"])).is_ok() {
+            return Some(d);
+        }
+    }
+    None
 }
 
 /// Upstream `update` (cli.py:2779-2797): an unknown option or a second path exits 2 (#412);
