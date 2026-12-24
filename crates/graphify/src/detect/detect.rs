@@ -676,8 +676,9 @@ const SHEBANG_EXTRACTOR_EXT: &[(&str, &str)] = &[
     ("julia", ".jl"),
 ];
 
-/// Go `shebangInterpreter`: the interpreter basename on a leading `#!` line (through
-/// `/usr/bin/env`, skipping its `-flags` and `NAME=value` words), or `""`.
+/// Upstream `_shebang_interpreter` (D-330): the interpreter basename on a leading `#!` line
+/// (through `/usr/bin/env` and its options), or `""`. The version suffix stays: `shebang_ext`
+/// drops it (D-109).
 pub(super) fn shebang_interpreter(src: &[u8]) -> String {
     let Some(line) = src.strip_prefix(b"#!") else {
         return String::new();
@@ -686,25 +687,128 @@ pub(super) fn shebang_interpreter(src: &[u8]) -> String {
         Some(i) => &line[..i],
         None => line,
     };
-    let line = go_lossy(line);
-    let fields = gostd::strings::fields(&line);
-    let Some(first) = fields.first() else {
+    let Some(mut argv) = shlex_split(&go_lossy(line)) else {
         return String::new();
     };
-    let mut interp = gostd::filepath::base(first);
-    if interp == "env" {
-        // Skip env(1) flags (-S, -i, ...) and inline NAME=value assignments to reach the
-        // interpreter token.
-        interp = String::new();
-        for f in &fields[1..] {
-            if f.starts_with('-') || f.contains('=') {
-                continue;
+    if argv
+        .first()
+        .is_some_and(|a| gostd::filepath::base(a) == "env")
+    {
+        argv = env_command(&argv[1..], true);
+    }
+    argv.first()
+        .map(|a| gostd::filepath::base(a))
+        .unwrap_or_default()
+}
+
+/// Upstream `_env_command_args`: `args` of env(1) minus its options and `NAME=value` words, so
+/// the command comes first. Empty for an unknown option (its next word may be an operand) or a
+/// missing operand. A `-S` payload is split and read once more (`allow_split` false).
+fn env_command(args: &[String], allow_split: bool) -> Vec<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        let rest = &args[i + 1..];
+        if arg == "--" {
+            return rest.to_vec();
+        }
+        if allow_split {
+            // (the packed string, the words after it)
+            let split: Option<(&str, &[String])> = if matches!(arg, "-S" | "-vS" | "--split-string")
+            {
+                match rest.split_first() {
+                    Some((first, tail)) => Some((first, tail)),
+                    None => return Vec::new(),
+                }
+            } else {
+                ["-S", "-vS", "--split-string="]
+                    .iter()
+                    .find_map(|p| arg.strip_prefix(p))
+                    .map(|v| (v, rest))
+            };
+            if let Some((first, tail)) = split {
+                let packed = std::iter::once(first)
+                    .chain(tail.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return shlex_split(&packed).map_or_else(Vec::new, |a| env_command(&a, false));
             }
-            interp = gostd::filepath::base(f);
-            break;
+        }
+        if matches!(
+            arg,
+            "-u" | "-C" | "-P" | "-a" | "--unset" | "--chdir" | "--argv0"
+        ) {
+            if rest.is_empty() {
+                return Vec::new();
+            }
+            i += 2;
+            continue;
+        }
+        let clumped = arg.len() > 2 && ["-u", "-C", "-P", "-a"].iter().any(|p| arg.starts_with(p));
+        let skip = clumped
+            || [
+                "--unset=",
+                "--chdir=",
+                "--argv0=",
+                "--default-signal",
+                "--ignore-signal",
+                "--block-signal",
+            ]
+            .iter()
+            .any(|p| arg.starts_with(p))
+            || matches!(
+                arg,
+                "-" | "-i"
+                    | "-0"
+                    | "-v"
+                    | "--ignore-environment"
+                    | "--null"
+                    | "--debug"
+                    | "--list-signal-handling"
+            );
+        if !skip {
+            if arg.starts_with('-') {
+                return Vec::new();
+            }
+            if !arg.contains('=') {
+                return args[i..].to_vec();
+            }
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+/// Python `shlex.split` (POSIX mode): words with quotes and backslashes resolved; `None` for an
+/// open quote or a trailing backslash.
+fn shlex_split(s: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => words.extend(word.take()),
+            '\\' => word.get_or_insert_default().push(chars.next()?),
+            '\'' | '"' => {
+                let w = word.get_or_insert_default();
+                loop {
+                    let mut d = chars.next()?;
+                    if d == c {
+                        break;
+                    }
+                    if c == '"' && d == '\\' {
+                        d = chars.next()?;
+                        if d != '"' && d != '\\' {
+                            w.push('\\');
+                        }
+                    }
+                    w.push(d);
+                }
+            }
+            _ => word.get_or_insert_default().push(c),
         }
     }
-    interp
+    words.extend(word);
+    Some(words)
 }
 
 /// Go `shebangExtOfFile`: `shebang_ext` of the first 256 bytes of `path`, `""` if it cannot be
