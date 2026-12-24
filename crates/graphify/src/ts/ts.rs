@@ -55,22 +55,50 @@ pub(crate) fn limit_with(budget: u32, n: usize) -> u32 {
 
 thread_local! {
     /// Go's `sync.Pool` of parsers: they keep their arenas between files. A stack, so an `f`
-    /// that parses again gets a parser of its own.
-    static PARSERS: RefCell<Vec<Parser>> = const { RefCell::new(Vec::new()) };
+    /// that parses again gets a parser of its own. Each carries the language it holds.
+    static PARSERS: RefCell<Vec<(Option<&'static Language>, Parser)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
-/// Go `ts.Parse`: parses `src` with `lang` on a pooled parser (`set_language` before every
-/// parse) and runs `f` on the root; `None` is Go's `ErrBudget`. The tree lives in the parser's
+/// Go `ts.Parse`: parses `src` with `lang` on a pooled parser and runs `f` on the root; `None` is Go's `ErrBudget`. The tree lives in the parser's
 /// arenas, so no node outlives `f`; the parser is reset before it goes back to the pool (an idle
 /// parser holds no chunks another could use).
 pub fn parse<R>(src: &[u8], lang: &'static Language, f: impl FnOnce(Node<'_>) -> R) -> Option<R> {
-    let mut p = PARSERS.with(|ps| ps.borrow_mut().pop()).unwrap_or_default();
-    // Go ignores the error too: every grammar here has a supported ABI version.
-    let _ = p.set_language(lang);
+    let (held, mut p) = PARSERS.with(|ps| ps.borrow_mut().pop()).unwrap_or_default();
+    // `set_language` drops the external scanner that `reset` keeps, so only call it on a change.
+    if !held.is_some_and(|h| std::ptr::eq(h, lang)) {
+        // Go ignores the error too: every grammar here has a supported ABI version.
+        let _ = p.set_language(lang);
+    }
     let out = p
         .parse_budget(src, limit(src.len()))
         .map(|tree| f(tree.root_node()));
     p.reset();
-    PARSERS.with(|ps| ps.borrow_mut().push(p));
+    PARSERS.with(|ps| ps.borrow_mut().push((Some(lang), p)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooled_parser_keeps_its_language() {
+        let bash = arborist_grammars::bash::language();
+        let json = arborist_grammars::json::language();
+        for (lang, src) in [
+            (bash, "cat <<E\nx\nE\n"),
+            (bash, "f() { :; }\n"),
+            (json, "[1]"),
+            (bash, "a=1\n"),
+        ] {
+            assert_eq!(
+                parse(src.as_bytes(), lang, |r| r.has_error()),
+                Some(false),
+                "{src}"
+            );
+            let held = PARSERS.with(|ps| ps.borrow().last().and_then(|(l, _)| *l));
+            assert!(held.is_some_and(|h| std::ptr::eq(h, lang)));
+        }
+    }
 }
