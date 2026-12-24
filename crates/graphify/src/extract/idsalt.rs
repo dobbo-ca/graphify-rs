@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
+use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{Node, Text};
@@ -38,7 +39,8 @@ pub(crate) fn salt_file_collisions<'a>(
     }
     // D-266, D-390, D-391: so does a Ruby constant or `attr_*`, or a Java or C# field, whose id a
     // node of another file holds (`X` of `a-b.rb` and `class X` of `a_b.rb`; the XAML property of
-    // an `[ObservableProperty]` field): it never takes the place of that node.
+    // an `[ObservableProperty]` field), or the stub another file's type reference may make: it
+    // never takes the place of that node.
     let mut late: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
         if matches!(langfamily::of(&r.file), "ruby" | "jvm" | "dotnet") {
@@ -50,10 +52,15 @@ pub(crate) fn salt_file_collisions<'a>(
     if !late.is_empty() {
         let mut taken: HashSet<(usize, &str)> = HashSet::new();
         for (j, r) in results.iter().enumerate() {
-            for n in &r.nodes {
-                for &i in late.get(n.id.as_str()).into_iter().flatten() {
-                    if i != j && taken.insert((i, &n.id)) {
-                        renames.push((i, &n.id, salt_id(&n.id, &results[i].file)));
+            let nodes = r.nodes.iter().map(|n| Cow::from(&n.id));
+            let stubs = r.type_refs.iter().filter(|t| t.stub);
+            for id in nodes.chain(stubs.map(|t| stub_id(t).into())) {
+                let Some((&id, files)) = late.get_key_value(id.as_ref()) else {
+                    continue;
+                };
+                for &i in files {
+                    if i != j && taken.insert((i, id)) {
+                        renames.push((i, id, salt_id(id, &results[i].file)));
                     }
                 }
             }

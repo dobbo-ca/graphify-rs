@@ -85,3 +85,35 @@ fn field_leaves_the_xaml_property_its_id() {
         );
     }
 }
+
+/// `Buffer.Handle` of `Gl/Native.cs` has the id of the stub `Buffer_Handle` of `Gl_Native.cs`: the
+/// field takes a salted one, in either file order, and the stub keeps its edges.
+#[test]
+fn field_leaves_the_stub_of_another_file_its_id() {
+    crate::extract::kinds::register_kinds();
+    let mut srcs = [
+        ("Gl/Native.cs", "class Buffer { int Handle; }"),
+        (
+            "Gl_Native.cs",
+            "class Wrapper { Buffer_Handle h; void Run(Buffer_Handle x) { } }
+class Sub : Buffer_Handle { }",
+        ),
+    ];
+    for _ in 0..2 {
+        let rs = srcs.map(|(f, s)| file_from_bytes(f, s.as_bytes()));
+        let g = resolve(&rs, &srcs.map(|(f, _)| f.to_string()), 1);
+        let into = |label: &str| {
+            let n = g.nodes.iter().find(|n| n.label == label);
+            let n = n.unwrap_or_else(|| panic!("no node {label}"));
+            let edges = g.edges.iter().filter(|e| e.target == n.id);
+            let mut rels: Vec<String> = edges.map(|e| e.relation.as_str().to_string()).collect();
+            rels.sort();
+            (n.id.clone(), rels.join(" "))
+        };
+        let (stub, rels) = into("Buffer_Handle");
+        assert_eq!(stub, "gl_native_cs_buffer_handle");
+        assert_eq!(rels, "inherits references references");
+        assert_eq!(into("Buffer.Handle").1, "defines");
+        srcs.reverse();
+    }
+}

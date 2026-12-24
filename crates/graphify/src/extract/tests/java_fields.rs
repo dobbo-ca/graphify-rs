@@ -81,3 +81,30 @@ fn field_with_an_id_of_another_file_is_salted() {
         srcs.reverse();
     }
 }
+
+/// A field whose id is that of a stub, of another file or of a qualified type of its own, leaves
+/// the stub its id and its edges.
+#[test]
+fn field_leaves_a_stub_its_id() {
+    crate::extract::kinds::register_kinds();
+    let own = ("O.java", "class B { int c; org.lib.B_c z; }");
+    let far = ("a/b.java", "class A { int x; }");
+    let near = ("a_b.java", "class W { A_x h; } class S extends A_x { }");
+    for srcs in [&[own][..], &[far, near], &[near, far]] {
+        let rs: Vec<_> = (srcs.iter())
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let files: Vec<String> = srcs.iter().map(|(f, _)| f.to_string()).collect();
+        let g = resolve(&rs, &files, 1);
+        let into = |label: &str| {
+            let n = g.nodes.iter().find(|n| n.label == label);
+            let n = n.unwrap_or_else(|| panic!("no node {label}"));
+            g.edges.iter().filter(|e| e.target == n.id).count()
+        };
+        if srcs.len() == 1 {
+            assert_eq!((into("B_c"), into("B.c")), (1, 1));
+        } else {
+            assert_eq!((into("A_x"), into("A.x")), (2, 1));
+        }
+    }
+}
