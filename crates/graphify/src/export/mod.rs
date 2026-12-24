@@ -1,7 +1,7 @@
 //! Port of graphify-go `internal/export`. Filled by graphify-rs-ihc.12 (plan Task 11).
 
-#[allow(clippy::module_inception)]
 mod cypher;
+#[allow(clippy::module_inception)]
 mod export;
 mod formats;
 mod okf;

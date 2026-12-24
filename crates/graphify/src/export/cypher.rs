@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use gostd::json::Value;
+use gostd::strings::{to_lower, to_upper};
 
 use super::export::{Error, write_file};
 use super::formats::{gml_text, read_object, rows};
@@ -53,7 +54,7 @@ pub(super) fn identifier(raw: &str, fallback: &str) -> String {
 pub(super) fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+        Some(f) => to_upper(f.encode_utf8(&mut [0; 4])) + &to_lower(c.as_str()),
         None => String::new(),
     }
 }
@@ -111,7 +112,7 @@ pub fn cypher_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> 
     for e in &links {
         let (u, v) = arc(e);
         let (u, v) = (escape(&u), escape(&v));
-        let rel = text(e, "relation").unwrap_or_default().to_uppercase();
+        let rel = to_upper(&text(e, "relation").unwrap_or_default());
         let rel = identifier(&rel, "RELATES_TO");
         let conf = text(e, "confidence").unwrap_or_else(|| "EXTRACTED".to_string());
         let mut identity = format!("confidence: '{}'", escape(&conf));
