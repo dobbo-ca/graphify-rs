@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gostd::filepath::{abs, clean, dir, eval_symlinks, is_abs, join, rel};
+use gostd::json::Value;
 use gostd::regexp::Regexp;
 use gostd::strconv::{atoi, quote};
 use gostd::strings::trim_space;
@@ -28,7 +29,7 @@ use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
 use super::semantic::{SemanticOpts, enrich};
-use super::{Error, Out, msg, path_error};
+use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
 use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
@@ -1976,15 +1977,19 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
         );
         AskRc::default()
     });
+    let depth = depth.or(rc.depth).unwrap_or(2);
+    let budget = budget.or(rc.budget).unwrap_or(2000);
+    let demote_docs = demote_docs.or(rc.demote_docs).unwrap_or(true);
+    let started = Instant::now();
     let out = query::ask_cli(
         &g,
         question,
         dfs,
-        depth.or(rc.depth).unwrap_or(2),
-        budget.or(rc.budget).unwrap_or(2000),
+        depth,
+        budget,
         &relations,
         &seeds,
-        demote_docs.or(rc.demote_docs).unwrap_or(true),
+        demote_docs,
     )
     .map_err(|e| lookup_err(e, stderr))?;
     // Upstream names the graph and its size first (#435, serve.py:2132): relative under the
@@ -1998,6 +2003,14 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     };
     let graph = format!("Graph: {shown} ({} nodes) | Traversal: ", g.nodes.len());
     let out = out.replacen("Traversal: ", &graph, 1);
+    let mut extra = querylog::traversal(dfs, depth, budget, started);
+    extra.push(("demote_docs", Value::Bool(demote_docs)));
+    if !seeds.is_empty() {
+        let seeds = seeds.iter().cloned().map(Value::String).collect();
+        extra.push(("seeds", Value::Array(seeds)));
+    }
+    let corpus = Path::new(&graph_path);
+    querylog::log_query("query", question, corpus, Some(&out), None, extra);
     w!(stdout, "{out}\n")?;
     if out == "No matching nodes found." || out.starts_with(query::NO_SEED_MATCH) {
         return Err(Error::Exit(4));
@@ -2058,6 +2071,8 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
     } {
         w!(stdout, "{line}\n")?;
     }
+    let (q, n) = (&positionals[0], ex.neighbors.len());
+    querylog::log_query("explain", q, &g.path, None, Some(n), Vec::new());
     Ok(())
 }
 
@@ -2204,7 +2219,10 @@ pub fn cmd_path(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     // Upstream's header (cli.py:2714), as the MCP `shortest_path` tool prints it.
     let hops = res.edges.len();
     w!(stdout, "Shortest path ({hops} hops):\n  {}\n", res.chain())?;
-    w!(stdout, "{}\n", res.confidence_line())
+    w!(stdout, "{}\n", res.confidence_line())?;
+    let q = format!("{} -> {}", positionals[0], positionals[1]);
+    querylog::log_query("path", &q, &g.path, None, Some(hops), Vec::new());
+    Ok(())
 }
 
 /// Go `cmdGodNodes`: `god-nodes [--top N] [--graph path] [--json]`.

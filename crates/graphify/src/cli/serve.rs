@@ -9,14 +9,14 @@ use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
 use gostd::strings::{to_lower, trim_space};
 
 use super::githead::git_head;
-use super::{Error, Out, msg, path_error};
+use super::{Error, Out, msg, path_error, querylog};
 use crate::detect::{git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::security::sanitize_label;
 use crate::{analyze, model, query};
@@ -335,14 +335,19 @@ impl McpServer {
             Ok(_) => 2000,
             Err(e) => return e,
         };
-        query::ask(
+        let started = Instant::now();
+        let out = query::ask(
             &self.ctx.g,
             question,
             dfs,
             depth,
             budget,
             &arg_strings(args, "context_filter"),
-        )
+        );
+        let extra = querylog::traversal(dfs, depth, budget, started);
+        let corpus = &self.ctx.g.path;
+        querylog::log_query("mcp_query", question, corpus, Some(&out), None, extra);
+        out
     }
 
     /// Go `toolGetNode`.

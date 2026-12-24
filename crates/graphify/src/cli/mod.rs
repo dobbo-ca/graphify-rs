@@ -22,6 +22,7 @@ pub mod main;
 pub mod maintenance;
 mod outfp;
 mod prof;
+mod querylog;
 mod reflect;
 pub mod save_result;
 mod section;
