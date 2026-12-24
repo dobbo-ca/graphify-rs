@@ -376,7 +376,11 @@ fn script_invocation_target(
     // D-225, upstream #3802: a bare `$VAR` command word (`"$PYTHON" x.py`) stands for an
     // interpreter; `$(...)` and a path (`"$DIR/run.sh" x.py`) do not.
     let var = unquote(cmd_name);
-    let var_interp = var.starts_with('$') && !var.contains("$(") && !var.contains('/');
+    // A workflow's `${{ }}` as the command word names no interpreter (upstream `gha_mode`).
+    let var_interp = var.starts_with('$')
+        && !var.contains("$(")
+        && !var.contains('/')
+        && !var.contains("__GHA_EXPR__");
     let invokes = var_interp || is_interpreter(cmd_name);
     let raw = if let Some(p) = script_dir_path(cmd_name, vars, true).filter(|p| p.ends_with(".sh"))
     {

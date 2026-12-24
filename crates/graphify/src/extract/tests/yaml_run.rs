@@ -65,3 +65,40 @@ jobs:
         "{got:?}"
     );
 }
+
+/// zsh, ksh and dash steps are read; a sourced path with no extension and an expression as the
+/// command word give no edge.
+#[test]
+fn run_steps_of_other_posix_shells_and_what_names_no_file() {
+    kinds::register_kinds();
+    let ci = "on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./build.sh
+        shell: zsh {0}
+      - run: source scripts/env
+      - run: ${{ matrix.formatter }} app.py
+";
+    let files = [
+        (".github/workflows/ci.yml", ci),
+        ("build.sh", "echo\n"),
+        ("scripts/env.md", "# env\n"),
+        ("app.py", "x = 1\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = resolve(&results, &rels, 1);
+    let got: Vec<(String, String)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.source_file.to_string() == ".github/workflows/ci.yml")
+        .filter(|e| e.relation.as_str() != "contains")
+        .map(|e| (e.relation.to_string(), e.loc().to_string()))
+        .collect();
+    assert_eq!(got, [("calls".to_string(), "L6".to_string())]);
+}

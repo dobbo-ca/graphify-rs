@@ -2,7 +2,7 @@
 nodes only in upstream: 17, only in rs: 986
 labels differ: 595
 edges per relation (only in upstream / only in rs):
-  calls: 100 / 290
+  calls: 100 / 296
   contains: 19 / 732
   defines: 0 / 34
   imports: 55 / 141
@@ -59,7 +59,7 @@ edges per relation (only in upstream / only in rs):
 nodes only in upstream: 687, only in rs: 1030
 labels differ: 53
 edges per relation (only in upstream / only in rs):
-  calls: 193 / 135
+  calls: 193 / 137
   contains: 8 / 804
   defines: 0 / 32
   imports: 59 / 95

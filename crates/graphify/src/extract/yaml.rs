@@ -9,6 +9,7 @@
 //! read as bash (upstream #5565): the workflow file gets the edges to the scripts they run or
 //! `source`. Nothing is read from disk, so a target that is not in the corpus gives no edge.
 
+use gostd::strings::{fields, trim_space};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -345,7 +346,7 @@ pub(crate) fn extract_yaml(rel: &str, src: &[u8]) -> Option<Result> {
 }
 
 /// Upstream `_GHA_BASH_SHELLS`.
-const BASH_SHELLS: [&str; 2] = ["bash", "sh"];
+const BASH_SHELLS: [&str; 5] = ["bash", "sh", "zsh", "ksh", "dash"];
 
 /// The value of `key` in the mapping `node`.
 fn get(node: &Node, key: &str) -> Option<Rc<Node>> {
@@ -368,7 +369,7 @@ fn text_of(node: &Node) -> Option<&str> {
 fn runs_on_bash(node: &Node) -> bool {
     /// The label cleaned, when it names no Windows runner and holds no expression.
     fn label(node: &Node) -> Option<String> {
-        let l = gostd::strings::to_lower(text_of(node)?.trim());
+        let l = gostd::strings::to_lower(trim_space(text_of(node)?));
         let windows = l.starts_with("windows")
             || l.split(|c: char| "-_/ ".contains(c))
                 .any(|w| w == "windows");
@@ -396,7 +397,7 @@ fn runs_on_bash(node: &Node) -> bool {
     label(node).is_some_and(|l| is_os(&l))
 }
 
-/// Upstream `_is_bash_shell`: `shell` names bash or sh, or is unset where bash is the default.
+/// Upstream `_is_bash_shell`: `shell` names a POSIX shell, or is unset where bash is the default.
 fn is_bash_shell(shell: Option<&Node>, default_is_bash: bool) -> bool {
     let Some(shell) = shell else {
         return default_is_bash;
@@ -405,7 +406,7 @@ fn is_bash_shell(shell: Option<&Node>, default_is_bash: bool) -> bool {
         return false;
     };
     let base = |w: &str| gostd::strings::to_lower(w.rsplit('/').next().unwrap_or(w));
-    let mut words = shell.split_whitespace();
+    let mut words = fields(shell).into_iter();
     let Some(mut exe) = words.next().map(base) else {
         return false;
     };
@@ -487,7 +488,7 @@ impl Out {
             }
         } else if let Some(runs) = get(tree, "runs")
             && get(&runs, "using").is_some_and(|u| {
-                text_of(&u).is_some_and(|u| u.trim().eq_ignore_ascii_case("composite"))
+                text_of(&u).is_some_and(|u| trim_space(u).eq_ignore_ascii_case("composite"))
             })
             && let Some(steps) = get(&runs, "steps")
         {
@@ -499,7 +500,7 @@ impl Out {
                 let Some(run) = get(step, "run") else {
                     continue;
                 };
-                let Some(script) = text_of(&run).filter(|s| !s.trim().is_empty()) else {
+                let Some(script) = text_of(&run).filter(|s| !trim_space(s).is_empty()) else {
                     continue;
                 };
                 let shell = get(step, "shell").or_else(|| shell.clone());
@@ -508,7 +509,7 @@ impl Out {
                 }
                 let wd = match get(step, "working-directory").or_else(|| dir.clone()) {
                     None => String::new(),
-                    Some(d) => match text_of(&d).map(str::trim) {
+                    Some(d) => match text_of(&d).map(trim_space) {
                         Some(d)
                             if !d.is_empty()
                                 && !d.starts_with(['/', '\\'])
@@ -534,8 +535,8 @@ impl Out {
                 };
                 let at = &run.start;
                 let block = lines
-                    .get(at.line as usize)
-                    .and_then(|l| l.chars().nth(at.column as usize))
+                    .get(at.line)
+                    .and_then(|l| l.chars().nth(at.column))
                     .is_some_and(|c| c == '|' || c == '>');
                 let first = at.line as i64 + i64::from(block);
                 // `Loc` holds the line number plus one.
@@ -552,7 +553,13 @@ impl Out {
                 }
                 for im in res.imps {
                     // an absolute path or an unknown variable names no corpus file
-                    if im.spec.starts_with('/') || im.spec.contains('$') {
+                    // Without an extension the id of the path is also the one of a page
+                    // (`scripts/env.md` for `scripts/env`), and nothing here reads the disk.
+                    let stem_ext = gostd::filepath::base(&im.spec);
+                    if im.spec.starts_with('/')
+                        || im.spec.contains('$')
+                        || !stem_ext.get(1..).is_some_and(|s| s.contains('.'))
+                    {
                         continue;
                     }
                     let at = gostd::path::join(&[&gostd::path::dir(&virtual_rel), &im.spec]);
