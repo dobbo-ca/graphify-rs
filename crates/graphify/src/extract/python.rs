@@ -600,6 +600,12 @@ impl<'t> Py<'t> {
         for v in py_scope_values(root, src) {
             let plain = self.b.plain_id(&[&v.name]);
             let id = self.py_value_node(plain, &v.name, "var", v.loc, &stubs);
+            if v.alias
+                && let Some(n) = self.b.res.nodes.last_mut()
+            {
+                n.attributes
+                    .insert(PY_VALUE.to_string(), "alias".to_string());
+            }
             self.b.res.rust_only.push(id.clone());
             self.b.contains(&id, v.loc);
         }
@@ -1213,7 +1219,12 @@ impl<'t> Py<'t> {
         match n.kind() {
             "identifier" | "attribute" => {
                 // A module variable made by TypeVar is a type parameter, not a type.
-                let name = base_type_name(&node_text(n, src));
+                // `(ns).M` names M; `mk().M` is no annotation and names nothing.
+                let name = if n.kind() == "attribute" && !py_has_call(n) {
+                    field_text(n, "attribute", src)
+                } else {
+                    base_type_name(&node_text(n, src))
+                };
                 if !PY_TYPE_SKIP.contains(name.as_str())
                     && !self.py_type_vars.contains(&name)
                     && !py_is_tparam(n, &name, src)
@@ -1814,6 +1825,52 @@ struct PyValue {
     loc: Loc,
     /// `N = value`, without an annotation: what makes an Enum member.
     plain: bool,
+    /// D-366: every value it takes is a type, so the name is a type alias.
+    alias: bool,
+}
+
+fn py_has_call(n: Node<'_>) -> bool {
+    let mut call = false;
+    super::builder::walk(Some(n), |c| {
+        call |= c.kind() == "call";
+        true
+    });
+    call
+}
+
+/// D-366: whether `r` makes `name` a type alias: a `typing` form or a builtin generic with a
+/// subscript, or a `|` union, that does not mean `name` itself.
+fn py_is_type_form(r: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let form = match r.kind() {
+        "subscript" => PY_TYPE_SKIP.contains(base_type_name(&field_text(r, "value", src)).as_str()),
+        // a union with a set, dict or number literal is arithmetic
+        "binary_operator" => {
+            field_text(r, "operator", src) == "|"
+                && !["left", "right"].iter().any(|side| {
+                    r.child_by_field_name(side)
+                        .is_some_and(|o| matches!(o.kind(), "set" | "dictionary" | "integer"))
+                })
+        }
+        _ => false,
+    };
+    // `N = Optional[b.N]` does mean N, quoted or not; a bare `"N"` inside is recursion.
+    let mut own = false;
+    let dotted = format!(".{name}");
+    super::builder::walk(Some(r), |c| {
+        own |= match c.kind() {
+            "identifier" => node_text(c, src) == name,
+            "string" => {
+                let text = node_text(c, src);
+                text.match_indices(&dotted).any(|(i, _)| {
+                    let next = text[i + dotted.len()..].chars().next();
+                    !next.is_some_and(|n| n.is_ascii_alphanumeric() || n == '_')
+                })
+            }
+            _ => false,
+        };
+        true
+    });
+    form && !own
 }
 
 /// D-265: the names the assignments of `block`, a module or class body, bind, each at its first,
@@ -1825,6 +1882,8 @@ fn py_scope_values(block: Node<'_>, src: &[u8]) -> Vec<PyValue> {
     let mut out: Vec<PyValue> = Vec::new();
     let mut seen = HashSet::new();
     let mut other = HashSet::new();
+    // names that some assignment gives a value
+    let mut values = HashSet::new();
     super::builder::walk(Some(block), |c| {
         match c.kind() {
             "function_definition" | "class_definition" => {
@@ -1858,11 +1917,16 @@ fn py_scope_values(block: Node<'_>, src: &[u8]) -> Vec<PyValue> {
                 super::builder::walk(c.child_by_field_name("left"), |t| {
                     if t.kind() == "identifier" {
                         let name = node_text(t, src).into_owned();
+                        let alias = right.is_some_and(|r| py_is_type_form(r, &name, src));
+                        if right.is_some() && !alias {
+                            values.insert(name.clone());
+                        }
                         if name.bytes().any(|b| b != b'_') && seen.insert(name.clone()) {
                             out.push(PyValue {
                                 name,
                                 loc: line(t),
                                 plain: ann.is_none(),
+                                alias,
                             });
                         }
                     }
@@ -1874,6 +1938,9 @@ fn py_scope_values(block: Node<'_>, src: &[u8]) -> Vec<PyValue> {
         true
     });
     out.retain(|v| !other.contains(&v.name));
+    for v in &mut out {
+        v.alias = v.alias && !values.contains(&v.name);
+    }
     out
 }
 
@@ -2359,7 +2426,13 @@ impl Py<'_> {
             .filter(|n| n.kind() == "attribute")
             .and_then(|n| n.child_by_field_name("object"))
         {
-            t.qual = node_text(o, src).into_owned();
+            // `(ns).M` is `ns.M`; the parentheses of a call stay.
+            let text = node_text(o, src);
+            t.qual = if py_has_call(o) {
+                text.into_owned()
+            } else {
+                text.replace(['(', ')'], "")
+            };
         }
         let first = t.qual.split('.').next().filter(|f| !f.is_empty());
         t.scoped = self

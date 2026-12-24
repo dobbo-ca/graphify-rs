@@ -716,6 +716,18 @@ fn resolve_all(
             classes.extend(not_fn.map(|n| n.id.as_str()));
         }
     }
+    // D-366: (file, name) of each Python module-level type alias, and of each other variable.
+    let py_values = |kind: &str| -> HashSet<Key2> {
+        results
+            .iter()
+            .flat_map(|r| {
+                (r.nodes.iter())
+                    .filter(|n| n.attributes.get(PY_VALUE).is_some_and(|v| v == kind))
+                    .map(|n| k2(&r.file, &n.label))
+            })
+            .collect()
+    };
+    let (py_alias, py_vars) = (py_values("alias"), py_values("var"));
     let py = Py {
         corpus: &corpus,
         local: &local,
@@ -884,6 +896,9 @@ fn resolve_all(
                 .map(|(i, n)| (n.id.as_str(), i))
                 .collect()
         };
+        // What the imports of this file bind each alias name to, by (name, reference, decorator):
+        // the answer and whether it is all there is.
+        let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::new();
@@ -1074,6 +1089,13 @@ fn resolve_all(
                 } else if !type_defs(own, &name, &id_file).is_empty() && !c_fam {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
+                } else if t.qual.is_empty() && !t.scoped && py_alias.contains(&k2(&t.file, &name)) {
+                    // D-366 (#391): a type alias of this file is no class of another.
+                    stub_only = true;
+                } else if t.qual.is_empty()
+                    && let Some((id, stub)) = as_memo.get(&(name.clone(), is_ref, t.deco))
+                {
+                    (tgt, stub_only) = (id.clone(), *stub);
                 } else if t.qual.is_empty() {
                     // `from m import Real as R`: R names Real in the files that import
                     // statement resolved to, or nothing. The last import of R that binds wins.
@@ -1096,10 +1118,24 @@ fn resolve_all(
                             });
                         }
                         stub_only = a.imported != name;
+                        if tgt.is_empty() && t.file.ends_with(".py") {
+                            // D-366: an imported type alias is no class of that name; else what
+                            // the module's own imports make of it (#391).
+                            let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                            if py_alias.contains(&k2(&module, &a.imported)) {
+                                stub_only = true;
+                            } else if let PyName::Def(id) =
+                                py.imported(&t.file, a, &mut HashSet::new())
+                                && (t.deco || py.classes.contains(id.as_str()))
+                            {
+                                tgt = id;
+                            }
+                        }
                         if !stub_only {
                             break;
                         }
                     }
+                    as_memo.insert((name.clone(), is_ref, t.deco), (tgt.clone(), stub_only));
                 }
             }
             // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
@@ -1225,6 +1261,28 @@ fn resolve_all(
                 } else {
                     disambiguate(&all, &t.file, &id_file, &imported)
                 };
+                // D-366: an import names the module: its directory is no evidence for another.
+                if t.file.ends_with(".py")
+                    && t.qual.is_empty()
+                    && !t.scoped
+                    && all.len() > 1
+                    && let Some(imports) = alias.get(name.as_str())
+                    && let f = text(&id_file, &tgt)
+                    // a module that assigns the name (`N = _impl.N`) can pass any class on
+                    && !imports.iter().any(|a| {
+                        let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                        py_vars.contains(&k2(&module, &a.imported))
+                    })
+                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
+                    && !imports.iter().any(|a| {
+                        // `from . import N` names no module to compare with
+                        a.module_stem.is_empty()
+                            || stem_name(f) == a.module_stem
+                            || path::base(&path::dir(f)) == a.module_stem
+                    })
+                {
+                    tgt.clear();
+                }
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
             if t.relation == "inherits"
@@ -4550,8 +4608,28 @@ impl<'a> Binder<'a, '_> {
                     } else if tgt.is_empty() {
                         let n = all.len();
                         all = Cow::Owned(keep(&all, |id| !foreign(id)));
+                        // D-366: the import of a Python receiver's class picks among namesakes.
+                        let cls = if r.file.ends_with(".py")
+                            && all.len() > 1
+                            && !c.recv.is_empty()
+                            && !local_recv
+                        {
+                            self.py.class_of(r, &c.recv)
+                        } else {
+                            String::new()
+                        };
                         // A JVM receiver names a type: a lone survivor is no evidence of it.
-                        tgt = if fam == "jvm" && !c.recv.is_empty() && all.len() < n {
+                        tgt = if !cls.is_empty() {
+                            self_target(
+                                &cls,
+                                &c.callee,
+                                false,
+                                self.methods,
+                                self.supers,
+                                self.open_super,
+                                [self.nested, self.stubs],
+                            )
+                        } else if fam == "jvm" && !c.recv.is_empty() && all.len() < n {
                             nearby(&all, &r.file, id_file, &imported)
                         } else {
                             disambiguate(&all, &r.file, id_file, &imported)

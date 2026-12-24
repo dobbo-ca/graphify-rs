@@ -53,6 +53,7 @@ mod native_gaps;
 mod nested_owner;
 mod nodeid;
 mod pascal;
+mod python_alias_reexport;
 mod python_bare_samefile;
 mod python_builtins_aliases;
 mod python_family_conf;
