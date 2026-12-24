@@ -966,3 +966,24 @@ class Svc(private val repo: Repo) {
     );
     assert!(!called.contains(&"t_kt_other_find"), "{called:?}");
 }
+
+/// #563: `this` in an anonymous object, a companion or an extension function is not the class.
+#[test]
+fn kotlin_this_of_another_object_takes_no_property_type() {
+    let repo = "class Repo {\n    fun find(k: Int) {}\n}\n";
+    for body in [
+        "fun go() {\n        val cb = object : Cb {\n            override fun on(k: Int) { this.repo.find(k) }\n        }\n    }",
+        "companion object {\n        fun go(k: Int) { this.repo.find(k) }\n    }",
+        "fun Foo.bar(k: Int) { this.repo.find(k) }",
+    ] {
+        let src = format!("{repo}class Svc(private val repo: Repo) {{\n    {body}\n}}\n");
+        let ext = run(&[("t.kt", &src)]);
+        assert!(
+            !ext.edges
+                .iter()
+                .any(|e| e.target == "t_kt_repo_find" && e.relation.as_str() == "calls"),
+            "{body}: {:?}",
+            ext.edges
+        );
+    }
+}
