@@ -389,8 +389,8 @@ RUN set -e; args=; rc=0; miss=; for l in /up/*.log; do c=$(basename "$l" .log); 
     graphdiff --upstream $b $args >> /summary.txt 2> /gate.txt || rc=1; echo $rc > /status; \
     cat /summary.txt /gate.txt
 
-# What the `upstream` job uploads as the artifact upstream-summary: the summary, and both graphs
-# per corpus (up/<corpus>.json, rs/<corpus>.json) so a gap can be listed node by node.
+# What the `upstream` job uploads: the summary (artifact upstream-summary), and both graphs per
+# corpus (upstream-graphs: up/<corpus>.json, rs/<corpus>.json) so a gap can be listed node by node.
 FROM scratch AS upstream-export
 COPY --from=upstream-compare /summary.txt /gate.txt /status /
 COPY --from=upstream-run /up/*.json /up/
