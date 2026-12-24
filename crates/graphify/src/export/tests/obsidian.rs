@@ -54,3 +54,26 @@ fn obsidian_keeps_the_users_files_and_stays_in_the_vault() {
     let canvas = fs::read_to_string(p("vault/graph.canvas")).expect("canvas");
     assert!(canvas.contains(r#""file": "dot-x.md""#), "{canvas}");
 }
+
+#[test]
+fn obsidian_still_owns_the_notes_of_an_export_that_stopped_partway() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let graph = |label: &str| {
+        let json = format!(r#"{{"nodes":[{{"id":"a","label":"{label}"}}],"links":[]}}"#);
+        fs::write(p("graph.json"), json).expect("write graph.json");
+    };
+    let run = || obsidian_from_json(&p("graph.json"), &p("none"), &p("vault"), false);
+    fs::create_dir(p("vault")).expect("mkdir");
+    // A file where the config folder goes: the export fails after the notes are written.
+    fs::write(p("vault/.obsidian"), "").expect("write");
+    graph("<b>");
+    assert!(run().is_err());
+    let note = fs::read_to_string(p("vault/b.md")).expect("note");
+    assert!(note.contains(r"# \<b>"), "{note}");
+
+    fs::remove_file(p("vault/.obsidian")).expect("remove");
+    graph("c");
+    assert!(run().expect("export").skipped.is_empty());
+    assert!(!p("vault/b.md").exists() && p("vault/c.md").exists());
+}

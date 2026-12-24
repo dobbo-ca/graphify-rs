@@ -14,7 +14,7 @@ use super::cypher::{arc, text};
 use super::export::{Error, path_err};
 use super::formats::read_object;
 use super::view::View;
-use super::wiki::{fold, output_dir, write_if_changed};
+use super::wiki::{code, fold, md, output_dir, write_if_changed};
 use crate::security::sanitize_label;
 
 const MANIFEST: &str = ".graphify_obsidian_manifest.json";
@@ -191,7 +191,7 @@ impl Vault<'_> {
         for t in &tags {
             out.push_str(&format!("  - {t}\n"));
         }
-        out.push_str(&format!("---\n\n# {}\n\n", v.label(i)));
+        out.push_str(&format!("---\n\n# {}\n\n", md(&v.label(i))));
         // The outgoing edges of a directed graph, every edge otherwise.
         let mut connections: Vec<_> = v
             .neighbors(i)
@@ -210,8 +210,10 @@ impl Vault<'_> {
             out.push_str("## Connections\n");
             for (_, nb, relation, conf) in connections {
                 out.push_str(&format!(
-                    "- [[{}]] - `{relation}` [{conf}]\n",
-                    self.notes[nb]
+                    "- [[{}]] - `{}` [{}]\n",
+                    self.notes[nb],
+                    code(&relation),
+                    md(&conf)
                 ));
             }
             out.push('\n');
@@ -233,8 +235,9 @@ impl Vault<'_> {
             "loosely connected"
         };
         let mut out = format!(
-            "---\ntype: community\ncohesion: {cohesion:.2}\nmembers: {n}\n---\n\n# {name}\n\n**Cohesion:** {cohesion:.2} - {how}\n**Members:** {n} nodes\n\n## Members\n",
-            n = members.len()
+            "---\ntype: community\ncohesion: {cohesion:.2}\nmembers: {n}\n---\n\n# {title}\n\n**Cohesion:** {cohesion:.2} - {how}\n**Members:** {n} nodes\n\n## Members\n",
+            n = members.len(),
+            title = md(&name)
         );
         let mut sorted = members.clone();
         sorted.sort_by_key(|&n| v.label(n));
@@ -242,7 +245,7 @@ impl Vault<'_> {
             out.push_str(&format!("- [[{}]]", self.notes[n]));
             for k in ["file_type", "source_file"] {
                 if let Some(s) = text(&v.nodes[n], k) {
-                    out.push_str(&format!(" - {}", sanitize_label(&s)));
+                    out.push_str(&format!(" - {}", md(&sanitize_label(&s))));
                 }
             }
             out.push('\n');
@@ -512,30 +515,31 @@ pub fn obsidian_from_json(
             _ => {}
         }
     }
-    let mut written = BTreeSet::new();
     let mut out = Vaulted {
         notes: 0,
         skipped: Vec::new(),
     };
+    let mut mine = Vec::new();
     for (i, (name, content)) in files.iter().enumerate() {
-        let path = dir.join(name);
         if (linked && name == CONFIG)
-            || (!before.contains(name) && fs::symlink_metadata(&path).is_ok())
+            || (!before.contains(name) && fs::symlink_metadata(dir.join(name)).is_ok())
         {
             out.skipped.push(name.clone());
-            continue;
+        } else {
+            mine.push((name, content));
+            out.notes += usize::from(i < notes);
         }
+    }
+    // The manifest goes first: the notes of an export that stops partway stay graphify's.
+    let names: BTreeSet<&str> = mine.iter().map(|(n, _)| n.as_str()).collect();
+    let names = names.into_iter().map(string).collect();
+    let manifest = object([("files", Value::Array(names))]);
+    write_if_changed(&dir.join(MANIFEST), &json(&manifest)?)?;
+    for (name, content) in mine {
         if name == CONFIG {
             fs::create_dir_all(&config_dir).map_err(|e| path_err("mkdir", &config_dir, &e))?;
         }
-        write_if_changed(&path, content)?;
-        written.insert(name.clone());
-        out.notes += usize::from(i < notes);
+        write_if_changed(&dir.join(name), content)?;
     }
-    let manifest = object([(
-        "files",
-        Value::Array(written.into_iter().map(Value::String).collect()),
-    )]);
-    write_if_changed(&dir.join(MANIFEST), &json(&manifest)?)?;
     Ok(out)
 }
