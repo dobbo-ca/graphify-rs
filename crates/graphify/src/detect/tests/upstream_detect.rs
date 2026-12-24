@@ -355,7 +355,6 @@ fn detect_keeps_skills_graphify_source_layouts() {
         must_write(&t.join(rel), body);
     }
     let got = collected(t.path());
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (Go never prunes an installed skill)
     for rel in keep {
         assert!(got.contains(rel), "{rel}: {got:?}");
     }
@@ -386,7 +385,6 @@ fn detect_keeps_files_named_like_graphify_installs() {
         must_write(&t.join(rel), body);
     }
     let got = collected(t.path());
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (Go never prunes an installed file)
     for rel in keep {
         assert!(got.contains(rel), "{rel}: {got:?}");
         assert!(!ignored(t.path(), rel, false), "{rel}");
