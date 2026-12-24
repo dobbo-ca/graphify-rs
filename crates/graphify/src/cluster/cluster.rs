@@ -217,28 +217,25 @@ pub fn remap_to_previous(
         .iter()
         .map(|(cid, nodes)| (*cid, nodes.iter().map(String::as_str).collect()))
         .collect();
-    let mut old_sets: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
-    for (node, old_cid) in prev_node_community {
-        old_sets.entry(*old_cid).or_default().insert(node);
-    }
-
     struct Overlap {
         count: i64,
         old_cid: i64,
         new_cid: i64,
     }
     let mut overlaps: Vec<Overlap> = Vec::new();
-    for (&old_cid, old_nodes) in &old_sets {
-        for (&new_cid, new_nodes) in &new_sets {
-            let c = new_nodes.iter().filter(|n| old_nodes.contains(*n)).count() as i64;
-            if c > 0 {
-                overlaps.push(Overlap {
-                    count: c,
-                    old_cid,
-                    new_cid,
-                });
+    // Upstream: one pass over the members counts only the pairs that share a node.
+    for (&new_cid, new_nodes) in &new_sets {
+        let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+        for node in new_nodes {
+            if let Some(&old_cid) = prev_node_community.get(*node) {
+                *counts.entry(old_cid).or_default() += 1;
             }
         }
+        overlaps.extend(counts.into_iter().map(|(old_cid, count)| Overlap {
+            count,
+            old_cid,
+            new_cid,
+        }));
     }
     gostd::sort::slice(&mut overlaps, |a, b| {
         if a.count != b.count {

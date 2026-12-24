@@ -5,6 +5,7 @@ mod common;
 use std::fs;
 
 use common::{TempDir, run_in, write};
+use gostd::json::Value;
 
 #[test]
 fn knobs_recluster_and_cluster_only_keeps_ids() {
@@ -26,9 +27,21 @@ fn knobs_recluster_and_cluster_only_keeps_ids() {
     run(&["update", ".", "--resolution", "50"]);
     let fine = read();
     assert_ne!(coarse, fine);
-    // The same clusters and ids come back, so graph.json is the same bytes.
+    // The same clusters and ids come back, so graph.json holds the same values.
+    let json = |s: &str| gostd::json::unmarshal::<Value>(s.as_bytes()).expect("JSON");
     run(&["cluster-only", "--resolution=50"]);
-    assert_eq!(read(), fine);
+    assert_eq!(json(&read()), json(&fine));
+    // What the model has no field for is another tool's data: it stays (D-462).
+    let foreign = read()
+        .replacen("\"directed\":false", "\"directed\":true", 1)
+        .replacen("\"id\":", "\"rationale\":\"why\",\"id\":", 1)
+        .replacen("\"source\":", "\"author\":\"who\",\"source\":", 1);
+    for added in ["\"directed\":true", "rationale", "author"] {
+        assert!(foreign.contains(added), "{foreign}");
+    }
+    fs::write(&graph, &foreign).expect("graph.json");
+    run(&["cluster-only", "--resolution=50"]);
+    assert_eq!(json(&read()), json(&foreign));
     let out = run(&["cluster-only", ".", "--exclude-hubs", "100"]);
     assert!(out.contains("1 communities"), "{out}");
     assert!(read().contains("\"community\":0"), "{}", read());

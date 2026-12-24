@@ -1580,14 +1580,12 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     }
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
     // The one-writer lock of `write_outputs`.
-    let lock = fs::File::open(&out_dir);
-    if let Ok(d) = &lock {
-        let _ = d.lock();
-    }
+    let _lock = lock_out(&out_dir, stderr)?;
     let old = query_load(&graph)?;
     let data = fs::read(&graph).map_err(|e| path_error("open", Path::new(&graph), &e))?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
     let stored: StoredGraph = gostd::json::unmarshal(data).map_err(msg)?;
+    let doc: gostd::json::Value = gostd::json::unmarshal(data).map_err(msg)?;
     let mut g = Graph::new();
     for n in stored.nodes {
         g.add_node(n);
@@ -1614,16 +1612,8 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md =
         report::generate_excluding(&g, &communities, &root, commit, &corpus, knobs.exclude_hubs);
     let graph_path = join(&[&out_dir, "graph.json"]);
-    export::to_json(
-        &g,
-        &communities,
-        Path::new(&graph_path),
-        commit,
-        // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
-        false,
-        workers(),
-    )
-    .map_err(msg)?;
+    // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
+    export::write_communities(doc, &g, &communities, Path::new(&graph_path)).map_err(msg)?;
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
