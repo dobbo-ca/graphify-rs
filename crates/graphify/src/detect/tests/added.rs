@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use super::{WORKERS, collect, collect_env, collected, put};
 use crate::detect::detect::{Env, collect_files_report_in};
-use crate::detect::gitignore::git;
+use crate::detect::gitignore::{git, git_stops_lazy_fetch, is_git_2_45};
 use crate::detect::{collect_files, go_lossy};
 use crate::testutil::TempDir;
 
@@ -212,6 +212,9 @@ fn core_excludes_file_is_honoured() {
 /// beside a tracked one in an ignored directory stays out.
 #[test]
 fn tracked_files_survive_gitignore() {
+    if !git_stops_lazy_fetch(&Env::process()) {
+        return; // an older git is not asked for its index
+    }
     let t = TempDir::new();
     run_git(t.path(), &["init", "-q"]);
     put(t.path(), ".gitignore", "keep.go\ndir/\nno.go\n*.tmp.go\n");
@@ -294,8 +297,16 @@ fn hostile_repo_config_starts_no_program() {
         run_git(&repo, &["config", k, v]);
     }
     let env = Env::process();
-    // (url, uploadpack): an `ext::` transport, then a program for a local one.
-    for (url, uploadpack) in [(&ext, "git-upload-pack"), (&local, &upload)] {
+    // The alias that the empty helper name of `::x` reaches.
+    run_git(&repo, &["config", "alias.remote-", &format!("!{run}")]);
+    let helper = "::x".to_string();
+    // (url, uploadpack): an `ext::` transport, a program for a local one, then the empty helper,
+    // which only `GIT_NO_LAZY_FETCH` stops.
+    for (url, uploadpack) in [
+        (&ext, "git-upload-pack"),
+        (&local, &upload),
+        (&helper, "git-upload-pack"),
+    ] {
         run_git(&repo, &["config", "remote.origin.url", url]);
         run_git(&repo, &["config", "remote.origin.uploadpack", uploadpack]);
         // The `*.tmp.go` rule drops a file, which is what makes the walk ask for the index.
@@ -325,4 +336,22 @@ fn hung_git_is_stopped() {
     let args = ["ls-files", "-z", "--cached"];
     assert_eq!(git(&Env::process(), t.path(), &args, limit), None);
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// D-337: `ls-files` needs git 2.45.
+#[test]
+fn git_version_gate() {
+    for (out, want) in [
+        ("git version 2.45.0\n", true),
+        ("git version 2.98.0\n", true),
+        ("git version 3.0.0\n", true),
+        ("git version 2.45.1.windows.1\n", true),
+        ("git version 2.44.2\n", false),
+        ("git version 2.39.5 (Apple Git-154)\n", false),
+        ("git version 1.99.0\n", false),
+        ("git version next\n", false),
+        ("", false),
+    ] {
+        assert_eq!(is_git_2_45(out.as_bytes()), want, "{out:?}");
+    }
 }

@@ -202,12 +202,13 @@ impl Ignorer {
         decision
     }
 
-    /// Upstream `_git_tracked_path_keys`: empty without a git repo or a `git` that works.
+    /// Upstream `_git_tracked_path_keys`: empty without a git repo or a `git` that works, and
+    /// with a git older than 2.45 (D-337).
     fn read_tracked(&self) -> Tracked {
         let mut t = Tracked::default();
         let in_git = find_vcs_root(&resolve_root(&self.root, &self.env), &self.env)
             .is_some_and(|r| self.env.io(&r).join(".git").exists());
-        if !in_git {
+        if !in_git || !git_stops_lazy_fetch(&self.env) {
             return t;
         }
         // Run at the root, so the paths are relative to it and only under it.
@@ -240,9 +241,11 @@ const LS_FILES_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The repository's own config is untrusted. The ways it could start a program from these calls
 /// are shut: the `core.fsmonitor` command, hooks, and the lazy fetch of a missing object, which
-/// runs `ext::`, `uploadpack`, `sshCommand` or a credential helper (`GIT_NO_LAZY_FETCH`, and an
-/// empty `GIT_ALLOW_PROTOCOL` for a git that ignores it). A pager needs a terminal, and filters,
-/// textconv and editors are for commands that are not run here.
+/// runs `ext::`, `uploadpack`, `sshCommand`, a credential helper or an alias. Only
+/// `GIT_NO_LAZY_FETCH` shuts that last one, so `ls-files` needs a git that reads it
+/// (`git_stops_lazy_fetch`); an empty `GIT_ALLOW_PROTOCOL` still lets the empty helper name
+/// (`::x`) through. A pager needs a terminal, and filters, textconv and editors are for commands
+/// that are not run here.
 pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -280,6 +283,30 @@ pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Opti
         return None;
     };
     child.wait().ok()?.success().then_some(out)
+}
+
+/// Whether the `git` on `PATH` honors `GIT_NO_LAZY_FETCH` (2.45), asked once per process.
+pub(super) fn git_stops_lazy_fetch(env: &Env) -> bool {
+    static STOPS: OnceLock<bool> = OnceLock::new();
+    *STOPS.get_or_init(|| {
+        git(env, Path::new("/"), &["--version"], CONFIG_TIMEOUT).is_some_and(|v| is_git_2_45(&v))
+    })
+}
+
+/// Whether `git --version` output names 2.45 or newer; `false` if it cannot be read.
+pub(super) fn is_git_2_45(version: &[u8]) -> bool {
+    let Some(v) = version.strip_prefix(b"git version ") else {
+        return false;
+    };
+    let mut parts = v.split(|&c| c == b'.').map(|p| {
+        std::str::from_utf8(p)
+            .ok()
+            .and_then(|p| p.parse::<u32>().ok())
+    });
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Some(major)), Some(Some(minor))) if (major, minor) >= (2, 45)
+    )
 }
 
 /// Upstream `_git_global_excludes` (D-336): `core.excludesFile`, or git's default
