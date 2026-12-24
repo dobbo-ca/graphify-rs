@@ -18,6 +18,9 @@ use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
 /// Marks a name a function binds to a relative module: `REQUIRE\0spec@end`.
 const REQUIRE: &str = "\x00rm:";
 
+/// Marks a name bound to what a function returns: `FACTORY\0name` (D-373).
+const FACTORY: &str = "\x00fc:";
+
 /// Marks a name destructured from `this`: `THIS_FIELD\0field@end`.
 const THIS_FIELD: &str = "\x00th:";
 
@@ -111,6 +114,22 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     for i in 0..n.child_count() {
         if let Some(c) = n.child(i) {
             pattern_names(c, src, out);
+        }
+    }
+}
+
+/// The value of each `return` of `n` itself, not of a function or class in it.
+fn returns<'t>(n: Node<'t>, out: &mut Vec<Option<Node<'t>>>) {
+    if n.kind() == "return_statement" {
+        out.push((0..n.named_child_count()).find_map(|i| n.named_child(i)));
+        return;
+    }
+    for i in 0..n.child_count() {
+        if let Some(c) = n.child(i)
+            && !is_function(c.kind())
+            && c.kind() != "class"
+        {
+            returns(c, out);
         }
     }
 }
@@ -367,8 +386,18 @@ impl JsNews {
                 None => format!("={}@{}", v, n.end_byte()),
             }
         } else {
-            // Last resort, after the alias and function-value forms: `const r: Repo = make()`.
-            annotated_class(n, "name", src).unwrap_or_default()
+            // Last resort, after the alias and function-value forms: `const r: Repo = make()`,
+            // else `const r = make()` with `make` no local of a function or block (D-373).
+            annotated_class(n, "name", src).unwrap_or_else(|| {
+                value
+                    .filter(|v| v.kind() == "call_expression")
+                    .and_then(|v| v.child_by_field_name("function"))
+                    .filter(|f| f.kind() == "identifier")
+                    .map(|f| node_text(f, src).into_owned())
+                    .filter(|f| f != "require" && !self.shadows(n, f))
+                    .map(|f| format!("{FACTORY}\0{f}"))
+                    .unwrap_or_default()
+            })
         };
         let nm = node_text(nm, src).into_owned();
         bind_type(self.scopes.entry(at).or_default(), &nm, &typ);
@@ -447,7 +476,51 @@ impl JsNews {
                 && !t.starts_with(TS_DESTRUCTURED_RECV)
                 && !t.starts_with(THIS_FIELD)
                 && !t.starts_with(REQUIRE)
+                && !t.starts_with(FACTORY)
         })
+    }
+
+    /// The function whose result `name` holds at `call`, when nothing assigns that function.
+    pub(super) fn factory_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
+        let f = self.lookup(call, name)?.strip_prefix(FACTORY)?;
+        f.strip_prefix('\0').filter(|f| !self.assigned.contains(*f))
+    }
+
+    /// The class `T` when the function `f`, called `name`, is no generator and no `async`
+    /// function, and every one of its `return`s is `new T()`, `T` being no local of `f`.
+    pub(super) fn returned_class(&self, f: Node<'_>, name: &str, src: &[u8]) -> Option<String> {
+        if f.kind().starts_with("generator")
+            || (0..f.child_count()).any(|i| f.child(i).is_some_and(|c| c.kind() == "async"))
+            || self.assigned.contains(name)
+        {
+            return None;
+        }
+        let body = f.child_by_field_name("body")?;
+        let mut values = Vec::new();
+        if body.kind() == "statement_block" {
+            returns(body, &mut values);
+        } else {
+            values.push(Some(body));
+        }
+        let mut class: Option<String> = None;
+        for v in values {
+            let mut v = v?;
+            while v.kind() == "parenthesized_expression" {
+                v = v.named_child(0)?;
+            }
+            if v.kind() != "new_expression" {
+                return None;
+            }
+            let c = v
+                .child_by_field_name("constructor")
+                .filter(|c| c.kind() == "identifier")?;
+            let c = node_text(c, src).into_owned();
+            if self.shadows(v, &c) || class.as_ref().is_some_and(|x| *x != c) {
+                return None;
+            }
+            class = Some(c);
+        }
+        class
     }
 
     /// The specifier `name` was bound to by a `require` in a function or block around `call`.

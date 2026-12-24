@@ -55,6 +55,7 @@ fn full() -> Result {
                 nested: true,
                 mods: s(6),
                 func: false,
+                returns: String::new(),
             },
             Def {
                 id: s(5),

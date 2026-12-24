@@ -286,3 +286,33 @@ fn an_import_probes_upstream_order_and_a_function_owns_its_require() {
     }
     assert!(!got.iter().any(|g| g == "a.ts g.ts"), "{got:?}");
 }
+
+#[test]
+fn a_factory_that_always_returns_new_types_its_result() {
+    let (_, calls) = graph(&[
+        (
+            "svc.ts",
+            "export class Svc { run() {} }\n\
+             export class Other { run() {} }\n\
+             export function makeSvc() { return new Svc(); }\n\
+             export const arrow = () => new Svc();\n\
+             export function either(x) { if (x) return new Svc(); return new Other(); }\n\
+             export async function later() { return new Svc(); }\n",
+        ),
+        ("o.ts", "export class Third { run() {} }"),
+        (
+            "a.ts",
+            "import { makeSvc, arrow, either, later } from './svc';\n\
+             function a() { const s = makeSvc(); s.run(); }\n\
+             function b() { const s = arrow(); s.run(); }\n\
+             function c() { const s = either(1); s.run(); }\n\
+             function d() { const s = later(); s.run(); }\n",
+        ),
+    ]);
+    let typed: Vec<&str> = calls
+        .iter()
+        .filter(|(_, t)| t.ends_with(".run()"))
+        .map(|(s, _)| s.as_str())
+        .collect();
+    assert_eq!(typed, ["a()", "b()"], "{calls:?}");
+}

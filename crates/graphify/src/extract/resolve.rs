@@ -29,8 +29,8 @@ use super::java::{
     java_without_later, resolve_java_chains,
 };
 use super::javascript::{
-    JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV,
-    TS_TYPED_RECV,
+    JS_FACTORY_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV,
+    TS_RETURNED_RECV, TS_TYPED_RECV,
 };
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
@@ -1589,6 +1589,12 @@ fn resolve_all(
         global_c: &global_c,
         local_c: &local_c,
         id_file: &id_file,
+        returns: &results
+            .iter()
+            .flat_map(|r| &r.defs)
+            .filter(|d| !d.returns.is_empty())
+            .map(|d| (d.id.as_str(), d.returns.as_str()))
+            .collect(),
         nested: &nested,
         stubs: &py_stubs,
         inner: &inner,
@@ -3054,6 +3060,8 @@ struct Binder<'a, 'j> {
     global_c: &'a HashMap<String, Vec<String>>,
     local_c: &'a HashMap<Key2, Vec<String>>,
     id_file: &'a HashMap<String, String>,
+    /// D-373: function id -> the class it returns.
+    returns: &'a HashMap<&'a str, &'a str>,
     nested: &'a HashSet<String>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<String>,
@@ -3485,6 +3493,25 @@ impl<'a> Binder<'a, '_> {
                     {
                         typed = t.to_string();
                         typed_file = text(id_file, cls);
+                    }
+                    c.recv = orig.to_string();
+                }
+                // D-373 (#321): `const s = makeSvc(); s.run()`: the receiver is what `makeSvc`
+                // returns, when this file declares or imports that function.
+                if let Some(rest) = c.recv.strip_prefix(JS_FACTORY_RECV)
+                    && let Some((f, orig)) = rest.split_once('\0')
+                {
+                    let mut fs = keep(ids2(self.local, &r.file, f), |id| {
+                        text(owner, id).is_empty()
+                    });
+                    if fs.is_empty() {
+                        fs = keep(ids(self.global, f), sym_imp);
+                    }
+                    if let [id] = fs.as_slice()
+                        && let Some(&t) = self.returns.get(id.as_str())
+                    {
+                        typed = t.to_string();
+                        typed_file = text(id_file, id);
                     }
                     c.recv = orig.to_string();
                 }
