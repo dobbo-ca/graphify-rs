@@ -202,6 +202,52 @@ gostd::json_fields!(decode JsonGraph, "export.jsonGraph", {
     built_at_commit => "built_at_commit" omitempty,
 });
 
+#[derive(Default)]
+struct StoredHyper {
+    hyperedges: Value,
+    graph: Value,
+}
+
+gostd::json_fields!(decode StoredHyper, "export.storedHyper", {
+    hyperedges => "hyperedges",
+    graph => "graph",
+});
+
+/// Upstream `build._load_existing_graph`: the hyperedges of the graph.json at `path`, at the top
+/// level or under `graph`. None for a file that is absent or does not parse.
+pub fn read_hyperedges(path: &Path) -> Vec<Value> {
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
+    // An empty set, the usual case, needs no parse. The top-level key is near the end.
+    let empty = |w: &[u8]| data.windows(w.len()).rev().any(|x| x == w);
+    if empty(br#""hyperedges":[]"#) || empty(br#""hyperedges": []"#) {
+        return Vec::new();
+    }
+    let Ok(stored) = unmarshal::<StoredHyper>(&data) else {
+        return Vec::new();
+    };
+    let nested = match &stored.graph {
+        Value::Object(g) => g.get("hyperedges"),
+        _ => None,
+    };
+    match (&stored.hyperedges, nested) {
+        (Value::Array(h), _) | (_, Some(Value::Array(h))) => h.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// A hyperedge's `source_file`, empty when it has none.
+pub fn hyperedge_source(h: &Value) -> &str {
+    match h {
+        Value::Object(m) => match m.get("source_file") {
+            Some(Value::String(s)) => s,
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
 /// Go `confidenceScore` (`export.go:29`): a map, so an unknown confidence is 0.
 fn confidence_score(confidence: &str) -> f64 {
     match confidence {
@@ -369,7 +415,7 @@ pub(super) fn write_json(
     let nc = node_community(communities);
     let names = label_communities_by_hub(g, communities);
     let mut out = JsonGraph {
-        hyperedges: Some(Vec::new()),
+        hyperedges: Some(g.hyperedges.clone()),
         built_at_commit: built_at_commit.to_string(),
         ..JsonGraph::default()
     };

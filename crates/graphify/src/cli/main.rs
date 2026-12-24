@@ -28,7 +28,7 @@ use super::lookup::Filter;
 use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
-use super::semantic::{SemanticOpts, enrich};
+use super::semantic::{Hyper, SemanticOpts, enrich, keep as semantic_keep};
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
@@ -792,8 +792,12 @@ pub(crate) fn write_outputs(
     } else {
         export::read_shrink_guard(Path::new(&graph_path))
     };
+    // Upstream carries the hyperedges of files this run does not re-read semantically.
+    let mut carried = export::read_hyperedges(Path::new(&graph_path));
+    let mut hyper = Hyper::default();
     if sem.enabled {
-        let ext = match enrich(
+        let ext;
+        (ext, hyper) = match enrich(
             root,
             &walk.raw,
             extract::join(nodes, edges),
@@ -801,17 +805,28 @@ pub(crate) fn write_outputs(
             stdout,
             stderr,
         ) {
-            Ok(ext) => ext,
+            Ok(out) => out,
             Err(e) => {
                 drop_cache(&mut saved);
                 return Err(e);
             }
         };
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
+    } else if sem.keep {
+        let ext;
+        (ext, hyper) = semantic_keep(root, &walk.raw, extract::join(nodes, edges));
+        (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
     let mut g = graph::build_parts(nodes, edges, workers);
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
+    carried.retain(|h| {
+        let source = export::hyperedge_source(h);
+        source.is_empty()
+            || (!hyper.sources.contains(source) && Path::new(root).join(source).is_file())
+    });
+    carried.append(&mut hyper.hyperedges);
+    g.set_hyperedges(carried);
     // --no-cluster writes the raw extraction: every node lands with no community.
     let communities = if no_cluster {
         BTreeMap::new()
@@ -1119,6 +1134,7 @@ impl BuildOpts {
         SemanticOpts {
             enabled: self.semantic,
             backend: self.backend.clone(),
+            keep: false,
         }
     }
 }
@@ -1499,7 +1515,10 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         results,
         new_cache,
         new_stat,
-        &SemanticOpts::default(),
+        &SemanticOpts {
+            keep: true,
+            ..SemanticOpts::default()
+        },
         force,
         no_cluster,
         opts.knobs,
@@ -1595,6 +1614,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
+    g.set_hyperedges(export::read_hyperedges(Path::new(&graph)));
     let mut communities = cluster::cluster_with(&g, knobs);
     let previous: BTreeMap<String, i64> = old
         .nodes

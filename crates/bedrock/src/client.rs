@@ -17,6 +17,7 @@ mod tests;
 pub(crate) const SYSTEM_PROMPT: &str = "You extract the key concepts an engineering or design note is about, for a knowledge graph that links related notes.
 Given one note, identify the 1-6 most central concepts (systems, tools, services, or topics \u{2014} e.g. \"AppConfig\", \"Flux\", \"forge\", \"build environment\", \"CI dependency management\").
 Prefer concept names that other notes about the same system would also use, so notes about the same topic converge on the same concept.
+Also record hyperedges: if 3 or more of the concepts clearly participate together in a shared concept, flow, or pattern that is not captured by pairwise edges alone, add a hyperedge to the `hyperedges` array, naming its members exactly as in `concepts`. Use sparingly \u{2014} only when the group relationship adds information beyond the pairwise edges. Maximum 3 hyperedges per note.
 Call the record_concepts tool exactly once. Do not invent concepts the note does not discuss.";
 
 const BASE_URL_ENV: &str = "ANTHROPIC_BEDROCK_MANTLE_BASE_URL";
@@ -262,7 +263,7 @@ impl Client {
     }
 }
 
-/// The exact request body graphify-go sends (testdata/request_body.json).
+/// The request body graphify-go sends, plus the `hyperedges` of D-465 (testdata/request_body.json).
 pub fn request_body(note_file: &str, note_content: &[u8]) -> String {
     let mut note = format!("Note path: {note_file}\n\n").into_bytes();
     note.extend_from_slice(note_content);
@@ -272,7 +273,7 @@ pub fn request_body(note_file: &str, note_content: &[u8]) -> String {
         r#","type":"text"}],"role":"user"}],"model":"anthropic.claude-opus-4-8","system":[{"text":"#,
     );
     write_string(&mut out, SYSTEM_PROMPT.as_bytes());
-    out.push_str(r##","type":"text"}],"tool_choice":{"name":"record_concepts","type":"tool"},"tools":[{"input_schema":{"properties":{"concepts":{"description":"The concepts the note discusses. 1-6 of the most central concepts.","items":{"additionalProperties":false,"properties":{"name":{"description":"Short canonical concept name (e.g. \"AppConfig\", \"Flux\", \"forge\", \"build environment\", \"CI dependency management\").","type":"string"},"relation":{"description":"How the note relates to the concept.","enum":["cites","conceptually_related_to","semantically_similar_to"],"type":"string"},"score":{"description":"Confidence the note is genuinely about this concept, 0.0-1.0.","type":"number"}},"required":["name","relation","score"],"type":"object"},"type":"array"}},"required":["concepts"],"type":"object"},"name":"record_concepts","description":"Record the key concepts this engineering/design note is about and how the note relates to each, for building a knowledge graph."}]}"##);
+    out.push_str(r##","type":"text"}],"tool_choice":{"name":"record_concepts","type":"tool"},"tools":[{"input_schema":{"properties":{"concepts":{"description":"The concepts the note discusses. 1-6 of the most central concepts.","items":{"additionalProperties":false,"properties":{"name":{"description":"Short canonical concept name (e.g. \"AppConfig\", \"Flux\", \"forge\", \"build environment\", \"CI dependency management\").","type":"string"},"relation":{"description":"How the note relates to the concept.","enum":["cites","conceptually_related_to","semantically_similar_to"],"type":"string"},"score":{"description":"Confidence the note is genuinely about this concept, 0.0-1.0.","type":"number"}},"required":["name","relation","score"],"type":"object"},"type":"array"},"hyperedges":{"description":"Groups of 3 or more concepts that take part together in one flow or pattern. At most 3.","items":{"additionalProperties":false,"properties":{"label":{"description":"Human readable label of the group.","type":"string"},"nodes":{"description":"Member concept names, exactly as in concepts.","items":{"type":"string"},"type":"array"},"relation":{"enum":["participate_in","implement","form"],"type":"string"},"score":{"description":"Confidence in the group, 0.0-1.0.","type":"number"}},"required":["label","nodes","relation","score"],"type":"object"},"type":"array"}},"required":["concepts"],"type":"object"},"name":"record_concepts","description":"Record the key concepts this engineering/design note is about and how the note relates to each, for building a knowledge graph."}]}"##);
     out
 }
 
