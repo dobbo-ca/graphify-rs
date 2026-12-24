@@ -1837,10 +1837,17 @@ fn py_is_type_form(r: Node<'_>, name: &str, src: &[u8]) -> bool {
         "binary_operator" => field_text(r, "operator", src) == "|",
         _ => false,
     };
-    // `N = Optional[b.N]` does mean N.
+    // `N = Optional[b.N]` does mean N, quoted or not; a bare `"N"` inside is recursion.
     let mut own = false;
+    let dotted = format!(".{name}");
     super::builder::walk(Some(r), |c| {
-        own |= c.kind() == "identifier" && node_text(c, src) == name;
+        own |= match c.kind() {
+            "identifier" => node_text(c, src) == name,
+            "string" => node_text(c, src)
+                .trim_end_matches(['"', '\''])
+                .ends_with(&dotted),
+            _ => false,
+        };
         true
     });
     form && !own
@@ -2399,7 +2406,18 @@ impl Py<'_> {
             .filter(|n| n.kind() == "attribute")
             .and_then(|n| n.child_by_field_name("object"))
         {
-            t.qual = node_text(o, src).replace(['(', ')'], "");
+            // `(ns).M` is `ns.M`; the parentheses of a call stay.
+            let mut call = false;
+            super::builder::walk(Some(o), |c| {
+                call |= c.kind() == "call";
+                true
+            });
+            let text = node_text(o, src);
+            t.qual = if call {
+                text.into_owned()
+            } else {
+                text.replace(['(', ')'], "")
+            };
         }
         let first = t.qual.split('.').next().filter(|f| !f.is_empty());
         t.scoped = self
