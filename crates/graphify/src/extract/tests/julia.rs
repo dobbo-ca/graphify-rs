@@ -373,3 +373,18 @@ fn test_julia_bare_call_does_not_bind_a_base_method_d402() {
         .collect();
     assert_eq!(calls, ["b.jl:f() a.jl:helper()"], "{edges:?}");
 }
+
+// D-402 (#466): `import Base: length` makes a later `length(..)` method extend `Base` too.
+#[test]
+fn test_julia_method_of_an_imported_base_name_d402() {
+    for import in ["import Base: length", "import Base.length"] {
+        let a = format!("{import}\nstruct Acc end\nlength(a::Acc) = length(a.map)\n");
+        let edges = crate::extract::tests::util::resolve_src(&[
+            ("a.jl", a.as_str()),
+            ("b.jl", "include(\"a.jl\")\nf(xs) = length(xs)\n"),
+        ])
+        .1;
+        let calls: Vec<_> = edges.iter().filter(|[_, r, _]| r == "calls").collect();
+        assert!(calls.is_empty(), "{import}: {calls:?}");
+    }
+}

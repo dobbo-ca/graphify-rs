@@ -434,11 +434,22 @@ impl<'t> Julia<'_, 't> {
             let name = if PATH.contains(&c.kind()) {
                 mod_name(self, c)
             } else if c.kind() == "selected_import" {
-                first_of(c, &PATH).and_then(|p| mod_name(self, p))
+                let from = first_of(c, &PATH).and_then(|p| mod_name(self, p));
+                if from.as_deref() == Some("Base") {
+                    let names = kids(c).into_iter().skip(1);
+                    for x in names.filter(|x| x.kind() == "identifier") {
+                        let x = self.text(x).to_string();
+                        self.b.res.jl_base.push(x);
+                    }
+                }
+                from
             } else {
                 None
             };
             if let Some(name) = name.filter(|m| !m.is_empty()) {
+                if let Some(x) = name.strip_prefix("Base.") {
+                    self.b.res.jl_base.push(x.to_string());
+                }
                 self.import_node(scope, &name, loc);
             }
         }

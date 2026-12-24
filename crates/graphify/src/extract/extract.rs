@@ -475,6 +475,8 @@ pub struct Result {
     pub no_recursion: Vec<String>,
     /// #489: a Razor file's `@inject` types, as `line name qualifier`.
     pub razor_injects: Vec<String>,
+    /// #466: the names a Julia file imports from `Base`; a method of one extends `Base`.
+    pub jl_base: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -522,6 +524,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     rs_mods => "RsMods" omitempty,
     no_recursion => "NoRecursion" omitempty,
     razor_injects => "RazorInjects" omitempty,
+    jl_base => "JlBase" omitempty,
 });
 
 impl Result {

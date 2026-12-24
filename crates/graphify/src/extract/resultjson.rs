@@ -201,6 +201,7 @@ impl Result {
             (r#","RsMods":"#, &self.rs_mods),
             (r#","NoRecursion":"#, &self.no_recursion),
             (r#","RazorInjects":"#, &self.razor_injects),
+            (r#","JlBase":"#, &self.jl_base),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

@@ -1427,9 +1427,13 @@ fn resolve_all(
     let jl_base: HashSet<&str> = results
         .iter()
         .filter(|r| r.file.ends_with(".jl"))
-        .flat_map(|r| &r.nodes)
-        .filter(|n| n.label.starts_with("Base."))
-        .map(|n| n.id.as_str())
+        .flat_map(|r| r.nodes.iter().map(move |n| (r, n)))
+        // `Base.length(..)`, or `length(..)` after `import Base: length`.
+        .filter(|(r, n)| {
+            let name = n.label.strip_suffix("()");
+            n.label.starts_with("Base.") || name.is_some_and(|l| r.jl_base.iter().any(|x| x == l))
+        })
+        .map(|(_, n)| n.id.as_str())
         .collect();
 
     // A Python file imports each top-level definition its from-imports name.
