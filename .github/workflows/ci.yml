@@ -234,7 +234,7 @@ jobs:
           push: false
           outputs: type=local,dest=upstream-out
           cache-from: type=gha,scope=graphify-rs-upstream
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=graphify-rs-upstream' || '' }}
+          cache-to: type=gha,mode=min,scope=graphify-rs-upstream
       - run: cat upstream-out/summary.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: upstream-summary, path: "upstream-out/*.txt\nupstream-out/status", if-no-files-found: error }
