@@ -4,11 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gostd::regexp::{Regexp, quote_meta};
 use gostd::strings::bytes_trim_space;
@@ -235,31 +235,71 @@ impl Ignorer {
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const LS_FILES_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The output of `git -C dir args`, or `None` if it fails or runs longer than `limit` (a config
-/// `include.path` can name a FIFO). The repository is the one `dir` is in, whatever `GIT_DIR`
-/// says.
-///
-/// The repository's own config is untrusted. The ways it could start a program from these calls
-/// are shut: the `core.fsmonitor` command, hooks, and the lazy fetch of a missing object, which
-/// runs `ext::`, `uploadpack`, `sshCommand`, a credential helper or an alias. Only
-/// `GIT_NO_LAZY_FETCH` shuts that last one, so `ls-files` needs a git that reads it
-/// (`git_stops_lazy_fetch`); an empty `GIT_ALLOW_PROTOCOL` still lets the empty helper name
-/// (`::x`) through. A pager needs a terminal, and filters, textconv and editors are for commands
-/// that are not run here.
-pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+/// `git -C dir`, for a repository whose own config is untrusted: no `core.fsmonitor` command, no
+/// pager, no lazy fetch of a missing object (which runs `ext::`, `uploadpack`, `sshCommand`, a
+/// credential helper or an alias). Only `GIT_NO_LAZY_FETCH` shuts that last one, so a command
+/// that reads objects also asks [`git_may_fetch`]; an empty `GIT_ALLOW_PROTOCOL` still lets the
+/// empty helper name (`::x`) through. Run it with [`output_within`].
+pub(crate) fn hardened_git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
         .args(["--no-pager", "-c", "core.fsmonitor=false"])
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .envs(env.git_env.iter().map(|(k, v)| (k, v)))
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
+/// `cmd.output()` with a null stdin, stopped after `limit` (a config `include.path` can name a
+/// FIFO).
+pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read beside the wait, so a full pipe cannot stall git.
+    let (tx, rx) = mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for (i, pipe) in pipes.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let read = pipe.map(|mut p| p.read_to_end(&mut out));
+            let _ = tx.send((i, matches!(read, Some(Ok(_))).then_some(out)));
+        });
+    }
+    let end = Instant::now() + limit;
+    let mut got = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok((i, Some(out))) => got[i] = out,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(ErrorKind::TimedOut, "git did not end"));
+            }
+        }
+    }
+    let [stdout, stderr] = got;
+    Ok(Output {
+        status: child.wait()?,
+        stdout,
+        stderr,
+    })
+}
+
+/// The output of `git -C dir args`, or `None` if it fails or runs longer than `limit`. The
+/// repository is the one `dir` is in, whatever `GIT_DIR` says. Hooks are off too.
+pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    let mut cmd = hardened_git(dir);
+    cmd.args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .envs(env.git_env.iter().map(|(k, v)| (k, v)));
     for k in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -268,21 +308,24 @@ pub(super) fn git(env: &Env, dir: &Path, args: &[&str], limit: Duration) -> Opti
     ] {
         cmd.env_remove(k);
     }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    // Read beside the wait, so a full pipe cannot stall git.
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let read = stdout.read_to_end(&mut out).is_ok();
-        let _ = tx.send(read.then_some(out));
-    });
-    let Ok(Some(out)) = rx.recv_timeout(limit) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    child.wait().ok()?.success().then_some(out)
+    let out = output_within(&mut cmd, limit).ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Whether a command that reads objects of the repository at `dir` could start a fetch, and with
+/// it a program its config names: a partial clone, under a git that ignores `GIT_NO_LAZY_FETCH`.
+pub(crate) fn git_may_fetch(dir: &Path) -> bool {
+    !git_stops_lazy_fetch(&Env::process()) && has_promisor(dir)
+}
+
+/// Whether the config of the repository at `dir` names a promisor remote; `true` if git does not
+/// answer.
+pub(super) fn has_promisor(dir: &Path) -> bool {
+    let mut cmd = hardened_git(dir);
+    cmd.args(["config", "--get-regexp"])
+        .arg(r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$");
+    // `config --get-regexp` exits 1 for no match.
+    output_within(&mut cmd, CONFIG_TIMEOUT).map_or(true, |o| o.status.code() != Some(1))
 }
 
 /// Whether the `git` on `PATH` honors `GIT_NO_LAZY_FETCH` (2.45), asked once per process.

@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Output};
 use std::time::Duration;
 
 use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join, rel};
@@ -17,7 +17,7 @@ use gostd::strings::{fields, trim_space};
 use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
-use crate::detect::{self, go_lossy};
+use crate::detect::{self, go_lossy, hardened_git, output_within};
 use crate::fsutil::write_file_atomic;
 
 /// Go `hookMarker`: the first line of graphify's block in a hook script.
@@ -123,16 +123,12 @@ fn s(p: &Path) -> String {
 
 /// `git -C root`.
 fn git(root: &str) -> Command {
-    let mut c = Command::new("git");
-    c.arg("-C").arg(root);
-    c
+    hardened_git(Path::new(root))
 }
 
-/// Go `cmd.Run()` with no stdio set: all three are the null device.
-fn quiet(c: &mut Command) -> &mut Command {
-    c.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+/// Runs a [`git`] command; D-440: it is stopped if the repository's config makes it hang.
+fn run(c: &mut Command) -> io::Result<Output> {
+    output_within(c, Duration::from_secs(10))
 }
 
 /// Go `*exec.ExitError` text.
@@ -405,7 +401,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
 
 /// Go `gitPath`: `git rev-parse <arg>` in `root`, as an absolute path.
 fn git_path(root: &str, arg: &[&str]) -> Result<String, Error> {
-    let out = match git(root).arg("rev-parse").args(arg).output() {
+    let out = match run(git(root).arg("rev-parse").args(arg)) {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Err(Error::Msg(format!("{root} is not a git repository"))),
     };
@@ -514,7 +510,7 @@ nohup /bin/sh -c '{RUNNER}' graphify-hook {exe} "$PWD" >>"$_gfy_log" 2>&1 </dev/
 
 /// `root` relative to the top of its work tree, so `hook install pkg` updates `pkg` (#384).
 fn work_tree_prefix(root: &str) -> Result<String, Error> {
-    let out = match git(root).args(["rev-parse", "--show-prefix"]).output() {
+    let out = match run(git(root).args(["rev-parse", "--show-prefix"])) {
         Ok(o) if o.status.success() => o.stdout,
         // Inside `.git` there is no work tree, so no subdirectory of one.
         _ => return Ok(String::new()),
@@ -656,7 +652,7 @@ fn ensure_merge_attr(root: &str) -> Result<(), Error> {
 
 /// Go `gitConfig`: sets a local git config key in `root`'s repository.
 fn git_config(root: &str, key: &str, value: &str) -> Result<(), Error> {
-    let (err, out) = match git(root).args(["config", key, value]).output() {
+    let (err, out) = match run(git(root).args(["config", key, value])) {
         Ok(o) if o.status.success() => return Ok(()),
         Ok(o) => (exit_text(o.status), [o.stdout, o.stderr].concat()),
         Err(e) => (e.to_string(), Vec::new()),
@@ -704,7 +700,7 @@ fn hook_uninstall(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), E
 /// Go `unregisterMergeDriver`: missing keys or lines are not an error.
 fn unregister_merge_driver(root: &str, stderr: Out<'_>) -> Result<(), Error> {
     for key in ["merge.graphify.name", "merge.graphify.driver"] {
-        let _ = quiet(git(root).args(["config", "--unset", key])).status();
+        let _ = run(git(root).args(["config", "--unset", key]));
     }
     let path = join(&[root, ".gitattributes"]);
     let path = Path::new(&path);
@@ -775,9 +771,8 @@ fn hook_status(root: &Path, stdout: Out<'_>) -> Result<(), Error> {
 /// Go `mergeDriverStatus`: `registered`, `partial` or `not registered`.
 fn merge_driver_status(root: &Path) -> String {
     let root = s(root);
-    let driver = quiet(git(&root).args(["config", "--get", "merge.graphify.driver"]))
-        .status()
-        .is_ok_and(|st| st.success());
+    let driver = run(git(&root).args(["config", "--get", "merge.graphify.driver"]))
+        .is_ok_and(|o| o.status.success());
     let attr = fs::read(join(&[&root, ".gitattributes"]))
         .is_ok_and(|d| d.split(|&b| b == b'\n').any(is_attr_line));
     match (driver, attr) {

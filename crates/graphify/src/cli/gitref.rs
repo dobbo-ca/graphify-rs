@@ -1,14 +1,15 @@
 //! `--ref <rev>` (graphify-rs-a9n.5): the graph of another git revision, without a checkout.
 //!
-//! The revision's graph is built once, in a temporary worktree that is removed afterwards, and
+//! The revision's graph is built once, in a temporary checkout that is removed afterwards, and
 //! cached in `graphify-out/refs/<sha>/top/graph.json` (or `.../dir/<hash of path>/`). A commit never changes, so the
 //! sha and the scan root's path in the repository (`top`, or `dir/<hash of path>`) are the whole cache key; the file `version` there holds the graphify version that built it, and a
 //! different version rebuilds. Source text and the call cross-check read the revision through
 //! `git show` and `git grep`, so the working tree is never read.
 //!
-//! The temporary worktree runs no hook (`core.hooksPath` is off, so a `post-checkout` hook
-//! cannot rebuild or overwrite the current graph) and fetches no LFS object (the smudge
-//! filter is off). A worktree left by an interrupted run is removed by the next run.
+//! The repository's config is untrusted (D-440), so it takes no part in the checkout: the
+//! temporary directory is a new repository that borrows the objects (`objects/info/alternates`).
+//! No hook runs and no LFS object is fetched. A directory left by an interrupted run is removed
+//! by the next run.
 //!
 //! No graphify-go or upstream twin: `parity/DIVERGENCES.md` D-085.
 
@@ -18,8 +19,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use super::githead::GIT_ENV;
+use super::hook_guard::escapes;
 use super::{Error, Out};
+use crate::detect::{git_may_fetch, hardened_git, output_within};
+use crate::fsutil::write_file_atomic;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where a revision's graph and sources are.
 pub(super) struct Rev {
@@ -33,53 +42,36 @@ pub(super) struct Rev {
 }
 
 fn git(repo: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        // a hook of the repository must not see (and write to) this graph
-        .env_remove("GRAPHIFY_OUT")
-        .output()
-        .map_err(|e| format!("run git: {e}"))?;
+    let mut cmd = hardened_git(Path::new(repo));
+    let out = output_within(cmd.args(args), GIT_TIMEOUT).map_err(|e| format!("run git: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Removes the temporary worktree, however the build ends.
-struct Tree<'a> {
-    repo: &'a str,
-    dir: PathBuf,
-}
+/// Removes the temporary checkout, however the build ends.
+struct Tree(PathBuf);
 
-impl Drop for Tree<'_> {
+impl Drop for Tree {
     fn drop(&mut self) {
-        let dir = self.dir.to_string_lossy().to_string();
-        let _ = git(self.repo, &["worktree", "remove", "--force", &dir]);
-        let _ = fs::remove_dir_all(&self.dir);
-        let _ = git(self.repo, &["worktree", "prune"]);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-/// Removes the worktrees of `graphify-ref-<sha>-<pid>` that a run left behind (Ctrl-C skips
-/// the `Drop`): those whose process is gone. A live run's worktree stays.
+/// Removes the `graphify-ref-<sha>-<pid>` directories that a run left behind (Ctrl-C skips the
+/// `Drop`): those whose process is gone. A live run's stays. `worktree prune` then forgets the
+/// ones that an older graphify registered in `repo`.
 fn remove_stale(repo: &str) {
-    let Ok(list) = git(repo, &["worktree", "list", "--porcelain"]) else {
-        return;
-    };
-    let tmp = fs::canonicalize(std::env::temp_dir()).ok();
-    for dir in list.lines().filter_map(|l| l.strip_prefix("worktree ")) {
-        // only what this tool made: `<temp dir>/graphify-ref-<12 hex>-<pid>`
-        let path = Path::new(dir);
-        let in_tmp = path
-            .parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .is_some_and(|p| Some(p) == tmp);
-        let Some(pid) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|_| in_tmp)
+    for entry in fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        // only what this tool made: `graphify-ref-<12 hex>-<pid>`
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
             .and_then(|n| n.strip_prefix("graphify-ref-"))
             .and_then(|n| n.split_once('-'))
             .filter(|(sha, pid)| {
@@ -95,10 +87,71 @@ fn remove_stale(repo: &str) {
         if pid == std::process::id().to_string() || pid_alive(pid) {
             continue;
         }
-        let _ = git(repo, &["worktree", "remove", "--force", dir]);
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(entry.path());
     }
     let _ = git(repo, &["worktree", "prune"]);
+}
+
+/// Checks `sha` out in `dir`, a new repository of our own that borrows the objects of `repo`.
+/// Git reads no config of `repo` for it, so nothing that config names can run (D-440): no filter,
+/// hook, `core.fsmonitor` or remote. A missing object of a partial clone is an error.
+fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
+    let fail = |e: String| Error::Msg(format!("--ref: checkout of {sha}: {e}"));
+    let objects = git(repo, &["rev-parse", "--git-path", "objects"]).map_err(fail)?;
+    let objects = fs::canonicalize(Path::new(repo).join(objects)).map_err(super::msg)?;
+    let run = |args: &[&str]| {
+        let mut cmd = hardened_git(dir);
+        // the user's own `GIT_DIR` and its kin must not point these elsewhere
+        for k in GIT_ENV {
+            cmd.env_remove(k);
+        }
+        // no hook of the user's, no LFS download: the files are text for the scan
+        let out = cmd
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+            ])
+            .args(args)
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(super::msg)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(fail(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    };
+    // `--template=`: no sample hooks and no template config
+    let format = if sha.len() == 64 { "sha256" } else { "sha1" };
+    run(&[
+        "init",
+        "-q",
+        "--template=",
+        &format!("--object-format={format}"),
+    ])?;
+    let info = dir.join(".git/objects/info");
+    fs::create_dir_all(&info).map_err(super::msg)?;
+    let mut line = objects.into_os_string().into_encoded_bytes();
+    line.push(b'\n');
+    fs::write(info.join("alternates"), line).map_err(super::msg)?;
+    run(&["checkout", "-q", "--detach", sha])
+}
+
+/// A new directory only this user can write; an existing one (another user's, in a shared temp
+/// directory, could hold a repository with its own config) is an error.
+fn create_private(dir: &Path) -> std::io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
 }
 
 #[cfg(unix)]
@@ -135,6 +188,12 @@ pub(super) fn open(
                 .map(|r| (d, r))
         })
         .ok_or_else(|| Error::Msg("--ref needs a git repository".to_string()))?;
+    if git_may_fetch(Path::new(&repo)) {
+        return Err(Error::Msg(
+            "--ref: a partial clone needs git 2.45 or newer, else git can run programs its config names"
+                .to_string(),
+        ));
+    }
     // `:/text` names a commit by its message and takes no `^{commit}`
     let spec = if rev.starts_with(":/") {
         rev.to_string()
@@ -164,6 +223,17 @@ pub(super) fn open(
         base.join("dir")
             .join(crate::cache::hash_bytes(scan.as_bytes()))
     };
+    // The out directory can be repository content: a committed link there is never followed out.
+    if let Some(link) = cache
+        .ancestors()
+        .take_while(|a| a.starts_with(out_dir) && !a.as_os_str().is_empty())
+        .find(|a| escapes(a))
+    {
+        return Err(Error::Msg(format!(
+            "--ref: {} is a link that leaves its directory; not written",
+            link.display()
+        )));
+    }
     let graph = cache.join("graph.json");
     let stamp = cache.join("version");
     let rev_out = |graph: &Path| Rev {
@@ -177,7 +247,7 @@ pub(super) fn open(
     }
     w!(
         stderr,
-        "building graph for {rev} ({}) in a temporary worktree; cached in {}\n",
+        "building graph for {rev} ({}) in a temporary checkout; cached in {}\n",
         &sha[..sha.len().min(7)],
         cache.display()
     )?;
@@ -186,42 +256,10 @@ pub(super) fn open(
         &sha[..sha.len().min(12)],
         std::process::id()
     ));
-    let dir_s = dir.to_string_lossy().to_string();
     remove_stale(&repo);
-    let tree = Tree {
-        repo: &repo,
-        dir: dir.clone(),
-    };
-    // no hook, no LFS download: the files are text for the scan, so a pointer file is enough
-    let added = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "filter.lfs.smudge=",
-            "-c",
-            "filter.lfs.process=",
-            "-c",
-            "filter.lfs.required=false",
-            "worktree",
-            "add",
-            "--detach",
-            "--force",
-            &dir_s,
-            &sha,
-        ])
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env_remove("GRAPHIFY_OUT")
-        .output()
-        .map_err(super::msg)?;
-    if !added.status.success() {
-        return Err(Error::Msg(format!(
-            "--ref: git worktree add: {}",
-            String::from_utf8_lossy(&added.stderr).trim()
-        )));
-    }
+    create_private(&dir).map_err(super::msg)?;
+    let tree = Tree(dir.clone());
+    checkout(&repo, &dir, &sha)?;
     let root = dir.join(prefix.trim_end_matches('/'));
     if !root.is_dir() {
         return Err(Error::Msg(format!(
@@ -230,7 +268,18 @@ pub(super) fn open(
             &sha[..sha.len().min(7)]
         )));
     }
-    let out = self_command()?
+    // A committed graphify-out, or a link in its place, must not take the build's writes.
+    let built = root.join("graphify-out");
+    if fs::symlink_metadata(&built).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir_all(&built).map_err(super::msg)?;
+    } else {
+        let _ = fs::remove_file(&built);
+    }
+    let mut build = self_command()?;
+    for k in GIT_ENV {
+        build.env_remove(k);
+    }
+    let out = build
         .arg("build")
         .arg(".")
         .current_dir(&root)
@@ -246,10 +295,10 @@ pub(super) fn open(
         )));
     }
     fs::create_dir_all(&cache).map_err(super::msg)?;
-    let part = cache.join(format!("graph.json.{}", std::process::id()));
-    fs::copy(root.join("graphify-out/graph.json"), &part).map_err(super::msg)?;
-    fs::rename(&part, &graph).map_err(super::msg)?;
-    fs::write(&stamp, super::main::VERSION).map_err(super::msg)?;
+    // Both writes rename over the target, so a committed link there is replaced, not followed.
+    let data = fs::read(built.join("graph.json")).map_err(super::msg)?;
+    write_file_atomic(&graph, &data, 0o644).map_err(super::msg)?;
+    write_file_atomic(&stamp, super::main::VERSION.as_bytes(), 0o644).map_err(super::msg)?;
     drop(tree);
     Ok(rev_out(&graph))
 }
@@ -274,21 +323,17 @@ fn self_command() -> Result<Command, Error> {
 
 /// The text of `file` (a path under the scan root) at the revision; `None` if it has none.
 pub(super) fn show(r: &Rev, file: &str) -> Option<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&r.repo)
-        .arg("show")
-        .arg(format!("{}:{}{file}", r.sha, r.prefix))
-        .output()
-        .ok()?;
+    let mut cmd = hardened_git(Path::new(&r.repo));
+    cmd.arg("show").arg(format!("{}:{}{file}", r.sha, r.prefix));
+    let out = output_within(&mut cmd, READ_TIMEOUT).ok()?;
     out.status.success().then_some(out.stdout)
 }
 
 /// `git grep` for the ERE `pattern` in the revision, over the files `globs` match (all when
 /// empty): `(file under the scan root, line, text)`. `None` when git cannot run.
 pub(super) fn grep(r: &Rev, pattern: &str, globs: &[&str]) -> Option<Vec<(String, u32, String)>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&r.repo).args([
+    let mut cmd = hardened_git(Path::new(&r.repo));
+    cmd.args([
         "grep", "-I", "-n", "--null", "-E", "-e", pattern, &r.sha, "--",
     ]);
     if r.prefix.is_empty() {
@@ -304,7 +349,7 @@ pub(super) fn grep(r: &Rev, pattern: &str, globs: &[&str]) -> Option<Vec<(String
             cmd.arg(&r.prefix);
         }
     }
-    let out = cmd.output().ok()?;
+    let out = output_within(&mut cmd, READ_TIMEOUT).ok()?;
     // git grep exits 1 for no match; anything else is a failure.
     if !matches!(out.status.code(), Some(0 | 1)) {
         return None;

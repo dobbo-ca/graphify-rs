@@ -6,12 +6,12 @@
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join};
 use gostd::strings::trim_space;
 
-use crate::detect::go_lossy;
+use crate::detect::{go_lossy, hardened_git, output_within};
 
 /// Go `gitEnv`: the variables that move git's repo discovery or ref storage.
 pub(crate) const GIT_ENV: [&str; 12] = [
@@ -40,12 +40,8 @@ pub(crate) fn git_head(root: &Path) -> String {
     if ok {
         return sha;
     }
-    match Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-    {
+    let mut cmd = hardened_git(root);
+    match output_within(cmd.args(["rev-parse", "HEAD"]), Duration::from_secs(10)) {
         Ok(out) if out.status.success() => trim_space(&go_lossy(&out.stdout)).to_string(),
         _ => String::new(),
     }

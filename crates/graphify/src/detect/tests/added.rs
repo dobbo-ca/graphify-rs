@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use super::{WORKERS, collect, collect_env, collected, put};
 use crate::detect::detect::{Env, collect_files_report_in};
-use crate::detect::gitignore::{git, git_stops_lazy_fetch, is_git_2_45};
+use crate::detect::gitignore::{git, git_stops_lazy_fetch, has_promisor, is_git_2_45};
 use crate::detect::{collect_files, go_lossy};
 use crate::testutil::TempDir;
 
@@ -354,4 +354,14 @@ fn git_version_gate() {
     ] {
         assert_eq!(is_git_2_45(out.as_bytes()), want, "{out:?}");
     }
+}
+
+/// D-440: the config keys that make a repository a partial clone.
+#[test]
+fn promisor_config_is_found() {
+    let t = TempDir::new();
+    run_git(t.path(), &["init", "-q"]);
+    assert!(!has_promisor(t.path()));
+    run_git(t.path(), &["config", "remote.o.promisor", "true"]);
+    assert!(has_promisor(t.path()));
 }

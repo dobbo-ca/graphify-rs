@@ -409,6 +409,93 @@ fn a_directory_named_at_does_not_share_the_top_cache() {
     }
 }
 
+// ---------------------------------------------------------------- D-440: a hostile repository
+
+/// #640: no program the repository's config names runs for `--ref`, and a committed
+/// `graphify-out` link in the revision takes none of the build's writes (#633).
+#[cfg(unix)]
+#[test]
+fn ref_runs_nothing_the_repository_config_names() {
+    let d = TempDir::new();
+    let marker = TempDir::new();
+    let mark = marker.join("ran");
+    let outside = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write(".gitattributes", "*.go filter=evil\n");
+    d.write("a.go", V1);
+    std::os::unix::fs::symlink(outside.path(), d.join("graphify-out")).unwrap();
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    std::fs::remove_file(d.join("graphify-out")).unwrap();
+    let run = format!("touch {}; cat", mark.display());
+    for (k, v) in [
+        ("filter.evil.smudge", run.as_str()),
+        ("core.fsmonitor", &run),
+        ("hook.evil.command", &run),
+        ("hook.evil.event", "post-checkout"),
+        ("hook.evil.event", "reference-transaction"),
+    ] {
+        git(d.path(), &["config", "--add", k, v]);
+    }
+    // a global commit hook of the machine may have written there already
+    let count = || std::fs::read_dir(outside.path()).unwrap().count();
+    let before = count();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{} {}", r.stdout, r.stderr);
+    assert!(!mark.exists(), "a program of the repository ran");
+    assert_eq!(count(), before);
+}
+
+/// #633: a `graphify-out` or `graphify-out/refs` link that leaves its directory is not written.
+#[cfg(unix)]
+#[test]
+fn ref_does_not_write_through_a_link() {
+    for link in ["graphify-out", "graphify-out/refs"] {
+        let d = repo();
+        let outside = TempDir::new();
+        std::fs::create_dir_all(d.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.join(link)).unwrap();
+        let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+        assert_eq!(r.code, Some(1), "{link}: {}", r.stderr);
+        assert!(r.stderr.contains("leaves its directory"), "{}", r.stderr);
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "{link}"
+        );
+    }
+}
+
+/// The `git diff` of a bare `affected` starts no clean filter or config hook.
+#[cfg(unix)]
+#[test]
+fn affected_runs_nothing_the_repository_config_names() {
+    let d = repo();
+    let marker = TempDir::new();
+    let mark = marker.join("ran");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    d.write(".gitattributes", "*.go filter=a.b\n");
+    let run = format!("touch {}; cat", mark.display());
+    for (k, v) in [
+        ("filter.a.b.clean", run.as_str()),
+        ("core.fsmonitor", &run),
+        ("hook.evil.command", &run),
+        ("hook.evil.event", "post-index-change"),
+    ] {
+        git(d.path(), &["config", k, v]);
+    }
+    let r = go(&d, &["affected"]);
+    assert!(
+        r.stdout.contains("changed files (from git): a.go"),
+        "{} {}",
+        r.stdout,
+        r.stderr
+    );
+    assert!(!mark.exists(), "a program of the repository ran");
+}
+
 #[test]
 fn a_subdirectory_named_like_a_cache_file_does_not_collide_with_its_parent() {
     let d = TempDir::new();

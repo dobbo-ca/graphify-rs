@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
@@ -17,7 +17,7 @@ use gostd::strings::{to_lower, trim_space};
 
 use super::githead::git_head;
 use super::{Error, Out, msg, path_error};
-use crate::detect::go_lossy;
+use crate::detect::{git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::security::sanitize_label;
 use crate::{analyze, model, query};
 
@@ -759,25 +759,31 @@ fn commit_line(g: &query::Graph) -> String {
     if head.is_empty() {
         return format!("Built at commit: {built}\n");
     }
-    // Go `exec.Command(...).Run() == nil`; Go gives the child null stdio.
+    // Go `exec.Command(...).Run() == nil`.
     let git = |a: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&d)
-            .args(a)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|st| st.success())
+        let mut cmd = hardened_git(Path::new(&d));
+        output_within(cmd.args(a), Duration::from_secs(10)).is_ok_and(|o| o.status.success())
     };
     // Only a graphify-out dir is safe to exclude: any other dir may hold source.
     let head = head.as_str();
-    let mut diff = vec!["diff", "--quiet", built, head, "--", ":/"];
+    let mut diff = vec![
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-textconv",
+        built,
+        head,
+        "--",
+        ":/",
+    ];
     if base(&d) == "graphify-out" {
         diff.push(":(exclude).");
     }
-    if built == head || (git(&["merge-base", "--is-ancestor", built, head]) && git(&diff)) {
+    if built == head
+        || (!git_may_fetch(Path::new(&d))
+            && git(&["merge-base", "--is-ancestor", built, head])
+            && git(&diff))
+    {
         return format!("Built at commit: {built} (matches HEAD)\n");
     }
     format!(
