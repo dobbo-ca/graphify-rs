@@ -6,7 +6,7 @@ Its own HTTP/1.1 client over `std::net::TcpStream` and rustls, with no C and no 
 ## Public API
 
 `Config`, `Env`, `Client` (`Client::new`, `Client::record_concepts`), `Error`, `ApiError`, and the constants
-`MODEL`, `MAX_TOKENS`, `MAX_NOTE_BYTES`, `TOOL_NAME`.
+`MODEL`, `MAX_NOTE_BYTES`, `TOOL_NAME`.
 
 ## Third-party crates
 

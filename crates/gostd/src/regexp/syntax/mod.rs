@@ -33,8 +33,6 @@ impl Flags {
     pub const UNICODE_GROUPS: Flags = Flags(1 << 7);
     /// Go `WasDollar` (parse.go:67): OpEndText was `$`, not `\z`.
     pub const WAS_DOLLAR: Flags = Flags(1 << 8);
-    /// Go `Simple` (parse.go:68): no counted repetition.
-    pub const SIMPLE: Flags = Flags(1 << 9);
     /// Go `MatchNL` (parse.go:70): `ClassNL | DotNL`.
     pub const MATCH_NL: Flags = Flags(Self::CLASS_NL.0 | Self::DOT_NL.0);
     /// Go `Perl` (parse.go:72): `ClassNL | OneLine | PerlX | UnicodeGroups`.

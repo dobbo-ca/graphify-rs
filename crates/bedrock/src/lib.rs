@@ -27,8 +27,6 @@ pub use env::Env;
 
 /// Claude Opus 4.8 on Bedrock mantle (graphify-go bedrock.go:17).
 pub const MODEL: &str = "anthropic.claude-opus-4-8";
-/// graphify-go bedrock.go:106.
-pub const MAX_TOKENS: u32 = 1024;
 /// graphify-go semantic.go:44 (`MaxNoteBytes`).
 pub const MAX_NOTE_BYTES: usize = 200 * 1024;
 /// The one tool the model must call (graphify-go bedrock.go:28).

@@ -204,22 +204,6 @@ impl Inst {
         }
         None
     }
-
-    /// Go `Inst.MatchEmptyWidth` (prog.go:266): reports whether the instruction matches an empty
-    /// string between the runes `before` and `after` (`None` is Go's -1). Only call when
-    /// `self.op == InstOp::EmptyWidth`.
-    pub fn match_empty_width(&self, before: Option<char>, after: Option<char>) -> bool {
-        let word = |r: Option<char>| r.is_some_and(is_word_char);
-        match EmptyOp(self.arg as u8) {
-            EmptyOp::BEGIN_LINE => before == Some('\n') || before.is_none(),
-            EmptyOp::END_LINE => after == Some('\n') || after.is_none(),
-            EmptyOp::BEGIN_TEXT => before.is_none(),
-            EmptyOp::END_TEXT => after.is_none(),
-            EmptyOp::WORD_BOUNDARY => word(before) != word(after),
-            EmptyOp::NO_WORD_BOUNDARY => word(before) == word(after),
-            _ => panic!("unknown empty width arg"),
-        }
-    }
 }
 
 impl fmt::Display for Inst {
