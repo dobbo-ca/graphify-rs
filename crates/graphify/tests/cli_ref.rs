@@ -229,23 +229,17 @@ fn ref_runs_no_smudge_filter() {
 
 #[cfg(unix)]
 #[test]
-fn ref_removes_a_worktree_an_interrupted_run_left() {
+fn ref_removes_a_checkout_an_interrupted_run_left() {
     let d = repo();
     // a dead pid that differs per test run, so a leftover of a failed run cannot collide
     let stale = std::env::temp_dir().join(format!(
         "graphify-ref-deadbeef0000-{}",
         4_000_000_000u32 - std::process::id()
     ));
-    git(
-        d.path(),
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            stale.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
+    // Made in one rename: the `--ref` of a parallel test removes any dead run's directory.
+    let made = TempDir::new();
+    made.write("checkout/a.go", V1);
+    std::fs::rename(made.join("checkout"), &stale).unwrap();
     let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(!stale.exists());
@@ -543,6 +537,38 @@ fn ref_leaves_the_target_of_a_linked_worktrees_directory() {
     let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(common::read(&outside.join("docs/f")), "mine");
+}
+
+/// An `error:` line of a checkout that writes every file is no failure.
+#[test]
+fn ref_takes_a_revision_whose_checkout_only_complains() {
+    let d = repo();
+    d.write(".gitattributes", "*.go working-tree-encoding=NOPE\n");
+    git(d.path(), &["add", ".gitattributes"]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "attr"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+/// A case-insensitive disk cannot hold both `A` and `a/`, and the checkout still exits 0.
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_of_a_checkout_that_drops_a_file_is_an_error() {
+    let d = repo();
+    let blob = sha(d.path(), "HEAD:a.go");
+    for name in ["A", "a/b.go"] {
+        let entry = format!("100644,{blob},{name}");
+        git(d.path(), &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    git(d.path(), &["rm", "-q", "--cached", "a.go"]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "collide"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("was not written"), "{}", r.stderr);
 }
 
 #[test]

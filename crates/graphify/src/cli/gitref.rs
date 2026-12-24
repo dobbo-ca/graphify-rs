@@ -124,8 +124,7 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
             .output()
             .map_err(super::msg)?;
         let err = String::from_utf8_lossy(&out.stderr);
-        // `checkout` exits 0 after some `error:` lines
-        if out.status.success() && !err.lines().any(|l| l.starts_with("error:")) {
+        if out.status.success() {
             return Ok(out.stdout);
         }
         Err(fail(err.trim().to_string()))
@@ -153,7 +152,17 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
             "the repository lacks {missing} of its objects (a partial clone?); fetch them first"
         )));
     }
-    run(&["checkout", "-q", "--detach", sha]).map(drop)
+    run(&["checkout", "-q", "--detach", sha])?;
+    // `checkout` can exit 0 and leave a file out (`A` beside `a/` on a case-insensitive disk).
+    // Its `error:` lines are no test: some leave the file complete (`working-tree-encoding`).
+    let gone = run(&["ls-files", "-z", "--deleted"])?;
+    if let Some(first) = gone.split(|&c| c == 0).find(|n| !n.is_empty()) {
+        return Err(fail(format!(
+            "{} was not written",
+            String::from_utf8_lossy(first)
+        )));
+    }
+    Ok(())
 }
 
 /// A new directory only this user can write; an existing one (another user's, in a shared temp
