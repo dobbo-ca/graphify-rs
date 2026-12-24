@@ -181,6 +181,9 @@ fn tool_handler(name: &str) -> Option<Handler> {
         "shortest_path" => McpServer::tool_shortest_path,
         "affected" => McpServer::tool_affected,
         "import_cycles" => McpServer::tool_import_cycles,
+        "list_prs" => McpServer::tool_list_prs,
+        "get_pr_impact" => McpServer::tool_get_pr_impact,
+        "triage_prs" => McpServer::tool_triage_prs,
         _ => return None,
     };
     Some(h)
@@ -603,6 +606,55 @@ impl McpServer {
         }
     }
 
+    /// Where `gh` and `git` run for the PR tools: the project of the graph in scope, as the server
+    /// may start elsewhere; `None` with `repo`.
+    fn gh_cwd(&self, args: &Args) -> Option<PathBuf> {
+        if !arg_string(args, "repo").is_empty() {
+            return None;
+        }
+        let graph = std::path::absolute(&self.ctx.g.path).ok()?;
+        let d = graph.parent()?;
+        let root = if d.ends_with("graphify-out") {
+            d.parent()?
+        } else {
+            d
+        };
+        Some(root.to_path_buf())
+    }
+
+    /// Upstream `_tool_list_prs`.
+    fn tool_list_prs(&self, args: &Args) -> String {
+        super::prs::list_text(
+            opt_arg(args, "repo"),
+            opt_arg(args, "base"),
+            self.gh_cwd(args).as_deref(),
+        )
+    }
+
+    /// Upstream `_tool_get_pr_impact`.
+    fn tool_get_pr_impact(&self, args: &Args) -> String {
+        match safe_int_arg(args, "pr_number", 0) {
+            Ok(n) if n > 0 => super::prs::impact_text(
+                n,
+                opt_arg(args, "repo"),
+                self.gh_cwd(args).as_deref(),
+                &self.ctx.g,
+            ),
+            Ok(_) => "Error: pr_number is required.".to_string(),
+            Err(e) => e,
+        }
+    }
+
+    /// Upstream `_tool_triage_prs`.
+    fn tool_triage_prs(&self, args: &Args) -> String {
+        super::prs::triage_text(
+            opt_arg(args, "repo"),
+            opt_arg(args, "base"),
+            self.gh_cwd(args).as_deref(),
+            &self.ctx.g,
+        )
+    }
+
     /// Go `toolShortestPath`.
     fn tool_shortest_path(&self, args: &Args) -> String {
         let (src, tgt) = (arg_string(args, "source"), arg_string(args, "target"));
@@ -832,6 +884,11 @@ fn arg_string<'a>(args: &'a Args, key: &str) -> &'a str {
         Some(Value::String(v)) => v,
         _ => "",
     }
+}
+
+/// [`arg_string`], `None` when empty.
+fn opt_arg<'a>(args: &'a Args, key: &str) -> Option<&'a str> {
+    Some(arg_string(args, key)).filter(|v| !v.is_empty())
 }
 
 /// Go `argInt`: a number argument as Go `int(v)`, `def` when absent or not a number.
@@ -1083,6 +1140,69 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
                     (
                         "top_n",
                         typed("integer", "Maximum number of cycles to return"),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool(
+            "list_prs",
+            "List open GitHub PRs with CI status, review state, and graph impact (which communities each PR touches, blast radius). Use this before starting work to check if a PR already covers the area you're about to change.",
+            schema(
+                vec![
+                    (
+                        "base",
+                        typed(
+                            "string",
+                            "Base branch to filter PRs by (auto-detected if omitted)",
+                        ),
+                    ),
+                    (
+                        "repo",
+                        typed(
+                            "string",
+                            "GitHub repo (owner/repo). Defaults to current repo.",
+                        ),
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool(
+            "get_pr_impact",
+            "Get detailed graph impact for a specific PR: which files it changes, which knowledge-graph communities are affected, and how many nodes are touched. Use this to assess merge risk or check for overlap with your current work.",
+            schema(
+                vec![
+                    ("pr_number", typed("integer", "PR number to analyse")),
+                    (
+                        "repo",
+                        typed(
+                            "string",
+                            "GitHub repo (owner/repo). Defaults to current repo.",
+                        ),
+                    ),
+                ],
+                &["pr_number"],
+            ),
+        ),
+        tool(
+            "triage_prs",
+            "Return all actionable open PRs (correct base, not stale) with full graph impact data so you can reason about review priority, merge order, and conflict risk. Call this when the user asks 'what PRs should I review?' or 'what's ready to merge?'",
+            schema(
+                vec![
+                    (
+                        "base",
+                        typed(
+                            "string",
+                            "Base branch to filter PRs by (auto-detected if omitted)",
+                        ),
+                    ),
+                    (
+                        "repo",
+                        typed(
+                            "string",
+                            "GitHub repo (owner/repo). Defaults to current repo.",
+                        ),
                     ),
                 ],
                 &[],

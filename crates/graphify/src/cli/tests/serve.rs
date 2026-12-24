@@ -380,8 +380,8 @@ fn test_serve_protocol_handshake() {
     );
     let list = object(&resps[1].result);
     match list.get("tools") {
-        Some(Value::Array(tools)) => assert_eq!(tools.len(), 10, "expected 10 tools advertised"),
-        other => panic!("expected 10 tools advertised, got {other:?}"),
+        Some(Value::Array(tools)) => assert_eq!(tools.len(), 13, "expected 13 tools advertised"),
+        other => panic!("expected 13 tools advertised, got {other:?}"),
     }
 }
 

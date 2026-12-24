@@ -8,7 +8,7 @@ use crate::http::{Response, SendError, Transport, Url};
 use crate::json::{Kind, Value, parse_first, write_string};
 use crate::sha::{hex, sha256};
 use crate::time::{Utc, parse_rfc1123};
-use crate::{ApiError, Config, Error, MAX_NOTE_BYTES, TOOL_NAME, creds, proxy, sigv4};
+use crate::{ApiError, Config, Error, MAX_NOTE_BYTES, MODEL, TOOL_NAME, creds, proxy, sigv4};
 
 #[cfg(test)]
 mod tests;
@@ -104,7 +104,40 @@ impl Client {
         // bedrock.go:128-134: cut by bytes, possibly mid-rune; write_string encodes each bad byte.
         let content = note_content.as_bytes();
         let body = request_body(note_file, &content[..content.len().min(MAX_NOTE_BYTES)]);
-        let body = body.as_bytes();
+        let (text, root) = self.post(body.as_bytes())?;
+        let Some(Kind::Array(blocks)) = root.get("content").map(|v| &v.kind) else {
+            return Ok(None);
+        };
+        // bedrock.go:115-121: the first record_concepts tool_use block.
+        Ok(blocks
+            .iter()
+            .find(|b| {
+                b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
+            })
+            .map(|b| b.get("input").map_or("", |i| i.raw(&text)).to_string()))
+    }
+
+    /// Asks the model one question, with no tools: the text of its answer (`graphify prs
+    /// --triage`, which graphify-go does not have).
+    pub fn complete(&self, prompt: &str) -> Result<String, Error> {
+        let mut body = String::from(r#"{"max_tokens":1024,"messages":[{"content":[{"text":"#);
+        write_string(&mut body, prompt.as_bytes());
+        body.push_str(r#","type":"text"}],"role":"user"}],"model":"#);
+        write_string(&mut body, MODEL.as_bytes());
+        body.push('}');
+        let (_, root) = self.post(body.as_bytes())?;
+        let Some(Kind::Array(blocks)) = root.get("content").map(|v| &v.kind) else {
+            return Ok(String::new());
+        };
+        Ok(blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect())
+    }
+
+    /// One Messages call with its retries: the response text and its parsed JSON.
+    fn post(&self, body: &[u8]) -> Result<(String, Value), Error> {
         let mut state = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64)
@@ -181,17 +214,7 @@ impl Client {
         }
         let root = parse_first(&text)
             .map_err(|e| Error::Decode(format!("error parsing response json: {e}")))?;
-        let Some(Kind::Array(blocks)) = root.get("content").map(|v| &v.kind) else {
-            return Ok(None);
-        };
-        // bedrock.go:115-121: the first record_concepts tool_use block.
-        Ok(blocks
-            .iter()
-            .find(|b| {
-                b.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
-            })
-            .map(|b| b.get("input").map_or("", |i| i.raw(&text)).to_string()))
+        Ok((text.into_owned(), root))
     }
 
     fn timeout(&self) -> Error {
