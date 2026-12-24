@@ -58,6 +58,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             roots: HashMap::new(),
             mods: Vec::new(),
             field_types: HashMap::new(),
+            no_cfg_items: HashSet::new(),
             type_decls: HashMap::new(),
             impl_scope: None,
             impl_owner: None,
@@ -128,6 +129,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .rs_mods
             .extend(types.iter().map(|t| format!(".t\t{t}")));
         rs_top_facts(root, src, &mut ex.b.res.rs_mods);
+        ex.no_cfg_items = rs_no_cfg_items(root, src);
         ex.rust_field_pass(root);
         ex.field_facts(root.start_byte());
         ex.rust_items(root);
@@ -1086,24 +1088,26 @@ fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
     head == format!("crate::{module}") || head == "crate" && matches!(&*module, "lib" | "main")
 }
 
-/// Whether an attribute right above `n`, or an inner one of its file, names `cfg`.
-fn rs_under_cfg(n: Node<'_>, src: &[u8]) -> bool {
-    let Some(parent) = n.parent() else {
-        return false;
-    };
+/// The start bytes of the items of the file `root` under no `cfg`: none from an attribute right
+/// above them, none from an inner one of the file.
+fn rs_no_cfg_items(root: Node<'_>, src: &[u8]) -> HashSet<u32> {
+    let mut items = Vec::new();
+    root.children(&mut items);
+    let mut out = HashSet::new();
     let mut cfg = false;
-    for c in (0..parent.child_count()).filter_map(|i| parent.child(i)) {
-        if same(c, n) {
-            break;
-        }
+    for c in items {
         match c.kind() {
-            "attribute_item" => cfg |= node_text(c, src).contains("cfg"),
-            "inner_attribute_item" if node_text(c, src).contains("cfg(") => return true,
+            "attribute_item" => cfg |= rs_names_cfg(c, src),
+            "inner_attribute_item" if rs_names_cfg(c, src) => return HashSet::new(),
             "line_comment" | "block_comment" => {}
-            _ => cfg = false,
+            _ => {
+                if !std::mem::take(&mut cfg) {
+                    out.insert(c.start_byte());
+                }
+            }
         }
     }
-    cfg
+    out
 }
 
 /// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
@@ -1226,6 +1230,8 @@ struct Ex<'a> {
     /// `Struct\0field` to the name of the type the field is declared with, for `self.field.m()`
     /// calls. A struct declared twice with different types for a field clears it.
     field_types: HashMap<String, String>,
+    /// The items of the file under no `cfg` ([`rs_no_cfg_items`]).
+    no_cfg_items: HashSet<u32>,
     /// How often the file declares each type name, in any scope and as any kind.
     type_decls: HashMap<String, usize>,
     /// The scope of the impl being walked, when its self type may be typed by the field table.
@@ -2109,7 +2115,7 @@ impl Ex<'_> {
         let path = written.split('<').next().unwrap_or("");
         let scoped = path.contains("::") && !rs_own_path(path, &self.b.file, mod_depth(n));
         // No concrete type argument (`impl Conn<Open>`) and no `cfg`.
-        let plain = !rs_under_cfg(n, self.src)
+        let plain = self.no_cfg_items.contains(&n.start_byte())
             && n.child_by_field_name("type")
                 .and_then(|t| t.child_by_field_name("type_arguments"))
                 .is_none_or(|a| {
@@ -2135,6 +2141,8 @@ impl Ex<'_> {
                 let public = match seen_by.as_deref() {
                     Some("pub" | "pub(crate)") => 1,
                     Some("pub(super)") => 2,
+                    // An ancestor module: the parent at least.
+                    Some(v) if v.starts_with("pub(in ") => 2,
                     _ => 0,
                 };
                 let of = trait_.as_deref().unwrap_or("");

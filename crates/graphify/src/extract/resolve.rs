@@ -2742,6 +2742,17 @@ fn rs_scope(file: &str) -> Option<&str> {
         .find_map(|d| at(d))
 }
 
+/// Whether `caller` is in the parent module of the module of `file`, or below it: `a.rs` and
+/// `a/**` for `a/store.rs`, the directory above for `store/mod.rs`.
+fn rs_in_parent(caller: &str, file: &str) -> bool {
+    let dir = path::dir(file);
+    let up = match path::base(file).as_str() {
+        "mod.rs" => path::dir(&dir),
+        _ => dir,
+    };
+    up == "." || caller == format!("{up}.rs") || caller.starts_with(&format!("{up}/"))
+}
+
 /// Whether `file` is in the module of `of` or below it, where the private items of `of` are seen.
 fn rs_below(file: &str, of: &str) -> bool {
     let below = match path::base(of).as_str() {
@@ -2790,6 +2801,8 @@ struct RsCrates {
     top: HashMap<(String, String), (bool, bool)>,
     /// A file and a name a `use` at its top binds, to each such binding.
     uses: HashMap<(String, String), Vec<RsUse>>,
+    /// A file with each name that a `use` at its top binds or renames.
+    named: HashSet<(String, String)>,
     /// The globs at the top of each file.
     globs: HashMap<String, Vec<RsUse>>,
     /// The files with a macro call among their items.
@@ -2945,6 +2958,8 @@ impl RsCrates {
                         cfg: p.next() == Some("1"),
                     };
                     let key = (r.file.clone(), name.to_string());
+                    self.named.insert(key.clone());
+                    self.named.insert((r.file.clone(), u.orig.clone()));
                     self.uses.entry(key).or_default().push(u);
                 }
                 (Some(".f"), Some(t)) => {
@@ -3065,19 +3080,20 @@ impl RsCrates {
             !i.of.is_empty()
                 || i.seen == 1
                 || rs_below(caller, file)
-                || i.seen == 2 && caller.starts_with(&format!("{}/", path::dir(file)))
+                || i.seen == 2 && rs_in_parent(caller, file)
         })
     }
 
     /// Whether `file` can name the trait `tr`: it declares it, a `use` at its top names it, or a
-    /// glob may bring it.
+    /// glob of this crate may bring it. A glob out of the crate (`std::io::prelude::*`) does not.
     fn in_scope(&self, file: &str, tr: &str) -> bool {
-        self.types.contains(&(file.to_string(), tr.to_string()))
-            || self.globs.contains_key(file)
+        let key = (file.to_string(), tr.to_string());
+        self.types.contains(&key)
+            || self.named.contains(&key)
             || self
-                .uses
-                .iter()
-                .any(|((f, name), u)| f == file && (name == tr || u.iter().any(|u| u.orig == tr)))
+                .globs
+                .get(file)
+                .is_some_and(|g| g.iter().any(|g| !g.path.is_empty()))
     }
 
     /// Of the methods two `impl`s give one type, the inherent one that every trait's gives way

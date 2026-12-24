@@ -5069,3 +5069,49 @@ fn test_rust_outside_impl_that_rustc_would_not_pick_makes_no_edge() {
     ];
     assert_eq!(call_files(&files, "go()"), ["src/db.rs"]);
 }
+
+#[test]
+fn test_rust_pub_super_method_of_an_outside_type_is_seen_in_the_parent_module() {
+    let s = "pub struct Store;\nimpl Store { pub(super) fn load(&self) {} }\n";
+    let used = "use self::store::Store;\npub struct S { store: Store }\nimpl S { pub fn run(&self) { self.store.load(); } }\n";
+    for (lib, store, parent) in [
+        ("mod a;\n", "src/a/store.rs", "src/a.rs"),
+        ("mod a;\n", "src/a/store/mod.rs", "src/a/mod.rs"),
+    ] {
+        let parent_text = format!("mod store;\n{used}");
+        let files = [("src/lib.rs", lib), (store, s), (parent, &parent_text)];
+        assert_eq!(call_files(&files, "S.run()"), [store], "{store}");
+    }
+    let files = [
+        ("src/lib.rs", "mod store;\nmod app;\n"),
+        (
+            "src/store/mod.rs",
+            &s.replace("pub(super)", "pub(in crate)"),
+        ),
+        (
+            "src/app.rs",
+            "use crate::store::Store;\nfn go(s: &Store) { s.load(); }\n",
+        ),
+    ];
+    assert_eq!(call_files(&files, "go()"), ["src/store/mod.rs"]);
+}
+
+#[test]
+fn test_rust_glob_out_of_the_crate_brings_no_trait_and_cfg_attr_keeps_an_impl() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub trait A { fn describe(&self) {} }\npub struct Pg;\nimpl A for Pg {}\n",
+    );
+    let b = "use crate::db::Pg;\npub trait B { fn describe(&self); }\nimpl B for Pg { fn describe(&self) {} }\n";
+    let app =
+        "use std::io::prelude::*;\nuse crate::db::{A, Pg};\nfn go(p: &Pg) { p.describe(); }\n";
+    let got = call_files(&[lib, db, ("src/b.rs", b), ("src/app.rs", app)], "go()");
+    assert!(!got.contains(&"src/b.rs".to_string()), "{got:?}");
+
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let b = "use crate::db::Pg;\n#[cfg_attr(feature = \"s\", allow(dead_code))]\nimpl Pg { pub fn get(&self) {} }\n";
+    let app = "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n";
+    let files = [lib, db, ("src/b.rs", b), ("src/app.rs", app)];
+    assert_eq!(call_files(&files, "go()"), ["src/b.rs"]);
+}
