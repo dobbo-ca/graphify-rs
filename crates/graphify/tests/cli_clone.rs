@@ -102,6 +102,19 @@ fn clones_pulls_and_refuses_a_hostile_config() {
     assert_eq!(r.code, Some(0));
     assert!(r.stderr.contains("core.sshcommand"), "{}", r.stderr);
     assert!(!dest.join("c").exists());
+
+    // git appends to the reflog through a link, so a link anywhere under .git stops the pull.
+    git(&dest, &["config", "--unset", "core.sshCommand"]);
+    let victim = t.join("victim");
+    write(&victim, "keep\n");
+    let log = dest.join(".git/logs/HEAD");
+    std::fs::remove_file(&log).expect("reflog");
+    std::os::unix::fs::symlink(&victim, &log).expect("symlink");
+    let r = run(&t, &["clone", URL]);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stderr.contains(".git/logs/HEAD"), "{}", r.stderr);
+    assert!(!dest.join("c").exists());
+    assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep\n");
 }
 
 #[test]

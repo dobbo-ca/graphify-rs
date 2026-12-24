@@ -57,6 +57,28 @@ fn owner_repo(url: &str) -> Option<(&str, &str)> {
     })
 }
 
+/// The first symbolic link under `dir`, or a directory that cannot be listed. git opens
+/// `FETCH_HEAD`, the reflogs and more through such a link, so a pull would write its target.
+fn symlink_under(dir: &Path) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Some(dir.to_path_buf());
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Some(dir.to_path_buf());
+        };
+        let found = match entry.file_type() {
+            Ok(t) if t.is_dir() => symlink_under(&entry.path()),
+            Ok(t) if !t.is_symlink() => None,
+            _ => Some(entry.path()),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// Why `dest` must not be pulled (D-461): its git directory is not the plain one of a clone, or
 /// its config holds a key that `git clone` does not write. `git config --file` runs nothing.
 fn unsafe_clone(dest: &Path) -> Option<String> {
@@ -64,6 +86,10 @@ fn unsafe_clone(dest: &Path) -> Option<String> {
     let plain = git_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
     if !plain || git_dir.join("commondir").symlink_metadata().is_ok() {
         return Some("it has no plain .git directory".to_string());
+    }
+    if let Some(p) = symlink_under(&git_dir) {
+        let p = p.strip_prefix(dest).unwrap_or(&p).display();
+        return Some(format!("{p} is a symbolic link or cannot be read"));
     }
     let out = Command::new("git")
         .args(["config", "--no-includes", "--name-only", "--list", "-z"])
