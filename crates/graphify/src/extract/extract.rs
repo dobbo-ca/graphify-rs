@@ -470,8 +470,8 @@ pub struct Result {
     /// #442: callers whose self call is not trusted: `id` when the parser recovered from an
     /// error in the function, `id\0callee` for a `::f()` or `\f()` call.
     pub no_recursion: Vec<String>,
-    /// #489: a Razor file's qualified `@inject` types, as `name qualifier`.
-    pub razor_quals: Vec<String>,
+    /// #489: a Razor file's `@inject` types, as `line name qualifier`.
+    pub razor_injects: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -518,7 +518,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     rb_classes => "RbClasses" omitempty,
     rs_mods => "RsMods" omitempty,
     no_recursion => "NoRecursion" omitempty,
-    razor_quals => "RazorQuals" omitempty,
+    razor_injects => "RazorInjects" omitempty,
 });
 
 impl Result {
