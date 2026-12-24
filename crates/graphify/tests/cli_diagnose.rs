@@ -44,28 +44,45 @@ fn diagnose_and_benchmark_report_a_graph() {
             "diagnose",
             "multigraph",
             "--graph",
-            "g.json",
+            "./g.json",
             "--extract-path",
             "x.py",
         ],
     );
-    for line in [
-        "effective_directed: False",
-        "raw_edges: 8",
-        "valid_candidate_edges: 4",
-        "missing_endpoint_edges: 1",
-        "dangling_endpoint_edges: 1",
-        "external_reference_edges: 1",
-        "exact_duplicate_edges: 1",
-        "directed_same_endpoint_collapsed_edges: 2",
-        "undirected_same_endpoint_collapsed_edges: 3",
-        "relation_variant_groups: 1",
-        "post_build_edges: 3",
-        "  - L1 seen_calls arity=2",
-        "  - a -> b edges=3 relations=['calls', 'uses'] locations=['', 'L1'] contexts=['']",
-    ] {
-        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
-    }
+    assert_eq!(
+        text,
+        "[graphify] MultiDiGraph edge-collapse diagnostic
+input: g.json
+input_stage: provided JSON (normal graph.json is post-build)
+effective_directed: False
+nodes: 2
+unverified_code_nodes: 0
+raw_edges: 8
+valid_candidate_edges: 4
+missing_endpoint_edges: 1
+dangling_endpoint_edges: 1
+external_reference_edges: 1
+self_loop_edges: 0
+exact_duplicate_edges: 1
+directed_unique_endpoint_pairs: 2
+directed_same_endpoint_collapsed_edges: 2
+undirected_unique_endpoint_pairs: 1
+undirected_same_endpoint_collapsed_edges: 3
+same_endpoint_group_count: 1
+relation_variant_groups: 1
+source_file_variant_groups: 0
+source_location_variant_groups: 0
+context_variant_groups: 0
+post_build_graph_type: Graph
+post_build_edges: 3
+producer_suppression_sites: 1
+producer_suppression_examples:
+  - L1 seen_calls arity=2
+examples:
+  - a -> b edges=3 relations=['calls', 'uses'] locations=['', 'L1'] contexts=['']
+note: normal graph.json is post-build; raw producer loss must be measured earlier.
+"
+    );
     let json = graphify(
         &dir,
         &["diagnose", "multigraph", "--graph", "g.json", "--json"],
@@ -75,6 +92,53 @@ fn diagnose_and_benchmark_report_a_graph() {
         "{json}"
     );
     assert!(json.contains("\"producer_suppression\": {\n    \"path\": \"\",\n    \"total_sites\": 0,\n    \"sites\": [],"), "{json}");
+
+    // numbers keep their Python text, nested values their `json.dumps` form, controls are escaped
+    std::fs::write(
+        dir.join("n.json"),
+        r#"{"nodes":[{"id":9007199254740992},{"id":9007199254740993},{"id":"z"}],
+"edges":[{"source":9007199254740992,"target":"z","weight":1.0},
+{"source":9007199254740993,"target":"z"},
+{"source":9007199254740992,"target":"z","weight":1,"context":"x\u001b\u200b"},
+{"source":9007199254740992,"target":"z","context":{"k":["<T>",1.50]}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("y.py"),
+        "seen_a = 1\u{c}seen_b = 2\rseen_c: int\n\u{a0}seen_d = 1\n",
+    )
+    .unwrap();
+    let text = graphify(
+        &dir,
+        &[
+            "diagnose",
+            "multigraph",
+            "--graph",
+            "n.json",
+            "--extract-path",
+            "y.py",
+        ],
+    );
+    for line in [
+        "nodes: 3",
+        "exact_duplicate_edges: 0",
+        "directed_same_endpoint_collapsed_edges: 2",
+        "producer_suppression_sites: 4",
+        r#"  - 9007199254740992 -> z edges=3 relations=[''] locations=[''] contexts=['', 'x\x1b\u200b', '{"k": ["<T>", 1.5]}']"#,
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+
+    std::fs::write(
+        dir.join("e.json"),
+        r#"{"nodes":[{"id":"a","label":"main"}],"edges":[{"source":"a","target":"e1"},{"source":"a","target":"e2"}]}"#,
+    )
+    .unwrap();
+    let bench = graphify(&dir, &["benchmark", "e.json"]);
+    assert!(
+        bench.contains("  Corpus:          150 words") && bench.contains("3 nodes, 2 edges"),
+        "{bench}"
+    );
 
     std::fs::write(dir.join(".graphify_detect.json"), r#"{"total_words":3000}"#).unwrap();
     std::fs::write(

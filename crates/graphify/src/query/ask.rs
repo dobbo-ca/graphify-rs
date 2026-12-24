@@ -1132,7 +1132,16 @@ pub(crate) fn py_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c => out.push(c),
+            // Go's `IsPrint` and Python's `isprintable` name the same characters.
+            c if gostd::strconv::is_print(c) => out.push(c),
+            c => {
+                let n = u32::from(c);
+                out.push_str(&match n {
+                    ..=0xff => format!("\\x{n:02x}"),
+                    ..=0xffff => format!("\\u{n:04x}"),
+                    _ => format!("\\U{n:08x}"),
+                });
+            }
         }
     }
     out.push(q);

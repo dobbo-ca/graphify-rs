@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use gostd::json::{self, Value};
 use gostd::regexp::Regexp;
@@ -12,26 +12,101 @@ use super::main::{default_graph_path, strs};
 use super::{Error, Out, msg, path_error};
 use crate::model::{Edge, Extraction, Node, conf, file_of, rel};
 use crate::query::{self, py_repr};
+use crate::reflect::py_float;
 
 type Object = BTreeMap<String, Value>;
 
+/// Starts the string that stands for a JSON number in a decoded input.
+const NUMBER: char = '\0';
+
+/// `raw` (valid JSON) with each number as a [`NUMBER`] string of its Python `repr`: an `f64`
+/// would merge `1` with `1.0`, and two integers above 2^53.
+fn mark_numbers(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let (mut i, mut in_string) = (0, false);
+    while i < raw.len() {
+        let c = raw[i];
+        if in_string {
+            out.push(c);
+            if c == b'\\' {
+                i += 1;
+                out.push(raw[i]);
+            }
+            in_string = c != b'"';
+        } else if c == b'-' || c.is_ascii_digit() {
+            let len = raw[i..]
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+                .count();
+            let lit = String::from_utf8_lossy(&raw[i..i + len]);
+            let repr = match lit.parse::<f64>() {
+                Ok(f) if lit.contains(['.', 'e', 'E']) => match f.is_finite() {
+                    true => py_float(f),
+                    false => f.to_string(),
+                },
+                _ if lit == "-0" => "0".to_string(),
+                _ => lit.into_owned(),
+            };
+            out.extend_from_slice(format!("\"\\u0000{repr}\"").as_bytes());
+            i += len;
+            continue;
+        } else {
+            out.push(c);
+            in_string = c == b'"';
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Upstream `_safe_text`.
-// ponytail: JSON numbers are f64 here, so an id written `1.0` prints as `1`.
 fn text(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => s.strip_prefix(NUMBER).unwrap_or(s).to_string(),
         Some(Value::Bool(b)) => py_bool(*b).to_string(),
-        Some(v) => compact(v),
+        Some(v) => dumps(v, ", ", ": "),
     }
 }
 
-fn compact(v: &Value) -> String {
-    String::from_utf8(json::marshal(v).unwrap_or_default()).unwrap_or_default()
+/// Python `json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(item, key))`.
+fn dumps(v: &Value, item: &str, key: &str) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(), // none left after `mark_numbers`
+        Value::String(s) => match s.strip_prefix(NUMBER) {
+            Some(n) => n.to_string(),
+            None => quoted(s, false),
+        },
+        Value::Array(a) => {
+            let items: Vec<String> = a.iter().map(|v| dumps(v, item, key)).collect();
+            format!("[{}]", items.join(item))
+        }
+        Value::Object(m) => {
+            let items: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("{}{key}{}", quoted(k, false), dumps(v, item, key)))
+                .collect();
+            format!("{{{}}}", items.join(item))
+        }
+    }
 }
 
 fn py_bool(b: bool) -> &'static str {
     if b { "True" } else { "False" }
+}
+
+/// Python `str(Path(path))`.
+fn py_path(path: &str) -> String {
+    let p: PathBuf = Path::new(path)
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
+    match p.to_str() {
+        Some("") | None => ".".to_string(),
+        Some(p) => p.to_string(),
+    }
 }
 
 /// One object edge, endpoints and attributes as text.
@@ -69,7 +144,7 @@ fn signature(e: &Value) -> String {
             m.entry(key.to_string()).or_insert(v);
         }
     }
-    compact(&Value::Object(m))
+    dumps(&Value::Object(m), ",", ":")
 }
 
 /// Endpoint pairs with their edges, in first-seen order (Python `Counter`).
@@ -108,6 +183,7 @@ impl<'a> Pairs<'a> {
 
 /// The edges a build of this input keeps: `(nodes, links)`.
 fn post_build(nodes: &[Value], edges: &[Value]) -> (usize, usize) {
+    // no labels: the counts do not need them, and relabelling is quadratic in the path length
     let mut ext = Extraction::default();
     for n in nodes {
         let Value::Object(n) = n else { continue };
@@ -116,7 +192,6 @@ fn post_build(nodes: &[Value], edges: &[Value]) -> (usize, usize) {
         }
         ext.nodes.push(Node {
             id: text(n.get("id")),
-            label: text(n.get("label")),
             source_file: text(n.get("source_file")),
             ..Node::default()
         });
@@ -151,13 +226,24 @@ fn suppression_sites(path: &str) -> Result<Option<Vec<Site>>, Error> {
         return Ok(None);
     }
     let src = std::fs::read_to_string(path).map_err(|e| path_error("open", Path::new(path), &e))?;
-    let decl = Regexp::compile(r"^\s*(seen_[A-Za-z0-9_]+)\s*[:=]").map_err(msg)?;
+    let decl = Regexp::compile(r"^(seen_[A-Za-z0-9_]+)(.*)$").map_err(msg)?;
     let tuple = Regexp::compile(r"set\[tuple\[([^\]]+)\]\]").map_err(msg)?;
     Ok(Some(
-        src.lines()
+        // Python `str.splitlines`
+        src.replace("\r\n", "\n")
+            .split([
+                '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ])
             .enumerate()
             .filter_map(|(i, line)| {
-                let name = (*decl.find_string_submatch(line)?.get(1)?)?.to_string();
+                // `trim_start`: Python's `\s` is Unicode, this engine's is ASCII
+                let m = decl.find_string_submatch(line.trim_start())?;
+                let rest = m.get(2).copied().flatten().unwrap_or_default();
+                if !rest.trim_start().starts_with([':', '=']) {
+                    return None;
+                }
+                let name = (*m.get(1)?)?.to_string();
                 let arity = tuple.find_string_submatch(line).map_or(0, |m| {
                     let inside = trim_space(m.get(1).copied().flatten().unwrap_or_default());
                     usize::from(!inside.is_empty()) + inside.matches(',').count()
@@ -173,8 +259,8 @@ fn suppression_sites(path: &str) -> Result<Option<Vec<Site>>, Error> {
     ))
 }
 
-/// Python `json.dumps` of a str (`ensure_ascii`).
-fn quoted(s: &str) -> String {
+/// Python `json.dumps` of a str.
+fn quoted(s: &str, ensure_ascii: bool) -> String {
     let mut out = String::from('"');
     for c in s.chars() {
         match c {
@@ -186,6 +272,7 @@ fn quoted(s: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             ' '..='~' => out.push(c),
+            c if !ensure_ascii && c >= ' ' => out.push(c),
             c => {
                 for u in c.encode_utf16(&mut [0; 2]) {
                     out.push_str(&format!("\\u{u:04x}"));
@@ -207,7 +294,9 @@ fn block(open: char, items: Vec<String>, close: char) -> String {
 }
 
 fn object(fields: &[(&str, String)]) -> String {
-    let items = fields.iter().map(|(k, v)| format!("{}: {v}", quoted(k)));
+    let items = fields
+        .iter()
+        .map(|(k, v)| format!("{}: {v}", quoted(k, true)));
     block('{', items.collect(), '}')
 }
 
@@ -266,9 +355,15 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         }
     }
 
+    let graph_path = py_path(&graph_path);
     let path = Path::new(&graph_path);
     crate::security::check_graph_file_size(path).map_err(msg)?;
     let raw = std::fs::read(path).map_err(|e| path_error("open", path, &e))?;
+    let raw = if json::valid(&raw) {
+        mark_numbers(&raw)
+    } else {
+        raw
+    };
     let mut data = Value::Null;
     json::unmarshal_into(&raw, &mut data).map_err(|e| {
         Error::Msg(format!(
@@ -346,6 +441,7 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     };
 
     let (built_nodes, built_edges) = post_build(nodes, edges);
+    let extract_path = extract_path.map(|p| py_path(&p));
     let sites = match &extract_path {
         Some(p) => suppression_sites(p)?,
         None => Some(Vec::new()), // D-491: no extractor source ships with the binary
@@ -390,21 +486,21 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     ];
 
     if as_json {
-        let strings = |v: Vec<String>| array(v.iter().map(|s| quoted(s)));
+        let strings = |v: Vec<String>| array(v.iter().map(|s| quoted(s, true)));
         let mut summary: Vec<(&str, String)> =
             counts.iter().map(|(k, v)| (*k, v.to_string())).collect();
         summary.extend([
-            ("post_build_graph_type", quoted("Graph")),
+            ("post_build_graph_type", quoted("Graph", true)),
             ("post_build_node_count", built_nodes.to_string()),
             ("post_build_edge_count", built_edges.to_string()),
-            ("post_build_error", quoted("")),
-            ("input_path", quoted(&graph_path)),
+            ("post_build_error", quoted("", true)),
+            ("input_path", quoted(&graph_path, true)),
             ("effective_directed", directed.to_string()),
         ]);
         let examples = array(collapsed.iter().map(|g| {
             object(&[
-                ("source", quoted(&g[0].source)),
-                ("target", quoted(&g[0].target)),
+                ("source", quoted(&g[0].source, true)),
+                ("target", quoted(&g[0].target, true)),
                 ("edge_count", g.len().to_string()),
                 ("relations", strings(distinct(g, |e| &e.relation))),
                 ("source_files", strings(distinct(g, |e| &e.source_file))),
@@ -416,20 +512,20 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
             ])
         }));
         let suppression = object(&[
-            ("path", quoted(&suppression_path)),
+            ("path", quoted(&suppression_path, true)),
             ("total_sites", sites.len().to_string()),
             (
                 "sites",
                 array(sites.iter().map(|s| {
                     object(&[
                         ("line", s.line.to_string()),
-                        ("name", quoted(&s.name)),
+                        ("name", quoted(&s.name, true)),
                         ("tuple_arity", s.arity.to_string()),
-                        ("sample", quoted(&s.sample)),
+                        ("sample", quoted(&s.sample, true)),
                     ])
                 })),
             ),
-            ("error", quoted(suppression_error)),
+            ("error", quoted(suppression_error, true)),
         ]);
         let notes = [
             "Diagnostics are read-only.",
@@ -444,7 +540,7 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
                 ("summary", object(&summary)),
                 ("examples", examples),
                 ("producer_suppression", suppression),
-                ("notes", array(notes.iter().map(|s| quoted(s)))),
+                ("notes", array(notes.iter().map(|s| quoted(s, true)))),
             ])
         );
     }
@@ -454,7 +550,11 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         "[graphify] MultiDiGraph edge-collapse diagnostic\ninput: {graph_path}\ninput_stage: provided JSON (normal graph.json is post-build)\neffective_directed: {}\n",
         py_bool(directed)
     )?;
-    for (k, v) in counts {
+    let mut report = counts.to_vec();
+    // upstream's text report has this one right after `raw_edges`
+    let valid_row = report.remove(8);
+    report.insert(3, valid_row);
+    for (k, v) in report {
         let k = match k {
             "node_count" => "nodes",
             "unverified_node_count" => "unverified_code_nodes",
@@ -535,7 +635,13 @@ pub fn cmd_benchmark(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         .into_iter()
         .next()
         .unwrap_or_else(default_graph_path);
-    let g = query::load(Path::new(&graph_path)).map_err(msg)?;
+    let mut g = query::load(Path::new(&graph_path)).map_err(msg)?;
+    query::edges_as_links(&mut g).map_err(msg)?;
+    // networkx counts the endpoints of dangling links as nodes
+    let node_count = (g.nodes.iter().map(|n| &n.id))
+        .chain(g.links.iter().flat_map(|l| [&l.source, &l.target]))
+        .collect::<HashSet<_>>()
+        .len();
     let mut detect = Value::Null;
     let words = std::fs::read(".graphify_detect.json")
         .ok()
@@ -548,7 +654,7 @@ pub fn cmd_benchmark(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
             _ => None,
         })
         // Rough estimate: each node label is ~3 words, plus source context.
-        .unwrap_or(g.nodes.len() * 50);
+        .unwrap_or(node_count * 50);
     let corpus_tokens = words.saturating_mul(100) / 75;
 
     let per_question: Vec<(&str, usize)> = SAMPLE_QUESTIONS
@@ -573,7 +679,7 @@ pub fn cmd_benchmark(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         "─".repeat(50),
         commas(words),
         commas(corpus_tokens),
-        commas(g.nodes.len()),
+        commas(node_count),
         commas(g.links.len()),
         commas(avg),
         times(avg)
