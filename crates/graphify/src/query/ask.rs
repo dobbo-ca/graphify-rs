@@ -1138,7 +1138,7 @@ pub(crate) fn py_repr(s: &str) -> String {
                 let n = u32::from(c);
                 out.push_str(&match n {
                     ..=0xff => format!("\\x{n:02x}"),
-                    ..=0xffff => format!("\\u{n:04x}"),
+                    0x100..=0xffff => format!("\\u{n:04x}"),
                     _ => format!("\\U{n:08x}"),
                 });
             }

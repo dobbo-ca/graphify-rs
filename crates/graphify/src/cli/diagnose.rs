@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use gostd::json::{self, Value};
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
+use gostd::unicode::is_space;
 
 use super::main::{default_graph_path, strs};
 use super::{Error, Out, msg, path_error};
@@ -38,14 +39,14 @@ fn mark_numbers(raw: &[u8]) -> Vec<u8> {
                 .iter()
                 .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
                 .count();
-            let lit = String::from_utf8_lossy(&raw[i..i + len]);
+            let lit = std::str::from_utf8(&raw[i..i + len]).unwrap_or_default();
             let repr = match lit.parse::<f64>() {
                 Ok(f) if lit.contains(['.', 'e', 'E']) => match f.is_finite() {
                     true => py_float(f),
                     false => f.to_string(),
                 },
                 _ if lit == "-0" => "0".to_string(),
-                _ => lit.into_owned(),
+                _ => lit.to_string(),
             };
             out.extend_from_slice(format!("\"\\u0000{repr}\"").as_bytes());
             i += len;
@@ -237,10 +238,10 @@ fn suppression_sites(path: &str) -> Result<Option<Vec<Site>>, Error> {
             ])
             .enumerate()
             .filter_map(|(i, line)| {
-                // `trim_start`: Python's `\s` is Unicode, this engine's is ASCII
-                let m = decl.find_string_submatch(line.trim_start())?;
+                // trimmed here: Python's `\s` is Unicode, this engine's is ASCII
+                let m = decl.find_string_submatch(line.trim_start_matches(is_space))?;
                 let rest = m.get(2).copied().flatten().unwrap_or_default();
-                if !rest.trim_start().starts_with([':', '=']) {
+                if !rest.trim_start_matches(is_space).starts_with([':', '=']) {
                     return None;
                 }
                 let name = (*m.get(1)?)?.to_string();
