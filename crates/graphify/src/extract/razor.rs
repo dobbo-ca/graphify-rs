@@ -9,6 +9,7 @@ use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
 use super::builder::{go_text, py_lines};
+use super::csharp_resolve::CsIndex;
 use super::extract::Result;
 use super::resolve::alnum;
 use crate::idutil::make_id;
@@ -148,8 +149,11 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
         } else if let Some(m) = INJECT.find_string_submatch(l) {
             let raw = trim_space(m[1].unwrap_or(""));
             let base = trim_space(raw.split('<').next().unwrap_or(""));
-            let token = base.rsplit('.').next().unwrap_or("");
+            let (qual, token) = base.rsplit_once('.').unwrap_or(("", base));
             if !token.is_empty() {
+                if !qual.is_empty() {
+                    r.res.razor_quals.push(format!("{token} {qual}"));
+                }
                 // One node for a type, whatever file injects it: it has no source file to salt by.
                 let bare = make_id(&[token]);
                 if !bare.is_empty() {
@@ -223,6 +227,96 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
     }
     r.res.edges = one_per_pair(std::mem::take(&mut r.res.edges));
     r.res
+}
+
+/// #489: upstream runs its C# resolvers on Razor files too. A `@using` of a namespace the corpus
+/// declares imports that namespace's node, and an `@inject` type binds the one `.cs` type of its
+/// qualifier, else of the global namespace and the file's usings.
+pub(crate) fn bind_csharp(
+    results: &[Result],
+    cs: &CsIndex<'_>,
+    nodes: &mut [Vec<Node>],
+    edges: &mut [Vec<Edge>],
+) {
+    let razor = |f: &str| matches!(gostd::filepath::ext(f), ".razor" | ".cshtml");
+    let quals: HashMap<(&str, &str), &str> = results
+        .iter()
+        .flat_map(|r| r.razor_quals.iter().map(move |e| (r.file.as_str(), e)))
+        .filter_map(|(f, e)| e.split_once(' ').map(|(name, q)| ((f, name), q)))
+        .collect();
+    let by_id: HashMap<&str, &Node> = nodes.iter().flatten().map(|n| (n.id.as_str(), n)).collect();
+    let mut usings: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges.iter().flatten() {
+        if e.relation == Relation::IMPORTS
+            && razor(e.source_file.as_str())
+            && let Some(n) = by_id.get(e.target.as_str())
+        {
+            usings
+                .entry(e.source_file.as_str())
+                .or_default()
+                .push(&n.label);
+        }
+    }
+    // (file, old target) -> new target
+    let mut remap: HashMap<(&str, &str), String> = HashMap::new();
+    for e in edges.iter().flatten() {
+        let f = e.source_file.as_str();
+        if !razor(f) {
+            continue;
+        }
+        let Some(n) = by_id.get(e.target.as_str()) else {
+            continue;
+        };
+        let to = if e.relation == Relation::IMPORTS {
+            let ns = make_id(&["csharp_namespace", &n.label]);
+            by_id.contains_key(ns.as_str()).then_some(ns)
+        } else if e.relation == Relation::REFERENCES && n.source_file.is_empty() {
+            let scopes = match quals.get(&(f, n.label.as_str())) {
+                Some(q) => vec![*q],
+                None => std::iter::once("")
+                    .chain(usings.get(f).into_iter().flatten().copied())
+                    .collect(),
+            };
+            let hits: HashSet<&str> = scopes
+                .iter()
+                .filter_map(|ns| cs.type_in(ns, &n.label))
+                .collect();
+            let mut hits = hits.into_iter();
+            match (hits.next(), hits.next()) {
+                (Some(one), None) => Some(one.to_string()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(to) = to {
+            remap.insert((f, &n.id), to);
+        }
+    }
+    let remap: HashMap<(String, String), String> = remap
+        .into_iter()
+        .map(|((f, from), to)| ((f.to_string(), from.to_string()), to))
+        .collect();
+    drop(usings);
+    drop(by_id);
+    if remap.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut().flatten() {
+        let key = (e.source_file.as_str().to_string(), e.target.clone());
+        if let Some(to) = remap.get(&key) {
+            e.target.clone_from(to);
+        }
+    }
+    let used: HashSet<&str> = edges
+        .iter()
+        .flatten()
+        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+        .collect();
+    let old: HashSet<&str> = remap.keys().map(|(_, from)| from.as_str()).collect();
+    for p in nodes.iter_mut() {
+        p.retain(|n| !old.contains(n.id.as_str()) || used.contains(n.id.as_str()));
+    }
 }
 
 /// Upstream's stub rewire (`extract.py:5740-5870`) for an `@inject` type, which is a node with no

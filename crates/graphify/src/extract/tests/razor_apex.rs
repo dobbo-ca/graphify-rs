@@ -358,7 +358,12 @@ fn test_razor_inject_rewires_to_the_unique_type() {
         ("S/Foo.cs", "public interface IFoo { }\n"),
         ("P/A.razor", "@inject IFoo F\n"),
     ]);
-    assert_eq!(count(&cs, "N IFoo|"), 1, "{cs:?}");
+    // #489: a `.cs` type of the global namespace is bound, as upstream's C# resolver does.
+    assert!(
+        cs.contains(&"E A.razor|P/A.razor references IFoo|S/Foo.cs @L1".to_string()),
+        "{cs:?}"
+    );
+    assert_eq!(count(&cs, "N IFoo|"), 0, "{cs:?}");
 }
 
 /// A lone `\r` is a line break (upstream reads the file with universal newlines).
@@ -409,5 +414,39 @@ fn test_razor_apex_unicode_names() {
     assert!(
         apex.contains(&"N insert|code|P/Ü.cls|L4".to_string()),
         "{apex:?}"
+    );
+}
+
+// #489: an `@inject` type binds the C# type that its qualifier, the global namespace or a
+// `@using` proves, and a `@using` imports the namespace's node.
+#[test]
+fn razor_binds_csharp_types_by_namespace() {
+    let svc = ("Data/Svc.cs", "namespace App.Data;\npublic class Svc {}\n");
+    let other = ("Other/Svc.cs", "namespace Other;\npublic class Svc {}\n");
+    let targets = |page: &str| {
+        let edges = crate::extract::tests::util::resolve_src(&[svc, other, ("A.razor", page)]).1;
+        edges
+            .into_iter()
+            .filter(|[s, ..]| s.starts_with("A.razor:"))
+            .map(|[_, r, t]| format!("{r} {t}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        targets("@using App.Data\n@inject Svc S\n"),
+        ["imports Data/Svc.cs:App.Data", "references Data/Svc.cs:Svc"]
+    );
+    assert_eq!(
+        targets("@inject Other.Svc S\n"),
+        ["references Other/Svc.cs:Svc"]
+    );
+    // No namespace in sight, or two: the sourceless stub stays.
+    assert_eq!(targets("@inject Svc S\n"), ["references :Svc"]);
+    assert_eq!(
+        targets("@using App.Data\n@using Other\n@inject Svc S\n"),
+        [
+            "imports Data/Svc.cs:App.Data",
+            "imports Other/Svc.cs:Other",
+            "references :Svc"
+        ]
     );
 }
