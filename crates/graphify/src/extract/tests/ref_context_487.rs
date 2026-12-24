@@ -23,7 +23,7 @@ fn contexts(file: &str, src: &str) -> Vec<(String, &'static str)> {
 
 #[test]
 fn test_references_take_the_context_of_their_position() {
-    let want = vec![
+    let want = [
         ("Field".to_string(), "field"),
         ("Inner".to_string(), "generic_arg"),
         ("Param".to_string(), "parameter_type"),
