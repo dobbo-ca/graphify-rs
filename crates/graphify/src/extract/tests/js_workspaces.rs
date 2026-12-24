@@ -597,3 +597,26 @@ fn resolving_a_package_takes_no_edge_away() {
         "{got:#?}"
     );
 }
+
+// #636: `#` subpath imports of the nearest package.json.
+#[test]
+fn a_subpath_import_binds_the_file_the_package_json_names() {
+    assert_edges(
+        &[
+            (
+                "package.json",
+                r##"{"imports":{"#services/*":"./app/services/*.js","#db":{"import":"./app/db.ts"},"#dep":"dep-node"}}"##,
+            ),
+            ("app/services/a.ts", HELLO),
+            ("app/db.ts", HELLO),
+            (
+                "app/main.ts",
+                "import { hello } from '#services/a';\nimport '#db';",
+            ),
+        ],
+        &[
+            "app/main.ts:main.ts imports_from app/services/a.ts:a.ts",
+            "app/main.ts:main.ts imports_from app/db.ts:db.ts",
+        ],
+    );
+}

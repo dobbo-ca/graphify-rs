@@ -3,6 +3,7 @@
 //! pass reads the workspaces (`members`); the resolver matches the imports (`Workspaces`).
 //! #392, #454: the same pass reads the tsconfig/jsconfig aliases and the package directories,
 //! and `Workspaces::alias` resolves a specifier through them (upstream `_resolve_js_module_path`).
+//! #636: and `#subpath` specifiers through `imports` of the nearest `package.json`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,8 @@ const SEP: char = '\u{1f}';
 
 /// The `js_workspaces` lines of the corpus: `root\t\t\t` per workspace root directory,
 /// `root\tdir\tname\tpackage.json` per member package, `\t\tdir` per `package.json` or
-/// `pnpm-workspace.yaml` directory, and `\tdir\tbaseUrl\tpartial\talias..` per
+/// `pnpm-workspace.yaml` directory, `\t\t\tdir\timport..` per `package.json` directory, an import
+/// being its `imports` pattern and target, and `\tdir\tbaseUrl\tpartial\talias..` per
 /// tsconfig/jsconfig directory, an alias being its `paths` pattern and targets, `partial`
 /// non-empty when a relative `extends` target is missing. `files` is the manifest list.
 pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
@@ -34,6 +36,8 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
     let mut pnpm: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut configs: BTreeMap<String, &str> = BTreeMap::new(); // directory -> tsconfig/jsconfig
     let mut projects: BTreeSet<String> = BTreeSet::new();
+    // directory of a package.json -> its `imports`
+    let mut imports: BTreeMap<String, String> = BTreeMap::new();
     for rel in files {
         let base = path::base(rel);
         // `files` is sorted, so tsconfig.json wins over a jsconfig.json beside it.
@@ -44,6 +48,10 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
             continue;
         }
         projects.insert(path::dir(rel));
+        // Also an unreadable manifest ends the walk up for a `#` specifier.
+        if base == "package.json" {
+            imports.insert(path::dir(rel), String::new());
+        }
         let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
             continue;
         };
@@ -55,6 +63,7 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
         let Ok(manifest) = unmarshal::<Value>(text.as_bytes()) else {
             continue;
         };
+        imports.insert(dir.clone(), import_fields(&manifest));
         if let Some(ws) = get(&manifest, "workspaces") {
             let globs = match get(ws, "packages").unwrap_or(ws) {
                 Value::Array(a) => a.iter().filter_map(string).map(str::to_string).collect(),
@@ -94,6 +103,7 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
         }
     }
     out.extend(projects.iter().map(|dir| format!("\t\t{dir}")));
+    out.extend(imports.iter().map(|(dir, f)| format!("\t\t\t{dir}{f}")));
     for (dir, rel) in configs {
         let mut aliases = Aliases::default();
         let mut partial = false;
@@ -115,6 +125,25 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
             }
         }
         out.push(line);
+    }
+    out
+}
+
+/// The `#` entries of the `imports` of `manifest` as `\tpattern<SEP>target` fields: the target of
+/// the preferred condition. One that names a package and not a `./` file is external.
+fn import_fields(manifest: &Value) -> String {
+    let Some(Value::Object(imports)) = get(manifest, "imports") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (pattern, value) in imports.iter() {
+        let mut found = Vec::new();
+        targets(value, &mut found);
+        if pattern.starts_with('#')
+            && let Some(target) = found.first().filter(|t| t.starts_with("./"))
+        {
+            out.push_str(&format!("\t{pattern}{SEP}{target}"));
+        }
     }
     out
 }
@@ -327,11 +356,22 @@ pub(super) struct Workspaces {
     roots: BTreeMap<String, BTreeMap<String, (String, Value)>>,
     configs: BTreeMap<String, TsConfig>,
     projects: BTreeSet<String>,
+    imports: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl Workspaces {
     /// Adds one line of `members`.
     pub(super) fn add(&mut self, line: &str) {
+        if let Some(package) = line.strip_prefix("\t\t\t") {
+            let mut f = package.split('\t');
+            let dir = f.next().unwrap_or_default().to_string();
+            let imports = f
+                .filter_map(|i| i.split_once(SEP))
+                .map(|(p, t)| (p.to_string(), t.to_string()))
+                .collect();
+            self.imports.insert(dir, imports);
+            return;
+        }
         if let Some(dir) = line.strip_prefix("\t\t") {
             self.projects.insert(dir.to_string());
             return;
@@ -422,11 +462,19 @@ impl Workspaces {
             let t = resolve_js_path(p, from, corpus);
             if t == from { String::new() } else { t }
         };
-        if let Some(config) = nearest(from, |d| self.configs.get(d)) {
-            let t = config.resolve(spec, probe);
-            if !t.is_empty() || !config.partial {
+        let config = nearest(from, |d| self.configs.get(d)).map(|c| (c, c.resolve(spec, probe)));
+        if let Some((_, t)) = config.as_ref().filter(|(_, t)| !t.is_empty()) {
+            return t.clone();
+        }
+        // #636: after tsconfig `paths`, as upstream.
+        if spec.starts_with('#') {
+            let t = self.package_import(from, spec, probe);
+            if !t.is_empty() {
                 return t;
             }
+        }
+        if config.is_some_and(|(c, _)| !c.partial) {
+            return String::new();
         }
         let Some(sub) = spec.strip_prefix("@/").filter(|s| !s.is_empty()) else {
             return String::new();
@@ -438,6 +486,26 @@ impl Workspaces {
             .map(|p| probe(&p))
             .find(|t| !t.is_empty())
             .unwrap_or_default()
+    }
+
+    /// Upstream `_resolve_package_import`: the file the `imports` of the nearest `package.json`
+    /// name for `spec`. An exact key wins over a `*` pattern, then the longest prefix.
+    fn package_import(&self, from: &str, spec: &str, probe: impl Fn(&str) -> String) -> String {
+        let Some((dir, imports)) = nearest(from, |d| self.imports.get_key_value(d)) else {
+            return String::new();
+        };
+        let best = imports
+            .iter()
+            .filter_map(|(pattern, target)| match pattern.split_once('*') {
+                Some((pre, suf)) if !suf.contains('*') => {
+                    let star = spec.strip_prefix(pre)?.strip_suffix(suf)?;
+                    Some((pre.len(), target.replacen('*', star, 1)))
+                }
+                Some(_) => None,
+                None => (pattern == spec).then(|| (usize::MAX, target.clone())),
+            })
+            .max_by_key(|(len, _)| *len);
+        best.map_or_else(String::new, |(_, t)| probe(&path::join(&[dir, &t])))
     }
 }
 
