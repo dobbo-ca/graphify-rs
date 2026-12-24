@@ -12,8 +12,12 @@ const UTF_MAX: usize = 4;
 /// Go `utf8.DecodeRune`: the first rune of `b` and its width. Empty input gives
 /// `(RUNE_ERROR, 0)`; an invalid byte gives `(RUNE_ERROR, 1)`.
 pub fn decode_rune(b: &[u8]) -> (char, usize) {
-    if b.is_empty() {
+    let Some(&first) = b.first() else {
         return (RUNE_ERROR, 0);
+    };
+    // ASCII, the usual byte, with no walk over chunks (as Go's `DecodeRune`).
+    if first < 0x80 {
+        return (char::from(first), 1);
     }
     // Rust and Go accept the same sequences, so the first char of the valid prefix is Go's rune,
     // and an invalid first sequence is Go's (RuneError, 1).
