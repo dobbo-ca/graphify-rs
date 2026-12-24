@@ -27,16 +27,16 @@ unsafe fn compress_ni(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
         let (save0, save1) = (s0, s1);
         // A reference: the dead last branches of `rounds!` would else raise `unused_assignments`.
         let m = &mut [_mm_setzero_si128(); 4];
+        for (j, mj) in m.iter_mut().enumerate() {
+            // SAFETY: 16 bytes at offset 16 * j < 64 of the 64-byte block.
+            let v = unsafe { _mm_loadu_si128(block[16 * j..].as_ptr().cast()) };
+            *mj = _mm_shuffle_epi8(v, mask);
+        }
         // Four rounds per step, written out 16 times. As a `for` loop, LLVM left rounds 16..64
         // as a runtime loop with branches and the message words on the stack (#448).
         macro_rules! rounds {
             ($($i:literal)*) => {$({
                 let cur = $i % 4;
-                if $i < 4 {
-                    // SAFETY: 16 bytes at offset 16 * i < 64 of the 64-byte block.
-                    let v = unsafe { _mm_loadu_si128(block[16 * $i..].as_ptr().cast()) };
-                    m[cur] = _mm_shuffle_epi8(v, mask);
-                }
                 // SAFETY: K has 64 words; 4 * i + 4 <= 64.
                 let k = unsafe { _mm_loadu_si128(K[4 * $i..].as_ptr().cast()) };
                 let wk = _mm_add_epi32(m[cur], k);
