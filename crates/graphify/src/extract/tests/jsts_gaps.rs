@@ -122,3 +122,65 @@ fn a_const_steps_aside_for_a_stub_and_for_another_spelling() {
         assert!(nodes.contains(l), "{l}: {nodes:?}");
     }
 }
+
+#[test]
+fn the_methods_of_a_const_value_have_nodes() {
+    let (nodes, calls) = graph(&[(
+        "a.ts",
+        "function helper() {}\n\
+         const api = { run() { helper(); }, deep: { no() {} } } as const;\n\
+         export const CE = class { cn() {} };",
+    )]);
+    assert!(
+        nodes.contains("api.run()") && nodes.contains("CE.cn()"),
+        "{nodes:?}"
+    );
+    assert!(!nodes.contains("api.no()"), "{nodes:?}");
+    assert!(calls.contains(&call("api.run()", "helper()")), "{calls:?}");
+}
+
+#[test]
+fn the_methods_of_a_class_field_belong_to_the_field() {
+    let (nodes, calls) = graph(&[(
+        "a.ts",
+        "function helper() {}\n\
+         class C {\n\
+           h = { onX() { helper(); } };\n\
+           static I = class { im() {} };\n\
+           t: { tm(): void };\n\
+           f: { fm(): void } = () => {};\n\
+         }\n\
+         var a1: { m1(): void } = () => {};",
+    )]);
+    for l in ["C.h.onX()", "C.I.im()", "C.t.tm()", "C.f.fm()", "a1.m1()"] {
+        assert!(nodes.contains(l), "{l}: {nodes:?}");
+    }
+    assert!(
+        !nodes.contains("C.onX()") && !nodes.contains("onX()"),
+        "{nodes:?}"
+    );
+    assert!(calls.contains(&call("C.h.onX()", "helper()")), "{calls:?}");
+}
+
+#[test]
+fn a_type_literal_inside_a_type_argument_makes_no_method() {
+    let (nodes, _) = graph(&[(
+        "a.tsx",
+        "const Dlg: React.FC<{ onOpen(): void }> = () => null;",
+    )]);
+    assert!(!nodes.iter().any(|n| n.contains("onOpen")), "{nodes:?}");
+}
+
+#[test]
+fn a_fields_method_never_takes_a_class_methods_id() {
+    let (nodes, _) = graph(&[(
+        "a.ts",
+        "class C { on = { click() {} }; on_click() {} 'h' = { x() {} }; }",
+    )]);
+    for l in [".on_click()", "C.on.click()", "C.h", "C.h.x()"] {
+        assert!(
+            nodes.iter().any(|n| n == l || n.ends_with(l)),
+            "{l}: {nodes:?}"
+        );
+    }
+}

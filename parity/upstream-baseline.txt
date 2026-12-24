@@ -36,8 +36,8 @@ edges per relation (only in upstream / only in rs):
   invokes: 2 / 3
   method: 2 / 0
   references: 85 / 95
-== gositter: upstream 5858 nodes 11100 edges, rs 16353 nodes 22078 edges
-nodes only in upstream: 68, only in rs: 10563
+== gositter: upstream 5858 nodes 11100 edges, rs 16357 nodes 22082 edges
+nodes only in upstream: 68, only in rs: 10567
 labels differ: 893
 edges per relation (only in upstream / only in rs):
   calls: 126 / 239
@@ -50,7 +50,7 @@ edges per relation (only in upstream / only in rs):
   indirect_call: 9 / 0
   inherits: 13 / 4
   invokes: 0 / 1
-  method: 43 / 4
+  method: 43 / 8
   mixes_in: 6 / 0
   re_exports: 3 / 0
   references: 74 / 167

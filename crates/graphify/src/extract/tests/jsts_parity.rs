@@ -1210,6 +1210,9 @@ type TL = { tm(): void };
             ("a.ts:tv", "method", "a.ts:tv.vsig()"),
             // D-138: an object type alias owns its method signatures.
             ("a.ts:TL", "method", "a.ts:TL.tm()"),
+            // D-342 (#396): upstream gives a const or let value no method.
+            ("a.ts:api", "method", "a.ts:api.run()"),
+            ("a.ts:lo", "method", "a.ts:lo.lom()"),
             ("a.ts:CE.cm()", "calls", "a.ts:helper()"),
             ("a.ts:vo.vm()", "calls", "a.ts:helper()"),
             ("a.ts:mm()", "calls", "a.ts:helper()"),
@@ -1217,15 +1220,7 @@ type TL = { tm(): void };
         ],
         &[],
     );
-    for l in [
-        "api.run()",
-        "run()",
-        "lo.lom()",
-        "lom()",
-        "fm()",
-        "rm2()",
-        "tm()",
-    ] {
+    for l in ["run()", "lom()", "fm()", "rm2()", "tm()"] {
         assert!(!has_node(&nodes, "a.ts", l), "unexpected node {l}");
     }
 }
