@@ -470,7 +470,9 @@ pub struct Result {
     /// `?x` for one in a block, `~x` for a plain one in a macro, `=p` for a `#[path = "p"]`, `+n` for a name that a
     /// top-level `use` or `type` binds. D-410: `.m\tT.m\ti|t\tn|r|m|v\t0|1` for an `impl` method
     /// (inherent or trait, its `self`, `pub`), `.s\tT.m` for one of an `impl` that writes the
-    /// type as a path and `.t\tT` for a type the file declares.
+    /// type as a path and `.t\tT` for a type the file declares. D-411: of the top of the file,
+    /// `.T\tT\tpub\tcfg` for a type, `.u\tname\tpath\torig\tpub\tcfg` for a `use` binding and
+    /// `.g\tpath\tpub\tcfg` for a glob and `.x` for a macro call among its items.
     pub rs_mods: Vec<String>,
     /// #442: callers whose self call is not trusted: `id` when the parser recovered from an
     /// error in the function, `id\0callee` for a `::f()` or `\f()` call.

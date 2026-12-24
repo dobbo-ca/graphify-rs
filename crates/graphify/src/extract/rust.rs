@@ -126,6 +126,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         ex.b.res
             .rs_mods
             .extend(types.iter().map(|t| format!(".t\t{t}")));
+        rs_top_facts(root, src, &mut ex.b.res.rs_mods);
         ex.rust_field_pass(root);
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
@@ -371,6 +372,137 @@ fn crate_imports(
             }
         }
         _ => {}
+    }
+}
+
+/// Each name the `use` tree `n` binds, with the path of its module and its name there; `*` for a
+/// glob, with the path it globs. `prefix` is the path of the lists around `n`.
+fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, String, String)>) {
+    let joined = |p: &str| match prefix {
+        "" => p.to_string(),
+        pre => format!("{pre}::{p}"),
+    };
+    let mut leaf = |bound: &str, path: &str| {
+        out.push((bound.to_string(), path.to_string(), bound.to_string()));
+    };
+    match n.kind() {
+        // `use a::b::{self}` binds `b`.
+        "self" if !prefix.is_empty() => {
+            if let Some((path, name)) = prefix.rsplit_once("::") {
+                leaf(name, path);
+            }
+        }
+        "identifier" => leaf(&node_text(n, src), prefix),
+        "scoped_identifier" => {
+            if let (Some(p), Some(name)) =
+                (n.child_by_field_name("path"), n.child_by_field_name("name"))
+            {
+                leaf(&node_text(name, src), &joined(&node_text(p, src)));
+            }
+        }
+        "use_as_clause" => {
+            let mut inner = Vec::new();
+            if let Some(p) = n.child_by_field_name("path") {
+                use_leaves(p, prefix, src, &mut inner);
+            }
+            if let (Some((_, path, orig)), Some(a)) = (inner.pop(), n.child_by_field_name("alias"))
+            {
+                out.push((node_text(a, src).into_owned(), path, orig));
+            }
+        }
+        "use_wildcard" => {
+            let text = node_text(n, src);
+            let path = text.trim_end_matches('*').trim_end_matches("::");
+            let path = if path.is_empty() {
+                prefix.to_string()
+            } else {
+                joined(path)
+            };
+            out.push(("*".to_string(), path, String::new()));
+        }
+        "scoped_use_list" => {
+            let pre = n
+                .child_by_field_name("path")
+                .map_or_else(|| prefix.to_string(), |p| joined(&node_text(p, src)));
+            if let Some(list) = n.child_by_field_name("list") {
+                use_leaves(list, &pre, src, out);
+            }
+        }
+        "use_list" => {
+            for i in 0..n.named_child_count() {
+                if let Some(c) = n.named_child(i) {
+                    use_leaves(c, prefix, src, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `path` as one from `crate`, `self` or `super`: `x::a` beside `mod x;` is `self::x::a`. `None`
+/// for a path out of this crate.
+fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
+    let first = path.split("::").next().unwrap_or("");
+    match first {
+        "crate" | "self" | "super" => Some(path.to_string()),
+        m if mods.contains(m) => Some(format!("self::{path}")),
+        _ => None,
+    }
+}
+
+/// The names of the `mod` items of the scope `n`.
+fn rs_child_mods(n: Node<'_>, src: &[u8]) -> HashSet<String> {
+    (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .filter(|c| c.kind() == "mod_item")
+        .map(|c| field_text(c, "name", src).into_owned())
+        .collect()
+}
+
+/// The `.T`, `.u` and `.g` facts of [`Result::rs_mods`] of the file `root`.
+fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let mods = rs_child_mods(root, src);
+    let mut cfg = false;
+    for c in (0..root.child_count()).filter_map(|i| root.child(i)) {
+        match c.kind() {
+            "attribute_item" => cfg |= node_text(c, src).contains("cfg"),
+            "line_comment" | "block_comment" => {}
+            // `def!(Pg);` and `include!` can declare or `use` any name.
+            "macro_invocation" => out.push(".x".to_string()),
+            "expression_statement"
+                if c.named_child(0)
+                    .is_some_and(|m| m.kind() == "macro_invocation") =>
+            {
+                out.push(".x".to_string());
+            }
+            kind => {
+                let cfg = u8::from(std::mem::take(&mut cfg));
+                let public = u8::from((0..c.child_count()).filter_map(|i| c.child(i)).any(|v| {
+                    v.kind() == "visibility_modifier"
+                        && matches!(&*node_text(v, src), "pub" | "pub(crate)")
+                }));
+                match kind {
+                    "struct_item" | "enum_item" | "union_item" | "trait_item" => {
+                        let name = field_text(c, "name", src);
+                        out.push(format!(".T\t{name}\t{public}\t{cfg}"));
+                    }
+                    "use_declaration" => {
+                        let mut leaves = Vec::new();
+                        if let Some(a) = c.child_by_field_name("argument") {
+                            use_leaves(a, "", src, &mut leaves);
+                        }
+                        for (name, path, orig) in leaves {
+                            let path = rs_rooted(&path, &mods).unwrap_or_default();
+                            out.push(match name.as_str() {
+                                "*" => format!(".g\t{path}\t{public}\t{cfg}"),
+                                _ => format!(".u\t{name}\t{path}\t{orig}\t{public}\t{cfg}"),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -980,6 +1112,20 @@ fn nested_impl(n: Node<'_>, body: Option<Node<'_>>) -> bool {
     false
 }
 
+/// What a file or an inline `mod` can name, for the types of fields, parameters and `let`s.
+#[derive(Default)]
+struct Scope {
+    /// An imported name to the module path it comes from (`crate::a`), with `\x01` and its name
+    /// there when an `as` renames it.
+    imports: HashMap<String, String>,
+    /// The types it declares.
+    decls: HashSet<String>,
+    /// The paths it globs from this crate, `|` between them; empty when one of them is not certain.
+    globs: String,
+    /// The names that any `use` of it binds.
+    bound: HashSet<String>,
+}
+
 /// Go `builder` plus the fields `rust.go` adds to it.
 struct Ex<'a> {
     b: Builder,
@@ -1008,7 +1154,7 @@ struct Ex<'a> {
     impl_scope: Option<u32>,
     /// Each file or inline `mod` scope to the names it imports from this crate and the types it
     /// declares.
-    scopes: HashMap<u32, (HashMap<String, String>, HashSet<String>)>,
+    scopes: HashMap<u32, Scope>,
     /// How many inline `mod` bodies enclose the item being walked.
     mod_depth: u32,
 }
@@ -1367,13 +1513,23 @@ impl Ex<'_> {
         let mut bound = HashSet::new();
         let mut twice = Vec::new();
         let (mut cfg, mut glob, mut chosen) = (false, false, Vec::new());
+        let mods = rs_child_mods(n, self.src);
+        // An item-level macro can declare what a glob would otherwise bring.
+        let (mut globs, mut unsure) = (Vec::new(), false);
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i) {
                 match c.kind() {
                     "attribute_item" => cfg |= node_text(c, self.src).contains("cfg"),
                     "line_comment" | "block_comment" => {}
+                    "macro_invocation" => unsure = true,
+                    "expression_statement" => {
+                        unsure |= c
+                            .named_child(0)
+                            .is_some_and(|m| m.kind() == "macro_invocation");
+                    }
                     "use_declaration" => {
                         glob |= node_text(c, self.src).contains('*');
+                        unsure |= cfg && node_text(c, self.src).contains('*');
                         if std::mem::take(&mut cfg) {
                             let mut names = HashSet::new();
                             use_names(c.child_by_field_name("argument"), self.src, &mut names);
@@ -1387,7 +1543,23 @@ impl Ex<'_> {
                 && c.kind() == "use_declaration"
                 && let Some(arg) = c.child_by_field_name("argument")
             {
-                crate_imports(arg, None, self.src, &mut imports);
+                let mut leaves = Vec::new();
+                use_leaves(arg, "", self.src, &mut leaves);
+                for (name, path, orig) in leaves {
+                    let Some(path) = rs_rooted(&path, &mods) else {
+                        continue;
+                    };
+                    if name == "*" {
+                        // Under an inline `mod`, `self` and `super` start at that module.
+                        if self.mod_depth == 0 || path.starts_with("crate") {
+                            globs.push(path);
+                        }
+                    } else if name == orig {
+                        imports.insert(name, path);
+                    } else if name != "_" {
+                        imports.insert(name, format!("{path}\x01{orig}"));
+                    }
+                }
                 let mut names = HashSet::new();
                 use_names(Some(arg), self.src, &mut names);
                 twice.extend(names.into_iter().filter_map(|name| bound.replace(name)));
@@ -1418,30 +1590,62 @@ impl Ex<'_> {
         }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
-            match c.kind() {
-                "struct_item" => self.rust_field_types(c, &imports, &decls, n.start_byte()),
-                "mod_item" => {
-                    if let Some(body) = c.child_by_field_name("body") {
-                        self.mod_depth += 1;
-                        self.rust_field_pass(body);
-                        self.mod_depth -= 1;
-                    }
-                }
-                _ => {}
+            if c.kind() == "mod_item"
+                && let Some(body) = c.child_by_field_name("body")
+            {
+                self.mod_depth += 1;
+                self.rust_field_pass(body);
+                self.mod_depth -= 1;
             }
         }
-        self.scopes.insert(n.start_byte(), (imports, decls));
+        let scope = Scope {
+            imports,
+            decls,
+            globs: if unsure {
+                String::new()
+            } else {
+                globs.join("|")
+            },
+            bound,
+        };
+        for i in 0..n.child_count() {
+            if let Some(c) = n.child(i)
+                && c.kind() == "struct_item"
+            {
+                self.rust_field_types(c, &scope, n.start_byte());
+            }
+        }
+        self.scopes.insert(n.start_byte(), scope);
+    }
+
+    /// Whether only a glob of the scope can say what `ty` is.
+    fn by_glob(&self, ty: &str, scope: &Scope) -> bool {
+        !scope.globs.is_empty()
+            && !scope.decls.contains(ty)
+            && !scope.bound.contains(ty)
+            && !self.type_decls.contains_key(ty)
+            && !rust_builtin(ty)
+    }
+
+    /// Adds to `known` the type names under `t` that a glob of the scope may bring.
+    fn glob_known(&self, t: Node<'_>, scope: &Scope, known: &mut HashSet<String>) {
+        if t.kind() == "type_identifier" {
+            let name = node_text(t, self.src);
+            if self.by_glob(&name, scope) {
+                known.insert(name.into_owned());
+            }
+        }
+        for i in 0..t.named_child_count() {
+            if let Some(c) = t.named_child(i) {
+                self.glob_known(c, scope, known);
+            }
+        }
     }
 
     /// The table entry of the type `ty` named in a scope: `crate::a\x01Type` for an imported one,
-    /// empty when the name is not certain.
-    fn type_key(
-        &self,
-        ty: String,
-        imports: &HashMap<String, String>,
-        decls: &HashSet<String>,
-        depth: usize,
-    ) -> String {
+    /// `*crate::a|self::b\x01Type` for one that a glob brings, empty when the name is not certain.
+    fn type_key(&self, ty: String, scope: &Scope, depth: usize) -> String {
+        let (imports, decls) = (&scope.imports, &scope.decls);
         // Two declarations of one name share one node id, so the scope is lost: no binding.
         if self.type_decls.get(&ty).is_some_and(|&c| c > 1) {
             return String::new();
@@ -1452,7 +1656,11 @@ impl Ex<'_> {
             Some(h) if depth > 0 && matches!(h.split("::").next(), Some("self" | "super")) => {
                 String::new()
             }
+            // The file also declares the alias: which one is meant is not known.
+            Some(h) if h.contains('\x01') && self.type_decls.contains_key(&ty) => String::new(),
+            Some(h) if h.contains('\x01') => h.clone(),
             Some(h) => format!("{h}\x01{ty}"),
+            None if self.by_glob(&ty, scope) => format!("*{}\x01{ty}", scope.globs),
             None => ty,
         }
     }
@@ -1466,11 +1674,10 @@ impl Ex<'_> {
             .parent()
             .and_then(|p| p.parent())
             .filter(|p| matches!(p.kind(), "impl_item" | "trait_item"));
-        let Some((imports, decls)) =
-            field_scope(item.unwrap_or(f)).and_then(|s| self.scopes.get(&s))
-        else {
+        let Some(scope) = field_scope(item.unwrap_or(f)).and_then(|s| self.scopes.get(&s)) else {
             return out;
         };
+        let (imports, decls) = (&scope.imports, &scope.decls);
         // Each type parameter to its bounds, `<R: Repo>` and `where R: Repo`. A `where` clause
         // of any other type (`where Pg: Other`) renames nothing.
         let mut bounds: HashMap<String, Vec<Node<'_>>> = HashMap::new();
@@ -1501,10 +1708,15 @@ impl Ex<'_> {
             }
         }
         let none = HashSet::new();
-        let corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
+        let mut corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
+        for b in bounds.values().flatten() {
+            self.glob_known(*b, scope, &mut corpus);
+        }
         let known: HashSet<String> = corpus.iter().chain(bounds.keys()).cloned().collect();
         let type_of = |t: Node<'_>| -> String {
             let written = t;
+            let mut known = known.clone();
+            self.glob_known(t, scope, &mut known);
             let Some(mut ty) = field_type_name(t, &none, &known, src) else {
                 return String::new();
             };
@@ -1520,7 +1732,7 @@ impl Ex<'_> {
                 }
                 ty = hits.swap_remove(0);
             }
-            let key = self.type_key(ty, imports, decls, mod_depth(f));
+            let key = self.type_key(ty, scope, mod_depth(f));
             if !key.is_empty() && rs_wrapped(written, src) {
                 return format!("\x02{key}");
             }
@@ -1588,13 +1800,7 @@ impl Ex<'_> {
     }
 
     /// Records the declared type of each named field of the struct `n` (see [`field_type_name`]).
-    fn rust_field_types(
-        &mut self,
-        n: Node<'_>,
-        imports: &HashMap<String, String>,
-        decls: &HashSet<String>,
-        scope: u32,
-    ) {
+    fn rust_field_types(&mut self, n: Node<'_>, names: &Scope, scope: u32) {
         let name = field_text(n, "name", self.src);
         let Some(body) = n.child_by_field_name("body") else {
             return;
@@ -1607,7 +1813,13 @@ impl Ex<'_> {
             &HashSet::new(),
             self.src,
         );
-        let known: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
+        let mut known: HashSet<String> = names
+            .decls
+            .iter()
+            .chain(names.imports.keys())
+            .cloned()
+            .collect();
+        self.glob_known(body, names, &mut known);
         for i in 0..body.named_child_count() {
             let Some(f) = body.named_child(i) else {
                 continue;
@@ -1620,7 +1832,7 @@ impl Ex<'_> {
                 .child_by_field_name("type")
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
-            let mut ty = self.type_key(ty, imports, decls, self.mod_depth as usize);
+            let mut ty = self.type_key(ty, names, self.mod_depth as usize);
             if !ty.is_empty()
                 && f.child_by_field_name("type")
                     .is_some_and(|t| rs_wrapped(t, self.src))
