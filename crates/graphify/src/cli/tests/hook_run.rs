@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::maint_util::{git_run, install_ok, status_ok, text, uninstall_ok, write_exec};
-use super::{HOOK_END, HOOK_MARKER, MANAGED_GIT_HOOKS, block_span, hook_install, hook_script};
+use super::{
+    HOOK_END, HOOK_MARKER, MANAGED_GIT_HOOKS, block_span, driver_command, hook_install, hook_script,
+};
 use crate::testutil::TempDir;
 
 const STARTED: &str = "updating the graph in the background";
@@ -429,4 +431,26 @@ fn husky_hooks_go_to_the_user_directory() {
     assert!(!r.root.join(".git/hooks/post-commit").exists());
     let status = status_ok(&r.root);
     assert!(status.contains("post-commit: installed\n"), "{status}");
+}
+
+/// #604 (D-441): `sh` and git expand nothing in the graphify path of the merge driver.
+#[test]
+fn merge_driver_path_is_not_expanded() {
+    assert_eq!(
+        driver_command("/o/graph ify"),
+        "\"/o/graph ify\" merge-driver %O %A %B"
+    );
+    let tmp = TempDir::new();
+    let path = "/x/$(touch ran)`touch ran`$HOME%A/graphify";
+    let driver = driver_command(path);
+    let word = driver.strip_suffix(" merge-driver %O %A %B").expect("args");
+    // git turns `%%` back into `%` before `sh` sees the command
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf %s {}", word.replace("%%", "%")))
+        .current_dir(tmp.path())
+        .output()
+        .expect("sh");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), path);
+    assert!(!tmp.join("ran").exists());
 }
