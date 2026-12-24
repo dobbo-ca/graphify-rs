@@ -321,3 +321,21 @@ fn test_config_needs_git() {
         );
     }
 }
+
+/// #641: a `git rev-parse` that does not end (an `include.path` to a FIFO) is stopped.
+#[cfg(unix)]
+#[test]
+fn test_git_head_stops_a_hung_git() {
+    let t = TempDir::new();
+    let fifo = t.path().join("fifo");
+    let ran = |c: &mut Command| c.status().is_ok_and(|s| s.success());
+    assert!(ran(Command::new("git").args(["init", "-q"]).arg(t.path())));
+    assert!(ran(Command::new("mkfifo").arg(&fifo)));
+    let config = t.path().join(".git/config");
+    let old = std::fs::read_to_string(&config).expect("config");
+    let include = format!("[include]\n\tpath = {}\n", fifo.display());
+    std::fs::write(&config, old + &include).expect("config");
+    let start = std::time::Instant::now();
+    assert_eq!(git_head(t.path()), "");
+    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+}

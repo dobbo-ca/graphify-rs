@@ -11,10 +11,10 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use gostd::filepath::{abs, clean, dir, eval_symlinks, is_abs, join, rel};
 use gostd::regexp::Regexp;
@@ -29,7 +29,7 @@ use super::outfp::{
 use super::semantic::{SemanticOpts, enrich};
 use super::{Error, Out, msg, path_error};
 use crate::cache::{self, Cache, Entry, Output, StatEntry, StatIndex};
-use crate::detect::{self, WalkReport, go_lossy};
+use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::extract::{self, Result as ExtractResult};
 use crate::model::Graph;
 use crate::{STACK_BYTES, analyze, cluster, export, fsutil, graph, query, report, security, ts};
@@ -106,6 +106,9 @@ fn getenv(k: &str) -> String {
 fn getwd() -> io::Result<String> {
     abs(Path::new(".")).map(|p| path_str(&p))
 }
+
+/// How long a `git` over the repository may take.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether a `filepath.Rel` result leaves its base (`..` or `../...`).
 fn escapes(rel: &str) -> bool {
@@ -354,9 +357,9 @@ pub(super) fn root_usable(rec: &str, base: &str) -> bool {
 
 /// Go `gitPath(root, "--show-toplevel")` (`maintenance.go:59`), `None` where Go errors.
 fn git_toplevel(root: &str) -> Option<String> {
-    let out = Command::new("git")
-        .args(["-C", root, "rev-parse", "--show-toplevel"])
-        .output()
+    let mut cmd = hardened_git(Path::new(root));
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    let out = output_within(&mut cmd, GIT_TIMEOUT)
         .ok()
         .filter(|o| o.status.success())?;
     let mut p = trim_space(&go_lossy(&out.stdout)).to_string();
@@ -2345,11 +2348,21 @@ fn validate_report(
 }
 
 /// Go `gitChangedFiles`: the files that differ from HEAD in the working tree; none if git fails.
+/// The repository is untrusted (D-440): no filter or hook runs, and a submodule is not entered.
 fn git_changed_files(root: &str) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .args(["-C", root, "diff", "--name-only", "HEAD"])
-        .output()
-    else {
+    let dir = Path::new(root);
+    let Some(off) = programs_off(dir).filter(|_| !git_may_fetch(dir)) else {
+        return Vec::new();
+    };
+    let mut cmd = hardened_git(dir);
+    cmd.args(off).args([
+        "diff",
+        "--name-only",
+        "--no-ext-diff",
+        "--ignore-submodules=dirty",
+        "HEAD",
+    ]);
+    let Ok(out) = output_within(&mut cmd, GIT_TIMEOUT) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -2360,6 +2373,44 @@ fn git_changed_files(root: &str) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// The `-c` arguments that turn off each configured filter and hook, so `git diff` starts none
+/// (`core.hooksPath` does not reach a hook defined in config); `None` if they cannot be listed
+/// or one has a name that `-c` cannot carry.
+fn programs_off(dir: &Path) -> Option<Vec<String>> {
+    let mut cmd = hardened_git(dir);
+    cmd.args([
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter|hook)\.",
+    ]);
+    let out = output_within(&mut cmd, GIT_TIMEOUT).ok()?;
+    // 1 is no match.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let mut set = vec!["core.hooksPath=/dev/null".to_string()];
+    for key in out.stdout.split(|&c| c == 0).filter(|k| !k.is_empty()) {
+        let (name, _) = std::str::from_utf8(key).ok()?.rsplit_once('.')?;
+        if name.contains('=') {
+            return None;
+        }
+        if name.starts_with("filter.") {
+            set.extend(
+                ["clean=", "smudge=", "process=", "required=false"].map(|v| format!("{name}.{v}")),
+            );
+        } else {
+            set.push(format!("{name}.enabled=false"));
+        }
+    }
+    Some(
+        set.into_iter()
+            .flat_map(|v| ["-c".to_string(), v])
+            .collect(),
+    )
 }
 
 #[cfg(test)]

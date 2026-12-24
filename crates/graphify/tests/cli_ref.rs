@@ -229,33 +229,19 @@ fn ref_runs_no_smudge_filter() {
 
 #[cfg(unix)]
 #[test]
-fn ref_removes_a_worktree_an_interrupted_run_left() {
+fn ref_removes_a_checkout_an_interrupted_run_left() {
     let d = repo();
     // a dead pid that differs per test run, so a leftover of a failed run cannot collide
     let stale = std::env::temp_dir().join(format!(
         "graphify-ref-deadbeef0000-{}",
         4_000_000_000u32 - std::process::id()
     ));
-    git(
-        d.path(),
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            stale.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
+    // Made in one rename: the `--ref` of a parallel test removes any dead run's directory.
+    let made = TempDir::new();
+    made.write("checkout/a.go", V1);
+    std::fs::rename(made.join("checkout"), &stale).unwrap();
     let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(d.path())
-        .args(["worktree", "list"])
-        .output()
-        .unwrap();
-    let list = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(!list.contains("graphify-ref-"), "{list}");
     assert!(!stale.exists());
 }
 
@@ -409,6 +395,182 @@ fn a_directory_named_at_does_not_share_the_top_cache() {
     }
 }
 
+// ---------------------------------------------------------------- D-440: a hostile repository
+
+/// #640: no program the repository's config names runs for `--ref`, and a committed
+/// `graphify-out` link in the revision takes none of the build's writes (#633).
+#[cfg(unix)]
+#[test]
+fn ref_runs_nothing_the_repository_config_names() {
+    let d = TempDir::new();
+    let marker = TempDir::new();
+    let mark = marker.join("ran");
+    let outside = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    d.write(".gitattributes", "*.go filter=evil\n");
+    d.write("a.go", V1);
+    std::os::unix::fs::symlink(outside.path(), d.join("graphify-out")).unwrap();
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "v1"]);
+    git(d.path(), &c);
+    std::fs::remove_file(d.join("graphify-out")).unwrap();
+    let run = format!("touch {}; cat", mark.display());
+    for (k, v) in [
+        ("filter.evil.smudge", run.as_str()),
+        ("core.fsmonitor", &run),
+        ("hook.evil.command", &run),
+        ("hook.evil.event", "post-checkout"),
+        ("hook.evil.event", "reference-transaction"),
+    ] {
+        git(d.path(), &["config", "--add", k, v]);
+    }
+    // a global commit hook of the machine may have written there already
+    let count = || std::fs::read_dir(outside.path()).unwrap().count();
+    let before = count();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{} {}", r.stdout, r.stderr);
+    assert!(!mark.exists(), "a program of the repository ran");
+    assert_eq!(count(), before);
+}
+
+/// #633: a `graphify-out` or `graphify-out/refs` link that leaves its directory is not written.
+#[cfg(unix)]
+#[test]
+fn ref_does_not_write_through_a_link() {
+    for link in ["graphify-out", "graphify-out/refs"] {
+        let d = repo();
+        let outside = TempDir::new();
+        std::fs::create_dir_all(d.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.join(link)).unwrap();
+        let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+        assert_eq!(r.code, Some(1), "{link}: {}", r.stderr);
+        assert!(r.stderr.contains("leaves its directory"), "{}", r.stderr);
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "{link}"
+        );
+    }
+}
+
+/// The `git diff` of a bare `affected` starts no clean filter or config hook.
+#[cfg(unix)]
+#[test]
+fn affected_runs_nothing_the_repository_config_names() {
+    let d = repo();
+    let marker = TempDir::new();
+    let mark = marker.join("ran");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    d.write(".gitattributes", "*.go filter=a.b\n");
+    let run = format!("touch {}; cat", mark.display());
+    for (k, v) in [
+        ("filter.a.b.clean", run.as_str()),
+        ("core.fsmonitor", &run),
+        ("hook.evil.command", &run),
+        ("hook.evil.event", "post-index-change"),
+    ] {
+        git(d.path(), &["config", k, v]);
+    }
+    let r = go(&d, &["affected"]);
+    assert!(
+        r.stdout.contains("changed files (from git): a.go"),
+        "{} {}",
+        r.stdout,
+        r.stderr
+    );
+    assert!(!mark.exists(), "a program of the repository ran");
+}
+
+/// An object the revision lacks (a partial clone) fails, and nothing is cached: `git checkout`
+/// itself exits 0.
+#[test]
+fn ref_of_a_revision_with_a_missing_blob_is_an_error() {
+    let d = repo();
+    let blob = sha(d.path(), "HEAD~1:a.go");
+    let object = d.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    std::fs::remove_file(object).unwrap();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("lacks 1 of its objects"), "{}", r.stderr);
+    let cached = d.join("graphify-out/refs").join(sha(d.path(), "HEAD~1"));
+    assert!(!cached.join("top/graph.json").exists());
+}
+
+/// A link committed at the scan root does not take the build, or its delete, outside.
+#[cfg(unix)]
+#[test]
+fn ref_does_not_follow_a_link_at_the_scan_root() {
+    let d = TempDir::new();
+    let outside = TempDir::new();
+    outside.write("graphify-out/keep", "mine");
+    git(d.path(), &["init", "-q"]);
+    std::os::unix::fs::symlink(outside.path(), d.join("sub")).unwrap();
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "link"]);
+    git(d.path(), &c);
+    std::fs::remove_file(d.join("sub")).unwrap();
+    d.write("sub/a.go", V1);
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "dir"]);
+    git(d.path(), &c);
+    let r = run_in(&d.join("sub"), &["def", "Old", "--ref", "HEAD~1"], &[]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("link out of the repository"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(common::read(&outside.join("graphify-out/keep")), "mine");
+}
+
+/// `git worktree prune` would empty the target of a linked `.git/worktrees`.
+#[cfg(unix)]
+#[test]
+fn ref_leaves_the_target_of_a_linked_worktrees_directory() {
+    let d = repo();
+    let outside = TempDir::new();
+    outside.write("docs/f", "mine");
+    std::os::unix::fs::symlink(outside.path(), d.join(".git/worktrees")).unwrap();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(common::read(&outside.join("docs/f")), "mine");
+}
+
+/// An `error:` line of a checkout that writes every file is no failure.
+#[test]
+fn ref_takes_a_revision_whose_checkout_only_complains() {
+    let d = repo();
+    d.write(".gitattributes", "*.go working-tree-encoding=NOPE\n");
+    git(d.path(), &["add", ".gitattributes"]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "attr"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+/// A case-insensitive disk cannot hold both `A` and `a/`, and the checkout still exits 0.
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_of_a_checkout_that_drops_a_file_is_an_error() {
+    let d = repo();
+    let blob = sha(d.path(), "HEAD:a.go");
+    for name in ["A", "a/b.go"] {
+        let entry = format!("100644,{blob},{name}");
+        git(d.path(), &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    git(d.path(), &["rm", "-q", "--cached", "a.go"]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "collide"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("was not written"), "{}", r.stderr);
+}
+
 #[test]
 fn a_subdirectory_named_like_a_cache_file_does_not_collide_with_its_parent() {
     let d = TempDir::new();
@@ -435,4 +597,38 @@ fn a_subdirectory_named_like_a_cache_file_does_not_collide_with_its_parent() {
         let r = run_in(&d.join(cwd), &["def", name, "--ref", "HEAD"], &env);
         assert_eq!(r.code, Some(0), "{cwd}: {}", r.stderr);
     }
+}
+
+/// `Util.c -> util.c` beside `util.c`: the file takes the link's place, and no source is lost.
+#[cfg(target_os = "macos")]
+#[test]
+fn ref_takes_a_link_and_a_file_that_differ_only_in_case() {
+    let d = repo();
+    d.write("target", "util.go");
+    git(d.path(), &["hash-object", "-w", "target"]);
+    let link = sha_of_file(d.path(), "target");
+    let blob = sha(d.path(), "HEAD:a.go");
+    for entry in [
+        format!("120000,{link},Util.go"),
+        format!("100644,{blob},util.go"),
+    ] {
+        git(d.path(), &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "links"]);
+    git(d.path(), &c);
+    let r = go(&d, &["def", "New", "--ref", "HEAD"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+/// The id of the blob a file would be.
+#[cfg(target_os = "macos")]
+fn sha_of_file(d: &Path, file: &str) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(d)
+        .args(["hash-object", file])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
 }

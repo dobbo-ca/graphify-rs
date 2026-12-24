@@ -449,7 +449,7 @@ fn nudge_allowed(payload: &std::collections::BTreeMap<String, Value>, out: &Path
 }
 
 /// Whether `out` is a symlink that leaves the directory holding it.
-fn escapes(out: &Path) -> bool {
+pub(super) fn escapes(out: &Path) -> bool {
     // Without a trailing `/`, which would make the test follow the link.
     let out = &out.components().collect::<std::path::PathBuf>();
     if !out.is_symlink() {
