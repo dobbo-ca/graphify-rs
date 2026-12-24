@@ -478,6 +478,11 @@ impl CsIndex<'_> {
     /// several), then the parent namespaces, then a name unique in the corpus: "^" when that is a
     /// nested type, which has no node.
     // ponytail: no `using static`; aliases are seen only through types.
+    /// #489: the type `name` declared in namespace `ns`.
+    pub(crate) fn type_in(&self, ns: &str, name: &str) -> Option<&str> {
+        self.by_ns.get(&format!("{name}\0{ns}")).map(String::as_str)
+    }
+
     /// #493: a declared type read from `from`: a type nested in `from` comes before any other
     /// of that name (C# name lookup), else as `resolve`.
     fn resolve_type(&self, name: &str, from: &str) -> String {

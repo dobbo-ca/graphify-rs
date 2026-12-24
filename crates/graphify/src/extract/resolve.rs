@@ -2020,6 +2020,7 @@ fn resolve_all(
     cpp.fold_members(&mut nodes, &mut edges);
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
+    super::razor::bind_csharp(results, &cs, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);

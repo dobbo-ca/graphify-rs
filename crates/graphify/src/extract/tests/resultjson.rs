@@ -224,6 +224,7 @@ fn full() -> Result {
         cpp_types: vec![s(23)],
         py_props: Vec::new(),
         py_fixtures: Vec::new(),
+        razor_injects: vec!["1 Svc App.Data".to_string()],
         pas: vec![s(25)],
         go_fields: vec![
             "Handler q Query".to_string(),
