@@ -3987,6 +3987,9 @@ impl<'a> Binder<'a, '_> {
                         && r.file.ends_with(".py")
                         && self.nested.contains(self_def())
                     {
+                        // D-360: a foreign method is no method of this name.
+                        here = Cow::Owned(keep(&here, |id| !foreign(id)));
+                        all = Cow::Owned(keep(&all, |id| !foreign(id)));
                         let free = |id: &str| text(owner, id).is_empty();
                         // Dropping methods must not make a name unique that they made ambiguous
                         // for an ordinary caller. This is stricter than `disambiguate`, which can

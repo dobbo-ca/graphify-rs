@@ -58,6 +58,22 @@ fn test_foreign_family_is_no_rival_of_a_call() {
 }
 
 #[test]
+fn test_foreign_method_hides_no_function_from_a_nested_class() {
+    let src = [
+        (
+            "app/caller.py",
+            "class Outer:\n    class Inner:\n        def run(self):\n            helper()\n",
+        ),
+        ("app/sub/mod.py", "def helper():\n    pass\n"),
+        ("app/Lib.java", "class Lib { void helper() {} }\n"),
+    ];
+    assert_eq!(
+        targets(&src, "app/caller.py", "calls"),
+        one("app/sub/mod.py", "INFERRED")
+    );
+}
+
+#[test]
 fn test_foreign_family_adds_no_unimported_guess() {
     // JS/TS has no lone-survivor guess, and a JVM receiver names a type.
     let js = [
