@@ -2744,6 +2744,24 @@ struct RsCrates {
     twice: HashSet<String>,
     /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
     pointer_methods: HashSet<String>,
+    /// D-410: a method id to its file, `T.m` and each `impl` that gives it.
+    methods: HashMap<String, (String, String, Vec<RsImpl>)>,
+    /// A file and a type it declares.
+    types: HashSet<(String, String)>,
+    /// The types that an `impl Deref` of the corpus names.
+    deref: HashSet<String>,
+    /// `T.m` of the inherent `impl`s to the files of an impl that declare no `T` of their own.
+    foreign: HashMap<String, HashSet<String>>,
+}
+
+/// One `impl` of a method: a trait's, its `self` (see `rust_self_kind`), `pub`, and whether the
+/// impl writes the type as a path.
+#[derive(Clone, Copy)]
+struct RsImpl {
+    of_trait: bool,
+    on: char,
+    public: bool,
+    scoped: bool,
 }
 
 impl RsCrates {
@@ -2796,6 +2814,7 @@ impl RsCrates {
                 me.mods.insert(d.id.clone(), d.mods.clone());
             }
             me.mount(r, corpus);
+            me.impls(r);
             me.pointer_methods.extend(r.nodes.iter().filter_map(|n| {
                 let m = ["Arc.", "Rc.", "Box."]
                     .iter()
@@ -2841,6 +2860,102 @@ impl RsCrates {
         me
     }
 
+    /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
+    fn impls(&mut self, r: &Result) {
+        let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
+        for m in &r.rs_mods {
+            let mut p = m.split('\t');
+            match (p.next(), p.next()) {
+                (Some(".t"), Some(t)) => {
+                    self.types.insert((r.file.clone(), t.to_string()));
+                }
+                (Some(".d"), Some(t)) => {
+                    self.deref.insert(t.to_string());
+                }
+                (Some(".m"), Some(label)) => {
+                    let kind = p.next();
+                    let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
+                    of.entry(label).or_default().push(RsImpl {
+                        of_trait: kind == Some("t"),
+                        on,
+                        public: p.next() == Some("1"),
+                        scoped: false,
+                    });
+                }
+                // The `.s` of a method follows its `.m`.
+                (Some(".s"), Some(label)) => {
+                    if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut()) {
+                        i.scoped = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for n in &r.nodes {
+            let Some(label) = n.label.strip_suffix("()") else {
+                continue;
+            };
+            if let Some(impls) = of.get(label) {
+                self.methods.insert(
+                    n.id.clone(),
+                    (r.file.clone(), label.to_string(), impls.clone()),
+                );
+            }
+        }
+        for (label, impls) in of {
+            let ty = label.split('.').next().unwrap_or("");
+            if impls.iter().any(|i| !i.of_trait)
+                && !self.types.contains(&(r.file.clone(), ty.to_string()))
+            {
+                self.foreign
+                    .entry(label.to_string())
+                    .or_default()
+                    .insert(r.file.clone());
+            }
+        }
+    }
+
+    /// D-410: whether `x.m()` in `caller`, `x` of the type that holds the method `id`, is that
+    /// method for certain. `rustc` can pick another one: no `self` to take `x`, a trait method
+    /// before an inherent one of another `self`, an inherent method in another file, the one of a
+    /// namesake written as a path, or one of the `Deref` target.
+    fn method_of(&self, id: &str, caller: &str) -> bool {
+        let Some((file, label, all)) = self.methods.get(id) else {
+            return true;
+        };
+        let (ty, _) = label.split_once('.').unwrap_or((label, ""));
+        let own = self.types.contains(&(file.clone(), ty.to_string()));
+        let impls: Vec<&RsImpl> = all.iter().filter(|i| !(i.scoped && own)).collect();
+        let inherent: HashSet<char> = impls.iter().filter(|i| !i.of_trait).map(|i| i.on).collect();
+        let of_trait: HashSet<char> = impls.iter().filter(|i| i.of_trait).map(|i| i.on).collect();
+        if impls.iter().all(|i| i.on == 'n') {
+            return false;
+        }
+        if !inherent.is_empty() && !of_trait.is_empty() && inherent != of_trait {
+            return false;
+        }
+        if inherent.is_empty()
+            && self
+                .foreign
+                .get(label)
+                .is_some_and(|f| f.iter().any(|f| f != file))
+        {
+            return false;
+        }
+        !(of_trait.is_empty()
+            && caller != file
+            && self.deref.contains(ty)
+            && impls.iter().all(|i| !i.public))
+    }
+
+    /// The crate roots whose `mod` declarations lead to `file`.
+    fn roots(&self, file: &str, corpus: &Corpus) -> HashSet<String> {
+        self.chains(file, corpus)
+            .into_iter()
+            .filter_map(|c| c.into_iter().next())
+            .collect()
+    }
+
     /// Reads the mounts and bindings of one file ([`Result::rs_mods`]).
     fn mount(&mut self, r: &Result, corpus: &Corpus) {
         let base = path::base(&r.file);
@@ -2854,6 +2969,9 @@ impl RsCrates {
         };
         let child = |m: &str| [format!("{under}{m}.rs"), format!("{under}{m}/mod.rs")];
         for m in &r.rs_mods {
+            if m.starts_with('.') {
+                continue;
+            }
             if let Some(p) = m.strip_prefix('=') {
                 let mut at: Vec<&str> = Vec::new();
                 for s in p.split('/') {
@@ -2983,20 +3101,14 @@ impl RsCrates {
         // With no `lib.rs` or `main.rs` in the corpus there is no declaration to follow.
         let rootless =
             rs_module_files(from, "crate", corpus).is_empty() && !self.path_mounted(from);
-        let roots = |f: &str| -> HashSet<String> {
-            self.chains(f, corpus)
-                .into_iter()
-                .filter_map(|c| c.into_iter().next())
-                .collect()
-        };
-        let mine = roots(from);
+        let mine = self.roots(from, corpus);
         let mut files: Vec<String> = if rootless {
             rs_module_files(from, path, corpus)
         } else if rs_root_path(path) {
             self.root_file(from, path, corpus).into_iter().collect()
         } else {
             let mut files = rs_module_files(from, path, corpus);
-            files.retain(|f| !mine.is_empty() && mine.is_subset(&roots(f)));
+            files.retain(|f| !mine.is_empty() && mine.is_subset(&self.roots(f, corpus)));
             files
         };
         if files.is_empty() && mine.len() > 1 {
@@ -3094,13 +3206,27 @@ fn rs_spec(from: &str, spec: &str, corpus: &Corpus) -> String {
 /// `lib.rs` and `main.rs` for the crate root. Empty when the path leaves the file tree (an inline
 /// module, a path above the root) or `from` is not under a `src/`.
 fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
-    let (root, rel) = match from.find("/src/") {
+    let (mut root, mut rel) = match from.find("/src/") {
         Some(i) => (&from[..i + 5], &from[i + 5..]),
         None => match from.strip_prefix("src/") {
             Some(r) => ("src/", r),
             None => return Vec::new(),
         },
     };
+    // D-410: a `lib.rs` in a directory that is no module (`[lib] path = "src/lib/lib.rs"`) is the
+    // crate root of the files beside and below it.
+    let mut d = rel;
+    while let Some((dir, _)) = d.rsplit_once('/') {
+        let at = format!("{root}{dir}");
+        if corpus.contains(&format!("{at}/lib.rs"))
+            && !corpus.contains(&format!("{at}/mod.rs"))
+            && !corpus.contains(&format!("{at}.rs"))
+        {
+            (root, rel) = from.split_at(at.len() + 1);
+            break;
+        }
+        d = dir;
+    }
     // A file under `src/bin/` is a crate root of its own: `crate::` is not the library.
     if rel.starts_with("bin/") {
         return Vec::new();
@@ -3947,10 +4073,19 @@ impl<'a> Binder<'a, '_> {
                         })
                         .filter(|t| !t.is_empty())
                         .collect();
-                    if cls.len() == 1
-                        && hits.len() == 1
-                        && !(wrapped && self.rs_crates.pointer_methods.contains(&c.callee))
+                    // Rust: a pointer's own method, or one `rustc` may not pick, binds to
+                    // nothing, by type or by name.
+                    let rust = langfamily::of(&r.file) == "rust";
+                    if rust
+                        && wrapped
+                        && (typed.is_empty() || self.rs_crates.pointer_methods.contains(&c.callee))
                     {
+                        continue;
+                    }
+                    if cls.len() == 1 && hits.len() == 1 {
+                        if rust && !self.rs_crates.method_of(&hits[0], &r.file) {
+                            continue;
+                        }
                         tgt.clone_from(&hits[0]);
                     }
                 }
@@ -4580,6 +4715,18 @@ impl<'a> Binder<'a, '_> {
                         }
                         here = Cow::Owned(keep(&surv, |id| text(id_file, id) == r.file));
                         all = Cow::Owned(surv);
+                    }
+                    // D-410: a file that two crate roots mount reads a qualifier or a receiver
+                    // name under both: only what both mount answers.
+                    if !c.recv.is_empty() && langfamily::of(&r.file) == "rust" {
+                        let mine = self.rs_crates.roots(&r.file, corpus);
+                        if mine.len() > 1 {
+                            let both = |id: &str| {
+                                mine.is_subset(&self.rs_crates.roots(text(id_file, id), corpus))
+                            };
+                            here = Cow::Owned(keep(&here, both));
+                            all = Cow::Owned(keep(&all, both));
+                        }
                     }
                     // Two types in one file can each own a method of the same name; a bare call
                     // then has no unambiguous local target, so fall through to disambiguate.

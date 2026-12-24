@@ -120,6 +120,12 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             true
         });
         count_type_decls(root, src, &mut ex.type_decls);
+        // D-410.
+        let mut types: Vec<&String> = ex.type_decls.keys().collect();
+        types.sort();
+        ex.b.res
+            .rs_mods
+            .extend(types.iter().map(|t| format!(".t\t{t}")));
         ex.rust_field_pass(root);
         ex.rust_items(root);
         // After the functions and types, so a new node's id steps aside for theirs.
@@ -630,12 +636,22 @@ fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
     }
 }
 
+/// Whether an identifier under `n` is `name`.
+fn rust_names(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    n.kind() == "identifier" && node_text(n, src).trim_start_matches("r#") == name
+        || (0..n.child_count())
+            .filter_map(|i| n.child(i))
+            .any(|c| rust_names(c, name, src))
+}
+
 /// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
 /// `Some(x)` or `S { .. }` pattern name no binding.
 fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
     let Some(n) = n else { return false };
     match n.kind() {
-        "identifier" | "shorthand_field_identifier" => node_text(n, src) == name,
+        "identifier" | "shorthand_field_identifier" => {
+            node_text(n, src).trim_start_matches("r#") == name
+        }
         "scoped_identifier"
         | "scoped_type_identifier"
         | "generic_type"
@@ -842,6 +858,35 @@ fn local_type<'l>(
         p = n.parent();
     }
     (p == func).then_some(t)
+}
+
+/// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
+fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
+    let Some(ps) = m.child_by_field_name("parameters") else {
+        return 'n';
+    };
+    for p in (0..ps.named_child_count()).filter_map(|i| ps.named_child(i)) {
+        let ty = match p.kind() {
+            "self_parameter" => node_text(p, src),
+            "parameter"
+                if p.child_by_field_name("pattern")
+                    .is_some_and(|x| node_text(x, src) == "self") =>
+            {
+                match p.child_by_field_name("type") {
+                    Some(t) => node_text(t, src),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        return match ty.strip_prefix('&') {
+            // `&'a mut self`: the lifetime sits before `mut`.
+            Some(r) if r.split([' ', '\t', '\n']).any(|w| w == "mut") => 'm',
+            Some(_) => 'r',
+            None => 'v',
+        };
+    }
+    'n'
 }
 
 /// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
@@ -1446,6 +1491,7 @@ impl Ex<'_> {
             key
         };
         let mut rest = Vec::new();
+        let mut hidden = Vec::new();
         walk(Some(f), |n| {
             match n.kind() {
                 "function_item" => return n == f,
@@ -1469,7 +1515,8 @@ impl Ex<'_> {
                             {
                                 ty.clear();
                             }
-                            bind_type(&mut out, &node_text(p, src), &ty);
+                            let p = node_text(p, src);
+                            bind_type(&mut out, p.trim_start_matches("r#"), &ty);
                         }
                         _ => rest.extend(pat),
                     }
@@ -1478,12 +1525,23 @@ impl Ex<'_> {
                     rest.extend(n.child_by_field_name("pattern"));
                 }
                 "closure_parameters" => rest.push(n),
+                // A block `const p` or `static p` is what `p` names there.
+                "const_item" | "static_item" => hidden.extend(n.child_by_field_name("name")),
+                // A macro that is given `p` can bind it anew (`bind!(p, q)`).
+                "macro_invocation" => {
+                    let name = field_text(n, "macro", src);
+                    if !macro_args_are_exprs(name.rsplit("::").next().unwrap_or("")) {
+                        hidden.push(n);
+                    }
+                }
                 _ => {}
             }
             true
         });
         for (name, ty) in &mut out {
-            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src)) {
+            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src))
+                || hidden.iter().any(|h| rust_names(*h, name, src))
+            {
                 ty.clear();
             }
         }
@@ -1679,10 +1737,35 @@ impl Ex<'_> {
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
+        let trait_ = n
+            .child_by_field_name("trait")
+            .map(|t| rust_type_name(Some(t), self.src));
+        let written = n
+            .child_by_field_name("type")
+            .map(|t| node_text(t, self.src));
+        let written = written.as_deref().unwrap_or("");
+        let path = written.split('<').next().unwrap_or("");
+        let scoped = path.contains("::") && !path.starts_with("self::");
+        if trait_.as_deref() == Some("Deref") {
+            self.b.res.rs_mods.push(format!(".d\t{type_name}"));
+        }
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             if m.kind() == "function_item" {
                 self.rust_method(type_name, &type_id, m, false);
+                let name = field_text(m, "name", self.src);
+                let kind = if trait_.is_some() { 't' } else { 'i' };
+                let on = rust_self_kind(m, self.src);
+                let public = u8::from(
+                    (0..m.child_count())
+                        .filter_map(|i| m.child(i))
+                        .any(|c| c.kind() == "visibility_modifier"),
+                );
+                let mods = &mut self.b.res.rs_mods;
+                mods.push(format!(".m\t{type_name}.{name}\t{kind}\t{on}\t{public}"));
+                if scoped {
+                    mods.push(format!(".s\t{type_name}.{name}"));
+                }
             }
         }
     }
@@ -1912,10 +1995,16 @@ impl Ex<'_> {
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
                                         .or_else(|| local_type(&locals, f, func, src))
-                                    // `\x02`: the pointer answers these itself.
-                                    && !(t.starts_with('\x02')
-                                        && RS_POINTER_METHODS.contains(&&*node_text(fld, src)))
                                 {
+                                    // `\x02`: the pointer answers these itself, so a bare `\x02`
+                                    // tells the resolver that the call binds to nothing.
+                                    let t = if t.starts_with('\x02')
+                                        && RS_POINTER_METHODS.contains(&&*node_text(fld, src))
+                                    {
+                                        "\x02"
+                                    } else {
+                                        t
+                                    };
                                     recv = format!("{RS_TYPED_RECV}{t}\0{recv}");
                                 }
                                 self.b
