@@ -49,7 +49,7 @@ fn test_hook_install() {
     );
     assert!(is_exec(&pc), "post-commit is not executable");
     assert!(
-        std::fs::read(&foreign).unwrap().starts_with(FOREIGN),
+        std::fs::read(&foreign).unwrap().ends_with(b"\necho mine\n"),
         "foreign post-merge hook was overwritten"
     );
 }

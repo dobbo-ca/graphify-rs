@@ -131,9 +131,21 @@ fn sequences_rebuild_once() {
     assert_eq!(r.git(&["revert", "--no-edit", "HEAD", "HEAD~1"]), 1);
     r.git(&["reset", "-q", "--hard", "HEAD~5"]);
 
+    // The apply backend checks out before `rebase-apply` exists, so its post-checkout also
+    // rebuilds; without that hook the one rebuild is post-rewrite's.
+    r.git(&["switch", "-qC", "g", "f"]);
+    assert_eq!(r.git(&["rebase", "-q", "--apply", "main"]), 1, "--apply");
+    r.stub_hooks(&["post-checkout"], "");
+    r.git(&["switch", "-qC", "g", "f"]);
+    assert_eq!(r.git(&["rebase", "-q", "--merge", "main"]), 1, "--merge");
+    // Nothing to replay: no post-rewrite, so the checkout rebuilds.
     for backend in ["--apply", "--merge"] {
-        r.git(&["switch", "-qC", "g", "f"]);
-        assert_eq!(r.git(&["rebase", "-q", backend, "main"]), 1, "{backend}");
+        r.git(&["switch", "-qC", "h", "main~1"]);
+        assert_eq!(
+            r.git(&["rebase", "-q", backend, "main"]),
+            1,
+            "behind {backend}"
+        );
     }
 
     r.git(&["switch", "-q", "main"]);
@@ -153,6 +165,35 @@ fn a_linked_worktree_rebuilds_only_its_own_graph() {
     r.graph_dir(&wt);
     assert_eq!(r.git_at(&wt, &commit, "0"), 1);
     wait(|| std::fs::read_to_string(r.tmp.join("stub.sh.out")).is_ok_and(|s| s.contains("/wt\n")));
+}
+
+#[test]
+fn the_commit_does_not_wait_and_a_busy_rebuild_runs_again() {
+    let r = Repo::new();
+    r.graph_dir(&r.root);
+    let stub = r.tmp.join("stub.sh");
+    let go = r.tmp.join("go");
+    // Holds the first rebuild until the test makes `go`.
+    write_exec(
+        &stub,
+        b"#!/bin/sh\necho \"$1\" >>\"$0.out\"\nwhile [ ! -e \"${0%/*}/go\" ]; do sleep 0.02; done\n",
+    );
+    let block = hook_script("post-commit", stub.to_str().unwrap(), "");
+    write_exec(
+        &r.root.join(".git/hooks/post-commit"),
+        format!("#!/bin/sh\n{block}").as_bytes(),
+    );
+    assert_eq!(r.commit_file("a", "1"), 1);
+    assert_eq!(r.recorded(), "update\n");
+    // Two commits while it runs make one more rebuild.
+    r.commit_file("a", "2");
+    r.commit_file("a", "3");
+    std::fs::write(go, "").unwrap();
+    let lock = r.root.join("graphify-out/.hook-lock");
+    let pending = r.root.join("graphify-out/.hook-pending");
+    wait(|| !lock.exists() && !pending.exists() && r.recorded().lines().count() >= 2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.recorded(), "update\nupdate\n");
 }
 
 #[test]
@@ -194,33 +235,38 @@ fn subdirectory_install_updates_that_directory() {
 fn a_user_hook_keeps_its_commands_and_status() {
     let r = Repo::new();
     let path = r.root.join(".git/hooks/post-commit");
-    let user = "#!/bin/sh\necho user >>\"$(dirname \"$0\")/ran\"\nfalse\n";
+    // Ends the script itself: a block after it would never run.
+    let user = "#!/bin/sh\necho user >>\"$(dirname \"$0\")/ran\"\nexit 3\n";
     write_exec(&path, user.as_bytes());
     let out = install_ok(&r.root);
     assert!(
-        out.contains("appending to the existing post-commit hook"),
+        out.contains("adding to the existing post-commit hook"),
         "{out}"
     );
     install_ok(&r.root);
     let got = std::fs::read_to_string(&path).unwrap();
-    assert!(got.starts_with(user), "{got}");
+    assert!(
+        got.starts_with(&format!("#!/bin/sh\n{HOOK_MARKER}\n")),
+        "{got}"
+    );
+    assert!(got.ends_with(&user["#!/bin/sh\n".len()..]), "{got}");
     assert_eq!(got.matches(HOOK_MARKER).count(), 2, "start and end: {got}");
 
-    let st = Command::new("/bin/sh")
+    r.graph_dir(&r.root);
+    let out = Command::new("/bin/sh")
         .arg(&path)
         .current_dir(&r.root)
-        .status()
+        .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+        .env("GRAPHIFY_SKIP_HOOK", "0")
+        .env_remove("GRAPHIFY_OUT")
+        .output()
         .unwrap();
-    assert_eq!(st.code(), Some(1), "the status of the user's last command");
+    assert!(text(out.stderr).contains(STARTED));
+    assert_eq!(out.status.code(), Some(3), "the status of the user's hook");
     assert!(r.root.join(".git/hooks/ran").exists());
 
-    // A line another tool adds after the block survives uninstall.
-    std::fs::write(&path, format!("{got}echo later\n")).unwrap();
     assert!(uninstall_ok(&r.root).contains("removed graphify from post-commit"));
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        format!("{user}echo later\n")
-    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
     assert!(status_ok(&r.root).contains("post-commit: not installed"));
     assert!(!r.root.join(".git/hooks/post-rewrite").exists());
 }
@@ -228,56 +274,81 @@ fn a_user_hook_keeps_its_commands_and_status() {
 #[test]
 fn hooks_that_cannot_take_a_shell_block_are_left_alone() {
     let r = Repo::new();
-    let py = r.root.join(".git/hooks/post-commit");
-    write_exec(&py, b"#!/usr/bin/env python3\nprint(1)\n");
-    let damaged = r.root.join(".git/hooks/post-merge");
-    let text_ = format!("#!/bin/sh\necho a\n{HOOK_MARKER}\necho b\n");
-    write_exec(&damaged, text_.as_bytes());
+    let hooks = r.root.join(".git/hooks");
+    let kept = [
+        (
+            "post-commit",
+            "#!/usr/bin/env python3\nprint(1)\n".to_string(),
+        ),
+        (
+            "post-merge",
+            format!("#!/bin/sh\necho a\n{HOOK_MARKER}\necho b\n"),
+        ),
+        (
+            "post-rewrite",
+            "#!/bin/sh\n\'\'\'exec\' python \"$0\"\n\' \'\'\'\nprint(1)\n".to_string(),
+        ),
+    ];
+    for (h, body) in &kept {
+        write_exec(&hooks.join(h), body.as_bytes());
+    }
+    // A link to another of the hooks: writing through it would replace that one's block.
+    std::os::unix::fs::symlink("post-merge", hooks.join("post-checkout")).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     hook_install(&r.root, &mut out, &mut err).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&py).unwrap(),
-        "#!/usr/bin/env python3\nprint(1)\n"
-    );
-    assert_eq!(std::fs::read_to_string(&damaged).unwrap(), text_);
+    for (h, body) in &kept {
+        assert_eq!(
+            &std::fs::read_to_string(hooks.join(h)).unwrap(),
+            body,
+            "{h}"
+        );
+    }
     let err = text(err);
-    assert!(
-        err.contains("post-commit already exists") && err.contains("no end line"),
-        "{err}"
-    );
+    for want in [
+        "post-commit already exists",
+        "no end line",
+        "post-rewrite already exists",
+        "post-checkout is a symbolic link",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
 }
 
 #[test]
 fn an_old_whole_file_hook_is_replaced_and_removed() {
     let r = Repo::new();
     let path = r.root.join(".git/hooks/post-commit");
-    write_exec(
-        &path,
-        format!("#!/bin/sh\n{HOOK_MARKER}\nexec x update .\n").as_bytes(),
+    let old = format!(
+        "#!/bin/sh\n{HOOK_MARKER}\nexec x update . >/dev/null 2>&1 || true\ngit lfs post-commit\n"
     );
+    write_exec(&path, old.as_bytes());
     assert!(status_ok(&r.root).contains("post-commit: installed (out of date"));
     install_ok(&r.root);
     let got = std::fs::read_to_string(&path).unwrap();
+    assert!(!got.contains("exec x"), "{got}");
     assert!(
-        got.ends_with(&format!("{HOOK_END}\n")) && !got.contains("exec x"),
+        got.ends_with(&format!("{HOOK_END}\ngit lfs post-commit\n")),
         "{got}"
     );
-    write_exec(
-        &path,
-        format!("#!/bin/sh\n{HOOK_MARKER}\nexec x update .\n").as_bytes(),
-    );
+    write_exec(&path, old.as_bytes());
     uninstall_ok(&r.root);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "#!/bin/sh\ngit lfs post-commit\n"
+    );
 }
 
 #[test]
 fn husky_hooks_go_to_the_user_directory() {
     let r = Repo::new();
     std::fs::create_dir_all(r.root.join(".husky/_")).unwrap();
+    std::fs::create_dir(r.root.join("pkg")).unwrap();
     git_run(&r.root, &["config", "core.hooksPath", ".husky/_"]);
-    install_ok(&r.root);
+    // From a subdirectory too.
+    install_ok(&r.root.join("pkg"));
     assert!(r.root.join(".husky/post-commit").exists());
     assert!(!r.root.join(".husky/_/post-commit").exists());
+    assert!(!r.root.join(".git/hooks/post-commit").exists());
     let status = status_ok(&r.root);
     assert!(status.contains("post-commit: installed\n"), "{status}");
 }
