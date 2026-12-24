@@ -3749,7 +3749,6 @@ impl<'a> Binder<'a, '_> {
                                 // A package's `__init__.py` is the module its directory names.
                                 text(owner, id).is_empty()
                                     && !langfamily::cross(&r.file, f)
-                                    && !langfamily::cross(&r.file, f)
                                     && (stem_name(f) == stem
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == stem)
