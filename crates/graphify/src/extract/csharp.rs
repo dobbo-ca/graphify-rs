@@ -514,6 +514,9 @@ impl Ex<'_> {
         if cs_unseen_base(n, src, ifaces, &skip, false) {
             self.b.res.cs_nested.push(format!("O {type_id}"));
         }
+        if n.kind() == "interface_declaration" {
+            self.b.res.cs_nested.push(format!("I {type_id}"));
+        }
         // A record or class with a primary constructor takes its parameters as members.
         for ps in kids(n) {
             if ps.kind() == "parameter_list" {

@@ -393,6 +393,8 @@ struct TypeRefs {
     supers: Vec<(String, String, bool)>,
     open_super: HashSet<String>,
     edged_super: HashSet<String>,
+    /// D-392: the C# types with a base no C# name lookup from there finds.
+    cs_unsure: HashSet<String>,
     /// 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
     php_traits: Vec<(String, String)>,
     /// D-361: (class, base) where the source itself names the base.
@@ -423,6 +425,7 @@ impl TypeRefs {
             all.supers.extend(p.supers);
             all.open_super.extend(p.open_super);
             all.edged_super.extend(p.edged_super);
+            all.cs_unsure.extend(p.cs_unsure);
             all.php_traits.extend(p.php_traits);
             all.py_bases.extend(p.py_bases);
             for n in p.stubs {
@@ -1687,6 +1690,14 @@ fn resolve_all(
             } else {
                 bound = true;
                 if t.relation == "inherits" {
+                    // D-392: no C# name lookup from here finds that type.
+                    if t.file.ends_with(".cs") {
+                        let (kinds, _) = cs_decls.get_or_init(|| cs_decls_of(results));
+                        let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
+                        if !cs_sure_base(&tgt, ids(&global, &name), t, scopes, kinds) {
+                            out.cs_unsure.insert(t.from_id.to_string());
+                        }
+                    }
                     out.supers.push((t.from_id.to_string(), tgt.clone(), true));
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     out.php_traits.push((t.from_id.to_string(), tgt.clone()));
@@ -1755,6 +1766,7 @@ fn resolve_all(
         supers: super_list,
         open_super,
         edged_super,
+        cs_unsure,
         php_traits: trait_list,
         py_bases,
         stubs,
@@ -1818,6 +1830,7 @@ fn resolve_all(
         &methods,
         &supers,
         &open_super,
+        &cs_unsure,
     );
 
     // #466: the Julia methods that extend `Base` (`Base.length(x::Mine) = 1`).
@@ -6046,7 +6059,9 @@ impl<'a> Binder<'a, '_> {
                             }
                         }
                     }
-                    if cs_bare.is_some_and(|(ids, _)| !contains(&ids, &tgt)) {
+                    if cs_bare.is_some_and(|(ids, _)| !contains(&ids, &tgt))
+                        || c.recv.is_empty() && self.cs.explicit(&tgt)
+                    {
                         tgt.clear();
                     }
                     if rs_surv && !tgt.is_empty() {
@@ -7864,9 +7879,11 @@ fn nearby(
 /// A C# type's namespace and arity ("" when not generic).
 type CsKind<'a> = (&'a str, &'a str);
 
-/// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ; and the
-/// names of the nested types.
-type CsDecls<'a> = (HashMap<&'a str, Option<CsKind<'a>>>, HashSet<&'a str>);
+/// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ.
+type CsKinds<'a> = HashMap<&'a str, Option<CsKind<'a>>>;
+
+/// The [`CsKinds`], and the names of the nested types.
+type CsDecls<'a> = (CsKinds<'a>, HashSet<&'a str>);
 
 fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     let mut kinds = HashMap::new();
@@ -7956,34 +7973,15 @@ fn cs_first_decl(
     id_file: &HashMap<Text, Text>,
 ) -> String {
     let kind = |id: &Text| kinds.get(id.as_str()).copied().flatten();
-    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
-    let Some((ns, arity)) = kind(&ids[0]) else {
+    let Some(of) = kind(&ids[0]) else {
         return String::new();
     };
     // ponytail: a nested type of the name anywhere may be the one meant (of an enclosing type or
     // of a base); walk those types if the lost edges matter.
-    if arity != args
-        || nested.contains(t.name.as_str())
-        || ids.iter().any(|id| kind(id) != Some((ns, arity)))
+    if nested.contains(t.name.as_str())
+        || ids.iter().any(|id| kind(id) != Some(of))
+        || !cs_sees(t, scopes, of)
     {
-        return String::new();
-    }
-    let own = scopes.of(&t.from_id);
-    let qual = qual.strip_prefix("global::").unwrap_or(qual);
-    // A `using` alias of the first name written decides alone.
-    let head = qual.split('.').next().filter(|h| !h.is_empty());
-    let sees = |s: &CsScope| {
-        let inner = s.ns.strip_prefix(ns);
-        let open = if qual.is_empty() {
-            ns.is_empty()
-                || inner.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                || s.usings.contains(ns)
-        } else {
-            qual == ns
-        };
-        open && !s.aliases.contains(head.unwrap_or(&t.name))
-    };
-    if own.is_empty() || !own.iter().all(sees) {
         return String::new();
     }
     let dir = path::dir(&t.file);
@@ -8003,6 +8001,53 @@ fn cs_first_decl(
     best.filter(|b| !ids.iter().any(|id| rival(b, id)))
         .map(Text::to_string)
         .unwrap_or_default()
+}
+
+/// D-392: whether the base `t` of a type names the type `tgt`: `t` sees it, and sees no other
+/// kind of type among `ids`, the ones of that name. `scopes` are those of the file of `t`.
+fn cs_sure_base(
+    tgt: &str,
+    ids: &[String],
+    t: &TypeRef,
+    scopes: &CsScopes<'_>,
+    kinds: &CsKinds<'_>,
+) -> bool {
+    let Some(&Some(of)) = kinds.get(tgt) else {
+        return false;
+    };
+    cs_sees(t, scopes, of)
+        && ids.iter().all(|id| match kinds.get(id.as_str()) {
+            Some(&Some(k)) => k == of || !cs_sees(t, scopes, k),
+            Some(None) => false,
+            None => true,
+        })
+}
+
+/// D-393: whether the reference `t`, made in the `scopes` of its file, can name a type of that
+/// namespace and arity: it sees the namespace or writes it in full.
+// ponytail: a `using` of the file and one inside its namespace count the same, and a
+// `global using` counts for its own file only; record both if the lost edges matter.
+fn cs_sees(t: &TypeRef, scopes: &CsScopes<'_>, (ns, arity): CsKind<'_>) -> bool {
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    if arity != args {
+        return false;
+    }
+    let own = scopes.of(&t.from_id);
+    let qual = qual.strip_prefix("global::").unwrap_or(qual);
+    // A `using` alias of the first name written decides alone.
+    let head = qual.split('.').next().filter(|h| !h.is_empty());
+    let sees = |s: &CsScope| {
+        let inner = s.ns.strip_prefix(ns);
+        let open = if qual.is_empty() {
+            ns.is_empty()
+                || inner.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                || s.usings.contains(ns)
+        } else {
+            qual == ns
+        };
+        open && !s.aliases.contains(head.unwrap_or(&t.name))
+    };
+    !own.is_empty() && own.iter().all(sees)
 }
 
 /// Go `importedSet`: the set of corpus files a file imports, from the target lists of its

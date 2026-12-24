@@ -211,7 +211,7 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
             if f.len() > 1 && f[1] == old && f[0] != "P" {
                 f[1] = canon;
             }
-            if matches!(f[0], "M" | "R" | "T" | "H" | "O") && f.len() > 1 {
+            if matches!(f[0], "M" | "R" | "T" | "H" | "O" | "I") && f.len() > 1 {
                 *p = f.join(" ");
             }
         }

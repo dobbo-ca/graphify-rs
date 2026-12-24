@@ -417,3 +417,81 @@ fn a_static_using_still_binds_a_unique_name() {
         ["C.Go()[a.cs] -> Util.Help()[b.cs] INFERRED 0.85"]
     );
 }
+
+/// The calls of `Home.Go()`, which calls `M()`, with `U.M()` for a `using static`.
+fn home(using: &str, base: &str, decl: &str) -> Vec<String> {
+    let home = format!(
+        "{using} using static Web.U;\nnamespace Web {{ class Home : {base} {{ void Go(){{ M(); }} }} }}\n"
+    );
+    let u = "namespace Web { static class U { public static void M(){} } }\n";
+    let decl = format!("namespace Game {{ {decl} }}\n");
+    let all = cs_call_edges(&[("g/Page.cs", &decl), ("w/Home.cs", &home), ("w/U.cs", u)]);
+    let short = |e: &String| e.replace(" INFERRED 0.85", "");
+    all.iter().map(short).collect()
+}
+
+const PAGE: &str = "class Page { protected void M(){} }";
+const TO_U: [&str; 1] = ["Home.Go()[Home.cs] -> U.M()[U.cs]"];
+const TO_PAGE: [&str; 1] = ["Home.Go()[Home.cs] -> Page.M()[Page.cs]"];
+
+#[test]
+fn a_bare_call_walks_only_a_base_the_type_can_name() {
+    // Another assembly's `Page`: the namespace is not open, another one is written, or an alias.
+    assert_eq!(home("using System.Web.UI;", "Page", PAGE), TO_U);
+    assert_eq!(home("using Game;", "System.Web.UI.Page", PAGE), TO_U);
+    assert_eq!(
+        home("using Game; using Page = Ext.Page;", "Page", PAGE),
+        TO_U
+    );
+    // Another arity.
+    let generic = PAGE.replace("Page", "Page<T>");
+    assert_eq!(home("using Game;", "Page", &generic), TO_U);
+    assert_eq!(home("using Game;", "Page<int>", PAGE), TO_U);
+    // The type itself, over the `using static`.
+    assert_eq!(home("using Game;", "Page", PAGE), TO_PAGE);
+    assert_eq!(home("", "Game.Page", PAGE), TO_PAGE);
+    assert_eq!(home("using Game;", "Page<int>", &generic), TO_PAGE);
+}
+
+#[test]
+fn a_base_only_its_name_ties_adds_no_edge() {
+    let decl = format!("namespace Game {{ {PAGE} }}\n");
+    let home = "using Ext;\nnamespace Web { class Home : Page { void Go(){ M(); } } }\n";
+    let [x, y] = ["X", "Y"].map(|t| format!("namespace Web {{ class {t} {{ void M(){{}} }} }}\n"));
+    let edges = |home: &str| {
+        cs_call_edges(&[
+            ("g/P.cs", &decl),
+            ("w/H.cs", home),
+            ("w/X.cs", &x),
+            ("w/Y.cs", &y),
+        ])
+    };
+    assert_eq!(edges(home), NONE);
+    assert_eq!(
+        edges(&home.replace("Ext", "Game")),
+        ["Home.Go()[H.cs] -> Page.M()[P.cs] INFERRED 0.85"]
+    );
+    // Two types the base can name: the one of the directory may be the wrong one.
+    let two = cs_call_edges(&[
+        ("g/P.cs", &decl),
+        ("w/P.cs", &decl.replace("Game", "Web")),
+        ("g/H.cs", &home.replace("Ext", "Game")),
+        ("g/X.cs", &x),
+    ]);
+    assert_eq!(two, NONE);
+}
+
+#[test]
+fn a_class_inherits_no_interface_method() {
+    let page = "public interface Page { void M(){} }";
+    assert_eq!(home("using Game;", "Page", page), TO_U);
+    // An interface does.
+    let i = "interface Sub : Page { void Go(){ M(); } }\n";
+    assert_eq!(
+        cs_call_edges(&[("I.cs", i), ("O.cs", OTHER), ("P.cs", page)]),
+        ["Sub.Go()[I.cs] -> Page.M()[P.cs] INFERRED 0.85"]
+    );
+    // Nor is an explicit implementation called by its name.
+    let explicit = "class A : Page { void Page.M(){} void Go(){ M(); } }\n";
+    assert_eq!(cs_call_edges(&[("A.cs", explicit), ("P.cs", page)]), NONE);
+}

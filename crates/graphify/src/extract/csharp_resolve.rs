@@ -103,6 +103,10 @@ pub(crate) struct CsIndex<'a> {
     delegates: HashSet<String>,
     /// D-392: the types with a base, a primary constructor or halves that are not read
     unseen: HashSet<String>,
+    /// D-392: the types with an `inherits` edge that only the name of the base makes
+    unsure: &'a HashSet<String>,
+    /// D-392: the ids of the top-level interfaces
+    interfaces: HashSet<String>,
     /// D-392: the ids two types of one file share (two namespaces, `Inner` and `Inner<T>`)
     shared: HashSet<String>,
     /// #364: type id\0method name -> (type parameters, return type) of each declaration
@@ -134,6 +138,7 @@ pub(crate) fn new_cs_index<'a>(
     methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
+    unsure: &'a HashSet<String>,
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
         ns: HashMap::new(),
@@ -170,6 +175,8 @@ pub(crate) fn new_cs_index<'a>(
         values: HashMap::new(),
         delegates: HashSet::new(),
         unseen: HashSet::new(),
+        unsure,
+        interfaces: HashSet::new(),
         shared: HashSet::new(),
         ctors: HashMap::new(),
         returns: HashMap::new(),
@@ -344,6 +351,9 @@ pub(crate) fn new_cs_index<'a>(
                 }
                 ["D", id] => {
                     x.delegates.insert(id.to_string());
+                }
+                ["I", id] => {
+                    x.interfaces.insert(id.to_string());
                 }
                 ["O", id] => {
                     x.unseen.insert(id.to_string());
@@ -1055,7 +1065,14 @@ impl CsIndex<'_> {
                     declared = true;
                     continue;
                 }
-                q.extend(self.bases(&t, None)?);
+                if self.unsure.contains(&t) {
+                    return None;
+                }
+                // Only an interface inherits the members of one.
+                let bases = self.bases(&t, None)?;
+                q.extend(keep(&bases, |b| {
+                    self.interfaces.contains(&t) || !self.interfaces.contains(b)
+                }));
             }
             if !hits.is_empty() {
                 return Some((hits, true));
@@ -1066,6 +1083,11 @@ impl CsIndex<'_> {
             enc = text(self.owner, enc);
         }
         None
+    }
+
+    /// D-392: whether the method `id` only implements an interface member explicitly.
+    pub(crate) fn explicit(&self, id: &str) -> bool {
+        self.hidden.get(id) == Some(&2)
     }
 
     /// D-392: whether the event, field or property `at` (type id\0name) of type `t` is surely a
