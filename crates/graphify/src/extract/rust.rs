@@ -89,6 +89,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                     }
                 }
                 for name in names {
+                    ex.b.res.rs_mods.push(format!("+{name}"));
                     let mut path = rooted.get(&name).cloned().unwrap_or_default();
                     if matches!(path.as_str(), "crate" | "self" | "super") {
                         path.clear();
@@ -99,8 +100,14 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                     };
                 }
             }
-            if cv.kind() == "mod_item" {
-                rust_mod_decl(cv, src, &mut ex.b.res.rs_mods);
+            match cv.kind() {
+                "mod_item" => rust_mod_decl(cv, src, &mut ex.b.res.rs_mods),
+                "token_tree" => rust_macro_mods(cv, src, &mut ex.b.res.rs_mods),
+                "type_item" if cv.parent().is_some_and(|p| p.kind() == "source_file") => {
+                    let name = field_text(cv, "name", src);
+                    ex.b.res.rs_mods.push(format!("+{name}"));
+                }
+                _ => {}
             }
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
@@ -457,12 +464,41 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             _ => paths.clear(),
         }
     }
-    if paths.is_empty() && parent.kind() == "source_file" && n.child_by_field_name("body").is_none()
-    {
-        let name = field_text(n, "name", src);
-        out.push(name.strip_prefix("r#").unwrap_or(&name).to_string());
+    let name = field_text(n, "name", src);
+    let name = name.strip_prefix("r#").unwrap_or(&name);
+    let top = parent.kind() == "source_file";
+    let body = n.child_by_field_name("body").is_some();
+    if top && (body || !paths.is_empty()) {
+        out.push(format!("!{name}"));
+    } else if top {
+        out.push(name.to_string());
+    } else if !body {
+        let mut at = vec![name.to_string()];
+        let mut up = n.parent();
+        while let Some(p) = up {
+            if p.kind() == "mod_item" {
+                at.insert(0, field_text(p, "name", src).into_owned());
+            }
+            up = p.parent();
+        }
+        out.push(match at.len() {
+            1 => format!("?{name}"),
+            _ => at.join("/"),
+        });
     }
     out.append(&mut paths);
+}
+
+/// The `mod x` among the tokens of a macro (`cfg_if!`): it may mount `x`, as [`Result::rs_mods`].
+fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    for i in 1..t.child_count() {
+        if let (Some(kw), Some(name)) = (t.child(i - 1), t.child(i))
+            && node_text(kw, src) == "mod"
+            && name.kind() == "identifier"
+        {
+            out.push(format!("?{}", node_text(name, src)));
+        }
+    }
 }
 
 /// A call path of only `crate`, `self` and `super`, written under `depth` inline `mod`s, as the

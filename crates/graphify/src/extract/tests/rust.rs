@@ -4222,7 +4222,50 @@ fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
         "pub fn a() { crate::root(); super::root(); }\n",
     );
     let f = "pub mod app;\npub fn root() {}\n";
-    let cases: [&[(&str, &str)]; 5] = [
+    let cases: [&[(&str, &str)]; 11] = [
+        // `server.rs` is a second crate root (a `[[bin]]` path).
+        &[
+            ("src/lib.rs", f),
+            ("src/server.rs", "mod app;\nfn root() {}\n"),
+            app,
+        ],
+        // `main.rs` mounts the caller through a macro.
+        &[
+            ("src/lib.rs", f),
+            ("src/main.rs", "items! { mod app; }\n"),
+            app,
+        ],
+        // The `#[path]` value holds a `..`.
+        &[
+            ("src/lib.rs", f),
+            ("src/sys/mod.rs", "#[path = \"../sys/../app.rs\"]\nmod a;\n"),
+            app,
+        ],
+        // A `cfg` pair: the file or an inline module.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg(unix)]\npub mod app;\n#[cfg(windows)]\nmod app {}\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // A `cfg` pair: a re-export or a local function.
+        &[
+            (
+                "src/lib.rs",
+                "pub mod app;\n#[cfg(unix)]\npub use x::root;\n#[cfg(windows)]\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // `main.rs` mounts `a/b.rs` through an inline module.
+        &[
+            ("src/lib.rs", "pub mod app;\npub fn root() {}\n"),
+            (
+                "src/main.rs",
+                "mod x { #[path = \"../app.rs\"] mod app; }\n",
+            ),
+            app,
+        ],
         // Both crate roots mount the caller.
         &[("src/lib.rs", f), ("src/main.rs", f), app],
         // The only root that has the function does not mount the caller.
@@ -4264,4 +4307,10 @@ fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
     // The root the caller is mounted in wins over the other one.
     let ext = run(&[("src/lib.rs", f), ("src/main.rs", "fn root() {}\n"), app]);
     assert_eq!(calls_from(&ext, "src/app.rs", "a()"), ["root()", "root()"]);
+    // `mod tests { fn t() }` shares the id of the top-level `t()`: neither draws the edge.
+    let ext = run(&[(
+        "src/lib.rs",
+        "pub fn root() {}\npub fn t() {}\nmod tests { fn t() { super::root(); } }\n",
+    )]);
+    assert!(calls_from(&ext, "src/lib.rs", "t()").is_empty());
 }
