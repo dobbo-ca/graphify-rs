@@ -992,6 +992,21 @@ const RS_PLAIN_BOUNDS: [&str; 28] = [
     "DeserializeOwned",
 ];
 
+/// Whether the bound `b` is one of [`RS_PLAIN_BOUNDS`]: bare, or under `std`, `core`, `alloc`
+/// or `serde`. `traits::Debug` is another trait.
+fn rs_plain_bound(b: Node<'_>, src: &[u8]) -> bool {
+    // `Fn(u8)` and `AsRef<str>` are named by their base.
+    let written = node_text(b, src);
+    let base = written.split(['<', '(', ' ']).next().unwrap_or("");
+    let (path, last) = base.rsplit_once("::").unwrap_or(("", base));
+    let root = path
+        .trim_start_matches(':')
+        .split("::")
+        .next()
+        .unwrap_or("");
+    matches!(root, "" | "std" | "core" | "alloc" | "serde") && RS_PLAIN_BOUNDS.contains(&last)
+}
+
 /// The type a struct field is declared with, as far as a call through the field reaches it: a
 /// type of the corpus, through `&`, `Box`, `Rc` and `Arc` (they deref to it) and `dyn Trait`.
 /// `local` holds the names that are known to name a type of the corpus: the types the file
@@ -1044,14 +1059,27 @@ fn field_type_name(
             field_type_name(t.child_by_field_name("trait")?, tparams, local, src)
         }
         "bounded_type" => {
-            // `dyn A + Send`: the one trait that is not a marker.
+            // `dyn A + Send`: the one trait, beside markers only.
             let mut found = None;
-            for i in 0..t.named_child_count() {
-                if let Some(n) = field_type_name(t.named_child(i)?, tparams, local, src) {
-                    if found.is_some() {
-                        return None;
+            let mut parts = vec![t];
+            while let Some(p) = parts.pop() {
+                match p.kind() {
+                    "bounded_type" => {
+                        for i in 0..p.named_child_count() {
+                            parts.push(p.named_child(i)?);
+                        }
                     }
-                    found = Some(n);
+                    "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment" => {}
+                    _ => match field_type_name(p, tparams, local, src) {
+                        Some(n) => {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(n);
+                        }
+                        None if rs_plain_bound(p, src) => {}
+                        None => return None,
+                    },
                 }
             }
             found
@@ -1947,15 +1975,8 @@ impl Ex<'_> {
             }
             match field_type_name(*b, &none, corpus, self.src) {
                 Some(t) => hits.push(t),
-                None => {
-                    // `Fn(u8)` and `Iterator<Item = u8>` are named by their base.
-                    let written = node_text(*b, self.src);
-                    let base = written.split(['<', '(', ' ']).next().unwrap_or("");
-                    let last = base.rsplit("::").next().unwrap_or("");
-                    if !RS_PLAIN_BOUNDS.contains(&last) {
-                        return String::new();
-                    }
-                }
+                None if rs_plain_bound(*b, self.src) => {}
+                None => return String::new(),
             }
         }
         hits.dedup();

@@ -5348,3 +5348,27 @@ fn test_rust_pointer_comment_cfg_and_guard_keep_their_meaning() {
         assert_eq!(calls_from(&ext, "src/lib.rs", "S.f()"), want, "{rest}");
     }
 }
+
+#[test]
+fn test_rust_a_bound_named_like_a_std_one_is_not_skipped() {
+    let repo = (
+        "src/repo.rs",
+        "pub trait Repo { fn fetch(&mut self) {} }\npub trait Error { fn fetch(&self) {} }\npub trait Debug { fn fetch(&self) {} }\n",
+    );
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    for go in [
+        "use crate::repo::*;\nfn go<R: Repo + Error>(r: R) { r.fetch(); }",
+        "use crate::repo::{self, Repo};\nfn go<R: Repo + repo::Debug>(r: R) { r.fetch(); }",
+        "use crate::repo::{self, Repo};\nfn go(r: impl Repo + repo::Debug) { r.fetch(); }",
+    ] {
+        let app = format!("{go}\n");
+        let got = call_files(&[lib, repo, ("src/app.rs", &app)], "go()");
+        assert!(got.is_empty(), "{go}: {got:?}");
+    }
+    let app =
+        "use crate::repo::Repo;\nfn go(r: Box<dyn Repo + Send + std::fmt::Debug>) { r.fetch(); }\n";
+    assert_eq!(
+        call_files(&[lib, repo, ("src/app.rs", app)], "go()"),
+        ["src/repo.rs"]
+    );
+}
