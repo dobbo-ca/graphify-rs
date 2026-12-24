@@ -749,3 +749,19 @@ fn test_ask_context_reaches_heritage_and_cross_repo_calls() {
     );
     assert!(!out.contains("delta()"), "{out}");
 }
+
+/// #565: a heading spelled as the question does not hide the function `parse_config()`.
+#[test]
+fn test_ask_heading_does_not_hide_the_function() {
+    let g = load_str(
+        r#"{"nodes":[
+        {"id":"doc","label":"Parse config","file_type":"document","source_file":"README.md","source_location":"L3","norm_label":"parse config"},
+        {"id":"fn","label":"parse_config()","file_type":"code","source_file":"cfg.py","source_location":"L1","norm_label":"parse_config()"}
+        ],"links":[]}"#,
+    );
+    let out = ask(&g, "parse config", false, 2, 2000, &[]);
+    assert!(
+        first_node_line(&out).starts_with("NODE parse_config()"),
+        "{out}"
+    );
+}
