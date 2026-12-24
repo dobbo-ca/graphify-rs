@@ -1,10 +1,11 @@
 //! D-240 (#352): upstream 0.9.126 `extractors/resolution.py` `_resolve_workspace_import`, not in
 //! Go: a JS/TS import of a workspace package by its name binds the package's file. The manifest
-//! pass reads the workspaces (`members`); the resolver matches the imports (`Workspaces`). A
-//! specifier a tsconfig `paths` pattern matches is not bound: aliases are #392.
+//! pass reads the workspaces (`members`); the resolver matches the imports (`Workspaces`).
+//! #392, #454: the same pass reads the tsconfig/jsconfig aliases and the package directories,
+//! and `Workspaces::alias` resolves a specifier through them (upstream `_resolve_js_module_path`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 use gostd::filepath::match_pattern;
 use gostd::json::{Value, unmarshal};
@@ -19,14 +20,20 @@ const CONDITIONS: [&str; 7] = [
 /// Upstream `_BUILD_OUTPUT_DIRS`.
 const BUILD_DIRS: [&str; 5] = ["dist", "build", "target", "out", "dist-protected"];
 
-/// The `js_workspaces` lines of the corpus: `root\t\t\t` per workspace root directory, and
-/// `root\tdir\tname\tpackage.json` per member package; with a workspace, also `\tdir\tpattern..`
-/// per tsconfig/jsconfig directory, its `paths` patterns. `files` is the manifest list.
+/// Separates a `paths` pattern from its targets in a config line.
+const SEP: char = '\u{1f}';
+
+/// The `js_workspaces` lines of the corpus: `root\t\t\t` per workspace root directory,
+/// `root\tdir\tname\tpackage.json` per member package, `\t\tdir` per `package.json` or
+/// `pnpm-workspace.yaml` directory, and `\tdir\tbaseUrl\tpartial\talias..` per
+/// tsconfig/jsconfig directory, an alias being its `paths` pattern and targets, `partial`
+/// non-empty when a relative `extends` target is missing. `files` is the manifest list.
 pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
     let mut pkgs: Vec<(String, String, String)> = Vec::new(); // directory, name, package.json
     let mut roots: BTreeMap<String, Vec<String>> = BTreeMap::new(); // directory -> globs
     let mut pnpm: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut configs: BTreeMap<String, &str> = BTreeMap::new(); // directory -> tsconfig/jsconfig
+    let mut projects: BTreeSet<String> = BTreeSet::new();
     for rel in files {
         let base = path::base(rel);
         // `files` is sorted, so tsconfig.json wins over a jsconfig.json beside it.
@@ -36,6 +43,7 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
         if base != "package.json" && base != "pnpm-workspace.yaml" {
             continue;
         }
+        projects.insert(path::dir(rel));
         let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
             continue;
         };
@@ -85,43 +93,145 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
             }
         }
     }
-    if !out.is_empty() {
-        for (dir, config) in configs {
-            let mut patterns = Vec::new();
-            paths_patterns(root, config, &mut BTreeSet::new(), &mut patterns);
-            out.push(format!("\t{dir}\t{}", patterns.join("\t")));
+    out.extend(projects.iter().map(|dir| format!("\t\t{dir}")));
+    for (dir, rel) in configs {
+        let mut aliases = Aliases::default();
+        let mut partial = false;
+        read_aliases(root, rel, &mut BTreeSet::new(), &mut aliases, &mut partial);
+        // Upstream reads `baseUrl` of the nearest config only, not of what it extends.
+        let base = read_config(root, rel)
+            .as_ref()
+            .and_then(base_url)
+            .map(|b| path::join(&[&dir, b]))
+            .unwrap_or_default();
+        let partial = if partial { "partial" } else { "" };
+        let mut line = format!("\t{dir}\t{base}\t{partial}");
+        for (pattern, targets) in aliases.list {
+            line.push('\t');
+            line.push_str(&pattern);
+            for t in targets {
+                line.push(SEP);
+                line.push_str(&t);
+            }
         }
+        out.push(line);
     }
     out
 }
 
-/// The `compilerOptions.paths` patterns of the config `rel` and of the files it `extends` (not
-/// of an npm package's config).
-fn paths_patterns(root: &Path, rel: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-    if !seen.insert(rel.to_string()) {
-        return;
+/// One `paths` pattern and its targets, as corpus paths.
+type Alias = (String, Vec<String>);
+
+/// The aliases of one config, in the order its patterns were first read.
+#[derive(Default)]
+struct Aliases {
+    list: Vec<Alias>,
+    at: HashMap<String, usize>,
+}
+
+impl Aliases {
+    fn set(&mut self, pattern: String, targets: Vec<String>) {
+        match self.at.get(&pattern) {
+            Some(&i) => self.list[i].1 = targets,
+            None => {
+                self.at.insert(pattern.clone(), self.list.len());
+                self.list.push((pattern, targets));
+            }
+        }
     }
-    let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+}
+
+fn read_config(root: &Path, rel: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(root.join(rel)).ok()?;
+    unmarshal::<Value>(strip_jsonc(&text).as_bytes()).ok()
+}
+
+/// The `compilerOptions.baseUrl` of `config`, unless it is empty or absolute.
+fn base_url(config: &Value) -> Option<&str> {
+    get(config, "compilerOptions")
+        .and_then(|c| get(c, "baseUrl"))
+        .and_then(string)
+        .filter(|b| !b.is_empty() && !b.starts_with('/'))
+}
+
+/// Upstream `_read_tsconfig_aliases`: the `paths` of the config `rel`, of the files it `extends`
+/// (not of an npm package's config) and of the projects it `references`. A later pattern takes
+/// the place of an equal one and the config's own beat what it extends; a referenced project
+/// only adds patterns that are still missing, as TypeScript takes none from it. `seen` holds
+/// canonical paths, so a symlinked directory cannot make the walk loop. `partial` is set when a
+/// relative `extends` target is missing.
+fn read_aliases(
+    root: &Path,
+    rel: &str,
+    seen: &mut BTreeSet<PathBuf>,
+    out: &mut Aliases,
+    partial: &mut bool,
+) {
+    let Ok(real) = root.join(rel).canonicalize() else {
         return;
     };
-    let Ok(config) = unmarshal::<Value>(strip_jsonc(&text).as_bytes()) else {
+    if !seen.insert(real) {
+        return;
+    }
+    let Some(config) = read_config(root, rel) else {
         return;
     };
-    if let Some(Value::Object(paths)) =
-        get(&config, "compilerOptions").and_then(|c| get(c, "paths"))
-    {
-        out.extend(paths.keys().cloned());
-    }
+    let here = path::dir(rel);
     let extends = match get(&config, "extends") {
         Some(Value::Array(a)) => a.iter().filter_map(string).collect(),
         other => other.and_then(string).into_iter().collect::<Vec<_>>(),
     };
-    for parent in extends {
-        let mut parent = path::join(&[&path::dir(rel), parent]);
+    for name in extends {
+        let mut parent = path::join(&[&here, name]);
         if !root.join(&parent).is_file() {
             parent.push_str(".json");
         }
-        paths_patterns(root, &parent, seen, out);
+        *partial |= name.starts_with('.') && !root.join(&parent).is_file();
+        read_aliases(root, &parent, seen, out, partial);
+    }
+    own_paths(&config, &here, out);
+    let Some(Value::Array(refs)) = get(&config, "references") else {
+        return;
+    };
+    for p in refs.iter().filter_map(|r| get(r, "path").and_then(string)) {
+        let mut p = path::join(&[&here, p]);
+        if root.join(&p).is_dir() {
+            p = path::join(&[&p, "tsconfig.json"]);
+        } else if path::ext(&p).is_empty() {
+            p.push_str(".json");
+        }
+        let mut theirs = Aliases::default();
+        read_aliases(root, &p, seen, &mut theirs, partial);
+        for (pattern, targets) in theirs.list {
+            if !out.at.contains_key(&pattern) {
+                out.set(pattern, targets);
+            }
+        }
+    }
+}
+
+/// The `compilerOptions.paths` of `config`, the file in `here`.
+fn own_paths(config: &Value, here: &str, out: &mut Aliases) {
+    let Some(Value::Object(paths)) = get(config, "compilerOptions").and_then(|c| get(c, "paths"))
+    else {
+        return;
+    };
+    // `paths` targets are relative to `baseUrl`, else to the config's directory.
+    let base = path::join(&[here, base_url(config).unwrap_or(".")]);
+    for (pattern, targets) in paths.iter() {
+        let Value::Array(targets) = targets else {
+            continue;
+        };
+        let targets: Vec<String> = targets
+            .iter()
+            .filter_map(string)
+            .filter(|t| !t.is_empty() && !t.starts_with('/'))
+            .map(|t| path::join(&[&base, t]))
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        out.set(pattern.to_string(), targets);
     }
 }
 
@@ -201,22 +311,48 @@ fn string(v: &Value) -> Option<&str> {
     }
 }
 
-/// The workspaces by root directory (member name -> (directory, package.json)), and the `paths`
-/// patterns by tsconfig/jsconfig directory.
+/// The `paths` and `baseUrl` of one tsconfig/jsconfig.
+#[derive(Default)]
+struct TsConfig {
+    base_url: String,
+    /// It has no `paths`, or an `extends` target that could hold them is missing.
+    partial: bool,
+    aliases: Vec<Alias>,
+}
+
+/// The workspaces by root directory (member name -> (directory, package.json)), the
+/// tsconfig/jsconfig files by directory, and the package directories.
 #[derive(Default)]
 pub(super) struct Workspaces {
     roots: BTreeMap<String, BTreeMap<String, (String, Value)>>,
-    paths: BTreeMap<String, Vec<String>>,
+    configs: BTreeMap<String, TsConfig>,
+    projects: BTreeSet<String>,
 }
 
 impl Workspaces {
     /// Adds one line of `members`.
     pub(super) fn add(&mut self, line: &str) {
+        if let Some(dir) = line.strip_prefix("\t\t") {
+            self.projects.insert(dir.to_string());
+            return;
+        }
         if let Some(config) = line.strip_prefix('\t') {
             let mut f = config.split('\t');
             let dir = f.next().unwrap_or_default().to_string();
-            let patterns = f.filter(|p| !p.is_empty()).map(str::to_string).collect();
-            self.paths.insert(dir, patterns);
+            let base_url = f.next().unwrap_or_default().to_string();
+            let missing = f.next().is_some_and(|p| !p.is_empty());
+            let aliases: Vec<Alias> = f
+                .filter_map(|a| {
+                    let mut a = a.split(SEP).map(str::to_string);
+                    Some((a.next()?, a.collect()))
+                })
+                .collect();
+            let config = TsConfig {
+                base_url,
+                partial: missing || aliases.is_empty(),
+                aliases,
+            };
+            self.configs.insert(dir, config);
             return;
         }
         let mut f = line.splitn(4, '\t');
@@ -233,7 +369,6 @@ impl Workspaces {
 
     /// The corpus file `spec` names in a member of the nearest workspace above `from`, or "".
     /// Source wins over build output and over a `.d.ts` the entry did not name.
-    /// "" too when the nearest tsconfig/jsconfig of `from` has a `paths` pattern for `spec`.
     pub(super) fn resolve(&self, from: &str, spec: &str, corpus: &Corpus) -> String {
         let mut at = path::dir(from);
         let pkgs = loop {
@@ -245,9 +380,6 @@ impl Workspaces {
             }
             at = path::dir(&at);
         };
-        if self.aliased(from, spec) {
-            return String::new();
-        }
         let Some((dir, manifest, sub)) = pkgs.iter().find_map(|(name, (dir, manifest))| {
             let rest = spec.strip_prefix(name.as_str())?;
             let sub = if rest.is_empty() {
@@ -280,22 +412,90 @@ impl Workspaces {
         if build.is_empty() { decl } else { build }
     }
 
-    fn aliased(&self, from: &str, spec: &str) -> bool {
-        let mut at = path::dir(from);
-        loop {
-            if let Some(patterns) = self.paths.get(&at) {
-                return patterns.iter().any(|p| match p.split_once('*') {
-                    Some((pre, suf)) => spec
-                        .strip_prefix(pre)
-                        .is_some_and(|rest| rest.ends_with(suf)),
-                    None => p == spec,
-                });
+    /// #392, #454: the corpus file the bare specifier `spec` of `from` names through the nearest
+    /// tsconfig/jsconfig (`paths`, else `baseUrl`), or, where there is none or it is partial,
+    /// through the `@/` convention: `src/` of the nearest package directory, the directory
+    /// itself, then the same from the root (upstream `_resolve_js_module_path`). "" when it names
+    /// none, or names `from` itself (`import 'events'` in `events.ts` with a `baseUrl`).
+    pub(super) fn alias(&self, from: &str, spec: &str, corpus: &Corpus) -> String {
+        let probe = |p: &str| {
+            let t = resolve_js_path(p, from, corpus);
+            if t == from { String::new() } else { t }
+        };
+        if let Some(config) = nearest(from, |d| self.configs.get(d)) {
+            let t = config.resolve(spec, probe);
+            if !t.is_empty() || !config.partial {
+                return t;
             }
-            if at == "." || at == "/" {
-                return false;
-            }
-            at = path::dir(&at);
         }
+        let Some(sub) = spec.strip_prefix("@/").filter(|s| !s.is_empty()) else {
+            return String::new();
+        };
+        let anchor = nearest(from, |d| self.projects.get(d)).map_or(".", String::as_str);
+        [anchor, "."]
+            .iter()
+            .flat_map(|a| [path::join(&[a, "src", sub]), path::join(&[a, sub])])
+            .map(|p| probe(&p))
+            .find(|t| !t.is_empty())
+            .unwrap_or_default()
+    }
+}
+
+/// `get` of the nearest directory of `from`, upward, that has one.
+fn nearest<T>(from: &str, get: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let mut at = path::dir(from);
+    loop {
+        if let Some(v) = get(&at) {
+            return Some(v);
+        }
+        if at == "." || at == "/" {
+            return None;
+        }
+        at = path::dir(&at);
+    }
+}
+
+impl TsConfig {
+    /// Upstream `_resolve_tsconfig_alias`: the targets of the most specific pattern (an exact
+    /// one, else the longest wildcard prefix, else the longest directory prefix), in order.
+    /// `baseUrl` is read only when no pattern matches.
+    fn resolve(&self, spec: &str, probe: impl Fn(&str) -> String) -> String {
+        let best = self
+            .aliases
+            .iter()
+            .filter_map(|(pattern, targets)| {
+                let (rank, len, star) = if let Some((pre, suf)) = pattern.split_once('*') {
+                    let star = spec.strip_prefix(pre)?.strip_suffix(suf)?;
+                    (1, pre.len(), star)
+                } else if pattern == spec {
+                    (0, pattern.len(), "")
+                } else {
+                    let prefix = pattern.trim_end_matches('/');
+                    let rest = spec.strip_prefix(prefix)?.strip_prefix('/')?;
+                    (2, prefix.len(), rest.trim_start_matches('/'))
+                };
+                Some(((rank, std::cmp::Reverse(len)), star, targets))
+            })
+            .min_by_key(|(key, _, _)| *key);
+        let Some(((rank, _), star, targets)) = best else {
+            return if self.base_url.is_empty() {
+                String::new()
+            } else {
+                probe(&path::join(&[&self.base_url, spec]))
+            };
+        };
+        targets
+            .iter()
+            .map(|t| {
+                let t = match rank {
+                    _ if star.is_empty() => t.clone(),
+                    1 => path::clean(&t.replacen('*', star, 1)),
+                    _ => path::join(&[t, star]),
+                };
+                probe(&t)
+            })
+            .find(|t| !t.is_empty())
+            .unwrap_or_default()
     }
 }
 

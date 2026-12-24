@@ -221,8 +221,9 @@ fn a_type_only_import_is_no_call_target() {
     );
 }
 
+// #5717: an alias whose target is missing falls through to the workspace package.
 #[test]
-fn a_specifier_a_tsconfig_path_matches_is_left_to_the_alias() {
+fn a_tsconfig_path_wins_over_a_package_and_a_missing_target_does_not() {
     assert_edges(
         &[
             ("package.json", r#"{"workspaces":["packages/*"]}"#),
@@ -236,15 +237,152 @@ fn a_specifier_a_tsconfig_path_matches_is_left_to_the_alias() {
             ),
             ("tsconfig.json", r#"{"extends": ["./base"]}"#),
             ("main.ts", "import \"@a/lib\";\nimport \"other\";"),
-            // The nearest config is the only one read.
-            ("app/jsconfig.json", "{}"),
+            ("x/lib.ts", HELLO),
+            (
+                "app/jsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@a/*":["gone/*"]}}}"#,
+            ),
             ("app/main.ts", "import \"@a/lib\";"),
         ],
         &[
-            "main.ts:main.ts imports_from :ref_a_lib",
+            "main.ts:main.ts imports_from x/lib.ts:lib.ts",
             "main.ts:main.ts imports_from packages/other/index.ts:index.ts",
             "app/main.ts:main.ts imports_from packages/lib/index.ts:index.ts",
         ],
+    );
+}
+
+#[test]
+fn tsconfig_paths_base_url_and_references_resolve() {
+    assert_edges(
+        &[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+            ),
+            (
+                "tsconfig.app.json",
+                r#"{"compilerOptions":{"baseUrl":"src","paths":{"@lib/*":["no/*","lib/*"],"cfg":["conf"]}}}"#,
+            ),
+            ("src/lib/pa.ts", "export class Pa {}"),
+            ("src/conf.ts", HELLO),
+            (
+                "src/a.ts",
+                "import { Pa } from '@lib/pa';\nimport { hello } from 'cfg';\n\
+                 export class U extends Pa {}\nexport function run() { hello(); }",
+            ),
+            (
+                "web/tsconfig.json",
+                r#"{"compilerOptions":{"baseUrl":"."}}"#,
+            ),
+            ("web/util/fmt.ts", HELLO),
+            ("web/main.ts", "import 'util/fmt';\nimport 'react';"),
+        ],
+        &[
+            "src/a.ts:a.ts imports_from src/lib/pa.ts:pa.ts",
+            "src/a.ts:U inherits src/lib/pa.ts:Pa",
+            "src/a.ts:run() calls src/conf.ts:hello()",
+            "web/main.ts:main.ts imports_from web/util/fmt.ts:fmt.ts",
+        ],
+    );
+}
+
+// #454: with no tsconfig, `@/` is `src/` of the nearest package, then the package itself.
+#[test]
+fn an_unmapped_at_slash_probes_src_of_the_nearest_package() {
+    assert_edges(
+        &[
+            ("app/package.json", "{}"),
+            ("app/src/u.ts", HELLO),
+            ("app/u.ts", HELLO),
+            ("app/only.ts", HELLO),
+            ("app/pages/p.ts", "import '@/u';\nimport '@/only';"),
+        ],
+        &[
+            "app/pages/p.ts:p.ts imports_from app/src/u.ts:u.ts",
+            "app/pages/p.ts:p.ts imports_from app/only.ts:only.ts",
+        ],
+    );
+}
+
+#[test]
+fn a_referenced_project_does_not_override_what_a_config_extends() {
+    assert_edges(
+        &[
+            (
+                "a/tsconfig.json",
+                r#"{"extends":"./base.json","references":[{"path":"../b"}]}"#,
+            ),
+            (
+                "a/base.json",
+                r#"{"compilerOptions":{"paths":{"$lib/*":["lib/*"]}}}"#,
+            ),
+            (
+                "b/tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"$lib/*":["lib/*"]}}}"#,
+            ),
+            ("a/lib/u.ts", HELLO),
+            ("b/lib/u.ts", HELLO),
+            ("a/main.ts", "import '$lib/u';"),
+        ],
+        &["a/main.ts:main.ts imports_from a/lib/u.ts:u.ts"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_reference_cycle_ends() {
+    let dir = TempDir::new();
+    dir.write(
+        "tsconfig.json",
+        br#"{"references":[{"path":"./a"},{"path":"./b"}]}"#,
+    );
+    for link in ["a", "b"] {
+        std::os::unix::fs::symlink(".", dir.path().join(link)).expect("symlink");
+    }
+    let lines = introspect_manifests(dir.path(), &["tsconfig.json".to_string()]).js_workspaces;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+// Nuxt's `.nuxt/tsconfig.json` is generated: a fresh clone does not have it.
+#[test]
+fn a_partial_config_keeps_the_at_slash_convention() {
+    assert_edges(
+        &[
+            ("tsconfig.json", r#"{"extends":"./.nuxt/tsconfig.json"}"#),
+            ("c.ts", HELLO),
+            ("main.ts", "import '@/c';"),
+            ("web/jsconfig.json", "{}"),
+            ("web/d.ts", HELLO),
+            ("web/main.ts", "import '@/web/d';"),
+        ],
+        &[
+            "main.ts:main.ts imports_from c.ts:c.ts",
+            "web/main.ts:main.ts imports_from web/d.ts:d.ts",
+        ],
+    );
+}
+
+#[test]
+fn an_alias_is_never_the_importing_file() {
+    assert_edges(
+        &[
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#),
+            ("src/events.ts", "import 'events';"),
+        ],
+        &["src/events.ts:events.ts imports_from :ref_events"],
+    );
+}
+
+#[test]
+fn at_slash_ends_at_the_root_of_the_corpus() {
+    assert_edges(
+        &[
+            ("web/package.json", "{}"),
+            ("lib/u.ts", HELLO),
+            ("web/pages/p.ts", "import '@/lib/u';"),
+        ],
+        &["web/pages/p.ts:p.ts imports_from lib/u.ts:u.ts"],
     );
 }
 

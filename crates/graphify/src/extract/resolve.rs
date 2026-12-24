@@ -6235,11 +6235,16 @@ pub(crate) fn import_targets(
             if path::ext(from) == ".rb" && path::ext(&spec) != ".rb" {
                 spec.push_str(".rb");
             }
-            if let Some(base) = rel_base(&im.file, &spec) {
-                let t = resolve_js_path(&base, &im.file, corpus);
-                if !t.is_empty() {
-                    return vec![t];
+            let t = match rel_base(&im.file, &spec) {
+                // #392, #454: a bare JS/TS specifier can be an alias of a corpus file.
+                _ if js_like(&im.file) && !spec.starts_with(['.', '/']) => {
+                    corpus.workspaces.alias(&im.file, &spec, corpus)
                 }
+                Some(base) => resolve_js_path(&base, &im.file, corpus),
+                None => String::new(),
+            };
+            if !t.is_empty() {
+                return vec![t];
             }
         }
     }
@@ -6743,7 +6748,7 @@ fn resolve_py_src_namespace(rel: &str, corpus: &Corpus) -> String {
 /// Go `relBase`: the corpus path a relative specifier names, before any probing; `None` for a
 /// bare specifier (an external package).
 fn rel_base(from_file: &str, spec: &str) -> Option<String> {
-    // The `@/` alias is the de-facto project-root convention in Next.js/Vite/modern-TS repos.
+    // The `@/` project-root convention, for a language other than JS/TS (see `Workspaces::alias`).
     if let Some(s) = spec.strip_prefix("@/") {
         return Some(path::clean(s));
     }
