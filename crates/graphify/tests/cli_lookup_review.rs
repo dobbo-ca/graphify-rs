@@ -506,3 +506,20 @@ fn callers_cross_check_noise() {
     let r = go(&d, &["callers", "C.delete"]);
     assert!(r.stdout.contains("m.go:13"), "{}", r.stdout);
 }
+
+#[test]
+fn an_annotated_class_nothing_calls_is_still_agreed_with() {
+    if !common::rg_usable("an_annotated_class_nothing_calls_is_still_agreed_with") {
+        return;
+    }
+    let d = project(
+        &[(
+            "Widget.java",
+            "@Service\npublic class Widget {\n  int a;\n}\n",
+        )],
+        &[node("widget", "Widget", "Widget.java", "L1")],
+        &[],
+    );
+    let r = go(&d, &["callers", "Widget"]);
+    assert!(r.stdout.contains("rg agrees"), "{}", r.stdout);
+}

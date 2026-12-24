@@ -1570,11 +1570,26 @@ fn can_be_called(v: &View<'_>, n: &Node) -> bool {
     if n.is_value() {
         return false;
     }
-    let def = v.text(&n.source_file, line_of(&n.source_location));
-    def.contains("=>")
-        || def
-            .split(|c: char| !is_ident(c))
-            .any(|w| TYPES.contains(&w))
+    // The recorded line of an annotated type is that of its first annotation.
+    let Some(start) = line_of(&n.source_location) else {
+        return false;
+    };
+    let mut open = 0i32;
+    for line in start..start + 20 {
+        let def = v.text(&n.source_file, Some(line));
+        if def.contains("=>")
+            || def
+                .split(|c: char| !is_ident(c))
+                .any(|w| TYPES.contains(&w))
+        {
+            return true;
+        }
+        if open <= 0 && !def.trim_start().starts_with(['@', '[', '#']) {
+            break;
+        }
+        open += def.matches('(').count() as i32 - def.matches(')').count() as i32;
+    }
+    false
 }
 
 fn is_comment(text: &str, hash: bool) -> bool {

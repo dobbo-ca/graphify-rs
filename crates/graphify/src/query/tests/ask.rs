@@ -806,3 +806,17 @@ fn test_ask_node_line_and_link_order() {
         "{out}"
     );
 }
+
+#[test]
+fn test_ask_prints_no_node_kind() {
+    let mut g = load_ask();
+    for n in &mut g.nodes {
+        n.attributes
+            .insert(crate::model::NODE_KIND.to_string(), "heading".to_string());
+    }
+    let out = ask(&g, "authValidate", false, 2, 2000, &[]);
+    assert!(
+        out.contains("authValidate") && !out.contains("node_kind"),
+        "{out}"
+    );
+}

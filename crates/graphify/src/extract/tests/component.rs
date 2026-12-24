@@ -111,3 +111,30 @@ fn ejs_scriptlets_and_includes() {
     assert!(has("ejsFn()") && has("inScript()"), "{:?}", ext.nodes);
     assert!(!has("notJs()") && !has("commented()"), "{:?}", ext.nodes);
 }
+
+/// `-%>` is not code, and an include nothing matches does not bind the page of that name.
+#[test]
+fn ejs_slurp_tags_and_an_include_named_like_a_page() {
+    crate::extract::kinds::register_kinds();
+    let page = "<% function first() { return 1 } -%>
+<% function second() { return 2 } _%>
+<%- include('changelog') %>
+";
+    let files = [("v/page.ejs", page), ("changelog.md", "# Changes\n")];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| crate::extract::extract::file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = crate::extract::resolve::resolve(&results, &rels, 1);
+    let has = |label: &str| ext.nodes.iter().any(|n| n.label == label);
+    assert!(has("first()") && has("second()"), "{:?}", ext.nodes);
+    let targets: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "includes")
+        .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
+        .map(|t| t.source_file.as_str())
+        .collect();
+    assert_eq!(targets, ["v/page.ejs"]);
+}

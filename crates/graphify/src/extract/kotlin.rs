@@ -312,7 +312,7 @@ impl Builder {
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
                         // that type.
                         if let Some(t) = declared.get(&recv).filter(|t| !t.is_empty())
-                            && (!recv.starts_with("this.") || kt_this_is_the_type(c))
+                            && (!recv.starts_with("this.") || kt_this_is_the_type(c, src))
                         {
                             recv.clone_from(t);
                         }
@@ -698,8 +698,8 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
 }
 
 /// Whether `this` at `n` is the enclosing class or object: not an anonymous object, a companion
-/// object or the receiver of an extension function (#563).
-fn kt_this_is_the_type(n: Node<'_>) -> bool {
+/// object, the receiver of an extension function or that of a scope function (#563).
+fn kt_this_is_the_type(n: Node<'_>, src: &[u8]) -> bool {
     let mut p = n.parent();
     while let Some(x) = p {
         match x.kind() {
@@ -710,12 +710,25 @@ fn kt_this_is_the_type(n: Node<'_>) -> bool {
             {
                 return false;
             }
+            "lambda_literal" if kt_rebinds_this(x, src) => return false,
             "class_declaration" | "object_declaration" => return true,
             _ => {}
         }
         p = x.parent();
     }
     true
+}
+
+/// Whether the lambda is that of `o.apply`, `o.run` or `with(o)`: `this` in it is `o`.
+// ponytail: the standard scope functions by name; a DSL builder with a receiver still passes
+fn kt_rebinds_this(lambda: Node<'_>, src: &[u8]) -> bool {
+    let mut p = lambda.parent();
+    while let Some(x) = p.filter(|x| x.kind() != "call_expression") {
+        p = x.parent();
+    }
+    let Some(call) = p else { return false };
+    let head = src[call.start_byte() as usize..lambda.start_byte() as usize].trim_ascii_end();
+    head.starts_with(b"with(") || [&b".apply"[..], b".run"].iter().any(|f| head.ends_with(f))
 }
 
 /// graphify-rs-0gc.91: the name of the type `t` stands for (`Foo?` and `a.Foo<B>` are `Foo`).
