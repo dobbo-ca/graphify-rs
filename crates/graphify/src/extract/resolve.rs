@@ -3970,7 +3970,7 @@ impl<'a> Binder<'a, '_> {
                         let dots = self
                             .go_dots
                             .get(r.file.as_str())
-                            .filter(|_| c.callee.starts_with(char::is_uppercase));
+                            .filter(|_| c.callee.starts_with(gostd::unicode::is_upper));
                         let key = dots.map_or_else(String::new, |d| format!("{d:?}"));
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Borrowed(
