@@ -205,7 +205,6 @@ fn save_result(
             b += &format!("- {n}\n");
         }
     }
-    let path = PathBuf::from(path);
     write_file(&path, b.as_bytes(), 0o644)?;
     Ok(path)
 }
