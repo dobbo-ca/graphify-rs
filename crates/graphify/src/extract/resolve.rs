@@ -1267,7 +1267,9 @@ fn resolve_all(
                     && let f = text(&id_file, &tgt)
                     // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
                     && !imports.iter().any(|a| {
-                        stem_name(f) == a.module_stem
+                        // `from . import N` names no module to compare with
+                        a.module_stem.is_empty()
+                            || stem_name(f) == a.module_stem
                             || path::base(&path::dir(f)) == a.module_stem
                     })
                 {
