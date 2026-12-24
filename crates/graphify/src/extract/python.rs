@@ -831,7 +831,7 @@ impl<'t> Py<'t> {
         let mut mods: HashMap<(String, String), String> = HashMap::new();
         // #679: (function, local) -> the function whose imports its class name is read with: a
         // parameter's annotation is read around the def, a return annotation in the module.
-        let mut typed_in: HashMap<(String, String), String> = HashMap::new();
+        let mut typed_in: HashMap<(String, String), Vec<String>> = HashMap::new();
         // ids of the defs inside fn
         let mut made: HashSet<String> = HashSet::new();
         // The defs inside fn by function and name, and the function around each. They are of
@@ -877,7 +877,8 @@ impl<'t> Py<'t> {
                     "assignment" => String::new(),
                     _ => inn.outer.clone(),
                 };
-                typed_in.insert((inn.func.clone(), node_text(n, src).into_owned()), at);
+                let key = (inn.func.clone(), node_text(n, src).into_owned());
+                typed_in.entry(key).or_default().push(at);
             }
             if within(c, Some(body))
                 && py_import_names(c, src, &mut |local, val| {
@@ -1131,7 +1132,13 @@ impl<'t> Py<'t> {
                 if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
                     let at = py_chain(&parent, &c.caller)
                         .find_map(|s| typed_in.get(&(s.to_string(), recv.clone())));
-                    match at.map(|at| imported(at, t, c.at)) {
+                    let mut vals = at.into_iter().flatten().map(|at| imported(at, t, c.at));
+                    let val = vals.next();
+                    // Two bindings that read two classes of the name: which one is unknown.
+                    if val.as_ref().is_some_and(|v| vals.any(|o| o != *v)) {
+                        continue;
+                    }
+                    match val {
                         // #679: an import inside a function names the class.
                         Some((val, true)) if val.contains(':') => {
                             modname = format!("{val}:");
@@ -2449,28 +2456,6 @@ fn py_singletons(root: Node<'_>, src: &[u8]) -> (HashMap<String, String>, HashSe
     }
     typ.retain(|n, _| count.get(n) == Some(&1));
     objects.retain(|n| count.get(n) == Some(&1));
-    // An import of `pkg.n`, anywhere in the file, puts the module in place of the object.
-    if !objects.is_empty() {
-        let mask = *PY_BIND_KINDS.get().expect("register_kinds");
-        walk_kinds(Some(root), mask, |c| {
-            let mut drop = |m: Option<Node<'_>>| {
-                if let Some(m) = m {
-                    let m = node_text(m.child_by_field_name("name").unwrap_or(m), src);
-                    objects.remove(m.rsplit('.').next().unwrap_or(""));
-                }
-            };
-            match c.kind() {
-                "import_from_statement" => drop(c.child_by_field_name("module_name")),
-                "import_statement" => {
-                    for i in 0..c.named_child_count() {
-                        drop(c.named_child(i));
-                    }
-                }
-                _ => {}
-            }
-            true
-        });
-    }
     (typ, objects)
 }
 

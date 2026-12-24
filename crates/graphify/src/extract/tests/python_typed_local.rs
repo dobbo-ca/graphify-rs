@@ -70,6 +70,34 @@ fn test_typed_local_keeps_the_class_read_outside_the_import() {
 }
 
 #[test]
+fn test_typed_local_with_two_classes_of_one_name_has_no_edge() {
+    let body = "def h(k: K):\n    k.inst()\n    from a import K\n    k = K()\n";
+    assert_eq!(typed(A, body), []);
+    let body = "def h(k: K = None):\n    k = K()\n    k.inst()\n";
+    assert_eq!(typed(A, body), hit("b.py"));
+}
+
+#[test]
+fn test_an_import_of_the_submodule_in_another_file_keeps_the_edge() {
+    for other in [
+        "from .sub import other\n",
+        "import pkg.sub\n",
+        "def g():\n    from pkg.sub import other\n",
+    ] {
+        let got = calls(&[
+            ("pkg/__init__.py", "sub = object()\n"),
+            ("pkg/sub.py", "def other():\n    pass\n"),
+            ("pkg/core.py", other),
+            (
+                "main.py",
+                "from pkg import sub\n\ndef f():\n    sub.other()\n",
+            ),
+        ]);
+        assert_eq!(got.len(), 1, "{other}");
+    }
+}
+
+#[test]
 fn test_package_object_hides_the_submodule() {
     let sub = "def other():\n    pass\n";
     let main = "from pkg import sub\n\ndef f():\n    sub.other()\n";

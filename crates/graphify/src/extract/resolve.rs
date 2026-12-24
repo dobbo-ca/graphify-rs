@@ -758,8 +758,26 @@ fn resolve_all(
     };
     // #679: an object is a variable too.
     let (py_alias, mut py_vars) = (py_values("alias"), py_values("var"));
-    let py_objects = py_values("object");
+    let mut py_objects = py_values("object");
     py_vars.extend(py_objects.iter().cloned());
+    // D-368: an import of the submodule, or of a module in it, puts the module in place of the
+    // object, whichever file has the import.
+    if !py_objects.is_empty() {
+        let loaded: HashSet<String> = (results.iter())
+            .filter(|r| r.file.ends_with(".py"))
+            .flat_map(|r| {
+                let inner = r.import_aliases.iter().filter(|a| a.in_func);
+                (r.imps.iter().map(|i| &i.spec))
+                    .chain(inner.map(|a| &a.spec))
+                    .map(|spec| resolve_py_module(&r.file, spec, &corpus))
+            })
+            .collect();
+        py_objects.retain(|[file, name]| {
+            let sub = path::join(&[&path::dir(file), name]);
+            let (module, inside) = (format!("{sub}.py"), format!("{sub}/"));
+            !(loaded.iter()).any(|m| *m == module || m.starts_with(&inside))
+        });
+    }
     let py = Py {
         corpus: &corpus,
         local: &local,
@@ -4349,7 +4367,14 @@ impl<'a> Binder<'a, '_> {
                     && !spec.starts_with('.')
                     && r.import_aliases
                         .iter()
-                        .any(|a| !a.in_func && a.local == c.recv && a.spec != spec)
+                        // A typed local's `app.models.K` and `models.K` are one class.
+                        .any(|a| {
+                            let last = |s: &str| s.rsplit('.').next().map(str::to_string);
+                            !a.in_func
+                                && a.local == c.recv
+                                && a.spec != spec
+                                && (typed.is_empty() || last(&a.spec) != last(spec))
+                        })
                     && resolve_py_module(&r.file, spec, corpus).is_empty()
                 {
                     continue;
