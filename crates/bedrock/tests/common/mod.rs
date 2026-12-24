@@ -26,13 +26,29 @@ pub fn ca_pem() -> Vec<u8> {
     std::fs::read(testdata("tls/ca.cert")).unwrap()
 }
 
-/// A new empty directory under the system temp dir, unique per call and per process.
+/// The directories one test thread made. libtest gives each test its own thread, so they are
+/// removed when the test ends, passed or failed.
+struct TmpDirs(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for TmpDirs {
+    fn drop(&mut self) {
+        for d in self.0.get_mut() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+thread_local!(static MADE: TmpDirs = TmpDirs(Default::default()));
+
+/// A new empty directory under the system temp dir, unique per call and per process. It is
+/// removed when the calling thread ends.
 pub fn tmp_dir(tag: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("bedrock-{}-{tag}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    MADE.with(|m| m.0.borrow_mut().push(dir.clone()));
     dir
 }
 

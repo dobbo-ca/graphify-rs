@@ -14,6 +14,17 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Test builds must stay small: developers run them in many worktrees at once. Full debuginfo and
+# incremental state made one `cargo test -p graphify --no-run` 2.2 GiB; this makes it 1.3 GiB.
+# Backtraces keep file and line. [profile.test] inherits these. For a debugger, set
+# CARGO_PROFILE_DEV_DEBUG=2; for faster rebuilds, CARGO_INCREMENTAL=1.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
 # Release artifacts and benchmarks (#326): the gositter-rs lexer-form decision was measured with
 # fat LTO and one codegen unit. A separate profile keeps the parity stages' --release builds fast.
 [profile.dist]
