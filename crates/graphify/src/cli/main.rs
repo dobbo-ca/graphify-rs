@@ -2452,6 +2452,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     | "wiki"
                     | "obsidian"
                     | "html"
+                    | "svg"
             ) && fs::metadata(&json_path).is_err()
                 && let Some(d) = worktree_to_build(root)
             {
@@ -2578,13 +2579,21 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 ),
             }
         }
+        "svg" => {
+            let out = join(&[&out_dir, "graph.svg"]);
+            export::svg_from_json(jp, labels, Path::new(&out)).map_err(msg)?;
+            w!(
+                stdout,
+                "graph.svg written - embeds in Obsidian, Notion, GitHub READMEs\n"
+            )
+        }
         "okf" => {
             let bundle = join(&[&out_dir, "okf"]);
             export::okf_from_json(jp, Path::new(&bundle)).map_err(msg)?;
             w!(stdout, "wrote OKF bundle to {bundle}\n")
         }
         _ => Err(Error::Msg(format!(
-            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian, html)",
+            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian, html, svg)",
             quote(format.as_bytes())
         ))),
     }

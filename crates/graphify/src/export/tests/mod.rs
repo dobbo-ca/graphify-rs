@@ -14,6 +14,7 @@ mod okf;
 mod oldnodes;
 mod push;
 mod stream;
+mod svg;
 mod wiki;
 
 /// The encoder fan-out the tests give `to_json` (Go: `runtime.GOMAXPROCS`).

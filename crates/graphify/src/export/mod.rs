@@ -9,6 +9,7 @@ mod obsidian;
 mod okf;
 mod oldnodes;
 mod push;
+mod svg;
 mod view;
 mod wiki;
 
@@ -22,6 +23,7 @@ pub use html::{Html, MAX_NODES_FOR_VIZ, html_from_json};
 pub use obsidian::obsidian_from_json;
 pub use okf::okf_from_json;
 pub use push::{push_to_falkordb, push_to_neo4j};
+pub use svg::svg_from_json;
 #[cfg(test)]
 pub(crate) use wiki::md_files;
 pub use wiki::wiki_from_json;
