@@ -765,6 +765,8 @@ fn resolve_all(
     // 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
     let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
     let mut edged_super: HashSet<String> = HashSet::new();
+    // D-361: (class, base) where the source itself names the base.
+    let mut py_bases: HashSet<Key2> = HashSet::new();
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
     let js_alias = jm.aliases();
     let ws_names = jm.workspace_names(&js_alias);
@@ -973,6 +975,7 @@ fn resolve_all(
             } else {
                 None
             };
+            let py_typed = py_type.as_ref().is_some_and(|id| !id.is_empty());
             if let Some(id) = jvm_id {
                 tgt.clone_from(id);
             } else if let Some(id) = py_type {
@@ -1184,12 +1187,27 @@ fn resolve_all(
                     if all.len() > 1
                         && matches!((go_recv.get(name.as_str()), from_at), (Some(m), Some(f)) if m <= f)
                     {
-                        unique(&all, |id| path::dir(text(&id_file, id)) == dir)
+                        unique(&all, |id| {
+                            let f = text(&id_file, id);
+                            path::dir(f) == dir && !langfamily::cross(&t.file, f)
+                        })
                     } else {
                         unique(&all, |_| true)
                     }
                 } else {
-                    disambiguate(&all, &t.file, &id_file, &imported)
+                    // D-360: a foreign namesake is no rival of the imported or sibling type. A
+                    // lone survivor far away stays no evidence, as upstream.
+                    let same = keep(&all, |id| !langfamily::cross(&t.file, text(&id_file, id)));
+                    let near = if all.len() > 1 {
+                        nearby(&same, &t.file, &id_file, &imported)
+                    } else {
+                        String::new()
+                    };
+                    if near.is_empty() {
+                        disambiguate(&all, &t.file, &id_file, &imported)
+                    } else {
+                        near
+                    }
                 };
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
@@ -1330,10 +1348,27 @@ fn resolve_all(
                 && t.file.ends_with(".rs")
                 && text(&id_file, &tgt) != t.file
                 && (t.qual.is_empty() || rs_crates.reach(&t.file, &t.qual, &corpus).is_empty());
+            // D-361 (#377): a Python base the source names, by scope or import, is EXTRACTED, and
+            // so is a stub, as upstream. A base bound by name alone stays a guess.
+            let py_inh = t.relation == "inherits" && t.file.ends_with(".py");
+            let py_sure = py_inh
+                && bound
+                && py.classes.contains(tgt.as_str())
+                && (py_typed || {
+                    let segs: Vec<&str> = (t.qual.split('.').filter(|s| !s.is_empty()))
+                        .chain([t.name.as_str()])
+                        .collect();
+                    py.path(r, &segs, None) == PyName::Def(tgt.clone())
+                });
+            if py_sure {
+                py_bases.insert(k2(&t.from_id, &tgt));
+            }
             let confidence = if by_name {
                 Confidence::INFERRED
             } else if js
                 || is_ref
+                || py_sure
+                || py_inh && !bound
                 || jvm_id.is_some()
                 || matches!(t.relation.as_str(), "requires" | "imports_from")
             {
@@ -1571,6 +1606,7 @@ fn resolve_all(
         java_arities(results)
     };
     let binder = Binder {
+        py_bases: &py_bases,
         anon: &anon,
         arities: &arities,
         py_fixtures: &py_fixtures,
@@ -3041,6 +3077,8 @@ fn anon_ids(results: &[Result]) -> HashSet<&str> {
 
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
 struct Binder<'a, 'j> {
+    /// D-361: (class, base) of each Python base the source names.
+    py_bases: &'a HashSet<Key2>,
     /// D-242: the Java anonymous classes.
     anon: &'a HashSet<&'a str>,
     /// D-242: see [`java_arities`]; empty without an anonymous class.
@@ -3101,6 +3139,26 @@ struct Binder<'a, 'j> {
 }
 
 impl<'a> Binder<'a, '_> {
+    /// D-361: whether every step from the class `cls` to the owner of `tgt` is a lone base that
+    /// the source names. A method of `cls` itself takes no step: its confidence is #339's.
+    fn py_named_chain(&self, cls: &str, tgt: &str) -> bool {
+        let own = text(self.owner, tgt);
+        let mut c = cls;
+        for _ in 0..16 {
+            let [base] = ids(self.supers, c) else {
+                return false;
+            };
+            if c == own || !self.py_bases.contains(&k2(c, base)) {
+                return false;
+            }
+            if base == own {
+                return true;
+            }
+            c = base;
+        }
+        false
+    }
+
     /// D-242: the class around the class `k`; for an anonymous one, the class of its method.
     fn class_around(&self, k: &str) -> &'a str {
         let owner: &'a HashMap<String, String> = self.owner;
@@ -3640,6 +3698,8 @@ impl<'a> Binder<'a, '_> {
                                 let f = text(id_file, id);
                                 // A package's `__init__.py` is the module its directory names.
                                 text(owner, id).is_empty()
+                                    && !langfamily::cross(&r.file, f)
+                                    && !langfamily::cross(&r.file, f)
                                     && (stem_name(f) == stem
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == stem)
@@ -3868,13 +3928,21 @@ impl<'a> Binder<'a, '_> {
                         self.open_super,
                         [self.nested, self.stubs],
                     );
+                    if !ind && self.py_named_chain(self_class(), &tgt) {
+                        conf = Confidence::EXTRACTED;
+                    }
                 } else {
+                    // D-360 (#427): another language family's definition is no candidate. JS/TS
+                    // keeps it, so that it is no unimported guess of one of its own.
+                    let fam = langfamily::of(&r.file);
+                    let foreign =
+                        |id: &str| fam != "jsts" && langfamily::cross(&r.file, text(id_file, id));
                     let lkey = k2(&r.file, &c.callee);
                     let mut here: Cow<'_, [String]> =
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
                     let mut all: Cow<'_, [String]> = Cow::Borrowed(ids(self.global_c, &c.callee));
                     // A Go receiver typed as an interface binds to the interface method.
-                    if all.is_empty() || r.file.ends_with(".go") {
+                    if all.iter().all(|id| foreign(id)) || r.file.ends_with(".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
@@ -4135,7 +4203,7 @@ impl<'a> Binder<'a, '_> {
                         // all depends on the callee alone and can run to thousands of ids, so
                         // the filtered list is kept per qualifier and scope.
                         let key = format!(
-                            "{}\x00{q}\x00{go_typed:?}\x00{}\x00{js_caller}",
+                            "{}\x00{q}\x00{go_typed:?}\x00{}\x00{js_caller}\x00{fam}",
                             c.callee,
                             scope.key()
                         );
@@ -4366,7 +4434,14 @@ impl<'a> Binder<'a, '_> {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
                     } else if tgt.is_empty() {
-                        tgt = disambiguate(&all, &r.file, id_file, &imported);
+                        let n = all.len();
+                        all = Cow::Owned(keep(&all, |id| !foreign(id)));
+                        // A JVM receiver names a type: a lone survivor is no evidence of it.
+                        tgt = if fam == "jvm" && !c.recv.is_empty() && all.len() < n {
+                            nearby(&all, &r.file, id_file, &imported)
+                        } else {
+                            disambiguate(&all, &r.file, id_file, &imported)
+                        };
                         // D-253: a tie on a typed Go receiver goes to the method that exactly the
                         // named type declares, in exactly its package (`Doc`, not `doc`).
                         if tgt.is_empty()
@@ -6069,6 +6144,16 @@ fn disambiguate(
         1 => return ids[0].clone(),
         _ => {}
     }
+    nearby(ids, caller_file, id_file, imported)
+}
+
+/// The one candidate in a file the caller imports, else the one in its directory.
+fn nearby(
+    ids: &[String],
+    caller_file: &str,
+    id_file: &HashMap<String, String>,
+    imported: &ImportedSet<'_>,
+) -> String {
     let id = unique(ids, |id| imported.has(caller_file, text(id_file, id)));
     if !id.is_empty() {
         return id;
