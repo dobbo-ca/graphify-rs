@@ -468,7 +468,9 @@ pub struct Result {
     /// D-300: what a Rust file mounts and binds: `x` for a plain `mod x;` at the top, `!x` for a
     /// top-level mod that is inline or has `#[path]`, `a/b` for `mod b;` in an inline `mod a`,
     /// `?x` for one in a block, `~x` for a plain one in a macro, `=p` for a `#[path = "p"]`, `+n` for a name that a
-    /// top-level `use` or `type` binds.
+    /// top-level `use` or `type` binds. D-410: `.m\tT.m\ti|t\tn|r|m|v\t0|1` for an `impl` method
+    /// (inherent or trait, its `self`, `pub`), `.s\tT.m` for one of an `impl` that writes the
+    /// type as a path and `.t\tT` for a type the file declares.
     pub rs_mods: Vec<String>,
     /// #442: callers whose self call is not trusted: `id` when the parser recovered from an
     /// error in the function, `id\0callee` for a `::f()` or `\f()` call.

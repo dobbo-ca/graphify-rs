@@ -4583,3 +4583,138 @@ fn test_rust_field_type_from_an_ambiguous_crate_root_makes_no_edge() {
     ];
     assert!(use_field_calls("use crate::db::Pg;", &split).is_empty());
 }
+
+/// The calls of `go()` in `src/app.rs`, with `files` beside it.
+fn go_calls(app: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let mut all = files.to_vec();
+    all.push(("src/app.rs", app));
+    calls_from(&run(&all), "src/app.rs", "go()")
+}
+
+// D-410.
+#[test]
+fn test_rust_method_that_rustc_may_not_pick_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\npub mod extra;\n");
+    let call = "use crate::db::Pg;\nfn go(p: &Pg) { p.m(); }\n";
+    let tr = "pub struct Pg;\npub trait Tr { fn m(&self); }\n";
+    let deref = "pub struct Pg;\nimpl std::ops::Deref for Pg { type Target = u8; }\n";
+    for db in [
+        format!("{deref}impl Pg {{ fn m() {{}} }}\n"),
+        format!("{deref}impl Pg {{ fn m(&self) {{}} }}\n"),
+        "pub struct Pg;\nimpl Pg { fn m(&self) {} }\n".to_string(),
+    ] {
+        let got = go_calls(call, &[lib, ("src/db.rs", &db)]);
+        assert!(got.is_empty(), "{db}: {got:?}");
+    }
+    // Another file's `impl` can come first: inherent before a trait, a trait of another `self`
+    // before an inherent, and of two traits either.
+    for (db, extra) in [
+        (
+            "pub struct Pg;\nimpl Pg { pub fn m(&mut self) {} }\n".to_string(),
+            "use crate::db::Pg;\nimpl Tr for Pg { fn m(&self) {} }\n",
+        ),
+        (
+            format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+            "use crate::db::Pg;\nimpl Other for Pg { fn m(&self) {} }\n",
+        ),
+    ] {
+        let got = go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]);
+        assert!(got.is_empty(), "{db}{extra}: {got:?}");
+    }
+    // An inherent method of another file comes before the trait's.
+    let db = format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n");
+    let extra = "use crate::db::Pg;\nimpl Pg { pub fn m(&self) {} }\n";
+    assert!(go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]).is_empty());
+    // `impl Tr for x::Pg` beside a `Pg` of the file is another type's.
+    let db = format!("{tr}impl Tr for x::Pg {{ fn m(&self) {{}} }}\n");
+    assert!(go_calls(call, &[lib, ("src/db.rs", &db)]).is_empty());
+    // What `rustc` does pick still binds.
+    for db in [
+        format!("{deref}impl Pg {{ pub fn m(&self) {{}} }}\n"),
+        format!("{tr}impl Pg {{ fn m(&self) {{}} }}\nimpl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        format!("{tr}impl Pg {{ fn m(&mut self) {{}} }}\nimpl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        "pub struct Pg;\nmod a { impl super::Pg { pub fn m(&self) {} } }\n".to_string(),
+        "pub struct Pg;\nimpl crate::db::Pg { pub fn m(&self) {} }\n".to_string(),
+    ] {
+        assert_eq!(
+            go_calls(call, &[lib, ("src/db.rs", &db)]),
+            ["Pg.m()"],
+            "{db}"
+        );
+    }
+}
+
+#[test]
+fn test_rust_rebound_receiver_and_pointer_method_make_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn m(&self) {} pub fn clone(&self) {} }\n",
+    );
+    for body in [
+        "bind!(p, q); p.m();",
+        "let r#p = q; p.m();",
+        "const p: u8 = 0; p.m();",
+    ] {
+        let app = format!("use crate::db::Pg;\nfn go(p: &Pg, q: u8) {{ {body} }}\n");
+        assert!(go_calls(&app, &[lib, db]).is_empty(), "{body}");
+    }
+    // A macro that only reads the receiver, or a field of its name, binds nothing.
+    for body in [
+        "println!(\"{}\", 1); p.m();",
+        "if matches!(p.kind(), 1) { p.m(); }",
+        "p.m(); json!({\"id\": q.p});",
+        "p.m(); log_it!(p.id);",
+    ] {
+        let app = format!("use crate::db::Pg;\nfn go(p: &Pg, q: Q) {{ {body} }}\n");
+        assert_eq!(go_calls(&app, &[lib, db]), ["Pg.m()"], "{body}");
+    }
+    let app = "use crate::db::Pg;\nfn go(db: std::sync::Arc<Pg>) { db.clone(); }\n";
+    assert!(go_calls(app, &[lib, db]).is_empty());
+}
+
+#[test]
+fn test_rust_two_crate_roots_and_a_lib_directory_bind_by_their_own_tree() {
+    // `main.rs` has a `pool` of its own: the qualifier does not say `src/pool.rs`.
+    let files = [
+        ("src/lib.rs", "mod pool;\nmod app;\n"),
+        (
+            "src/main.rs",
+            "mod app;\nmod pool { pub struct Conn; impl Conn { pub fn open() {} } }\n",
+        ),
+        (
+            "src/pool.rs",
+            "pub struct Conn; impl Conn { pub fn open() {} pub fn ping(&self) {} }\n",
+        ),
+    ];
+    for app in [
+        "use crate::pool::Conn;\nfn go() { Conn::open(); }\n",
+        "fn go(pool: &crate::pool::Conn) { pool.ping(); }\n",
+    ] {
+        assert!(go_calls(app, &files).is_empty(), "{app}");
+    }
+    // `[lib] path = "src/lib/lib.rs"`: `crate::db` is `src/lib/db.rs`.
+    let got = run(&[
+        ("src/lib/lib.rs", "pub mod db;\npub mod app;\n"),
+        (
+            "src/lib/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+        ),
+        (
+            "src/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn m(&self) {} }\n",
+        ),
+        (
+            "src/lib/app.rs",
+            "use crate::db::Pg;\nfn go(p: &Pg) { p.m(); }\n",
+        ),
+    ]);
+    let callee: Vec<&str> = got
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::CALLS)
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(callee, ["src_lib_db_rs_pg_m"]);
+}
