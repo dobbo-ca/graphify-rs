@@ -147,11 +147,9 @@ fn global_store_keeps_what_it_did_not_write() {
     std::fs::rename(&linked, &manifest).unwrap();
     let list = run_in(dir.path(), &["global", "list"], &home);
     assert!(list.stderr.contains("failed to parse"), "{}", list.stderr);
-    let backup = std::fs::read_dir(dir.join(".graphify"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| s(p).contains(".corrupt."))
-        .expect("a backup");
+    let backup = list.stderr.split_once("moved to ").expect("a backup").1;
+    let backup = std::path::PathBuf::from(backup.split_once(';').expect("a path").0);
+    assert!(s(&backup).contains(".corrupt."), "{}", list.stderr);
     assert_eq!(read(&backup), "not json");
 
     dir.write(
