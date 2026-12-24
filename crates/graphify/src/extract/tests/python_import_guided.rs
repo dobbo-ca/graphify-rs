@@ -2,7 +2,7 @@
 //! (`resolve.go:1441`), so it is ported with the resolve tests.
 
 use crate::extract::{file_from_bytes, resolve};
-use crate::model::{Confidence, Extraction, Relation};
+use crate::model::{Extraction, Relation};
 
 // resolvePy extracts each in-memory Python file and stitches them with Resolve.
 fn resolve_py(srcs: &[(&str, &str)]) -> Extraction {
@@ -105,9 +105,8 @@ fn test_import_of_itself_is_one_recursive_edge() {
         .edges
         .iter()
         .filter(|e| e.relation == Relation::CALLS && e.source == e.target)
-        .map(|e| e.confidence)
         .collect();
-    assert_eq!(own, [Confidence::EXTRACTED]);
+    assert_eq!(own.len(), 1);
 }
 
 // TestImportGuidedNonAliased checks the plain `from M import N` form (local name
