@@ -3659,7 +3659,25 @@ impl<'a> Binder<'a, '_> {
                                             && path::base(&path::dir(f)) == spec)
                             });
                         }
-                    } else if self.py.symbol(&r.file, spec, name, &mut py_mod).is_empty() {
+                    } else if let def = self.py.symbol(&r.file, spec, name, &mut py_mod)
+                        && !def.is_empty()
+                    {
+                        // D-365 (#389): the import binds the receiver to this definition: a
+                        // class answers with its own or an inherited member, anything else
+                        // with nothing. Never a namesake or a submodule.
+                        tgt = self_target(
+                            &def,
+                            &c.callee,
+                            false,
+                            self.methods,
+                            self.supers,
+                            self.open_super,
+                            [self.nested, self.stubs],
+                        );
+                        if ind || tgt.is_empty() {
+                            continue;
+                        }
+                    } else {
                         // The name is the submodule unless the package binds it to anything
                         // but that submodule.
                         let sub = format!("{}.{name}", spec.strip_suffix('.').unwrap_or(spec));
@@ -3717,6 +3735,33 @@ impl<'a> Binder<'a, '_> {
                             continue;
                         }
                     }
+                }
+                // D-365: a function imports the receiver from a module outside the corpus, so
+                // a class of that name elsewhere is not it.
+                if tgt.is_empty()
+                    && !cm.is_empty()
+                    && !c.recv.is_empty()
+                    && let Some((spec, name)) = cm.strip_suffix(':').unwrap_or(cm).split_once(':')
+                    && !spec.starts_with('.')
+                    && self.py.body_import(r, &c.recv).is_some()
+                    && resolve_py_module(&r.file, spec, corpus).is_empty()
+                {
+                    let cls = unique(ids(self.global, name), |id| {
+                        text(owner, id).is_empty() && py_file_is_module(text(id_file, id), spec)
+                    });
+                    tgt = self_target(
+                        &cls,
+                        &c.callee,
+                        false,
+                        self.methods,
+                        self.supers,
+                        self.open_super,
+                        [self.nested, self.stubs],
+                    );
+                    if ind || tgt.is_empty() {
+                        continue;
+                    }
+                    conf = Confidence::EXTRACTED;
                 }
                 // D-240: a receiver that a workspace import names, or types, is that declaration,
                 // when the declaration has the member; else it binds as it did.
