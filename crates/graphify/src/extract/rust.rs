@@ -519,7 +519,11 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                         if let Some(a) = c.child_by_field_name("argument") {
                             use_leaves(a, "", src, &mut leaves);
                         }
-                        for (name, path, orig) in leaves {
+                        for (mut name, path, orig) in leaves {
+                            // Two `as _` of one file are two traits, not one name.
+                            if name == "_" {
+                                name = format!("_{orig}");
+                            }
                             let path = rs_rooted(&path, &mods).unwrap_or_default();
                             out.push(match name.as_str() {
                                 "*" => format!(".g\t{path}\t{public}\t{cfg}"),
@@ -2133,7 +2137,9 @@ impl Ex<'_> {
             match m.kind() {
                 "attribute_item" => cfg |= rs_names_cfg(m, self.src),
                 "inner_attribute_item" => cfg_body |= rs_names_cfg(m, self.src),
-                _ => {}
+                "function_item" | "line_comment" | "block_comment" => {}
+                // Another item took the attribute.
+                _ => cfg = false,
             }
             if m.kind() == "function_item" {
                 let cfg = std::mem::take(&mut cfg) || cfg_body;

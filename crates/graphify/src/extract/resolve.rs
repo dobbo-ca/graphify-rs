@@ -3113,7 +3113,14 @@ impl RsCrates {
                 .chain(aliases.iter().map(String::as_str))
                 .any(|n| !declared(caller, n).is_disjoint(&theirs));
         }
-        declared(caller, tr).is_empty()
+        // A `use` of this crate that leads to no declaration (`crate::util::v1::Ext`, of an
+        // inline `mod`) is not a trait of another crate.
+        let inside = self
+            .uses
+            .get(&(from.to_string(), tr.to_string()))
+            .is_some_and(|u| u.iter().any(|u| !u.path.is_empty()));
+        !inside
+            && declared(caller, tr).is_empty()
             && (!aliases.is_empty()
                 || self
                     .globs

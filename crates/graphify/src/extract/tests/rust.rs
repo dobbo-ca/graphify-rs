@@ -5176,3 +5176,31 @@ fn test_rust_cfg_on_a_method_and_narrow_visibility_make_no_outside_edge() {
         assert_eq!(call(b), ["src/b.rs"], "{b}");
     }
 }
+
+#[test]
+fn test_rust_outside_impl_beside_a_cfg_const_two_underscores_and_inline_traits() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod b;\npub mod util;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let util = (
+        "src/util.rs",
+        "pub trait A {}\npub trait Ext {}\npub mod v1 { pub trait Ext { fn get(&self) {} } }\npub mod v2 { pub trait Ext { fn get(&self) {} } }\n",
+    );
+    let go = |b: &str, uses: &str| {
+        let b = format!("use crate::db::Pg;\n{b}\n");
+        let app = format!("use crate::db::Pg;\n{uses}\nfn go(p: &Pg) {{ p.get(); }}\n");
+        call_files(
+            &[lib, db, util, ("src/b.rs", &b), ("src/app.rs", &app)],
+            "go()",
+        )
+    };
+    let cfg_const = "impl Pg { #[cfg(unix)] pub const A: u8 = 1; pub fn get(&self) {} }";
+    assert_eq!(go(cfg_const, ""), ["src/b.rs"]);
+    let ext = "pub trait Ext { fn get(&self); }\nimpl Ext for Pg { fn get(&self) {} }";
+    let two = "use crate::util::A as _;\nuse crate::b::Ext as _;";
+    assert_eq!(go(ext, two), ["src/b.rs"]);
+    let v1 = "use crate::util::v1::Ext;\nimpl Ext for Pg { fn get(&self) {} }";
+    assert!(go(v1, "use crate::util::v2::Ext;").is_empty());
+}
