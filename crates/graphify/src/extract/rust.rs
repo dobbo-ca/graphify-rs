@@ -451,7 +451,10 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
         match s.kind() {
             "attribute_item" => {
                 for after in node_text(s, src).split("path").skip(1) {
-                    let lit = after.trim_start().strip_prefix('=').map(str::trim_start);
+                    let lit = after
+                        .trim_start_matches(gostd::unicode::is_space)
+                        .strip_prefix('=')
+                        .map(|l| l.trim_start_matches(gostd::unicode::is_space));
                     if let Some(p) = lit
                         .and_then(|l| l.trim_start_matches(['r', '#']).strip_prefix('"'))
                         .and_then(|l| l.split('"').next())
@@ -489,16 +492,35 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     out.append(&mut paths);
 }
 
-/// The `mod x` and `path = ".."` among the tokens of a macro (`cfg_if!`): they may mount a file,
-/// as [`Result::rs_mods`].
+/// What the tokens of a macro (`cfg_if!`) may mount, as [`Result::rs_mods`]: `mod x;` counts as
+/// a declaration, `mod x {` as an inline module, and a `#[path]` or `cfg_attr` path as a mount.
+/// The `path = ".."` of any other attribute (`#[utoipa::path(..)]`) mounts nothing.
 fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    let text = |i: u32| t.child(i).map(|c| node_text(c, src));
     for i in 1..t.child_count() {
-        if let (Some(kw), Some(name)) = (t.child(i - 1), t.child(i))
-            && node_text(kw, src) == "mod"
-            && name.kind() == "identifier"
+        if text(i - 1).as_deref() == Some("mod")
+            && let Some(name) = t.child(i).filter(|c| c.kind() == "identifier")
         {
-            out.push(format!("?{}", node_text(name, src)));
+            let name = node_text(name, src);
+            match text(i + 1).as_deref() {
+                Some(";") => out.push(name.into_owned()),
+                _ => out.push(format!("!{name}")),
+            }
         }
+        if text(i - 1).as_deref() == Some("cfg_attr")
+            && let Some(args) = t.child(i).filter(|c| c.kind() == "token_tree")
+        {
+            rust_path_tokens(args, src, out);
+        }
+    }
+    if text(0).as_deref() == Some("[") && text(1).as_deref() == Some("path") {
+        rust_path_tokens(t, src, out);
+    }
+}
+
+/// Each `path = ".."` directly in the token tree `t`.
+fn rust_path_tokens(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    for i in 1..t.child_count() {
         if let (Some(kw), Some(eq), Some(lit)) = (t.child(i - 1), t.child(i), t.child(i + 1))
             && node_text(kw, src) == "path"
             && eq.kind() == "="

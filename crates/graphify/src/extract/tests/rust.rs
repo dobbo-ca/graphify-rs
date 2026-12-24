@@ -4323,3 +4323,27 @@ fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
     )]);
     assert!(calls_from(&ext, "src/lib.rs", "t()").is_empty());
 }
+
+// D-300: a `path` argument of another attribute mounts nothing, and a `mod` that only a macro
+// declares is still mounted.
+#[test]
+fn test_rust_macro_tokens_mount_only_what_they_declare() {
+    let app = ("src/users/app.rs", "pub fn a() { crate::root(); }\n");
+    let users = ("src/users/mod.rs", "pub mod app;\n");
+    for lib in [
+        "pub mod users;\npub fn root() {}\n\
+         #[utoipa::path(get, path = \"/users\")]\npub fn list() {}\n",
+        "items! { pub mod users; }\npub fn root() {}\n",
+    ] {
+        let ext = run(&[("src/lib.rs", lib), users, app]);
+        assert_eq!(
+            calls_from(&ext, "src/users/app.rs", "a()"),
+            ["root()"],
+            "{lib}"
+        );
+    }
+    let lib = "items! { #[cfg_attr(unix, path = \"users/app.rs\")] mod sys; }\n\
+               pub mod users;\npub fn root() {}\n";
+    let ext = run(&[("src/lib.rs", lib), users, app]);
+    assert!(calls_from(&ext, "src/users/app.rs", "a()").is_empty());
+}
