@@ -391,6 +391,12 @@ fn test_to_json() {
             n.id
         );
     }
+    // #487: upstream's context, where the relation gives it.
+    let contexts: Vec<(&str, &str)> = links
+        .iter()
+        .map(|l| (l.relation.as_str(), l.context.as_str()))
+        .collect();
+    assert_eq!(contexts, [("contains", ""), ("calls", "call")]);
     // confidence_score is derived from confidence when unset on the edge.
     for l in &links {
         match l.confidence.as_str() {

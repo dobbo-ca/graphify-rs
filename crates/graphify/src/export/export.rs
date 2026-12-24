@@ -149,6 +149,8 @@ pub(super) struct JsonLink {
     pub(super) target: String,
     pub(super) relation: String,
     pub(super) confidence: String,
+    /// Upstream's `context`; see [`link_context`].
+    pub(super) context: String,
     /// D-228: a type-only import (Go keeps it in memory only).
     pub(super) type_only: bool,
     pub(super) deferred: bool,
@@ -163,6 +165,7 @@ gostd::json_fields!(decode JsonLink, "export.jsonLink", {
     target => "target",
     relation => "relation",
     confidence => "confidence",
+    context => "context" omitempty,
     type_only => "type_only" omitempty,
     deferred => "deferred" omitempty,
     source_file => "source_file" omitempty,
@@ -487,6 +490,10 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
     append_json_string(b, &l.relation);
     b.extend_from_slice(b",\n      \"confidence\": ");
     append_json_string(b, &l.confidence);
+    if !l.context.is_empty() {
+        b.extend_from_slice(b",\n      \"context\": ");
+        append_json_string(b, &l.context);
+    }
     if l.type_only {
         b.extend_from_slice(b",\n      \"type_only\": true");
     }
@@ -535,6 +542,18 @@ pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
     }
 }
 
+/// The `context` upstream writes on an edge, where the relation alone gives it (#487).
+// ponytail: `references` edges get none; `parameter_type`, `return_type` and `field` need the
+// extractors to record them.
+fn link_context(relation: &str) -> &'static str {
+    match relation {
+        "calls" => "call",
+        "imports" | "imports_from" => "import",
+        "re_exports" => "export",
+        _ => "",
+    }
+}
+
 /// Go `toJSONLink` (`export.go:307`).
 pub(super) fn to_json_link(e: &Edge) -> JsonLink {
     let mut score = e.confidence_score;
@@ -546,6 +565,7 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         target: e.target.clone(),
         relation: e.relation.as_str().to_string(),
         confidence: e.confidence.as_str().to_string(),
+        context: link_context(e.relation.as_str()).to_string(),
         type_only: e.type_only(),
         deferred: e.deferred(),
         source_file: e.source_file.as_str().to_string(),
