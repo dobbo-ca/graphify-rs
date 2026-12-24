@@ -16,6 +16,7 @@ use super::main::{ROOT_FILE_NAME, cache_stamp, out_dir_for};
 use crate::cache::{self, Output, StatIndex};
 use crate::detect::{WalkReport, go_lossy};
 use crate::extract::Result as ExtractResult;
+use crate::fsutil::write_file_atomic;
 
 /// Go `fi.Size()` and `fi.ModTime().UnixNano()` as `<size>/<mtime ns>`, with `sep` between.
 fn size_mtime(fi: &Metadata, sep: char) -> String {
@@ -189,13 +190,78 @@ pub(crate) fn same_files(files: &[String], prev_stat: &StatIndex) -> bool {
 /// Go `outputsCurrent`: whether an update of a tree `stats_fresh` passed would rewrite the same
 /// bytes, so it can skip loading the cache.
 pub(crate) fn outputs_current(root: &str, rep: &WalkReport, out: &Output, flags: &str) -> bool {
-    // update would rewrite a lost or edited marker.
+    marker_current(root) && out_fp(root, rep, &git_head(Path::new(root)), flags) == out.fp
+}
+
+/// Whether the root marker is the one an update writes: it would rewrite a lost or edited one.
+fn marker_current(root: &str) -> bool {
     let marker = join(&[&out_dir_for(root), ROOT_FILE_NAME]);
-    match fs::read(marker) {
-        Ok(b) if b == format!("{}\n", abs_or_empty(root)).as_bytes() => {}
-        _ => return false,
+    fs::read(marker).is_ok_and(|b| b == format!("{}\n", abs_or_empty(root)).as_bytes())
+}
+
+/// #432: the whole update when only `HEAD` moved (a commit hook with no source change): the
+/// outputs differ from a full update's only in the commit they name, so that text is replaced
+/// and the fingerprint recorded again. `false`, also on any failure, takes the full path.
+pub(crate) fn move_commit(
+    root: &str,
+    rep: &WalkReport,
+    out: &Output,
+    stat: &StatIndex,
+    flags: &str,
+) -> bool {
+    let new = git_head(Path::new(root));
+    let old = out.commit.as_str();
+    // With no commit on one side the key and the report section come or go: a full update.
+    if old.is_empty() || new.is_empty() || old == new {
+        return false;
     }
-    out_fp(root, rep, &git_head(Path::new(root)), flags) == out.fp
+    let dir = out_dir_for(root);
+    // the one-writer lock of `write_outputs`
+    let lock = fs::File::open(&dir);
+    if let Ok(d) = &lock {
+        let _ = d.lock();
+    }
+    if !marker_current(root) || out_fp(root, rep, old, flags) != out.fp {
+        return false;
+    }
+    let graph_path = join(&[&dir, "graph.json"]);
+    let report_path = join(&[&dir, "GRAPH_REPORT.md"]);
+    let (Ok(mut graph), Ok(report)) = (fs::read(&graph_path), fs::read_to_string(&report_path))
+    else {
+        return false;
+    };
+    // The last key of the document, in the indented or the compact form.
+    let Some(at) = [": ", ":"].iter().find_map(|colon| {
+        let needle = format!("\"built_at_commit\"{colon}\"{old}\"");
+        let at = graph
+            .windows(needle.len())
+            .rposition(|w| w == needle.as_bytes())?;
+        Some(at + needle.len() - 1 - old.len())
+    }) else {
+        return false;
+    };
+    graph.splice(at..at + old.len(), new.bytes());
+    let line = |c: &str| format!("- Built from commit: `{}`\n", &c[..c.len().min(8)]);
+    if !report.contains(&line(old)) {
+        return false;
+    }
+    let report = report.replacen(&line(old), &line(&new), 1);
+    let write = |path: &str, data: &[u8]| write_file_atomic(Path::new(path), data, 0o644).is_ok();
+    if !write(&graph_path, &graph) || !write(&report_path, report.as_bytes()) {
+        return false;
+    }
+    let out = Output {
+        fp: out_fp(root, rep, &new, flags),
+        commit: new,
+        ..out.clone()
+    };
+    cache::save_stat(
+        Path::new(&join(&[&dir, cache::STAT_FILE_NAME])),
+        &cache_stamp(),
+        stat,
+        Some(&out),
+    )
+    .is_ok()
 }
 
 #[cfg(test)]
