@@ -837,6 +837,8 @@ fn ruby_record_call(
         let recv = recv_text(Some(c), Some(method), src);
         if let Some(r) = c.child_by_field_name("receiver")
             && ruby_methods.contains(&*name)
+            // #442: `@io.puts` in `def puts` keeps its receiver, so it is no self-call.
+            && !in_method_named(c, &name, src)
             && match r.kind() {
                 "self" => false,
                 "identifier" | "constant" | "scope_resolution" => {
@@ -850,6 +852,14 @@ fn ruby_record_call(
             b.call_recv(caller_id, &name, &recv, line(c));
         }
     }
+}
+
+/// Whether the nearest method around `n` is `name`.
+fn in_method_named(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    std::iter::successors(n.parent(), |p| p.parent())
+        .find(|p| matches!(p.kind(), "method" | "singleton_method"))
+        .and_then(ruby_name_node)
+        .is_some_and(|m| node_text(m, src) == name)
 }
 
 /// Whether `c` is the `method` or the `receiver` field of the `call` node `p`.
