@@ -147,9 +147,8 @@ jobs:
           cache-from: type=gha,scope=graphify-rs-parity-arm64
           cache-to: type=gha,mode=min,scope=graphify-rs-parity-arm64
 
-  # graphify against graphify-go (parity/graphify/README.md). Go's transcripts always run and are
-  # uploaded as the artifact graphify-gate-go; the Rust side and the diff run only once
-  # parity/graphify/rs-commands.txt lists a subcommand.
+  # graphify against graphify-go (parity/graphify/README.md). Go's transcripts are uploaded as the
+  # artifact graphify-gate-go, then the Rust side runs and the diff compares the two.
   # P3: this byte gate stays the proof for the go-parity-v0.12.0 tag. As D-entries land and a corpus
   # can no longer be byte-equal, it is disabled for that corpus (corpus upstream since D-178; the output trees of curl, ggo, gositter, redis since D-179); the step
   # `graphdiff` below, with its allowlist, is then the gate for it (parity/README.md).
@@ -177,17 +176,10 @@ jobs:
           outputs: type=local,dest=gate-go-out
           cache-from: type=gha,scope=graphify-rs-gate-go
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - id: gate-go
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: graphify-gate-go, path: gate-go-out, if-no-files-found: error }
-      - id: rs
-        run: |
-          if grep -v '^[[:space:]]*#' parity/graphify/rs-commands.txt | grep -q '[^[:space:]]'; then
-            echo "on=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "parity/graphify/rs-commands.txt lists no subcommand: the Rust side is off, no diff"
-          fi
-      - if: steps.rs.outputs.on == 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ci/Dockerfile
@@ -201,7 +193,7 @@ jobs:
       # fails, so the log shows whether each difference is a recorded one. Read the step
       # "graphdiff" of this job. Cache hits: the Docker builder of this job already holds gate-go
       # and gate-rs from the steps above.
-      - if: ${{ !cancelled() && steps.rs.outputs.on == 'true' }}
+      - if: ${{ !cancelled() && steps.gate-go.outcome == 'success' }}
         name: graphdiff
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:

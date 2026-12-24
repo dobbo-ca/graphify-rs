@@ -1,11 +1,9 @@
 #!/bin/sh
-# Go output tree against Rust output tree (the graphify-parity stage). Only what the Rust side has
-# is compared, as set by rs-commands.txt (see README.md). No output normalisation.
+# Go output tree against Rust output tree (the graphify-parity stage). No output normalisation
+# beyond the recorded divergences below (see README.md).
 # usage: sh compare.sh <go-out> <rs-out>
 go=$1
 rs=$2
-list=/parity/graphify/rs-commands.txt
-has() { grep -v '^[[:space:]]*#' "$list" | grep -qx -- "$1"; }
 fail=0
 bad() { echo "DIFF: $1"; fail=1; }
 # the first 40 lines of a unified diff of two files, so the log shows the text
@@ -86,42 +84,37 @@ for f in "$rs"/t/*; do
   same "$go/t/${f##*/}" "$f" || { bad "t/${f##*/}"; show "$go/t/${f##*/}" "$f"; }
 done
 
-# graphify-out per corpus, only once `build` is listed; export files only once `export` is
-if has build; then
-  ex="--exclude=.graphify_cache.json --exclude=.graphify_stat.json --exclude=.graphify_root --exclude=nonutf8"
-  has export || ex="$ex --exclude=graph.graphml --exclude=graph.dot --exclude=graph.nodes.csv --exclude=graph.edges.csv --exclude=okf"
-  # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
-  mg='^  "multigraph": '
-  # D-241: graph.json nodes carry `community_name`, which Go does not write
-  cn='^      "community_name": '
-  # D-178: corpus upstream is not compared (see skip above). D-179: nor are the output trees of
-  # curl, ggo, gositter and redis, whose colliding .md basenames take a parent-folder label in
-  # graph.json and GRAPH_REPORT.md; graphdiff and its D-179 rules gate those graphs. Their
-  # transcripts are still compared.
-  # shellcheck disable=SC2086
-  diff -r -I "$mg" -I "$cn" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
-  # D-008: graph.json only
-  g=corpus/nonutf8/graph.json
-  diff -a -I "$mg" -I "$cn" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
-fi
+# graphify-out per corpus
+ex="--exclude=.graphify_cache.json --exclude=.graphify_stat.json --exclude=.graphify_root --exclude=nonutf8"
+# D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
+mg='^  "multigraph": '
+# D-241: graph.json nodes carry `community_name`, which Go does not write
+cn='^      "community_name": '
+# D-178: corpus upstream is not compared (see skip above). D-179: nor are the output trees of
+# curl, ggo, gositter and redis, whose colliding .md basenames take a parent-folder label in
+# graph.json and GRAPH_REPORT.md; graphdiff and its D-179 rules gate those graphs. Their
+# transcripts are still compared.
+# shellcheck disable=SC2086
+diff -r -I "$mg" -I "$cn" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
+# D-008: graph.json only
+g=corpus/nonutf8/graph.json
+diff -a -I "$mg" -I "$cn" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
 
 # hook files
 # D-117: the Rust hooks resolve the root with a ROOT_SNIPPET and run `update "$_gfy_root"`; strip the
 # snippet and restore Go's `$(git rev-parse --show-toplevel)` before the byte comparison
 # D-245: the Rust hooks run `reflect` after the update, so the update is not `exec`ed; strip the
 # reflect suffix and restore Go's `exec `
-if has hook; then
-  hk=$(mktemp -d)
-  cp -R "$rs/hook" "$hk/hook"
-  for f in post-commit post-merge post-checkout; do
-    [ -f "$hk/hook/$f" ] || continue
-    sed -e 's/^\(.* update "\$_gfy_root" .*\) && cd "\$_gfy_root" && ls .* reflect >\/dev\/null 2>&1/exec \1/' \
-      -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
-      -e 's/"\$_gfy_root"/"$(git rev-parse --show-toplevel)"/' "$hk/hook/$f" > "$hk/hook/$f.n" && mv "$hk/hook/$f.n" "$hk/hook/$f"
-  done
-  diff -r "$go/hook" "$hk/hook" || bad hook
-  rm -rf "$hk"
-fi
+hk=$(mktemp -d)
+cp -R "$rs/hook" "$hk/hook"
+for f in post-commit post-merge post-checkout; do
+  [ -f "$hk/hook/$f" ] || continue
+  sed -e 's/^\(.* update "\$_gfy_root" .*\) && cd "\$_gfy_root" && ls .* reflect >\/dev\/null 2>&1/exec \1/' \
+    -e '/^_gfy_/d' -e '/^if \[ -z "\${GIT_WORK_TREE/,/^fi$/d' -e '/^\[ -n "\$_gfy_root" \]/d' \
+    -e 's/"\$_gfy_root"/"$(git rev-parse --show-toplevel)"/' "$hk/hook/$f" > "$hk/hook/$f.n" && mv "$hk/hook/$f.n" "$hk/hook/$f"
+done
+diff -r "$go/hook" "$hk/hook" || bad hook
+rm -rf "$hk"
 
 # /work copies the Rust side made (the merge-driver result). D-179: all are made from the ggo
 # graph.json, whose colliding .md file labels differ from Go's, so none is compared byte for byte

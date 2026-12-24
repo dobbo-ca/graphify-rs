@@ -30,33 +30,24 @@ with `tool.poetry`); every file whose extension belongs to a group not in `group
 ## Files
 
 - `commands.txt`: `<n> <corpus> <args...> [< <stdin file>]`, run in order. A `# TODO(P2 args)` comment marks a draft value.
-- `run.sh <out> [allow-file]`: runs the lines (all, or only those whose first argument is in the allow-file) with `env -i`
+- `run.sh <out>`: runs every line with `env -i`
   (`PATH`, `HOME=/home/gate`, `TZ=UTC`, `LC_ALL=C`), writes `<out>/t/<n>.{stdout,stderr,exit}`, then copies
   `graphify-out` of each corpus to `<out>/corpus/<name>/`, `/work` (damaged and cross-corpus inputs) to `<out>/work/`,
   and the hook files to `<out>/hook/`. Prints seconds per corpus (`<out>/times.txt`).
 - `run.sh` also sets `GRAPHIFY_PRETTY_JSON=1` inside `env -i` (D-172): graph.json is compact by default, and the gate compares Go's indented bytes; Go ignores the variable.
 - `compare.sh <go-out> <rs-out>`: the diff, see below. `filter.sh`, `groups.txt`, `groups.map`, `stdin/`.
 
-## The switch
+## The two sides
 
-The Rust side only has to match what it implements. `rs-commands.txt` lists those subcommands, one per line
-(every subcommand in `commands.txt` is listed).
-
-- `gate-go` runs every line; `gate-rs` runs `run.sh /out rs-commands.txt`.
-- The job always runs `gate-go` and uploads it as the artifact `graphify-gate-go` (transcripts, per-corpus times, MANIFEST).
-  It builds and diffs the Rust side only if `rs-commands.txt` has a non-comment line.
-- `compare.sh` `cmp`s every transcript the Rust side wrote; compares `graphify-out` (`diff -r` minus `.graphify_cache.json`,
-  `.graphify_stat.json`, `.graphify_root`) only when `build` is listed, with the `export` files left out until `export`
-  is listed; `nonutf8` is `cmp` of `graph.json` only; `hook/` only when `hook` is listed; each `/work` dir the Rust side made.
-- A line that reads `graph.json` needs `build` listed first (`/work/*` inputs come from the built `ggo` and `ggo-testdata`).
+- `gate-go` and `gate-rs` each run `run.sh /out`, so both run every line.
+- The job runs `gate-go`, uploads it as the artifact `graphify-gate-go` (transcripts, per-corpus times, MANIFEST),
+  then builds and diffs the Rust side.
+- `compare.sh` `cmp`s every transcript; compares `graphify-out` (`diff -r` minus `.graphify_cache.json`,
+  `.graphify_stat.json`, `.graphify_root`); `nonutf8` is `cmp` of `graph.json` only; `hook/`.
+- `/work/*` inputs come from the built `ggo` and `ggo-testdata`, so the `build` lines come first.
 
 Any difference fails the stage. It is a Rust bug unless a D-id in `parity/DIVERGENCES.md` covers it; then change the corpus or
 `commands.txt` to avoid it (no output normalisation).
-
-## Enable a subcommand
-
-Implement it so every line of that subcommand in `commands.txt` is byte-equal to Go (stdout, stderr, exit), add its name to
-`rs-commands.txt`, run the job by `workflow_dispatch`.
 
 ## Enable a group
 
