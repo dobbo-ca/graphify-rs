@@ -4182,3 +4182,86 @@ fn test_private_use_in_a_sibling_file_does_not_bind_across_crates_b05() {
     );
     assert!(edges_between(&ext, "b", "a").is_empty());
 }
+
+// D-300.
+#[test]
+fn test_rust_crate_self_and_super_paths_bind_the_file_level_function() {
+    let ext = run(&[
+        ("src/lib.rs", "pub mod app;\npub fn root() {}\n"),
+        (
+            "src/app.rs",
+            "pub fn local() {}\n\
+             pub fn a() { crate::root(); }\n\
+             pub fn b() { self::local(); }\n\
+             pub fn c() { super::root(); }\n\
+             mod tests { fn d() { super::local(); } fn g() { self::local(); } }\n\
+             pub struct Foo;\n\
+             impl Foo { fn local(&self) {}\n\
+             fn e(&self) { self::local(); } }\n",
+        ),
+        // A module of a module.
+        ("src/app/deep.rs", "pub fn f() { super::super::root(); }\n"),
+    ]);
+    let from = |l: &str| calls_from(&ext, "src/app.rs", l);
+    assert_eq!(from("a()"), ["root()"]);
+    assert_eq!(from("b()"), ["local()"]);
+    assert_eq!(from("c()"), ["root()"]);
+    assert_eq!(from("d()"), ["local()"]);
+    assert!(from("g()").is_empty());
+    // Not the method `Foo.local()`.
+    assert_eq!(from("Foo.e()"), ["local()"]);
+    // `app.rs` declares no `mod deep;`: nothing says where the file is mounted.
+    assert!(calls_from(&ext, "src/app/deep.rs", "f()").is_empty());
+}
+
+// D-300: each layout where the file tree does not say which function the path names.
+#[test]
+fn test_rust_uncertain_crate_and_super_paths_make_no_edge() {
+    let app = (
+        "src/app.rs",
+        "pub fn a() { crate::root(); super::root(); }\n",
+    );
+    let f = "pub mod app;\npub fn root() {}\n";
+    let cases: [&[(&str, &str)]; 5] = [
+        // Both crate roots mount the caller.
+        &[("src/lib.rs", f), ("src/main.rs", f), app],
+        // The only root that has the function does not mount the caller.
+        &[
+            ("src/lib.rs", "pub mod app;\n"),
+            ("src/main.rs", "fn root() {}\n"),
+            app,
+        ],
+        // The caller is mounted with `#[path]`, so `src/app.rs` is not the child it looks like.
+        &[
+            ("src/lib.rs", f),
+            ("src/other.rs", "#[path = \"app.rs\"]\nmod app2;\n"),
+            app,
+        ],
+        // The same, through `cfg_attr`.
+        &[
+            (
+                "src/lib.rs",
+                "#[cfg_attr(unix, path = \"app.rs\")]\nmod sys;\npub mod app;\npub fn root() {}\n",
+            ),
+            app,
+        ],
+        // A file under a `#[path]` directory.
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"app.rs\"]\npub mod app;\npub fn root() {}\n",
+            ),
+            app,
+        ],
+    ];
+    for files in cases {
+        let ext = run(files);
+        assert!(
+            calls_from(&ext, "src/app.rs", "a()").is_empty(),
+            "{files:?}"
+        );
+    }
+    // The root the caller is mounted in wins over the other one.
+    let ext = run(&[("src/lib.rs", f), ("src/main.rs", "fn root() {}\n"), app]);
+    assert_eq!(calls_from(&ext, "src/app.rs", "a()"), ["root()", "root()"]);
+}

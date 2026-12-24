@@ -462,6 +462,9 @@ pub struct Result {
     /// D-266: the ids among `rust_only` of the Ruby constants that hold a new class
     /// (`Point = Struct.new(:x)`).
     pub rb_classes: Vec<String>,
+    /// D-300: the `mod x;` of a Rust file: `x` for a plain one at the top of the file, `=p` for a
+    /// `#[path = "p"]` mount at any depth.
+    pub rs_mods: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -506,6 +509,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     plain_c => "PlainC" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
+    rs_mods => "RsMods" omitempty,
 });
 
 impl Result {
