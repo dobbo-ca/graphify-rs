@@ -2396,10 +2396,21 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             user = rest.next().cloned();
         } else if a == "--password" {
             password = rest.next().cloned();
+        } else if let Some(v) = a.strip_prefix("--push=") {
+            push = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--user=") {
+            user = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--password=") {
+            password = Some(v.to_string());
         } else if a == "--graph" {
             graph = rest.next().cloned();
         } else if let Some(v) = a.strip_prefix("--graph=") {
             graph = Some(v.to_string());
+        } else if a.starts_with('-') {
+            // By name only: the value may be a password, and a folder is printed back.
+            let name = a.split('=').next().unwrap_or_default();
+            w!(stderr, "error: unknown export option: {name}\n")?;
+            return Err(Error::Exit(2));
         } else if root == "." {
             root = a;
         }

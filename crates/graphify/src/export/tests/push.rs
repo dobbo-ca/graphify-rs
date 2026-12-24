@@ -14,7 +14,7 @@ fn graph() -> (TempDir, PathBuf) {
     let json = d.path().join("graph.json");
     fs::write(
         &json,
-        r#"{"nodes":[{"id":"a","label":"x\" RETURN 1 //","file_type":"code","community":2,"bad key}":"v"}],
+        r#"{"nodes":[{"id":"a","label":"x\" RETURN 1 //","file_type":"code","community":2,"bad key}":"v","":"v"}],
         "links":[{"source":"a","target":"a","relation":"re-exports","weight":1}]}"#,
     )
     .expect("write graph.json");
@@ -61,6 +61,23 @@ fn falkordb_push_sends_quoted_params() {
         "{got}"
     );
     assert!(got.contains("[r:RE_EXPORTS]"), "{got}");
+}
+
+#[test]
+fn falkordb_push_trusts_neither_the_length_nor_the_text_of_a_reply() {
+    let (_d, json) = graph();
+    let push = |reply: &'static [u8]| {
+        let (port, _h) = server(reply, reply);
+        let uri = format!("127.0.0.1:{port}");
+        push_to_falkordb(&json, &uri, None, None)
+            .expect_err("push")
+            .to_string()
+    };
+    let e = push(b"-ERR \x1b]0;owned\x07\r\n");
+    assert_eq!(e, "push to FalkorDB: ERR ]0;owned");
+    // A status line that does not end within 64 KiB.
+    let long = format!("+{}\r\n", "a".repeat(1 << 16)).into_bytes();
+    push(long.leak());
 }
 
 #[test]

@@ -114,7 +114,8 @@ impl Falkor {
 /// Reads one RESP2 reply; an error anywhere inside it is the result.
 fn reply(r: &mut impl BufRead, depth: u8) -> io::Result<Result<(), String>> {
     let mut line = Vec::new();
-    r.read_until(b'\n', &mut line)?;
+    // A status or error line is short: a peer that never ends one must not fill the memory.
+    r.by_ref().take(1 << 16).read_until(b'\n', &mut line)?;
     let line = go_lossy(&line);
     let line = line
         .strip_suffix("\r\n")
@@ -375,6 +376,7 @@ fn props(row: &Row, skip: &[&str]) -> BTreeMap<String, Value> {
     row.iter()
         .filter(|(k, v)| {
             !skip.contains(&k.as_str())
+                && !k.is_empty()
                 && identifier(k, "") == **k
                 && matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
         })
@@ -442,6 +444,12 @@ fn push(
     Ok((nodes.len(), links.len()))
 }
 
+/// The server words part of the error: its control characters must not reach the terminal.
+fn failed(server: &str, e: io::Error) -> Error {
+    let e: String = e.to_string().chars().filter(|c| !c.is_control()).collect();
+    Error::Other(format!("push to {server}: {e}"))
+}
+
 /// `export neo4j --push URI`.
 pub fn push_to_neo4j(
     json_path: &Path,
@@ -459,7 +467,7 @@ pub fn push_to_neo4j(
     let (_, nodes, links) = read_graph(json_path)?;
     Bolt::connect(&t.addrs, user, password)
         .and_then(|mut db| push(&mut db, &nodes, &links, "IF NOT EXISTS "))
-        .map_err(|e| Error::Other(format!("push to Neo4j: {e}")))
+        .map_err(|e| failed("Neo4j", e))
 }
 
 /// `export falkordb --push URI`: into the graph named `graphify`. Credentials are optional.
@@ -481,5 +489,5 @@ pub fn push_to_falkordb(
         }
         push(&mut db, &nodes, &links, "")
     };
-    run().map_err(|e| Error::Other(format!("push to FalkorDB: {e}")))
+    run().map_err(|e| failed("FalkorDB", e))
 }
