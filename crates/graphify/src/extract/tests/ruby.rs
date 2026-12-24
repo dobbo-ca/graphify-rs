@@ -1108,3 +1108,15 @@ fn test_constants_take_nothing_d266() {
     assert_eq!(xs.len(), 2, "{xs:?}");
     assert!(xs.contains(&("a_b.rb", "a_b_rb_x")), "{xs:?}");
 }
+
+// #488: a reopened class keeps the methods of its earlier body as its own.
+#[test]
+fn test_reopened_class_calls_own_method() {
+    let ext = run(&[(
+        "a.rb",
+        "class A\n  def f; end\nend\nclass B < A\n  def f; end\nend\n\
+         class A\n  def g; f(); end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "A.g()", "calls", "A.f()"));
+    assert!(!has_edge(&ext, "A.g()", "calls", "B.f()"));
+}
