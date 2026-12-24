@@ -58,6 +58,7 @@ mod python_builtins_aliases;
 mod python_family_conf;
 mod python_import_guided;
 mod python_imports;
+mod python_modules;
 mod python_pep420_src;
 mod python_uses;
 mod python_values;
