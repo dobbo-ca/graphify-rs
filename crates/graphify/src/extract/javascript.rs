@@ -1878,6 +1878,7 @@ impl Js {
                 Some(None) => false,
                 None => true,
             });
+        self.b.stub_ids.take(); // some of its references are gone
     }
 
     /// Go `jsVarFuncs`: captures `const foo = () => {}` and `const foo = function() {}`, the
