@@ -2155,8 +2155,10 @@ impl Ex<'_> {
                     Some("pub(self)" | "pub(inself)") => 0,
                     // `super` in an inline `mod` does not leave the file. A path names an
                     // ancestor module: the parent at least.
-                    Some(v) if v == "pub(super)" || v.starts_with("pub(in") => {
-                        if mod_depth(n) == 0 { 2 } else { 0 }
+                    Some(v)
+                        if mod_depth(n) == 0 && (v == "pub(super)" || v.starts_with("pub(in")) =>
+                    {
+                        2
                     }
                     _ => 0,
                 };
