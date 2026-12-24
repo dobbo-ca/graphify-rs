@@ -608,8 +608,7 @@ fn graphifyignore_excludes_file() {
     assert!(!any_has(&got, "generated"), "{got:?}");
 }
 
-/// `test_graphifyignore_matches_nfd_path_with_nfc_pattern`: Go compares bytes, with no Unicode
-/// normalization.
+/// `test_graphifyignore_matches_nfd_path_with_nfc_pattern`.
 #[test]
 fn graphifyignore_matches_nfd_path_with_nfc_pattern() {
     let t = TempDir::new();
@@ -618,8 +617,7 @@ fn graphifyignore_matches_nfd_path_with_nfc_pattern() {
     must_write(&t.join("main.py"), "print('hi')");
     let got = collected(t.path());
     assert!(got.contains("main.py"), "{got:?}");
-    // pins Go v0.12.0 (contrato.py collected); upstream 0.9.107 excludes it -> P3
-    assert!(any_has(&got, "contrato.py"), "{got:?}");
+    assert!(!any_has(&got, "contrato.py"), "{got:?}");
 }
 
 /// `test_graphifyignore_matches_nfc_path_with_nfd_pattern`.
@@ -631,8 +629,7 @@ fn graphifyignore_matches_nfc_path_with_nfd_pattern() {
     must_write(&t.join("main.py"), "print('hi')");
     let got = collected(t.path());
     assert!(got.contains("main.py"), "{got:?}");
-    // pins Go v0.12.0 (contrato.py collected); upstream 0.9.107 excludes it -> P3
-    assert!(any_has(&got, "contrato.py"), "{got:?}");
+    assert!(!any_has(&got, "contrato.py"), "{got:?}");
 }
 
 /// `test_graphifyignore_ascii_patterns_unaffected`.
@@ -673,7 +670,6 @@ fn graphifyignore_comments_ignored() {
 /// `test_nested_gitignore_utf8_bom`, `test_git_info_exclude_utf8_bom`.
 #[test]
 fn utf8_bom_ignore_files() {
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (Go does not strip a leading BOM)
     let t = TempDir::new();
     std::fs::write(t.join(".graphifyignore"), b"\xef\xbb\xbf*.log\nbuild/\n").expect("write");
     must_write(&t.join("build/lib.py"), "x = 1");
@@ -732,10 +728,8 @@ fn utf8_bom_ignore_files() {
     must_write(&t.join("secrets/x.py"), "token = 'x'");
     must_write(&t.join("real.py"), "def real(): pass");
     let got = collected(t.path());
-    // D-223: source under secrets/ is kept, and the BOM'd `secrets/` line matches nothing, so
-    // secrets/x.py is collected; upstream (BOM stripped) excludes it.
     assert!(
-        got.contains("secrets/x.py") && got.contains("real.py"),
+        !got.contains("secrets/x.py") && got.contains("real.py"),
         "info_exclude: {got:?}"
     );
 }
@@ -866,15 +860,21 @@ fn nested_ignore_overrides_git_info_exclude_and_root() {
     assert!(!any_has(&got, "drop.py"), "{got:?}");
 }
 
-/// `test_global_git_ignore_needs_a_git_repo`: Go reads no global excludes file at all.
+/// `test_global_git_ignore_needs_a_git_repo`.
 #[test]
 fn global_git_ignore_needs_a_git_repo() {
     let t = TempDir::new();
     must_write(&t.join("home/.config/git/ignore"), "secret.py\n");
     must_write(&t.join("proj/secret.py"), "SECRET = 'abc'");
-    // pins Go v0.12.0; upstream 0.9.107 differs -> P3 (no core.excludesFile or ~/.config/git/ignore)
-    let got = collected_env(&t.join("proj"), &env_home(t.join("home")));
+    let env = Env {
+        config_home: Some(t.join("home/.config")),
+        ..env_home(t.join("home"))
+    };
+    let got = collected_env(&t.join("proj"), &env);
     assert!(got.contains("secret.py"), "{got:?}");
+    mk_git(&t.join("proj"));
+    let got = collected_env(&t.join("proj"), &env);
+    assert!(!got.contains("secret.py"), "{got:?}");
 }
 
 /// `test_detect_honors_git_info_exclude` (#1810).

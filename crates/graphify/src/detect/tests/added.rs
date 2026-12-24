@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-use super::{WORKERS, collect_env, collected, put};
+use super::{WORKERS, collect, collect_env, collected, put};
 use crate::detect::detect::{Env, collect_files_report_in};
+use crate::detect::gitignore::{git, git_stops_lazy_fetch, is_git_2_45};
 use crate::detect::{collect_files, go_lossy};
 use crate::testutil::TempDir;
 
@@ -138,5 +139,219 @@ fn symlinked_memory_dir_is_scanned() {
         std::fs::remove_file(&memory).expect("rm");
         symlink(&bad, &memory).expect("symlink");
         assert_eq!(collected(&root), BTreeSet::from(["notes/q.md".to_string()]));
+    }
+}
+
+/// `git -C dir args` with the machine's own config shut out.
+fn run_git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .status()
+        .expect("git")
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// D-335: a `#` comment after whitespace and leading spaces are not part of a pattern.
+#[test]
+fn inline_comment_and_indent_in_ignore_lines() {
+    let t = TempDir::new();
+    put(
+        t.path(),
+        ".graphifyignore",
+        "data/  # big data\n   lead/\na#b.go\n\\#c.go\n",
+    );
+    for f in [
+        "data/z.py",
+        "lead/y.py",
+        "keep/k.py",
+        "a#b.go",
+        "#c.go",
+        "a",
+    ] {
+        put(t.path(), f, "x = 1\n");
+    }
+    assert_eq!(
+        collected(t.path()),
+        BTreeSet::from(["keep/k.py".to_string()])
+    );
+}
+
+/// D-336: `core.excludesFile` replaces the default file, and ranks below `.gitignore`.
+#[test]
+fn core_excludes_file_is_honoured() {
+    let t = TempDir::new();
+    let repo = t.join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["config", "core.excludesFile", "../rules"]);
+    put(t.path(), "rules", "a.py\nb.py\n");
+    put(t.path(), "cfg/git/ignore", "c.py\n");
+    put(&repo, ".gitignore", "!b.py\n");
+    for f in ["a.py", "b.py", "c.py"] {
+        put(&repo, f, "x = 1\n");
+    }
+    let env = Env {
+        config_home: Some(t.join("cfg")),
+        ..Env::process()
+    };
+    assert_eq!(collect_env(&repo, &env), ["b.py", "c.py"]);
+}
+
+/// D-337: git's rules do not drop a tracked file; `.graphifyignore` does. An untracked file
+/// beside a tracked one in an ignored directory stays out.
+#[test]
+fn tracked_files_survive_gitignore() {
+    if !git_stops_lazy_fetch(&Env::process()) {
+        return; // an older git is not asked for its index
+    }
+    let t = TempDir::new();
+    run_git(t.path(), &["init", "-q"]);
+    put(t.path(), ".gitignore", "keep.go\ndir/\nno.go\n*.tmp.go\n");
+    put(t.path(), ".graphifyignore", "no.go\n");
+    for f in [
+        "keep.go",
+        "dir/sub/x.go",
+        "dir/sub/untracked.go",
+        "dir/other/y.go",
+        "no.go",
+        "lib/a.tmp.go",
+        "lib/b.tmp.go",
+    ] {
+        put(t.path(), f, "package x\n");
+    }
+    run_git(
+        t.path(),
+        &[
+            "add",
+            "-f",
+            "keep.go",
+            "dir/sub/x.go",
+            "no.go",
+            "lib/a.tmp.go",
+        ],
+    );
+    assert_eq!(
+        collect(t.path()),
+        ["dir/sub/x.go", "keep.go", "lib/a.tmp.go"]
+    );
+    // A root below the repository's: the index paths are relative to it.
+    assert_eq!(collect(&t.join("lib")), ["a.tmp.go"]);
+}
+
+/// D-337: a repo whose config names programs, with a sparse index, a missing tree and a promisor
+/// remote, so that `ls-files` would fetch. None of the programs runs.
+#[test]
+fn hostile_repo_config_starts_no_program() {
+    let t = TempDir::new();
+    let repo = t.join("repo");
+    let marker = t.join("ran");
+    put(&repo, "in/a.go", "package a\n");
+    put(&repo, "out/b.go", "package b\n");
+    put(&repo, ".gitignore", "*.tmp.go\n");
+    put(&repo, "x.tmp.go", "package x\n");
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-qm", "c"]);
+    run_git(
+        &repo,
+        &["sparse-checkout", "set", "--cone", "--sparse-index", "in"],
+    );
+    let tree = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "HEAD:out"])
+        .env_remove("GIT_DIR")
+        .output()
+        .expect("rev-parse");
+    let tree = String::from_utf8(tree.stdout).expect("sha");
+    let (dir, file) = tree.trim_end_matches('\n').split_at(2);
+    std::fs::remove_file(repo.join(".git/objects").join(dir).join(file)).expect("rm tree");
+
+    let run = format!("touch {}", marker.display());
+    let ext = format!("ext::{run}");
+    let upload = format!("{run};");
+    let local = t.join("remote").display().to_string();
+    for (k, v) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("protocol.ext.allow", "always"),
+        ("core.fsmonitor", run.as_str()),
+        ("core.pager", &run),
+        ("pager.ls-files", &run),
+        ("core.sshCommand", &run),
+        ("core.askPass", &run),
+        ("credential.helper", &run),
+    ] {
+        run_git(&repo, &["config", k, v]);
+    }
+    let env = Env::process();
+    // The alias that the empty helper name of `::x` reaches.
+    run_git(&repo, &["config", "alias.remote-", &format!("!{run}")]);
+    let helper = "::x".to_string();
+    // (url, uploadpack): an `ext::` transport, a program for a local one, then the empty helper,
+    // which only `GIT_NO_LAZY_FETCH` stops.
+    for (url, uploadpack) in [
+        (&ext, "git-upload-pack"),
+        (&local, &upload),
+        (&helper, "git-upload-pack"),
+    ] {
+        run_git(&repo, &["config", "remote.origin.url", url]);
+        run_git(&repo, &["config", "remote.origin.uploadpack", uploadpack]);
+        // The `*.tmp.go` rule drops a file, which is what makes the walk ask for the index.
+        let got = collect_env(&repo, &env);
+        assert_eq!(got, ["in/a.go"], "{url}");
+        assert!(!marker.exists(), "{url}: the repo's program ran");
+    }
+}
+
+/// D-337: a `git` that does not end (an `include.path` to a FIFO) is stopped.
+#[cfg(unix)]
+#[test]
+fn hung_git_is_stopped() {
+    let t = TempDir::new();
+    run_git(t.path(), &["init", "-q"]);
+    let fifo = t.join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if !made.is_ok_and(|s| s.success()) {
+        return;
+    }
+    let include = format!("[include]\n\tpath = {}\n", fifo.display());
+    let config = t.join(".git/config");
+    let old = std::fs::read_to_string(&config).expect("config");
+    std::fs::write(&config, old + &include).expect("config");
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(300);
+    let args = ["ls-files", "-z", "--cached"];
+    assert_eq!(git(&Env::process(), t.path(), &args, limit), None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// D-337: `ls-files` needs git 2.45.
+#[test]
+fn git_version_gate() {
+    for (out, want) in [
+        ("git version 2.45.0\n", true),
+        ("git version 2.98.0\n", true),
+        ("git version 3.0.0\n", true),
+        ("git version 2.45.1.windows.1\n", true),
+        ("git version 2.44.2\n", false),
+        ("git version 2.39.5 (Apple Git-154)\n", false),
+        ("git version 1.99.0\n", false),
+        ("git version next\n", false),
+        ("", false),
+    ] {
+        assert_eq!(is_git_2_45(out.as_bytes()), want, "{out:?}");
     }
 }
