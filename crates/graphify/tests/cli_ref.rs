@@ -248,14 +248,6 @@ fn ref_removes_a_worktree_an_interrupted_run_left() {
     );
     let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(d.path())
-        .args(["worktree", "list"])
-        .output()
-        .unwrap();
-    let list = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(!list.contains("graphify-ref-"), "{list}");
     assert!(!stale.exists());
 }
 
@@ -494,6 +486,63 @@ fn affected_runs_nothing_the_repository_config_names() {
         r.stderr
     );
     assert!(!mark.exists(), "a program of the repository ran");
+}
+
+/// An object the revision lacks (a partial clone) fails, and nothing is cached: `git checkout`
+/// itself exits 0.
+#[test]
+fn ref_of_a_revision_with_a_missing_blob_is_an_error() {
+    let d = repo();
+    let blob = sha(d.path(), "HEAD~1:a.go");
+    let object = d.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    std::fs::remove_file(object).unwrap();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("lacks 1 of its objects"), "{}", r.stderr);
+    let cached = d.join("graphify-out/refs").join(sha(d.path(), "HEAD~1"));
+    assert!(!cached.join("top/graph.json").exists());
+}
+
+/// A link committed at the scan root does not take the build, or its delete, outside.
+#[cfg(unix)]
+#[test]
+fn ref_does_not_follow_a_link_at_the_scan_root() {
+    let d = TempDir::new();
+    let outside = TempDir::new();
+    outside.write("graphify-out/keep", "mine");
+    git(d.path(), &["init", "-q"]);
+    std::os::unix::fs::symlink(outside.path(), d.join("sub")).unwrap();
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "link"]);
+    git(d.path(), &c);
+    std::fs::remove_file(d.join("sub")).unwrap();
+    d.write("sub/a.go", V1);
+    git(d.path(), &["add", "."]);
+    let mut c = COMMIT.to_vec();
+    c.extend(["-m", "dir"]);
+    git(d.path(), &c);
+    let r = run_in(&d.join("sub"), &["def", "Old", "--ref", "HEAD~1"], &[]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("link out of the repository"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(common::read(&outside.join("graphify-out/keep")), "mine");
+}
+
+/// `git worktree prune` would empty the target of a linked `.git/worktrees`.
+#[cfg(unix)]
+#[test]
+fn ref_leaves_the_target_of_a_linked_worktrees_directory() {
+    let d = repo();
+    let outside = TempDir::new();
+    outside.write("docs/f", "mine");
+    std::os::unix::fs::symlink(outside.path(), d.join(".git/worktrees")).unwrap();
+    let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(common::read(&outside.join("docs/f")), "mine");
 }
 
 #[test]

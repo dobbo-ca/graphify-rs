@@ -60,9 +60,10 @@ impl Drop for Tree {
 }
 
 /// Removes the `graphify-ref-<sha>-<pid>` directories that a run left behind (Ctrl-C skips the
-/// `Drop`): those whose process is gone. A live run's stays. `worktree prune` then forgets the
-/// ones that an older graphify registered in `repo`.
-fn remove_stale(repo: &str) {
+/// `Drop`): those whose process is gone. A live run's stays. No `git worktree prune` for the ones
+/// an older graphify registered: it empties the target of a linked `.git/worktrees`, and
+/// `git gc` forgets them anyway.
+fn remove_stale() {
     for entry in fs::read_dir(std::env::temp_dir())
         .into_iter()
         .flatten()
@@ -89,12 +90,12 @@ fn remove_stale(repo: &str) {
         }
         let _ = fs::remove_dir_all(entry.path());
     }
-    let _ = git(repo, &["worktree", "prune"]);
 }
 
 /// Checks `sha` out in `dir`, a new repository of our own that borrows the objects of `repo`.
 /// Git reads no config of `repo` for it, so nothing that config names can run (D-440): no filter,
-/// hook, `core.fsmonitor` or remote. A missing object of a partial clone is an error.
+/// hook, `core.fsmonitor` or remote. An object the revision lacks (a partial clone) is an error:
+/// git itself only warns, and the graph of the files that are left must not be cached.
 fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
     let fail = |e: String| Error::Msg(format!("--ref: checkout of {sha}: {e}"));
     let objects = git(repo, &["rev-parse", "--git-path", "objects"]).map_err(fail)?;
@@ -122,12 +123,12 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
             .stdin(Stdio::null())
             .output()
             .map_err(super::msg)?;
-        if out.status.success() {
-            return Ok(());
+        let err = String::from_utf8_lossy(&out.stderr);
+        // `checkout` exits 0 after some `error:` lines
+        if out.status.success() && !err.lines().any(|l| l.starts_with("error:")) {
+            return Ok(out.stdout);
         }
-        Err(fail(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ))
+        Err(fail(err.trim().to_string()))
     };
     // `--template=`: no sample hooks and no template config
     let format = if sha.len() == 64 { "sha256" } else { "sha1" };
@@ -142,7 +143,17 @@ fn checkout(repo: &str, dir: &Path, sha: &str) -> Result<(), Error> {
     let mut line = objects.into_os_string().into_encoded_bytes();
     line.push(b'\n');
     fs::write(info.join("alternates"), line).map_err(super::msg)?;
-    run(&["checkout", "-q", "--detach", sha])
+    let listed = run(&["rev-list", "--objects", "--no-walk", "--missing=print", sha])?;
+    let missing = listed
+        .split(|&c| c == b'\n')
+        .filter(|l| l.starts_with(b"?"))
+        .count();
+    if missing > 0 {
+        return Err(fail(format!(
+            "the repository lacks {missing} of its objects (a partial clone?); fetch them first"
+        )));
+    }
+    run(&["checkout", "-q", "--detach", sha]).map(drop)
 }
 
 /// A new directory only this user can write; an existing one (another user's, in a shared temp
@@ -256,11 +267,20 @@ pub(super) fn open(
         &sha[..sha.len().min(12)],
         std::process::id()
     ));
-    remove_stale(&repo);
+    remove_stale();
     create_private(&dir).map_err(super::msg)?;
     let tree = Tree(dir.clone());
     checkout(&repo, &dir, &sha)?;
     let root = dir.join(prefix.trim_end_matches('/'));
+    // A link committed on the way to the scan root must not lead the build out of the checkout.
+    if let (Ok(real), Ok(top)) = (fs::canonicalize(&root), fs::canonicalize(&dir))
+        && !real.starts_with(top)
+    {
+        return Err(Error::Msg(format!(
+            "--ref: {} is a link out of the repository at {rev}",
+            prefix.trim_end_matches('/')
+        )));
+    }
     if !root.is_dir() {
         return Err(Error::Msg(format!(
             "--ref: {} does not exist at {rev} ({}); run from a directory that is in both",
