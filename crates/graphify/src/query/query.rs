@@ -784,10 +784,11 @@ fn py_qualified(s: &str) -> Option<(&str, &str)> {
     let s = gostd::strings::trim_space(s);
     let s = s.strip_suffix("()").unwrap_or(s);
     let (module, sym) = s.rsplit_once(':').or_else(|| s.rsplit_once('.'))?;
+    use gostd::unicode::{is_letter, is_number};
     let ident = |p: &str| {
         let mut c = p.chars();
-        c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
-            && c.all(|c| c.is_alphanumeric() || c == '_')
+        c.next().is_some_and(|f| is_letter(f) || f == '_')
+            && c.all(|c| is_letter(c) || is_number(c) || c == '_')
     };
     (module.split('.').all(ident) && ident(sym)).then_some((module, sym))
 }
