@@ -1777,6 +1777,18 @@ pub fn cmd_explain(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
     if let Some(line) = crate::reflect::explain_line(&g.path, &ex.node.id) {
         w!(stdout, "{line}\n")?;
     }
+    // D-383: upstream's header fields.
+    let n = &ex.node;
+    w!(stdout, "  ID: {}\n", security::sanitize_label(&n.id))?;
+    let community = match n.community {
+        _ if !n.community_name.is_empty() => security::sanitize_label(&n.community_name),
+        Some(c) => c.to_string(),
+        None => String::new(),
+    };
+    if !community.is_empty() {
+        w!(stdout, "  Community: {community}\n")?;
+    }
+    w!(stdout, "  Degree: {}\n", ex.neighbors.len())?;
     for line in if all {
         explain_lines_cap(&ex.neighbors, usize::MAX)
     } else {
@@ -1842,8 +1854,9 @@ fn explain_lines_cap(nbrs: &[query::Neighbor], cap: usize) -> Vec<String> {
         a.0 < b.0
     });
     out.push(format!(
-        "  ... {} more connections. Grouped by file:",
-        tail.len()
+        "  ... {} more connections (--all lists all {}). Grouped by file:",
+        tail.len(),
+        nbrs.len()
     ));
     let shown = &keys[..keys.len().min(EXPLAIN_FILE_CAP)];
     for k in shown {

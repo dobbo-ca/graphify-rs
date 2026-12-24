@@ -327,3 +327,38 @@ fn test_path_routes_through_a_contains_edge_to_reach_the_file() {
         "Shortest path (2 hops):\n  a.py --imports [EXTRACTED]--> helper() <--contains [EXTRACTED]-- b.py\nPath confidence: EXTRACTED (weakest hop 1: imports)\n"
     );
 }
+
+/// #492: the header names the id, community and degree, and a cut list says what `--all` gives.
+#[test]
+fn explain_prints_the_upstream_header_fields() {
+    let dir = TempDir::new();
+    let nodes: Vec<String> = (0..22)
+        .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}"}}"#))
+        .collect();
+    let links: Vec<String> = (1..22)
+        .map(|i| format!(r#"{{"source":"n0","target":"n{i}","relation":"calls"}}"#))
+        .collect();
+    graph(
+        &dir,
+        "graphify-out/graph.json",
+        &format!(
+            r#"{{"nodes":[{{"id":"hub","label":"hub()","file_type":"code","source_file":"h.go","source_location":"L2","community":1,"community_name":"core"}},{}],"links":[{}]}}"#,
+            nodes.join(","),
+            links.join(",").replace(r#""n0""#, r#""hub""#)
+        ),
+    );
+    let r = go(dir.path(), &["explain", "hub"]);
+    ok(&r, "explain hub");
+    assert!(
+        r.stdout
+            .starts_with("hub()  [code]\n  h.go L2\n  ID: hub\n  Community: core\n  Degree: 21\n"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("  ... 1 more connections (--all lists all 21). Grouped by file:\n"),
+        "{}",
+        r.stdout
+    );
+}

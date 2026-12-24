@@ -386,7 +386,7 @@ fn explain_caps_at_20_connections_and_all_lifts_the_cap() {
         "{}",
         capped.stdout
     );
-    assert!(!capped.stdout.contains("--all"), "default output is Go's");
+    assert!(capped.stdout.contains("(--all lists all 25)"), "D-383");
     let all = go(&d, &["explain", "hub()", "--all"]);
     assert_eq!(all.code, Some(0), "{}", all.stderr);
     assert_eq!(all.stdout.matches("spoke").count(), 25, "{}", all.stdout);
