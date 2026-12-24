@@ -996,7 +996,14 @@ const RS_PLAIN_BOUNDS: [&str; 28] = [
 /// or `serde`. `traits::Debug` is another trait.
 fn rs_plain_bound(b: Node<'_>, src: &[u8]) -> bool {
     // `Fn(u8)` and `AsRef<str>` are named by their base.
-    let written = node_text(b, src);
+    let text = node_text(b, src);
+    let mut written = &*text;
+    // `for<'a> Fn(&'a str)`
+    if let Some(bound) = written.strip_prefix("for<") {
+        written = bound
+            .split_once('>')
+            .map_or("", |(_, t)| t.trim_ascii_start());
+    }
     let base = written.split(['<', '(', ' ']).next().unwrap_or("");
     let (path, last) = base.rsplit_once("::").unwrap_or(("", base));
     let root = path

@@ -5372,3 +5372,14 @@ fn test_rust_a_bound_named_like_a_std_one_is_not_skipped() {
         ["src/repo.rs"]
     );
 }
+
+#[test]
+fn test_rust_higher_ranked_marker_keeps_the_trait() {
+    let lib = ("src/lib.rs", "pub mod repo;\npub mod app;\n");
+    let repo = ("src/repo.rs", "pub trait Repo { fn fetch(&self) {} }\n");
+    let app = "use crate::repo::Repo;\nfn go(r: impl Repo + for<'a> Fn(&'a str)) { r.fetch(); }\n";
+    assert_eq!(
+        call_files(&[lib, repo, ("src/app.rs", app)], "go()"),
+        ["src/repo.rs"]
+    );
+}
