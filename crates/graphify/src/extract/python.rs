@@ -1217,8 +1217,8 @@ impl<'t> Py<'t> {
         match n.kind() {
             "identifier" | "attribute" => {
                 // A module variable made by TypeVar is a type parameter, not a type.
-                // `(ns).M` names M.
-                let name = if n.kind() == "attribute" {
+                // `(ns).M` names M; `mk().M` is no annotation and names nothing.
+                let name = if n.kind() == "attribute" && !py_has_call(n) {
                     field_text(n, "attribute", src)
                 } else {
                     base_type_name(&node_text(n, src))
@@ -1827,12 +1827,28 @@ struct PyValue {
     alias: bool,
 }
 
+fn py_has_call(n: Node<'_>) -> bool {
+    let mut call = false;
+    super::builder::walk(Some(n), |c| {
+        call |= c.kind() == "call";
+        true
+    });
+    call
+}
+
 /// D-366: whether `r` makes `name` a type alias: a `typing` form or a builtin generic with a
 /// subscript, or a `|` union, that does not mean `name` itself.
 fn py_is_type_form(r: Node<'_>, name: &str, src: &[u8]) -> bool {
     let form = match r.kind() {
         "subscript" => PY_TYPE_SKIP.contains(base_type_name(&field_text(r, "value", src)).as_str()),
-        "binary_operator" => field_text(r, "operator", src) == "|",
+        // a union with a set, dict or number literal is arithmetic
+        "binary_operator" => {
+            field_text(r, "operator", src) == "|"
+                && !["left", "right"].iter().any(|side| {
+                    r.child_by_field_name(side)
+                        .is_some_and(|o| matches!(o.kind(), "set" | "dictionary" | "integer"))
+                })
+        }
         _ => false,
     };
     // `N = Optional[b.N]` does mean N, quoted or not; a bare `"N"` inside is recursion.
@@ -1841,9 +1857,13 @@ fn py_is_type_form(r: Node<'_>, name: &str, src: &[u8]) -> bool {
     super::builder::walk(Some(r), |c| {
         own |= match c.kind() {
             "identifier" => node_text(c, src) == name,
-            "string" => node_text(c, src)
-                .trim_end_matches(['"', '\''])
-                .ends_with(&dotted),
+            "string" => {
+                let text = node_text(c, src);
+                text.match_indices(&dotted).any(|(i, _)| {
+                    let next = text[i + dotted.len()..].chars().next();
+                    !next.is_some_and(|n| n.is_ascii_alphanumeric() || n == '_')
+                })
+            }
             _ => false,
         };
         true
@@ -2405,13 +2425,8 @@ impl Py<'_> {
             .and_then(|n| n.child_by_field_name("object"))
         {
             // `(ns).M` is `ns.M`; the parentheses of a call stay.
-            let mut call = false;
-            super::builder::walk(Some(o), |c| {
-                call |= c.kind() == "call";
-                true
-            });
             let text = node_text(o, src);
-            t.qual = if call {
+            t.qual = if py_has_call(o) {
                 text.into_owned()
             } else {
                 text.replace(['(', ')'], "")

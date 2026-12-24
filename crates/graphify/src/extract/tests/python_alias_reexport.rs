@@ -106,3 +106,13 @@ fn test_import_with_a_fallback_or_a_sibling_alias_keeps_its_class() {
         [("references".into(), "pkg/impl.py".into(), "N".into())]
     );
 }
+
+#[test]
+fn test_call_qualifier_and_quoted_alias() {
+    let main = "def get_ns():\n    pass\n\ndef f(x: get_ns().N):\n    pass\n";
+    let got = edges(&[("far/x.py", N), ("main.py", main)], "main.py");
+    assert!(got.iter().all(|e| e.0 != "references"), "{got:?}");
+    let a = "import b\nfrom typing import Optional\n\nN = Optional['b.N | None']\n\ndef f(x: N):\n    pass\n";
+    let got = edges(&[("a.py", a), ("b.py", N)], "a.py");
+    assert_eq!(got, [("references".into(), "b.py".into(), "N".into())]);
+}
