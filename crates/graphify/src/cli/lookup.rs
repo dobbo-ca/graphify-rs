@@ -686,7 +686,7 @@ fn callers(
             if m.is_empty() {
                 // A const, field or other value that nothing calls has no call to agree on
                 // (#563).
-                if !sites.is_empty() || node.label.ends_with(')') {
+                if !sites.is_empty() || can_be_called(v, node) {
                     w!(stdout, "{tool} agrees\n")?;
                 }
             } else {
@@ -1534,7 +1534,10 @@ fn rg_misses(
             || (!v.filter.tests && is_test_path(file))
             || is_comment(text, hash_comment)
             || is_definition(text, name, typed)
-            || (builtin && !text.contains(&selected))
+            || (builtin
+                && !text.contains(&selected)
+                // `c.store().` + `delete(k)` on the next line is the method
+                && !v.text(file, line.checked_sub(1)).ends_with('.'))
         {
             continue;
         }
@@ -1542,6 +1545,32 @@ fn rg_misses(
     }
     misses.sort();
     Some((misses, partial))
+}
+
+/// A function, or a type by the keyword on its definition line. Go marks no const or field, so
+/// the node alone does not tell them from a class.
+fn can_be_called(v: &View<'_>, n: &Node) -> bool {
+    const TYPES: [&str; 8] = [
+        "class",
+        "enum",
+        "interface",
+        "object",
+        "record",
+        "struct",
+        "trait",
+        "type",
+    ];
+    if n.label.ends_with(')') {
+        return true;
+    }
+    if n.is_value() {
+        return false;
+    }
+    let def = v.text(&n.source_file, line_of(&n.source_location));
+    def.contains("=>")
+        || def
+            .split(|c: char| !is_ident(c))
+            .any(|w| TYPES.contains(&w))
 }
 
 fn is_comment(text: &str, hash: bool) -> bool {

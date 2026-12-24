@@ -484,11 +484,13 @@ fn callers_cross_check_noise() {
     let d = project(
         &[(
             "m.go",
-            "package m\n\nconst Limit = 1\n\nfunc (s *S) len() int { return 0 }\n\nfunc f(x []int) int { return len(x) }\nfunc g(s *S) int { return s.len() }\n",
+            "package m\n\nconst Limit = 1\n\nfunc (s *S) len() int { return 0 }\n\nfunc f(x []int) int { return len(x) }\nfunc g(s *S) int { return s.len() }\ntype W struct{}\nfunc (c *C) delete(k int) {}\nfunc h(c *C) {\n\tc.store().\n\t\tdelete(1)\n}\n",
         )],
         &[
             node("limit", "Limit", "m.go", "L3"),
             node("len", "S.len()", "m.go", "L5"),
+            node("w", "W", "m.go", "L9"),
+            node("delete", "C.delete()", "m.go", "L10"),
         ],
         &[],
     );
@@ -497,4 +499,10 @@ fn callers_cross_check_noise() {
     let r = go(&d, &["callers", "S.len"]);
     assert!(r.stdout.contains("m.go:8"), "{}", r.stdout);
     assert!(!r.stdout.contains("m.go:7"), "{}", r.stdout);
+    // a type that nothing calls still agrees
+    let r = go(&d, &["callers", "W"]);
+    assert!(r.stdout.contains("agrees"), "{}", r.stdout);
+    // the dot on the line above makes a builtin's name a method call
+    let r = go(&d, &["callers", "C.delete"]);
+    assert!(r.stdout.contains("m.go:13"), "{}", r.stdout);
 }
