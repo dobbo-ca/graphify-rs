@@ -559,7 +559,11 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         target: e.target.clone(),
         relation: e.relation.as_str().to_string(),
         confidence: e.confidence.as_str().to_string(),
-        context: link_context(e.relation.as_str()).to_string(),
+        context: match e.context {
+            "" => link_context(e.relation.as_str()),
+            c => c,
+        }
+        .to_string(),
         type_only: e.type_only(),
         deferred: e.deferred(),
         source_file: e.source_file.as_str().to_string(),

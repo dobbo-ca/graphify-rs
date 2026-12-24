@@ -43,7 +43,9 @@ use super::rust::{
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, file_of, rel};
+use crate::model::{
+    Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, context_of, file_of, rel,
+};
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
 /// The `src/` namespace index sits beside the set and is built on the first Python miss.
@@ -1590,6 +1592,7 @@ fn resolve_all(
                 confidence,
                 source_file: file_of(&t.file),
                 source_location: t.loc,
+                context: context_of(&t.context),
                 ..Edge::default()
             });
         }

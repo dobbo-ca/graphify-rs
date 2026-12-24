@@ -37,6 +37,7 @@ fn full() -> Result {
         source_location: line(i64::from(n)),
         weight: f64::from(n) / 4.0,
         confidence_score: f64::from(n) / 8.0,
+        context: "",
     };
     let s = |n: u32| format!("s{n}");
     Result {
@@ -97,6 +98,7 @@ fn full() -> Result {
                 arg: true,
                 bare: true,
                 scoped: true,
+                context: s(7),
             },
             TypeRef {
                 from_id: s(7),

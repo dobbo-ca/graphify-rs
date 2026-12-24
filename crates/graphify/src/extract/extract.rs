@@ -123,6 +123,8 @@ pub struct TypeRef {
     /// Python (D-235): the name, or the first one of `qual`, is a class nested in the class that
     /// holds `from_id`, or an import of its body binds it.
     pub scoped: bool,
+    /// D-424: upstream's `context` of a `references` edge; empty when the position gives none.
+    pub context: String,
 }
 
 gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
@@ -137,6 +139,7 @@ gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
     arg => "Arg" omitempty,
     bare => "Bare" omitempty,
     scoped => "Scoped" omitempty,
+    context => "Context" omitempty,
 });
 
 /// Go `Imp.Dyn` values: a file's dynamic import, a function's deferred import.
@@ -616,9 +619,14 @@ pub fn file(root: &Path, rel: &str) -> io::Result<Result> {
 /// `ts.ErrBudget`). Unsupported extensions give an empty result.
 pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
     super::kinds::register_kinds();
-    match file_from_bytes_inner(rel, src) {
+    let parsed = file_from_bytes_inner(rel, src).map(|mut r| {
+        super::type_context::apply(&mut r.type_refs);
+        r
+    });
+    match parsed {
         Some(r) => r,
         None => {
+            super::type_context::apply(&mut []);
             let mut r = Builder::new(rel).res;
             r.over_budget = true;
             r

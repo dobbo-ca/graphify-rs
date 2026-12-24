@@ -52,6 +52,7 @@ mod rust;
 mod scala;
 mod swift;
 mod terraform;
+mod type_context;
 mod verilog;
 mod xaml;
 mod xmlproj;
