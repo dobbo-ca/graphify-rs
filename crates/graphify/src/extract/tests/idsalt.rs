@@ -445,3 +445,36 @@ fn test_c_headers_of_one_file_id_stay_two_nodes() {
         [("use.c", "grpc.h"), ("usecc.cc", "grpc++.h")].into()
     );
 }
+
+// #535: in a file with a salted id a free function stays free, and a markdown link finds it.
+#[test]
+fn test_salted_c_files_keep_calls_and_links() {
+    let ext = run(&[
+        ("src/foo-bar.c", "int helper(void) { return 1; }\n"),
+        ("src/foo_bar.c", "int other(void) { return 2; }\n"),
+        (
+            "src/main.c",
+            "int helper(void);\nint run(void) { return helper(); }\n",
+        ),
+        ("README.md", "# T\n[src](src/foo-bar.c)\n"),
+    ]);
+    let label = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map_or("dangling", |n| n.label.as_str()).to_string()
+    };
+    let edges: BTreeSet<(String, &str, String)> = ext
+        .edges
+        .iter()
+        .filter(|e| matches!(e.relation.as_str(), "calls" | "references"))
+        .map(|e| (label(&e.source), e.relation.as_str(), label(&e.target)))
+        .collect();
+    let edge = |s: &str, r, t: &str| (s.to_string(), r, t.to_string());
+    assert!(
+        edges.contains(&edge("run()", "calls", "helper()")),
+        "{edges:?}"
+    );
+    assert!(
+        edges.contains(&edge("README.md", "references", "foo-bar.c")),
+        "{edges:?}"
+    );
+}
