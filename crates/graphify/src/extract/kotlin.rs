@@ -667,6 +667,9 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
                 }
             }
         }
+        // `this.x` is the property of the innermost type, whatever a local `x` shadows (#563).
+        out.retain(|k, _| !k.starts_with("this."));
+        out.extend(level.iter().map(|(k, v)| (format!("this.{k}"), v.clone())));
         out.extend(level);
     }
     let mut level = HashMap::new();

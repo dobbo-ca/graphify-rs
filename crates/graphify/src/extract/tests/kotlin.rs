@@ -934,3 +934,35 @@ fn kotlin_bare_builtin_call_binds_nothing() {
     );
     assert!(!calls.iter().any(|c| c.1 == "set()"), "{calls:?}");
 }
+
+/// #563: `this.repo.find(k)` binds on the property's declared type, not on a local of that name.
+#[test]
+fn kotlin_this_property_call_binds_on_the_declared_type() {
+    let src = "class Repo {
+    fun find(k: Int) {}
+}
+class Other {
+    fun find(k: Int) {}
+}
+class Svc(private val repo: Repo) {
+    fun get(k: Int) {
+        val repo: Other = Other()
+        this.repo.find(k)
+    }
+}
+";
+    let ext = run(&[("t.kt", src)]);
+    let id = |label: &str| ext.nodes.iter().find(|n| n.label == label).map(|n| &n.id);
+    let called: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| e.target.as_str())
+        .collect();
+    assert!(
+        called.contains(&"t_kt_repo_find"),
+        "{called:?} {:?}",
+        id("Repo")
+    );
+    assert!(!called.contains(&"t_kt_other_find"), "{called:?}");
+}
