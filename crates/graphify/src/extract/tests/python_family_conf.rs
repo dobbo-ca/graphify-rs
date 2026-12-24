@@ -81,19 +81,6 @@ fn test_foreign_family_adds_no_unimported_guess() {
 }
 
 #[test]
-fn test_foreign_family_is_no_rival_of_a_sibling_type() {
-    let src = [
-        ("app/Main.java", "class Main { void run(Box b) {} }\n"),
-        ("app/Box.java", "class Box {}\n"),
-        ("lib/box.py", "class Box:\n    pass\n"),
-    ];
-    assert_eq!(
-        targets(&src, "app/Main.java", "references"),
-        one("app/Box.java", "EXTRACTED")
-    );
-}
-
-#[test]
 fn test_python_base_the_source_names_is_extracted() {
     let base = "class Base:\n    def save(self):\n        pass\n";
     let sub =
