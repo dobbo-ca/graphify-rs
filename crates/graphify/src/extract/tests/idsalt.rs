@@ -498,3 +498,39 @@ fn test_symbols_of_headers_of_one_file_id_stay_two_nodes() {
         assert_eq!(files.len(), 2, "{name}: {files:?}");
     }
 }
+
+// #650: the receiver types and the recursion guard of a salted function follow its new id.
+#[test]
+fn test_salted_cpp_functions_keep_their_facts() {
+    let header = |class: &str| {
+        format!(
+            "class {class} {{ public: void go(); }};\n\
+             inline void init() {{ {class} a; a.go(); }}\n\
+             inline int open(int x) {{ return ::open(x); }}\n"
+        )
+    };
+    let (alpha, beta) = (header("Alpha"), header("Beta"));
+    let ext = run(&[
+        ("include/grpc/grpc.h", &alpha),
+        ("include/grpc++/grpc++.h", &beta),
+    ]);
+    let label = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id).expect("a node");
+        format!("{}:{}", n.source_file, n.label)
+    };
+    let calls: BTreeSet<(String, String)> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| (label(&e.source), label(&e.target)))
+        .collect();
+    let own = |f: &str, c: &str| (format!("{f}:init()"), format!("{f}:{c}.go()"));
+    assert_eq!(
+        calls,
+        [
+            own("include/grpc/grpc.h", "Alpha"),
+            own("include/grpc++/grpc++.h", "Beta")
+        ]
+        .into()
+    );
+}

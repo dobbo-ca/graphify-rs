@@ -222,6 +222,24 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     for m in &mut r.imps {
         fix(&mut m.file_id);
     }
+    // #650: C++ facts name a function as a tab field, `f:`-prefixed for a `using` scope.
+    for t in &mut r.cpp_types {
+        if t.contains(old) {
+            let field = |f: &str| match f.strip_prefix("f:") {
+                Some(id) if id == old => format!("f:{new}"),
+                _ if f == old => new.to_string(),
+                _ => f.to_string(),
+            };
+            *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");
+        }
+    }
+    r.no_recursion
+        .iter_mut()
+        .for_each(|s| match s.strip_prefix(old) {
+            Some("") => *s = new.to_string(),
+            Some(callee) if callee.starts_with('\0') => *s = format!("{new}{callee}"),
+            _ => {}
+        });
     for g in &mut r.go_generics {
         if let Some(rest) = g.strip_prefix(old).filter(|x| x.starts_with(' ')) {
             *g = format!("{new}{rest}");
