@@ -30,6 +30,9 @@ pub(crate) const RS_USED_RECV: &str = "\x00use:";
 /// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
 /// not a free function. The resolver strips it and skips the free-function preference.
 pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
+/// D-423: the receiver of a call read from the tokens of a macro's arguments. The resolver
+/// strips it: the call is a bare one, but it stays a guess.
+pub(crate) const RS_MACRO_ARG_RECV: &str = "\x00macro-arg:";
 
 /// Prefix of a call receiver `self.field` whose declared type is known: `\0ty:` + the type name +
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
@@ -2720,6 +2723,7 @@ impl Ex<'_> {
         let mut deferred = Vec::new();
         let func = body.and_then(|b| b.parent());
         let locals = func.map(|f| self.local_types(f)).unwrap_or_default();
+        let parsed = self.b.res.calls.len();
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -2802,6 +2806,19 @@ impl Ex<'_> {
             }
             true
         });
+        // D-423: a parsed call of the same name is the one edge, with its own confidence
+        let calls = &self.b.res.calls[parsed..];
+        deferred.retain(|d| {
+            !calls
+                .iter()
+                .any(|c| (c.caller_id, c.callee, c.recv) == (d.caller_id, d.callee, d.recv))
+        });
+        let mark = self.b.text(RS_MACRO_ARG_RECV);
+        for c in &mut deferred {
+            if c.recv == 0 {
+                c.recv = mark;
+            }
+        }
         self.b.res.calls.extend(deferred);
     }
 }

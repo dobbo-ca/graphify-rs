@@ -343,3 +343,24 @@ op = "change"
 kind = "node"
 source_file = "*.md"
 corpus = "nonutf8"
+
+# D-423 (#339): upstream's confidence: a call the file resolves itself and a hierarchy edge are
+# EXTRACTED; Go wrote INFERRED.
+
+[[rule]]
+id = "D-423"
+op = "change"
+kind = "edge"
+relation = "calls"
+
+[[rule]]
+id = "D-423"
+op = "change"
+kind = "edge"
+relation = "inherits"
+
+[[rule]]
+id = "D-423"
+op = "change"
+kind = "edge"
+relation = "implements"

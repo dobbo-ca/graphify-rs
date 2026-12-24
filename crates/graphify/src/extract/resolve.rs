@@ -38,7 +38,8 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV, RS_USED_RECV, rs_root_path,
+    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV, RS_USED_RECV,
+    rs_root_path,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -1566,6 +1567,9 @@ fn resolve_all(
                 || py_sure
                 || py_inh && !bound
                 || jvm_id.is_some()
+                // D-423: a hierarchy edge is EXTRACTED, as upstream; D-361 keeps a Python base
+                // bound by name alone a guess
+                || !py_inh && matches!(t.relation.as_str(), "inherits" | "implements" | "mixes_in")
                 || matches!(t.relation.as_str(), "requires" | "imports_from")
             {
                 // D-226: a Scala self-type names its required types; D-227: a Verilog package
@@ -4099,6 +4103,10 @@ impl<'a> Binder<'a, '_> {
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 // D-152: a function passed or listed as a value.
+                let macro_arg = c.recv == RS_MACRO_ARG_RECV;
+                if macro_arg {
+                    c.recv.clear();
+                }
                 let ind = c.recv.starts_with(INDIRECT_RECV);
                 if ind {
                     c.recv.drain(..INDIRECT_RECV.len());
@@ -5514,7 +5522,26 @@ impl<'a> Binder<'a, '_> {
                 } else {
                     Relation::CALLS
                 };
-                let score = if conf == Confidence::INFERRED && equal_fold(path::ext(&r.file), ".cs")
+                // D-423 (#339): a call that the file's own names resolve is EXTRACTED, as
+                // upstream: a bare call (in Rust, of no method), or `self.m()` of the caller's
+                // own class. A Go receiver call, a PHP `self::f()` and a macro-argument call stay guesses.
+                if relation == Relation::CALLS && !macro_arg && text(id_file, &tgt) == r.file {
+                    let lexical_call = if c.recv.is_empty() {
+                        !r.file.ends_with(".rs") || text(owner, &tgt).is_empty()
+                    } else {
+                        is_self
+                            && !r.file.ends_with(".go")
+                            // upstream defers PHP `self::f()` to the cross-file pass
+                            && !r.file.ends_with(".php")
+                            && !text(owner, &tgt).is_empty()
+                            && text(owner, &tgt) == self_class()
+                    };
+                    if lexical_call {
+                        conf = Confidence::EXTRACTED;
+                    }
+                }
+                let score = if macro_arg
+                    || conf == Confidence::INFERRED && equal_fold(path::ext(&r.file), ".cs")
                 {
                     0.85
                 } else {
