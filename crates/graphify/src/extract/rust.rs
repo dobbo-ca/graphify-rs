@@ -1950,7 +1950,7 @@ impl Ex<'_> {
                 None => {
                     // `Fn(u8)` and `Iterator<Item = u8>` are named by their base.
                     let written = node_text(*b, self.src);
-                    let base = written.split(['<', '(']).next().unwrap_or("").trim_end();
+                    let base = written.split(['<', '(', ' ']).next().unwrap_or("");
                     let last = base.rsplit("::").next().unwrap_or("");
                     if !RS_PLAIN_BOUNDS.contains(&last) {
                         return String::new();
