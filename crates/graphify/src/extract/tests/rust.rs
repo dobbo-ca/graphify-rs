@@ -4601,10 +4601,25 @@ fn test_rust_method_that_rustc_may_not_pick_makes_no_edge() {
     for db in [
         format!("{deref}impl Pg {{ fn m() {{}} }}\n"),
         format!("{deref}impl Pg {{ fn m(&self) {{}} }}\n"),
-        format!("{tr}impl Pg {{ fn m(&mut self) {{}} }}\nimpl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        "pub struct Pg;\nimpl Pg { fn m(&self) {} }\n".to_string(),
     ] {
         let got = go_calls(call, &[lib, ("src/db.rs", &db)]);
         assert!(got.is_empty(), "{db}: {got:?}");
+    }
+    // Another file's `impl` can come first: inherent before a trait, a trait of another `self`
+    // before an inherent, and of two traits either.
+    for (db, extra) in [
+        (
+            "pub struct Pg;\nimpl Pg { pub fn m(&mut self) {} }\n".to_string(),
+            "use crate::db::Pg;\nimpl Tr for Pg { fn m(&self) {} }\n",
+        ),
+        (
+            format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+            "use crate::db::Pg;\nimpl Other for Pg { fn m(&self) {} }\n",
+        ),
+    ] {
+        let got = go_calls(call, &[lib, ("src/db.rs", &db), ("src/extra.rs", extra)]);
+        assert!(got.is_empty(), "{db}{extra}: {got:?}");
     }
     // An inherent method of another file comes before the trait's.
     let db = format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n");
@@ -4618,6 +4633,9 @@ fn test_rust_method_that_rustc_may_not_pick_makes_no_edge() {
         format!("{deref}impl Pg {{ pub fn m(&self) {{}} }}\n"),
         format!("{tr}impl Pg {{ fn m(&self) {{}} }}\nimpl Tr for Pg {{ fn m(&self) {{}} }}\n"),
         format!("{tr}impl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        format!("{tr}impl Pg {{ fn m(&mut self) {{}} }}\nimpl Tr for Pg {{ fn m(&self) {{}} }}\n"),
+        "pub struct Pg;\nmod a { impl super::Pg { pub fn m(&self) {} } }\n".to_string(),
+        "pub struct Pg;\nimpl crate::db::Pg { pub fn m(&self) {} }\n".to_string(),
     ] {
         assert_eq!(
             go_calls(call, &[lib, ("src/db.rs", &db)]),
@@ -4642,8 +4660,16 @@ fn test_rust_rebound_receiver_and_pointer_method_make_no_edge() {
         let app = format!("use crate::db::Pg;\nfn go(p: &Pg, q: u8) {{ {body} }}\n");
         assert!(go_calls(&app, &[lib, db]).is_empty(), "{body}");
     }
-    let app = "use crate::db::Pg;\nfn go(p: &Pg) { println!(\"{}\", 1); p.m(); }\n";
-    assert_eq!(go_calls(app, &[lib, db]), ["Pg.m()"]);
+    // A macro that only reads the receiver, or a field of its name, binds nothing.
+    for body in [
+        "println!(\"{}\", 1); p.m();",
+        "if matches!(p.kind(), 1) { p.m(); }",
+        "p.m(); json!({\"id\": q.p});",
+        "p.m(); log_it!(p.id);",
+    ] {
+        let app = format!("use crate::db::Pg;\nfn go(p: &Pg, q: Q) {{ {body} }}\n");
+        assert_eq!(go_calls(&app, &[lib, db]), ["Pg.m()"], "{body}");
+    }
     let app = "use crate::db::Pg;\nfn go(db: std::sync::Arc<Pg>) { db.clone(); }\n";
     assert!(go_calls(app, &[lib, db]).is_empty());
 }

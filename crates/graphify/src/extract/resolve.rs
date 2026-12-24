@@ -2748,10 +2748,8 @@ struct RsCrates {
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
-    /// The types that an `impl Deref` of the corpus names.
-    deref: HashSet<String>,
-    /// `T.m` of the inherent `impl`s to the files of an impl that declare no `T` of their own.
-    foreign: HashMap<String, HashSet<String>>,
+    /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
+    foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
 }
 
 /// One `impl` of a method: a trait's, its `self` (see `rust_self_kind`), `pub`, and whether the
@@ -2869,9 +2867,6 @@ impl RsCrates {
                 (Some(".t"), Some(t)) => {
                     self.types.insert((r.file.clone(), t.to_string()));
                 }
-                (Some(".d"), Some(t)) => {
-                    self.deref.insert(t.to_string());
-                }
                 (Some(".m"), Some(label)) => {
                     let kind = p.next();
                     let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
@@ -2904,48 +2899,47 @@ impl RsCrates {
         }
         for (label, impls) in of {
             let ty = label.split('.').next().unwrap_or("");
-            if impls.iter().any(|i| !i.of_trait)
-                && !self.types.contains(&(r.file.clone(), ty.to_string()))
-            {
+            if !self.types.contains(&(r.file.clone(), ty.to_string())) {
                 self.foreign
-                    .entry(label.to_string())
+                    .entry((self.of(&r.file), label.to_string()))
                     .or_default()
-                    .insert(r.file.clone());
+                    .extend(impls.into_iter().map(|i| (r.file.clone(), i)));
             }
         }
     }
 
     /// D-410: whether `x.m()` in `caller`, `x` of the type that holds the method `id`, is that
-    /// method for certain. `rustc` can pick another one: no `self` to take `x`, a trait method
-    /// before an inherent one of another `self`, an inherent method in another file, the one of a
-    /// namesake written as a path, or one of the `Deref` target.
+    /// method for certain. `rustc` can pick another one: no `self` to take `x`, the one of an
+    /// `impl` in another file, of a namesake written as a path, or, past a private one, any.
+    /// Two `impl`s of one file share the node, so which of them it is does not matter.
     fn method_of(&self, id: &str, caller: &str) -> bool {
         let Some((file, label, all)) = self.methods.get(id) else {
             return true;
         };
-        let (ty, _) = label.split_once('.').unwrap_or((label, ""));
+        let ty = label.split('.').next().unwrap_or("");
         let own = self.types.contains(&(file.clone(), ty.to_string()));
         let impls: Vec<&RsImpl> = all.iter().filter(|i| !(i.scoped && own)).collect();
-        let inherent: HashSet<char> = impls.iter().filter(|i| !i.of_trait).map(|i| i.on).collect();
-        let of_trait: HashSet<char> = impls.iter().filter(|i| i.of_trait).map(|i| i.on).collect();
         if impls.iter().all(|i| i.on == 'n') {
             return false;
         }
-        if !inherent.is_empty() && !of_trait.is_empty() && inherent != of_trait {
-            return false;
-        }
-        if inherent.is_empty()
-            && self
-                .foreign
-                .get(label)
-                .is_some_and(|f| f.iter().any(|f| f != file))
+        let inherent: HashSet<char> = impls.iter().filter(|i| !i.of_trait).map(|i| i.on).collect();
+        // Another file's: an inherent one comes first, a second trait's is as good as this one,
+        // and a trait's with another `self` can come before the inherent one here.
+        let elsewhere = self.foreign.get(&(self.of(file), label.clone()));
+        if elsewhere
+            .into_iter()
+            .flatten()
+            .filter(|(f, _)| f != file)
+            .any(|(_, e)| inherent.is_empty() || e.of_trait && !inherent.contains(&e.on))
         {
             return false;
         }
-        !(of_trait.is_empty()
-            && caller != file
-            && self.deref.contains(ty)
-            && impls.iter().all(|i| !i.public))
+        // A private method is seen in the module of its file and below.
+        let below = match path::base(file).as_str() {
+            "mod.rs" | "lib.rs" | "main.rs" => file.trim_end_matches(&path::base(file)).to_string(),
+            _ => format!("{}/", file.trim_end_matches(".rs")),
+        };
+        impls.iter().any(|i| i.of_trait || i.public) || caller == file || caller.starts_with(&below)
     }
 
     /// The crate roots whose `mod` declarations lead to `file`.
@@ -4721,8 +4715,14 @@ impl<'a> Binder<'a, '_> {
                     if !c.recv.is_empty() && langfamily::of(&r.file) == "rust" {
                         let mine = self.rs_crates.roots(&r.file, corpus);
                         if mine.len() > 1 {
+                            let package = self.rs_crates.of(&r.file);
+                            // Another package's item is the same under either root.
                             let both = |id: &str| {
-                                mine.is_subset(&self.rs_crates.roots(text(id_file, id), corpus))
+                                let f = text(id_file, id);
+                                let theirs = self.rs_crates.roots(f, corpus);
+                                self.rs_crates.of(f) != package
+                                    || theirs.is_empty()
+                                    || mine.is_subset(&theirs)
                             };
                             here = Cow::Owned(keep(&here, both));
                             all = Cow::Owned(keep(&all, both));

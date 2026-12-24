@@ -636,12 +636,31 @@ fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
     }
 }
 
-/// Whether an identifier under `n` is `name`.
+/// Whether an identifier under `n` can bind `name`: not a field (`q.p`), and not the head of
+/// `p.m()`, `p(..)` or `p::X`, which only reads it.
 fn rust_names(n: Node<'_>, name: &str, src: &[u8]) -> bool {
-    n.kind() == "identifier" && node_text(n, src).trim_start_matches("r#") == name
-        || (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .any(|c| rust_names(c, name, src))
+    let kind = |i: u32| n.child(i).map(|c| c.kind());
+    (0..n.child_count()).any(|i| {
+        let Some(c) = n.child(i) else { return false };
+        if c.kind() != "identifier" {
+            return rust_names(c, name, src);
+        }
+        let read = i > 0 && kind(i - 1) == Some(".")
+            || matches!(kind(i + 1), Some("." | "::"))
+            || n.child(i + 1).is_some_and(|x| {
+                x.kind() == "token_tree" && src.get(x.start_byte() as usize) == Some(&b'(')
+            });
+        !read && node_text(c, src).trim_start_matches("r#") == name
+    }) || n.kind() == "identifier" && node_text(n, src) == name
+}
+
+/// Macros that take expressions or a pattern of their own and bind nothing for the caller.
+fn macro_binds_nothing(name: &str) -> bool {
+    name.ends_with("_span")
+        || matches!(
+            name,
+            "matches" | "bail" | "ensure" | "anyhow" | "eyre" | "json"
+        )
 }
 
 /// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
@@ -858,6 +877,23 @@ fn local_type<'l>(
         p = n.parent();
     }
     (p == func).then_some(t)
+}
+
+/// Whether the type path `path`, written under `depth` inline `mod`s of `file`, names a type of
+/// that file: `self::T`, `super::T` out of exactly those mods, `crate::<the module of file>::T`.
+fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
+    let Some((head, _)) = path.rsplit_once("::") else {
+        return true;
+    };
+    if head == "self" || head == vec!["super"; depth.max(1)].join("::") && depth > 0 {
+        return true;
+    }
+    let rel = file.rsplit_once("src/").map_or(file, |(_, r)| r);
+    let module = rel
+        .trim_end_matches(".rs")
+        .trim_end_matches("/mod")
+        .replace('/', "::");
+    head == format!("crate::{module}") || head == "crate" && matches!(&*module, "lib" | "main")
 }
 
 /// The `self` of the method `m`: `n` for none, `r` for `&self`, `m` for `&mut self`, `v` by value.
@@ -1530,7 +1566,8 @@ impl Ex<'_> {
                 // A macro that is given `p` can bind it anew (`bind!(p, q)`).
                 "macro_invocation" => {
                     let name = field_text(n, "macro", src);
-                    if !macro_args_are_exprs(name.rsplit("::").next().unwrap_or("")) {
+                    let name = name.rsplit("::").next().unwrap_or("");
+                    if !macro_args_are_exprs(name) && !macro_binds_nothing(name) {
                         hidden.push(n);
                     }
                 }
@@ -1539,10 +1576,12 @@ impl Ex<'_> {
             true
         });
         for (name, ty) in &mut out {
-            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src))
-                || hidden.iter().any(|h| rust_names(*h, name, src))
-            {
+            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src)) {
                 ty.clear();
+            }
+            // What the name is then is not known: no edge, by type or by name.
+            if hidden.iter().any(|h| rust_names(*h, name, src)) {
+                *ty = "\x02".to_string();
             }
         }
         out
@@ -1745,10 +1784,7 @@ impl Ex<'_> {
             .map(|t| node_text(t, self.src));
         let written = written.as_deref().unwrap_or("");
         let path = written.split('<').next().unwrap_or("");
-        let scoped = path.contains("::") && !path.starts_with("self::");
-        if trait_.as_deref() == Some("Deref") {
-            self.b.res.rs_mods.push(format!(".d\t{type_name}"));
-        }
+        let scoped = path.contains("::") && !rs_own_path(path, &self.b.file, mod_depth(n));
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             if m.kind() == "function_item" {
