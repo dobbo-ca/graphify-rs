@@ -1187,27 +1187,12 @@ fn resolve_all(
                     if all.len() > 1
                         && matches!((go_recv.get(name.as_str()), from_at), (Some(m), Some(f)) if m <= f)
                     {
-                        unique(&all, |id| {
-                            let f = text(&id_file, id);
-                            path::dir(f) == dir && !langfamily::cross(&t.file, f)
-                        })
+                        unique(&all, |id| path::dir(text(&id_file, id)) == dir)
                     } else {
                         unique(&all, |_| true)
                     }
                 } else {
-                    // D-360: a foreign namesake is no rival of the imported or sibling type. A
-                    // lone survivor far away stays no evidence, as upstream.
-                    let same = keep(&all, |id| !langfamily::cross(&t.file, text(&id_file, id)));
-                    let near = if all.len() > 1 {
-                        nearby(&same, &t.file, &id_file, &imported)
-                    } else {
-                        String::new()
-                    };
-                    if near.is_empty() {
-                        disambiguate(&all, &t.file, &id_file, &imported)
-                    } else {
-                        near
-                    }
+                    disambiguate(&all, &t.file, &id_file, &imported)
                 };
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
