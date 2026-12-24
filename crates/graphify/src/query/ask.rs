@@ -593,10 +593,16 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
         let degree = g.adj().get(&nd.id).map_or(0, BTreeSet::len);
         let label_len = label_of(nd).len();
         let mut score = 0.0;
+        // D-381: the label as words, so `parse config` names `parse_config()` (#565)
+        let words = query.map(|_| search_tokens(&norm).join(" "));
+        let words = words.as_deref();
         if !joined.is_empty() {
-            if joined == norm || joined == bare || joined == nid_lower {
+            if joined == norm || joined == bare || joined == nid_lower || words == Some(&joined) {
                 score += EXACT_MATCH_BONUS * 10.0 * joined_w;
-            } else if norm.starts_with(&joined) || bare.starts_with(&joined) {
+            } else if norm.starts_with(&joined)
+                || bare.starts_with(&joined)
+                || words.is_some_and(|w| w.starts_with(&joined))
+            {
                 score += PREFIX_MATCH_BONUS * 10.0 * joined_w;
             } else if let Some((q, tail)) = qualified_tail(&norm)
                 && q <= QUALIFIED_MAX_TOKENS
