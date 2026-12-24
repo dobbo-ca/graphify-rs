@@ -1,16 +1,16 @@
-//! Go 1.27.4 regexp (RE2): the leftmost-first matcher over `regexp::syntax` programs. The
-//! backtrack and onepass engines are deferred (#383), so there is no `Engine` type:
-//! every match runs on the NFA machine of `exec`, which gives the same results as all three Go
-//! engines. Strings and byte slices are searched as bytes; the `str` methods slice the subject at
+//! Go 1.27.4 regexp (RE2): the leftmost-first matcher over `regexp::syntax` programs. A match
+//! runs on `backtrack` or on the NFA machine of `exec`, as in Go; the onepass engine is deferred
+//! (#383). All Go engines give the same results. Strings and byte slices are searched as bytes; the `str` methods slice the subject at
 //! match positions, which are always rune boundaries.
 
+mod backtrack;
 mod exec;
 pub mod syntax;
 
 use crate::strconv;
 use crate::unicode;
 use crate::utf8::decode_rune;
-use syntax::{EmptyOp, Flags, Prog};
+use syntax::{EmptyOp, Flags, Op, Prog};
 
 /// A compiled regular expression (Go `Regexp`, regexp.go:81).
 #[derive(Debug, Clone)]
@@ -25,6 +25,10 @@ pub struct Regexp {
     prefix_rune: Option<char>,
     /// Empty-width conditions required at the start of a match (Go `cond`).
     cond: EmptyOp,
+    /// Minimum length in bytes of an input with a match (Go `minInputLen`).
+    min_input_len: usize,
+    /// Shorter inputs run on `backtrack` (Go `maxBitStateLen`).
+    max_bit_state_len: usize,
 }
 
 impl Regexp {
@@ -34,10 +38,12 @@ impl Regexp {
         let num_subexp = re.max_cap() as usize;
         let subexp_names = re.cap_names();
         let re = re.simplify();
+        let min_input_len = min_input_len(&re);
         let prog = syntax::compile(&re)?;
         let cond = prog.start_cond();
         let prefix = prog.prefix().0;
         let prefix_rune = prefix.chars().next();
+        let max_bit_state_len = backtrack::max_bit_state_len(&prog);
         Ok(Regexp {
             expr: expr.to_string(),
             prog,
@@ -46,6 +52,8 @@ impl Regexp {
             prefix,
             prefix_rune,
             cond,
+            min_input_len,
+            max_bit_state_len,
         })
     }
 
@@ -72,9 +80,15 @@ impl Regexp {
         &self.subexp_names
     }
 
-    /// Go `Regexp.find` (exec.go:521) without the reader, onepass and backtrack paths: the
+    /// Go `Regexp.find` (exec.go:521) without the reader and onepass paths: the
     /// leftmost-first match in `b` from `pos`, as `ncap` positions (-1 for an unset group).
     fn find(&self, b: &[u8], pos: usize, ncap: usize) -> Option<Vec<isize>> {
+        if b.len() < self.min_input_len {
+            return None;
+        }
+        if b.len() < self.max_bit_state_len {
+            return backtrack::find(self, b, pos, ncap);
+        }
         exec::find(self, b, pos, ncap)
     }
 
@@ -361,6 +375,27 @@ impl Regexp {
         }
 
         strings
+    }
+}
+
+/// Go `minInputLen` (regexp.go:267): the minimum length in bytes of an input that `re` matches.
+fn min_input_len(re: &syntax::Regexp) -> usize {
+    match re.op {
+        Op::AnyChar | Op::AnyCharNotNL | Op::CharClass => 1,
+        // U+FFFD also matches one invalid byte; so does a surrogate, which matches nothing.
+        Op::Literal => re
+            .rune
+            .iter()
+            .map(|&r| match char::from_u32(r) {
+                Some('\u{FFFD}') | None => 1,
+                Some(c) => c.len_utf8(),
+            })
+            .sum(),
+        Op::Capture | Op::Plus => min_input_len(&re.sub[0]),
+        Op::Repeat => re.min as usize * min_input_len(&re.sub[0]),
+        Op::Concat => re.sub.iter().map(min_input_len).sum(),
+        Op::Alternate => re.sub.iter().map(min_input_len).min().unwrap_or(0),
+        _ => 0,
     }
 }
 
