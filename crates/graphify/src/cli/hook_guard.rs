@@ -11,7 +11,7 @@ use gostd::json::{self, DecodeState, Unmarshal, Value};
 use gostd::regexp::Regexp;
 use gostd::strings::{fields, to_lower, trim_space};
 
-use super::main::out_dir;
+use super::main::{out_dir, worktree_root};
 use super::{Error, Out};
 use crate::{detect::go_lossy, fsutil};
 
@@ -129,7 +129,8 @@ fn search() -> Option<String> {
     }
     let out = out_dir();
     let graph = Path::new(&out).join("graph.json");
-    if !graph.is_file() {
+    // D-310: in a worktree with no graph yet, the first query builds it.
+    if !graph.is_file() && worktree_root(".").is_none() {
         return None;
     }
 

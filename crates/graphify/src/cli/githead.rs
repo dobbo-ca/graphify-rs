@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
-use gostd::filepath::{abs, dir, eval_symlinks, is_abs, join};
+use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join};
 use gostd::strings::trim_space;
 
 use crate::detect::go_lossy;
@@ -172,6 +172,25 @@ fn git_dir_at(d: &str) -> (String, bool, bool) {
         Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), false, true),
         _ => no(),
     }
+}
+
+/// The common git dir of the linked worktree whose top is `d`; `None` for any other directory. A
+/// submodule and a `--separate-git-dir` checkout have a `.git` file too, but no `commondir`. A
+/// worktree whose admin directory is gone (its repository moved) is `Some("")`.
+pub(super) fn linked_common_dir(d: &str) -> Option<String> {
+    if !fs::symlink_metadata(join(&[d, ".git"])).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let (gitdir, true, true) = git_dir_at(d) else {
+        return None;
+    };
+    let Ok(b) = fs::read(join(&[&gitdir, "commondir"])) else {
+        // `.git/modules/worktrees/x` is a live submodule, not a dead worktree.
+        let gone = !file_exists(&gitdir) && base(&dir(&gitdir)) == "worktrees";
+        return gone.then(String::new);
+    };
+    let c = trim_space(&go_lossy(&b)).to_string();
+    Some(if is_abs(&c) { c } else { join(&[&gitdir, &c]) })
 }
 
 /// Go `fileExists`.
