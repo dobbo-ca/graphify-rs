@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::export::{Error, to_json};
 use crate::model::Graph;
 
+mod callflow;
 mod export;
 mod formats;
 mod html;
