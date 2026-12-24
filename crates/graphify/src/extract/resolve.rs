@@ -38,8 +38,8 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV, RS_USED_RECV,
-    rs_root_path,
+    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_TYPED_RECV,
+    RS_USED_RECV, rs_root_path,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
