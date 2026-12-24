@@ -73,16 +73,16 @@ fn attr(row: &super::cypher::Row, k: &str) -> String {
     sanitize_label(&text(row, k).unwrap_or_default())
 }
 
-fn community_article(v: &View, cid: i64, slugs: &BTreeMap<i64, String>) -> String {
+fn community_article(
+    v: &View,
+    cid: i64,
+    member: &HashMap<usize, i64>,
+    slugs: &BTreeMap<i64, String>,
+) -> String {
     let nodes = &v.communities[&cid];
     let mut top = nodes.clone();
     top.sort_by_key(|&n| Reverse(v.degree(n)));
     top.truncate(25);
-    let member: HashMap<usize, i64> = v
-        .communities
-        .iter()
-        .flat_map(|(&c, ns)| ns.iter().map(move |&n| (n, c)))
-        .collect();
     // Counts in first-seen order, as a Python Counter keeps them.
     let mut cross: Vec<(i64, usize)> = Vec::new();
     let mut conf: HashMap<String, usize> = HashMap::new();
@@ -298,9 +298,17 @@ pub fn wiki_from_json(
         .collect();
     let god_slugs: HashMap<usize, String> = god_articles.iter().cloned().collect();
 
+    let member: HashMap<usize, i64> = v
+        .communities
+        .iter()
+        .flat_map(|(&c, ns)| ns.iter().map(move |&n| (n, c)))
+        .collect();
     let mut pages: Vec<(String, String)> = slugs
         .iter()
-        .map(|(&c, s)| (format!("{s}.md"), community_article(&v, c, &slugs)))
+        .map(|(&c, s)| {
+            let article = community_article(&v, c, &member, &slugs);
+            (format!("{s}.md"), article)
+        })
         .collect();
     for (i, s) in &god_articles {
         let article = god_article(&v, *i, &slugs, &god_slugs);
