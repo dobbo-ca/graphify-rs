@@ -9,7 +9,7 @@ use gostd::strconv::atoi;
 use super::main::{
     encode_indented, ensure_graph, load_graph_at, lookup_err, model_of, parse_graph_flag, strs,
 };
-use super::{Error, Out};
+use super::{Error, Out, querylog};
 use crate::{analyze, query, security};
 
 const DEFAULT_MAX_CHARS: usize = 8000;
@@ -45,7 +45,9 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
     // parent of graphify-out), as `explain` and `lookup` resolve it.
     let root = PathBuf::from(super::lookup::source_root(&graph_path));
     let text = read_section(n, &root, max_chars).map_err(Error::Msg)?;
-    w!(stdout, "{text}\n")
+    w!(stdout, "{text}\n")?;
+    querylog::log_query("section", label, &g.path, None, Some(1), Vec::new());
+    Ok(())
 }
 
 /// `read_section` + `format_section`: the printed section of heading node `n`.
