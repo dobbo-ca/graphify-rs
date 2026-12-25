@@ -3606,8 +3606,10 @@ struct RsCrates {
     inner_cfg: HashSet<String>,
     /// A trait and the name of a default method of it, with how it takes `self`.
     defaults: HashMap<(String, String), char>,
-    /// A type name with each file and trait of an `impl Tr for` it.
-    implers: HashMap<String, Vec<(String, String)>>,
+    /// The name of a default method to the traits that have it.
+    defaulting: HashMap<String, HashSet<String>>,
+    /// A type name and a trait to the files with an `impl Tr for` it.
+    implers: HashMap<String, HashMap<String, RsImplFiles>>,
     /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
     foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
 }
@@ -3670,6 +3672,13 @@ struct RsTraitImpl {
     /// [`RsCrates::wrapper_methods`].
     kinds: u8,
     traits: Vec<String>,
+}
+
+/// The files with an `impl` of a trait for a type name, and those that declare no type of it.
+#[derive(Default)]
+struct RsImplFiles {
+    all: HashSet<String>,
+    away: Vec<String>,
 }
 
 /// The methods a `derive` gives.
@@ -4011,6 +4020,14 @@ impl RsCrates {
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
         let mut delegating: HashSet<&str> = HashSet::new();
+        let mut impls: Vec<(&str, &str)> = Vec::new();
+        let labels: LazyCell<HashMap<&str, Vec<&Node>>, _> = LazyCell::new(|| {
+            let mut out: HashMap<&str, Vec<&Node>> = HashMap::new();
+            for n in &r.nodes {
+                out.entry(&n.label).or_default().push(n);
+            }
+            out
+        });
         for m in &r.rs_mods {
             let mut p = m.split('\t');
             match (p.next(), p.next()) {
@@ -4093,17 +4110,17 @@ impl RsCrates {
                     let m = p.next().unwrap_or("").to_string();
                     let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
                     let label = format!("{tr}.{m}()");
+                    let traits = self.defaulting.entry(m.clone()).or_default();
+                    traits.insert(tr.to_string());
                     let key = (tr.to_string(), m);
-                    for n in r.nodes.iter().filter(|n| n.label == label) {
+                    for n in labels.get(label.as_str()).into_iter().flatten() {
                         let ids = self.default_ids.entry(key.clone()).or_default();
                         ids.push((n.id.to_string(), r.file.clone()));
                     }
                     self.defaults.insert(key, on);
                 }
                 (Some(".i"), Some(tr)) => {
-                    let ty = p.next().unwrap_or("").to_string();
-                    let of = (r.file.clone(), tr.to_string());
-                    self.implers.entry(ty).or_default().push(of);
+                    impls.push((p.next().unwrap_or(""), tr));
                 }
                 (Some(".c"), Some(m)) => {
                     self.cfg_mods.insert((r.file.clone(), m.to_string()));
@@ -4144,6 +4161,15 @@ impl RsCrates {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (ty, tr) in impls {
+            let traits = self.implers.entry(ty.to_string()).or_default();
+            let files = traits.entry(tr.to_string()).or_default();
+            if files.all.insert(r.file.clone())
+                && !self.types.contains(&(r.file.clone(), ty.to_string()))
+            {
+                files.away.push(r.file.clone());
             }
         }
         for n in &r.nodes {
@@ -4208,14 +4234,13 @@ impl RsCrates {
         let rank = |on: char| order.find(on).unwrap_or(3);
         let m = label.split_once('.').map_or("", |(_, m)| m);
         if let Some(last) = inherent.iter().map(|on| rank(*on)).max()
-            && self.implers.get(ty).into_iter().flatten().any(|(f, tr)| {
-                self.of(f) == self.of(file)
-                    && (f == file || !self.types.contains(&(f.clone(), ty.to_string())))
-                    && self
-                        .defaults
-                        .get(&(tr.clone(), m.to_string()))
-                        .is_some_and(|on| rank(*on) < last)
-                    && self.trait_seen(caller, f, tr, near, corpus)
+            && self.default_impls(ty, m).any(|(tr, files)| {
+                self.defaults
+                    .get(&(tr.to_string(), m.to_string()))
+                    .is_some_and(|on| rank(*on) < last)
+                    && (files.all.get(file).into_iter())
+                        .chain(files.away.iter().filter(|f| self.of(f) == self.of(file)))
+                        .any(|f| self.trait_seen(caller, f, tr, near, corpus))
             })
         {
             return false;
@@ -4262,6 +4287,29 @@ impl RsCrates {
                 || rs_below(caller, file)
                 || i.seen == 2 && rs_in_parent(caller, file)
         })
+    }
+
+    /// The traits with a default method `m` that an `impl` gives the type name `ty`.
+    fn default_impls<'a>(
+        &'a self,
+        ty: &str,
+        m: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a RsImplFiles)> {
+        let both = self.implers.get(ty).zip(self.defaulting.get(m));
+        // Whichever are fewer: one type can have thousands of traits, and `m` as well.
+        let (few, by_name) = match both {
+            Some((of, with)) if of.len() <= with.len() => (Some((of, with)), None),
+            _ => (None, both),
+        };
+        let few = few.into_iter().flat_map(|(of, with)| {
+            let of = of.iter().filter(|(tr, _)| with.contains(*tr));
+            of.map(|(tr, files)| (tr.as_str(), files))
+        });
+        let by_name = by_name.into_iter().flat_map(|(of, with)| {
+            with.iter()
+                .filter_map(|tr| Some((tr.as_str(), of.get(tr)?)))
+        });
+        few.chain(by_name)
     }
 
     /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
@@ -4492,8 +4540,9 @@ impl RsCrates {
             return String::new();
         }
         let mut found = HashSet::new();
-        for (f, tr) in self.implers.get(ty).into_iter().flatten() {
-            let key = (tr.clone(), name.to_string());
+        let impls = self.default_impls(ty, name);
+        for (f, tr) in impls.flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr))) {
+            let key = (tr.to_string(), name.to_string());
             let Some(ids) = self.default_ids.get(&key) else {
                 continue;
             };
@@ -5852,9 +5901,9 @@ impl<'a> Binder<'a, '_> {
             let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::new();
             let mut here_kept: HashMap<String, Vec<Text>> = HashMap::new();
             let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::new();
-            // Rust: a module path and its callee to what it can name, a list of candidates to the
-            // nearest of them.
-            let mut rs_paths: HashMap<Key2, Vec<Text>> = HashMap::new();
+            // Rust: a module path and its callee to what it can name, apart for a caller whose id two
+            // functions share; a list of candidates to the nearest of them.
+            let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
             let mut nearest: HashMap<(*const Text, usize), String> = HashMap::new();
             let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
@@ -7060,7 +7109,12 @@ impl<'a> Binder<'a, '_> {
                         && module_path
                     {
                         rs_surv = true;
-                        let surv = rs_paths.entry(k2(&c.recv, &c.callee)).or_insert_with(|| {
+                        // A caller id that an inline and a top-level `fn` share would give the
+                        // call to the wrong one.
+                        let shared = self.rs_crates.twice.contains(&c.caller_id)
+                            && self.rs_crates.mods.contains_key(&c.caller_id);
+                        let key = (shared, k2(&c.recv, &c.callee));
+                        let surv = rs_paths.entry(key).or_insert_with(|| {
                             let first = c.recv.split("::").next().unwrap_or("");
                             let outside = !matches!(first, "crate" | "self" | "super")
                                 && r.imps.iter().any(|im| {
@@ -7093,10 +7147,6 @@ impl<'a> Binder<'a, '_> {
                             let at_root = rs_root_path(&c.recv);
                             let mut surv = if at_root {
                                 let crates = self.rs_crates;
-                                // A caller id that an inline and a top-level `fn` share would
-                                // give the call to the wrong one.
-                                let shared = crates.twice.contains(&c.caller_id)
-                                    && crates.mods.contains_key(&c.caller_id);
                                 // A name the file also binds by `use` is a `cfg` choice.
                                 let file = crates.root_file(&r.file, &c.recv, corpus).filter(|f| {
                                     !shared
