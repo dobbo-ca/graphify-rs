@@ -429,3 +429,15 @@ fn a_dotted_name_keeps_type_members_and_the_case() {
         assert_eq!(got.map_err(|e| e.to_string()).as_deref(), Ok(want), "{q}");
     }
 }
+
+// #793: a link `context` of another JSON type does not stop the load.
+#[test]
+fn a_link_context_of_any_type_loads() {
+    let g = load_str(
+        r#"{"nodes":[{"id":"a","label":"a()"},{"id":"b","label":"b()"}],
+            "links":[{"source":"a","target":"b","context":{"at":1}},
+                     {"source":"b","target":"a","context":"call","confidence":"EXTRACTED"}]}"#,
+    );
+    assert_eq!(g.links[0].context.as_str(), "");
+    assert_eq!(g.links[1].context.as_str(), "call");
+}

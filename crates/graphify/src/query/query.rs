@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gostd::json::{self, DecodeState, Error as JsonError, Unmarshal};
+use gostd::json::{self, DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value};
 use gostd::regexp::Regexp;
 use gostd::strconv::quote;
 use gostd::strings::{equal_fold, to_lower};
@@ -175,7 +175,36 @@ pub struct Link {
     /// An `import()` edge: no static cycle.
     pub deferred: bool,
     /// Upstream's `context`, so that an update keeps it.
-    pub context: String,
+    pub context: Context,
+}
+
+/// A link's `context`. Python reads a graph with any JSON value there; all but a string is none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Context(pub String);
+
+impl std::ops::Deref for Context {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl Marshal for Context {
+    fn marshal_json(&self, e: &mut EncodeState) -> Result<(), JsonError> {
+        self.0.marshal_json(e)
+    }
+}
+
+impl Unmarshal for Context {
+    const GO_TYPE: &'static str = "string";
+    fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
+        let mut v = Value::default();
+        d.value(&mut v)?;
+        if let Value::String(s) = &v {
+            self.0.clone_from(s);
+        }
+        Ok(())
+    }
 }
 
 gostd::json_fields!(decode Link, "query.Link", {
