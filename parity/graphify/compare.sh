@@ -63,18 +63,31 @@ same() {
       g=$(mktemp)
       sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
       cmp -s "$g" "$2"; r=$?
-      # D-206: Rust ranks no Markdown heading, so its list has rows from below Go's cut. The Go rows
-      # it does have must be its first ones, in order. One row per line, without the rank.
+      # D-206: Rust ranks no Markdown heading, so its list has rows from below Go's cut. Without the
+      # rows Rust lacks whose label is a heading in Go's graph.json, the Go rows must be its first
+      # ones, in order. One row per line, without the rank and the title (Rust prints none for an
+      # empty list).
       rows() {
-        sed -E 's/^  [0-9]+\. //' "$1" | awk 'NR == 1 && $0 == "[" { j = 1; next }
+        sed -E -e '/^God nodes \(most connected\):$/d' -e 's/^  [0-9]+\. //' "$1" | awk 'NR == 1 && $0 == "[" { j = 1; next }
           !j { print; next }
           /^  }/ { print r; r = ""; next } { r = r $0 }'
       }
+      # the labels of Go's headings: JSON strings, and as the text rows print them
+      heads() {
+        awk '/^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l) }
+          /^      "file_type": "heading"/ { print l }' "$1" |
+          sed -e p -e 's/\\u0026/\&/g; s/\\u003c/</g; s/\\u003e/>/g; s/\\\(["\\]\)/\1/g'
+      }
       if [ $r != 0 ]; then
-        t=$(mktemp); u=$(mktemp)
+        t=$(mktemp); u=$(mktemp); h=$(mktemp)
         rows "$2" > "$t"
-        rows "$g" | grep -Fxf "$t" > "$u"
-        head -n "$(wc -l < "$u")" "$t" | cmp -s - "$u"; r=$?; rm -f "$t" "$u"
+        c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stdout$/, "", n) } $1 == n { print $2 }' /parity/graphify/commands.txt)
+        heads "$go/corpus/$c/graphify-out/graph.json" > "$h"
+        rows "$g" | awk -v rs="$t" -v heads="$h" '
+          BEGIN { while ((getline l < rs) > 0) has[l]; while ((getline l < heads) > 0) head[l] }
+          { l = $0; if (!sub(/ - [0-9]+ edges$/, "", l)) { sub(/^.*"label": "/, "", l); sub(/", *"degree": [0-9]+$/, "", l) } }
+          $0 in has || !(l in head)' > "$u"
+        head -n "$(wc -l < "$u")" "$t" | cmp -s - "$u"; r=$?; rm -f "$t" "$u" "$h"
       fi
       rm -f "$g"; [ $r = 0 ] && return 0 ;;
     esac ;;

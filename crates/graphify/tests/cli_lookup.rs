@@ -551,6 +551,71 @@ fn tests_count_calls_to_members() {
     }
 }
 
+/// A getter beside the field it reads (D-023): nothing calls a field, so it makes no tie.
+#[test]
+fn tests_getter_beside_its_field() {
+    let d = TempDir::new();
+    d.write("Cargo.toml", "[package]\nname = \"r\"\n");
+    d.write("src/lib.rs", "pub mod ring;\n");
+    d.write(
+        "src/ring.rs",
+        "pub struct Ring { len: usize }\nimpl Ring {\n    pub fn len(&self) -> usize { self.len }\n}\n",
+    );
+    d.write(
+        "tests/ring_test.rs",
+        "use r::ring::Ring;\nfn t_param(r: &Ring) { let _n = r.len(); }\nfn t_ufcs(r: &Ring) { Ring::len(r); }\n",
+    );
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    for name in ["Ring.len", "len", "len()", "ring.rs:len"] {
+        let r = go(&d, &["tests", name]);
+        assert_eq!(
+            (r.code, r.stdout.as_str()),
+            (
+                Some(0),
+                "tests/ring_test.rs:2  t_param()\ntests/ring_test.rs:3  t_ufcs()\n"
+            ),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+}
+
+/// A C++ class and its in-class constructor declaration (D-051) are one name; a second class of
+/// that name is still a tie.
+#[test]
+fn tests_class_beside_its_constructor() {
+    let d = TempDir::new();
+    d.write(
+        "src/node.h",
+        "class Node {\n public:\n  Node();\n  Node(int d);\n  int depth();\n};\n",
+    );
+    d.write(
+        "src/node.cpp",
+        "#include \"node.h\"\nint Node::depth() { return 1; }\n",
+    );
+    d.write(
+        "tests/node_test.cpp",
+        "#include \"../src/node.h\"\nvoid testDepth() { Node n; n.depth(); }\n",
+    );
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    for name in ["Node", "node.h:Node"] {
+        let r = go(&d, &["tests", name]);
+        assert_eq!(
+            (r.code, r.stdout.as_str()),
+            (Some(0), "tests/node_test.cpp:2  testDepth()\n"),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+    d.write("src/other.h", "class Node {\n  int x();\n};\n");
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    let r = go(&d, &["tests", "Node"]);
+    assert_eq!((r.code, r.stdout.as_str()), (Some(3), ""), "{}", r.stderr);
+}
+
 // ------------------------------------------------------------ outline
 
 #[test]
