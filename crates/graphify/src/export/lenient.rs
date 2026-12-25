@@ -2,6 +2,7 @@
 //! direction markers, read as upstream reads it through `json` and networkx.
 
 use gostd::json::{self, Error, Unmarshal, Value};
+use gostd::strings::trim_space;
 
 use super::cypher::py_str;
 
@@ -80,7 +81,7 @@ fn repair(rows: &mut Value, text: &[&str], numbers: &[&str]) {
                 *v = Value::String(py_str(v));
             } else if numbers.contains(&k.as_str())
                 && let Value::String(s) = v
-                && let Ok(n) = s.trim().parse::<f64>()
+                && let Ok(n) = trim_space(s).parse::<f64>()
                 && n.is_finite()
             {
                 *v = Value::Number(n);
