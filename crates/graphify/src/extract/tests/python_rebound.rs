@@ -66,7 +66,6 @@ fn test_a_name_resolves_to_what_the_package_leaves_it_bound_to() {
         (imp("\nversion, helper = 1, print\n"), ""),
         (format!("helper = None\n{IMPORT}"), core),
         (imp("\nhelper: object\n"), core),
-        (tc(&format!("if TYPE_CHECKING:\n    {IMPORT}")), ""),
         (
             tc(&format!("\n{DEF}\n\nif TYPE_CHECKING:\n    {IMPORT}")),
             init,
@@ -158,10 +157,6 @@ fn test_a_name_resolves_to_what_the_package_leaves_it_bound_to() {
             alt,
         ),
         (
-            tc(&format!("if TYPE_CHECKING and DEBUG:\n    {IMPORT}")),
-            "",
-        ),
-        (
             tc(&format!("if TYPE_CHECKING or DEBUG:\n    {IMPORT}")),
             core,
         ),
@@ -187,6 +182,22 @@ fn test_a_name_resolves_to_what_the_package_leaves_it_bound_to() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n----\n"));
+}
+
+#[test]
+fn test_an_import_for_type_checkers_binds_no_attribute() {
+    for guard in [
+        "TYPE_CHECKING",
+        "TYPE_CHECKING and DEBUG",
+        "(t.TYPE_CHECKING)",
+    ] {
+        let init = format!("if {guard}:\n    {IMPORT}\n\ndef load():\n    return 2\n");
+        let main = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n";
+        assert!(callees(&init, main).is_empty(), "{guard}");
+        // As upstream: a package that loads its names on demand lists them this way.
+        let main = "from pkg import helper, load\n\n\ndef go():\n    load()\n    return helper()\n";
+        assert_eq!(callees(&init, main), ["pkg/core.py:helper()"], "{guard}");
+    }
 }
 
 #[test]

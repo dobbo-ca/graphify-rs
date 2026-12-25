@@ -1412,7 +1412,7 @@ fn resolve_all(
                 let mut hits: Vec<String> = (t.qual.split(' '))
                     .filter_map(|from| from.split_once(':'))
                     .filter(|(_, name)| !name.starts_with('_'))
-                    .map(|(spec, name)| py.symbol_or_type(&r.file, spec, name, py_use_mods))
+                    .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
                     .filter(|id| {
                         classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
                     })
@@ -1858,7 +1858,7 @@ fn resolve_all(
                     && is_ref
                     && !t.deco
                     && t.file.ends_with(".py")
-                    && py.outside(r, t, text(&id_file, &tgt))
+                    && py.outside(r, t)
                 {
                     tgt.clear();
                 }
@@ -2225,7 +2225,7 @@ fn resolve_all(
                         });
                     }
                 }
-                let tgt = py.symbol_or_type(&r.file, &a.spec, &a.imported, &mut py_mod);
+                let tgt = py.symbol(&r.file, &a.spec, &a.imported, &mut py_mod);
                 if tgt.is_empty() || text(&id_file, &tgt) == r.file || seen.contains(&tgt) {
                     continue;
                 }
@@ -5985,7 +5985,7 @@ impl<'a> Binder<'a, '_> {
                         tgt = self.py.symbol(&r.file, spec, name, &mut py_mod);
                     } else if c.recv.is_empty() {
                     } else if !from {
-                        tgt = self.py.symbol(&r.file, spec, &c.callee, &mut py_mod);
+                        tgt = self.py.symbol_at_run(&r.file, spec, &c.callee, &mut py_mod);
                         // D-101 (#5253): `import b [as h]` of a module off the import path (a
                         // `sys.path.insert` directory) binds `h.f()` to the one `f` of the one
                         // `b.py`, as the receiver `b` did by its stem. A stdlib name never does.
@@ -6048,7 +6048,7 @@ impl<'a> Binder<'a, '_> {
                             resolve_py_module(&pkg, &m, corpus)
                                 == resolve_py_module(&r.file, &sub, corpus)
                         }) {
-                            tgt = self.py.symbol(&r.file, &sub, &c.callee, &mut py_mod);
+                            tgt = self.py.symbol_at_run(&r.file, &sub, &c.callee, &mut py_mod);
                         }
                         // D-368: the package holds an object of that name, not the submodule.
                         // By name alone the submodule's function would win again.
@@ -8689,18 +8689,18 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, false, mods, &mut HashSet::new())
+        self.follow(from, spec, name, true, mods, &mut HashSet::new())
     }
 
-    /// D-366: [`Self::symbol`], or what an import under `if TYPE_CHECKING:` binds the name to.
-    fn symbol_or_type(
+    /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
+    fn symbol_at_run(
         &self,
         from: &str,
         spec: &str,
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, true, mods, &mut HashSet::new())
+        self.follow(from, spec, name, false, mods, &mut HashSet::new())
     }
 
     fn follow(
@@ -8814,8 +8814,11 @@ impl Py<'_> {
             let as_ = self.reexports.get(&key).into_iter().flatten();
             // D-366: a name bound again is not what the import names, but still no namesake of a
             // name from outside the corpus.
+            let own = def.is_some();
             let from = as_.map(|a| match self.imported(file, a, seen) {
-                PyName::Def(_) | PyName::Module(_) if a.lost == PY_REBOUND => PyName::Unknown,
+                PyName::Def(_) | PyName::Module(_) if !own && a.lost == PY_REBOUND => {
+                    PyName::Unknown
+                }
                 n => n,
             });
             let plain = self.plain(file, &[name]).into_iter().map(|(n, _)| n);
@@ -8957,43 +8960,39 @@ impl Py<'_> {
     }
 
     /// D-366 (upstream #6176): whether the imports of `r` that bind the first name of the type
-    /// reference `t` all name modules from outside the corpus, and none of them can be `file`, a
-    /// module under a root the importer does not see.
-    fn outside(&self, r: &Result, t: &TypeRef, file: &str) -> bool {
+    /// reference `t` all name modules that no file of the corpus is, under any root.
+    fn outside(&self, r: &Result, t: &TypeRef) -> bool {
         let (first, rest) = t.qual.split_once('.').unwrap_or((&t.qual, ""));
-        let bare = first.is_empty();
-        let first = if bare { t.name.as_str() } else { first };
+        let first = if first.is_empty() {
+            t.name.as_str()
+        } else {
+            first
+        };
+        // The module of each import, and the dotted path that `qual` is by it.
         let from = (r.import_aliases.iter())
             .filter(|a| a.in_func == t.scoped && a.local == first)
-            .map(|a| match bare {
-                true => a.spec.clone(),
-                false => format!("{}.{}", a.spec, a.imported),
+            .map(|a| (a.spec.clone(), format!("{}.{}.{rest}", a.spec, a.imported)));
+        let plain = (r.imps.iter())
+            .filter(|im| !im.from_import && !t.scoped)
+            .filter_map(|im| match im.binds.as_slice() {
+                // `import a.b` binds a, `import a.b as m` binds a.b.
+                [] => (im.spec.split('.').next() == Some(first))
+                    .then(|| (im.spec.clone(), t.qual.to_string())),
+                b => contains(b, first).then(|| (im.spec.clone(), format!("{}.{rest}", im.spec))),
             });
-        let plain = (r.imps.iter().filter(|im| !im.from_import && !t.scoped))
-            .filter(|im| match im.binds.as_slice() {
-                [] => im.spec.split('.').next() == Some(first),
-                b => contains(b, first),
-            })
-            // `import a.b` binds a, `import a.b as m` binds a.b.
-            .map(|im| {
-                if im.binds.is_empty() {
-                    first.to_string()
-                } else {
-                    im.spec.clone()
-                }
-            });
+        let in_corpus = |m: &str| {
+            let rel = m.replace('.', "/");
+            let loose = self.corpus.named(&format!("{}.py", path::base(&rel)));
+            self.corpus.py_modules().contains_key(&rel)
+                || loose.iter().any(|f| py_file_is_module(f, m))
+        };
         let mut mods = from.chain(plain).peekable();
         mods.peek().is_some()
-            && mods.all(|m| {
-                let whole = if rest.is_empty() {
-                    m.clone()
-                } else {
-                    format!("{m}.{rest}")
-                };
-                !m.starts_with('.')
-                    && self.module(&r.file, &m).is_none()
-                    && self.module(&r.file, &whole).is_none()
-                    && !py_file_is_module(file, &whole)
+            && mods.all(|(module, path)| {
+                !module.starts_with('.')
+                    && [module.as_str(), path.trim_end_matches('.')]
+                        .iter()
+                        .all(|m| m.is_empty() || self.module(&r.file, m).is_none() && !in_corpus(m))
             })
     }
 
