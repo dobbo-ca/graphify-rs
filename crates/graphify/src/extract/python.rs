@@ -3329,7 +3329,8 @@ fn py_global_binds(scope: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
     let mut scopes = vec![scope];
     while let Some(scope) = scopes.pop() {
         let (mut own, mut global) = (HashSet::new(), HashSet::new());
-        walk_kinds(scope.child_by_field_name("body"), mask, |n| {
+        let body = scope.child_by_field_name("body");
+        walk_kinds(body, mask, |n| {
             match n.kind() {
                 "function_definition" | "class_definition" => {
                     py_targets(n.child_by_field_name("name"), src, &mut own);
