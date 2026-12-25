@@ -209,14 +209,7 @@ fn everything_else_is_silent() {
     let deep = "[".repeat(100_000);
     assert_eq!(guard(dir.path(), &deep), "");
     let search = bash("grep -rn foo .");
-    for kind in [
-        &["read"][..],
-        &["compact"],
-        &["gemini"],
-        &[""],
-        &["nonsense"],
-        &[],
-    ] {
+    for kind in [&["read"][..], &["compact"], &[""], &["nonsense"], &[]] {
         assert_eq!(
             guard_raw(dir.path(), kind, search.as_bytes(), &[]),
             "",
@@ -571,4 +564,19 @@ fn shared_label_is_not_explained() {
         "{c}"
     );
     ok_in(dir.path(), &["query", "parseConfig"], &[]);
+}
+
+/// Gemini CLI's BeforeTool hook (D-498) must always allow, and adds the nudge when a graph exists.
+#[test]
+fn gemini_always_allows() {
+    let none = TempDir::new();
+    let silent = guard_raw(none.path(), &["gemini"], b"", &[]);
+    assert_eq!(silent, r#"{"decision":"allow"}"#);
+    let d = project("{}");
+    let out = guard_raw(d.path(), &["gemini"], b"", &[]);
+    assert!(
+        out.starts_with(r#"{"decision":"allow","additionalContext":""#),
+        "{out}"
+    );
+    assert!(out.contains(PLAIN), "{out}");
 }

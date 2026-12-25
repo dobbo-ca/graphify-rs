@@ -23,6 +23,7 @@ pub(crate) mod lookup;
 pub mod main;
 pub mod maintenance;
 mod outfp;
+mod platform;
 mod prof;
 mod prs;
 mod querylog;
@@ -138,6 +139,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"install" => install::cmd_install(rest, stdout, stderr),
         b"claude" => claude::cmd_claude(rest, stdout),
         b"clone" => clone::cmd_clone(rest, stdout, stderr),
+        other if platform::is_command(other) => platform::cmd_platform(other, rest, stdout),
         // D-112: a lone --help/-h prints usage (Go reads it as the pattern/question/node).
         b"query" | b"ask" | b"explain" if matches!(rest, [a] if a == "--help" || a == "-h") => {
             usage(stdout)
@@ -244,6 +246,7 @@ usage:
   graphify hook-guard search   Claude Code PreToolUse hook: reads the tool call on stdin and points a code search at the graph; always exits 0
   graphify install [--uninstall] [--platform P]  copy the graphify skill into ~/.claude/skills (Claude Code; $CLAUDE_CONFIG_DIR/skills when set), or where agent P (codex, opencode, copilot, aider, ...; --help lists all) reads skills
   graphify claude <install|uninstall>  add the search hook to ./.claude/settings.json and a ## graphify section to ./CLAUDE.md (this project only)
+  graphify <agent> <install|uninstall>  set up agent codex, opencode, aider, claw, droid, trae, trae-cn, hermes, amp, agents (skills), kilo, kiro, cursor, gemini, codebuddy, vscode, copilot, devin, pi or antigravity: its skill, and its rules file, hook or plugin in this project
   graphify query <pattern>     find nodes by name (regex, case-insensitive) [--no-docs --no-tests]; exit 4 when nothing matches
   graphify ask "<question>"    NL retrieval: relevant subgraph as text [--dfs --budget N --context REL --graph path]
   graphify explain <node>      show a node and its neighbours [--graph path]
