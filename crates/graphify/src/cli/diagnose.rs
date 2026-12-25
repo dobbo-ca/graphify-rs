@@ -20,9 +20,11 @@ type Object = BTreeMap<String, Value>;
 /// Starts the string that stands for a JSON number in a decoded input.
 const NUMBER: char = '\0';
 
-/// `raw` (valid JSON) with each number as a [`NUMBER`] string of its Python `repr`: an `f64`
-/// would merge `1` with `1.0`, and two integers above 2^53.
-fn mark_numbers(raw: &[u8]) -> Vec<u8> {
+/// With `mark`, `raw` with each number as a [`NUMBER`] string of its Python `repr`: an `f64`
+/// would merge `1` with `1.0`, and two integers above 2^53. `NaN` and `±Infinity`, which
+/// Python reads, are numbers too. Without `mark`, each of those three is `null`, so that
+/// `json::valid` says what Python accepts.
+fn mark_numbers(raw: &[u8], mark: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let (mut i, mut in_string) = (0, false);
     while i < raw.len() {
@@ -31,10 +33,21 @@ fn mark_numbers(raw: &[u8]) -> Vec<u8> {
             out.push(c);
             if c == b'\\' {
                 i += 1;
-                out.push(raw[i]);
+                out.extend(raw.get(i));
             }
             in_string = c != b'"';
-        } else if c == b'-' || c.is_ascii_digit() {
+        } else if let Some((lit, repr)) =
+            [("NaN", "nan"), ("Infinity", "inf"), ("-Infinity", "-inf")]
+                .into_iter()
+                .find(|(lit, _)| raw[i..].starts_with(lit.as_bytes()))
+        {
+            match mark {
+                true => out.extend_from_slice(format!("\"\\u0000{repr}\"").as_bytes()),
+                false => out.extend_from_slice(b"null"),
+            }
+            i += lit.len();
+            continue;
+        } else if mark && (c == b'-' || c.is_ascii_digit()) {
             let len = raw[i..]
                 .iter()
                 .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
@@ -77,6 +90,10 @@ fn dumps(v: &Value, item: &str, key: &str) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(), // none left after `mark_numbers`
         Value::String(s) => match s.strip_prefix(NUMBER) {
+            // Python `json.dumps` spells the three constants this way.
+            Some("nan") => "NaN".to_string(),
+            Some("inf") => "Infinity".to_string(),
+            Some("-inf") => "-Infinity".to_string(),
             Some(n) => n.to_string(),
             None => quoted(s, false),
         },
@@ -360,8 +377,8 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     let path = Path::new(&graph_path);
     crate::security::check_graph_file_size(path).map_err(msg)?;
     let raw = std::fs::read(path).map_err(|e| path_error("open", path, &e))?;
-    let raw = if json::valid(&raw) {
-        mark_numbers(&raw)
+    let raw = if json::valid(&mark_numbers(&raw, false)) {
+        mark_numbers(&raw, true)
     } else {
         raw
     };
