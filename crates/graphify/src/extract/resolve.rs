@@ -7746,6 +7746,16 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
+                } else if let Some(path) = c.recv.strip_prefix(super::golang::GO_PKG_RECV) {
+                    // #932: `ut.Slug()` with `import ut "a/util"`: the function of that package.
+                    let files = ids(self.go_pkgs, path);
+                    tgt = unique(ids(self.global, &c.callee), |id| {
+                        let file = text(id_file, id);
+                        text(owner, id).is_empty()
+                            && contains(files, file)
+                            && imported.has(&r.file, file)
+                    });
+                    conf = Confidence::EXTRACTED;
                 } else if let Some(id) = lexical {
                     tgt = id;
                 } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())

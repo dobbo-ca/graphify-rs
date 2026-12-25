@@ -22,6 +22,10 @@ static GO_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// the marker and the receiver text as written.
 pub(crate) const GO_FIELD_RECV: char = '\x01';
 
+/// #932: marks a receiver that is a package imported by another name than its own; the import path
+/// follows.
+pub(crate) const GO_PKG_RECV: &str = "\x00gp:";
+
 /// Ends the `go_typed` entry of a receiver whose name or type name the function may declare anew.
 pub(crate) const GO_UNSURE: char = '\x01';
 
@@ -920,12 +924,7 @@ impl Builder {
                 // the path (not the package clause, which the path does not show).
                 let alias = field_text(c, "name", src);
                 let name = if alias.is_empty() {
-                    let mut it = spec.rsplit('/');
-                    let last = it.next().unwrap_or("");
-                    let major = last.len() > 1
-                        && last.starts_with('v')
-                        && last[1..].bytes().all(|b| b.is_ascii_digit());
-                    if major { it.next().unwrap_or("") } else { last }.to_string()
+                    go_pkg_name(&spec).to_string()
                 } else {
                     alias
                 };
@@ -1253,6 +1252,13 @@ impl Builder {
             if c.value && !known && var.is_none() {
                 continue;
             }
+            if !known
+                && !c.value
+                && !decls.0.contains_key(&recv)
+                && let Some(path) = self.go_imps.get(&recv).filter(|p| go_pkg_name(p) != recv)
+            {
+                recv = format!("{GO_PKG_RECV}{path}");
+            }
             if c.stored {
                 recv.insert(0, GO_STORED_RECV);
             }
@@ -1289,6 +1295,15 @@ impl Builder {
             self.call_recv(caller_id, &c.callee, &recv, c.loc);
         }
     }
+}
+
+/// The last element of an import path, past a major version.
+fn go_pkg_name(spec: &str) -> &str {
+    let mut it = spec.rsplit('/');
+    let last = it.next().unwrap_or("");
+    let major =
+        last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|b| b.is_ascii_digit());
+    if major { it.next().unwrap_or("") } else { last }
 }
 
 /// D-261: a local `var x = T{}` or (#867) `x := newT()`.

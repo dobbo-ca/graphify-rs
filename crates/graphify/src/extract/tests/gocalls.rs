@@ -145,3 +145,28 @@ fn test_go_bare_call_through_a_dot_import() {
         .collect();
     assert_eq!(calls, ["app/a.go:A() lib/lib.go:Helper()"], "{edges:?}");
 }
+
+#[test]
+fn test_go_call_through_an_aliased_import_names_the_package_of_its_path_932() {
+    let (_, edges) = crate::extract::tests::util::resolve_src(&[
+        (
+            "alias/alias.go",
+            "package alias\n\nimport ut \"example.com/acme/util\"\n\nfunc Free() string { return ut.Slug(\"a\") }\nfunc Miss() { ut.Gone() }\nfunc Hidden(ut Other) { ut.Slug(\"b\") }\n",
+        ),
+        (
+            "util/util.go",
+            "package util\n\nfunc Slug(s string) string { return s }\n\ntype Cfg struct{}\n\nfunc (c Cfg) Gone() {}\n",
+        ),
+        // A directory of the alias's name is another package.
+        (
+            "ut/ut.go",
+            "package ut\n\nfunc Slug(s string) string { return s }\n",
+        ),
+        ("go.mod", "example.com/acme"),
+    ]);
+    let calls: Vec<String> = (edges.iter())
+        .filter(|e| e[1] == "calls")
+        .map(|e| format!("{} {}", e[0], e[2]))
+        .collect();
+    assert_eq!(calls, ["alias/alias.go:Free() util/util.go:Slug()"]);
+}
