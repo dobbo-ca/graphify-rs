@@ -1576,7 +1576,8 @@ namespace A /*x y*/ . B {
         want: &[
             "Host.M()[Host.cs] -> Gen.Run()[Lib.cs] EXTRACTED 1",
             "Host.M10()[Host.cs] -> Nw3[Lib.cs] INFERRED 0.85",
-            "Host.M2()[Host.cs] -> Svc.Run()[Lib.cs] EXTRACTED 1",
+            // D-398: `F2` is a `Gen<Svc>`, not the `Svc` that Go reads.
+            "Host.M2()[Host.cs] -> Gen.Run()[Lib.cs] EXTRACTED 1",
             "Host.M3()[Host.cs] -> Arr.Run()[Lib.cs] INFERRED 0.85",
             "Host.M4()[Host.cs] -> Pr.Run()[Lib.cs] EXTRACTED 1",
             "Host.M9()[Host.cs] -> Cst.Run()[Lib.cs] EXTRACTED 1",
