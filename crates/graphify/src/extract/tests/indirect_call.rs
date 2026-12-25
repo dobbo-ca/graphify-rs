@@ -174,3 +174,69 @@ fn python_table_under_if_augmented_and_call_argument() {
     got.sort();
     assert_eq!(got, ["func_a()", "func_b()", "func_c()"], "{edges:?}");
 }
+
+// #929: a function passed by name to a call in a function body.
+#[test]
+fn python_function_passed_as_an_argument() {
+    kinds::register_kinds();
+    let b = (
+        "b.py",
+        "def work(x): return x\ndef other(x): return x\ndef late(x): return x\ndef free(x): return x\nclass K: pass\ndata = 1\n",
+    );
+    let edges = extract_all(&[
+        b,
+        (
+            "a.py",
+            "from b import work, other, K, data
+def local(x): return x
+def run(f): return f
+def f(items):
+    items.sort(key=local)
+    run(run)
+    return list(map(work, items))
+def nest():
+    def inner(): pass
+    def seen(): return run(inner)
+    run(inner)
+    from b import late as l8
+    run(l8)
+class C:
+    def go(self):
+        run(self.cb)
+        run(cb)
+        run(lambda: run(other))
+    def cb(self): pass
+",
+        ),
+    ]);
+    let mut got: Vec<_> = indirect(&edges).iter().map(|e| (&*e.0, &*e.2)).collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            ("C.go()", "other()"),
+            ("f()", "local()"),
+            ("f()", "work()"),
+            ("nest()", "inner()"),
+            ("nest()", "late()"),
+            ("seen()", "inner()"),
+        ],
+        "{edges:?}"
+    );
+    // A parameter, a local, a class, a value, a name nothing here binds, and a name an import
+    // takes from outside the corpus are no function; nor does a called function get a second edge.
+    for body in [
+        "from b import work\ndef f(work): run(work)\n",
+        "from b import work\ndef f():\n    for work in x: run(work)\n",
+        "from b import work\ndef f(): return [run(work) for work in x]\n",
+        "from b import work\ndef f(): return lambda work: run(work)\n",
+        "from b import K, data\ndef f(): run(K, data)\n",
+        "def f(): run(free)\n",
+        "free = make()\ndef f(): run(free)\n",
+        "from sqlalchemy import free\ndef f(): run(free)\n",
+        "from b import work\ndef f():\n    run(work)\n    work(1)\n",
+    ] {
+        let edges = extract_all(&[b, ("a.py", body)]);
+        assert!(indirect(&edges).is_empty(), "{body}\n{edges:?}");
+    }
+}

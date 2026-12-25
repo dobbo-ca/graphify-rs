@@ -6766,10 +6766,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .collect();
             // D-261: after the other edges, so that one the file had keeps its line.
             let mut late: Vec<Edge> = Vec::new();
-            // #867: the calls of a Go file with a method value: a call of a method comes before its
+            // #867: the calls of a Go or Python file with a method value: a call of a method comes before its
             // value (upstream `test_a_direct_call_takes_priority_over_a_method_value`).
-            let has_values =
-                has_ext(&r.file, ".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
+            let has_values = matches!(lang_ext(&r.file), ".go" | ".py")
+                && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
             let mut called: HashSet<(Text, Text)> = HashSet::new();
             // The pairs of the calls of a Kotlin file.
             let mut kt_called: HashSet<Key2> = HashSet::new();
@@ -8531,6 +8531,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
+                    // #929: nor does a bare name as an argument name a method
+                    || (ind
+                        && c.recv.is_empty()
+                        && has_ext(&r.file, ".py")
+                        && !text(owner, &tgt).is_empty())
                 {
                     continue;
                 }
@@ -8572,6 +8577,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                 }
                 let score = if macro_arg
+                    || ind && has_ext(&r.file, ".py")
                     || conf == Confidence::INFERRED && equal_fold(lang_ext(&r.file), ".cs")
                 {
                     0.85
@@ -8633,6 +8639,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                         "property_read"
                     } else if ind && has_ext(&r.file, ".go") {
                         go_context
+                    } else if ind && c.recv.is_empty() {
+                        "argument"
                     } else if ind {
                         "collection"
                     } else if macro_arg {

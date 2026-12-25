@@ -41,6 +41,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_renamed: py_renamed(root, src),
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
+            py_defs: HashSet::new(),
             py_bodies: Vec::new(),
             py_tops: Vec::new(),
             py_classes: Vec::new(),
@@ -71,6 +72,13 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             if !d.nested && d.id == p.b.id(&[&d.name]) {
                 p.py_own.insert(d.name.to_string());
             }
+        }
+        for (n, _) in p
+            .py_tops
+            .iter()
+            .filter(|(n, _)| n.kind() == "function_definition")
+        {
+            p.py_defs.insert(field_text(*n, "name", src));
         }
         for a in &p.b.res.import_aliases {
             if !a.in_func {
@@ -163,6 +171,8 @@ struct Py<'t> {
     py_renamed: HashMap<String, String>,
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
+    /// #929: the names of the module-level functions of the file.
+    py_defs: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
     /// D-248: each module-level def and class with its id.
     py_tops: Vec<(Node<'t>, String)>,
@@ -853,6 +863,8 @@ impl<'t> Py<'t> {
             at: u32,
             /// D-137: an attribute read, not a call.
             prop: bool,
+            /// #929: a name passed as an argument.
+            arg: bool,
         }
         let mut sites: Vec<Site> = Vec::new();
         let mut scopes = vec![PyScope {
@@ -994,6 +1006,7 @@ impl<'t> Py<'t> {
                         local: inn.local,
                         at: c.start_byte(),
                         prop: true,
+                        arg: false,
                     });
                 }
                 return true;
@@ -1010,6 +1023,29 @@ impl<'t> Py<'t> {
                     return true;
                 }
             }
+            // #929 (upstream `_emit_indirect_ref`): `map(work, xs)`, `sort(key=work)`.
+            if let Some(args) = c.child_by_field_name("arguments") {
+                for a in (0..args.named_child_count()).filter_map(|i| args.named_child(i)) {
+                    let a = if a.kind() == "keyword_argument" {
+                        a.child_by_field_name("value")
+                    } else {
+                        Some(a)
+                    };
+                    if let Some(a) = a.filter(|a| a.kind() == "identifier") {
+                        sites.push(Site {
+                            caller: caller.clone(),
+                            callee: node_text(a, src).into_owned(),
+                            recv: String::new(),
+                            loc: line(a),
+                            member: false,
+                            local: false,
+                            at: a.start_byte(),
+                            prop: false,
+                            arg: true,
+                        });
+                    }
+                }
+            }
             let Some(f) = c.child_by_field_name("function") else {
                 return true;
             };
@@ -1023,6 +1059,7 @@ impl<'t> Py<'t> {
                     local: false,
                     at: c.start_byte(),
                     prop: false,
+                    arg: false,
                 }),
                 "attribute" => {
                     if let Some(a) = f.child_by_field_name("attribute") {
@@ -1036,6 +1073,7 @@ impl<'t> Py<'t> {
                             local: inn.local,
                             at: c.start_byte(),
                             prop: false,
+                            arg: false,
                         });
                     }
                 }
@@ -1069,10 +1107,46 @@ impl<'t> Py<'t> {
         let mut reads: HashSet<(String, String, String)> = HashSet::new();
         let shadows = py_shadows(func, src, false);
         let recv_shadows = py_shadows(func, src, true);
-        'sites: for c in &sites {
+        // A call of a function comes before its use as an argument.
+        let calls = sites.iter().filter(|c| !c.arg);
+        'sites: for c in calls.chain(sites.iter().filter(|c| c.arg)) {
             let n = self.b.res.calls.len();
             let mut modname;
-            if !c.member {
+            if c.arg {
+                if py_shadowed(&shadows, &c.callee, c.at as usize) {
+                    continue;
+                }
+                let mut up = py_chain(&parent, &c.caller);
+                if let Some(id) = up.find_map(|s| nested.get(&(s.to_string(), c.callee.clone()))) {
+                    let pair = (c.caller.clone(), id.clone());
+                    if c.caller != *id && self.js_linked.insert(pair) {
+                        self.b.res.edges.push(Edge {
+                            source: (&c.caller).into(),
+                            target: id.into(),
+                            relation: Relation::INDIRECT_CALL,
+                            context: "argument",
+                            confidence: Confidence::INFERRED,
+                            confidence_score: 0.85,
+                            source_file: self.b.src,
+                            source_location: c.loc,
+                            ..Edge::default()
+                        });
+                    }
+                    continue;
+                }
+                let hidden = py_shadowed(&recv_shadows, &c.callee, c.at as usize);
+                let (val, in_fn) = imported(&c.caller, &c.callee, hidden);
+                // Only a def of the file or a from-import proves what the name is.
+                if hidden || !(val.contains(':') || !in_fn && self.py_defs.contains(&c.callee)) {
+                    continue;
+                }
+                self.b.call_recv(&c.caller, &c.callee, INDIRECT_RECV, c.loc);
+                modname = if val.contains(':') {
+                    val
+                } else {
+                    String::new()
+                };
+            } else if !c.member {
                 // D-364: before the defs, as a nearer parameter hides an enclosing def.
                 if py_shadowed(&shadows, &c.callee, c.at as usize) {
                     continue;
