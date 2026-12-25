@@ -46,7 +46,7 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{
     PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem,
 };
-use super::ruby::{RbConsts, ruby_new_calls};
+use super::ruby::{RbConsts, ruby_const_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_FREE, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV,
     RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV,
@@ -2742,8 +2742,8 @@ fn resolve_all(
         py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
         edges.push(py_uses);
     }
-    // D-266: `Repo.new` calls the class; upstream adds it only to a pair that has no edge.
-    let mut rb_new = ruby_new_calls(results);
+    // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
+    let mut rb_new = ruby_const_calls(results);
     if !rb_new.is_empty() {
         let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
             .map(|e| (e.source.as_str(), e.target.as_str()))

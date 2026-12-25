@@ -46,6 +46,7 @@ pub struct Def {
     pub inner: bool,
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
     /// reached without an instance. Or a `static` member of a JS or TS class (#862).
+    /// Or a Ruby method called on its class or module (#928).
     pub is_static: bool,
     /// #862: an instance member of a JS or TS class. One node can be a static member too.
     pub is_instance: bool,
