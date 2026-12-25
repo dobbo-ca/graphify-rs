@@ -18,8 +18,8 @@ use gostd::strings::{equal_fold, to_lower, trim_space};
 use gostd::unicode::{is_letter, is_number};
 
 use super::extract::Result;
-use super::resolve::{contains, keep};
-use crate::model::{Confidence, Relation};
+use super::resolve::{NamesIn, contains, ids2, keep, text, unique};
+use crate::model::{Confidence, Relation, Text};
 
 /// Go `csTwin`: one of the generic twins upstream keeps apart, its own methods and base names,
 /// kept for the one a type name stands for.
@@ -73,10 +73,10 @@ pub(crate) struct CsIndex<'a> {
     /// file, a name its type refs make a stub of
     stubs: HashSet<[String; 2]>,
     /// method -> its type
-    owner: &'a HashMap<String, String>,
-    local: &'a HashMap<[String; 2], Vec<String>>,
-    id_file: &'a HashMap<String, String>,
-    methods: &'a HashMap<String, Vec<String>>,
+    owner: &'a HashMap<Text, Text>,
+    local: &'a NamesIn,
+    id_file: &'a HashMap<Text, Text>,
+    methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     /// upstream's C# resolvers need a .cs file
@@ -109,27 +109,6 @@ fn list<'m>(m: &'m HashMap<String, Vec<String>>, k: &str) -> &'m [String] {
     m.get(k).map_or(&[], Vec::as_slice)
 }
 
-/// `m[k]` of a Go `map[string]string`: "" when absent.
-fn text<'m>(m: &'m HashMap<String, String>, k: &str) -> &'m str {
-    m.get(k).map_or("", String::as_str)
-}
-
-/// Go `unique` (`resolve.go:1653`): the only id matching `pred`, or "" if zero or more than one
-/// do. resolve.rs has no port of it yet (graphify-rs-ihc.18); this private copy can go once it
-/// does.
-fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
-    let mut found = "";
-    for id in ids {
-        if pred(id) {
-            if !found.is_empty() {
-                return String::new();
-            }
-            found = id;
-        }
-    }
-    found.to_string()
-}
-
 /// Go `newCSIndex` (`csharp_resolve.go:55`). Go passes the shared maps by reference; so does
 /// this.
 ///
@@ -137,10 +116,10 @@ fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_cs_index<'a>(
     results: &'a [Cow<'a, Result>],
-    owner: &'a HashMap<String, String>,
-    local: &'a HashMap<[String; 2], Vec<String>>,
-    id_file: &'a HashMap<String, String>,
-    methods: &'a HashMap<String, Vec<String>>,
+    owner: &'a HashMap<Text, Text>,
+    local: &'a NamesIn,
+    id_file: &'a HashMap<Text, Text>,
+    methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
 ) -> CsIndex<'a> {
@@ -980,18 +959,14 @@ impl CsIndex<'_> {
     /// D-127: of the overloads among `ids`, the ones a call with `argc` arguments fits; `None`
     /// when there is nothing to pick from (fewer than two, none with a signature). Several that
     /// fit in one type are no pick: empty.
-    pub(crate) fn by_arity(&self, ids: &[String], argc: usize) -> Option<Vec<String>> {
-        if ids.len() < 2 || !ids.iter().any(|id| self.sig.contains_key(id)) {
+    pub(crate) fn by_arity<T: AsRef<str> + Clone>(&self, ids: &[T], argc: usize) -> Option<Vec<T>> {
+        if ids.len() < 2 || !ids.iter().any(|id| self.sig.contains_key(id.as_ref())) {
             return None;
         }
-        let kept: Vec<String> = ids
-            .iter()
-            .filter(|id| self.fits(id, argc))
-            .cloned()
-            .collect();
+        let kept = keep(ids, |id| self.fits(id, argc));
         let one_type = kept
             .windows(2)
-            .all(|w| text(self.owner, &w[0]) == text(self.owner, &w[1]));
+            .all(|w| text(self.owner, w[0].as_ref()) == text(self.owner, w[1].as_ref()));
         Some(if one_type && kept.len() > 1 {
             Vec::new()
         } else {
@@ -1103,20 +1078,17 @@ impl CsIndex<'_> {
         if prefix.is_empty() && contains(list(&self.nested_in, name), file) {
             return (String::new(), Confidence::EXTRACTED);
         }
-        let own: &[String] = self
-            .local
-            .get(&[file.to_string(), name.to_string()])
-            .map_or(&[], Vec::as_slice);
+        let own = ids2(self.local, file, name);
         let types = keep(own, |id| self.ns.contains_key(id));
         let lexical = self.own_method(enc, name, file);
-        let shadow = !types.is_empty() && self.shadow.contains(&types[0]);
+        let shadow = !types.is_empty() && self.shadow.contains(types[0].as_str());
         // Methods or a stub defer upstream.
         if !types.is_empty()
             && text(self.owner, &own[own.len() - 1]).is_empty()
             && !lexical
             && !shadow
         {
-            return (types[0].clone(), Confidence::EXTRACTED);
+            return (types[0].to_string(), Confidence::EXTRACTED);
         }
         let cands = list(&self.by_name, name);
         let in_ns = |id: &str| text(&self.ns, id) == prefix;
@@ -1208,7 +1180,7 @@ impl CsIndex<'_> {
                 continue;
             }
             seen.insert(h.clone());
-            if !list(self.methods, &format!("{h}\0{name}")).is_empty() {
+            if !ids2(self.methods, &h, name).is_empty() {
                 return true;
             }
             q.extend(list(self.supers, &h).iter().cloned());
