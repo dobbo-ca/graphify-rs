@@ -3458,8 +3458,13 @@ struct RsCrates {
     /// A method name to the blanket [`RsCrates::trait_impls`] that give it, written or by a
     /// default, with its `self`. No more than [`RS_BLANKETS`] and one.
     blankets: HashMap<String, Vec<(usize, char)>>,
-    /// A caller's file and a method name to what [`RsCrates::blanket_first`] reads there once.
-    blanket_scopes: Mutex<HashMap<(String, String), Arc<RsScope>>>,
+    /// A method name to the names of the traits of its [`RsCrates::blankets`].
+    blanket_names: HashMap<String, HashSet<String>>,
+    /// A caller's file and a blanket `impl` to whether its items can name the trait: many method
+    /// names and calls ask the same.
+    blanket_scopes: Mutex<HashMap<(String, usize), bool>>,
+    /// A file to [`RsCrates::glob_files`] of it.
+    globbed: Mutex<HashMap<String, Arc<Vec<String>>>>,
     /// A trait name to the [`RsCrates::trait_impls`] of it on a wrapper or on every type.
     of_trait: HashMap<String, Vec<usize>>,
     /// A type and a trait that an `impl` of that type gives it.
@@ -3558,11 +3563,8 @@ struct RsTraitImpl {
     names: Vec<String>,
 }
 
-/// The names of the traits of the [`RsCrates::blankets`] of a method, and whether the items of a
-/// file can name the trait of each.
-type RsScope = (HashSet<String>, Vec<bool>);
-
-/// How many blanket `impl`s of one method name, or of one trait of a bound, are read.
+/// How many blanket `impl`s of one method name, of one trait of a bound, or bounds of one
+/// blanket `impl` are read.
 const RS_BLANKETS: usize = 64;
 
 /// Traits that a corpus type may have with no `impl` to read: auto ones and the derivable ones.
@@ -3768,17 +3770,22 @@ impl RsCrates {
                 _ if matches!(i.ty.as_str(), "Arc" | "Rc" | "Box") => RS_POINTER,
                 _ => 0,
             };
-            // `use B as Bb;`: a bound `Bb` is the corpus trait `B`.
+            // Each bound once: a call reads them all.
+            i.bounds.sort();
+            i.bounds.dedup();
+            // A bound is the trait that its name means in the file of the `impl`: `use B as Bb;`
+            // there, or a re-export it takes.
             for b in &mut i.bounds {
-                if !self.type_files.contains_key(b)
-                    && let Some(of) = stands_for
-                        .get(b.as_str())
-                        .into_iter()
-                        .flatten()
-                        .take(16)
-                        .find(|of| self.type_files.contains_key(**of))
+                let at = b.find('>').map_or(0, |at| at + 1);
+                let (name, mut found) = (&b[at..], HashSet::new());
+                if self.may_reach(file, name, corpus)
+                    && self
+                        .in_file(file, name, None, &mut HashSet::new(), &mut found, corpus)
+                        .is_some()
+                    && found.len() == 1
+                    && let Some((_, of)) = found.into_iter().next()
                 {
-                    *b = (*of).to_string();
+                    b.replace_range(at.., &of);
                 }
             }
             // A `type` or `use .. as` chain of 16 names at most.
@@ -3855,6 +3862,11 @@ impl RsCrates {
                 }
             }
         }
+        for (m, list) in &self.blankets {
+            let names = list.iter().flat_map(|(at, _)| &impls[*at].1.names);
+            self.blanket_names
+                .insert(m.clone(), names.cloned().collect());
+        }
         self.trait_impls = impls;
     }
 
@@ -3923,65 +3935,49 @@ impl RsCrates {
         if list.len() > RS_BLANKETS {
             return true;
         }
-        let scope = self.blanket_scope(caller, m, list, corpus);
-        let (names, seen) = &*scope;
+        let names = self.blanket_names.get(m);
         // One pass over the `use`s around the call for all the `impl`s.
         let near: Vec<(&str, &str)> = near
             .iter()
-            .filter(|(_, n)| *n == "*" || names.contains(*n))
+            .filter(|(_, n)| *n == "*" || names.is_some_and(|names| names.contains(*n)))
             .take(RS_BLANKETS + 1)
             .copied()
             .collect();
         let mut memo = HashMap::new();
-        list.iter().zip(seen).any(|((at, on), seen)| {
+        list.iter().any(|(at, on)| {
             let (file, i) = &self.trait_impls[*at];
             order
                 .find(*on)
                 .is_some_and(|rank| rank < last || reference && i.bounds.is_empty())
                 && self.meets(true, false, 0, ty, &i.bounds, &mut memo)
-                && (*seen
+                && (self.blanket_scope(caller, *at, corpus)
                     || near.len() > RS_BLANKETS
                     || near.iter().any(|(_, n)| i.names.iter().any(|t| t == n))
-                    || self.near_scope(caller, file, &i.of, &near, corpus))
+                    || !near.is_empty() && self.near_scope(caller, file, &i.of, &near, corpus))
         })
     }
 
-    /// For each `impl` of `list`, the [`RsCrates::blankets`] of `m`, whether the items of `caller`
-    /// can name its trait. A glob out of the crate or a macro does not count, unlike
-    /// [`RsCrates::may_name`].
-    fn blanket_scope(
-        &self,
-        caller: &str,
-        m: &str,
-        list: &[(usize, char)],
-        corpus: &Corpus,
-    ) -> Arc<RsScope> {
-        let key = (caller.to_string(), m.to_string());
+    /// Whether the items of `caller` can name the trait of the blanket `impl` `at`. A glob out of
+    /// the crate or a macro does not count, unlike [`RsCrates::may_name`].
+    fn blanket_scope(&self, caller: &str, at: usize, corpus: &Corpus) -> bool {
+        let key = (caller.to_string(), at);
         let lock = || {
             self.blanket_scopes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
         if let Some(known) = lock().get(&key) {
-            return Arc::clone(known);
+            return *known;
         }
-        let mut names = HashSet::new();
-        let seen = list
-            .iter()
-            .map(|(at, _)| {
-                let (from, i) = &self.trait_impls[*at];
-                names.extend(i.names.iter().cloned());
-                caller == from
-                    || i.names.iter().any(|t| {
-                        let key = (caller.to_string(), t.clone());
-                        self.types.contains(&key) || self.named.contains_key(&key)
-                    })
-                    || self.in_scope(caller, from, &i.of, &i.names, corpus)
+        let (from, i) = &self.trait_impls[at];
+        let seen = caller == from
+            || i.names.iter().any(|t| {
+                let key = (caller.to_string(), t.clone());
+                self.types.contains(&key) || self.named.contains_key(&key)
             })
-            .collect();
-        let scope = Arc::new((names, seen));
-        lock().insert(key, Arc::clone(&scope));
-        scope
+            || self.in_scope(caller, from, &i.of, &i.names, corpus);
+        lock().insert(key, seen);
+        seen
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
@@ -4001,7 +3997,9 @@ impl RsCrates {
 
     /// Whether every trait of `bounds` holds for `ty` (`wrapper`: for a wrapper of `kinds` around
     /// it). A trait out of the corpus may hold for any type, unless `strict`: then only one of
-    /// [`RS_MAY_HOLD`] or one that an `impl` of `ty` gives it.
+    /// [`RS_MAY_HOLD`] or one that an `impl` of `ty` gives it, and more than [`RS_BLANKETS`]
+    /// bounds are taken to hold, unread. `L>Tr` is a `where` predicate on another type than the
+    /// parameter, `&>Tr` on a reference to it: a `strict` check only.
     fn meets<'a>(
         &'a self,
         strict: bool,
@@ -4011,7 +4009,13 @@ impl RsCrates {
         bounds: &'a [String],
         memo: &mut HashMap<(bool, &'a str), bool>,
     ) -> bool {
+        if strict && bounds.len() > RS_BLANKETS {
+            return true;
+        }
         bounds.iter().all(|b| {
+            if let Some((left, tr)) = b.split_once('>') {
+                return !strict || self.may_give(ty, left, tr);
+            }
             let std = b.strip_prefix(':');
             let name = std.unwrap_or(b);
             if std.is_some() || !self.type_files.contains_key(name) {
@@ -4056,6 +4060,30 @@ impl RsCrates {
             memo.insert((wrapper, b), held);
             held
         })
+    }
+
+    /// Whether the `where` predicate `left: tr` of a blanket `impl` may hold where its parameter
+    /// is `ty`. `false` only for certain: no `impl` of the corpus gives it.
+    fn may_give(&self, ty: &str, left: &str, tr: &str) -> bool {
+        let std = tr.strip_prefix(':');
+        let name = std.unwrap_or(tr);
+        let at = if left == "&" { ty } else { left };
+        if self.concrete.contains(&(at.to_string(), name.to_string())) {
+            return true;
+        }
+        if std.is_none() && self.type_files.contains_key(name) {
+            // A blanket `impl` of it may give it.
+            let of = self.of_trait.get(name).map_or(&[][..], Vec::as_slice);
+            return of.len() > RS_BLANKETS
+                || of.iter().any(|at| self.trait_impls[*at].1.blanket != 0);
+        }
+        match left {
+            "&" => RS_MAY_HOLD.contains(&name),
+            // `std` has no `From` of a `String` for a type of the corpus.
+            "String" => name != "From",
+            // Another `std` type may have it from `std` (`Box<T>: From<T>`).
+            _ => true,
+        }
     }
 
     /// Whether `ty` in `file` is for certain a type that the corpus declares, not a `std` one of
@@ -4382,7 +4410,9 @@ impl RsCrates {
             return std::iter::once(tr)
                 .chain(also.iter().map(String::as_str))
                 .chain(aliases.iter().map(String::as_str))
-                .any(|n| !declared(caller, n).is_disjoint(&theirs));
+                .any(|n| {
+                    self.may_reach(caller, n, corpus) && !declared(caller, n).is_disjoint(&theirs)
+                });
         }
         // A `use` of this crate that leads to no declaration (`crate::util::v1::Ext`, of an
         // inline `mod`) is not a trait of another crate.
@@ -4397,6 +4427,47 @@ impl RsCrates {
                     .globs
                     .get(caller)
                     .is_some_and(|g| g.iter().any(|g| !g.path.is_empty())))
+    }
+
+    /// Whether a declaration or a `use` of `name` is in `file` or in a file that its globs lead
+    /// to: without one [`RsCrates::in_file`] finds nothing, and costs much more to say so.
+    fn may_reach(&self, file: &str, name: &str, corpus: &Corpus) -> bool {
+        let files = self.glob_files(file, corpus);
+        let mut key = (String::new(), name.to_string());
+        files.len() > 64
+            || files.iter().any(|f| {
+                key.0.clone_from(f);
+                self.top.contains_key(&key) || self.uses.contains_key(&key)
+            })
+    }
+
+    /// `file` and the files that its globs lead to, however far, 65 at most.
+    fn glob_files(&self, file: &str, corpus: &Corpus) -> Arc<Vec<String>> {
+        let lock = || self.globbed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = lock().get(file) {
+            return Arc::clone(known);
+        }
+        let mut files = vec![file.to_string()];
+        let mut next = 0;
+        while next < files.len() && files.len() <= 64 {
+            let from = files[next].clone();
+            for g in self.globs.get(&from).into_iter().flatten() {
+                let at = match g.path.is_empty() {
+                    true if self.in_corpus(&from, &g.root) => &g.root,
+                    true => continue,
+                    false => &g.path,
+                };
+                for f in self.module_of(&from, at, corpus).unwrap_or_default() {
+                    if files.len() <= 64 && !files.contains(&f) {
+                        files.push(f);
+                    }
+                }
+            }
+            next += 1;
+        }
+        let files = Arc::new(files);
+        lock().insert(file.to_string(), Arc::clone(&files));
+        files
     }
 
     /// [`RsCrates::in_scope`] by a `use` of a block or an inline `mod` around the call, each as

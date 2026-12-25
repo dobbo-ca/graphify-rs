@@ -6313,7 +6313,10 @@ fn test_rust_blanket_impl_needs_its_bounds_and_its_trait() {
         "src/lib.rs",
         "pub mod db;\npub mod ext;\npub mod prelude;\npub mod app;\n",
     );
-    let prelude = ("src/prelude.rs", "pub use crate::ext::G as X;\n");
+    let prelude = (
+        "src/prelude.rs",
+        "pub use crate::ext::G as X;\npub use crate::ext::B as Y;\n",
+    );
     let base = "use crate::db::Pg;\n";
     let used = "use crate::db::Pg;\nuse crate::ext::G;\n";
     let g = "pub trait G: Sized { fn flush(self) {} }\n";
@@ -6344,6 +6347,19 @@ fn test_rust_blanket_impl_needs_its_bounds_and_its_trait() {
             used,
             false,
         ),
+        (
+            "<T: Y>",
+            "use crate::prelude::*;\nimpl B for crate::db::Pg {}",
+            used,
+            false,
+        ),
+        (
+            "<T: Y>",
+            "use crate::prelude::Y;\nimpl B for crate::db::Pg {}",
+            used,
+            false,
+        ),
+        ("<T: Y>", "use crate::prelude::Y;", used, true),
         ("<T>", "", base, true),
         (
             "<T>",
@@ -6873,4 +6889,141 @@ fn test_rust_use_path_past_the_cap_keeps_its_meaning() {
         facts(&format!("foo::{long}::m")),
         facts(&format!("foo::b{long}::m"))
     );
+}
+
+// D-412 (#836): a `where` predicate on `Self`, on a reference to the parameter or on another type
+// is a bound too; one that no `impl` can answer leaves the inherent method.
+#[test]
+fn test_rust_blanket_impl_reads_where_predicates_on_other_than_the_parameter() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn own(mut p: Pg) { p.flush(); }\n\
+        fn m(p: &mut Pg) { p.flush(); }\n";
+    let g = "pub trait G: Sized { fn flush(self) {} }\npub trait B {}\n";
+    let pg = "impl B for crate::db::Pg {}";
+    for (clause, extra, binds) in [
+        ("Self: Iterator", "", true),
+        ("Self: B", "", true),
+        ("Self: B", pg, false),
+        ("for<'a> T: B", "", true),
+        ("for<'a> &'a T: IntoIterator", "", true),
+        (
+            "for<'a> &'a T: IntoIterator",
+            "impl IntoIterator for &crate::db::Pg {}",
+            false,
+        ),
+        ("&T: Clone", "", false),
+        ("Vec<T>: B", "", true),
+        ("Vec<T>: B", "impl<T> B for Vec<T> {}", false),
+        ("Vec<T>: B", "impl<T> B for T {}", false),
+        ("String: From<T>", "", true),
+        (
+            "String: From<T>",
+            "impl From<crate::db::Pg> for String {}",
+            false,
+        ),
+        ("Box<T>: From<T>", "", false),
+        ("Self: Sized", "", false),
+    ] {
+        let ext = format!("{g}{extra}\nimpl<T> G for T where {clause} {{}}\n");
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        for caller in ["own()", "m()"] {
+            assert_eq!(
+                call_files(&files, caller),
+                want,
+                "{clause} {extra} {caller}"
+            );
+        }
+    }
+}
+
+// D-412 (#836): each bound of a blanket `impl` is read once, and more than 64 are not read.
+#[test]
+fn test_rust_blanket_impl_with_many_bounds_is_cut() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn go(p: Pg) { p.flush(); }\n";
+    let many: Vec<String> = (0..65).map(|i| format!("A{i}")).collect();
+    for (bounds, binds) in [
+        ("Send + ".repeat(100) + "Zed", true),
+        (many.join(" + "), false),
+    ] {
+        let ext = format!(
+            "pub trait G: Sized {{ fn flush(self) {{}} }}\nimpl<T: {bounds}> G for T {{}}\n"
+        );
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{bounds}");
+    }
+}
+
+// D-412 (#836): a `use .. as` renames a bound only in its own file.
+#[test]
+fn test_rust_blanket_bound_is_not_renamed_by_another_file() {
+    let files = [
+        (
+            "src/lib.rs",
+            "pub mod db;\npub mod ext;\npub mod err;\npub mod oth;\npub mod app;\n",
+        ),
+        (
+            "src/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\nimpl std::error::Error for Pg {}\n",
+        ),
+        (
+            "src/ext.rs",
+            "use std::error::Error;\npub trait G { fn flush(&self) {} }\nimpl<T: Error> G for T {}\n",
+        ),
+        ("src/err.rs", "pub struct AppError;\n"),
+        ("src/oth.rs", "use crate::err::AppError as Error;\n"),
+        (
+            "src/app.rs",
+            "use std::sync::Arc;\nuse crate::db::Pg;\nuse crate::ext::G;\n\
+             fn arc(p: Arc<Pg>) { p.flush(); }\nfn arcr(p: &Arc<Pg>) { p.flush(); }\n\
+             fn bx(p: Box<Pg>) { p.flush(); }\n",
+        ),
+    ];
+    for caller in ["arc()", "arcr()", "bx()"] {
+        assert!(call_files(&files, caller).is_empty(), "{caller}");
+    }
+}
+
+// D-412 (#836): a reference to a reference is probed by the inner one.
+#[test]
+fn test_rust_blanket_impl_probe_order_of_a_double_reference() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn mm(p: &&mut Pg) { p.flush(); }\n\
+        fn mr(p: &mut &Pg) { p.flush(); }\n";
+    let concrete = "pub trait G: Sized { fn flush(self) {} }\nimpl G for crate::db::Pg {}";
+    let bounded = "pub trait G: Sized { fn flush(self) {} }\npub trait B {}\nimpl B for crate::db::Pg {}\n\
+        impl<T: B> G for T {}";
+    for (ext, inherent, binds) in [
+        (concrete, "&self", [false, true]),
+        (concrete, "self", [true, true]),
+        (bounded, "&self", [false, true]),
+        // `mr` cannot borrow `Pg` mutably through `&`: no edge.
+        (bounded, "&mut self", [true, false]),
+    ] {
+        let db = format!("pub struct Pg;\nimpl Pg {{ pub fn flush({inherent}) {{}} }}\n");
+        let files = [
+            lib,
+            ("src/db.rs", &db),
+            ("src/ext.rs", ext),
+            ("src/app.rs", app),
+        ];
+        for (caller, binds) in [("mm()", binds[0]), ("mr()", binds[1])] {
+            let want = if binds { vec!["src/db.rs"] } else { vec![] };
+            assert_eq!(
+                call_files(&files, caller),
+                want,
+                "{ext} {inherent} {caller}"
+            );
+        }
+    }
 }

@@ -1624,29 +1624,91 @@ fn rs_probe_kind(m: Node<'_>, src: &[u8]) -> char {
     }
 }
 
+/// The bounds of the `where` predicates of the blanket `impl<T> Tr for T` `n` (`param`: `T`) that
+/// are not on `T` as written, each after what it is on: nothing for `Self`, which is `T`; `&>`
+/// for a reference to it; `L>` for another type `L`. A predicate on another parameter, a path, a
+/// slice or a tuple is not read.
+fn rs_other_predicates<'t>(
+    n: Node<'t>,
+    param: &str,
+    tparams: &HashSet<String>,
+    src: &[u8],
+) -> Vec<(String, Node<'t>)> {
+    let mut out = Vec::new();
+    let clause = (0..n.named_child_count())
+        .filter_map(|i| n.named_child(i))
+        .filter(|c| c.kind() == "where_clause");
+    for w in clause {
+        for p in (0..w.named_child_count()).filter_map(|i| w.named_child(i)) {
+            let (Some(mut left), Some(bs)) = (
+                p.child_by_field_name("left"),
+                p.child_by_field_name("bounds"),
+            ) else {
+                continue;
+            };
+            if left.kind() == "higher_ranked_trait_bound"
+                && let Some(t) = left.child_by_field_name("type")
+            {
+                left = t;
+            }
+            let mut reference = false;
+            while left.kind() == "reference_type"
+                && let Some(t) = left.child_by_field_name("type")
+            {
+                (left, reference) = (t, true);
+            }
+            let text = node_text(left, src);
+            let on = match (&*text == "Self" || &*text == param, reference) {
+                (true, true) => "&>".to_string(),
+                // `T` as written is read with the parameters; `Self` and `for<'a> T` are not.
+                (true, false)
+                    if p.child_by_field_name("left")
+                        .is_some_and(|l| node_text(l, src) != param) =>
+                {
+                    String::new()
+                }
+                (false, false)
+                    if matches!(left.kind(), "type_identifier" | "generic_type")
+                        && !tparams.contains(&*text) =>
+                {
+                    format!("{}>", rust_type_name(Some(left), src))
+                }
+                _ => continue,
+            };
+            let bs = (0..bs.named_child_count()).filter_map(|i| bs.named_child(i));
+            out.extend(bs.map(|b| (on.clone(), b)));
+        }
+    }
+    out
+}
+
 /// The receiver key `key` of a value of the written type `written`, marked `\x08` for `&mut T` and
-/// `\x10` for `&T`: `rustc` probes a reference before the type it points to. A key that already
-/// has a mark of its own stays.
+/// `\x10` for `&T`: `rustc` probes a reference before the type it points to. Of a reference to a
+/// reference the inner one decides which method of `T` comes first. A key that already has a mark
+/// of its own stays.
 fn rs_ref_key(written: &str, key: &str) -> String {
-    let Some(t) = written
+    let Some(mut t) = written
         .strip_prefix('&')
         .filter(|_| !key.is_empty() && !key.starts_with(['\x02', '\x03', '\x04', '\x07']))
     else {
         return key.to_string();
     };
-    let mut t = gostd::strings::trim_space(t);
-    if t.starts_with('\'') {
-        t = t
-            .split_once(gostd::unicode::is_space)
-            .map_or("", |(_, r)| gostd::strings::trim_space(r));
-    }
-    match t
-        .strip_prefix("mut")
-        .filter(|r| r.starts_with(gostd::unicode::is_space))
-    {
-        Some(r) if gostd::strings::trim_space(r).starts_with('&') => key.to_string(),
-        Some(_) => format!("\x08{key}"),
-        None => format!("\x10{key}"),
+    loop {
+        t = gostd::strings::trim_space(t);
+        if t.starts_with('\'') {
+            t = t
+                .split_once(gostd::unicode::is_space)
+                .map_or("", |(_, r)| gostd::strings::trim_space(r));
+        }
+        let by_mut = t
+            .strip_prefix("mut")
+            .filter(|r| r.starts_with(gostd::unicode::is_space) || r.starts_with('&'))
+            .map(gostd::strings::trim_space);
+        let Some(inner) = by_mut.unwrap_or(t).strip_prefix('&') else {
+            let mark = if by_mut.is_some() { '\x08' } else { '\x10' };
+            return format!("{mark}{key}");
+        };
+        t = inner;
     }
 }
 
@@ -3201,25 +3263,31 @@ impl Ex<'_> {
             while let Some(x) = rs_behind(arg, self.src) {
                 arg = x;
             }
-            let bounds: Vec<String> = rs_bounds(&[Some(n)], self.src)
+            // `:`: written from `std`, so no namesake of the corpus. `Sized` holds for every
+            // type that a receiver has, so it is no bound.
+            let bound = |b: Node<'_>| {
+                let trait_ = !matches!(
+                    b.kind(),
+                    "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
+                );
+                let name = rust_type_name(Some(b), self.src);
+                (trait_ && name != "Sized").then(|| match rs_std_path(&node_text(b, self.src)) {
+                    true => format!(":{name}"),
+                    false => name,
+                })
+            };
+            let mut bounds: Vec<String> = rs_bounds(&[Some(n)], self.src)
                 .get(&*node_text(arg, self.src))
                 .into_iter()
                 .flatten()
-                .filter(|b| {
-                    !matches!(
-                        b.kind(),
-                        "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
-                    )
-                })
-                .map(|b| {
-                    let name = rust_type_name(Some(*b), self.src);
-                    // `:`: written from `std`, so no namesake of the corpus.
-                    match rs_std_path(&node_text(*b, self.src)) {
-                        true => format!(":{name}"),
-                        false => name,
-                    }
-                })
+                .filter_map(|b| bound(*b))
                 .collect();
+            if blanket == 1 {
+                let param = node_text(t, self.src);
+                for (on, b) in rs_other_predicates(n, &param, &self.tparams, self.src) {
+                    bounds.extend(bound(b).map(|b| format!("{on}{b}")));
+                }
+            }
             let bounds = bounds.join(",");
             self.b.res.rs_mods.push(format!(
                 ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}\t{bounds}"
