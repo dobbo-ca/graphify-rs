@@ -15,17 +15,17 @@ use crate::fsutil::write_file_atomic;
 
 type Attrs = BTreeMap<String, Value>;
 
-/// networkx `Graph`: undirected, one edge per endpoint pair. An edge keeps its direction
-/// (upstream's `_src`/`_tgt`) as the order of its two ids.
+/// networkx `Graph`: undirected, one edge per endpoint pair; for a `multigraph` input, one per
+/// direction, `relation` and `key`. An edge keeps its direction (upstream's `_src`/`_tgt`) as the
+/// order of its two ids.
 #[derive(Default)]
 struct Simple {
     graph: Attrs,
     ids: Vec<String>,
     nodes: HashMap<String, Attrs>,
     edges: Vec<(String, String, Attrs)>,
-    pairs: HashMap<(String, String), usize>,
-    /// The links a loaded `multigraph` file lists, before parallel ones collapse.
-    multi_links: Option<usize>,
+    pairs: HashMap<(String, String, String), usize>,
+    multi: bool,
 }
 
 impl Simple {
@@ -39,11 +39,7 @@ impl Simple {
     fn add_edge(&mut self, u: String, v: String, attrs: Attrs) {
         self.add_node(&u, Attrs::new());
         self.add_node(&v, Attrs::new());
-        let key = if u <= v {
-            (u.clone(), v.clone())
-        } else {
-            (v.clone(), u.clone())
-        };
+        let key = self.key(&u, &v, &attrs);
         match self.pairs.get(&key) {
             Some(&i) => {
                 let e = &mut self.edges[i];
@@ -55,6 +51,29 @@ impl Simple {
                 self.edges.push((u, v, attrs));
             }
         }
+    }
+
+    fn key(&self, u: &str, v: &str, attrs: &Attrs) -> (String, String, String) {
+        let (mut a, mut b) = (u.to_string(), v.to_string());
+        let mut kind = String::new();
+        if self.multi {
+            let k = attrs.get("key").and_then(id_text).unwrap_or_default();
+            kind = format!("{}\0{k}", text(attrs, "relation"));
+        } else if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        (a, b, kind)
+    }
+
+    /// Keeps parallel links from here on: a `multigraph` input joins this graph.
+    fn make_multi(&mut self) {
+        self.multi = true;
+        self.pairs = self
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, (u, v, a))| (self.key(u, v, a), i))
+            .collect();
     }
 }
 
@@ -132,9 +151,7 @@ fn load(path: &Path) -> Result<Simple, Error> {
     }
     // `--no-cluster` graphs of other writers say `edges`.
     let links = array(doc.get("links").or_else(|| doc.get("edges")));
-    if matches!(doc.get("multigraph"), Some(Value::Bool(true))) {
-        g.multi_links = Some(links.len());
-    }
+    g.multi = matches!(doc.get("multigraph"), Some(Value::Bool(true)));
     for l in links {
         let mut attrs = object(Some(l));
         let mut end = |mark: &str, key: &str| {
@@ -169,6 +186,7 @@ fn prefixed(mut g: Simple, tag: &str, community_offset: f64) -> Simple {
     };
     let mut h = Simple {
         graph: std::mem::take(&mut g.graph),
+        multi: g.multi,
         ..Simple::default()
     };
     for id in &g.ids {
@@ -238,9 +256,14 @@ fn save(path: &Path, g: &Simple, hyperedges: Option<Value>, markers: bool) -> Re
         }
         Value::Object(a)
     });
+    let mut pairs = HashSet::new();
+    let parallel = g
+        .edges
+        .iter()
+        .any(|(u, v, _)| !pairs.insert(if u <= v { (u, v) } else { (v, u) }));
     let mut doc = Attrs::from([
         ("directed".to_string(), Value::Bool(false)),
-        ("multigraph".to_string(), Value::Bool(false)),
+        ("multigraph".to_string(), Value::Bool(parallel)),
         ("graph".to_string(), Value::Object(g.graph.clone())),
         ("nodes".to_string(), Value::Array(nodes.collect())),
         ("links".to_string(), Value::Array(links.collect())),
@@ -342,7 +365,10 @@ pub fn merge_graphs(
         .map(|p| load(p))
         .collect::<Result<Vec<_>, _>>()?;
     let total: usize = graphs.iter().map(|g| g.ids.len()).sum();
-    let mut merged = Simple::default();
+    let mut merged = Simple {
+        multi: graphs.iter().any(|g| g.multi),
+        ..Simple::default()
+    };
     let (mut hyperedges, mut seen) = (Vec::new(), HashSet::new());
     let mut offset = 0.0_f64;
     for (g, tag) in graphs.into_iter().zip(distinct_repo_tags(paths)) {
@@ -533,10 +559,12 @@ impl Global {
             });
         }
         let loaded = load(source)?;
-        let multi_links = loaded.multi_links;
         let mut src = prefixed(loaded, tag, 0.0);
         let mut g = self.graph()?;
         let removed = prune(&mut g, tag);
+        if src.multi {
+            g.make_multi();
+        }
 
         let sourceless = |a: &Attrs| text(a, "source_file").is_empty();
         let external: HashMap<&str, &String> = g
@@ -556,7 +584,7 @@ impl Global {
             })
             .collect();
         let added = src.ids.len() - remap.len();
-        let edge_count = multi_links.unwrap_or(src.edges.len());
+        let edge_count = src.edges.len();
         for id in &src.ids {
             if !remap.contains_key(id) {
                 g.add_node(id, src.nodes.remove(id).unwrap_or_default());
@@ -607,26 +635,65 @@ impl Global {
     }
 }
 
-/// Upstream `prune_repo_from_graph`: drops the nodes tagged `tag` and their edges.
+/// Upstream `prune_repo_from_graph`: drops the nodes tagged `tag` and their edges. A stub of
+/// `tag` (no `source_file`) that another node's link reaches is shared: it stays, in the form of
+/// upstream's external nodes (no prefix, no `repo`).
 fn prune(g: &mut Simple, tag: &str) -> usize {
-    let before = g.ids.len();
+    let own = |a: &Attrs| matches!(a.get("repo"), Some(Value::String(r)) if r == tag);
+    let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (u, v, _) in &g.edges {
+        next.entry(u).or_default().push(v);
+        next.entry(v).or_default().push(u);
+    }
+    let mut stack: Vec<&str> = g
+        .ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !own(&g.nodes[*id]))
+        .collect();
+    let mut live: HashSet<&str> = stack.iter().copied().collect();
+    while let Some(n) = stack.pop() {
+        for &m in next.get(n).into_iter().flatten() {
+            if text(&g.nodes[m], "source_file").is_empty() && live.insert(m) {
+                stack.push(m);
+            }
+        }
+    }
+    let prefix = format!("{tag}::");
+    let names: HashMap<String, String> = live
+        .into_iter()
+        .map(|id| {
+            let to = match id.strip_prefix(&prefix) {
+                Some(local) if own(&g.nodes[id]) => local,
+                _ => id,
+            };
+            (id.to_string(), to.to_string())
+        })
+        .collect();
+
+    let removed = g.ids.len() - names.len();
     let mut kept = Simple {
         graph: std::mem::take(&mut g.graph),
+        multi: g.multi,
         ..Simple::default()
     };
     for id in std::mem::take(&mut g.ids) {
-        let attrs = g.nodes.remove(&id).unwrap_or_default();
-        if !matches!(attrs.get("repo"), Some(Value::String(r)) if r == tag) {
-            kept.add_node(&id, attrs);
+        let mut attrs = g.nodes.remove(&id).unwrap_or_default();
+        let Some(to) = names.get(&id) else { continue };
+        if own(&attrs) {
+            for k in ["repo", "local_id", "local_community"] {
+                attrs.remove(k);
+            }
         }
+        kept.add_node(to, attrs);
     }
     for (u, v, attrs) in std::mem::take(&mut g.edges) {
-        if kept.nodes.contains_key(&u) && kept.nodes.contains_key(&v) {
-            kept.add_edge(u, v, attrs);
+        if let (Some(u), Some(v)) = (names.get(&u), names.get(&v)) {
+            kept.add_edge(u.clone(), v.clone(), attrs);
         }
     }
     *g = kept;
-    before - g.ids.len()
+    removed
 }
 
 fn now() -> std::time::Duration {

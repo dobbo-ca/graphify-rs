@@ -61,7 +61,8 @@ fn global_add_list_remove() {
     let list = ok_in(dir.path(), &["global", "list"], &home).stdout;
     assert!(list.contains("  a: 2 nodes, added "), "{list}");
     let removed = ok_in(dir.path(), &["global", "remove", "a"], &home).stdout;
-    assert!(removed.contains("(2 nodes pruned)"), "{removed}");
+    // `os` stays: `b` imports it.
+    assert!(removed.contains("(1 nodes pruned)"), "{removed}");
     assert!(!read(&global).contains("a::"));
     let again = run_in(dir.path(), &["global", "remove", "a"], &home);
     assert_eq!(again.code, Some(1));
@@ -182,4 +183,97 @@ fn global_store_keeps_what_it_did_not_write() {
         graph.contains(r#""_src":"a::caller","_tgt":"a::callee""#),
         "{graph}"
     );
+}
+
+#[test]
+fn global_readd_and_remove_keep_other_repos_links_to_a_shared_stub() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let a = dir.write("a/graphify-out/graph.json", GRAPH);
+    dir.write("b/graphify-out/graph.json", GRAPH);
+    let run = |args: &[&str]| ok_in(dir.path(), args, &home).stdout;
+    let add = |repo: &str| {
+        let graph = format!("{repo}/graphify-out/graph.json");
+        run(&["global", "add", &graph])
+    };
+    add("a");
+    add("b");
+    let global = dir.join(".graphify/global-graph.json");
+    let kept = r#""source":"os","target":"b::app""#;
+
+    std::fs::write(&a, GRAPH.replace("app.py", "main.py")).unwrap();
+    add("a");
+    let graph = read(&global);
+    assert!(graph.contains(kept), "{graph}");
+    assert!(
+        graph.contains(r#""source":"os","target":"a::app""#),
+        "{graph}"
+    );
+
+    run(&["global", "remove", "a"]);
+    let graph = read(&global);
+    assert!(graph.contains(kept), "{graph}");
+    assert!(!graph.contains("a::"), "{graph}");
+    // The last repo takes its links with it.
+    run(&["global", "remove", "b"]);
+    assert!(!read(&global).contains("::"));
+}
+
+#[test]
+fn global_add_waits_for_the_store_lock() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = TempDir::new();
+    dir.write("a/graphify-out/graph.json", GRAPH);
+    let store = dir.join(".graphify");
+    std::fs::create_dir_all(&store).unwrap();
+    let lock = std::fs::File::open(&store).unwrap();
+    lock.lock().unwrap();
+    let mut child = common::graphify(&["global", "add", "a/graphify-out/graph.json"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("waiting for another graphify"), "{line}");
+    assert!(!store.join("global-graph.json").exists());
+    drop(lock);
+    assert!(child.wait().unwrap().success());
+    assert!(store.join("global-graph.json").exists());
+}
+
+#[test]
+fn parallel_links_of_a_multigraph_survive_merge_and_global_add() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let graph = r#"{"multigraph":true,"nodes":[{"id":"f","source_file":"a.py"},
+{"id":"g","source_file":"a.py"}],"links":[
+{"source":"f","target":"g","relation":"calls"},
+{"source":"g","target":"f","relation":"calls"},
+{"source":"f","target":"g","relation":"references"}]}"#;
+    let a = dir.write("a/graphify-out/graph.json", graph);
+    let b = dir.write("b/graphify-out/graph.json", GRAPH);
+    let out = dir.join("merged.json");
+    // The multigraph comes second: the first input does not decide.
+    let r = ok_in(
+        dir.path(),
+        &["merge-graphs", s(&b), s(&a), "--out", s(&out)],
+        &[],
+    );
+    assert!(r.stdout.contains("4 edges"), "{}", r.stdout);
+    for path in [&b, &a] {
+        ok_in(dir.path(), &["global", "add", s(path)], &home);
+    }
+    // A removal reloads and rewrites the store.
+    ok_in(dir.path(), &["global", "remove", "b"], &home);
+    for file in [out, dir.join(".graphify/global-graph.json")] {
+        let text = read(&file);
+        assert!(text.contains(r#""multigraph":true"#), "{text}");
+        assert_eq!(text.matches(r#""relation":"calls""#).count(), 2, "{text}");
+        assert!(text.contains(r#""relation":"references""#), "{text}");
+    }
 }

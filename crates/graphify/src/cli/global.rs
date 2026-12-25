@@ -111,6 +111,13 @@ pub fn cmd_global(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         dir: PathBuf::from(home).join(".graphify"),
     };
     let rest = &args[1..];
+    // `add` and `remove` read and rewrite two files: one of them at a time.
+    let _lock = if matches!(sub, "add" | "remove") {
+        mkdir_all(&global.dir)?;
+        super::main::lock_out(&global.dir.to_string_lossy(), stderr)?
+    } else {
+        None
+    };
     match sub {
         "add" => {
             let (mut source, mut tag) = (None, None);

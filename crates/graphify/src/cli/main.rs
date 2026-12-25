@@ -682,7 +682,7 @@ impl PendingCache {
 /// both use the one pending cache file (upstream watch.py flocks its rebuild). The lock is on the
 /// directory, so it leaves no file, and ends when the result is dropped. `None` when there is no
 /// directory yet. A file system with no locks writes unlocked.
-fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File>, Error> {
+pub(super) fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File>, Error> {
     let Ok(dir) = fs::File::open(out_dir) else {
         return Ok(None);
     };
