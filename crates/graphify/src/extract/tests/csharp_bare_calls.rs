@@ -1009,11 +1009,8 @@ fn a_reference_through_a_using_alias_binds_its_type() {
             "{uses}\nnamespace Q {{ public class U : {t} {{ public void R() {{ M(); var x = new {t}(); }} }} }}\n"
         )
     };
-    let bound = [
-        "U inherits Foo[a/A.cs]",
-        "U.R() calls Foo.M()[a/A.cs]",
-        "U.R() calls Foo[a/A.cs]",
-    ];
+    // `new F()` draws no edge, as upstream.
+    let bound = ["U inherits Foo[a/A.cs]", "U.R() calls Foo.M()[a/A.cs]"];
     assert_eq!(with(&u("using F = App.Foo;", "F")), bound);
     assert_eq!(with(&u("using F = global::App.Foo;", "F")), bound);
     assert_eq!(
@@ -1031,4 +1028,72 @@ fn a_reference_through_a_using_alias_binds_its_type() {
     // In an `#if` the alias may not be the one built.
     let doubt = "#if X\nusing F = App.Foo;\n#endif\nnamespace Q { public class U : F { void R() { new F(); } } }\n";
     assert_eq!(with(doubt), ["U inherits F[]"]);
+}
+
+/// #871: as upstream, `new F()` draws no edge through a `using` alias: a nearer alias, a type
+/// parameter, type arguments, another arity or a nearer copy can make `F` another type.
+#[test]
+fn a_new_through_a_using_alias_draws_no_edge() {
+    let two = ("b/B.cs", "namespace App { public class Foo<T> {} }\n");
+    let r = "public void R() { var x = new F(); }";
+    let cases = [
+        format!("using F = App.Foo;\nnamespace Q {{ using F = Ext.Bar; class U {{ {r} }} }}\n"),
+        "using T = App.Foo;\nnamespace Q { class U<T> where T : new() { void R() { new T(); } } }\n"
+            .to_string(),
+        "using T = App.Foo;\nclass U { T R<T>() where T : new() { return new T(); } }\n".to_string(),
+        "using F = App.Foo;\nclass U { void R() { new F<int>(); } }\n".to_string(),
+    ];
+    for u in &cases {
+        let got = binds(&[("a/A.cs", FOO), ("U.cs", u)]);
+        assert!(!got.iter().any(|e| e.contains("calls")), "{u}: {got:?}");
+    }
+    let u = format!("using F = App.Foo<int>;\nclass U {{ {r} }}\n");
+    assert_eq!(binds(&[("a/A.cs", FOO), two, ("U.cs", &u)]), NONE);
+    // The nearest copy, and the namespaces around the alias, for the base.
+    let u = format!("using F = App.Foo;\nclass U : F {{ {r} }}\n");
+    let copies = |at: &str| binds(&[("p1/A.cs", FOO), ("p2/A.cs", FOO), (at, &u)]);
+    assert_eq!(copies("p2/U.cs"), ["U inherits Foo[p2/A.cs]"]);
+    assert_eq!(copies("p2/x/U.cs"), ["U inherits Foo[p2/A.cs]"]);
+    assert_eq!(copies("p3/U.cs"), ["U inherits F[]"]);
+    assert_eq!(copies("U.cs"), ["U inherits F[]"]);
+    let same = [("p/B.cs", FOO), ("p/A.cs", FOO), ("U.cs", u.as_str())];
+    assert_eq!(binds(&same), ["U inherits Foo[p/A.cs]"]);
+    let near = ("b/B.cs", "namespace Q.App { public class Foo {} }\n");
+    let u = format!("namespace Q {{ using F = App.Foo; class U : F {{ {r} }} }}\n");
+    let got = binds(&[("a/A.cs", FOO), near, ("U.cs", &u)]);
+    assert_eq!(got, ["U inherits Foo[b/B.cs]"]);
+}
+
+/// #871: n `using`s of one name with n declarations, and n references through an alias with the
+/// name of n types, took 14 s and 4 s in a release build.
+#[test]
+fn many_aliases_of_many_declarations_stay_fast() {
+    kinds::register_kinds();
+    let time = |file: &dyn Fn(usize) -> [(String, String); 2]| {
+        let (rels, results): (Vec<String>, Vec<_>) = (0..4000)
+            .flat_map(file)
+            .map(|(rel, src)| {
+                let r = crate::extract::file_from_bytes(&rel, src.as_bytes());
+                (rel, r)
+            })
+            .unzip();
+        let start = std::time::Instant::now();
+        resolve(&results, &rels, 1);
+        start.elapsed()
+    };
+    let user = |i: usize| {
+        let src = format!("using F = App.Foo;\nclass U{i} : F {{}}\n");
+        (format!("u/U{i}.cs"), src)
+    };
+    let foo = "namespace App { public class Foo {} }\n";
+    let rival = |i: usize| match i {
+        0 => foo.to_string(),
+        _ => format!("namespace N{i} {{ public class F {{}} }}\n"),
+    };
+    let times = [
+        time(&|i| [(format!("a/P{i}.cs"), foo.to_string()), user(i)]),
+        time(&|i| [(format!("a{i}/P.cs"), foo.to_string()), user(i)]),
+        time(&|i| [(format!("a/P{i}.cs"), rival(i)), user(i)]),
+    ];
+    assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
 }

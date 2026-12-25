@@ -10425,6 +10425,45 @@ type CsKinds<'a> = HashMap<&'a str, Option<CsKind<'a>>>;
 /// The id, arity and file of a top-level C# type.
 type CsDecl<'a> = (&'a str, &'a str, &'a str);
 
+/// #871: the top-level C# types of one full name.
+#[derive(Default)]
+struct CsNamed<'a> {
+    decls: Vec<CsDecl<'a>>,
+    /// each directory that holds one, and each above it ("" for all) -> the first by file of those
+    /// in or below it, `None` when they lie in several. Empty when they differ in arity.
+    near: OnceLock<HashMap<&'a str, Option<CsDecl<'a>>>>,
+}
+
+impl<'a> CsNamed<'a> {
+    /// The one nearest to `file`, as in `cs_first_decl` (D-393), without a scan of them all.
+    fn nearest(&self, file: &str) -> Option<CsDecl<'a>> {
+        fn dir(file: &str) -> &str {
+            file.rsplit_once('/').map_or(".", |(d, _)| d)
+        }
+        fn dirs(file: &str) -> impl Iterator<Item = &str> {
+            std::iter::successors(Some(dir(file)), |d| {
+                (!d.is_empty()).then(|| d.rfind('/').map_or("", |i| &d[..i]))
+            })
+        }
+        let near = self.near.get_or_init(|| {
+            let mut near: HashMap<&str, Option<CsDecl>> = HashMap::new();
+            if self.decls.iter().any(|d| d.1 != self.decls[0].1) {
+                return near;
+            }
+            for d in &self.decls {
+                for up in dirs(d.2) {
+                    let first = near.entry(up).or_insert(Some(*d));
+                    *first = first
+                        .filter(|f| dir(f.2) == dir(d.2))
+                        .map(|f| if d.2 < f.2 { *d } else { f });
+                }
+            }
+            near
+        });
+        dirs(file).find_map(|d| near.get(d).copied())?
+    }
+}
+
 /// What the C# files of the corpus declare.
 struct CsDecls<'a> {
     kinds: CsKinds<'a>,
@@ -10432,8 +10471,8 @@ struct CsDecls<'a> {
     nested: HashSet<&'a str>,
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
-    /// #871: namespace, name -> the id, arity and file of each top-level type of a `.cs` file
-    types: HashMap<(&'a str, &'a str), Vec<CsDecl<'a>>>,
+    /// #871: namespace, name -> the top-level types of the `.cs` files
+    types: HashMap<(&'a str, &'a str), CsNamed<'a>>,
     /// #871: each namespace and each parent of one -> its node; a mere parent has none
     spaces: HashMap<&'a str, Option<&'a str>>,
 }
@@ -10464,14 +10503,7 @@ impl<'a> CsDecls<'a> {
             let of = self
                 .types
                 .get(&full.rsplit_once('.').unwrap_or(("", full)))?;
-            let arity = of[0].1;
-            let ids: Vec<(&str, &str)> = of.iter().map(|&(id, _, f)| (id, f)).collect();
-            let same = of.iter().all(|t| t.1 == arity);
-            Some(
-                cs_nearest(&ids, file)
-                    .filter(|_| same)
-                    .map(|id| (id, arity)),
-            )
+            Some(of.nearest(file).map(|(id, arity, _)| (id, arity)))
         })?
     }
 
@@ -10491,7 +10523,7 @@ impl<'a> CsDecls<'a> {
 }
 
 fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
-    let mut types: HashMap<_, Vec<_>> = HashMap::new();
+    let mut types: HashMap<_, CsNamed> = HashMap::new();
     let mut spaces: HashMap<&str, Option<&str>> = HashMap::new();
     for r in results.iter().filter(|r| r.file.ends_with(".cs")) {
         let names: HashMap<&str, &str> = (r.defs.iter())
@@ -10506,9 +10538,9 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
                 continue;
             };
             let arity = f.find_map(|f| f.strip_prefix(['`', '<'])).unwrap_or("");
-            let at = types.entry((ns, *name)).or_default();
+            let at = &mut types.entry((ns, *name)).or_default().decls;
             // Two types of one file with one id are one node.
-            if at.last().is_none_or(|l: &CsDecl| l.0 != id) {
+            if at.last().is_none_or(|l| l.0 != id) {
                 at.push((id, arity, r.file.as_str()));
             }
         }
@@ -10649,30 +10681,23 @@ fn cs_first_decl(
     {
         return String::new();
     }
-    let ids: Vec<(&str, &str)> = ids
-        .iter()
-        .map(|id| (id.as_str(), text(id_file, id)))
-        .collect();
-    cs_nearest(&ids, &t.file).unwrap_or_default().to_string()
-}
-
-/// D-393: of the types `ids` (id, file) the nearest to `file`; `None` when several directories
-/// are as near.
-fn cs_nearest<'a>(ids: &[(&'a str, &str)], file: &str) -> Option<&'a str> {
-    let dir = path::dir(file);
-    let shared = |f: &str| {
-        let d = path::dir(f);
+    let dir = path::dir(&t.file);
+    let dir_of = |id: &Text| path::dir(text(id_file, id));
+    let shared = |id: &Text| {
+        let d = dir_of(id);
         let same = dir.split('/').zip(d.split('/')).take_while(|(a, b)| a == b);
         same.count()
     };
     let best = ids
         .iter()
-        .min_by_key(|(_, f)| (std::cmp::Reverse(shared(f)), *f))?;
+        .min_by_key(|id| (std::cmp::Reverse(shared(id)), text(id_file, id)));
     // Copies in several projects, none nearer to the referrer: as likely a type of a package.
     // ponytail: a lone nearest one can be of another project (`src/a` from `src/c`, beside
     // `lib/b`); read the `.csproj` files if those edges are wrong too often.
-    let rival = |f: &str| shared(f) == shared(best.1) && path::dir(f) != path::dir(best.1);
-    (!ids.iter().any(|(_, f)| rival(f))).then_some(best.0)
+    let rival = |b: &Text, id: &Text| shared(id) == shared(b) && dir_of(id) != dir_of(b);
+    best.filter(|b| !ids.iter().any(|id| rival(b, id)))
+        .map(Text::to_string)
+        .unwrap_or_default()
 }
 
 /// D-392: whether the base `t` of a type names the type `tgt`: `t` sees it, and sees no other
@@ -10774,7 +10799,8 @@ fn cs_names_other(
 /// #871: the type that `t` names through a `using` alias that it sees: `F`, `M.Foo` or `M::Foo`
 /// for `using F = App.Foo` or `using M = App`, as upstream `_resolve_alias` and
 /// `resolve_qualified`. `None` when in doubt: a type of the name that is written, one of `ids`,
-/// may be nearer than the alias (see `CsScope::can_name`), as may a nested one.
+/// may be nearer than the alias (see `CsScope::can_name`), as may a nested one. Past
+/// [`CS_RIVALS`] such types it is in doubt too.
 fn cs_alias_type<'a>(
     t: &TypeRef,
     ids: &[Text],
@@ -10786,7 +10812,8 @@ fn cs_alias_type<'a>(
     let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
     let head = qual.split(['.', ':']).next().filter(|h| !h.is_empty());
     let head = head.unwrap_or(&t.name);
-    if !own.iter().any(|s| s.aliases.contains(head))
+    if ids.len() > CS_RIVALS
+        || !own.iter().any(|s| s.aliases.contains(head))
         || own.iter().any(|s| s.long)
         || qual.is_empty() && !args.is_empty()
         || decls.unsure.contains(t.file.as_str())
@@ -10809,6 +10836,9 @@ fn cs_alias_type<'a>(
     let alone = rivals.all(|id| cs_names_other(id, t, scopes, decls, id_file));
     (alone && hits.all(|h| h == Some(one))).then_some(one)
 }
+
+/// #871: the types of one name that are read at most for a reference through an alias.
+const CS_RIVALS: usize = 64;
 
 /// #674: the `using`s of a type, and the names tried for one reference, that are read at most:
 /// each name is looked for among all the `using`s.
