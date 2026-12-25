@@ -83,7 +83,11 @@ fn new_semantic_backend(name: &str) -> Result<Box<dyn Backend>, Error> {
 fn collect_notes(root: &str, raw: &HashMap<String, PathBuf>, ext: &Extraction) -> Vec<Note> {
     ext.nodes
         .iter()
-        .filter(|n| !n.source_file.is_empty() && PROSE_TYPES.contains(&n.file_type.as_str()))
+        .filter(|n| {
+            !n.source_file.is_empty()
+                && !n.is_heading()
+                && PROSE_TYPES.contains(&n.file_type.as_str())
+        })
         .filter_map(|n| {
             let body = match raw.get(&n.source_file) {
                 Some(r) => std::fs::read(Path::new(root).join(r)),

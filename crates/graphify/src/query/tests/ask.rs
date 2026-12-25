@@ -340,6 +340,21 @@ fn test_ask_matches_attributes() {
     );
 }
 
+/// D-421: `node_kind` is on every Markdown node, so no term of it scores one.
+#[test]
+fn test_ask_ignores_node_kind() {
+    let src = r#"{
+  "directed": true, "multigraph": false, "graph": {},
+  "nodes": [
+    {"id":"readme","label":"README.md","file_type":"document","source_file":"README.md","source_location":"L1","community":0,"norm_label":"readme.md","attributes":{"node_kind":"page"}}
+  ],
+  "links": []
+}"#;
+    let g = load_str(src);
+    let out = ask(&g, "page", false, 1, 2000, &[]);
+    assert!(!out.contains("NODE README.md"), "{out}");
+}
+
 #[test]
 fn test_ask_stored_direction_and_site() {
     let g = load_json(&graph_json(

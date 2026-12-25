@@ -292,3 +292,54 @@ id = "D-420"
 op = "change"
 kind = "node"
 node_id = "pkg_*"
+
+# D-421: a Markdown heading is `file_type` "document" (upstream); Go wrote "heading".
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "curl"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "ggo"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "gositter"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "redis"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "upstream"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.markdown"
+corpus = "redis"
+
+[[rule]]
+id = "D-421"
+op = "change"
+kind = "node"
+source_file = "*.md"
+corpus = "nonutf8"

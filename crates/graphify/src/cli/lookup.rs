@@ -52,6 +52,10 @@ const GO_BUILTINS: [&str; 18] = [
     "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max",
     "min", "new", "panic", "print", "println", "real", "recover",
 ];
+/// A heading is a `document` node (D-421) and still a symbol of its file.
+fn is_non_symbol(n: &Node) -> bool {
+    !n.is_heading() && NON_SYMBOL.contains(&n.file_type.as_str())
+}
 /// How many rg misses `callers` prints.
 const MISS_CAP: usize = 50;
 
@@ -505,11 +509,11 @@ fn resolve_where<'a>(
                 "method" | "case_of" | "defines" | "contains"
             )
         }) {
-            if let Some(c) = v.by_id.get(l.source.as_str()).filter(|c| {
-                !is_file_node(c)
-                    && c.file_type != "heading"
-                    && !NON_SYMBOL.contains(&c.file_type.as_str())
-            }) {
+            if let Some(c) = v
+                .by_id
+                .get(l.source.as_str())
+                .filter(|c| !is_file_node(c) && !c.is_heading() && !is_non_symbol(c))
+            {
                 class_of
                     .entry(l.target.as_str())
                     .or_insert(symbol(&c.label));
@@ -522,7 +526,7 @@ fn resolve_where<'a>(
             .filter(|n| {
                 if n.label.is_empty()
                     || n.source_file.is_empty()
-                    || NON_SYMBOL.contains(&n.file_type.as_str())
+                    || is_non_symbol(n)
                     || is_file_node(n)
                     || !filter.keep(n)
                     || !keep(n)
@@ -1154,7 +1158,7 @@ fn end_line(v: &View<'_>, n: &Node, lines: &[String]) -> usize {
             v.g.nodes
                 .iter()
                 .filter(|m| !kids.contains(m.id.as_str()) && !v.late().contains(m.id.as_str()))
-                .filter(|m| !NON_SYMBOL.contains(&m.file_type.as_str()) && !is_file_node(m))
+                .filter(|m| !is_non_symbol(m) && !is_file_node(m))
                 .flat_map(sites)
                 .filter_map(|(f, l)| l.filter(|_| f == n.source_file))
                 .map(|l| l as usize)
@@ -1329,7 +1333,7 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
         .g
         .nodes
         .iter()
-        .filter(|n| !NON_SYMBOL.contains(&n.file_type.as_str()) && !is_file_node(n))
+        .filter(|n| !is_non_symbol(n) && !is_file_node(n))
         .flat_map(|n| sites(n).map(|(f, l)| (f, l.unwrap_or(0), n.label.as_str(), n.id.as_str())))
         .filter(|r| files.contains(r.0))
         .collect();

@@ -112,8 +112,18 @@ cn='^      "community_name": '
 # shellcheck disable=SC2086
 diff -r -I "$mg" -I "$cn" $ex --exclude=upstream --exclude=curl --exclude=ggo --exclude=gositter --exclude=redis --exclude=ggo-testdata "$go/corpus" "$rs/corpus" || bad corpus
 # D-008: graph.json only
+# D-421: the Rust headings are `document` nodes with `attributes.node_kind` (graphdiff gates that);
+# both sides lose what differs for it, so the raw bytes of the non-UTF-8 name are still compared
+heading() {
+  sed -e '/^      "attributes": {$/,/^      }$/d' -e '/^      "community_name": /d' \
+    -e 's/"file_type": "heading"/"file_type": "document"/' -e 's/^\(      "norm_label": .*\),$/\1/' "$1"
+}
 g=corpus/nonutf8/graph.json
-diff -a -I "$mg" -I "$cn" "$go/$g" "$rs/$g" >/dev/null || { bad "$g"; show "$go/$g" "$rs/$g"; }
+t=$(mktemp); u=$(mktemp)
+heading "$go/$g" > "$t"
+heading "$rs/$g" > "$u"
+diff -a -I "$mg" "$t" "$u" >/dev/null || { bad "$g"; show "$t" "$u"; }
+rm -f "$t" "$u"
 
 # git config of `hook install`. D-320, D-321: the hook files and the `hook` transcripts differ from
 # Go's on purpose and are not compared (063, 064 in the skip list above)

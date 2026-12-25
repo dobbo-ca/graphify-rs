@@ -17,7 +17,7 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
         if let Some(n) = r.nodes.first().filter(|_| !r.file.is_empty()) {
             owner.entry(&n.id).or_insert(i);
         }
-        for n in r.nodes.iter().filter(|n| n.file_type == "heading") {
+        for n in r.nodes.iter().filter(|n| n.is_heading()) {
             owner.entry(&n.id).or_insert(i);
         }
     }

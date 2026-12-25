@@ -1150,6 +1150,8 @@ fn attributes_text(n: &Node) -> String {
     let parts: Vec<&str> = n
         .attributes
         .iter()
+        // `node_kind` is on every Markdown node: no word of it says anything about one (D-421).
+        .filter(|(k, _)| *k != crate::model::NODE_KIND)
         .flat_map(|(k, v)| [k.as_str(), v.as_str()])
         .collect();
     to_lower(&parts.join(" "))
