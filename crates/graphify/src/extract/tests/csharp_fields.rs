@@ -17,7 +17,7 @@ const SRC: &str = "class Holder {
 fn fields_consts_and_events_are_nodes() {
     crate::extract::kinds::register_kinds();
     let r = file_from_bytes("h.cs", SRC.as_bytes());
-    let defs: Vec<String> = r.defs.iter().map(|d| d.id.clone()).collect();
+    let defs: Vec<_> = r.defs.iter().map(|d| d.id).collect();
     let g = resolve(&[r], &["h.cs".to_string()], 1);
     let id = |label: &str| {
         let n = g.nodes.iter().find(|n| n.label == label);
@@ -108,7 +108,7 @@ class Sub : Buffer_Handle { }",
             let edges = g.edges.iter().filter(|e| e.target == n.id);
             let mut rels: Vec<String> = edges.map(|e| e.relation.as_str().to_string()).collect();
             rels.sort();
-            (n.id.clone(), rels.join(" "))
+            (n.id, rels.join(" "))
         };
         let (stub, rels) = into("Buffer_Handle");
         assert_eq!(stub, "gl_native_cs_buffer_handle");

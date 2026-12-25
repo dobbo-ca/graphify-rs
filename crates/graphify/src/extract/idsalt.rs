@@ -52,7 +52,7 @@ pub(crate) fn salt_file_collisions<'a>(
     if !late.is_empty() {
         let mut taken: HashSet<(usize, &str)> = HashSet::new();
         for (j, r) in results.iter().enumerate() {
-            let nodes = r.nodes.iter().map(|n| Cow::from(&n.id));
+            let nodes = r.nodes.iter().map(|n| Cow::from(n.id.as_str()));
             let stubs = r.type_refs.iter().filter(|t| t.stub);
             for id in nodes.chain(stubs.map(|t| stub_id(t).into())) {
                 let Some((&id, files)) = late.get_key_value(id.as_ref()) else {
