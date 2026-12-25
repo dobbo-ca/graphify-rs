@@ -1,11 +1,10 @@
 //! Port of `serve_test.go` (34 tests), plus the serve tests moved from cli-core:
 //! `explain_error_test.go` (2) and `TestToolGraphStatsReportsUnclassified` of
 //! `unclassified_test.go`. Go's `map[string]any` arguments are [`Args`] built with `args`.
-//! `TestCmdServeLoadError` names a missing graph.json instead of `t.Chdir` into an empty
-//! directory (`set_current_dir` is process-global).
+//! `TestCmdServeLoadError` is gone: a server starts without a graph (D-310), which
+//! `test_launch_graph_is_read_again` covers.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
@@ -13,8 +12,8 @@ use gostd::json::{RawMessage, Value, marshal, unmarshal};
 use gostd::strings::trim_space;
 
 use super::{
-    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, cmd_serve,
-    commit_line, explain_error, tool_defs,
+    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, commit_line,
+    explain_error, tool_defs,
 };
 use crate::query;
 use crate::testutil::TempDir;
@@ -112,6 +111,19 @@ fn test_tool_query_graph_dfs_and_depth_cap() {
 }
 
 #[test]
+fn test_tool_query_graph_seeds() {
+    let srv = new_server();
+    let q = |seeds: Value| {
+        srv.tool_query_graph(&args(&[("question", s("authValidate")), ("seeds", seeds)]))
+    };
+    let out = q(Value::Array(vec![s("log()")]));
+    assert!(out.contains("Start: ['log()']"), "{out}");
+    assert_eq!(q(s("log()")), out);
+    assert!(q(s("nothing")).starts_with("No unique node match for seeds: nothing"));
+    assert!(q(n(1.0)).starts_with("error: seeds must be"));
+}
+
+#[test]
 fn test_tool_query_graph_missing_question() {
     let out = new_server().tool_query_graph(&args(&[]));
     assert!(
@@ -161,6 +173,150 @@ fn test_tool_arguments_are_robust() {
     assert!(q("depth", s("2")).contains("Traversal: BFS depth=2"));
     let out = srv.tool_god_nodes(&args(&[("top_n", Value::Bool(true))]));
     assert_eq!(out, "error: top_n must be an integer");
+}
+
+// #910: an argument of the wrong type is an error, not the default.
+#[test]
+fn test_badly_typed_arguments() {
+    let srv = new_server();
+    let community = |v: &[(&str, Value)]| srv.tool_get_community(&args(v));
+    assert!(community(&[("community_id", s("0"))]).starts_with("Community 0 "));
+    let not_int = "error: community_id must be an integer";
+    assert_eq!(community(&[]), not_int);
+    let budget = [
+        ("community_id", n(0.0)),
+        ("token_budget", Value::Bool(true)),
+    ];
+    assert_eq!(community(&budget), "error: token_budget must be an integer");
+    let neighbors = |v: Value| {
+        srv.tool_get_neighbors(&args(&[("label", s("checkToken")), ("token_budget", v)]))
+    };
+    assert!(neighbors(s("1")).starts_with("Truncated: "));
+    assert!(neighbors(n(0.0)).starts_with("Truncated: "));
+    // A huge number is no cap, not 1.
+    for huge in [n(9_223_372_036_854_775_807.0), n(1e30)] {
+        assert!(!neighbors(huge.clone()).starts_with("Truncated: "));
+        let out = srv.tool_shortest_path(&args(&[
+            ("source", s("authValidate")),
+            ("target", s("log")),
+            ("max_hops", huge),
+        ]));
+        assert!(out.starts_with("Shortest path ("), "{out}");
+    }
+    for hops in [s("1"), n(0.0)] {
+        let out = srv.tool_shortest_path(&args(&[
+            ("source", s("authValidate")),
+            ("target", s("log")),
+            ("max_hops", hops),
+        ]));
+        assert!(out.contains("max_hops=1"), "{out}");
+    }
+    assert_eq!(
+        srv.tool_affected(&args(&[("target", s("log()")), ("relations", n(5.0))])),
+        "error: relations must be a list of strings"
+    );
+    assert_eq!(
+        srv.tool_surprising(&args(&[("top_n", Value::Bool(true))])),
+        "error: top_n must be an integer"
+    );
+}
+
+#[test]
+fn test_serve_ping() {
+    let resps = drive(
+        &mut new_server(),
+        &[
+            r#"{"jsonrpc":"2.0","method":"ping"}"#, // notification: no reply
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 1, "{resps:?}");
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    assert!(object(&resps[0].result).is_empty());
+}
+
+// #910: an attribute, `community` or `source_location` that is no string still loads, and
+// `get_node` ends with the attributes.
+#[test]
+fn test_get_node_attributes() {
+    let srv = server_of(
+        r#"{"nodes":[{"id":"a","label":"Alpha","source_location":7,"community":"1",
+  "attributes":{"params":["x"],"line_count":3,"gone":null,"doc":"é\n","definition_file":"a.c","definition_location":"L2","raw":[ "x<y&z>", 12345678901234567890 ]}},
+  {"id":"b","label":"Beta"}],
+  "links":[{"source":"a","target":"b","relation":"calls","source_location":12}]}"#,
+    );
+    let out = srv.tool_get_node(&args(&[("label", s("Alpha"))]));
+    assert!(out.contains("  Source:  7\n"), "{out}");
+    assert!(out.contains("  Community: 1\n"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n  Attributes: {\"doc\": \"\\u00e9\\n\", \"line_count\": \"3\", \"params\": \"[\\\"x\\\"]\", \"raw\": \"[\\\"x<y&z>\\\",12345678901234567890]\"}"
+        ),
+        "{out}"
+    );
+}
+
+// The questions resource skips a variable or field, as GRAPH_REPORT.md does.
+#[test]
+fn test_questions_skip_values() {
+    let srv = server_of(
+        r#"{"nodes":[{"id":"a","label":"alpha","source_file":"a.py","community":0},
+  {"id":"v","label":"MAX_SIZE","source_file":"a.py","community":0,"attributes":{"py_value":"var"}}],
+  "links":[{"source":"a","target":"v","relation":"contains","confidence":"EXTRACTED"}]}"#,
+    );
+    let out = srv.questions_text();
+    assert!(out.contains("`alpha`"), "{out}");
+    assert!(!out.contains("MAX_SIZE"), "{out}");
+}
+
+// #910: `export` and `cluster-only` also read a graph.json whose attribute is no string.
+#[test]
+fn test_export_reads_number_attribute() {
+    let doc = br#"{"nodes":[{"id":"a","label":"A","attributes":{"count":2}}],"links":[]}"#;
+    let stored = crate::cli::main::StoredGraph::read(doc).expect("cluster-only decoder");
+    assert_eq!(stored.nodes[0].attributes["count"], "2");
+    let dir = TempDir::new();
+    dir.write("graph.json", doc);
+    crate::export::dot_from_json(
+        Path::new(&dir.join("graph.json")),
+        Path::new(&dir.join("g.dot")),
+    )
+    .expect("export dot");
+}
+
+// #910: the six `graphify://` resources.
+#[test]
+fn test_serve_resources() {
+    let dir = TempDir::new();
+    dir.write("graph.json", SURPRISE_GRAPH.as_bytes());
+    dir.write("GRAPH_REPORT.md", b"# Report");
+    let mut srv = McpServer::open(Path::new(&dir.join("graph.json")));
+    let read = |srv: &mut McpServer, uri: &str| {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+        );
+        drive(srv, &[&line]).remove(0)
+    };
+    let list = drive(
+        &mut srv,
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#],
+    );
+    let Some(Value::Array(resources)) = object(&list[0].result).get("resources") else {
+        panic!("no resources: {list:?}");
+    };
+    assert_eq!(resources.len(), 6);
+    for (uri, want) in [
+        ("report", "# Report"),
+        ("stats", "Nodes: 4"),
+        ("god-nodes", "God nodes (most connected):"),
+        ("surprises", "Surprising cross-community connections:"),
+        ("audit", "Total edges: 4\\nEXTRACTED: 3 (75%)"),
+        ("questions", "Suggested questions:"),
+    ] {
+        let got = format!("{:?}", read(&mut srv, &format!("graphify://{uri}")).result);
+        assert!(got.contains(want), "{uri}: {got}");
+    }
+    assert!(read(&mut srv, "graphify://nope").error.is_some());
 }
 
 #[test]
@@ -463,16 +619,50 @@ fn test_serve_tool_call_bad_arguments() {
     }
 }
 
-#[test]
-fn test_cmd_serve_load_error() {
-    // A missing graph.json must surface a load error, not panic.
-    let dir = TempDir::new();
-    let missing = OsString::from(dir.join("graphify-out/graph.json"));
-    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
-    assert!(
-        cmd_serve(&[missing], &mut out, &mut err).is_err(),
-        "cmd_serve with no graph.json = Ok, want load error"
+/// The text of each `graph_stats` answer; `arguments` is one call's JSON object.
+fn stats(srv: &mut McpServer, arguments: &str) -> String {
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"graph_stats","arguments":{arguments}}}}}"#
     );
+    format!("{:?}", drive(srv, &[&call])[0].result)
+}
+
+// #910: a server starts with no graph (Go and `TestCmdServeLoadError` fail), reads it once it is
+// built, reads it again when it changes, and answers an error while it is corrupt or gone.
+#[test]
+fn test_launch_graph_is_read_again() {
+    let dir = TempDir::new();
+    let path = dir.join("graph.json");
+    let mut srv = McpServer::open(Path::new(&path));
+    assert!(stats(&mut srv, "{}").contains("no graph at"));
+    dir.write("graph.json", SERVE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, "{}").contains("Nodes: 3"));
+    dir.write("graph.json", SURPRISE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, "{}").contains("Nodes: 4"));
+    dir.write("graph.json", b"{");
+    assert!(stats(&mut srv, "{}").contains("Error: parsing"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(stats(&mut srv, "{}").contains("no graph at"));
+}
+
+#[test]
+fn test_project_graph_is_read_again() {
+    let mut srv = new_server();
+    let project = TempDir::new();
+    let p = project.path().to_str().expect("UTF-8 temp path");
+    let arguments = format!(r#"{{"project_path":"{p}"}}"#);
+    project.write("graphify-out/graph.json", SERVE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, &arguments).contains("Nodes: 3"));
+    project.write("graphify-out/graph.json", SURPRISE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, &arguments).contains("Nodes: 4"));
+}
+
+#[test]
+fn test_project_graph_honours_relative_graphify_out() {
+    let graph = |out: &str| super::project_graph(Path::new("/p"), Some(out.as_ref()));
+    assert_eq!(graph("gout"), Path::new("/p/gout/graph.json"));
+    assert_eq!(graph("/abs/out"), Path::new("/p/graphify-out/graph.json"));
+    assert_eq!(graph(""), Path::new("/p/graphify-out/graph.json"));
 }
 
 /// Go `bigServer`: a hub node with `n` neighbours, all in community 0.
@@ -841,6 +1031,7 @@ fn test_explain_error_keeps_all_candidates() {
             })
             .collect(),
         more: 7,
+        shared_file: false,
     };
     let got = explain_error("Handler", &query::Error::Ambiguous(amb.clone()));
     for c in &amb.candidates {

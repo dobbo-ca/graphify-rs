@@ -106,6 +106,11 @@ fn getenv(k: &str) -> String {
     std::env::var_os(k).map_or_else(String::new, |v| go_lossy(v.as_encoded_bytes()))
 }
 
+/// [`detect::graphify_out_env`] as a string, empty for none.
+fn env_out() -> String {
+    detect::graphify_out_env().map_or_else(String::new, |v| go_lossy(v.as_encoded_bytes()))
+}
+
 /// Go `os.Getwd`.
 fn getwd() -> io::Result<String> {
     abs(Path::new(".")).map(|p| path_str(&p))
@@ -124,7 +129,7 @@ fn escapes(rel: &str) -> bool {
 /// ends at the top of a linked git worktree, as a graph above it is of another checkout; with no
 /// graph there, this is the directory the first read builds (D-310).
 pub(crate) fn out_dir() -> String {
-    let v = getenv("GRAPHIFY_OUT");
+    let v = env_out();
     if !v.is_empty() {
         return v;
     }
@@ -184,7 +189,7 @@ fn linked_top(d: &str) -> Option<(String, String)> {
 /// repository) or does not exist (a bare repository).
 pub(super) fn worktree_root(from: &str) -> Option<String> {
     let from = physical_in_worktree(path_str(&abs(Path::new(from)).ok()?));
-    if !getenv("GRAPHIFY_OUT").is_empty() || !Path::new(&from).is_dir() {
+    if !env_out().is_empty() || !Path::new(&from).is_dir() {
         return None;
     }
     let (top, common) = linked_top(&from)?;
@@ -284,7 +289,7 @@ pub(super) fn ensure_graph(graph: &str, loose: &[String], stderr: Out<'_>) -> Re
 /// Go `outDirFor`: the out directory of a command that takes a root. `GRAPHIFY_OUT` wins, else
 /// the root's own graphify-out; it never walks upward.
 pub(crate) fn out_dir_for(root: &str) -> String {
-    let v = getenv("GRAPHIFY_OUT");
+    let v = env_out();
     if !v.is_empty() {
         return v;
     }
@@ -726,9 +731,12 @@ pub(crate) fn lock_current(
     }
 }
 
+/// The graph and communities [`write_outputs`] wrote.
+type Written = (Graph, BTreeMap<i64, Vec<Text>>);
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
-/// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
+/// on `stderr` and `Ok(None)`, with nothing written. `workers` is the fan-out of the build (R5).
 #[allow(clippy::too_many_arguments)] // Go's parameter list
 pub(crate) fn write_outputs(
     root: &str,
@@ -747,7 +755,7 @@ pub(crate) fn write_outputs(
     held: Option<fs::File>,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<(Graph, BTreeMap<i64, Vec<Text>>), Error> {
+) -> Result<Option<Written>, Error> {
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
@@ -808,6 +816,10 @@ pub(crate) fn write_outputs(
             shown.join(", ")
         )?;
     }
+    let manifests_read: Vec<String> = results
+        .iter()
+        .flat_map(|r| r.manifests_read.iter().cloned())
+        .collect();
     let results = Arc::new(results);
     // The cache is encoded beside resolve, build and cluster; the file is only moved into place after
     // graph.json and the report are written, and a run that writes nothing drops it.
@@ -828,7 +840,8 @@ pub(crate) fn write_outputs(
     let force = force || env_force();
     let graph_path = join(&[&out_dir, "graph.json"]);
     // The graph.json on disk, for the shrink guard and for the ids `update` (`sem.keep`) keeps.
-    let mut old = (!force || sem.keep)
+    let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
+    let mut old = (!force || sem.keep || Path::new(&labels_path).exists())
         .then(|| export::read_shrink_guard(Path::new(&graph_path)))
         .flatten();
     // Upstream carries the hyperedges of files this run does not re-read semantically.
@@ -924,7 +937,7 @@ pub(crate) fn write_outputs(
             &g,
             &skipped,
             root,
-            &[&walk.ignored, &walk.pruned, files],
+            &[&walk.ignored, &walk.pruned, files, &manifests_read],
         )
     {
         drop_cache(&mut saved);
@@ -932,7 +945,7 @@ pub(crate) fn write_outputs(
         return match e {
             export::Error::GraphShrink(_) | export::Error::GraphUnverifiable(_) => {
                 w!(stderr, "[graphify] WARNING: {e}\n")?;
-                Ok((g, communities))
+                Ok(None)
             }
             e => Err(msg(e)),
         };
@@ -1009,6 +1022,9 @@ pub(crate) fn write_outputs(
             communities: communities.len() as i64,
             commit: commit.clone(),
         });
+    if let Some(old) = old.as_ref().filter(|_| !no_cluster) {
+        prune_labels(&labels_path, &old.communities(), &communities, stderr)?;
+    }
     // `update` and `watch`, still under the lock. No page shows a graph with no community. Before
     // the stat sidecar: a run stopped here is not current, so the next one renders again.
     if sem.keep {
@@ -1049,7 +1065,7 @@ pub(crate) fn write_outputs(
         // A link is removed, not followed; with no flag there is nothing to do.
         let _ = fs::remove_file(needs_update_path(Path::new(root)));
     }
-    Ok((g, communities))
+    Ok(Some((g, communities)))
 }
 
 /// Go `envForce`: `GRAPHIFY_FORCE` set to 1, true or yes (any case, spaces trimmed).
@@ -1105,6 +1121,16 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
         )?;
     }
     Ok(())
+}
+
+/// The end of a `build` or `update` whose write was refused: exit 1, as upstream.
+fn not_written(out_dir: &str, stderr: Out<'_>) -> Result<(), Error> {
+    let graph = join(&[out_dir, "graph.json"]);
+    w!(
+        stderr,
+        "graphify: graph.json not written; {graph} is unchanged\n"
+    )?;
+    Err(Error::Exit(1))
 }
 
 /// The error of a walk that found nothing.
@@ -1163,7 +1189,7 @@ pub(crate) fn cmd_build_with(
         opts.knobs,
         &results,
     );
-    let (g, communities) = write_outputs(
+    let Some((g, communities)) = write_outputs(
         root,
         &rep,
         results,
@@ -1179,7 +1205,10 @@ pub(crate) fn cmd_build_with(
         held,
         stdout,
         stderr,
-    )?;
+    )?
+    else {
+        return not_written(&out_dir_for(root), stderr);
+    };
     w!(
         stdout,
         "built graph: {} files · {} nodes · {} edges · {} communities → {}\n",
@@ -1406,7 +1435,7 @@ pub(crate) fn update_root(
 ) -> Result<String, Error> {
     let picked = pick_root(root, root_set, stderr)?;
     // D-243: scan roots can share `GRAPHIFY_OUT`, and a wrong one would delete its graph.
-    let out = getenv("GRAPHIFY_OUT");
+    let out = env_out();
     if force
         || out.is_empty()
         || fs::metadata(join(&[&out, "graph.json"])).is_err()
@@ -1433,7 +1462,12 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         }
         return Ok(sr);
     }
-    // With no graph yet, a mistyped path must not build the tree around it (D-310).
+    // A mistyped path must not update or build the tree around it.
+    if !root.is_empty() && !Path::new(root).exists() {
+        w!(stderr, "error: path not found: {root}\n")?;
+        return Err(Error::Exit(1));
+    }
+    // With no graph yet, a file must not build the tree around it (D-310).
     if !Path::new(root).is_dir() && fs::metadata(default_graph_path()).is_err() {
         return Ok(root.to_string());
     }
@@ -1442,11 +1476,11 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         // shrink the repo one.
         let (mut sr, marked) = scan_root_marked(stderr)?;
         // With GRAPHIFY_OUT the parent fallback is not a scan root.
-        if !getenv("GRAPHIFY_OUT").is_empty() && !marked {
+        if !env_out().is_empty() && !marked {
             sr = root.to_string();
         }
         // D-385: a path outside the cwd's graph takes the graph of its own tree (#613).
-        if getenv("GRAPHIFY_OUT").is_empty()
+        if env_out().is_empty()
             && Path::new(root).is_dir()
             && let Ok(a) = abs(Path::new(root))
             && let a = physical_in_worktree(path_str(&a))
@@ -1530,7 +1564,14 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
-                w!(stderr, "error: unknown {cmd} option: {a}\n")?;
+                // D-664: upstream's scope flags, with what does the same here.
+                let hint = match a.split('=').next().unwrap_or_default() {
+                    "--exclude" => " (add the pattern to .graphifyignore)",
+                    "--no-gitignore" => " (negate the path in .graphifyignore, e.g. `!gen/`)",
+                    "--out" => " (set GRAPHIFY_OUT to the output directory)",
+                    _ => "",
+                };
+                w!(stderr, "error: unknown {cmd} option: {a}{hint}\n")?;
                 return Err(Error::Exit(2));
             }
             _ => paths += 1,
@@ -1566,8 +1607,13 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         let mut manifests = start_manifests(&root, no_manifests);
         let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
         let files = &rep.files;
-        // A tree of documents only is updated when there is a layer to keep.
-        if files.is_empty() && !(!rep.docs.is_empty() && has_layer(&out_dir)) {
+        // A tree of documents only is updated when there is a layer to keep. With a graph and a
+        // complete walk, an empty tree empties it; the shrink guard still decides.
+        if files.is_empty()
+            && !(!rep.docs.is_empty() && has_layer(&out_dir))
+            && !(rep.walk_errors.is_empty()
+                && fs::metadata(join(&[&out_dir, "graph.json"])).is_ok())
+        {
             warn_walk_report(&rep, stderr)?;
             return Err(no_files(&root));
         }
@@ -1651,7 +1697,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         opts.knobs,
         &results,
     );
-    let (g, communities) = write_outputs(
+    let Some((g, communities)) = write_outputs(
         &root,
         &rep,
         results,
@@ -1671,7 +1717,10 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         held,
         stdout,
         stderr,
-    )?;
+    )?
+    else {
+        return not_written(&out_dir_for(&root), stderr);
+    };
     w!(
         stdout,
         "updated graph: {} files ({} reparsed, {} reused, {} removed) · {} nodes · {} edges · {} communities → {}\n",
@@ -1703,7 +1752,7 @@ gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
 
 impl StoredGraph {
     pub(crate) fn read(data: &[u8]) -> Result<Self, gostd::json::Error> {
-        let mut g: Self = gostd::json::unmarshal(data)?;
+        let mut g: Self = export::decode_graph(data)?;
         if g.links.is_none() {
             g.links = query::edges_list(&g.edges)?;
         }
@@ -1796,6 +1845,8 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
+    let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
+    prune_labels(&labels_path, &previous, &communities, stderr)?;
     super::pages::refresh(&out_dir, !no_viz, true, stderr)?;
     w!(
         stdout,
@@ -1804,6 +1855,26 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.num_edges(),
         communities.len()
     )
+}
+
+/// #911: drops the names of communities that changed from the default labels file.
+fn prune_labels(
+    labels: &str,
+    old: &BTreeMap<String, i64>,
+    new: &BTreeMap<i64, Vec<crate::model::Text>>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    match export::prune_labels(Path::new(labels), old, new) {
+        Ok(0) => Ok(()),
+        Ok(n) => w!(
+            stderr,
+            "[graphify] removed {n} name(s) of changed communities from {labels}\n"
+        ),
+        Err(e) => w!(
+            stderr,
+            "[graphify] WARNING: {labels} was not checked: {e}\n"
+        ),
+    }
 }
 
 /// Go `query.Load`.
@@ -1953,7 +2024,7 @@ pub(super) fn graph_root_for(graph_path: &str) -> String {
     {
         return path_str(&r);
     }
-    let mut out = getenv("GRAPHIFY_OUT");
+    let mut out = env_out();
     if out.is_empty() {
         out = "graphify-out".to_string();
     }
@@ -2059,7 +2130,7 @@ fn ask_depth(s: &str) -> Result<i64, Error> {
 /// question). `--` ends them. A flag `ask` does not know before a question, or no question at
 /// all, is the usage; an unknown flag that is alone stays the question.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    const USAGE: &str = r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#;
+    const USAGE: &str = r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context call|import|REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#;
     let args = strs(args);
     // One word, up to any `=`: `--depth flag parsing` is a question.
     let is_flag = |a: &str| {
@@ -2204,10 +2275,14 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     Ok(())
 }
 
-/// Go `safeGraphPath`: a user-supplied `--graph` path must resolve inside the graphify-out
-/// directory.
+/// A graph path typed on the command line (`--graph`, `diff`, `validate`): any regular file, as
+/// upstream (D-600); `query_load` applies the size cap. No MCP client's path comes here.
 fn safe_graph_path(path: &str) -> Result<String, Error> {
-    security::validate_graph_path(path, &out_dir()).map_err(msg)
+    let abs = abs(Path::new(path)).map_or_else(|_| path.to_string(), |p| path_str(&p));
+    if !fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
+        return Err(Error::Msg(format!("graph file not found: {abs}")));
+    }
+    Ok(abs)
 }
 
 /// Go `cmdExplain`: `explain <node> [--graph path]`.
@@ -2461,7 +2536,14 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Res
     }
     ensure_graph(&graph_path, &[], stderr)?;
     let g = load_graph_at(graph_path)?;
-    let gods = analyze::god_nodes(&model_of(&g), top, hubs);
+    // Upstream ranks by the degree of the graph loaded as directed (#911).
+    let ends = g
+        .links
+        .iter()
+        .map(|l| (l.source.as_str(), l.target.as_str()));
+    let degrees = analyze::link_degrees(ends);
+    let degree = |id: &str| degrees.get(id).copied().unwrap_or(0);
+    let gods = analyze::god_nodes_by(&model_of(&g), &degree, top, hubs);
     if as_json {
         return encode_indented(stdout, &gods);
     }
@@ -2502,7 +2584,7 @@ pub(super) fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
     (positionals, graph_path)
 }
 
-/// Go `loadGraphAt`: the containment guard for a path other than the default, then the load.
+/// Go `loadGraphAt`: the check of a path other than the default, then the load.
 pub(super) fn load_graph_at(graph_path: String) -> Result<query::Graph, Error> {
     let graph_path = if graph_path != default_graph_path() {
         safe_graph_path(&graph_path)?
@@ -2700,7 +2782,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         }
         "wiki" => {
             let wiki = join(&[&out_dir, "wiki"]);
-            let gods = analyze::god_nodes(&model_of(&query_load(&json_path)?), 10, 0);
+            let gods = export::wiki_gods(jp, labels).map_err(msg)?;
             let (n, skipped) =
                 export::wiki_from_json(jp, labels, Path::new(&wiki), &gods).map_err(msg)?;
             if !skipped.is_empty() {
@@ -2901,20 +2983,12 @@ pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
         .collect()
 }
 
-/// Whether an `affected` argument names a file: a corpus `source_file`, a file on disk, or a path
-/// (has `/` or `\`, no `:`), so a deleted file is skipped as in Go, not looked up as a symbol.
-pub(super) fn is_file_seed(g: &query::Graph, a: &str) -> bool {
-    let a = a.strip_prefix("./").unwrap_or(a);
-    Path::new(a).exists()
-        || g.nodes.iter().any(|n| n.source_file == a)
-        || (a.contains(['/', '\\']) && !a.contains(':'))
-}
-
 /// Go `cmdAffected`:`affected [file...|-] [--depth N] [--relation R]`.
 pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let (mut files, mut relations, mut depth) = (Vec::new(), Vec::new(), 0);
     let (mut seeds, mut names) = (Vec::new(), Vec::new());
+    let mut from_stdin = false;
     let depth_of =
         |s: &str| atoi(s).map_err(|_| Error::Msg("--depth must be an integer".to_string()));
     let mut i = 0;
@@ -2932,6 +3006,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         } else if let Some(v) = a.strip_prefix("--relation=") {
             relations.push(v.to_string());
         } else if a == "-" {
+            from_stdin = true;
             files.extend(read_path_list(io::stdin().lock()));
         } else {
             names.push(args[i].clone());
@@ -2939,7 +3014,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         i += 1;
     }
     // Stdin and git are read before the graph: with nothing to do, a worktree is not built.
-    if files.is_empty() && names.is_empty() && git_changed_files(".").is_empty() {
+    if files.is_empty() && names.is_empty() && git_changed_files(".", false).is_empty() {
         return Err(Error::Msg(
             "no files given and no uncommitted changes detected (usage: graphify affected [file...|-] [--depth N] [--relation R])"
                 .to_string(),
@@ -2948,16 +3023,19 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
     let graph = default_graph_path();
     ensure_graph(&graph, &names, stderr)?;
     let g = query_load(&graph)?;
+    files = super::lookup::graph_files(&g, files);
+    let listed = files.len();
     for a in &names {
-        if is_file_seed(&g, a) {
-            files.push(a.clone());
-        } else {
-            // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
-            seeds.extend(super::lookup::resolve_seed(&g, a, stderr)?);
-        }
+        // exit 3 ambiguous, 4 no match
+        super::lookup::affected_seed(&g, a, &mut files, &mut seeds, stderr)?;
+    }
+    // A mistyped name beside one that matches would leave the report silently short.
+    for f in super::lookup::unknown_files(&g, &files[listed..]) {
+        w!(stderr, "not found: {f}\n")?;
     }
     if files.is_empty() && seeds.is_empty() {
-        files = git_changed_files(".");
+        // Relative to the scan root, as `source_file` is: it may be below the git top.
+        files = git_changed_files(&super::lookup::source_root(&graph), true);
         if files.is_empty() {
             return Err(Error::Msg(
                 "no files given and no uncommitted changes detected (usage: graphify affected [file...|-] [--depth N] [--relation R])"
@@ -2967,8 +3045,16 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
     }
     let opts = query::AffectedOptions { depth, relations };
-    w!(stdout, "{}", affected_text(&g, &files, &seeds, &opts))
+    let report = affected_text(&g, &files, &seeds, &opts);
+    // A mistyped name is no "nothing is impacted"; a list from stdin or git may name deleted files.
+    if !names.is_empty() && !from_stdin && report == NO_CHANGED_NODES {
+        w!(stderr, "not found: {NO_CHANGED_NODES}")?;
+        return Err(Error::Exit(super::lookup::EXIT_NOT_FOUND));
+    }
+    w!(stdout, "{report}")
 }
+
+const NO_CHANGED_NODES: &str = "no graph nodes are defined in those files\n";
 
 /// The `changed`/`impacted` report of `affected` (also the MCP `affected` tool, #376).
 pub(super) fn affected_text(
@@ -2979,7 +3065,7 @@ pub(super) fn affected_text(
 ) -> String {
     let res = query::affected_seeds(g, files, seeds, opts);
     if res.changed.is_empty() {
-        return "no graph nodes are defined in those files\n".to_string();
+        return NO_CHANGED_NODES.to_string();
     }
     let mut out = String::new();
     for (title, ns) in [("changed", &res.changed), ("impacted", &res.impacted)] {
@@ -3057,9 +3143,23 @@ pub fn cmd_merge_driver(
     query::merge(base, current, other).map_err(msg)
 }
 
-/// Go `cmdValidate`: `validate`.
-pub fn cmd_validate(_args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let graph = default_graph_path();
+/// Go `cmdValidate`: `validate [graph.json | --graph path]`.
+pub fn cmd_validate(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let mut args = strs(args);
+    // A bare path is `--graph path`.
+    if args.len() == 1 && !args[0].starts_with('-') {
+        args.insert(0, "--graph".to_string());
+    }
+    let graph = match args.as_slice() {
+        [] => default_graph_path(),
+        [flag, p] if flag == "--graph" => safe_graph_path(p)?,
+        [a] if a.starts_with("--graph=") => safe_graph_path(&a["--graph=".len()..])?,
+        _ => {
+            return Err(Error::Msg(
+                "usage: graphify validate [graph.json | --graph path]".to_string(),
+            ));
+        }
+    };
     ensure_graph(&graph, &[], stderr)?;
     let (issues, nodes, links, unclassified) = query::validate(Path::new(&graph)).map_err(msg)?;
     let res = validate_report(&issues, nodes, links, &mut *stdout);
@@ -3096,7 +3196,7 @@ fn validate_report(
 
 /// Go `gitChangedFiles`: the files that differ from HEAD in the working tree; none if git fails.
 /// The repository is untrusted (D-440): no filter or hook runs, and a submodule is not entered.
-fn git_changed_files(root: &str) -> Vec<String> {
+fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     let dir = Path::new(root);
     let Some(off) = programs_off(dir).filter(|_| !git_may_fetch(dir)) else {
         return Vec::new();
@@ -3109,6 +3209,9 @@ fn git_changed_files(root: &str) -> Vec<String> {
         "--ignore-submodules=dirty",
         "HEAD",
     ]);
+    if relative {
+        cmd.arg("--relative");
+    }
     let Ok(out) = output_within(&mut cmd, GIT_TIMEOUT) else {
         return Vec::new();
     };

@@ -271,6 +271,24 @@ fn a_hook_is_replaced_not_truncated_and_keeps_its_mode() {
 }
 
 #[test]
+fn a_padded_graphify_out_is_trimmed() {
+    let r = Repo::new();
+    std::fs::create_dir(r.root.join("gout")).unwrap();
+    r.stub_hooks(&["post-commit"], "");
+    let out = Command::new("/bin/sh")
+        .arg(r.root.join(".git/hooks/post-commit"))
+        .current_dir(&r.root)
+        .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+        .env("GRAPHIFY_SKIP_HOOK", "0")
+        .env("GRAPHIFY_OUT", " gout\t")
+        .output()
+        .unwrap();
+    assert!(text(out.stderr).contains(STARTED));
+    assert!(r.recorded().starts_with("update "));
+    wait(|| !r.root.join("gout/.hook-lock").exists());
+}
+
+#[test]
 fn a_dead_lock_does_not_stop_the_rebuild() {
     let r = Repo::new();
     let lock = r.root.join("graphify-out/.hook-lock");
@@ -436,14 +454,14 @@ fn husky_hooks_go_to_the_user_directory() {
 /// #604 (D-441): `sh` and git expand nothing in the graphify path of the merge driver.
 #[test]
 fn merge_driver_path_is_not_expanded() {
-    assert_eq!(
-        driver_command("/o/graph ify"),
-        "\"/o/graph ify\" merge-driver %O %A %B"
-    );
+    assert!(driver_command("/o/graph ify").starts_with("g=\"/o/graph ify\"; "));
     let tmp = TempDir::new();
     let path = "/x/$(touch ran)`touch ran`$HOME%A/graphify";
     let driver = driver_command(path);
-    let word = driver.strip_suffix(" merge-driver %O %A %B").expect("args");
+    let (word, _) = driver
+        .strip_prefix("g=")
+        .and_then(|d| d.split_once("; [ -x "))
+        .expect("g=<word>;");
     // git turns `%%` back into `%` before `sh` sees the command
     let out = Command::new("sh")
         .arg("-c")
@@ -453,4 +471,63 @@ fn merge_driver_path_is_not_expanded() {
         .expect("sh");
     assert_eq!(out.stdout, path.as_bytes());
     assert!(!tmp.join("ran").exists());
+}
+
+/// The driver says why it fails; a silent exit 1 reads to git as a plain conflict.
+#[test]
+fn merge_driver_reports_a_missing_binary() {
+    let driver = driver_command("/gone/graphify");
+    assert!(!driver.replace("%O %A %B", "").contains('%'), "{driver}");
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(driver.replace("%O %A %B", "o a b"))
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("sh");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(out.stderr).contains("run graphify hook install again"));
+}
+
+#[test]
+fn a_moved_graphify_is_looked_up_on_path() {
+    let r = Repo::new();
+    r.graph_dir(&r.root);
+    let gone = r.tmp.join("gone/graphify");
+    let block = hook_script("post-commit", gone.to_str().unwrap(), "");
+    write_exec(
+        &r.root.join(".git/hooks/post-commit"),
+        format!("#!/bin/sh\n{block}").as_bytes(),
+    );
+    let bin = r.tmp.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_exec(
+        &bin.join("graphify"),
+        b"#!/bin/sh\n[ \"$1\" = --help ] && { echo '--ref REV'; exit; }\necho \"$1\" >>\"$0.out\"\n",
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(&r.root)
+        .args(["commit", "-q", "--allow-empty", "-m", "c"])
+        .env("PATH", path)
+        .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+        .env_remove("GRAPHIFY_OUT")
+        .status()
+        .expect("run git");
+    assert!(ok.success());
+    let out = bin.join("graphify.out");
+    wait(|| std::fs::read_to_string(&out).is_ok_and(|s| s == "update\n"));
+}
+
+#[test]
+fn hook_install_warns_when_hooks_path_points_elsewhere() {
+    let r = Repo::new();
+    let other = TempDir::new();
+    git_run(
+        &r.root,
+        &["config", "core.hooksPath", other.path().to_str().unwrap()],
+    );
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    hook_install(&r.root, &mut out, &mut err).unwrap();
+    assert!(text(err).contains("so these hooks are inactive"));
 }

@@ -4,7 +4,10 @@
 mod analyze;
 mod questions;
 
-pub use analyze::{Cycle, GodNode, Surprise, god_nodes, import_cycles, surprising};
+pub use analyze::{
+    Cycle, GodNode, Surprise, god_nodes, god_nodes_by, import_cycles, link_degrees, surprising,
+};
+pub(crate) use analyze::{is_real_node, method_ids};
 pub use questions::{Question, isolated_nodes, suggest_questions};
 
 #[cfg(test)]

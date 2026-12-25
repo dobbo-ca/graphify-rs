@@ -112,8 +112,8 @@ fn load_error_texts() {
         ("truncated", r#"{"nodes":["#, "unexpected end of JSON input"),
         (
             "wrong type",
-            r#"{"nodes":[{"id":"a"},{"id":1}]}"#,
-            "json: cannot unmarshal number into Go struct field Graph.nodes.1.id of type string",
+            r#"{"nodes":[{"id":"a"},{"id":{}}]}"#,
+            "json: cannot unmarshal object into Go struct field Graph.nodes.1.id of type string",
         ),
     ];
     for &(name, body, want) in CASES {

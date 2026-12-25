@@ -155,7 +155,14 @@ macro_rules! json_fields {
     (@skip $v:expr,) => {
         false
     };
-    (decode $ty:ty, $go_type:literal, { $($field:ident => $key:literal $($oe:ident)?),* $(,)? }) => {
+    (@read $d:ident, $v:expr,) => {
+        $d.value(&mut $v)
+    };
+    (@read $d:ident, $v:expr, $with:path) => {
+        $with($d, &mut $v)
+    };
+    // `= path` after a field reads it with that function instead of its `Unmarshal`.
+    (decode $ty:ty, $go_type:literal, { $($field:ident => $key:literal $($oe:ident)? $(= $with:path)?),* $(,)? }) => {
         $crate::json_fields!($ty, $go_type, { $($field => $key $($oe)?),* });
         impl $crate::json::Unmarshal for $ty {
             const GO_TYPE: &'static str = $go_type;
@@ -166,7 +173,7 @@ macro_rules! json_fields {
                 d: &mut $crate::json::DecodeState<'_>,
             ) -> ::core::result::Result<(), $crate::json::Error> {
                 d.read_struct(&[$($key),*], |d, key| {
-                    $( if key == $key { return d.value(&mut self.$field); } )*
+                    $( if key == $key { return $crate::json_fields!(@read d, self.$field, $($with)?); } )*
                     let _ = (d, key);
                     ::core::result::Result::Ok(())
                 })

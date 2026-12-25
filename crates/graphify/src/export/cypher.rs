@@ -1,6 +1,6 @@
 //! Upstream 0.9.126 `to_cypher` (`export.py`): an OpenCypher script from a graph.json.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use gostd::json::Value;
@@ -80,13 +80,23 @@ fn provenance(var: &str, row: &Row, fields: &[&str]) -> Vec<String> {
 /// The nodes and links of a graph.json (`edges` is the older name of `links`).
 pub(super) fn read_graph(path: &Path) -> Result<(Row, Vec<Row>, Vec<Row>), Error> {
     let top = read_object(path)?;
-    let nodes = rows(&top, "nodes");
+    let mut nodes = rows(&top, "nodes");
     let key = if matches!(top.get("links"), None | Some(Value::Null)) {
         "edges"
     } else {
         "links"
     };
     let links = rows(&top, key);
+    // As networkx, a node that only a link names is a node (#911).
+    let mut known: HashSet<String> = nodes.iter().filter_map(|n| text(n, "id")).collect();
+    for e in &links {
+        for k in ["source", "target", "_src", "_tgt"] {
+            if let Some(id) = text(e, k).filter(|id| known.insert(id.clone())) {
+                let v = e.get(k).cloned().unwrap_or(Value::String(id));
+                nodes.push(Row::from([("id".to_string(), v)]));
+            }
+        }
+    }
     Ok((top, nodes, links))
 }
 

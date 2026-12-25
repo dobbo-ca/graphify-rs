@@ -222,12 +222,10 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Go `yamlStr`: `s` as a YAML double-quoted scalar, its control characters dropped.
+/// Upstream `_yaml_str`: `s` as a YAML double-quoted scalar, escaped and never cut; `reflect`
+/// reads it back.
 fn yaml_str(s: &str) -> String {
-    let s = crate::security::sanitize_label(s)
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!("\"{s}\"")
+    format!("\"{}\"", crate::export::yaml(s))
 }
 
 /// Go `slugify`: `[^0-9a-zA-Z_]+` to `_` over the lowercased question, at most 50 bytes, `_`

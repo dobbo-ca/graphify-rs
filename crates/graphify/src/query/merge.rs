@@ -239,9 +239,9 @@ pub fn merge(base: &Path, current: &Path, other: &Path) -> Result<(), Error> {
         directed: cur.directed,
         multigraph: cur.multigraph,
         graph,
-        // Go appends to nil slices: none is `null`.
-        nodes: (!nodes.is_empty()).then_some(nodes),
-        links: (!links.is_empty()).then_some(links),
+        // D-663: none is `[]`, as upstream writes; Go appends to nil slices and writes `null`.
+        nodes: Some(nodes),
+        links: Some(links),
         edges: RawMessage::default(),
         hyperedges: top,
         built_at_commit: cur.built_at_commit,

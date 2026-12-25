@@ -351,3 +351,29 @@ fn test_hyperedge_label_cannot_close_bold_or_link() {
     let want = r"- **A\*\* https\://evil.example www\.evil.example \_b\_ \~c\~** ";
     assert!(md.contains(want), "{md}");
 }
+
+/// The header holds no host path; docstrings and qualified file nodes are no members; the
+/// summary counts what is omitted and gives the INFERRED average.
+#[test]
+fn test_report_header_members_and_summary() {
+    let mut g = Graph::new();
+    g.add_node(node("r", "run()", "src/main.py"));
+    g.add_node(node("h", "helper", "src/main.py"));
+    g.add_node(node("f", "a/index.ts", "src/a/index.ts"));
+    let mut doc = node("d", "A docstring.", "src/main.py");
+    doc.file_type = "rationale".into();
+    g.add_node(doc);
+    let mut e = edge("r", "h", Relation::CALLS, Confidence::INFERRED);
+    e.confidence_score = 0.8;
+    g.add_edge(e);
+    let c = BTreeMap::from([(0, ["r", "h", "f", "d"].map(Text::from).to_vec())]);
+    let out = generate(&g, &c, "/home/u/proj", "", &Corpus::default());
+    for want in [
+        "# Graph Report - proj\n",
+        "1 communities (0 shown, 1 thin omitted)",
+        "100% INFERRED · 0% AMBIGUOUS · INFERRED: 1 edges (avg confidence: 0.8)",
+        "## Communities (1 total, 1 thin omitted)",
+    ] {
+        assert!(out.contains(want), "{want:?} not in {out}");
+    }
+}

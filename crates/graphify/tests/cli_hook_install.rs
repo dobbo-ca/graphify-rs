@@ -107,3 +107,29 @@ fn an_exported_work_tree_is_the_top() {
     assert!(hooks.join("post-commit").exists(), "{}", r.stdout);
     assert!(common::read(&home.join(".gitattributes")).contains("merge=graphify"));
 }
+
+/// D-664: a scope flag of upstream names what does the same here.
+#[test]
+fn an_upstream_scope_flag_gets_a_hint() {
+    let d = TempDir::new();
+    let r = run_in(d.path(), &["build", ".", "--no-gitignore"], &[]);
+    assert_eq!(r.code, Some(2));
+    assert!(r.stderr.contains(".graphifyignore"), "{}", r.stderr);
+}
+
+/// The merge line names the graph `build` writes, however `GRAPHIFY_OUT` is spelled.
+#[test]
+fn the_merge_line_reads_graphify_out_as_build_does() {
+    for (value, out) in [(".", "graphify-out"), (" gout ", "gout")] {
+        let d = TempDir::new();
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+        let r = run_in(d.path(), &["hook", "install"], &[("GRAPHIFY_OUT", value)]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        let attrs = common::read(&d.join(".gitattributes"));
+        assert_eq!(
+            gostd::strings::trim_space(&attrs),
+            format!("{out}/graph.json merge=graphify")
+        );
+    }
+}

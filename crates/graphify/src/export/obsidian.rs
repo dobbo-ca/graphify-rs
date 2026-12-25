@@ -82,7 +82,7 @@ pub(super) fn tag(name: &str) -> String {
 }
 
 /// Upstream `_yaml_str`: `s` inside a double-quoted YAML scalar.
-fn yaml(s: &str) -> String {
+pub(crate) fn yaml(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {

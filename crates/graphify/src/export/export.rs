@@ -12,6 +12,7 @@ use gostd::strings::{bytes_trim_space, to_lower};
 use gostd::unicode::{self, MN};
 use gostd::xtext::norm::nfkd;
 
+use super::cypher::py_str;
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::detect;
@@ -136,7 +137,7 @@ gostd::json_fields!(decode JsonNode, "export.jsonNode", {
     community_name => "community_name" omitempty,
     norm_label => "norm_label",
     computed_name => "computed_name" omitempty,
-    attributes => "attributes" omitempty,
+    attributes => "attributes" omitempty = crate::model::read_attributes,
 });
 
 /// Go `jsonLink` (`export.go:55`). `source_location` is the text of Go's `model.Loc`.
@@ -330,8 +331,9 @@ pub fn write_communities(
         for n in nodes {
             let Value::Object(n) = n else { continue };
             let community = match n.get("id") {
-                Some(Value::String(id)) => nc.get(id.as_str()).copied(),
-                _ => None,
+                // a numeric id of a foreign graph.json keeps its community (#911)
+                Some(id) => nc.get(py_str(id).as_str()).copied(),
+                None => None,
             };
             n.remove("community_name");
             if let Some(c) = community {
@@ -462,7 +464,8 @@ pub(super) fn write_json(
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
-        append_json_link(b, &to_json_link(&edges[i]), &edges[i].predicates)
+        let e = &edges[i];
+        append_json_link(b, &to_json_link(e), &e.predicates, &e.also_seen)
     })?;
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
@@ -509,8 +512,8 @@ fn write_chunks(
     enc: &ChunkEncoder<'_>,
 ) -> Result<(), Error> {
     if n == 0 {
-        // The whole-document encoder saw a nil slice here.
-        w.write_all(b"null")?;
+        // D-663: an empty list, as upstream writes; Go writes its nil slice as `null`.
+        w.write_all(b"[]")?;
         return Ok(());
     }
     let workers = workers.max(1);
@@ -602,9 +605,14 @@ fn append_json_node(
     Ok(())
 }
 
-/// Go `appendJSONLink` (`export.go:253`). `predicates` is [`Edge::predicates`]; no export reads
-/// them back, so [`JsonLink`] does not decode them.
-fn append_json_link(b: &mut Vec<u8>, l: &JsonLink, predicates: &str) -> Result<(), JsonError> {
+/// Go `appendJSONLink` (`export.go:253`). `predicates` is [`Edge::predicates`] and `also_seen`
+/// [`Edge::also_seen`]; no export reads them back, so [`JsonLink`] does not decode them.
+fn append_json_link(
+    b: &mut Vec<u8>,
+    l: &JsonLink,
+    predicates: &str,
+    also_seen: &[Loc],
+) -> Result<(), JsonError> {
     b.extend_from_slice(b",\n    {\n      \"source\": ");
     append_json_string(b, &l.source);
     b.extend_from_slice(b",\n      \"target\": ");
@@ -627,6 +635,18 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink, predicates: &str) -> Result<(
             append_json_string(b, p);
             b.extend_from_slice(b",\n          \"source_location\": ");
             append_json_string(b, at);
+            b.extend_from_slice(b"\n        }");
+            sep = ",";
+        }
+        b.extend_from_slice(b"\n      ]");
+    }
+    if !also_seen.is_empty() {
+        b.extend_from_slice(b",\n      \"also_seen\": [");
+        let mut sep = "";
+        for at in also_seen {
+            b.extend_from_slice(sep.as_bytes());
+            b.extend_from_slice(b"\n        {\n          \"source_location\": ");
+            at.append_json(b);
             b.extend_from_slice(b"\n        }");
             sep = ",";
         }
@@ -961,7 +981,7 @@ fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
 
 /// Go `normLabel` (`export.go:441`): NFKD (x/text, Unicode 15), drop `unicode.Mn` (Unicode 17),
 /// `strings.ToLower` (Unicode 17).
-pub(super) fn norm_label(label: &str) -> String {
+pub(crate) fn norm_label(label: &str) -> String {
     let b: String = nfkd(label)
         .chars()
         .filter(|&r| !unicode::is(&MN, r))

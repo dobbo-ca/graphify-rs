@@ -63,8 +63,8 @@ same() {
       g=$(mktemp)
       sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
       cmp -s "$g" "$2"; r=$?
-      # D-206: Rust ranks no Markdown heading, so its list has rows from below Go's cut. Without the
-      # rows Rust lacks whose label is a heading in Go's graph.json, the Go rows must be its first
+      # D-206, D-632: Rust ranks no Markdown heading and no method, so its list has rows from below
+      # Go's cut. Without the rows Rust lacks whose label is one of those in Go's graph.json, the Go rows must be its first
       # ones, in order. One row per line, without the rank and the title (Rust prints none for an
       # empty list).
       rows() {
@@ -72,10 +72,16 @@ same() {
           !j { print; next }
           /^  }/ { print r; r = ""; next } { r = r $0 }'
       }
-      # the labels of Go's headings: JSON strings, and as the text rows print them
+      # the labels of Go's headings, and of its methods (D-632: the targets of `method` links, and `Type.name()` under `contains`): JSON
+      # strings, and as the text rows print them
       heads() {
-        awk '/^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l) }
-          /^      "file_type": "heading"/ { print l }' "$1" |
+        awk '/^      "id": / { id = $0; sub(/^      "id": /, "", id) }
+          /^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l); label[id] = l }
+          /^      "file_type": "heading"/ { print l }
+          /^      "source": / { s = $0; sub(/^      "source": /, "", s) }
+          /^      "target": / { t = $0; sub(/^      "target": /, "", t) }
+          /^      "relation": "contains"/ { if (label[t] ~ /\(\)$/ && index(label[t], label[s] ".") == 1) print label[t] }
+          /^      "relation": "method"/ { if (label[t] ~ /\(\)$/) print label[t] }' "$1" |
           sed -e p -e 's/\\u0026/\&/g; s/\\u003c/</g; s/\\u003e/>/g; s/\\\(["\\]\)/\1/g'
       }
       if [ $r != 0 ]; then
@@ -94,6 +100,13 @@ same() {
   *.stderr)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
     case $c in
+    # D-046: an ambiguity list names each node id, and offers `file::Symbol` only where it works
+    explain | path)
+      t=$(mktemp); g=$(mktemp)
+      x='s/, id [^ ,)]+\)/)/g;s#with path/to/file::Symbol or the exact node ID#with the exact node ID#'
+      sed -E "$x" "$1" > "$g"
+      sed -E "$x" "$2" > "$t"
+      cmp -s "$g" "$t"; r=$?; rm -f "$t" "$g"; [ $r = 0 ] && return 0 ;;
     build | update)
       t=$(mktemp)
       grep -v -e '^\[graphify\] warning: [0-9]* of [0-9]* files seen (' \
@@ -154,9 +167,12 @@ rm -f "$t" "$u"
 
 # git config of `hook install`. D-320, D-321: the hook files and the `hook` transcripts differ from
 # Go's on purpose and are not compared (063, 064 in the skip list above)
-for f in gitattributes gitconfig.txt; do
-  diff "$go/hook/$f" "$rs/hook/$f" || bad "hook/$f"
-done
+diff "$go/hook/gitattributes" "$rs/hook/gitattributes" || bad hook/gitattributes
+# D-661: the merge driver falls back to PATH when the pinned binary is gone; compare what it runs
+t=$(mktemp)
+sed -E 's/^(merge\.graphify\.driver )g=("[^"]*"); .*; "\$g" (merge-driver .*)$/\1\2 \3/' "$rs/hook/gitconfig.txt" > "$t"
+diff "$go/hook/gitconfig.txt" "$t" || bad hook/gitconfig.txt
+rm -f "$t"
 
 # /work copies the Rust side made (the merge-driver result). D-179: all are made from the ggo
 # graph.json, whose colliding .md file labels differ from Go's, so none is compared byte for byte

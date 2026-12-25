@@ -407,3 +407,25 @@ fn show_parse_errors_and_wrappers_do_not_move_the_end() {
         );
     }
 }
+
+#[test]
+fn show_reads_a_moved_tree_with_a_relative_graphify_out() {
+    let d = TempDir::new();
+    d.write("tree/a.py", "def alpha():\n    pass\n");
+    d.write(
+        "tree/gout/graph.json",
+        r#"{"nodes":[{"id":"a","label":"alpha()","file_type":"code","source_file":"a.py","source_location":"L1"}],"links":[]}"#,
+    );
+    // the marker of where the tree was before it moved
+    d.write("tree/gout/.graphify_root", "/nonexistent/tree");
+    // the caller's own output directory
+    d.write("gout/graph.json", r#"{"nodes":[],"links":[]}"#);
+    let args = ["show", "alpha", "--graph", "tree/gout/graph.json"];
+    let r = run_in(d.path(), &args, &[("GRAPHIFY_OUT", "gout")]);
+    assert!(
+        r.stdout.contains("def alpha():"),
+        "{}{}",
+        r.stdout,
+        r.stderr
+    );
+}

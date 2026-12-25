@@ -81,28 +81,32 @@ fn test_cmd_explain_path_graph_override() {
     );
 }
 
-// The --graph override on explain and path is contained: a path escaping graphify-out is
-// rejected.
+// D-600: a --graph path typed on the command line may be any regular file.
 #[test]
-fn test_cmd_explain_path_graph_traversal() {
+fn test_cmd_explain_path_graph_outside_graphify_out() {
     let dir = TempDir::new();
+    let other = TempDir::new();
     graph(
-        &dir,
-        "graphify-out/graph.json",
-        r#"{"nodes":[{"id":"alpha","label":"alpha"}],"links":[]}"#,
+        &other,
+        "global-graph.json",
+        r#"{"nodes":[{"id":"alpha","label":"alpha","file_type":"code","source_file":"a.py","source_location":"L1"},{"id":"beta","label":"beta"}],"links":[{"source":"alpha","target":"beta","relation":"calls"}]}"#,
     );
-    let secret = dir.write("secrets.json", r#"{"nodes":[],"links":[]}"#);
-    let cwd = dir.path();
-    let in_cwd = cwd.join("secrets.json");
-    for p in [s(&secret), "../secrets.json", s(&in_cwd)] {
-        fails(
-            &go(cwd, &["explain", "alpha", "--graph", p]),
-            &format!("explain --graph {p}"),
-        );
-        fails(
-            &go(cwd, &["path", "alpha", "alpha", "--graph", p]),
-            &format!("path --graph {p}"),
-        );
+    let outside = other.join("global-graph.json");
+    // The working directory has no graphify-out.
+    for args in [
+        &["explain", "alpha", "--graph"][..],
+        &["path", "alpha", "beta", "--graph"],
+        &["def", "alpha", "--graph"],
+        &["validate"],
+    ] {
+        let args = [args, &[s(&outside)]].concat();
+        ok(&go(dir.path(), &args), &format!("{args:?}"));
+    }
+    ok(&go(dir.path(), &["diff", s(&outside), s(&outside)]), "diff");
+    for p in [s(&other.join("none.json")), s(other.path())] {
+        let r = go(dir.path(), &["explain", "alpha", "--graph", p]);
+        fails(&r, p);
+        assert!(r.stderr.contains("graph file not found"), "{}", r.stderr);
     }
 }
 

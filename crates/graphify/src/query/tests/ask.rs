@@ -480,7 +480,7 @@ fn test_ask_mutual_context_self_loop() {
         ],
     ));
     let want = [
-        "EDGE alpha() --calls [EXTRACTED]--> bravo() at=m.py:L5",
+        "EDGE alpha() --calls [EXTRACTED context=call]--> bravo() at=m.py:L5",
         "EDGE bravo() --calls [EXTRACTED]--> alpha() at=m.py:L9",
         "EDGE alpha() --references [EXTRACTED]--> bravo() at=m.py:L4",
     ];
@@ -847,4 +847,160 @@ fn test_ask_adjacent_words_name_a_compound_identifier() {
     ));
     assert_eq!(ranked(&g, "lookup store")[0].id, "ls");
     assert_eq!(ranked(&g, "cache lookup cache store")[0].id, "cache");
+}
+
+/// #909: accented, Korean, voiced-kana, snake_case and unspaced Chinese questions find nodes.
+#[test]
+fn test_ask_folds_and_splits_the_question() {
+    // norm_label as graph.json writes it: NFKD without marks
+    let node = |id: &str, label: &str, norm: &str| {
+        format!(
+            r#"{{"id":"{id}","label":"{label}","norm_label":"{norm}","source_file":"k.md","source_location":"L1"}}"#
+        )
+    };
+    let g = load_json(&graph_json(
+        &[
+            node("cafe", "Café Setup", "cafe setup"),
+            node(
+                "ko",
+                "사용자 인증",
+                "\u{1109}\u{1161}\u{110b}\u{116d}\u{11bc}\u{110c}\u{1161} \u{110b}\u{1175}\u{11ab}\u{110c}\u{1173}\u{11bc}",
+            ),
+            node("ja", "データ", "テ\u{30fc}タ"),
+            node("cfg", "parseConfig()", "parseconfig()"),
+            node("zh", "支付流程", "支付流程"),
+        ],
+        &[],
+    ));
+    for (q, label) in [
+        ("café", "Café Setup"),
+        ("사용자", "사용자 인증"),
+        ("データ", "データ"),
+        ("parse_config", "parseConfig()"),
+        ("支付怎么处理", "支付流程"),
+    ] {
+        let out = ask(&g, q, false, 1, 2000, &[]);
+        assert!(out.contains(&format!("NODE {label}")), "{q}: {out}");
+    }
+}
+
+/// #909: context names and aliases filter, call words infer the filter, and it is dropped when
+/// the seeds would keep no edge.
+#[test]
+fn test_ask_context_filters() {
+    let ctx = |c: &str| format!(r#","context":"{c}""#);
+    let g = load_json(&graph_json(
+        &[
+            node_json("h", "helper()", "a.py", "L1"),
+            node_json("m", "main()", "b.py", "L1"),
+            node_json("f", "b.py", "b.py", "L1"),
+            node_json("x", "lonely()", "c.py", "L1"),
+        ],
+        &[
+            link_json("m", "h", "calls", "EXTRACTED", "b.py", "L2", &ctx("call")),
+            link_json(
+                "f",
+                "h",
+                "imports",
+                "EXTRACTED",
+                "b.py",
+                "L1",
+                &ctx("import"),
+            ),
+            link_json("f", "x", "contains", "EXTRACTED", "c.py", "L1", ""),
+        ],
+    ));
+    let run = |q: &str, r: &[&str]| ask(&g, q, false, 1, 2000, &rels(r));
+    for (q, r, header) in [
+        (
+            "helper",
+            &["call"][..],
+            "Context: call (explicit) | 2 nodes",
+        ),
+        (
+            "helper",
+            &["imports"],
+            "Context: import (explicit) | 2 nodes",
+        ),
+        (
+            "who calls helper",
+            &[],
+            "Context: call (heuristic) | 2 nodes",
+        ),
+    ] {
+        let out = run(q, r);
+        assert!(out.contains(header), "{q} {r:?}: {out}");
+    }
+    assert!(run("helper", &["call"]).contains("[EXTRACTED context=call]--> helper()"));
+    let none = run("helper", &["field"]);
+    assert!(
+        none.contains("Context: field (explicit, matched 0 edges)"),
+        "{none}"
+    );
+    let fallback = run("who calls lonely", &[]);
+    assert!(
+        !fallback.contains("Context:") && fallback.contains("--contains"),
+        "{fallback}"
+    );
+}
+
+/// #909: a `_` word that is a node id, a directory or a value's name stays whole, a relation
+/// word seeds nothing beside other words, and a filter only values pass reads them.
+#[test]
+fn test_ask_underscore_words_and_relation_words() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("src_a_run", "A.run()", "src/a.py", "L2"),
+            node_json("run_a", "run_a()", "src/b.py", "L1"),
+            node_json("core", "core()", "src/b.py", "L5"),
+            node_json("pay", "charge()", "billing_core/pay.py", "L1"),
+            node_json("rec", "Record", "model.py", "L1"),
+            node_json("total", "calls_total()", "util.py", "L1"),
+            node_json("conf", "Conf", "conf.py", "L1"),
+            node_json("head", "Max Size", "g.md", "L1"),
+            r#"{"id":"max","label":"MAX_SIZE","source_file":"conf.py","attributes":{"py_value":"var"}}"#
+                .to_string(),
+        ],
+        &[link_json(
+            "conf", "max", "defines", "EXTRACTED", "conf.py", "L2", "",
+        )],
+    ));
+    let run = |q: &str, r: &[&str]| ask(&g, q, false, 1, 2000, &rels(r));
+    for (q, start) in [
+        ("src_a_run", "Start: ['A.run()']"),
+        ("billing_core", "Start: ['charge()']"),
+        ("who calls Record", "Start: ['Record']"),
+        ("MAX_SIZE", "Start: ['MAX_SIZE']"),
+    ] {
+        let out = run(q, &[]);
+        assert!(out.contains(start), "{q}: {out}");
+    }
+    let out = run("Conf", &["defines"]);
+    assert!(
+        out.contains("Context: defines (explicit) | 2 nodes"),
+        "{out}"
+    );
+}
+
+#[test]
+fn test_query_terms_drop_short_ascii_pieces_of_a_mixed_token() {
+    let got = query_terms("读取config文件");
+    assert!(got.contains(&"读取".to_string()), "{got:?}");
+    assert!(!got.iter().any(|t| t == "co" || t == "fi"), "{got:?}");
+}
+
+#[test]
+fn test_ask_seeds_named_classes_beside_the_fused_identifier() {
+    let nodes = [
+        node_json("f", "UserService", "facade.py", "L1"),
+        node_json("u", "User", "user.py", "L1"),
+        node_json("s", "Service", "service.py", "L1"),
+    ];
+    let g = load_str(&graph_json(&nodes, &[]));
+    let out = ask(&g, "how do User and Service relate", false, 2, 2000, &[]);
+    let start = out.lines().find(|l| l.contains("Start:")).unwrap_or("");
+    assert!(
+        start.contains("'User',") && start.contains("'Service'"),
+        "want both named classes seeded: {out}"
+    );
 }

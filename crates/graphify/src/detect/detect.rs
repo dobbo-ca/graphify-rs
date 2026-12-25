@@ -313,6 +313,30 @@ const SKIP_DIR_SUFFIXES: &[&str] = &[".egg-info", "_venv"];
 
 /// Go `graphifyOut`: the output dir.
 const GRAPHIFY_OUT: &str = "graphify-out";
+
+/// `$GRAPHIFY_OUT`, trimmed; every read goes through here. `None` when unset, blank, or (with a
+/// warning, once) a name of the project itself or a parent of it, as upstream `_out_from_env`.
+pub(crate) fn graphify_out_env() -> Option<OsString> {
+    let mut v = std::env::var_os("GRAPHIFY_OUT")?;
+    if let Some(s) = v.to_str() {
+        v = gostd::strings::trim_space(s).into();
+    }
+    if v.is_empty() {
+        return None;
+    }
+    let norm = gostd::filepath::clean(&v.to_string_lossy());
+    if norm == "." || norm.split('/').all(|p| p == "..") {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: GRAPHIFY_OUT='{}' points at the project or a parent of it; using 'graphify-out' instead",
+                v.to_string_lossy()
+            );
+        });
+        return None;
+    }
+    Some(v)
+}
 /// Go `memoryDir`: under `graphify-out`, the Q&A docs `graphify save-result` writes back.
 const MEMORY_DIR: &str = "graphify-out/memory";
 
@@ -472,7 +496,7 @@ impl Env {
         };
         let home = var("HOME");
         let mut env = Env {
-            graphify_out: std::env::var_os("GRAPHIFY_OUT"),
+            graphify_out: graphify_out_env(),
             // os.Getwd, cleaned (filepath.Abs(".")); absPhys resolves it before use.
             cwd: gostd::filepath::abs(Path::new(".")).ok(),
             config_home: var("XDG_CONFIG_HOME")

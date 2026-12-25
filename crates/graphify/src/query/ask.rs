@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
-use gostd::strings::{fields, to_lower};
+use gostd::strings::{fields, to_lower, trim_space};
 
 use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
 use crate::security::sanitize_label;
@@ -27,24 +27,42 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
-    if let Some(named) = without_values(g) {
-        let out = ask(&named, question, dfs, depth, token_budget, relations);
+    let run = |from: &Graph| {
+        ask_inner(
+            from,
+            g,
+            question,
+            dfs,
+            depth,
+            token_budget,
+            relations,
+            None,
+            true,
+        )
+    };
+    if let Some(named) = without_values(g, relations) {
+        let out = run(&named);
         if out != NO_MATCH {
             return out;
         }
     }
-    ask_inner(g, question, dfs, depth, token_budget, relations, None, true)
+    run(g)
 }
 
 const NO_MATCH: &str = "No matching nodes found.";
 
 /// D-265, D-266: `g` without the Python values and the Ruby constants and `attr_*` names, `None`
 /// when it has none. `ask` reads this graph first, so a value takes no seed, score or budget from
-/// another node and makes no hub of its class; it reads `g` when nothing matches.
-fn without_values(g: &Graph) -> Option<Graph> {
+/// another node and makes no hub of its class; it reads `g` when nothing matches, and `None` is
+/// also the answer when only `g` has a link the filter `relations` keeps.
+fn without_values(g: &Graph, relations: &[String]) -> Option<Graph> {
     let ruby = g.ruby_members();
     let value = |n: &Node| n.is_value() || ruby.contains(n.id.as_str());
-    g.nodes.iter().any(value).then(|| g.without_nodes(value))
+    let named = g.nodes.iter().any(value).then(|| g.without_nodes(value))?;
+    let lost = relation_set(relations).is_some_and(|w| {
+        !named.links.iter().any(|l| keeps(&w, l)) && g.links.iter().any(|l| keeps(&w, l))
+    });
+    (!lost).then_some(named)
 }
 
 /// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
@@ -69,34 +87,29 @@ pub fn ask_cli(
     demote_docs: bool,
 ) -> Result<String, Error> {
     if seeds.is_empty() {
-        if let Some(named) = without_values(g) {
-            let out = ask_cli(
-                &named,
+        let run = |from: &Graph| {
+            if let Some(e) = name_refusal(from, question) {
+                return Err(Error::Ambiguous(e));
+            }
+            Ok(ask_inner(
+                from,
+                g,
                 question,
                 dfs,
                 depth,
                 token_budget,
                 relations,
-                seeds,
+                Some(None),
                 demote_docs,
-            );
+            ))
+        };
+        if let Some(named) = without_values(g, relations) {
+            let out = run(&named);
             if !matches!(&out, Ok(s) if s == NO_MATCH) {
                 return out;
             }
         }
-        if let Some(e) = name_refusal(g, question) {
-            return Err(Error::Ambiguous(e));
-        }
-        return Ok(ask_inner(
-            g,
-            question,
-            dfs,
-            depth,
-            token_budget,
-            relations,
-            Some(None),
-            demote_docs,
-        ));
+        return run(g);
     }
     let (mut ids, mut unresolved) = (Vec::<String>::new(), Vec::<String>::new());
     for s in seeds {
@@ -111,9 +124,11 @@ pub fn ask_cli(
         return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
     }
     // a seed that is a value needs the whole graph
-    let named = without_values(g).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
+    let named =
+        without_values(g, relations).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
     Ok(ask_inner(
         named.as_ref().unwrap_or(g),
+        g,
         question,
         dfs,
         depth,
@@ -128,7 +143,7 @@ pub fn ask_cli(
 /// or by member tail (`nonce` and `A.nonce()` both end in the tail `nonce`). graphify-go labels
 /// are `Class.member()`, so whole-label equality alone would never fire.
 fn name_refusal(g: &Graph, question: &str) -> Option<AmbiguousError> {
-    let q = to_lower(&fields(question).join(" "));
+    let q = fold(&fields(question).join(" "));
     let q = q.trim_end_matches(['(', ')']);
     if q.is_empty() {
         return None;
@@ -153,6 +168,8 @@ type Explicit = Option<Option<(Vec<String>, Vec<String>)>>;
 #[allow(clippy::too_many_arguments)]
 fn ask_inner(
     g: &Graph,
+    // `g` with the values that `g` may lack
+    all: &Graph,
     question: &str,
     dfs: bool,
     depth: i64,
@@ -166,8 +183,14 @@ fn ask_inner(
     let (seeds, unresolved) = match explicit.flatten() {
         Some(x) => x,
         None => {
-            let terms = query_terms(question);
-            let qs = score_query(g, &terms, Some((question, demote_docs)));
+            let terms = split_words(all, &query_terms(question));
+            let mut qs = score_query(g, &terms, Some((question, demote_docs)));
+            // D-120: a relation word seeds no node of its own beside other words, so
+            // `who calls Record` does not start at `calls_total()`
+            let relational = |t: &str| CONTEXT_HINTS.iter().any(|(_, h)| h.contains(&t));
+            if terms.iter().any(|t| !relational(t)) {
+                qs.per_term.retain(|(t, _)| !relational(t));
+            }
             let seeds = pick_seeds_per_term(g, &qs.ranked, &qs.per_term);
             scores = Some(
                 qs.ranked
@@ -181,7 +204,35 @@ fn ask_inner(
     if seeds.is_empty() {
         return NO_MATCH.to_string();
     }
-    let want = relation_set(relations);
+    let mut want = relation_set(relations);
+    let mut context = String::new();
+    if let Some(w) = &want {
+        let none = if g.links.iter().any(|l| keeps(w, l)) {
+            ""
+        } else {
+            ", matched 0 edges"
+        };
+        let mut names = Vec::new();
+        for r in relations.iter().map(|r| fold(trim_space(r))) {
+            let name = context_alias(&r).to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        context = format!("Context: {} (explicit{none}) | ", names.join(", "));
+    } else {
+        // D-161: inferred only from the clear relation words, and dropped when it would leave
+        // the seeds without an edge
+        let names = infer_context(question);
+        let w: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+        if g.links
+            .iter()
+            .any(|l| keeps(&w, l) && (seeds.contains(&l.source) || seeds.contains(&l.target)))
+        {
+            context = format!("Context: {} (heuristic) | ", names.join(", "));
+            want = Some(w);
+        }
+    }
     let (adj, deg) = relation_adj(g, want.as_ref());
     let (mode, (nodes, edges)) = if dfs {
         ("DFS", dfs_traverse(g, &adj, &deg, &seeds, depth))
@@ -198,14 +249,14 @@ fn ask_inner(
         format!(" | Unresolved seeds (skipped): [{}]", names.join(", "))
     };
     let header = format!(
-        "Traversal: {mode} depth={depth} | Start: [{}] | {} nodes found{skipped}\n\n",
+        "Traversal: {mode} depth={depth} | Start: [{}] | {context}{} nodes found{skipped}\n\n",
         seed_labels.join(", "),
         nodes.len()
     );
     // only the subgraph's links, to keep big graphs cheap
     let mut pairs: HashMap<(&str, &str), Vec<&Link>> = HashMap::new();
     for l in &g.links {
-        if want.as_ref().is_none_or(|w| l.matches(|r| w.contains(r)))
+        if want.as_ref().is_none_or(|w| keeps(w, l))
             && nodes.contains(&l.source)
             && nodes.contains(&l.target)
         {
@@ -406,7 +457,17 @@ pub(super) fn query_terms(question: &str) -> Vec<String> {
     let mut searchable = Vec::new();
     for raw in fields(question) {
         for tok in WORD_RE.find_all_string(&to_lower(raw), -1) {
-            if is_searchable(tok) {
+            // Chinese has no spaces: two-character pieces, then the whole word (upstream
+            // `_segment_chinese` without jieba)
+            let chinese = tok.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            if chinese {
+                let chars: Vec<char> = tok.chars().collect();
+                if chars.len() > 2 {
+                    let pieces = chars.windows(2).map(String::from_iter);
+                    searchable.extend(pieces.filter(|s| is_searchable(s)));
+                }
+            }
+            if chinese || is_searchable(tok) {
                 searchable.push(tok.to_string());
             }
         }
@@ -494,7 +555,7 @@ const FILE_SUFFIXES: &[&str] = &[
 ];
 
 /// Upstream `_search_tokens` of an already lowercased text: letter and digit runs, `_` a separator.
-fn search_tokens(low: &str) -> Vec<String> {
+pub(super) fn search_tokens(low: &str) -> Vec<String> {
     WORD_RE
         .find_all_string(low, -1)
         .iter()
@@ -551,10 +612,45 @@ fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
     1.0
 }
 
+/// D-120: `terms`, folded, a word with `_` split into its parts when no node has it in a scored
+/// field (label, source file, attributes) or as its id, so `parse_config` finds `parseConfig`;
+/// upstream splits every one. The stopword and length filters of `query_terms` run before, on
+/// the words as typed.
+fn split_words(g: &Graph, terms: &[String]) -> Vec<String> {
+    let held = |t: &str| {
+        g.nodes.iter().any(|n| {
+            norm_label(n).contains(t)
+                || fold(&n.source_file).contains(t)
+                || attributes_text(n).contains(t)
+                || fold(&n.id) == t
+        })
+    };
+    terms
+        .iter()
+        .map(|t| fold(t))
+        .flat_map(|t| {
+            if t.contains('_') && !held(&t) {
+                search_tokens(&t)
+            } else {
+                vec![t]
+            }
+        })
+        .collect()
+}
+
 /// Upstream `_score_query`. `query` is `Some((question, demote_docs))` for `ask`: tests and docs
 /// are demoted, a question that is a qualified name (`A.nonce()`) outranks its tail twins, and
 /// the best node of each term is recorded; `None` scores as Go does.
 pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
+    // Folded as the labels are (upstream `_score_query`).
+    let raw: Vec<String> = terms.iter().map(|t| fold(t)).collect();
+    let mut seen = HashSet::new();
+    let terms: Vec<String> = raw
+        .iter()
+        .filter(|t| seen.insert(t.as_str()))
+        .cloned()
+        .collect();
+    let terms = terms.as_slice();
     let idf = compute_idf(g, terms);
     let joined = terms.join(" ");
     let mut joined_w = 1.0;
@@ -569,7 +665,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
         let words: HashSet<String> = terms.iter().flat_map(|t| search_tokens(t)).collect();
         keep_tests = TEST_WORDS.iter().any(|w| words.contains(*w));
         keep_docs = !demote || DOC_WORDS.iter().any(|w| words.contains(*w));
-        let q = to_lower(&fields(question).join(" "));
+        let q = fold(&fields(question).join(" "));
         if q.contains(['.', ':']) {
             qname = q.trim_end_matches(['(', ')']).to_string();
         }
@@ -578,7 +674,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
     // as (spaced, fused, weight). From the terms as typed: no pair skips a repeated word.
     let mut pairs: Vec<(String, String, f64)> = Vec::new();
     if query.is_some() {
-        for w in terms.windows(2) {
+        for w in raw.windows(2) {
             let (spaced, fused) = (format!("{} {}", w[0], w[1]), w.concat());
             if !pairs.iter().any(|p| p.0 == spaced) {
                 pairs.push((
@@ -596,9 +692,9 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
     for nd in &g.nodes {
         let norm = norm_label(nd);
         let bare = norm.trim_end_matches(['(', ')']);
-        let source = to_lower(&nd.source_file);
+        let source = fold(&nd.source_file);
         let attrs = attributes_text(nd);
-        let nid_lower = to_lower(&nd.id);
+        let nid_lower = fold(&nd.id);
         let weight = if query.is_some() {
             path_weight(nd, keep_tests, keep_docs)
         } else {
@@ -708,7 +804,9 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
 /// Upstream `_pick_seeds` with `best_seed_by_term`: [`pick_seeds`], then the best node of each
 /// term no seed already carries in its label, so one term's collision cannot starve the others
 /// (#1445). Upstream skips a winner only when a seed shares its label; here a seed that holds
-/// the term in its label covers it, so `A.nonce()` does not pull in `B.nonce()` (D-120).
+/// the term in its label covers it, so `A.nonce()` does not pull in `B.nonce()` (D-120). A
+/// winner named exactly by the term is covered only by a seed of that name, so `UserService`
+/// does not hide `User`.
 fn pick_seeds_per_term(
     g: &Graph,
     scored: &[ScoredNode],
@@ -716,9 +814,18 @@ fn pick_seeds_per_term(
 ) -> Vec<String> {
     let mut seeds = pick_seeds(g, scored, 3, 0.2);
     for (term, id) in per_term {
+        let named = |id: &String| {
+            g.node(id)
+                .is_some_and(|n| norm_label(n).trim_end_matches(['(', ')']) == term)
+        };
+        let exact = named(id);
         let covered = seeds.iter().any(|s| {
-            g.node(s)
-                .is_some_and(|n| norm_label(n).contains(term.as_str()))
+            if exact {
+                named(s)
+            } else {
+                g.node(s)
+                    .is_some_and(|n| norm_label(n).contains(term.as_str()))
+            }
         });
         if !covered && !seeds.contains(id) {
             seeds.push(id.clone());
@@ -764,12 +871,67 @@ pub(super) fn pick_seeds(
     seeds
 }
 
-/// Go `relationSet`: the relations to keep, `None` (Go `nil`) for all of them.
-fn relation_set(relations: &[String]) -> Option<BTreeSet<String>> {
-    if relations.is_empty() {
-        return None;
+/// Upstream `_CONTEXT_FILTER_ALIASES`: the context a filter value names.
+fn context_alias(value: &str) -> &str {
+    match value {
+        "param" | "params" | "parameter" | "parameters" | "argument" | "arguments" | "arg"
+        | "args" => "parameter_type",
+        "return" | "returns" | "returned" => "return_type",
+        "generic" | "generics" | "template" | "templates" => "generic_arg",
+        "annotation" | "annotations" | "decorator" | "decorators" => "attribute",
+        "calls" | "called" | "invoke" | "invocation" => "call",
+        "fields" | "property" | "properties" | "member" | "members" => "field",
+        "imports" | "imported" | "module" | "modules" => "import",
+        "exports" | "exported" => "export",
+        "inherit" | "inherited" | "inheritance" | "subclass" | "subclasses" | "superclass" => {
+            "inherits"
+        }
+        "implemented" | "interface" | "interfaces" => "implements",
+        other => other,
     }
-    Some(relations.iter().cloned().collect())
+}
+
+/// The relations and contexts to keep, each value as given and as its alias, `None` (Go `nil`)
+/// for all links.
+fn relation_set(relations: &[String]) -> Option<BTreeSet<String>> {
+    let mut want = BTreeSet::new();
+    for r in relations.iter().map(|r| fold(trim_space(r))) {
+        if !r.is_empty() {
+            want.insert(context_alias(&r).to_string());
+            want.insert(r);
+        }
+    }
+    (!want.is_empty()).then_some(want)
+}
+
+/// Whether the filter `want` keeps the link: by its context or its relation; `call` keeps every
+/// `calls` edge whatever its context (upstream `_CONTEXT_RELATIONS`).
+fn keeps(want: &BTreeSet<String>, l: &Link) -> bool {
+    want.contains(l.context.as_str())
+        || l.matches(|r| want.contains(r) || (r == "calls" && want.contains("call")))
+}
+
+/// The relation words of a question, by the context they name.
+const CONTEXT_HINTS: [(&str, &[&str]); 2] = [
+    (
+        "call",
+        &[
+            "call", "calls", "called", "caller", "callers", "invoke", "invokes", "invoked",
+        ],
+    ),
+    ("import", &["import", "imports", "imported"]),
+];
+
+/// The context filters a question asks for: upstream `_infer_context_filters` with the call and
+/// import words only.
+fn infer_context(question: &str) -> Vec<&'static str> {
+    let low = to_lower(&question.replace(['?', ','], " "));
+    let words = fields(&low);
+    CONTEXT_HINTS
+        .iter()
+        .filter(|(_, h)| h.iter().any(|w| words.contains(w)))
+        .map(|(name, _)| *name)
+        .collect()
 }
 
 /// Go `relationAdj`: the adjacency and degree to traverse, the whole graph's when `want` is
@@ -783,7 +945,7 @@ pub(super) fn relation_adj(
     let mut deg: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for l in &g.links {
-        if want.is_some_and(|w| !l.matches(|r| w.contains(r))) {
+        if want.is_some_and(|w| !keeps(w, l)) {
             continue;
         }
         for (a, b) in [(&l.source, &l.target), (&l.target, &l.source)] {
@@ -1069,8 +1231,13 @@ fn subgraph_to_text(
                     sanitize_label(&l.source_location)
                 );
             }
+            let context = if l.context.is_empty() {
+                String::new()
+            } else {
+                format!(" context={}", sanitize_label(&l.context))
+            };
             lines.push(format!(
-                "EDGE {} --{} [{}]--> {}{at}",
+                "EDGE {} --{} [{}{context}]--> {}{at}",
                 sanitize_label(node_label(g, &l.source)),
                 sanitize_label(&l.relation),
                 sanitize_label(&l.confidence),
@@ -1185,7 +1352,7 @@ fn attributes_text(n: &Node) -> String {
         .filter(|(k, _)| *k != crate::model::NODE_KIND)
         .flat_map(|(k, v)| [k.as_str(), v.as_str()])
         .collect();
-    to_lower(&parts.join(" "))
+    fold(&parts.join(" "))
 }
 
 /// Upstream's ` attrs={k="v", ...}` of a NODE line: at most 10 attributes, 60 characters each
@@ -1211,12 +1378,21 @@ fn attrs_suffix(n: &Node) -> String {
     format!(" attrs={{{}}}", sanitize_label(&cut(pairs.join(", "), 200)))
 }
 
-/// Go `normLabel`: the lowercase norm_label, else the lowercased label.
+/// `s` as graph.json's `norm_label` writes a label: NFKD without marks, lowercased (upstream
+/// `_strip_diacritics`). Both sides of a comparison go through it.
+pub(super) fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return to_lower(s);
+    }
+    crate::export::norm_label(s)
+}
+
+/// Go `normLabel`: the folded norm_label, else the folded label.
 fn norm_label(n: &Node) -> String {
     if !n.norm_label.is_empty() {
-        return to_lower(&n.norm_label);
+        return fold(&n.norm_label);
     }
-    to_lower(&n.label)
+    fold(&n.label)
 }
 
 /// Go `labelOf`: the label, else the id.

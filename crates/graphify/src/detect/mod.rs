@@ -6,6 +6,7 @@ mod gitignore;
 
 pub(crate) use detect::dir_names;
 pub(crate) use detect::doc_node_ids;
+pub(crate) use detect::graphify_out_env;
 pub use detect::{
     Error, SUPPORTED_EXTENSIONS, WalkReport, collect_files, collect_files_report,
     collect_manifests, go_lossy, is_document, is_lock_file, is_sensitive, shebang_ext,

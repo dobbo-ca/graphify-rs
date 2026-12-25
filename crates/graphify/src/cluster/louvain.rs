@@ -29,22 +29,33 @@ struct Level {
 /// adjacency on nodes `0..n`, as node-index groups. Reproduces gonum v0.15.1
 /// `community.Modularize(g, 1, rand.NewSource(seed))` on an unweighted graph exactly.
 pub(super) fn modularize(adj: &[Vec<i64>], resolution: f64) -> Vec<Vec<i64>> {
-    modularize_at(adj, resolution, false)
+    modularize_at(adj, None, resolution, false)
+}
+
+/// [`modularize`] with a weight per adjacency entry, in row order; each pair has the same weight
+/// in both rows.
+pub(super) fn modularize_weighted(adj: &[Vec<i64>], w: Vec<f64>, resolution: f64) -> Vec<Vec<i64>> {
+    modularize_at(adj, Some(w), resolution, false)
 }
 
 /// Go `modularize` with the package variable `lookAtAll` as an argument: `true` turns the skip in
 /// `localMove` off.
 #[cfg(test)]
 pub(super) fn modularize_with(adj: &[Vec<i64>], look_at_all: bool) -> Vec<Vec<i64>> {
-    modularize_at(adj, 1.0, look_at_all)
+    modularize_at(adj, None, 1.0, look_at_all)
 }
 
-fn modularize_at(adj: &[Vec<i64>], resolution: f64, look_at_all: bool) -> Vec<Vec<i64>> {
+fn modularize_at(
+    adj: &[Vec<i64>],
+    w: Option<Vec<f64>>,
+    resolution: f64,
+    look_at_all: bool,
+) -> Vec<Vec<i64>> {
     let n = adj.len();
     let mut l = Level {
         off: vec![0; n + 1],
         nbr: Vec::new(),
-        w: None,
+        w,
         self_w: vec![0.0; n],
         comms: vec![Vec::new(); n],
         parent: None,

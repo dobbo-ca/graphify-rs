@@ -1,9 +1,11 @@
 //! Port of `model.go`: Node, Edge, Extraction and the assembled Graph.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gostd::json::{
-    DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value, write_field,
+    self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
+    write_field,
 };
 
 use super::Text;
@@ -61,6 +63,33 @@ impl Node {
     }
 }
 
+/// A graph.json node's `attributes`, lenient where Python reads any JSON value (#910): a value
+/// that is no string is its JSON text, compacted, with characters and digits as written; a `null`
+/// one is left out, as is an `attributes` that is no object.
+pub(crate) fn read_attributes(
+    d: &mut DecodeState<'_>,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), JsonError> {
+    let mut raw = RawMessage::default();
+    d.value(&mut raw)?;
+    if !raw.0.starts_with(b"{") {
+        return Ok(());
+    }
+    for (k, v) in json::unmarshal::<BTreeMap<String, RawMessage>>(&raw.0)? {
+        let text = match v.0.first() {
+            None | Some(b'n') => continue,
+            Some(b'"') => json::unmarshal(&v.0)?,
+            Some(_) => {
+                let mut c = Vec::new();
+                json::compact(&mut c, &v.0, false)?;
+                crate::detect::go_lossy(&c)
+            }
+        };
+        out.insert(k, text);
+    }
+    Ok(())
+}
+
 gostd::json_fields!(decode Node, "model.Node", {
     id => "id",
     label => "label",
@@ -68,7 +97,7 @@ gostd::json_fields!(decode Node, "model.Node", {
     source_file => "source_file",
     source_location => "source_location" omitempty,
     computed_name => "computed_name" omitempty,
-    attributes => "attributes" omitempty,
+    attributes => "attributes" omitempty = read_attributes,
 });
 
 /// Go `model.Edge`. The type-only and deferred flags live in bits 30 and 29 of
@@ -90,6 +119,9 @@ pub struct Edge {
     /// #872: upstream's `declared_predicates` of a Markdown reference, each as `predicate L3`,
     /// joined by a space. Set when the reference is resolved; graph.json alone holds it.
     pub predicates: Text,
+    /// Upstream's `also_seen`: the other lines of a Python caller that calls the same target.
+    /// [`Graph::add_edge`] fills it; only graph.json holds it.
+    pub also_seen: Vec<Loc>,
 }
 
 /// The `context` values [`Edge`] holds; any other text is no context.
@@ -136,6 +168,26 @@ pub fn context_of(s: &str) -> &'static str {
     .into_iter()
     .find(|c| *c == s)
     .unwrap_or("")
+}
+
+/// Keeps the lines of `dup` on `kept`, the edge it repeats. Only for a Python call, as upstream:
+/// its other extractors give one call edge for each caller and target.
+fn note_call_site(kept: &mut Edge, dup: &Edge) {
+    let file = kept.source_file;
+    if kept.relation != Relation::CALLS
+        || dup.source_file != file
+        || !(file.as_str().ends_with(".py") || file.as_str().ends_with(".pyi"))
+    {
+        return;
+    }
+    for loc in std::iter::once(dup.loc()).chain(dup.also_seen.iter().copied()) {
+        if loc.0 != 0
+            && loc != kept.loc()
+            && let Err(i) = kept.also_seen.binary_search(&loc)
+        {
+            kept.also_seen.insert(i, loc);
+        }
+    }
 }
 
 impl Edge {
@@ -211,7 +263,7 @@ impl Unmarshal for Edge {
     const GO_TYPE: &'static str = "model.Edge";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
-        const KEYS: [&str; 11] = [
+        const KEYS: [&str; 12] = [
             "source",
             "target",
             "relation",
@@ -223,6 +275,7 @@ impl Unmarshal for Edge {
             "weight",
             "confidence_score",
             "context",
+            "also_seen",
         ];
         d.read_struct(&KEYS, |d, key| match key {
             "source" => d.value(&mut self.source),
@@ -251,10 +304,26 @@ impl Unmarshal for Edge {
                 self.context = context_of(&c);
                 Ok(())
             }
+            "also_seen" => {
+                let mut sites: Vec<CallSite> = Vec::new();
+                d.value(&mut sites)?;
+                self.also_seen = sites.into_iter().map(|s| s.source_location).collect();
+                Ok(())
+            }
             _ => d.value(&mut self.confidence_score),
         })
     }
 }
+
+/// An entry of `also_seen`; its file is the edge's own.
+#[derive(Default)]
+struct CallSite {
+    source_location: Loc,
+}
+
+gostd::json_fields!(decode CallSite, "model.CallSite", {
+    source_location => "source_location",
+});
 
 /// Go `model.Extraction`: one extractor's output for one file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -284,7 +353,7 @@ pub struct Graph {
     /// Node pairs already in `adj`.
     pub(super) pairs: HashSet<u64>,
     /// Edges already stored, by (source position, target position, relation code).
-    pub(super) seen: HashSet<(u32, u32, u32)>,
+    pub(super) seen: HashMap<(u32, u32, u32), u32>,
     /// The same for ids that contain NUL, by the joined key of v0.10.1.
     pub(super) seen_s: HashSet<String>,
     /// Node id -> position in `order`.
@@ -446,7 +515,18 @@ impl Graph {
             let k = format!("{}\0{}\0{rel}", e.source, e.target);
             return (!self.seen_s.insert(k), true);
         }
-        (!self.seen.insert((src, tgt, e.relation.0)), false)
+        match self.seen.entry((src, tgt, e.relation.0)) {
+            Entry::Vacant(v) => {
+                // The caller pushes `e` next.
+                v.insert(self.edges.len() as u32);
+                (false, false)
+            }
+            Entry::Occupied(at) => {
+                let at = *at.get() as usize;
+                note_call_site(&mut self.edges[at], e);
+                (true, false)
+            }
+        }
     }
 
     /// Go `link`: makes `src` and `tgt` neighbours.

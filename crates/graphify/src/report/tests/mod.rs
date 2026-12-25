@@ -41,6 +41,9 @@ fn report_graph() -> Graph {
     }
     g.add_edge(edge("a1", "a2", Relation::CALLS, Confidence::EXTRACTED));
     g.add_edge(edge("b1", "b2", Relation::CALLS, Confidence::EXTRACTED));
+    // A `name()` with one edge is a method stub to the listings.
+    g.add_edge(edge("a1", "a3", Relation::CALLS, Confidence::EXTRACTED));
+    g.add_edge(edge("b1", "b3", Relation::CALLS, Confidence::EXTRACTED));
     g.add_edge(edge("a1", "b1", Relation::CALLS, Confidence::INFERRED));
     g.add_edge(edge(
         "fa",

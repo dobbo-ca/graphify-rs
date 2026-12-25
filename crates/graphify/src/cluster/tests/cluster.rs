@@ -439,3 +439,73 @@ fn test_no_copy_when_no_ambiguous_edges() {
     }
     cover_all(&g);
 }
+
+/// Upstream's second pass: a big community of low cohesion (16 chains on one hub) is split again.
+#[test]
+fn test_cluster_splits_low_cohesion_community() {
+    let mut g = Graph::new();
+    let add = |g: &mut Graph, id: &str| {
+        g.add_node(Node {
+            id: id.into(),
+            label: id.into(),
+            ..Node::default()
+        });
+    };
+    add(&mut g, "hub");
+    for c in 0..16 {
+        for i in 0..6 {
+            let id = format!("c{c}n{i}");
+            add(&mut g, &id);
+            g.add_edge(calls("hub", &id));
+            if i > 0 {
+                g.add_edge(calls(&format!("c{c}n{}", i - 1), &id));
+            }
+        }
+    }
+    // Enough other nodes that the hub's community is under 25% of the graph.
+    for c in 0..12 {
+        for i in 0..25 {
+            add(&mut g, &format!("k{c}n{i}"));
+            for j in 0..i {
+                g.add_edge(calls(&format!("k{c}n{j}"), &format!("k{c}n{i}")));
+            }
+        }
+    }
+    let largest = cluster(&g).values().map(Vec::len).max().unwrap_or(0);
+    assert!(largest < 50, "largest community has {largest} nodes");
+}
+
+/// Upstream `ambiguous_scale=0.5` (#4199): AMBIGUOUS edges do not pull two cliques together.
+#[test]
+fn test_cluster_halves_ambiguous_edges() {
+    let mut g = Graph::new();
+    let ids: Vec<String> = (0..10)
+        .map(|i| format!("{}{}", ["a", "b"][i / 5], i % 5))
+        .collect();
+    for id in &ids {
+        g.add_node(Node {
+            id: id.as_str().into(),
+            label: id.as_str().into(),
+            ..Node::default()
+        });
+    }
+    for i in 0..10 {
+        for j in i + 1..10 {
+            if i / 5 == j / 5 {
+                g.add_edge(calls(&ids[i], &ids[j]));
+            }
+        }
+    }
+    for k in 0..16 {
+        let mut e = calls(&ids[k % 5], &ids[5 + (k % 5 + k / 5) % 5]);
+        e.confidence = Confidence::AMBIGUOUS;
+        g.add_edge(e);
+    }
+    let want = [&ids[..5], &ids[5..]];
+    let got = cluster(&g);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (cid, side) in want.iter().enumerate() {
+        let names: Vec<&str> = got[&(cid as i64)].iter().map(|t| t.as_str()).collect();
+        assert_eq!(names, *side, "{got:?}");
+    }
+}

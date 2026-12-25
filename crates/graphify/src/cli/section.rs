@@ -16,6 +16,17 @@ const DEFAULT_MAX_CHARS: usize = 8000;
 
 const SECTION_USAGE: &str = "usage: graphify section \"<heading>\" | \"path/file.md::<heading>\" [--max-chars N] [--graph path]";
 
+/// `section` and `cycles` read the current tree only: a skipped `--ref` would answer for it.
+fn reject_ref(args: &[String]) -> Result<(), Error> {
+    match args
+        .iter()
+        .find(|a| *a == "--ref" || a.starts_with("--ref="))
+    {
+        Some(a) => Err(Error::Msg(format!("unknown flag {a}"))),
+        None => Ok(()),
+    }
+}
+
 /// `section "<heading>" [--max-chars N] [--graph path]`: the heading's text through the line
 /// before the next heading of the same or a shallower level, read from the file as it is now.
 pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
@@ -24,6 +35,7 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         return w!(stdout, "{SECTION_USAGE}\n");
     }
     let (positionals, graph_path) = parse_graph_flag(args);
+    reject_ref(&positionals)?;
     let Some((label, flags)) = positionals.split_first() else {
         return Err(Error::Msg(SECTION_USAGE.to_string()));
     };
@@ -56,6 +68,12 @@ fn read_section(n: &query::Node, root: &Path, max_chars: usize) -> Result<String
     if !query::is_section_node(n) {
         return Err(format!(
             "'{label}' is not a Markdown heading. get_section reads Markdown sections only."
+        ));
+    }
+    // Its `source_file` is in another repo's tree: the file of that path here is not it.
+    if !n.repo.is_empty() {
+        return Err(format!(
+            "'{label}' comes from a merged multi-repo graph. Read it from that repo's own graph."
         ));
     }
     let outside = || format!("Refusing to read '{source_file}': it is outside the project.");
@@ -160,6 +178,7 @@ gostd::json_fields!(CycleRecord, "cli.CycleRecord", {
 /// import dependencies at the file level.
 pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (positionals, graph_path) = parse_graph_flag(strs(args));
+    reject_ref(&positionals)?;
     let (mut max_len, mut top, mut as_json) = (5, 20, false);
     let int =
         |flag: &str, v: &str| atoi(v).map_err(|_| Error::Msg(format!("{flag} must be an integer")));
@@ -204,36 +223,7 @@ pub(super) fn cycles_report(
     top: i64,
     as_json: bool,
 ) -> Result<String, Error> {
-    let cycles = if top < 1 {
-        Vec::new()
-    } else {
-        let m = model_of(g);
-        // Two-file cycles first, as upstream: the capped analysis could otherwise fill with
-        // longer cycles before it reaches one.
-        let mut cycles = if max_len >= 2 {
-            analyze::import_cycles(&m, 2, top)
-        } else {
-            Vec::new()
-        };
-        if max_len > 2 {
-            cycles.extend(
-                analyze::import_cycles(&m, max_len, top)
-                    .into_iter()
-                    .filter(|c| c.files.len() > 2),
-            );
-        }
-        if max_len < 2 {
-            cycles = analyze::import_cycles(&m, max_len, top);
-        }
-        cycles.truncate(top as usize);
-        // Upstream shows each cycle from its smallest filename; the analysis starts at the largest.
-        for c in &mut cycles {
-            if let Some(at) = (0..c.files.len()).min_by_key(|&i| &c.files[i]) {
-                c.files.rotate_left(at);
-            }
-        }
-        cycles
-    };
+    let cycles = analyze::import_cycles(&model_of(g), max_len, top);
     if as_json {
         let recs: Vec<CycleRecord> = cycles
             .into_iter()

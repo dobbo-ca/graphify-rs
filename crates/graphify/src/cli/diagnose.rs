@@ -278,7 +278,7 @@ fn suppression_sites(path: &str) -> Result<Option<Vec<Site>>, Error> {
 }
 
 /// Python `json.dumps` of a str.
-fn quoted(s: &str, ensure_ascii: bool) -> String {
+pub(super) fn quoted(s: &str, ensure_ascii: bool) -> String {
     let mut out = String::from('"');
     for c in s.chars() {
         match c {

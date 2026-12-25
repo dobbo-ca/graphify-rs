@@ -65,11 +65,15 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     let mut modules: BTreeMap<String, Vec<ManifestInfo>> = BTreeMap::new();
     let mut go_mods: BTreeMap<String, String> = BTreeMap::new();
     let mut libs = Vec::new();
+    let mut read = Vec::new();
     for rel in &files {
         let Some(eco) = manifest_ecosystem(&gostd::filepath::base(rel)) else {
             continue;
         };
-        let (name, deps, version) = parse_manifest(eco, &root.join(rel));
+        let Some((name, deps, version)) = parse_manifest(eco, &root.join(rel)) else {
+            continue;
+        };
+        read.push(rel.clone());
         if name.is_empty() {
             continue;
         }
@@ -99,6 +103,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     }
 
     let mut res = Result {
+        manifests_read: read,
         go_mods,
         rs_mods: libs,
         js_workspaces: super::jsworkspace::members(root, &files),
@@ -187,36 +192,30 @@ fn stub_node(id: &str, label: &str, rel: &str) -> Node {
 /// Name, dependency names, version.
 type Parsed = (String, Vec<String>, String);
 
-/// Go `parseManifest`: the package name and dependency names; a read or parse failure gives an
-/// empty name, so the caller skips the manifest. The third value is the version, "" for none.
-fn parse_manifest(eco: &str, path: &Path) -> Parsed {
-    let Ok(src) = std::fs::read(path) else {
-        return Parsed::default();
-    };
-    match eco {
+/// Go `parseManifest`: the package name and dependency names; `None` for a read or parse
+/// failure, an empty name for a manifest that states none. The third value is the version, ""
+/// for none.
+fn parse_manifest(eco: &str, path: &Path) -> Option<Parsed> {
+    let src = std::fs::read(path).ok()?;
+    Some(match eco {
         // upstream reads no version from `go.mod`
         "go" => {
             let (name, deps) = parse_go_mod(&super::builder::go_text(&src));
             (name, deps, String::new())
         }
-        "python" | "cargo" => match toml::decode(&src) {
-            Ok(data) if eco == "python" => parse_pyproject(&data),
-            Ok(data) => parse_cargo(&data),
-            Err(_) => Parsed::default(),
-        },
-        "apm" => parse_apm(&src),
-        _ => parse_pom(&src),
-    }
+        "python" => parse_pyproject(&toml::decode(&src).ok()?),
+        "cargo" => parse_cargo(&toml::decode(&src).ok()?),
+        "apm" => parse_apm(&src)?,
+        _ => parse_pom(&src)?,
+    })
 }
 
 /// Upstream `_parse_apm`: `name` and the `dependencies` list or map (`_coerce_deps`); a file that
 /// is not a YAML map gives an empty name.
-fn parse_apm(src: &[u8]) -> Parsed {
-    let Ok(text) = std::str::from_utf8(src) else {
-        return Parsed::default();
-    };
+fn parse_apm(src: &[u8]) -> Option<Parsed> {
+    let text = std::str::from_utf8(src).ok()?;
     let Ok(yaml_rs::Value::Map(map)) = yaml_rs::load(text) else {
-        return Parsed::default();
+        return None;
     };
     let get = |key: &str| {
         map.iter()
@@ -245,7 +244,7 @@ fn parse_apm(src: &[u8]) -> Parsed {
         Some(yaml_rs::Value::Float(f)) => f.to_string(),
         _ => String::new(),
     };
-    (name.to_string(), deps, version)
+    Some((name.to_string(), deps, version))
 }
 
 static GO_MODULE_RE: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"^module\s+(\S+)"));
@@ -478,13 +477,11 @@ static POM_PLACEHOLDER: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile
 /// Go `parsePom`: `groupId:artifactId` (or the bare artifactId) and the coordinates of every
 /// `project/dependencies/dependency` and `project/profiles/profile/dependencies/dependency` in
 /// the root's namespace, `${...}` properties resolved.
-fn parse_pom(text: &[u8]) -> Parsed {
-    let Ok(root) = gostd::xml::unmarshal_element(text) else {
-        return Parsed::default();
-    };
+fn parse_pom(text: &[u8]) -> Option<Parsed> {
+    let root = gostd::xml::unmarshal_element(text).ok()?;
     let aid = child_text(&root, "artifactId");
     if aid.is_empty() {
-        return Parsed::default();
+        return Some(Parsed::default());
     }
     let mut parent: Option<&Element> = None;
     let mut props: BTreeMap<String, String> = BTreeMap::new();
@@ -574,7 +571,7 @@ fn parse_pom(text: &[u8]) -> Parsed {
             }
         }
     }
-    (name, deps, version)
+    Some((name, deps, version))
 }
 
 #[cfg(test)]

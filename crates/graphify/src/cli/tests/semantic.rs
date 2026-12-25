@@ -248,8 +248,10 @@ fn test_text_document_edges_of_the_walk() {
         );
         let r = root.path().to_str().expect("UTF-8 temp path");
         let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
-        cmd_build(&args(&[r]), &mut out, &mut err).expect("build");
+        // A refused write exits 1.
+        let built = cmd_build(&args(&[r]), &mut out, &mut err);
         let err = crate::detect::go_lossy(&err);
+        assert_eq!(built.is_err(), refused, "{err}");
         assert_eq!(err.contains("refusing to overwrite"), refused, "{err}");
     }
 }

@@ -40,6 +40,7 @@ fn full() -> Result {
         context: "",
         // only a resolved edge has any
         predicates: "".into(),
+        also_seen: Vec::new(),
     };
     let s = |n: u32| format!("s{n}");
     Result {
@@ -222,6 +223,8 @@ fn full() -> Result {
                 ..MdRef::default()
             },
         ],
+        // not cached: the manifest pass runs each time
+        manifests_read: Vec::new(),
         go_mods: BTreeMap::from([(s(1), s(2)), (s(3), s(4))]),
         js_workspaces: vec![".\t\t\t".to_string()],
         default: s(13),

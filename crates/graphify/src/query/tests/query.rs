@@ -1,6 +1,6 @@
 //! Port of `query_test.go` (14 tests).
 
-use super::load_str;
+use super::{graph_json, link_json, load_json, load_str, node_json};
 use crate::query::{Error, Graph, explain, path_edges, query};
 
 const SAMPLE_GRAPH: &str = r#"{
@@ -440,4 +440,122 @@ fn a_link_context_of_any_type_loads() {
     );
     assert_eq!(g.links[0].context.as_str(), "");
     assert_eq!(g.links[1].context.as_str(), "call");
+}
+
+/// #909: a `calls` link from a file beside its `contains` link does not close the way up.
+#[test]
+fn test_path_walks_up_contains_beside_a_call() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("user", "user()", "app.go", "L3"),
+            node_json("helper", "helper()", "tool.go", "L5"),
+            node_json("tool", "tool.go", "tool.go", "L1"),
+        ],
+        &[
+            link_json("user", "helper", "calls", "INFERRED", "app.go", "L3", ""),
+            link_json("tool", "helper", "calls", "EXTRACTED", "tool.go", "L3", ""),
+            link_json(
+                "tool",
+                "helper",
+                "contains",
+                "EXTRACTED",
+                "tool.go",
+                "L5",
+                "",
+            ),
+        ],
+    ));
+    let p = path_edges(&g, "user", "tool.go", 0, false).expect("path");
+    assert_eq!(p.nodes.len(), 3, "{}", p.chain());
+}
+
+/// #909: `file::method`, a name written as words or without accents, and ids on a tie.
+#[test]
+fn test_resolve_scoped_method_words_and_ids() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("a_run", "A.run()", "src/a.py", "L2"),
+            node_json("b_run", "B.run()", "src/b.py", "L2"),
+            node_json("out", "write_out()", "src/config.py", "L1"),
+            node_json("cafe", "Café Setup", "docs/zh.md", "L1"),
+            node_json(
+                "guard",
+                "graph-first-guard.js",
+                "src/graph-first-guard.js",
+                "L1",
+            ),
+            node_json("app", "app_start()", "src/c.py", "L1"),
+            node_json("put1", "Box.put()", "Box.java", "L2"),
+            node_json("put2", "Box.put()", "Box.java", "L3"),
+        ],
+        &[],
+    ));
+    for (q, id) in [
+        ("src/a.py::run", "a_run"),
+        ("write out", "out"),
+        ("cafe setup", "cafe"),
+        ("graph first guard", "guard"),
+        ("graph_first_guard.js", "guard"),
+    ] {
+        let got = g.resolve(q).expect(q).map(|n| n.id.as_str());
+        assert_eq!(got, Some(id), "{q}");
+    }
+    assert!(!matches!(g.resolve("App.start"), Ok(Some(_))));
+    let msg = explain(&g, "Box.put").expect_err("tie").to_string();
+    assert!(
+        msg.contains("Box.put() (Box.java:3, id put2); disambiguate with the exact node ID"),
+        "{msg}"
+    );
+}
+
+/// #909: the word tier gives way to a value or a Ruby constant of the very name, and a
+/// `file::NAME` takes the exact spelling.
+#[test]
+fn test_resolve_values_and_constants_before_words() {
+    let value = |id: &str, file: &str| {
+        format!(
+            r#"{{"id":"{id}","label":"MAX_SIZE","file_type":"code","source_file":"{file}","source_location":"L1","attributes":{{"py_value":"var"}}}}"#
+        )
+    };
+    let g = load_json(&graph_json(
+        &[
+            value("v1", "src/config.py"),
+            value("v2", "src/other.py"),
+            node_json("top", "Limits.TOP_COUNT", "src/limits.rb", "L3"),
+            node_json("con", "Limits.LIMIT", "src/limits.rb", "L2"),
+            node_json("met", "Limits.limit()", "src/limits.rb", "L4"),
+            node_json("h1", "Max Size", "docs/g.md", "L3"),
+            node_json("h2", "Top Count", "docs/g.md", "L7"),
+        ],
+        &[
+            link_json(
+                "x",
+                "top",
+                "defines",
+                "EXTRACTED",
+                "src/limits.rb",
+                "L3",
+                "",
+            ),
+            link_json(
+                "x",
+                "con",
+                "defines",
+                "EXTRACTED",
+                "src/limits.rb",
+                "L2",
+                "",
+            ),
+        ],
+    ));
+    assert!(matches!(g.resolve("MAX_SIZE"), Err(Error::Ambiguous(_))));
+    for (q, id) in [
+        ("TOP_COUNT", "top"),
+        ("src/limits.rb::LIMIT", "con"),
+        ("src/limits.rb::limit", "met"),
+        ("max size", "h1"),
+    ] {
+        let got = g.resolve(q).expect(q).map(|n| n.id.as_str());
+        assert_eq!(got, Some(id), "{q}");
+    }
 }

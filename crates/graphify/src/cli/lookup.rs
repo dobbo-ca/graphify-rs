@@ -18,6 +18,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 
@@ -273,7 +274,11 @@ pub(super) fn cmd_lookup(
     } else {
         Filter::ALL
     };
-    let v = View::new(&g, &graph_path, filter, rev);
+    let mut v = View::new(&g, &graph_path, filter, rev);
+    if v.rev.is_some() {
+        // A path argument is one of the working tree, not of the revision's checkout.
+        v.arg_root = source_root(&o.graph);
+    }
     let p = &o.pos;
     match cmd {
         "def" => def(&v, &p[0], stdout, stderr),
@@ -288,11 +293,25 @@ pub(super) fn cmd_lookup(
 }
 
 /// The source tree the graph at `graph_path` was built from: the root its `.graphify_root`
-/// marker records when that is usable, else the directory above graphify-out.
+/// marker records when that is usable, else the directory above graphify-out. For a `--graph` file
+/// other than the default graph, an absolute marker that names a directory is taken as it is, as
+/// upstream `graph_root_for`; one that is in no out directory has its own directory, as the one
+/// above may hold unrelated files of the same names.
 pub(super) fn source_root(graph_path: &str) -> String {
     let out = gostd::filepath::dir(graph_path);
-    let base = gostd::filepath::dir(&out);
+    // By absolute path: `--graph` and GRAPHIFY_OUT may spell the default graph differently.
+    let abs = |p: &str| gostd::filepath::abs(std::path::Path::new(p)).ok();
+    let default = abs(&out) == abs(&gostd::filepath::dir(&default_graph_path()));
+    let base = if default || gostd::filepath::base(&out) == "graphify-out" {
+        gostd::filepath::dir(&out)
+    } else {
+        // strips a relative GRAPHIFY_OUT, else gives `out`
+        super::main::graph_root_for(graph_path)
+    };
     let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
+    if !default && is_abs(&rec) && std::path::Path::new(&rec).is_dir() {
+        return rec;
+    }
     if rec.is_empty() {
         rec = base.clone();
     } else if !is_abs(&rec) {
@@ -323,26 +342,55 @@ struct View<'a> {
     g: &'a Graph,
     /// The source tree the graph was built from, for the `file:line` text.
     root: String,
+    /// The tree a path argument is in: `root`, but the working tree with `--ref`.
+    arg_root: String,
     by_id: HashMap<&'a str, &'a Node>,
     filter: Filter,
     /// With `--ref`, the revision whose sources `lines` reads through git.
     rev: Option<Rev>,
     files: RefCell<HashMap<String, Rc<Vec<String>>>>,
+    /// The root-relative form of each absolute or `../` argument.
+    args: RefCell<HashMap<String, Option<String>>>,
     /// See [`View::late`].
     late: OnceCell<HashSet<&'a str>>,
 }
 
 impl<'a> View<'a> {
     fn new(g: &'a Graph, graph_path: &str, filter: Filter, rev: Option<Rev>) -> Self {
+        let root = source_root(graph_path);
         View {
             g,
-            root: source_root(graph_path),
+            arg_root: root.clone(),
+            root,
             by_id: g.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
             filter,
             rev,
             files: RefCell::new(HashMap::new()),
+            args: RefCell::new(HashMap::new()),
             late: OnceCell::new(),
         }
+    }
+
+    /// [`path_matches`], but an absolute or `../` `want` inside the root names that one file.
+    fn matches(&self, source_file: &str, want: &str) -> bool {
+        if !is_abs(want) && !want.starts_with("../") {
+            return path_matches(source_file, want);
+        }
+        let mut args = self.args.borrow_mut();
+        let rel = args
+            .entry(want.to_string())
+            .or_insert_with(|| below(&self.arg_root, Path::new("."), want));
+        match rel {
+            Some(r) => r == source_file,
+            None => path_matches(source_file, want),
+        }
+    }
+
+    /// Whether the `FILE` of a lookup names the file of `n` at `source_file`, also as
+    /// `<repo>/<path>` in a merged graph.
+    fn names_file(&self, n: &Node, source_file: &str, want: &str) -> bool {
+        self.matches(source_file, want)
+            || (!n.repo.is_empty() && path_matches(&format!("{}/{source_file}", n.repo), want))
     }
 
     /// The Ruby constants and `attr_*` names (D-266).
@@ -445,8 +493,12 @@ fn sites(n: &Node) -> impl Iterator<Item = (&str, Option<u32>)> {
     std::iter::once((n.source_file.as_str(), node_line(n))).chain(def)
 }
 
-fn fmt_def(v: &View<'_>, file: &str, line: Option<u32>) -> String {
+/// A merged-graph node prints as `<repo>/<path>`, with no text: its file is in another tree.
+fn fmt_def(v: &View<'_>, n: &Node, file: &str, line: Option<u32>) -> String {
     let loc = fmt_loc(file, line);
+    if !n.repo.is_empty() {
+        return format!("{}/{loc}", n.repo);
+    }
     match v.text(file, line) {
         t if t.is_empty() => loc,
         t => format!("{loc}  {t}"),
@@ -486,6 +538,24 @@ fn split_name(name: &str) -> (Option<&str>, &str) {
         Some((f, s)) if !f.is_empty() && !s.is_empty() && !s.contains(':') => (Some(f), s),
         _ => (None, name),
     }
+}
+
+/// `path` (absolute, or relative to `base`) as a `/` path below `root`; `None` outside it. Both
+/// are compared canonical (`/tmp` is `/private/tmp` on macOS), and `path` need not exist.
+fn below(root: &str, base: &Path, path: &str) -> Option<String> {
+    let full = std::path::absolute(base.join(path)).ok()?;
+    let mut tail = vec![full.file_name()?];
+    let mut dir = full.parent()?;
+    let real = loop {
+        if let Ok(d) = fs::canonicalize(dir) {
+            break d;
+        }
+        tail.push(dir.file_name()?);
+        dir = dir.parent()?;
+    };
+    let full = tail.iter().rev().fold(real, |d, c| d.join(c));
+    let rel = full.strip_prefix(fs::canonicalize(root).ok()?).ok()?;
+    Some(rel.to_str()?.replace('\\', "/")).filter(|r| !r.is_empty())
 }
 
 /// A `FILE` filter names the full relative path, or a path suffix from a directory boundary.
@@ -562,7 +632,7 @@ fn resolve_where<'a>(
                     return false;
                 }
                 if let Some(f) = file
-                    && !sites(n).any(|(sf, _)| path_matches(sf, f))
+                    && !sites(n).any(|(sf, _)| v.names_file(n, sf, f))
                 {
                     return false;
                 }
@@ -619,7 +689,11 @@ fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Resu
         nodes.len()
     )?;
     for n in nodes {
-        w!(stderr, "  {}\n", fmt_def(v, &n.source_file, node_line(n)))?;
+        w!(
+            stderr,
+            "  {}\n",
+            fmt_def(v, n, &n.source_file, node_line(n))
+        )?;
     }
     Err(Error::Exit(EXIT_AMBIGUOUS))
 }
@@ -642,13 +716,149 @@ fn one_of<'a>(
     }
 }
 
+/// The paths a file of the graph goes by: `source_file`, the definition of a folded C++ member
+/// (D-260) and a Terraform module's directory (D-244).
+fn known_files(g: &Graph) -> HashSet<&str> {
+    g.nodes
+        .iter()
+        .flat_map(|n| {
+            [
+                Some(n.source_file.as_str()),
+                n.definition().map(|(f, _)| f),
+                n.label.strip_prefix("Terraform module: "),
+            ]
+        })
+        .flatten()
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
+/// `f` as the graph spells it: as written, else relative to the working directory, else to the
+/// git top above `root` (what `git diff --name-only` prints). `None` when the graph has no such
+/// file. A `./` or `../` path from inside `root` names the working directory's file alone, also
+/// one the graph lacks: the same name elsewhere is another file.
+fn graph_file(known: &HashSet<&str>, root: &str, f: &str) -> Option<String> {
+    if (f.starts_with("./") || f.starts_with("../"))
+        && let Some(p) = below(root, Path::new("."), f)
+    {
+        return Some(p);
+    }
+    let f = f.strip_prefix("./").unwrap_or(f);
+    if known.contains(f) {
+        return Some(f.to_string());
+    }
+    let top = fs::canonicalize(root).ok().and_then(|r| {
+        r.ancestors()
+            .find(|d| d.join(".git").exists())
+            .map(Path::to_path_buf)
+    });
+    [Some(Path::new(".").to_path_buf()), top]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| below(root, &base, f))
+        .find(|p| known.contains(p.as_str()))
+}
+
+/// The listed files of `affected -`, each as the graph spells it where it can.
+pub(super) fn graph_files(g: &Graph, files: Vec<String>) -> Vec<String> {
+    let root = source_root(&g.path.to_string_lossy());
+    let known = known_files(g);
+    files
+        .into_iter()
+        .map(|f| graph_file(&known, &root, &f).unwrap_or(f))
+        .collect()
+}
+
+/// The files of `files` that no node is of.
+pub(super) fn unknown_files<'a>(g: &Graph, files: &'a [String]) -> Vec<&'a String> {
+    let known = known_files(g);
+    files
+        .iter()
+        .filter(|f| {
+            let f = f.replace('\\', "/");
+            !known.contains(f.strip_prefix("./").unwrap_or(&f))
+        })
+        .collect()
+}
+
+/// One `affected` argument, added to `files` or `seeds`: a node id, then a file of the graph, then
+/// a path (has `/` or `\`, no `:`, so a deleted file is no symbol), then a symbol (D-047). A file
+/// on disk that no symbol answers to is still a file.
+pub(super) fn affected_seed(
+    g: &Graph,
+    arg: &str,
+    files: &mut Vec<String>,
+    seeds: &mut Vec<String>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    if let Some(n) = g.nodes.iter().find(|n| n.id == arg) {
+        // The id of an external stub or a page is a bare word: a symbol of that name wins.
+        if !n.source_file.is_empty() && !is_file_node(n) {
+            seeds.push(arg.to_string());
+            return Ok(());
+        }
+        let mut err = Vec::new();
+        match resolve_seed(g, arg, &mut err) {
+            Ok(ids) => seeds.extend(ids),
+            Err(Error::Exit(EXIT_NOT_FOUND)) => seeds.push(arg.to_string()),
+            Err(e) => {
+                w!(stderr, "{}", go_lossy(&err))?;
+                return Err(e);
+            }
+        }
+        return Ok(());
+    }
+    let root = source_root(&g.path.to_string_lossy());
+    if let Some(f) = graph_file(&known_files(g), &root, arg) {
+        // One path in several repos of a merged graph is several files.
+        let mut held: Vec<&Node> = (g.nodes.iter()).filter(|n| n.source_file == f).collect();
+        held.sort_by_key(|n| (n.repo.as_str(), !is_file_node(n)));
+        held.dedup_by_key(|n| n.repo.as_str());
+        if held.len() > 1 {
+            w!(
+                stderr,
+                "ambiguous: '{arg}' is a file of {} repos; retry with one of:\n",
+                held.len()
+            )?;
+            for n in held {
+                w!(stderr, "  {}/{f}\n", n.repo)?;
+            }
+            return Err(Error::Exit(EXIT_AMBIGUOUS));
+        }
+        files.push(f);
+        return Ok(());
+    }
+    let in_repo: Vec<String> = (g.nodes.iter())
+        .filter(|n| !n.repo.is_empty() && sites(n).any(|(f, _)| format!("{}/{f}", n.repo) == arg))
+        .map(|n| n.id.clone())
+        .collect();
+    if !in_repo.is_empty() {
+        seeds.extend(in_repo);
+        return Ok(());
+    }
+    if arg.contains(['/', '\\']) && !arg.contains(':') {
+        files.push(arg.to_string());
+        return Ok(());
+    }
+    let mut err = Vec::new();
+    match resolve_seed(g, arg, &mut err) {
+        Ok(ids) => seeds.extend(ids),
+        Err(Error::Exit(EXIT_NOT_FOUND)) if Path::new(arg).is_file() => files.push(arg.to_string()),
+        Err(e) => {
+            w!(stderr, "{}", go_lossy(&err))?;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// `affected NAME`: the id of the one node `NAME` (`Name`, `Class.method`, `FILE:NAME` or
 /// `FILE::NAME`) resolves to; exit 4 for a miss and 3 for a tie, as `def` does (D-047). A type
 /// comes with its constructors, which carry its name (upstream #5971), in Java and C# only: the
 /// graph has no edge for a C++ `new Impl()`, so there "nothing impacted" would be false. `Impl()`
 /// and `.Impl` are left as written.
-pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec<String>, Error> {
-    let v = View::new(g, &default_graph_path(), Filter::ALL, None);
+fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec<String>, Error> {
+    let v = View::new(g, &g.path.to_string_lossy(), Filter::ALL, None);
     let name = &name.replacen("::", ":", 1);
     let hits = resolve(&v, name);
     let sym = split_name(name).1.trim();
@@ -658,8 +868,21 @@ pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec
     } else {
         testable(&v, hits.clone(), false)
     };
-    one_of(&v, stderr, name, one)?;
-    Ok(hits.iter().map(|n| n.id.clone()).collect())
+    if one.len() < 2 {
+        one_of(&v, stderr, name, one)?;
+        return Ok(hits.iter().map(|n| n.id.clone()).collect());
+    }
+    // With the ids: neither `Class.method` nor `FILE:NAME` separates two overloads.
+    w!(
+        stderr,
+        "ambiguous: '{name}' matches {} definitions; disambiguate with Class.method, FILE:NAME or the node id:\n",
+        one.len()
+    )?;
+    for n in one {
+        let def = fmt_def(&v, n, &n.source_file, node_line(n));
+        w!(stderr, "  {def}  id: {}\n", n.id)?;
+    }
+    Err(Error::Exit(EXIT_AMBIGUOUS))
 }
 
 fn is_call(l: &Link) -> bool {
@@ -684,7 +907,7 @@ fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(),
     let mut files = BTreeSet::new();
     for n in nodes {
         for (file, line) in sites(n) {
-            w!(stdout, "{}\n", fmt_def(v, file, line))?;
+            w!(stdout, "{}\n", fmt_def(v, n, file, line))?;
             files.insert(file);
         }
     }
@@ -722,14 +945,16 @@ fn call_rows_if(
             .iter()
             .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
             .filter(|l| tests || !is_test_path(&l.source_file))
-            .map(|l| {
+            .flat_map(|l| {
                 let other = if incoming { &l.source } else { &l.target };
-                (
-                    l.source_file.clone(),
-                    line_of(&l.source_location),
-                    v.label(other),
-                    other.clone(),
-                )
+                l.locations().map(move |at| {
+                    (
+                        l.source_file.clone(),
+                        line_of(at),
+                        v.label(other),
+                        other.clone(),
+                    )
+                })
             })
             .collect();
     rows.sort_by(|a, b| (&a.0, a.1.unwrap_or(0), &a.2).cmp(&(&b.0, b.1.unwrap_or(0), &b.2)));
@@ -889,7 +1114,15 @@ fn chain(
     }
     for l in path.iter().rev() {
         let line = line_of(&l.source_location);
-        let text = v.text(&l.source_file, line);
+        let merged = v
+            .by_id
+            .get(l.source.as_str())
+            .is_some_and(|n| !n.repo.is_empty());
+        let text = if merged {
+            String::new()
+        } else {
+            v.text(&l.source_file, line)
+        };
         let tail = if text.is_empty() {
             String::new()
         } else {
@@ -907,8 +1140,9 @@ fn chain(
 }
 
 /// Whether `n` is the file or module `target` names. A `/` in `target` means a full relative
-/// path; a bare name matches an id, a label or a file basename, with or without its extension.
-fn is_target(n: &Node, target: &str) -> bool {
+/// path. A bare name matches an id, a label or a file basename; with `stems`, also a file without
+/// its extension. A node with no file also matches `target` without its extension.
+fn is_target(v: &View<'_>, n: &Node, target: &str, stems: bool) -> bool {
     if target.contains('/') {
         // A path (`py/util`, `./js/app.ts`) or a package (`crypto/sha256`, `@scope/pkg`), which
         // is a node of its own with a label and no file.
@@ -916,13 +1150,20 @@ fn is_target(n: &Node, target: &str) -> bool {
         return n.id == t
             || n.label == t
             || (!n.source_file.is_empty()
-                && (path_matches(&n.source_file, t) || path_matches(no_ext(&n.source_file), t)));
+                && (v.matches(&n.source_file, t) || v.matches(no_ext(&n.source_file), t)));
     }
     let bn = base_name(&n.source_file);
+    if !bn.is_empty() {
+        // The file `os.py` is not `os.path` (#876): only a whole `target` is compared with a stem.
+        return n.id == target
+            || n.label == target
+            || bn == target
+            || (stems && (stem(bn) == target || stem(&n.label) == target));
+    }
     // Of `unittest.mock` the first part too, but only of a module with no file here, as upstream:
     // `pkg.js` is not `pkg.mod`.
-    let first = if bn.is_empty() { stem(target) } else { target };
-    [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
+    let first = stem(target);
+    [n.id.as_str(), &n.label, stem(&n.label)]
         .iter()
         .any(|c| !c.is_empty() && (*c == target || *c == first))
 }
@@ -1009,12 +1250,18 @@ fn module_file_ids<'a>(v: &View<'a>, target: &str) -> HashSet<&'a str> {
 
 fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let external = external_links(v, target);
-    let mut ids: HashSet<&str> =
-        v.g.nodes
-            .iter()
-            .filter(|n| is_target(n, target))
-            .map(|n| n.id.as_str())
-            .collect();
+    let targets = |stems: bool| -> Vec<&Node> {
+        (v.g.nodes.iter())
+            .filter(|n| is_target(v, n, target, stems))
+            .collect()
+    };
+    // The exact file name wins; the stem counts only when no file has that name. A symbol
+    // named `target` is no such file.
+    let mut hits = targets(false);
+    if !hits.iter().any(|n| base_name(&n.source_file) == target) {
+        hits = targets(true);
+    }
+    let mut ids: HashSet<&str> = hits.iter().map(|n| n.id.as_str()).collect();
     if ids.is_empty() && external.is_empty() {
         ids = module_file_ids(v, target);
     }
@@ -1125,11 +1372,13 @@ fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(
             f => f,
         };
         if is_test_path(file) {
-            rows.push((
-                file.to_string(),
-                line_of(&l.source_location).unwrap_or(0),
-                v.label(&l.source),
-            ));
+            for at in l.locations() {
+                rows.push((
+                    file.to_string(),
+                    line_of(at).unwrap_or(0),
+                    v.label(&l.source),
+                ));
+            }
         }
     }
     rows.sort();
@@ -1404,10 +1653,22 @@ fn decorated_start(lines: &[String], start: usize) -> usize {
 /// `show NAME`: the symbol's source, from its start line to its end line.
 fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let mut node = resolve_one(v, stderr, name)?;
+    // Its `source_file` is in another repo's tree: the file of that path here is not it.
+    if !node.repo.is_empty() {
+        w!(
+            stderr,
+            "no source for {}: '{}' comes from a merged multi-repo graph. Read it from that repo's own graph.\n",
+            node.label,
+            node.repo
+        )?;
+        return Err(Error::Exit(EXIT_NOT_FOUND));
+    }
     // D-260: the body of a folded C++ member, unless `FILE:` names only its header.
     let at_def;
     if let Some((file, loc)) = node.definition()
-        && split_name(name).0.is_none_or(|f| path_matches(file, f))
+        && split_name(name)
+            .0
+            .is_none_or(|f| v.names_file(node, file, f))
     {
         at_def = Node {
             source_file: file.to_string(),
@@ -1462,38 +1723,39 @@ fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<()
 }
 
 fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let in_file = |sf: &str| {
+    let in_file = |n: &Node, sf: &str| {
         if target.contains('/') {
-            path_matches(sf, target)
+            v.names_file(n, sf, target)
         } else {
             !sf.is_empty() && base_name(sf) == target
         }
     };
-    let matching = |by: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
+    // With the repo: two repos of a merged graph hold files of one path.
+    let matching = |by: &dyn Fn(&Node, &str) -> bool| -> BTreeSet<(&str, &str)> {
         v.g.nodes
             .iter()
-            .flat_map(sites)
-            .map(|(sf, _)| sf)
-            .filter(|sf| by(sf))
+            .flat_map(|n| sites(n).map(move |(sf, _)| (n, sf)))
+            .filter(|(n, sf)| by(n, sf))
+            .map(|(n, sf)| (n.repo.as_str(), sf))
             .collect()
     };
     let mut files = matching(&in_file);
     if files.is_empty() {
         // No file has that name: it is one without its extension (#5946).
-        files = matching(&|sf| in_file(no_ext(sf)));
+        files = matching(&|n, sf| in_file(n, no_ext(sf)));
     }
     if files.is_empty() {
         w!(stderr, "not found: no file matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
     }
-    let mut rows: Vec<(&str, u32, &str, &str)> = v
-        .g
-        .nodes
-        .iter()
-        .filter(|n| !is_non_symbol(n) && !is_file_node(n))
-        .flat_map(|n| sites(n).map(|(f, l)| (f, l.unwrap_or(0), n.label.as_str(), n.id.as_str())))
-        .filter(|r| files.contains(r.0))
-        .collect();
+    let mut rows: Vec<(&str, u32, &str, &str)> =
+        v.g.nodes
+            .iter()
+            .filter(|n| !is_non_symbol(n) && !is_file_node(n))
+            .flat_map(|n| sites(n).map(move |(f, l)| (n, f, l)))
+            .filter(|(n, f, _)| files.contains(&(n.repo.as_str(), *f)))
+            .map(|(n, f, l)| (f, l.unwrap_or(0), n.label.as_str(), n.id.as_str()))
+            .collect();
     rows.sort();
     rows.dedup_by(|a, b| (a.0, a.3) == (b.0, b.3));
     if rows.is_empty() {
@@ -1506,7 +1768,7 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
             fmt_loc(f, Some(l).filter(|l| *l > 0))
         )?;
     }
-    partial_notes(v, &files, stderr)
+    partial_notes(v, &files.iter().map(|f| f.1).collect(), stderr)
 }
 
 // ------------------------------------------------------------------ rg cross-check
@@ -1673,7 +1935,9 @@ fn rg_misses(
                     .get(l.target.as_str())
                     .is_some_and(|t| simple(symbol(&t.label)) == name)
             })
-            .filter_map(|l| line_of(&l.source_location).map(|n| (l.source_file.as_str(), n)))
+            .flat_map(|l| {
+                (l.locations()).filter_map(move |at| Some((l.source_file.as_str(), line_of(at)?)))
+            })
             .chain(
                 v.g.nodes
                     .iter()

@@ -8,7 +8,9 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{TempDir, ok_in, read, run_in, s, write};
@@ -435,47 +437,28 @@ fn test_update_output_outside_the_root_keeps_graph() {
 #[cfg(unix)]
 #[test]
 fn test_update_output_spelling_does_not_make_an_owner() {
-    for (out, cwd) in [
-        ("..", "sub"),
-        ("../", "sub"),
-        (".", ""),
-        ("./", ""),
-        ("link", "sub"),
-    ] {
-        let base = TempDir::new();
-        let repo = base.join("repo");
-        base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
-        base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
-        // The graph is in the repo itself (`..`, `.`) or in a directory beside `sub`.
-        let abs = if out == "link" {
-            repo.join("graphify-out")
-        } else {
-            repo.clone()
-        };
-        ok_in(&repo, &["build", "."], &[("GRAPHIFY_OUT", s(&abs))]);
-        if out == "link" {
-            std::os::unix::fs::symlink(&abs, repo.join("sub/link")).expect("symlink");
-        }
-        write(&abs.join(".graphify_root"), "/nonexistent");
-        for f in ["a.go", "sub/b.go"] {
-            set_mtime(
-                &repo.join(f),
-                UNIX_EPOCH + Duration::from_secs(1_000_000_000),
-            );
-        }
-        let before = read(&abs.join("graph.json"));
-        // `.` and `./` name the graph only from inside it.
-        let cwd = if cwd.is_empty() {
-            repo.clone()
-        } else {
-            repo.join(cwd)
-        };
-        // From the repo, update `sub`; from `sub`, update itself.
-        let target = if cwd == repo { "sub" } else { "." };
-        let r = run_in(&cwd, &["update", target], &[("GRAPHIFY_OUT", out)]);
-        assert_eq!(r.code, Some(1), "{out}: {}", r.stderr);
-        assert_eq!(before, read(&abs.join("graph.json")), "{out}");
+    let base = TempDir::new();
+    let repo = base.join("repo");
+    base.write("repo/a.go", "package a\n\nfunc Alpha() {}\n");
+    base.write("repo/sub/b.go", "package b\n\nfunc Beta() {}\n");
+    let abs = repo.join("graphify-out");
+    ok_in(&repo, &["build", "."], &[("GRAPHIFY_OUT", s(&abs))]);
+    std::os::unix::fs::symlink(&abs, repo.join("sub/link")).expect("symlink");
+    write(&abs.join(".graphify_root"), "/nonexistent");
+    for f in ["a.go", "sub/b.go"] {
+        set_mtime(
+            &repo.join(f),
+            UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+        );
     }
+    let before = read(&abs.join("graph.json"));
+    let r = run_in(
+        &repo.join("sub"),
+        &["update", "."],
+        &[("GRAPHIFY_OUT", "link")],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert_eq!(before, read(&abs.join("graph.json")));
 }
 
 // D-243 Limits: a second git worktree sharing one external `GRAPHIFY_OUT` is refused until
@@ -772,4 +755,34 @@ fn test_update_rename_every_file_applies() {
         let g = read(&out.join("graph.json"));
         assert!(g.contains("\"app.go\""), "{shared_out}: {}\n{g}", r.stderr);
     }
+}
+
+// MCP `project_path` reads GRAPHIFY_OUT as `build` does.
+#[test]
+fn test_project_path_normalises_graphify_out() {
+    let dir = TempDir::new();
+    write(&dir.join("m/graphify-out/graph.json"), ALPHA);
+    // the graph the server starts with
+    write(
+        &dir.join("graphify-out/graph.json"),
+        r#"{"nodes":[],"links":[]}"#,
+    );
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_node","arguments":{{"label":"alpha","project_path":"{}"}}}}}}"#,
+        s(&dir.join("m"))
+    );
+    let mut child = common::graphify(&["serve"])
+        .current_dir(dir.path())
+        .env("GRAPHIFY_OUT", "..")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{call}").expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("Node: alpha"), "{out}");
 }

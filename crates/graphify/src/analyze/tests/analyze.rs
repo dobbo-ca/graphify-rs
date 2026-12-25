@@ -1,7 +1,7 @@
 //! Port of `analyze_test.go` (10 tests), then the upstream cases of `test_analyze.py` and
 //! `test_god_nodes_exclude_hubs.py` that hold for graphify-go v0.12.0.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{communities, edge, node, node_ft};
 use crate::analyze::analyze::{is_concept_node, is_file_node, is_json_key_node};
@@ -350,7 +350,10 @@ fn god_nodes_by_sort(g: &Graph, top_n: i64, pct: i64) -> Vec<GodNode> {
         if hub_threshold.is_some_and(|t| g.degree(id) > t) {
             continue;
         }
-        if is_file_node(g, id) || is_concept_node(g, id) || is_json_key_node(g, id) {
+        if is_file_node(g, id, &Default::default())
+            || is_concept_node(g, id)
+            || is_json_key_node(g, id)
+        {
             continue;
         }
         out.push(GodNode {
@@ -594,6 +597,111 @@ fn qualified_file_label_is_a_file_node() {
     let mut g = Graph::new();
     g.add_node(node("f", "a/models.py", "a/models.py"));
     g.add_node(node("s", "a/other.py", "b/other.py"));
-    assert!(is_file_node(&g, "f"));
-    assert!(!is_file_node(&g, "s"));
+    assert!(is_file_node(&g, "f", &Default::default()));
+    assert!(!is_file_node(&g, "s", &Default::default()));
+}
+
+/// Upstream drops method stubs; here a method is `Type.name()`, known by its `method` edge.
+#[test]
+fn test_god_nodes_leave_methods_out() {
+    let mut g = Graph::new();
+    g.add_node(node("c", "Store", "a.py"));
+    g.add_node(node("m", "Store.save()", "a.py"));
+    g.add_edge(edge("c", "m", Relation::METHOD, Confidence::EXTRACTED));
+    for id in ["x", "y", "z"] {
+        g.add_node(node(id, &format!("{id}()"), "a.py"));
+        g.add_edge(edge(id, "m", Relation::CALLS, Confidence::EXTRACTED));
+    }
+    assert!(god_nodes(&g, 10, 0).iter().all(|n| n.id != "m"));
+}
+
+/// Pascal labels a procedure `Check()`: no stub, whatever its `method` edge says.
+#[test]
+fn test_god_nodes_keep_bare_method_names() {
+    let mut g = Graph::new();
+    g.add_node(node("c", "TAcct", "acct.pas"));
+    g.add_node(node("m", "Check()", "acct.pas"));
+    g.add_node(node("n", "Norm()", "acct.pas"));
+    g.add_edge(edge("c", "m", Relation::METHOD, Confidence::EXTRACTED));
+    g.add_edge(edge("c", "n", Relation::METHOD, Confidence::EXTRACTED));
+    g.add_edge(edge("m", "n", Relation::CALLS, Confidence::EXTRACTED));
+    assert!(god_nodes(&g, 10, 0).iter().any(|n| n.id == "m"));
+}
+
+/// A Go interface method hangs off its type by `contains`.
+#[test]
+fn test_god_nodes_leave_interface_methods_out() {
+    let mut g = Graph::new();
+    g.add_node(node("c", "Store", "s.go"));
+    g.add_node(node("m", "Store.Get()", "s.go"));
+    g.add_edge(edge("c", "m", Relation::CONTAINS, Confidence::EXTRACTED));
+    for id in ["x", "y"] {
+        g.add_node(node(id, &format!("{id}()"), "s.go"));
+        g.add_edge(edge(id, "m", Relation::CALLS, Confidence::EXTRACTED));
+    }
+    assert!(god_nodes(&g, 10, 0).iter().all(|n| n.id != "m"));
+}
+
+/// Two repos of a merged graph can share every directory name.
+#[test]
+fn test_surprising_ranks_cross_repo_first() {
+    let mut g = Graph::new();
+    for (id, label) in [("x::a", "A"), ("x::b", "B"), ("y::c", "C")] {
+        g.add_node(node(id, label, &format!("src/{label}.py")));
+    }
+    g.add_edge(edge(
+        "x::a",
+        "x::b",
+        rel("references"),
+        Confidence::INFERRED,
+    ));
+    g.add_edge(edge(
+        "x::a",
+        "y::c",
+        rel("references"),
+        Confidence::EXTRACTED,
+    ));
+    assert_eq!(surprising(&g, &BTreeMap::new(), 5)[0].target, "C");
+}
+
+/// Upstream `CODE_EXTENSIONS`: a `.sql` file is code, though no extractor here reads it.
+#[test]
+fn test_surprising_counts_upstream_code_files_as_code() {
+    let mut g = Graph::new();
+    g.add_node(node("a", "A", "src/a.py"));
+    g.add_node(node("b", "B", "src/b.py"));
+    g.add_node(node("s", "users", "src/schema.sql"));
+    g.add_edge(edge("a", "s", rel("references"), Confidence::EXTRACTED));
+    g.add_edge(edge("a", "b", rel("references"), Confidence::INFERRED));
+    assert_eq!(surprising(&g, &BTreeMap::new(), 5)[0].target, "B");
+}
+
+/// Upstream `_surprise_score`: a reference from code to a paper in another directory outranks
+/// guessed calls within one.
+#[test]
+fn test_surprising_ranks_cross_type_first() {
+    let mut g = Graph::new();
+    g.add_node(node("a", "A", "src/a.py"));
+    g.add_node(node("b", "B", "src/b.py"));
+    g.add_node(node("p", "Paper", "papers/attn.pdf"));
+    g.add_edge(edge("a", "b", Relation::CALLS, Confidence::INFERRED));
+    g.add_edge(edge("a", "p", rel("references"), Confidence::EXTRACTED));
+    assert_eq!(surprising(&g, &BTreeMap::new(), 5)[0].target, "Paper");
+}
+
+/// Upstream `_cross_community_surprises`: with no cross-file edge, one edge per community pair.
+#[test]
+fn test_surprising_falls_back_to_community_bridges() {
+    let mut g = Graph::new();
+    for id in ["a", "b", "c"] {
+        g.add_node(node(id, id, "src/a.py"));
+    }
+    g.add_edge(edge("a", "b", Relation::CALLS, Confidence::EXTRACTED));
+    g.add_edge(edge("a", "c", Relation::CALLS, Confidence::INFERRED));
+    let got = surprising(&g, &communities(&[(0, &["a"]), (1, &["b", "c"])]), 5);
+    let got: Vec<(&str, &str)> = got
+        .iter()
+        .map(|s| (s.target.as_str(), s.note.as_str()))
+        .collect();
+    assert_eq!(got, [("c", "Bridges community 0 → community 1")]);
 }

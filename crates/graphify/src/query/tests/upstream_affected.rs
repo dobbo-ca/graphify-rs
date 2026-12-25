@@ -544,8 +544,8 @@ fn upstream_test_affected_path_file_node() {
         &two,
         "app/alpha/hooks.py",
         &Want::Ambiguous(&[
-            "alpha/hooks.py (app/alpha/hooks.py:1)",
-            "alpha/hooks.py (app/alpha/hooks.py:1)",
+            "alpha/hooks.py (app/alpha/hooks.py:1, id one)",
+            "alpha/hooks.py (app/alpha/hooks.py:1, id two)",
         ]),
     );
 }
@@ -581,8 +581,8 @@ fn upstream_test_affected_seed_reference_forms() {
     );
     // Holds for Go: a bare name shared by two modules is not guessed; the error names both.
     const RIVALS: &[&str] = &[
-        "state() (pkg/auth/mfa.py:1)",
-        "state() (pkg/other/flow.py:1)",
+        "state() (pkg/auth/mfa.py:1, id pkg_auth_mfa_state)",
+        "state() (pkg/other/flow.py:1, id pkg_other_flow_state)",
     ];
     assert_resolves(
         "test_resolve_seed_bare_ambiguous_name_still_returns_none",

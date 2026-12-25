@@ -5,11 +5,11 @@
 //! (graphify-rs-ihc.20) for `path` and `god-nodes`; the copies here leave that file alone.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
@@ -30,6 +30,46 @@ const MAX_CONTEXTS: usize = 8;
 /// Go `nodeArgHelp`.
 const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
 
+/// Upstream `list_resources`: (URI after `graphify://`, name, MIME type, description) of each `graphify://` resource.
+const RESOURCES: [(&str, &str, &str, &str); 6] = [
+    (
+        "report",
+        "Graph Report",
+        "text/markdown",
+        "Full GRAPH_REPORT.md",
+    ),
+    (
+        "stats",
+        "Graph Stats",
+        "text/plain",
+        "Node/edge/community counts and confidence breakdown",
+    ),
+    (
+        "god-nodes",
+        "God Nodes",
+        "text/plain",
+        "Top 10 most-connected nodes",
+    ),
+    (
+        "surprises",
+        "Surprising Connections",
+        "text/plain",
+        "Cross-community surprising connections",
+    ),
+    (
+        "audit",
+        "Confidence Audit",
+        "text/plain",
+        "EXTRACTED/INFERRED/AMBIGUOUS edge breakdown",
+    ),
+    (
+        "questions",
+        "Suggested Questions",
+        "text/plain",
+        "Suggested questions for this codebase",
+    ),
+];
+
 /// A tool call's arguments (Go `map[string]any`).
 type Args = BTreeMap<String, Value>;
 
@@ -47,16 +87,21 @@ pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     }
     match positionals.into_iter().next() {
         Some(p) => graph_path = p,
-        None => super::main::ensure_graph(&graph_path, &[], stderr)?,
+        // A server with no graph still answers `project_path`, and reads the graph once built.
+        None => {
+            if let Err(e) = super::main::ensure_graph(&graph_path, &[], stderr) {
+                // Best effort: a closed stderr must not stop the server.
+                let _ = writeln!(stderr, "graphify: {e}");
+            }
+        }
     }
     serve(Path::new(&graph_path), io::stdin().lock(), stdout)
 }
 
-/// Go `cmdServe` after its argument parsing: loads `graph`, then answers the requests on
-/// `stdin` until it ends.
+/// Go `cmdServe` after its argument parsing: answers the requests on `stdin` about `graph`
+/// until it ends. A graph that does not load is the answer of each call that needs it.
 pub fn serve(graph: &Path, stdin: impl BufRead, stdout: Out<'_>) -> Result<(), Error> {
-    let g = query::load(graph).map_err(msg)?;
-    McpServer::new(g).run(stdin, stdout)
+    McpServer::open(graph).run(stdin, stdout)
 }
 
 /// Go `parseGraphFlag` (as `main.rs` ports it): the positionals and the `--graph` value,
@@ -86,6 +131,8 @@ struct GraphCtx {
     communities: BTreeMap<i64, Vec<Text>>,
     /// The graph as a `model::Graph`, for `analyze`.
     god: model::Graph,
+    /// The networkx degree of each node, as upstream's MCP loads the graph (#911).
+    degrees: std::collections::HashMap<String, usize>,
 }
 
 impl GraphCtx {
@@ -93,20 +140,63 @@ impl GraphCtx {
     fn new(g: query::Graph) -> GraphCtx {
         let communities = communities_of(&g);
         let god = model_of(&g);
+        let ends = g
+            .links
+            .iter()
+            .map(|l| (l.source.as_str(), l.target.as_str()));
+        let degrees = analyze::link_degrees(ends);
         GraphCtx {
             g,
             communities,
             god,
+            degrees,
         }
     }
+}
+
+impl GraphCtx {
+    fn degree(&self, id: &str) -> usize {
+        self.degrees.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// A loaded graph with the modification time and size of the file it came from.
+type Cached = ((SystemTime, u64), Rc<GraphCtx>);
+
+/// `cached` while the file at `graph` is unchanged, else what it holds now (upstream
+/// `_GraphContextCache.load`).
+fn fresh(graph: &Path, cached: Option<&Cached>) -> Result<Cached, Error> {
+    let stat = std::fs::metadata(graph).and_then(|m| Ok((m.modified()?, m.len())));
+    let stamp = stat.map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            super::main::no_graph(&go_lossy(graph.as_os_str().as_encoded_bytes()))
+        }
+        _ => path_error("stat", graph, &e),
+    })?;
+    if let Some(c) = cached.filter(|c| c.0 == stamp) {
+        return Ok(c.clone());
+    }
+    let g = query::load(graph).map_err(msg)?;
+    Ok((stamp, Rc::new(GraphCtx::new(g))))
+}
+
+/// `<project>/<GRAPHIFY_OUT>/graph.json` (upstream `_resolve_graph_path`). An absolute
+/// GRAPHIFY_OUT would answer every project from one graph, so only a relative one applies.
+fn project_graph(project: &Path, out: Option<&OsStr>) -> PathBuf {
+    let out = out.filter(|o| !o.is_empty() && Path::new(o).is_relative());
+    project
+        .join(out.unwrap_or(OsStr::new("graphify-out")))
+        .join("graph.json")
 }
 
 /// Go `mcpServer`. `ctx` is the graph in scope for the current call (Go's embedded `graphCtx`);
 /// it is shared by `Rc` as Go shares the pointers inside the struct it copies.
 struct McpServer {
     ctx: Rc<GraphCtx>,
+    /// The launch graph's path and, once loaded, what `ctx` holds; `None` for a graph in memory.
+    launch: Option<(PathBuf, Option<Cached>)>,
     /// Absolute project directory to its loaded graph.
-    contexts: BTreeMap<PathBuf, Rc<GraphCtx>>,
+    contexts: BTreeMap<PathBuf, Cached>,
 }
 
 /// Go `rpcRequest`: `id` is kept raw so it round-trips unchanged.
@@ -194,36 +284,51 @@ impl McpServer {
     fn new(g: query::Graph) -> McpServer {
         McpServer {
             ctx: Rc::new(GraphCtx::new(g)),
+            launch: None,
             contexts: BTreeMap::new(),
         }
     }
 
+    /// A server over the graph.json at `graph`, loaded now when it can be.
+    fn open(graph: &Path) -> McpServer {
+        let mut server = McpServer::new(query::Graph::default());
+        server.launch = Some((graph.to_path_buf(), None));
+        // Each call tries again and reports the error.
+        let _ = server.refresh();
+        server
+    }
+
+    /// Puts the launch graph, as its file is now, in `ctx`.
+    fn refresh(&mut self) -> Result<(), Error> {
+        if let Some((graph, cached)) = &mut self.launch {
+            let c = fresh(graph, cached.as_ref())?;
+            self.ctx = Rc::clone(&c.1);
+            *cached = Some(c);
+        }
+        Ok(())
+    }
+
     /// Go `contextFor`: loads (and caches) the graph of another project directory. The fixed
-    /// `graphify-out/graph.json` suffix keeps a `project_path` from reaching any other JSON.
+    /// `graph.json` in the output directory keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
         let key = abs(Path::new(project)).map_err(msg)?;
-        if let Some(c) = self.contexts.get(&key) {
-            return Ok(Rc::clone(c));
-        }
-        let graph = key.join("graphify-out").join("graph.json");
+        let graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
         if !graph.is_file() {
             // D-310: a graphless worktree passed as `project_path` is built as a read there is.
+            // Never with GRAPHIFY_OUT set.
             let root = go_lossy(key.as_os_str().as_encoded_bytes());
-            let Some(d) = super::main::worktree_to_build(&root) else {
-                return Err(super::main::no_graph(&go_lossy(
-                    graph.as_os_str().as_encoded_bytes(),
-                )));
-            };
-            super::main::build_worktree(&d, &mut std::io::stderr())?;
+            if let Some(d) = super::main::worktree_to_build(&root) {
+                super::main::build_worktree(&d, &mut std::io::stderr())?;
+            }
         }
-        let g = query::load(&graph).map_err(msg)?;
-        if self.contexts.len() >= MAX_CONTEXTS {
+        let c = fresh(&graph, self.contexts.get(&key))?;
+        if self.contexts.len() >= MAX_CONTEXTS && !self.contexts.contains_key(&key) {
             // Go's own shortcut: flush all instead of LRU eviction.
             self.contexts.clear();
         }
-        let c = Rc::new(GraphCtx::new(g));
-        self.contexts.insert(key, Rc::clone(&c));
-        Ok(c)
+        let ctx = Rc::clone(&c.1);
+        self.contexts.insert(key, c);
+        Ok(ctx)
     }
 
     /// Go `run`: reads newline-delimited requests from `r` and writes each response to `out`
@@ -268,7 +373,13 @@ impl McpServer {
                 &req,
                 object(vec![
                     ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
-                    ("capabilities", object(vec![("tools", object(vec![]))])),
+                    (
+                        "capabilities",
+                        object(vec![
+                            ("tools", object(vec![])),
+                            ("resources", object(vec![])),
+                        ]),
+                    ),
                     (
                         "serverInfo",
                         object(vec![
@@ -286,6 +397,9 @@ impl McpServer {
                 )]),
             )),
             "tools/call" => Some(self.call_tool(&req)),
+            "resources/list" => Some(reply(&req, resource_list())),
+            "resources/read" => Some(self.read_resource(&req)),
+            "ping" if !notification => Some(reply(&req, object(vec![]))),
             "notifications/initialized" | "notifications/cancelled" => None,
             _ if notification => None,
             m => Some(fail(&req, -32601, &format!("method not found: {m}"))),
@@ -307,6 +421,9 @@ impl McpServer {
         }
         let project = arg_string(&args, "project_path").to_string();
         let prev = if project.is_empty() {
+            if let Err(e) = self.refresh() {
+                return text_result(req, format!("Error: {e}"));
+            }
             None
         } else {
             match self.context_for(&project) {
@@ -320,6 +437,111 @@ impl McpServer {
             self.ctx = prev;
         }
         text_result(req, text)
+    }
+
+    /// Upstream `read_resource`: always about the launch graph, never a `project_path` one.
+    fn read_resource(&mut self, req: &RpcRequest) -> RpcResponse {
+        let mut params = Args::new();
+        if unmarshal_into(&req.params.0, &mut params).is_err() {
+            return fail(req, -32602, "invalid params");
+        }
+        let uri = arg_string(&params, "uri");
+        let name = uri.strip_prefix("graphify://");
+        let Some(&(name, _, mime, _)) = RESOURCES.iter().find(|r| Some(r.0) == name) else {
+            return fail(req, -32602, &format!("Unknown resource: {uri}"));
+        };
+        // The report is a file of its own: it reads without a graph.
+        let text = if name == "report" {
+            self.report_text()
+        } else if self.refresh().is_err() {
+            "No graph loaded. Run graphify build to generate graphify-out/graph.json first."
+                .to_string()
+        } else {
+            match name {
+                "stats" => self.tool_graph_stats(&Args::new()),
+                "god-nodes" => self.tool_god_nodes(&Args::new()),
+                "surprises" => self.surprises_text(),
+                "audit" => self.audit_text(),
+                _ => self.questions_text(),
+            }
+        };
+        reply(
+            req,
+            object(vec![(
+                "contents",
+                Value::Array(vec![object(vec![
+                    ("uri", s(uri)),
+                    ("mimeType", s(mime)),
+                    ("text", Value::String(text)),
+                ])]),
+            )]),
+        )
+    }
+
+    /// The GRAPH_REPORT.md beside the launch graph.
+    fn report_text(&self) -> String {
+        self.launch
+            .as_ref()
+            .and_then(|(graph, _)| std::fs::read(graph.with_file_name("GRAPH_REPORT.md")).ok())
+            .map_or_else(
+                || "GRAPH_REPORT.md not found. Run graphify build first.".to_string(),
+                |b| go_lossy(&b),
+            )
+    }
+
+    fn surprises_text(&self) -> String {
+        let found = analyze::surprising(&self.ctx.god, &self.ctx.communities, 10);
+        if found.is_empty() {
+            return "No surprising connections found.".to_string();
+        }
+        let mut lines = vec!["Surprising cross-community connections:".to_string()];
+        lines.extend(found.iter().map(|c| {
+            format!(
+                "  {} <-> {} [{}]",
+                sanitize_label(&c.source),
+                sanitize_label(&c.target),
+                c.relation
+            )
+        }));
+        lines.join("\n")
+    }
+
+    fn audit_text(&self) -> String {
+        let links = &self.ctx.g.links;
+        let mut out = format!("Total edges: {}\n", links.len());
+        for kind in ["EXTRACTED", "INFERRED", "AMBIGUOUS"] {
+            let n = links
+                .iter()
+                .filter(|l| {
+                    l.confidence == kind || (l.confidence.is_empty() && kind == "EXTRACTED")
+                })
+                .count();
+            // Python `round`: half to even.
+            let pct = (n as f64 / links.len().max(1) as f64 * 100.0).round_ties_even();
+            out += &format!("{kind}: {n} ({pct}%)\n");
+        }
+        out
+    }
+
+    fn questions_text(&self) -> String {
+        let names = self
+            .ctx
+            .g
+            .nodes
+            .iter()
+            .filter(|n| !n.community_name.is_empty())
+            .filter_map(|n| Some((n.community?, n.community_name.clone())))
+            .collect();
+        let lines: Vec<String> =
+            analyze::suggest_questions(&self.ctx.god, &self.ctx.communities, &names, 10)
+                .iter()
+                .filter(|q| !q.question.is_empty())
+                .map(|q| format!("  - {}", sanitize_label(&q.question)))
+                .collect();
+        if lines.is_empty() {
+            return "No suggested questions available.".to_string();
+        }
+        format!("Suggested questions:\n{}", lines.join("\n"))
     }
 
     /// Go `toolQueryGraph`.
@@ -338,15 +560,37 @@ impl McpServer {
             Ok(_) => 2000,
             Err(e) => return e,
         };
+        // Upstream `seeds`: a list of non-empty strings, or one string.
+        let seeds = match args.get("seeds") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::String(v)) => Some(vec![v.clone()]),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            Some(_) => None,
+        };
+        let Some(seeds) = seeds.filter(|s| s.iter().all(|s| !trim_space(s).is_empty())) else {
+            return "error: seeds must be a list of non-empty strings (node id, label or file path)"
+                .to_string();
+        };
+        let relations = arg_strings(args, "context_filter");
         let started = Instant::now();
-        let out = query::ask(
-            &self.ctx.g,
-            question,
-            dfs,
-            depth,
-            budget,
-            &arg_strings(args, "context_filter"),
-        );
+        let g = &self.ctx.g;
+        // only with seeds: without them `ask_cli` refuses ambiguous names, the tool does not
+        let out = if seeds.is_empty() {
+            query::ask(g, question, dfs, depth, budget, &relations)
+        } else {
+            match query::ask_cli(g, question, dfs, depth, budget, &relations, &seeds, true) {
+                Ok(out) => {
+                    out.replacen(query::NO_SEED_MATCH, "No unique node match for seeds: ", 1)
+                }
+                Err(e) => e.to_string(),
+            }
+        };
         let extra = querylog::traversal(dfs, depth, budget, started);
         let corpus = &self.ctx.g.path;
         querylog::log_query("mcp_query", question, corpus, Some(&out), None, extra);
@@ -377,7 +621,7 @@ impl McpServer {
                 sanitize_label(l)
             )
         });
-        [
+        let mut lines = vec![
             format!("Node: {}", sanitize_label(label_or_id(n))),
             format!("  ID: {}", sanitize_label(&n.id)),
             format!(
@@ -387,9 +631,10 @@ impl McpServer {
             ),
             format!("  Type: {}", sanitize_label(&n.file_type)),
             format!("  Community: {}", sanitize_label(&comm)),
-            format!("  Degree: {}", self.ctx.god.degree(&n.id)),
-        ]
-        .join("\n")
+            format!("  Degree: {}", self.ctx.degree(&n.id)),
+        ];
+        lines.extend(attributes_line(n));
+        lines.join("\n")
     }
 
     /// Go `toolGetNeighbors`.
@@ -427,13 +672,23 @@ impl McpServer {
             ));
         }
         let header = format!("Neighbors of {}:", sanitize_label(label_or_id(&ex.node)));
-        budget_lines(&header, &items, arg_token_budget(args))
+        match arg_token_budget(args) {
+            Ok(budget) => budget_lines(&header, &items, budget),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolGetCommunity`. Go sorts the community's slice in place; the order is not read
     /// anywhere else (`analyze::surprising` only maps node to community), so a sorted copy.
     fn tool_get_community(&self, args: &Args) -> String {
-        let cid = arg_int(args, "community_id", -1);
+        // Upstream: a missing id is not an integer either.
+        if matches!(args.get("community_id"), None | Some(Value::Null)) {
+            return "error: community_id must be an integer".to_string();
+        }
+        let cid = match safe_int_arg(args, "community_id", 0) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         let mut nodes = match self.ctx.communities.get(&cid) {
             Some(nodes) if !nodes.is_empty() => nodes.clone(),
             _ => return format!("Community {cid} not found."),
@@ -459,7 +714,10 @@ impl McpServer {
             }
         }
         let header = format!("{header} ({} nodes):", nodes.len());
-        budget_lines(&header, &items, arg_token_budget(args))
+        match arg_token_budget(args) {
+            Ok(budget) => budget_lines(&header, &items, budget),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolGodNodes`.
@@ -472,7 +730,8 @@ impl McpServer {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let nodes = analyze::god_nodes(&self.ctx.god, top_n, hubs);
+        let degree = |id: &str| self.ctx.degree(id);
+        let nodes = analyze::god_nodes_by(&self.ctx.god, &degree, top_n, hubs);
         let mut lines = vec!["God nodes (most connected):".to_string()];
         for (i, n) in nodes.iter().enumerate() {
             lines.push(format!(
@@ -485,19 +744,17 @@ impl McpServer {
         lines.join("\n")
     }
 
-    /// Go `toolSurprising`: the report's cross-file "surprising connections".
+    /// Go `toolSurprising`: the report's "surprising connections".
     fn tool_surprising(&self, args: &Args) -> String {
-        let found = analyze::surprising(
-            &self.ctx.god,
-            &self.ctx.communities,
-            arg_int(args, "top_n", 5),
-        );
+        let top_n = match safe_int_arg(args, "top_n", 5) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let found = analyze::surprising(&self.ctx.god, &self.ctx.communities, top_n);
         if found.is_empty() {
-            return "No surprising connections - all connections are within the same source files."
-                .to_string();
+            return "No surprising connections found.".to_string();
         }
-        let mut lines =
-            vec!["Surprising connections (cross-file, ranked by how non-obvious):".to_string()];
+        let mut lines = vec!["Surprising connections (ranked by how non-obvious):".to_string()];
         for (i, c) in found.iter().enumerate() {
             let note = if c.note.is_empty() {
                 String::new()
@@ -567,26 +824,23 @@ impl McpServer {
             Err(e) => return e,
         };
         let relations = match args.get("relations") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::String(r)) => vec![r.clone()],
-            _ => arg_strings(args, "relations"),
+            Some(Value::Array(a)) if a.iter().all(|v| matches!(v, Value::String(_))) => {
+                arg_strings(args, "relations")
+            }
+            Some(_) => return "error: relations must be a list of strings".to_string(),
         };
         let g = &self.ctx.g;
         let (mut files, mut seeds) = (Vec::new(), Vec::new());
-        if super::main::is_file_seed(g, target) {
-            files.push(target.to_string());
-        } else {
-            let mut err = Vec::new();
-            match super::lookup::resolve_seed(g, target, &mut err) {
-                Ok(ids) => seeds = ids,
-                Err(_) => {
-                    let e = go_lossy(&err).trim_end_matches('\n').to_string();
-                    return if e.is_empty() {
-                        format!("No unique node match for {target}")
-                    } else {
-                        e
-                    };
-                }
-            }
+        let mut err = Vec::new();
+        if super::lookup::affected_seed(g, target, &mut files, &mut seeds, &mut err).is_err() {
+            let e = go_lossy(&err).trim_end_matches('\n').to_string();
+            return if e.is_empty() {
+                format!("No unique node match for {target}")
+            } else {
+                e
+            };
         }
         let opts = query::AffectedOptions { depth, relations };
         let out = super::main::affected_text(g, &files, &seeds, &opts);
@@ -656,13 +910,12 @@ impl McpServer {
     fn tool_shortest_path(&self, args: &Args) -> String {
         let (src, tgt) = (arg_string(args, "source"), arg_string(args, "target"));
         let undirected = matches!(args.get("undirected"), Some(Value::Bool(true)));
-        match query::path_edges(
-            &self.ctx.g,
-            src,
-            tgt,
-            arg_int(args, "max_hops", 8),
-            undirected,
-        ) {
+        // At least 1, as upstream: `path_edges` reads 0 as no cap.
+        let max_hops = match at_least_one(args, "max_hops", 8) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        match query::path_edges(&self.ctx.g, src, tgt, max_hops, undirected) {
             Ok(res) => format!(
                 "Shortest path ({} hops):\n  {}\n{}",
                 res.edges.len(),
@@ -698,6 +951,7 @@ fn model_of(g: &query::Graph) -> model::Graph {
             file_type: (&n.file_type).into(),
             source_file: (&n.source_file).into(),
             source_location: (&n.source_location).into(),
+            attributes: n.attributes.clone(),
             ..Default::default()
         });
     }
@@ -750,6 +1004,19 @@ fn text_result(req: &RpcRequest, text: String) -> RpcResponse {
     )
 }
 
+/// The `resources/list` result.
+fn resource_list() -> Value {
+    let list = RESOURCES.iter().map(|&(uri, name, mime, description)| {
+        object(vec![
+            ("uri", Value::String(format!("graphify://{uri}"))),
+            ("name", s(name)),
+            ("description", s(description)),
+            ("mimeType", s(mime)),
+        ])
+    });
+    object(vec![("resources", Value::Array(list.collect()))])
+}
+
 /// Go `map[string]any{...}`.
 fn map(kv: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
     kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
@@ -763,18 +1030,24 @@ fn s(v: &str) -> Value {
     Value::String(v.to_string())
 }
 
-/// Go `argTokenBudget`: `token_budget`, 2000 when absent or below 1.
-fn arg_token_budget(args: &Args) -> i64 {
-    match arg_int(args, "token_budget", 2000) {
-        b if b < 1 => 2000,
-        b => b,
+/// Upstream's `token_budget` of `get_neighbors` and `get_community`: 2000 when absent, at least 1.
+fn arg_token_budget(args: &Args) -> Result<i64, String> {
+    at_least_one(args, "token_budget", 2000)
+}
+
+/// An integer argument raised to 1. A number past `i64` saturates, so a huge "unlimited" value
+/// does not become 1 as through `go_int`.
+fn at_least_one(args: &Args, key: &str, def: i64) -> Result<i64, String> {
+    match args.get(key) {
+        Some(Value::Number(v)) => Ok((*v as i64).max(1)),
+        _ => safe_int_arg(args, key, def).map(|n| n.max(1)),
     }
 }
 
 /// Go `budgetLines`: `header` and the `items` that fit in about 3 characters per token, with a
 /// truncation notice first when some are cut.
 fn budget_lines(header: &str, items: &[String], token_budget: i64) -> String {
-    let char_budget = token_budget.wrapping_mul(3);
+    let char_budget = token_budget.saturating_mul(3);
     let (mut used, mut shown) = (header.len() as i64, items.len());
     for (i, l) in items.iter().enumerate() {
         used = used.wrapping_add(l.len() as i64 + 1);
@@ -861,6 +1134,28 @@ fn explain_error(label: &str, err: &query::Error) -> String {
     }
 }
 
+/// Upstream `_tool_get_node`'s last line: the attributes as `json.dumps(sort_keys=True)` writes
+/// them, at most 1000 characters. The `definition_*` pair is the `Defined in` line (D-260).
+fn attributes_line(n: &query::Node) -> Option<String> {
+    let quoted = |s: &str| super::diagnose::quoted(s, true);
+    let items: Vec<String> = n
+        .attributes
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "definition_file" | "definition_location"))
+        .map(|(k, v)| format!("{}: {}", quoted(k), quoted(v)))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    // All ASCII, with every control character escaped.
+    let mut json = format!("{{{}}}", items.join(", "));
+    if json.len() > 1000 {
+        json.truncate(997);
+        json.push_str("...");
+    }
+    Some(format!("  Attributes: {json}"))
+}
+
 /// Go `labelOrID`.
 fn label_or_id(n: &query::Node) -> &str {
     if n.label.is_empty() { &n.id } else { &n.label }
@@ -888,16 +1183,9 @@ fn opt_arg<'a>(args: &'a Args, key: &str) -> Option<&'a str> {
     Some(arg_string(args, key)).filter(|v| !v.is_empty())
 }
 
-/// Go `argInt`: a number argument as Go `int(v)`, `def` when absent or not a number.
-fn arg_int(args: &Args, key: &str, def: i64) -> i64 {
-    match args.get(key) {
-        Some(Value::Number(v)) => go_int(*v),
-        _ => def,
-    }
-}
-
-/// Upstream `_safe_int_arg` (D-155): like `arg_int`, but a bool or non-numeric value is the error
-/// text `error: <key> must be an integer` instead of the default. Numeric strings parse as ints (no trimming).
+/// Upstream `_safe_int_arg` (D-155): a number argument as Go `int(v)`, `def` when absent. A bool or
+/// non-numeric value is the error text `error: <key> must be an integer`. Numeric strings parse as
+/// ints (no trimming).
 fn safe_int_arg(args: &Args, key: &str, def: i64) -> Result<i64, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(def),
@@ -1024,7 +1312,20 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
                             (
                                 "description",
                                 s(
-                                    "Optional: restrict traversal to these edge relations (e.g. [\"calls\"])",
+                                    "Optional: restrict traversal to these edge contexts or relations (e.g. [\"call\"], [\"import\"], [\"inherits\"]); without it, call and import words of the question filter",
+                                ),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "seeds",
+                        object(vec![
+                            ("type", s("array")),
+                            ("items", str_()),
+                            (
+                                "description",
+                                s(
+                                    "Optional: explicit start nodes (node id, unique label or file path); skips keyword matching",
                                 ),
                             ),
                         ]),
@@ -1093,7 +1394,7 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
         ),
         tool(
             "surprising_connections",
-            "Return non-obvious cross-file connections, ranked by how surprising they are (bridging separate communities ranks highest). Use to discover what unexpectedly couples two subsystems.",
+            "Return non-obvious cross-file connections, ranked by how surprising they are (uncertain links across file types and directories rank highest). Use to discover what unexpectedly couples two subsystems. With no cross-file connection, returns edges that bridge two communities.",
             schema(vec![("top_n", int())], &[]),
         ),
         tool(

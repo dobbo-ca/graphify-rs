@@ -27,7 +27,8 @@ const HOOK_MARKER: &str = "# graphify-managed hook";
 /// D-321: the last line of the block, so the rest of a shared hook file stays the user's.
 const HOOK_END: &str = "# graphify-managed hook end";
 
-/// Go `mergeAttrLine`: wires `graphify-out/graph.json` to the union merge driver.
+/// Go `mergeAttrLine`: wires `graphify-out/graph.json` to the union merge driver. The line for
+/// the default `GRAPHIFY_OUT` (see `merge_attr_line`).
 const MERGE_ATTR_LINE: &str = "graphify-out/graph.json merge=graphify";
 
 /// Go `postCheckoutGuards`.
@@ -95,6 +96,12 @@ const REWRITE_GUARDS: &str = "[ \"${1:-}\" = \"rebase\" ] || exit 0\n";
 /// hook that fires meanwhile leaves `.hook-pending` and the running one goes again. A lock whose
 /// process is gone, or that is an hour old, is removed. Holds no single quote: it is a single-quoted `sh -c` argument.
 const RUNNER: &str = "\
+g=$1
+if [ ! -x \"$g\" ]; then
+  g=$(command -v graphify)
+  \"$g\" --help 2>/dev/null | grep -q -e \"--ref REV\" ||
+    { echo \"graphify: $1 is gone and PATH has no graphify-rs: run graphify hook install again\"; exit 0; }
+fi
 o=${GRAPHIFY_OUT:-graphify-out}
 true >\"$o/.hook-pending\"
 while [ -e \"$o/.hook-pending\" ]; do
@@ -107,7 +114,7 @@ while [ -e \"$o/.hook-pending\" ]; do
   fi
   echo $$ >\"$o/.hook-lock/pid\"
   rm -f \"$o/.hook-pending\"
-  \"$1\" update \"$2\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && \"$1\" reflect
+  \"$g\" update \"$2\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && \"$g\" reflect
   rm -rf \"$o/.hook-lock\"
 done
 ";
@@ -227,9 +234,56 @@ fn is_shell(b: &[u8]) -> bool {
     matches!(name, Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"))
 }
 
-/// Go `strings.TrimSpace(line) == mergeAttrLine`.
+/// Any line that gives a `graph.json` to the merge driver, whatever `GRAPHIFY_OUT` it was
+/// written for (upstream `_has_merge_attr`).
 fn is_attr_line(line: &[u8]) -> bool {
-    trim_space(&go_lossy(line)) == MERGE_ATTR_LINE
+    let line = go_lossy(line);
+    trim_space(&line)
+        .strip_suffix(" merge=graphify")
+        .is_some_and(|p| {
+            p.trim_end_matches(gostd::unicode::is_space)
+                .trim_end_matches('"')
+                .ends_with("graph.json")
+        })
+}
+
+/// D-661: the `.gitattributes` line of `dir` for the graph under `out` (`GRAPHIFY_OUT`): a
+/// relative one is under the directory the hooks update. `None` when it is outside `dir` or
+/// holds a line break.
+fn merge_attr_line(dir: &str, out: &str) -> Option<String> {
+    let out = if is_abs(out) {
+        rel(&real_path(dir), &real_path(out)).ok()?
+    } else {
+        join(&[out])
+    };
+    if out == ".." || out.starts_with("../") || out.contains(['\n', '\r']) {
+        return None;
+    }
+    let path = if out == "." {
+        "/graph.json".to_string()
+    } else {
+        format!("{out}/graph.json")
+    };
+    // The pattern is a glob; one with a space or a leading `"` or `#` is also C-quoted.
+    let mut pat = String::new();
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') || (c == '!' && pat.is_empty()) {
+            pat.push('\\');
+        }
+        pat.push(c);
+    }
+    if pat.contains([' ', '\t']) || pat.starts_with(['"', '#']) {
+        let body = pat.replace('\\', "\\\\").replace('"', "\\\"");
+        pat = format!("\"{}\"", body.replace('\t', "\\t"));
+    }
+    Some(format!("{pat} merge=graphify"))
+}
+
+/// [`merge_attr_line`] for this process's `GRAPHIFY_OUT`.
+fn current_attr_line(dir: &str) -> Option<String> {
+    let out = crate::detect::graphify_out_env();
+    let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
+    merge_attr_line(dir, out.to_str()?)
 }
 
 /// Go `os.WriteFile(path, data, perm)`: `perm` applies only when the file is created.
@@ -320,7 +374,7 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
 /// (D-493). A relative `GRAPHIFY_OUT` is under `root`, where upstream writes the flag, not under
 /// the current directory as in `out_dir_for`. An absolute one replaces `root` in `join`.
 pub(super) fn needs_update_path(root: &Path) -> PathBuf {
-    let out = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out = crate::detect::graphify_out_env();
     let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
     root.join(out).join("needs_update")
 }
@@ -397,7 +451,11 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     // Before the first update, so that a document edited during it is flagged.
     let mut docs = HashMap::new();
     watch_tick(Path::new(&root), &mut docs)?;
-    cmd_update(&first, stdout, stderr)?;
+    match cmd_update(&first, stdout, stderr) {
+        // A refused write, already reported: keep watching.
+        Err(Error::Exit(1)) => {}
+        r => r?,
+    }
     w!(stdout, "watching for changes (Ctrl-C to stop)…\n")?;
     // D-003: no signal handler (it needs FFI to libc), so SIGINT and SIGTERM end the process with
     // the default signal exit where Go prints "stopped" and exits 0. Go's ticker drops ticks while
@@ -413,7 +471,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
             }
         };
         match cmd_update(&[OsString::from(&root)], stdout, stderr) {
-            Ok(()) => {}
+            Ok(()) | Err(Error::Exit(1)) => {}
             Err(Error::BrokenPipe) => return Err(Error::BrokenPipe),
             Err(e) => w!(stderr, "graphify: {e}\n")?,
         }
@@ -542,6 +600,13 @@ fn hook_script(h: &str, self_: &str, sub: &str) -> String {
 (
 set +eu
 [ "${{GRAPHIFY_SKIP_HOOK:-0}}" = "1" ] && exit 0
+# GRAPHIFY_OUT is trimmed, and a blank value, `.` or `..` is no output directory, as graphify
+# itself reads it.
+if [ -n "${{GRAPHIFY_OUT:-}}" ]; then
+  GRAPHIFY_OUT=${{GRAPHIFY_OUT#"${{GRAPHIFY_OUT%%[![:space:]]*}}"}}
+  GRAPHIFY_OUT=${{GRAPHIFY_OUT%"${{GRAPHIFY_OUT##*[![:space:]]}}"}}
+fi
+case "${{GRAPHIFY_OUT:-}}" in *[!./[:space:]]*) ;; *) unset GRAPHIFY_OUT ;; esac
 {args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
 cd "$_gfy_root${{_gfy_sub:+/$_gfy_sub}}" 2>/dev/null || exit 0
 # Nothing to update until a graph was built here.
@@ -576,7 +641,7 @@ fn work_tree_prefix(root: &str) -> Result<String, Error> {
 /// Go `hookInstall`. D-321: a hook the user already has gets the block under its `#!` line, so
 /// an `exit` or `exec` of the user's cannot skip it.
 fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let (hooks_dir, _) = resolve_hooks_dir(root)?;
+    let (hooks_dir, effective) = resolve_hooks_dir(root)?;
     mkdir_all(&hooks_dir)?;
     let self_ = self_exe()?;
     // `.` is the default, so it names the whole work tree wherever the command runs.
@@ -653,6 +718,14 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     if !sub.is_empty() {
         w!(stdout, "the hooks update {sub}\n")?;
     }
+    if effective != hooks_dir {
+        w!(
+            stderr,
+            "  warning: git uses core.hooksPath={}, so these hooks are inactive: call them from there, or run `git config core.hooksPath {}`\n",
+            s(&effective),
+            sh_quote(&s(&hooks_dir))
+        )?;
+    }
 
     // The union merge driver only takes effect once registered (#1902).
     match register_merge_driver(&s(root), &attr_dir(root)?, &self_) {
@@ -664,7 +737,7 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     }
 }
 
-/// Go's `%q` form, `"<self>" merge-driver %O %A %B`. D-441: git runs it with `sh`, which
+/// Go's `%q` form of `<self>`, run as `merge-driver %O %A %B`. D-441: git runs it with `sh`, which
 /// expands `$` and backticks inside double quotes, and git itself expands `%`; such a path is
 /// single-quoted, with `%` doubled.
 fn driver_command(self_: &str) -> String {
@@ -675,7 +748,10 @@ fn driver_command(self_: &str) -> String {
     } else {
         sh_quote(self_).replace('%', "%%")
     };
-    format!("{word} merge-driver %O %A %B")
+    // D-662: as in `RUNNER`, a `graphify` on PATH that is this port stands in for a moved one.
+    format!(
+        r#"g={word}; [ -x "$g" ] || {{ g=$(command -v graphify) && "$g" --help 2>/dev/null | grep -q -e "--ref REV"; }} || {{ echo "graphify: the merge driver binary is gone and PATH has no graphify-rs: run graphify hook install again" >&2; exit 1; }}; "$g" merge-driver %O %A %B"#
+    )
 }
 
 /// D-442: the directory whose `.gitattributes` gets the merge line. `.`, the default, is the
@@ -704,12 +780,17 @@ fn register_merge_driver(root: &str, attrs: &str, self_: &str) -> Result<(), Err
 
 /// Go `ensureMergeAttr`: appends the merge line to `<root>/.gitattributes` unless present.
 fn ensure_merge_attr(root: &str) -> Result<(), Error> {
+    let Some(want) = current_attr_line(root) else {
+        return Err(Error::Msg(format!(
+            "GRAPHIFY_OUT is not a directory inside {root}; no .gitattributes line written"
+        )));
+    };
     let path = join(&[root, ".gitattributes"]);
     let path = Path::new(&path);
     // D-443: a committed link must not take the line to a file outside the repository.
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
         return Err(Error::Msg(format!(
-            "{} is a symbolic link; add `{MERGE_ATTR_LINE}` to it yourself",
+            "{} is a symbolic link; add `{want}` to it yourself",
             s(path)
         )));
     }
@@ -723,13 +804,22 @@ fn ensure_merge_attr(root: &str) -> Result<(), Error> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(path_error("open", path, &e)),
     }
-    if data.split(|&b| b == b'\n').any(is_attr_line) {
+    let is = |l: &[u8], line: &str| trim_space(&go_lossy(l)) == line;
+    if data.split(|&b| b == b'\n').any(|l| is(l, &want)) {
         return Ok(()); // already registered
+    }
+    // The default line of an earlier install, when no graph is there.
+    if want != MERGE_ATTR_LINE && !Path::new(&join(&[root, "graphify-out/graph.json"])).exists() {
+        let kept: Vec<&[u8]> = data
+            .split(|&b| b == b'\n')
+            .filter(|l| !is(l, MERGE_ATTR_LINE))
+            .collect();
+        data = kept.join(&b'\n');
     }
     if !data.is_empty() && !data.ends_with(b"\n") {
         data.push(b'\n');
     }
-    data.extend_from_slice(MERGE_ATTR_LINE.as_bytes());
+    data.extend_from_slice(want.as_bytes());
     data.push(b'\n');
     write_file(path, &data, 0o644)
 }
@@ -875,10 +965,20 @@ fn merge_driver_status(root: &Path) -> String {
     let attrs = attr_dir(root).unwrap_or_else(|_| s(root));
     let root = s(root);
     let driver = run(git(&root).args(["config", "--get", "merge.graphify.driver"]))
-        .is_ok_and(|o| o.status.success());
-    let attr = fs::read(join(&[&attrs, ".gitattributes"]))
-        .is_ok_and(|d| d.split(|&b| b == b'\n').any(is_attr_line));
-    match (driver, attr) {
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| go_lossy(&o.stdout));
+    let want = current_attr_line(&attrs);
+    let attr = fs::read(join(&[&attrs, ".gitattributes"])).is_ok_and(|d| {
+        d.split(|&b| b == b'\n')
+            .any(|l| Some(trim_space(&go_lossy(l))) == want.as_deref())
+    });
+    // A driver for another binary may name one that is gone.
+    let stale = driver
+        .as_deref()
+        .is_some_and(|d| self_exe().is_ok_and(|me| trim_space(d) != driver_command(&me)));
+    match (driver.is_some(), attr) {
+        (true, true) if stale => "registered (out of date: run graphify hook install)",
         (true, true) => "registered",
         (true, false) | (false, true) => "partial",
         (false, false) => "not registered",
