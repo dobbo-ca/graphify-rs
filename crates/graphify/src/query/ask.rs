@@ -205,7 +205,7 @@ fn ask_inner(
     // only the subgraph's links, to keep big graphs cheap
     let mut pairs: HashMap<(&str, &str), Vec<&Link>> = HashMap::new();
     for l in &g.links {
-        if want.as_ref().is_none_or(|w| w.contains(&l.relation))
+        if want.as_ref().is_none_or(|w| l.matches(|r| w.contains(r)))
             && nodes.contains(&l.source)
             && nodes.contains(&l.target)
         {
@@ -761,7 +761,7 @@ pub(super) fn relation_adj(
     let mut deg: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for l in &g.links {
-        if want.is_some_and(|w| !w.contains(&l.relation)) {
+        if want.is_some_and(|w| !l.matches(|r| w.contains(r))) {
             continue;
         }
         for (a, b) in [(&l.source, &l.target), (&l.target, &l.source)] {

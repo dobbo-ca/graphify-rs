@@ -177,6 +177,29 @@ pub struct Link {
     pub context: Context,
 }
 
+/// #845: a Rust construction `Point(1, 2)`: a `references` edge, and a call to every command
+/// that asks for calls.
+pub(crate) fn is_construction(relation: &str, context: &str) -> bool {
+    relation == "references" && context == "constructor"
+}
+
+/// Whether the edge is a call.
+pub(crate) fn is_call(relation: &str, context: &str) -> bool {
+    matches!(relation, "calls" | "indirect_call") || is_construction(relation, context)
+}
+
+impl Link {
+    pub(crate) fn is_call(&self) -> bool {
+        is_call(&self.relation, &self.context)
+    }
+
+    /// Whether a filter on the relations `want` keeps the edge: a construction also answers
+    /// to `calls`.
+    pub(crate) fn matches(&self, want: impl Fn(&str) -> bool) -> bool {
+        want(&self.relation) || (is_construction(&self.relation, &self.context) && want("calls"))
+    }
+}
+
 /// A link's `context`. Python reads a graph with any JSON value there; all but a string is none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Context(pub String);
@@ -717,6 +740,8 @@ pub struct Neighbor {
     /// The edge's own `source_file` and `source_location` (MCP `get_neighbors` ` at=`, #402).
     pub edge_file: String,
     pub edge_location: String,
+    /// [`is_construction`]: a `relation_filter` on `calls` keeps it.
+    pub construction: bool,
 }
 
 /// Go `Explanation`: a node plus its neighbours.
@@ -788,6 +813,7 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
             id: other.clone(),
             label,
             relation: l.relation.clone(),
+            construction: is_construction(&l.relation, &l.context),
             direction: dir.to_string(),
             location,
             file,
