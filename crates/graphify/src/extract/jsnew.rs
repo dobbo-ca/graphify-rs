@@ -156,7 +156,7 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 
 /// Whether `name` starts with a capital, as a class does.
 pub(super) fn is_class_name(name: &str) -> bool {
-    name.starts_with(char::is_uppercase)
+    name.chars().next().is_some_and(gostd::unicode::is_upper)
 }
 
 /// The node that holds the declaration `n`, exported or not: `program` for one of the file
