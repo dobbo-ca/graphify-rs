@@ -3753,23 +3753,19 @@ impl RsCrates {
             }
         }
         // #904: a dependency with a `path` is the package there. Code names it by the `[lib] name`
-        // of that package, unless the manifest renames it.
-        let mut by_lib = Vec::new();
+        // of that package, and not by the package name, unless the manifest renames it.
         for l in results.iter().flat_map(|r| &r.rs_mods) {
             if let [".Q", name, dir, manifest] = l.split('\t').collect::<Vec<_>>()[..]
                 && me.dirs.contains(dir)
             {
-                let key = (path::dir(manifest), name.to_string());
+                let mut key = (path::dir(manifest), name.to_string());
                 if let Some(lib) = lib_names.get(dir)
                     && !me.dep_renames.contains_key(&key)
                 {
-                    by_lib.push(((key.0.clone(), lib.to_string()), dir.to_string()));
+                    key.1 = lib.to_string();
                 }
                 me.dep_dirs.insert(key, dir.to_string());
             }
-        }
-        for (key, dir) in by_lib {
-            me.dep_dirs.entry(key).or_insert(dir);
         }
         for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
             for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {

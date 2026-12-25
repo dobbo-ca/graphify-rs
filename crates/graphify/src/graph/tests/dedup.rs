@@ -142,6 +142,12 @@ fn test_an_overlong_label_is_not_compared() {
 #[test]
 fn test_cpp_and_csharp_labels_stay_apart() {
     for (a, b, want) in [
+        ("C#12 language features", "C 12 language features", 2),
+        (
+            "Issue#12 language features",
+            "Issue 12 language features",
+            1,
+        ),
         ("C++ templates", "C# templates", 2),
         ("C templates", "C# templates", 2),
         ("Kubernetes+ cluster setup", "Kubernetes cluster setup", 2),

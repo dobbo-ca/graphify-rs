@@ -6856,3 +6856,82 @@ fn test_rust_shared_package_name_binds_the_crate_of_the_dependency() {
         ])
     );
 }
+
+// #904: code cannot name a dependency by its package name when that has a `[lib] name`.
+#[test]
+fn test_rust_package_name_with_another_lib_name_binds_the_crate_of_the_lib_name() {
+    kinds::register_kinds();
+    let root = crate::testutil::TempDir::new();
+    let manifests = [
+        (
+            "tool/Cargo.toml",
+            "[package]\nname = \"tool\"\n[lib]\nname = \"tool_cli\"\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"tool-core\"\n[lib]\nname = \"tool\"\n",
+        ),
+        // its own library has the package name of `tool/`
+        (
+            "own/Cargo.toml",
+            "[package]\nname = \"own\"\n[lib]\nname = \"tool\"\n\
+             [dependencies]\ntool = { path = \"../tool\" }\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\ntool = { path = \"../tool\" }\n\
+             tool-core = { path = \"../core\" }\n",
+        ),
+    ];
+    for (rel, src) in manifests {
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), src).unwrap();
+    }
+    let db = "pub struct Store;\nimpl Store { pub fn put(&self) {} }\n";
+    let main = "use tool::db::Store;\nfn run(s: &Store) { s.put(); }\n";
+    let srcs = [
+        ("tool/src/lib.rs", "pub mod db;\n"),
+        ("tool/src/db.rs", db),
+        ("core/src/lib.rs", "pub mod db;\n"),
+        ("core/src/db.rs", db),
+        ("own/src/lib.rs", "pub mod db;\n"),
+        ("own/src/db.rs", db),
+        ("own/src/main.rs", main),
+        ("app/src/main.rs", main),
+        (
+            "app/src/cli.rs",
+            "use tool_cli::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+    ];
+    let mut results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let rels: Vec<String> = manifests
+        .iter()
+        .map(|(rel, _)| (*rel).to_string())
+        .collect();
+    let rels: Vec<String> = manifests.iter().map(|(rel, _)| rel.to_string()).collect();
+    results.push(crate::extract::introspect_manifests(root.path(), &rels));
+    let got = resolve(&results, &files, 1);
+    let file: BTreeMap<_, _> = got
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let calls: BTreeSet<_> = got
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter_map(|e| Some((e.source_file.as_str(), *file.get(e.target.as_str())?)))
+        .collect();
+    assert_eq!(
+        calls,
+        BTreeSet::from([
+            ("own/src/main.rs", "own/src/db.rs"),
+            ("app/src/main.rs", "core/src/db.rs"),
+            ("app/src/cli.rs", "tool/src/db.rs"),
+        ])
+    );
+}

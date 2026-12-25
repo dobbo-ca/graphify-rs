@@ -154,6 +154,8 @@ fn test_concept_ids_keep_the_signs_of_a_name() {
 		{"name": "C++", "relation": "cites", "score": 0.9},
 		{"name": "C#", "relation": "cites", "score": 0.9},
 		{"name": "C++17", "relation": "cites", "score": 0.9},
+		{"name": "C#12", "relation": "cites", "score": 0.9},
+		{"name": "PR#12", "relation": "cites", "score": 0.9},
 		{"name": "Ctrl+C", "relation": "cites", "score": 0.9}
 	], "hyperedges": [{"label": "h", "nodes": ["C#", "C++"], "relation": "form", "score": 1}]}"#;
     let got = parse_concepts(&Note::default(), raw.as_bytes()).expect("parseConcepts");
@@ -163,6 +165,8 @@ fn test_concept_ids_keep_the_signs_of_a_name() {
         "concept_cplusplus",
         "concept_csharp",
         "concept_cplusplus17",
+        "concept_csharp12",
+        "concept_pr_12",
         "concept_ctrl_c",
     ];
     assert_eq!(ids, want);
