@@ -383,3 +383,37 @@ fn test_merge_does_not_delete_an_unrelated_node_sharing_a_half_id() {
     let owner = &ids(&ext, "O_Cfg")[0];
     assert_eq!(methods_of(&ext, owner), ["Cfg.B()", "O_Cfg.X()"]);
 }
+
+#[test]
+fn a_receiver_with_a_generic_twin_takes_no_other_half() {
+    let none: [&str; 0] = [];
+    let user = "namespace App { class User { void Go() { O.Pool.Rent(1); } } }\n";
+    let rent = "public static void Rent(int a) {}";
+    let back = "public static void Return() {} public static void Two() { Rent(1); }";
+    let of = |outer: &str, t: &str, body: &str| nest(&[outer, t], body);
+    let whole = of("O", "Pool", rent).replace("partial class Pool", "class Pool");
+    // `O.Pool` reads as the half with no `Rent` of a generic type, not as the type meant.
+    let of_t = [
+        ("B.cs", "O", "Pool<T>", rent),
+        ("C.cs", "O", "Pool<T>", back),
+    ];
+    let of_outer = [
+        ("B.cs", "O<T>", "Pool", rent),
+        ("C.cs", "O<T>", "Pool", back),
+    ];
+    for (meant, at, halves) in [
+        (of("O", "Pool", rent), "A.cs", of_t),
+        (whole, "A.cs", of_t),
+        (of("O", "Pool", rent), "D.cs", of_outer),
+    ] {
+        let [b, c] = halves.map(|(f, outer, t, body)| (f, of(outer, t, body)));
+        let ext = run(&[(at, &meant), (b.0, &b.1), (c.0, &c.1), ("U.cs", user)]);
+        assert_eq!(called(&ext, "User.Go()"), none, "{at} {meant}");
+        // A bare call is made on the type itself: no doubt which.
+        assert_eq!(called(&ext, "Pool.Two()"), ["Pool.Rent() B.cs"]);
+    }
+    // No twin: the other half's.
+    let (b, c) = (of("O", "Pool", rent), of("O", "Pool", back));
+    let ext = run(&[("B.cs", &b), ("C.cs", &c), ("U.cs", user)]);
+    assert_eq!(called(&ext, "User.Go()"), ["Pool.Rent() B.cs"]);
+}

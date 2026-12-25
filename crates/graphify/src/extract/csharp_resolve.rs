@@ -124,6 +124,9 @@ pub(crate) struct CsIndex<'a> {
     /// #349: that half\0cs_key of method name -> (method id, file, fewest, most arguments) of all
     /// the halves
     half_methods: HashMap<String, Vec<(String, &'a str, usize, usize)>>,
+    /// #349: the nested types whose path is also one with other arities (`O.Cfg`, `O.Cfg<T>` and
+    /// `O<T>.Cfg`): a receiver names each of them
+    generic_twins: HashSet<&'a str>,
     results: &'a [Cow<'a, Result>],
     /// test files, by upstream's rule
     test: HashMap<String, bool>,
@@ -195,6 +198,7 @@ pub(crate) fn new_cs_index<'a>(
         foreign: OnceLock::new(),
         halves,
         half_methods: HashMap::new(),
+        generic_twins: HashSet::new(),
         results,
         test: HashMap::new(),
     };
@@ -203,6 +207,8 @@ pub(crate) fn new_cs_index<'a>(
     // One upstream node per namespace, arity.
     let mut decls: HashMap<String, usize> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // #349: namespace and path of a nested type, without arities -> (its id, its path) of each.
+    let mut paths: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for r in results {
         let ext = path::ext(&r.file);
         x.on = x.on || ext == ".cs";
@@ -395,6 +401,11 @@ pub(crate) fn new_cs_index<'a>(
                         ids.push(id.to_string());
                     }
                 }
+                ["N" | "A", id, ns, path] if !halves.is_empty() => {
+                    let names = path.split('.').map(|s| s.split('`').next().unwrap_or(s));
+                    let key = format!("{ns} {}", names.collect::<Vec<_>>().join("."));
+                    paths.entry(key).or_default().push((id, path));
+                }
                 ["S", t, n, rest] => {
                     let shape = rest.split(' ').collect::<Vec<_>>();
                     if let (Some(canon), [id, low, max]) = (halves.get(t), &shape[..]) {
@@ -444,6 +455,11 @@ pub(crate) fn new_cs_index<'a>(
     x.members = (x.mkey.keys().chain(x.fields.keys()).chain(x.values.keys()))
         .filter_map(|k| Some(k.split_once('\0')?.1.to_string()))
         .collect();
+    for of in paths.values() {
+        if of.iter().any(|t| t.1 != of[0].1) {
+            x.generic_twins.extend(of.iter().map(|t| t.0));
+        }
+    }
     for (name, ids) in &mut x.by_name {
         // Go `slices.SortStableFunc` by file.
         ids.sort_by_key(|a| text(id_file, a));
@@ -758,7 +774,8 @@ impl CsIndex<'_> {
 
     /// #349: the target of a C# call that nothing else bound: the one method `callee` that the
     /// arguments fit of the other halves of the nested `partial` type it is made on. A bare or
-    /// `this.` call takes only a half in its own directory (D-252).
+    /// `this.` call takes only a half in its own directory (D-252). Another receiver takes none
+    /// when its type has a generic twin, as it may name that one.
     pub(crate) fn other_half(
         &self,
         file: &str,
@@ -776,6 +793,9 @@ impl CsIndex<'_> {
             (text(self.owner, caller).to_string(), Confidence::INFERRED)
         } else {
             let (t, conf, ..) = self.recv_type(caller, recv);
+            if recv != "this" && self.generic_twins.contains(t.as_str()) {
+                return none;
+            }
             (t, conf)
         };
         let Some(canon) = self.halves.get(&t) else {

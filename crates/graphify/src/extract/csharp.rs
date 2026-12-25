@@ -453,10 +453,10 @@ impl Ex<'_> {
         let tps = cs_type_params(n, &HashSet::new(), src);
         let key = cs_arity_key(&name, tps.len());
         // #349: a `partial` half, for resolve to merge with the others of its namespace.
-        let mut part = String::new();
-        if kids(n).any(|k| k.kind() == "modifier" && node_text(k, src) == "partial") {
-            let ns = if ns.is_empty() { "-" } else { ns };
-            part = format!("{ns} {name}`{}", tps.len());
+        let ns_or = if ns.is_empty() { "-" } else { ns };
+        let part = format!("{ns_or} {name}`{}", tps.len());
+        let partial = cs_modifier(n, src, &["partial"]);
+        if partial {
             self.b.res.cs_nested.push(format!("P {type_id} {part}"));
         }
         self.cur_key = key.clone();
@@ -632,7 +632,7 @@ impl Ex<'_> {
                     continue;
                 }
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &name, &part, &tps, ifaces);
+                    self.cs_nested(m, &type_id, &name, (&part, partial), &tps, ifaces);
                     continue;
                 }
                 _ => continue,
@@ -909,8 +909,8 @@ impl Ex<'_> {
     /// `contains` edge from it, and a node for each method and constructor, so same-named nested
     /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
     /// nothing binds to it by name. D-168: its calls bind to the nested methods of the file
-    /// (`nested_calls`). #349: `outer_part` is the namespace and path of the outer type when it and
-    /// each type around it is `partial`, else "".
+    /// (`nested_calls`). #349: `outer_part` is the namespace and path, with arities, of the outer
+    /// type, and whether it and each type around it is `partial`.
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
     fn cs_nested(
@@ -918,7 +918,7 @@ impl Ex<'_> {
         n: Node<'_>,
         outer_id: &str,
         outer_path: &str,
-        outer_part: &str,
+        outer_part: (&str, bool),
         tps: &HashSet<String>,
         ifaces: &HashSet<String>,
     ) {
@@ -934,12 +934,11 @@ impl Ex<'_> {
             .res
             .cs_nested
             .push(format!("T {outer_id} {name} {type_id}"));
-        let mut part = String::new();
-        if !outer_part.is_empty() && cs_modifier(n, src, &["partial"]) {
-            let arity = cs_type_params(n, &HashSet::new(), src).len();
-            part = format!("{outer_part}.{name}`{arity}");
-            self.b.res.cs_nested.push(format!("N {type_id} {part}"));
-        }
+        let arity = cs_type_params(n, &HashSet::new(), src).len();
+        let part = format!("{}.{name}`{arity}", outer_part.0);
+        let half = outer_part.1 && cs_modifier(n, src, &["partial"]);
+        let tag = if half { 'N' } else { 'A' };
+        self.b.res.cs_nested.push(format!("{tag} {type_id} {part}"));
         self.b.add_node(&type_id, &name, line(n));
         self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
         if n.kind() == "delegate_declaration" {
@@ -960,7 +959,7 @@ impl Ex<'_> {
             unseen |= m.kind() == "method_declaration" && cs_explicit(m);
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &path, &part, &tps, ifaces);
+                    self.cs_nested(m, &type_id, &path, (&part, half), &tps, ifaces);
                     continue;
                 }
                 "constructor_declaration" => name.clone(),
@@ -1013,7 +1012,7 @@ impl Ex<'_> {
                     .res
                     .cs_nested
                     .push(format!("R {type_id} {mname} {ret}"));
-                if !part.is_empty() && !cs_explicit(m) {
+                if half && !cs_explicit(m) {
                     let (low, arity, variadic) = cs_shape(m.child_by_field_name("parameters"), src);
                     let max = if variadic { usize::MAX } else { arity };
                     self.b

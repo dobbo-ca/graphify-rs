@@ -471,7 +471,8 @@ pub struct Result {
     /// calls, `D id` a delegate, `I id` an interface, `O id` a type with a base or a half that is not read, and
     /// `H type name x` an event (`!`, private `-`) or a nested type's field of type `x`. #349:
     /// `P id ns path` a `partial` half, `N id ns path` a nested one whose outer types are all
-    /// `partial`, and `S type name id fewest most` the arguments a method of such a half takes.
+    /// `partial`, `A id ns path` any other nested type, and `S type name id fewest most` the
+    /// arguments a method of such a half takes.
     pub cs_nested: Vec<String>,
     /// A Go interface declared in the file, as `Iface` (its own methods are `Def`s owned by
     /// it), `Iface +Embedded` for an embedded type name and `Iface !` for a type-set or other
