@@ -247,7 +247,7 @@ jobs:
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - id: key
         run: |
-          h=$({ awk '/^FROM /{p = / AS (corpus-[a-z-]+|graphify-corpus-full|upstream-run)$/} p' ci/Dockerfile
+          h=$({ awk '/^FROM /{p = / AS (corpus-[a-z0-9-]+|graphify-corpus-full|upstream-run)$/} p' ci/Dockerfile
                 cat parity/graphify/filter.sh parity/graphify/groups.map; } | sha256sum | cut -c1-32)
           echo "prefix=upstream-py-$h-" >> "$GITHUB_OUTPUT"
           echo "key=upstream-py-$h-$(date -u +%F)" >> "$GITHUB_OUTPUT"
@@ -287,7 +287,7 @@ jobs:
 
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
   # by label and source_file: counts of nodes and edges only on one side, per relation. It runs
-  # on the corpora with code kept (graphify-corpus-full), about 6 minutes cached, and gates every
+  # on the corpora with code kept (graphify-corpus-full) and gates every
   # run: no number may grow against parity/upstream-baseline.txt. A PR that shrinks one lowers the
   # baseline in the same PR (copy the run's summary.txt). Artifacts: upstream-summary (summary.txt,
   # gate.txt, status) and upstream-graphs (both graphs per corpus, ~90 MB: download it only to list
