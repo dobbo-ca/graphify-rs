@@ -319,3 +319,18 @@ fn a_module_rebind_makes_no_edge_but_a_fallback_does() {
         set(&["app.py:f() models.py:Response"])
     );
 }
+
+/// #371: `x.Response` and `f(Response=1)` do not mention the import, and hide no later mention.
+#[test]
+fn a_mention_after_an_attribute_of_the_same_name_counts() {
+    let head = "from models import Response\n";
+    let edges = |body: &str| {
+        let app = format!("{head}def f(x):\n    a = x.Response\n    g(Response=1)\n{body}");
+        uses(&[("models.py", MODELS), ("app.py", &app)])
+    };
+    assert_eq!(edges(""), set(&[]));
+    assert_eq!(
+        edges("    return Response\n"),
+        set(&["app.py:f() models.py:Response"])
+    );
+}
