@@ -1156,6 +1156,13 @@ impl Js {
                 if !degenerate_name(&ns) {
                     let id = self.b.id(&[&ns]);
                     self.const_def(&id, &ns, line(n));
+                    // Upstream's `context` of the `contains` edge to the namespace.
+                    if let Some(e) = self.b.res.edges.last_mut()
+                        && e.relation == Relation::CONTAINS
+                        && e.target == id.as_str()
+                    {
+                        e.context = "namespace_export";
+                    }
                 }
             }
         }
@@ -2865,6 +2872,10 @@ impl Js {
                         }
                         return;
                     }
+                }
+                // A function that binds an imported name to a value of its own calls no import.
+                if !is_new && self.is_import(&name) && self.js_news.own_value(c, &name, src) {
+                    return;
                 }
                 if is_new {
                     // contains edge already links the pair
