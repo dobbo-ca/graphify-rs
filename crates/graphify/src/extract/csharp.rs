@@ -37,6 +37,9 @@ pub(super) fn register_kinds() {
 pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
     // D-095: parse a copy with the derailing preprocessor lines blanked.
     let blanked = cs_blank_directives(src);
+    let ifs = blanked
+        .as_ref()
+        .map_or_else(Vec::new, |_| cs_if_groups(src));
     let src = blanked.as_deref().unwrap_or(src);
     parse_root(src, arborist_grammars::csharp::language(), |root| {
         let mut ex = Ex {
@@ -50,6 +53,8 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             decls: Vec::new(),
             cur_key: String::new(),
             nth: HashMap::new(),
+            ifs,
+            unsure: root.has_error(),
         };
         let ifaces = cs_interface_names(root, src);
         ex.cs_collect(root, &ifaces);
@@ -59,6 +64,9 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             ex.nested.remove(name);
         }
         ex.cs_items(root, &ifaces, String::new(), Vec::new());
+        if ex.unsure {
+            ex.b.res.cs_nested.push("E".to_string());
+        }
         // A later ref's stub hides it upstream.
         let res = &mut ex.b.res;
         for g in &ex.gens {
@@ -149,6 +157,10 @@ struct Ex<'a> {
     /// D-127: the signatures of the members of one name the type (by `cur_key`) declared so far;
     /// a member with a new signature is an overload and takes a salted id.
     nth: HashMap<String, Vec<String>>,
+    /// #674: the bytes of the `#if` groups.
+    ifs: Vec<std::ops::Range<usize>>,
+    /// #674: whether the namespaces, types and `using` aliases read may not be those built.
+    unsure: bool,
 }
 
 impl Ex<'_> {
@@ -322,6 +334,18 @@ impl Ex<'_> {
             {
                 c = inner;
             }
+            let in_if = self
+                .ifs
+                .iter()
+                .any(|r| r.contains(&(c.start_byte() as usize)));
+            self.unsure |= in_if
+                && (is_type_decl(c.kind())
+                    || matches!(
+                        c.kind(),
+                        "delegate_declaration"
+                            | "namespace_declaration"
+                            | "file_scoped_namespace_declaration"
+                    ));
             match c.kind() {
                 k if is_type_decl(k) => self.cs_type(c, ifaces, &ns, &uses),
                 "delegate_declaration" => self.cs_delegate(c, &ns),
@@ -332,8 +356,20 @@ impl Ex<'_> {
                 "ERROR" => self.cs_items(c, ifaces, ns.clone(), uses.clone()),
                 "using_directive" => {
                     self.cs_using(c);
-                    let u = cs_use_code(&node_text(c, src));
+                    let text = node_text(c, src);
+                    let u = cs_use_code(&text);
+                    if let Some((a, _)) = u.strip_prefix('&').and_then(|a| a.split_once('=')) {
+                        self.unsure |= in_if;
+                        if text.starts_with("global") {
+                            self.b.res.cs_nested.push(format!("G {a}"));
+                        }
+                    }
                     if !u.is_empty() {
+                        // #674: the namespace that the `using`s after it are in.
+                        let at = format!("|{ns}");
+                        if !ns.is_empty() && !uses.contains(&at) {
+                            uses.push(at);
+                        }
                         uses.push(u);
                     }
                 }
@@ -2450,11 +2486,15 @@ fn cs_ref(b: &mut Builder, id: &str, name: &str, qual: &str, skip: &HashSet<Stri
     }
 }
 
-/// D-393: the `TypeRef::qual` of the type name `t`.
+/// D-393: the `TypeRef::qual` of the type name `t`; `X::` of an `X::T`.
 fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
     let mut q = field_text(t, "qualifier", src);
+    if t.kind() == "alias_qualified_name" {
+        q = format!("{}::", field_text(t, "alias", src));
+    }
     let name = t.child_by_field_name("name").unwrap_or(t);
-    let n = cs_type_arg_list(name).len();
+    let args = cs_type_arg_list(name);
+    let n = args.iter().filter(|a| a.kind() != "comment").count();
     if n > 0 {
         q.push_str(&format!("`{n}"));
     }
@@ -2504,6 +2544,15 @@ fn cs_type_refs(
                 if el.kind() == "tuple_element" {
                     cs_type_refs(b, id, el.child_by_field_name("type"), skip, src);
                 }
+            }
+        }
+        "alias_qualified_name" => {
+            cs_type_refs(b, id, t.child_by_field_name("alias"), skip, src);
+            let at = b.res.type_refs.len();
+            cs_type_refs(b, id, t.child_by_field_name("name"), skip, src);
+            // The name comes before its type arguments.
+            if let Some(r) = b.res.type_refs.get_mut(at) {
+                r.qual = cs_qual(t, src).into();
             }
         }
         _ => {
@@ -2639,6 +2688,29 @@ struct PpBranch {
 enum PpItem {
     Line(usize),
     Group(Vec<PpBranch>),
+}
+
+/// #674: the bytes of each outermost `#if` group of `src`.
+// ponytail: a line of a raw string or a comment that starts with `#if` counts too.
+fn cs_if_groups(src: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let (mut out, mut depth, mut start, mut at) = (Vec::new(), 0usize, 0, 0);
+    for l in src.split_inclusive(|c| *c == b'\n') {
+        let word = l.trim_ascii_start().strip_prefix(b"#");
+        let word = word.map_or(&b""[..], <[u8]>::trim_ascii_start);
+        if word.starts_with(b"if") {
+            if depth == 0 {
+                start = at;
+            }
+            depth += 1;
+        } else if word.starts_with(b"endif") && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                out.push(start..at);
+            }
+        }
+        at += l.len();
+    }
+    out
 }
 
 /// D-095: a copy of `src` with every preprocessor line blanked, and each later `#elif`/`#else`

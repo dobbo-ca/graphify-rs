@@ -1055,12 +1055,11 @@ fn test_csharp_inherits_does_not_bind_namespace_node() {
     assert_eq!(ends(&ext, "inherits", "Use"), [("Game".to_string(), false)]);
 }
 
-// pins Go v0.12.0 (Use inherits the definition T of namespace A: Go drops the qualifier B);
-// upstream 0.9.107 emits no resolved edge -> P3
+// Use inherits a sourceless stub T, as upstream (D-396; Go drops the qualifier B).
 #[test]
 fn test_csharp_qualified_ref_unknown_qualifier_dangles() {
     let ext = run(&[("a.cs", "namespace A { class T {} class Use : B.T {} }\n")]);
-    assert_eq!(ends(&ext, "inherits", "Use"), [("T".to_string(), true)]);
+    assert_eq!(ends(&ext, "inherits", "Use"), [("T".to_string(), false)]);
 }
 
 // pins Go v0.12.0 (Good inherits a sourceless stub T: two definitions in one directory, and no
