@@ -122,6 +122,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                         }
                     }
                 }
+                // The order of the facts in the cache file must not change between runs.
+                let mut names: Vec<String> = names.into_iter().collect();
+                names.sort_unstable();
                 for name in names {
                     ex.b.res.rs_mods.push(format!("+{name}"));
                     let mut path = rooted.get(&name).cloned().unwrap_or_default();
