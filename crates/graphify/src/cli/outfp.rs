@@ -225,13 +225,15 @@ fn marker_current(root: &str) -> bool {
 /// outputs differ from a full update's only in the commit they name, so that text is replaced
 /// and the fingerprint recorded again. `false`, also on any failure, takes the full path. The
 /// caller holds the lock on the output directory: a second lock here, on another handle, would
-/// wait for that one for ever.
+/// wait for that one for ever. `then` runs before the record, so that a run stopped in it is not
+/// current.
 pub(crate) fn move_commit(
     root: &str,
     rep: &WalkReport,
     out: &Output,
     stat: &StatIndex,
     flags: &str,
+    then: impl FnOnce() -> bool,
 ) -> bool {
     let new = git_head(Path::new(root));
     let old = out.commit.as_str();
@@ -266,7 +268,7 @@ pub(crate) fn move_commit(
     }
     let report = report.replacen(&line(old), &line(&new), 1);
     let write = |path: &str, data: &[u8]| write_file_atomic(Path::new(path), data, 0o644).is_ok();
-    if !write(&graph_path, &graph) || !write(&report_path, report.as_bytes()) {
+    if !write(&graph_path, &graph) || !write(&report_path, report.as_bytes()) || !then() {
         return false;
     }
     let out = Output {

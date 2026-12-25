@@ -22,7 +22,7 @@ use crate::fsutil::write_file_atomic;
 use crate::query::is_construction;
 
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
-const PAGE: &str = include_str!("callflow.html");
+pub(crate) const CALLFLOW_PAGE: &str = include_str!("callflow.html");
 
 /// The flags of `export callflow-html`.
 pub struct CallflowOptions {
@@ -1597,7 +1597,7 @@ pub fn callflow_from_json(
     ];
     // One pass over the template: a label holding `@@body@@` stays a label.
     let mut out = String::new();
-    for (i, part) in PAGE.split("@@").enumerate() {
+    for (i, part) in CALLFLOW_PAGE.split("@@").enumerate() {
         if i % 2 == 0 {
             out.push_str(part);
         } else if let Some((_, v)) = slots.iter().find(|(k, _)| *k == part) {

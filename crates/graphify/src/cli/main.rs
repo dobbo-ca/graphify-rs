@@ -979,6 +979,11 @@ pub(crate) fn write_outputs(
             communities: communities.len() as i64,
             commit: commit.clone(),
         });
+    // `update` and `watch`, still under the lock. No page shows a graph with no community. Before
+    // the stat sidecar: a run stopped here is not current, so the next one renders again.
+    if sem.keep {
+        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, stderr)?;
+    }
     cache::save_stat(
         Path::new(&join(&[&out_dir, cache::STAT_FILE_NAME])),
         &cache_stamp(),
@@ -1545,7 +1550,10 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             && (outputs_current(&root, &rep, out, &flags)
                 // this one writes, so only under the lock
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
-                    && move_commit(&root, &rep, out, &prev_stat, &flags)))
+                    // The call-flow page names the commit too.
+                    && move_commit(&root, &rep, out, &prev_stat, &flags, || {
+                        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, stderr).is_ok()
+                    })))
         {
             warn_walk_report(&rep, stderr)?;
             return w!(
@@ -1679,7 +1687,7 @@ impl StoredGraph {
 pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let (mut root, mut graph, mut knobs) = (None, None, Knobs::default());
-    let mut i = 0;
+    let (mut i, mut no_viz) = (0, false);
     while i < args.len() {
         let a = args[i].as_str();
         if let Some((flag, v)) = knob_flag(&args, &mut i) {
@@ -1689,8 +1697,10 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
             i += 1;
         } else if let Some(v) = a.strip_prefix("--graph=") {
             graph = Some(v.to_string());
-        } else if matches!(a, "--no-label" | "--no-viz") {
-            // Upstream's switches for what this command never does.
+        } else if a == "--no-viz" {
+            no_viz = true;
+        } else if a == "--no-label" {
+            // Upstream's switch for what this command never does.
         } else if a.starts_with('-') || root.is_some() {
             w!(
                 stderr,
@@ -1756,6 +1766,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
+    super::pages::refresh(&out_dir, !no_viz, true, stderr)?;
     w!(
         stdout,
         "re-clustered graph: {} nodes · {} edges · {} communities → {out_dir}\n",

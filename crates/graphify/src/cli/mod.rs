@@ -23,6 +23,7 @@ pub(crate) mod lookup;
 pub mod main;
 pub mod maintenance;
 mod outfp;
+mod pages;
 mod platform;
 mod prof;
 mod prs;
