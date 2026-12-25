@@ -769,8 +769,10 @@ impl Ex<'_> {
             field_text(fn_node, "name", src)
         };
         let (low, arity, variadic) = cs_shape(fn_node.child_by_field_name("parameters"), src);
-        let mut skip = tps.clone();
-        skip.extend(self.own_nested.iter().cloned());
+        let own_nested = &self.own_nested;
+        // Made only for a generic call: a type with many members can nest many types.
+        let skip: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
+        let skip = || skip.get_or_init(|| tps.union(own_nested).cloned().collect());
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_csharp");
@@ -818,7 +820,7 @@ impl Ex<'_> {
                         b.call_recv(caller_id, &callee, &argc, line(c));
                     }
                 }
-                "generic_name" => cs_targs(b, caller_id, f, &skip, src),
+                "generic_name" => cs_targs(b, caller_id, f, skip(), src),
                 "member_access_expression" => {
                     name = f.child_by_field_name("name");
                     recv = f.child_by_field_name("expression");
@@ -836,7 +838,7 @@ impl Ex<'_> {
             };
             let mut callee = node_text(name, src).into_owned();
             if name.kind() == "generic_name" {
-                cs_targs(b, caller_id, name, &skip, src);
+                cs_targs(b, caller_id, name, skip(), src);
                 if let Some(id) = named(name).find(|id| id.kind() == "identifier") {
                     callee = node_text(id, src).into_owned();
                 }

@@ -2220,6 +2220,47 @@ fn a_namespace_qualified_call_is_not_guessed() {
     assert!(got.iter().all(|(_, r, _)| r != "calls"), "{got:?}");
 }
 
+/// #870: the namespace is one that the caller's file sees.
+#[test]
+fn a_namespace_qualified_call_needs_a_visible_namespace() {
+    let ah = "namespace a { namespace detail { inline void f() {} } class X { void k(); }; }\n";
+    let other = ("other.cpp", "namespace detail { void f() {} }\n");
+    for main in [
+        "#include \"a.h\"\nusing namespace a;\nvoid run() { detail::f(); }\n",
+        "#include \"a.h\"\nusing namespace a;\nvoid X::k() { detail::f(); }\n",
+        "#include \"a.h\"\nvoid run() { using namespace a; detail::f(); }\n",
+        "#include \"a.h\"\nvoid run() { a::detail::f(); }\n",
+    ] {
+        let calls = (raw(&[("a.h", ah), ("main.cpp", main), other]).1.into_iter())
+            .filter(|(_, r, _)| r == "calls")
+            .map(|(_, _, t)| t);
+        assert_eq!(calls.collect::<Vec<_>>(), ["a_h_f"], "{main}");
+    }
+    let lib = "namespace fmt { void print(int) {} }\n";
+    for main in [
+        // A library outside the corpus, a local alias of a type.
+        "#include <fmt/core.h>\nvoid run() { fmt::print(1); }\n",
+        "struct log2 { static void w(); };\nvoid run() { using fmt = log2; fmt::print(1); }\n",
+        "#include \"a.h\"\nvoid run() { fmt::print(1); }\n",
+    ] {
+        let files = [("a.h", ah), ("main.cpp", main), ("tests/fake.cpp", lib)];
+        assert_eq!(calls(&files), [""; 0], "{main}");
+    }
+    // The header is named from the root of the corpus.
+    let files = [
+        ("util/u.h", "namespace util { void helper(); }\n"),
+        (
+            "util/u.cpp",
+            "#include \"util/u.h\"\nvoid util::helper() {}\n",
+        ),
+        (
+            "src/main.cpp",
+            "#include \"util/u.h\"\nvoid run() { util::helper(); }\n",
+        ),
+    ];
+    assert_eq!(calls(&files), ["run() -> util.helper()"]);
+}
+
 /// #870: upstream 0.9.133 `test_cpp_constructor_initializer_calls.py` (#6131).
 #[test]
 fn an_initializer_list_call_belongs_to_the_constructor() {

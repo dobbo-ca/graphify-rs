@@ -2588,6 +2588,58 @@ fn test_a_local_types_no_variable_of_another_method() {
 const CLOSURE_BASE: &str =
     "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n}\n";
 
+/// `class A` with these members and `mine()`; the closures that call it.
+fn closures_to_mine(kind: &str, members: &str) -> usize {
+    let src = format!("<?php\n{kind} A {{ {members}\n function mine() {{}} }}\n");
+    let calls = pairs(&run(&[("A.php", &src)]), "calls");
+    let hit = |(a, b): &&(String, String)| a.starts_with("{closure") && b == "A.mine()";
+    calls.iter().filter(hit).count()
+}
+
+#[test]
+fn test_static_needs_no_this_in_a_closure() {
+    let members = "static function s() { $f = function () { static::mine(); }; } function i() { $f = static function () { static::mine(); }; } static function a() { return array_map(fn ($x) => static::mine(), []); }";
+    assert_eq!(closures_to_mine("class", members), 3);
+}
+
+#[test]
+fn test_a_call_that_takes_no_closure_of_the_method_rebinds_none() {
+    let mine = "array_map(function ($x) { $this->mine(); }, []);";
+    for (body, want) in [
+        (format!("$client->call($params); {mine}"), 1),
+        (format!("Schema::macro($name, 1); {mine}"), 1),
+        (
+            "App::bind($name, function () { $this->mine(); });".into(),
+            1,
+        ),
+        (
+            "$f = function () { $this->mine(); }; $client->call($params); $f();".into(),
+            1,
+        ),
+        // The closure, by its variable, by one that may hold it, and one around it.
+        (
+            "$f = function () { $this->mine(); }; $f->call($params);".into(),
+            0,
+        ),
+        (
+            "$f = function () { $this->mine(); }; $g = $f; $g->call($params);".into(),
+            0,
+        ),
+        (
+            "$fs = ['a' => fn () => $this->mine()]; foreach ($fs as $f) { $f->call($params); }"
+                .into(),
+            0,
+        ),
+        (
+            "Schema::macro('x', function () { array_map(fn ($x) => $this->mine(), []); });".into(),
+            0,
+        ),
+    ] {
+        let method = format!("function go($client, $params, $name) {{ {body} }}");
+        assert_eq!(closures_to_mine("class", &method), want, "{body}");
+    }
+}
+
 /// The calls of the closures of `Child`, whose method `run` has this body.
 fn closure_calls(body: &str) -> BTreeSet<String> {
     let child = format!(
@@ -2667,13 +2719,18 @@ fn test_a_closure_calls_through_the_class_of_its_method() {
     }
 }
 
+/// `self` in a trait names the class that uses it; `$this` binds as it does outside a closure.
 #[test]
-fn test_a_closure_in_a_trait_resolves_nothing() {
-    let ext = run(&[(
-        "Greets.php",
-        "<?php\ntrait Greets\n{\n    public function a() { return (fn () => self::shout())(); }\n    public function b() { return (fn () => $this->shout())(); }\n    public static function shout() {}\n}\n",
-    )]);
-    assert!(pairs(&ext, "calls").is_empty());
+fn test_a_closure_in_a_trait() {
+    for (body, want) in [
+        ("fn () => self::mine()", 0),
+        ("fn () => static::mine()", 0),
+        ("function () { $this->mine(); }", 1),
+        ("static function () { $this->mine(); }", 0),
+    ] {
+        let member = format!("function a() {{ $f = {body}; }}");
+        assert_eq!(closures_to_mine("trait", &member), want, "{body}");
+    }
 }
 
 // ---- upstream test_php_object_creation.py (#3115, #869) ----
@@ -2683,16 +2740,53 @@ fn test_new_calls_the_constructed_class() {
     let ext = run(&[
         (
             "src/Bar.php",
-            "<?php\nnamespace App;\nclass Bar { public function __construct() {} }\n",
+            "<?php\nnamespace Src;\nclass Bar { public function __construct() {} }\n",
         ),
         ("lib/helpers.php", "<?php\nfunction Baz() {}\n"),
         (
             "Caller.php",
-            "<?php\nclass Caller {\n    public function a($bus) { $bus->dispatch(new Bar(2)); }\n    public function b() { $b = new \\Src\\Bar(); }\n    public function c($cls) { new $cls(); new self(); new static(); new Baz(); new DateTime(); new class {}; }\n}\nfunction f() { return new Bar(); }\n$g = fn () => new Bar();\n",
+            "<?php\nuse Src\\Bar;\nclass Caller {\n    public function a($bus) { $bus->dispatch(new Bar(2)); }\n    public function b() { $b = new \\Src\\Bar(); }\n    public function c($cls) { new $cls(); new self(); new static(); new Baz(); new DateTime(); new class {}; }\n}\nfunction f() { return new Bar(); }\n$g = fn () => new Bar();\n",
         ),
     ]);
     let want = ["Caller.a()", "Caller.b()", "f()", "{closure#1}()"];
     let want: BTreeSet<_> = want.map(|c| (c.to_string(), "Bar".to_string())).into();
     assert_eq!(pairs(&ext, "calls"), want);
     assert!(!label_set(&ext).contains("DateTime"));
+}
+
+/// #869: `new Foo` names one full class name, whatever the path of its file.
+#[test]
+fn test_new_follows_the_namespace_and_the_imports() {
+    let class = |ns: &str, name: &str| format!("<?php\nnamespace {ns};\nclass {name} {{}}\n");
+    let corpus = [
+        ("b.php", class("App\\Models", "Client")),
+        ("c.php", class("App\\Exceptions", "Exception")),
+        ("d.php", class("App\\Http", "Near")),
+    ];
+    for (uses, new, want) in [
+        ("use GuzzleHttp\\Client;", "Client", None),
+        ("", "\\Exception", None),
+        ("", "Client", None),
+        ("", "Models\\Client", None),
+        ("", "Near", Some("Near")),
+        ("", "\\App\\Models\\Client", Some("Client")),
+        ("use App\\Models;", "Models\\Client", Some("Client")),
+        ("use App\\Models\\Client as C;", "C", Some("Client")),
+        (
+            "use App\\{Http\\Near, Models\\Client as C};",
+            "c",
+            Some("Client"),
+        ),
+        ("use function App\\Models\\Client;", "Client", None),
+    ] {
+        let a = format!(
+            "<?php\nnamespace App\\Http;\n{uses}\nclass K {{ function g() {{ return new {new}(); }} }}\n"
+        );
+        let mut files = vec![("a.php", a.as_str())];
+        files.extend(corpus.iter().map(|(f, s)| (*f, s.as_str())));
+        let got: Vec<String> = (pairs(&run(&files), "calls").into_iter())
+            .map(|(_, to)| to)
+            .collect();
+        assert_eq!(got.first().map(String::as_str), want, "{uses} {new}");
+    }
 }

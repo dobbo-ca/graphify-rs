@@ -1158,7 +1158,18 @@ fn resolve_all(
             (r.file.as_str(), ids)
         })
         .collect();
-    let cpp = CppTypes::new(results);
+    let mut cpp = CppTypes::new(results);
+    cpp.index_ns_fns(global.iter().flat_map(|(name, ids)| {
+        ids.iter().map(|id| {
+            (
+                name.as_str(),
+                id.as_str(),
+                text(&owner, id),
+                text(&id_file, id),
+            )
+        })
+    }));
+    let cpp = cpp;
     let c_includes: Mutex<Option<CIncludes>> = Mutex::new(None);
     // Files of plain C: upstream makes no type node for them, so none is a reference target.
     let plain_c: HashSet<&str> = results
@@ -1171,6 +1182,8 @@ fn resolve_all(
     // `.` is one (a struct field too), by its label without punctuation.
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
+    // #869: the namespace of each PHP type that has one.
+    let php_ns: OnceLock<HashMap<&str, &str>> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
     let kt_class = kt_classes(results.iter().map(|r| &**r));
     // D-394: the superclass of each Kotlin and Java type, as its name is written there; and D-162:
@@ -1443,6 +1456,7 @@ fn resolve_all(
             let name = t.name;
             let ext = to_lower(path::ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
+            let php_new = t.relation == "calls";
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
             // A supertype or a type position names a type; a decorator can name a function.
             let cands = |ids: &[Text], name: &str| -> Vec<Text> {
@@ -1452,7 +1466,18 @@ fn resolve_all(
                 }
                 // `org.x.Bar`, `\\Ext\\Lib\\Base`: only a type whose file or directory has the
                 // name of the last qualifier is meant.
-                if qual_files && !t.qual.is_empty() {
+                if php_new {
+                    // #869: `new Foo` names the one full name PHP gives it.
+                    let ns = php_ns.get_or_init(|| {
+                        let defs = results.iter().flat_map(|r| &r.defs);
+                        defs.filter(|d| langfamily::of(&d.file) == "php" && !d.mods.is_empty())
+                            .map(|d| (d.id.as_str(), d.mods.as_str()))
+                            .collect()
+                    });
+                    ids = keep(&ids, |id| {
+                        equal_fold(ns.get(id).copied().unwrap_or_default(), &t.qual)
+                    });
+                } else if qual_files && !t.qual.is_empty() {
                     let q = to_lower(&t.qual[t.qual.rfind(['.', '\\']).map_or(0, |i| i + 1)..]);
                     ids = keep(&ids, |id| {
                         let f = text(&id_file, id);
@@ -1472,7 +1497,7 @@ fn resolve_all(
             let top = || {
                 let cells = tops.get(name.as_str()).filter(|_| {
                     // A path or a C file narrows them further.
-                    !(c_fam || qual_files && !t.qual.is_empty())
+                    !(c_fam || php_new || qual_files && !t.qual.is_empty())
                 })?;
                 Some(cells[usize::from(is_ref && !t.deco)].get_or_init(|| {
                     let ids = cands(ids(&global, &name), &name);
@@ -6625,12 +6650,10 @@ impl<'a> Binder<'a, '_> {
                     );
                 } else if let Some(id) = cpp_nested.filter(|_| c.recv.contains("::")) {
                     tgt = id.to_string();
-                } else if let Some(id) = self.cpp.ns_callee(
-                    ids(self.global, &c.callee),
-                    (&c.caller_id, &c.recv, &c.callee, c.loc),
-                    &r.file,
-                    |id| (text(owner, id), text(id_file, id)),
-                ) {
+                } else if let Some(id) = self
+                    .cpp
+                    .ns_callee((&c.caller_id, &c.recv, &c.callee, c.loc), &r.file)
+                {
                     // #870: `util::helper()`, a function of the namespace `util`.
                     tgt = id.to_string();
                     conf = Confidence::EXTRACTED;

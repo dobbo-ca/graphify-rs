@@ -34,6 +34,7 @@ pub struct Def {
     /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
+    /// A PHP type (#869): its namespace.
     pub mods: Text,
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
     /// still needs evidence to bind it.

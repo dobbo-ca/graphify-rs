@@ -34,7 +34,14 @@ static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| py_regex(TYPE_HEADER_PAT))
 /// `_PAS_NO_TYPE_BODY_RE`: a forward or one-line declaration, or `class of T` (1).
 static NO_TYPE_BODY: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;"));
-static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)^end\s*;"));
+/// `_PAS_END_SEMI_RE`, and the hint directives and the `align` of a record, which upstream misses.
+static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| {
+    py_regex(
+        r"(?i)^end(?:\s+(?:deprecated(?:\s*'[^']*')?|platform|library|experimental|align\s+[^;]+))*\s*;",
+    )
+});
+/// What follows the `record` of a generic constraint (`<T: record>`), which opens no body.
+static CONSTRAINT: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"^\s*[>,]"));
 /// `_PAS_TYPE_BODY_RE`: a type header (1-3), another opener, an `end` (4) or a method (5). RE2 has
 /// no lookbehind, so [`type_body`] tests the `&` of an escaped `&record` or `&end`.
 static TYPE_BODY: LazyLock<PyRe> = LazyLock::new(|| {
@@ -243,10 +250,14 @@ fn split_bases(s: &str) -> Vec<String> {
     out
 }
 
+/// The end of a type body, and the offset and the name's range of each method.
+type TypeBody = (usize, Vec<(usize, std::ops::Range<usize>)>);
+
 /// `_pascal_type_body`: the end of the type body that starts at `start` of the masked `text`, and
-/// the offset and the name's range of each method it declares, not those of a type nested in it. A body with
-/// no `end;` runs to the end of the text and has no methods.
-fn type_body(text: &str, start: usize) -> (usize, Vec<(usize, std::ops::Range<usize>)>) {
+/// the offset and the name's range of each method it declares, not those of a type nested in it.
+/// `None` for a body with no `end;` in the text, and for one with a second header of `name`: the
+/// two branches of an `$IFDEF` share the body after them.
+fn type_body(text: &str, start: usize, name: &str) -> Option<TypeBody> {
     let mut depth = 1;
     let mut methods = Vec::new();
     let mut pos = start;
@@ -263,16 +274,18 @@ fn type_body(text: &str, start: usize) -> (usize, Vec<(usize, std::ops::Range<us
         } else if m[4].is_some() {
             depth -= 1;
             if depth == 0 {
-                return match END_SEMI.raw().find_string_index(&text[s..]) {
-                    Some((_, e)) => (s + e, methods),
-                    None => (text.len(), Vec::new()),
-                };
+                let (_, e) = END_SEMI.raw().find_string_index(&text[s..])?;
+                return Some((s + e, methods));
             }
-        } else if !NO_TYPE_BODY.raw().match_string(&text[pos..]) {
+        } else if m[1].is_some_and(|(a, b)| text[at + a..at + b].eq_ignore_ascii_case(name)) {
+            return None;
+        } else if !NO_TYPE_BODY.raw().match_string(&text[pos..])
+            && !CONSTRAINT.raw().match_string(&text[pos..])
+        {
             depth += 1;
         }
     }
-    (text.len(), Vec::new())
+    None
 }
 
 /// `_pascal_find_body`: the balanced `begin ... end` after `start`, `(0, 0)` without a `begin`.
@@ -536,10 +549,16 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
             pos = he + s[0].unwrap().1;
             continue;
         }
-        let (end, methods) = type_body(&masked, he);
+        // A type of the interface ends before the implementation.
+        let limit = if hs < imp_off { imp_off } else { masked.len() };
+        let body = type_body(&masked[..limit], he, type_name);
         if hs >= imp_off {
+            // Of a body with no known end no line is known to be a routine header.
+            let end = body.as_ref().map_or(limit, |b| b.0);
             impl_types.push((hs - imp_off, end - imp_off));
         }
+        // The types after a body with no known end are read (upstream drops them).
+        let (end, methods) = body.unwrap_or((he, Vec::new()));
         for (s, name) in methods {
             let name = &stripped[name];
             let mline = lineno(s);

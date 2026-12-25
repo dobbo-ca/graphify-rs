@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
-use gostd::strings::to_lower;
+use gostd::strings::{fields, to_lower, trim_space};
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
@@ -25,6 +25,50 @@ struct Cx {
     consts: Vec<(String, String, Loc)>,
     /// #347, #869: the class of a `$g` or `$this->g` receiver, by the end byte of its node.
     recv_types: HashMap<u32, String>,
+    /// #869: the namespace read last, and its class imports: the lower-case local name to the
+    /// full one.
+    ns: String,
+    uses: HashMap<String, String>,
+}
+
+impl Cx {
+    /// The full name of the class written as `name`, without a leading `\`.
+    fn full_name(&self, name: &str) -> String {
+        if let Some(full) = name.strip_prefix('\\') {
+            return full.to_string();
+        }
+        let first = name.find('\\').unwrap_or(name.len());
+        match self.uses.get(&to_lower(&name[..first])) {
+            Some(full) => format!("{full}{}", &name[first..]),
+            None if self.ns.is_empty() => name.to_string(),
+            None => format!("{}\\{name}", self.ns),
+        }
+    }
+
+    /// The class imports of a `use` declaration, from its text: `use A\B, C as D;`,
+    /// `use A\{B, C as D};`.
+    fn import(&mut self, text: &str) {
+        let text = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let text = trim_space(text).trim_end_matches(';');
+        let text = trim_space(text).trim_end_matches('}');
+        let (prefix, list) = text.split_once('{').unwrap_or(("", text));
+        // `use function f;` imports no class.
+        let class = |s: &str| !matches!(to_lower(s).as_str(), "function" | "const");
+        if !fields(prefix).into_iter().all(class) {
+            return;
+        }
+        for clause in list.split(',') {
+            let words: Vec<&str> = fields(clause);
+            let (name, local) = match words[..] {
+                [name] => (name, name.rsplit('\\').next().unwrap_or(name)),
+                [name, as_, local] if to_lower(as_) == "as" => (name, local),
+                _ => continue,
+            };
+            let full = format!("{}{name}", trim_space(prefix));
+            let full = full.trim_start_matches('\\').to_string();
+            self.uses.insert(to_lower(local), full);
+        }
+    }
 }
 
 /// Go `extractPHP`: `None` when the parse budget stops the parse (see `builder`).
@@ -64,8 +108,13 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
             | "interface_declaration"
             | "trait_declaration"
             | "enum_declaration" => php_type(b, cx, c, src),
-            "namespace_use_declaration" => php_use(b, c, src),
+            "namespace_use_declaration" => {
+                cx.import(&node_text(c, src));
+                php_use(b, c, src);
+            }
             "namespace_definition" => {
+                cx.ns = field_text(c, "name", src);
+                cx.uses.clear();
                 if let Some(body) = c.child_by_field_name("body") {
                     stack.push((body, 0));
                 }
@@ -98,6 +147,9 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     }
     let type_id = b.id(&[&name]);
     b.def(&type_id, &name, &name, line(n));
+    if let Some(d) = b.res.defs.last_mut() {
+        d.mods = cx.ns.as_str().into();
+    }
     php_bases(b, &type_id, n, src);
 
     let Some(body) = n.child_by_field_name("body") else {
@@ -147,9 +199,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         php_signature(b, cx, &mid, &type_id, m, src);
         let mbody = m.child_by_field_name("body");
         php_calls(b, cx, mbody, &mid, None, src);
-        // In a trait `self` and `$this` name the class that uses it, as upstream.
-        let owner = (n.kind() != "trait_declaration").then_some((name.as_str(), m));
-        php_closures(b, cx, mbody, owner, src);
+        php_closures(b, cx, mbody, Some((&name, m)), src);
     }
 }
 
@@ -197,7 +247,7 @@ fn php_closures(
     src: &[u8],
 ) {
     let mask = *PHP_CLOSURE_KINDS.get().expect("register_kinds");
-    let mut rebound = None;
+    let mut rebinds = None;
     walk_kinds(n, mask, |c| {
         let name = php_route_name(c, src).unwrap_or_else(|| {
             cx.closures += 1;
@@ -209,24 +259,46 @@ fn php_closures(
         }
         php_signature(b, cx, &id, "", c, src);
         let scope = owner.and_then(|(name, method)| {
-            let rebound = *rebound.get_or_insert_with(|| php_rebinds(method, src));
-            let this = php_closure_this(c, method)?;
-            (rebound != Rebound::Scope).then_some((name, this && rebound == Rebound::No))
+            let rebinds = rebinds.get_or_insert_with(|| php_rebinds(method, src));
+            php_scope(name, c, method, rebinds, src)
         });
         php_calls(b, cx, c.child_by_field_name("body"), &id, scope, src);
         true
     });
 }
 
-/// #869: whether a closure of `method` has the `$this` of the method: not when the method, the
-/// closure or one around it is `static`. `None` when another class or function is between them.
-fn php_closure_this(closure: Node<'_>, method: Node<'_>) -> Option<bool> {
+/// The type around a closure and which receivers name it there (#869).
+struct Owner<'a> {
+    name: &'a str,
+    /// `$this`
+    this: bool,
+    /// `static`
+    late: bool,
+    /// `self` and `parent`
+    class: bool,
+}
+
+/// #869: what a closure of `method` sees of the type `name`. It has no `$this` when the method,
+/// the closure or one around it is `static`; what rebinds one around it rebinds it too. In a trait
+/// `self`, `static` and `parent` name the class that uses it. `None` when another class or
+/// function is between them.
+fn php_scope<'a>(
+    name: &'a str,
+    closure: Node<'_>,
+    method: Node<'_>,
+    rebinds: &Rebinds,
+    src: &[u8],
+) -> Option<Owner<'a>> {
     let is_static = |n: Node<'_>| kids(n).any(|c| c.kind() == "static_modifier");
     let mut this = !is_static(method);
+    let mut rebound = Rebound::No;
     let mut at = Some(closure);
     while let Some(n) = at.filter(|n| n.start_byte() != method.start_byte()) {
         match n.kind() {
-            "anonymous_function" | "arrow_function" => this &= !is_static(n),
+            "anonymous_function" | "arrow_function" => {
+                this &= !is_static(n);
+                rebound = rebound.max(rebinds.of(n, src));
+            }
             "anonymous_class"
             | "class_declaration"
             | "trait_declaration"
@@ -237,12 +309,22 @@ fn php_closure_this(closure: Node<'_>, method: Node<'_>) -> Option<bool> {
         }
         at = n.parent();
     }
-    Some(this)
+    let in_trait = method
+        .parent()
+        .and_then(|b| b.parent())
+        .is_some_and(|t| t.kind() == "trait_declaration");
+    Some(Owner {
+        name,
+        this: this && rebound == Rebound::No,
+        late: !in_trait && rebound == Rebound::No,
+        class: !in_trait && rebound != Rebound::Scope,
+    })
 }
 
-/// #869: what a method may do to the closures in it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// #869: what a call does to a closure.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Rebound {
+    #[default]
     No,
     /// `$fn->bindTo($obj)`, `Closure::bind($fn, $obj)`: another `$this` and `static`.
     This,
@@ -250,12 +332,61 @@ enum Rebound {
     Scope,
 }
 
-/// The strongest rebinding in `method`.
-// ponytail: it holds for every closure of the method; upstream `_php_closure_rebinding` follows
-// each closure through the variables that hold it.
-fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebound {
+/// The values a method may rebind.
+// ponytail: by variable name, whatever the order; upstream `_php_closure_rebinding` follows each
+// use of the variable, and keeps a closure that also runs unbound.
+#[derive(Default)]
+struct Rebinds {
+    /// A closure written in place, by its first byte.
+    direct: HashMap<u32, Rebound>,
+    vars: HashMap<String, Rebound>,
+    /// The strongest one of a value that may be any closure of the method.
+    any: Rebound,
+}
+
+impl Rebinds {
+    /// What happens to `closure` itself.
+    fn of(&self, closure: Node<'_>, src: &[u8]) -> Rebound {
+        let direct = self.direct.get(&closure.start_byte()).copied();
+        let mut p = closure.parent();
+        while let Some(n) = p.filter(|n| n.kind() == "parenthesized_expression") {
+            p = n.parent();
+        }
+        let held = p.map_or(Rebound::No, |p| match p.kind() {
+            // Run, handed to a call or returned: no variable of the method holds it.
+            "argument"
+            | "return_statement"
+            | "arrow_function"
+            | "function_call_expression"
+            | "member_call_expression"
+            | "nullsafe_member_call_expression"
+            | "expression_statement" => Rebound::No,
+            "assignment_expression" => {
+                let var = p.child_by_field_name("left").and_then(|l| php_var(l, src));
+                let of = var.and_then(|v| self.vars.get(&v).copied());
+                of.unwrap_or_default().max(self.any)
+            }
+            _ => self.any,
+        });
+        direct.unwrap_or_default().max(held)
+    }
+}
+
+/// `n` without the parentheses around it.
+fn php_unwrap(mut n: Node<'_>) -> Node<'_> {
+    while n.kind() == "parenthesized_expression"
+        && let Some(inner) = n.named_child(0)
+    {
+        n = inner;
+    }
+    n
+}
+
+/// #869: the calls of `method` that rebind a closure.
+fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebinds {
     let mask = *PHP_CALL_KINDS.get().expect("register_kinds");
-    let mut out = Rebound::No;
+    let mut out = Rebinds::default();
+    let mut found: Vec<(Rebound, Node<'_>)> = Vec::new();
     walk_kinds(Some(method), mask, |c| {
         let callee = c
             .child_by_field_name("name")
@@ -265,16 +396,6 @@ fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebound {
             .child_by_field_name("arguments")
             .map_or_else(Vec::new, |a| {
                 kids(a).filter(|a| a.kind() == "argument").collect()
-            });
-        // `$client->call('m')` and `App::bind(Foo::class, ...)` take no closure.
-        let key = args
-            .first()
-            .and_then(|a| a.named_child(0))
-            .is_some_and(|a| {
-                matches!(
-                    a.kind(),
-                    "string" | "encapsed_string" | "class_constant_access_expression"
-                )
             });
         let plain = args.iter().all(|a| {
             a.child_by_field_name("name").is_none()
@@ -287,24 +408,90 @@ fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebound {
                 Rebound::Scope
             }
         };
-        let found = match name.trim_start_matches('\\') {
-            "macro" => Rebound::Scope,
-            "bind" if c.kind() == "scoped_call_expression" && !key => copy(2),
-            "bindto" => copy(1),
-            "call" if !key => {
-                // `$this->call(...)` is a method of the class.
-                let on = c.child_by_field_name("object");
-                let closure = on.is_some_and(|o| match o.kind() {
-                    "variable_name" => node_text(o, src) != "$this",
-                    k => k == "parenthesized_expression",
-                });
-                if closure { Rebound::Scope } else { Rebound::No }
+        // The value of an argument is its last child, after a name.
+        fn value<'t>(a: &Node<'t>) -> Option<Node<'t>> {
+            a.named_child(a.named_child_count().checked_sub(1)?)
+        }
+        let object = || c.child_by_field_name("object").map(php_unwrap);
+        match name.trim_start_matches('\\') {
+            "macro" => found.extend(
+                args.iter()
+                    .filter_map(value)
+                    .map(|v| (Rebound::Scope, php_unwrap(v))),
+            ),
+            "bind" if c.kind() == "scoped_call_expression" => {
+                // `Closure::bind($fn, $obj)`; an alias of `Closure` is not told from another class.
+                let most = if plain { 1 } else { args.len() };
+                let first = args.iter().take(most).filter_map(value);
+                found.extend(first.map(|v| (copy(2), php_unwrap(v))));
             }
-            _ => Rebound::No,
-        };
-        out = out.max(found);
+            "bindto" => found.extend(object().map(|o| (copy(1), o))),
+            "call" => found.extend(object().map(|o| (Rebound::Scope, o))),
+            _ => {}
+        }
         true
     });
+    if found.is_empty() {
+        return out;
+    }
+    // The variables that may hold any value: assigned one, or a parameter of a closure.
+    let mut open: HashSet<String> = HashSet::new();
+    let mut stack: Vec<Node<'_>> = kids(method)
+        .filter(|c| c.kind() != "formal_parameters")
+        .collect();
+    while let Some(n) = stack.pop() {
+        let mut held: Vec<Node<'_>> = Vec::new();
+        match n.kind() {
+            "assignment_expression" | "reference_assignment_expression" => {
+                // What a `new` makes and a closure written there are known.
+                let known = n.child_by_field_name("right").map(php_unwrap);
+                if !known.is_some_and(|r| {
+                    matches!(
+                        r.kind(),
+                        "object_creation_expression" | "anonymous_function" | "arrow_function"
+                    )
+                }) {
+                    held.extend(n.child_by_field_name("left"));
+                }
+            }
+            "foreach_statement" => held.extend(
+                kids(n)
+                    .skip_while(|c| c.kind() != "as")
+                    .take_while(|c| c.kind() != ")"),
+            ),
+            "simple_parameter" | "variadic_parameter" => held.extend(kids(n)),
+            _ => {}
+        }
+        while let Some(h) = held.pop() {
+            match php_var(h, src) {
+                Some(v) => {
+                    open.insert(v);
+                }
+                None => held.extend(kids(h)),
+            }
+        }
+        stack.extend(kids(n));
+    }
+    for (how, v) in found {
+        match v.kind() {
+            "anonymous_function" | "arrow_function" => {
+                let e = out.direct.entry(v.start_byte()).or_default();
+                *e = how.max(*e);
+            }
+            "variable_name" => {
+                let Some(name) = php_var(v, src) else {
+                    continue;
+                };
+                if open.contains(&name) {
+                    out.any = out.any.max(how);
+                }
+                let e = out.vars.entry(name).or_default();
+                *e = how.max(*e);
+            }
+            "subscript_expression" => out.any = out.any.max(how),
+            _ => {}
+        }
+    }
     out
 }
 
@@ -491,14 +678,14 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
 /// method calls (`$x->f()`, `$x?->f()`), and static calls (`C::f()`) all record the trailing
 /// simple name. A closure is its own caller (B45), so its body is left to `php_closures`; a
 /// `Scope::MEMBER` is a reference from the caller (B46). `owner` is the type enclosing a closure
-/// caller, and whether its `$this` is the closure's: a `$this`/`self`/`static`/`parent` receiver is
+/// caller: a `$this`/`self`/`static`/`parent` receiver that names it is
 /// recorded with that type, since the closure has no type of its own for the resolver to look up.
 fn php_calls(
     b: &mut Builder,
     cx: &mut Cx,
     body: Option<Node<'_>>,
     caller_id: &str,
-    owner: Option<(&str, bool)>,
+    owner: Option<Owner<'_>>,
     src: &[u8],
 ) {
     if body.is_none() {
@@ -533,14 +720,15 @@ fn php_calls(
                 {
                     let mut recv = recv_text(Some(c), Some(nm), src);
                     // The resolver looks in the type, for `parent` in its bases.
-                    if let Some((owner, this)) = owner
+                    if let Some(o) = &owner
                         && match recv.as_str() {
-                            "$this" | "static" => this,
-                            "self" | "parent" => true,
+                            "$this" => o.this,
+                            "static" => o.late,
+                            "self" | "parent" => o.class,
                             _ => false,
                         }
                     {
-                        recv = format!("{TS_TYPED_RECV}{owner}\0{recv}");
+                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", o.name);
                     }
                     // #347: `$g->m()` or `$this->g->m()` with `g` written down as one class.
                     if c.kind() != "scoped_call_expression"
@@ -556,11 +744,12 @@ fn php_calls(
             // #869: `new Foo()` calls the class; `new $c`, `new self` and `new class {}` name none.
             "object_creation_expression" => {
                 if let Some(t) = kids(c).find(|k| matches!(k.kind(), "name" | "qualified_name")) {
-                    let name = php_last(t, src);
-                    if !matches!(to_lower(&name).as_str(), "self" | "static" | "parent") {
-                        b.type_ref(caller_id, &name, "calls", line(c));
+                    let full = cx.full_name(&node_text(t, src));
+                    let (ns, name) = full.rsplit_once('\\').unwrap_or(("", &full));
+                    if !matches!(to_lower(name).as_str(), "self" | "static" | "parent") {
+                        b.type_ref(caller_id, name, "calls", line(c));
                         if let Some(r) = b.res.type_refs.last_mut() {
-                            r.qual = php_qual(t, src).into();
+                            r.qual = ns.into();
                         }
                     }
                 }

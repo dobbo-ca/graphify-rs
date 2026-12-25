@@ -1488,3 +1488,25 @@ fn test_string_contents_are_blank() {
         );
     }
 }
+
+/// Upstream runs past the end of these bodies: it takes `Helper` as a method and drops `TBaz`.
+#[test]
+fn test_a_type_body_ends_before_the_next_type() {
+    for body in [
+        "{$IFDEF FPC}\n  TFoo = class(TA)\n{$ELSE}\n  TFoo = class(TB)\n{$ENDIF}\n    procedure Bar;\n  end;",
+        "TFoo = class(TA)\n    function Get<T: record>(const A: Integer): T;\n    procedure Bar;\n  end;",
+        "TFoo = class(TA)\n    function Get<T: record, U>(const A: U): T;\n    procedure Bar;\n  end;",
+        "TRec = record\n    x: Integer;\n  end align 16;\n  TFoo = class(TA)\n    procedure Bar;\n  end;",
+        "TRec = record\n    x: Integer;\n  end deprecated 'use TNew';\n  TFoo = class(TA)\n    procedure Bar;\n  end platform deprecated;",
+        // No known end: the next type is still read.
+        "TRec = record\n    x: Integer;\n  end strange 1;\n  TFoo = class(TA)\n    procedure Bar;\n  end;",
+    ] {
+        let r = pas(&format!(
+            "unit U;\ninterface\ntype\n  {body}\n  TBaz = class(TFoo)\n    procedure Qux;\n  end;\nprocedure Helper;\nimplementation\nprocedure Helper;\nbegin\nend;\nprocedure TFoo.Bar;\nbegin\nend;\nprocedure TBaz.Qux;\nbegin\nend;\nend.\n"
+        ));
+        let want = set(&["TFoo->Bar()", "TBaz->Qux()"]);
+        assert_eq!(pairs(&r, "method"), want, "{body}");
+        assert_eq!(pairs(&r, "inherits"), set(&["TBaz->TFoo"]), "{body}");
+        assert!(pairs(&r, "contains").contains("U->Helper()"), "{body}");
+    }
+}

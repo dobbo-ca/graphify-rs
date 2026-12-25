@@ -20,7 +20,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::resolve::{SYSTEM_DIRS, is_c_family};
-use crate::model::{Edge, Loc, Node, Relation, Text};
+use crate::model::{Edge, Loc, Node, Relation};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
 /// parameter) and the lines it is visible in.
@@ -58,8 +58,9 @@ pub(crate) struct CppTypes {
     /// Function id to the full path of the namespace it lies in (`proj::detail`; an anonymous
     /// namespace is `@anon:file`): its blocks, then the qualifier of an out-of-line definition.
     paths: HashMap<String, String>,
-    /// The full paths of the namespaces declared in the corpus, each prefix included.
-    declared: HashSet<String>,
+    /// The full paths of the namespaces declared in the corpus, each prefix included, to the files
+    /// that declare them.
+    declared: HashMap<String, Files>,
     /// The full paths of the inline namespaces.
     inline: HashSet<String>,
     /// `name` to the files that declare a namespace with it among its path.
@@ -76,6 +77,12 @@ pub(crate) struct CppTypes {
     /// files that declare it.
     statics: HashMap<String, HashMap<String, Files>>,
     closure: Closure,
+    /// `closure` with the includes from the root of the corpus, for `ns_callee`.
+    root_closure: Closure,
+    /// The files with an include of any form.
+    includes: HashSet<String>,
+    /// The functions of a namespace by its path, without the anonymous ones in it, and their name.
+    ns_fns: HashMap<(String, String), Vec<NsFn>>,
     /// `(class, member)` for each member node a class has: inline, declared or out of line.
     members: HashSet<(String, String)>,
     /// Out-of-line definitions that fold into their in-class declaration, as `(definition id,
@@ -241,6 +248,14 @@ fn anon(path: &str, file: &str) -> String {
     path.replace("@anon", &format!("@anon:{file}"))
 }
 
+/// A function of a namespace.
+struct NsFn {
+    id: String,
+    file: String,
+    /// Only its own file sees it (`static`, an anonymous namespace).
+    own: bool,
+}
+
 /// The names of the namespace path `path`, without the anonymous namespace of `file`.
 fn ns_comps(path: &str, file: &str) -> Vec<String> {
     let own_anon = format!("@anon:{file}");
@@ -304,11 +319,22 @@ impl Closure {
         };
         self.reach(from).binary_search(to).is_ok()
     }
+
+    /// Whether `a` and `b` both are or include one file of `files`.
+    fn share(&self, a: &str, b: &str, files: &Files) -> bool {
+        let (Some(&a), Some(&b)) = (self.number.get(a), self.number.get(b)) else {
+            return false;
+        };
+        let (a, b) = (self.reach(a), self.reach(b));
+        let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        few.iter()
+            .any(|n| files.contains(n) && many.binary_search(n).is_ok())
+    }
 }
 
 /// An include in `skip` (`(file, spec)`) is not followed. With `root`, one that names a file from
 /// the root of the corpus (`"table/block.h"`) is.
-// ponytail: only the folds pass `root`: for `visible` and `fn_kind` it could move a call edge.
+// ponytail: only the folds and `ns_callee` pass `root`: for `visible` and `fn_kind` it could move a call edge.
 fn include_closure(
     results: &[Cow<'_, Result>],
     skip: &HashSet<(&str, &str)>,
@@ -500,7 +526,8 @@ impl CppTypes {
                             pre.push_str("::");
                         }
                         pre.push_str(part);
-                        x.declared.insert(pre.clone());
+                        let n = x.closure.number[file];
+                        x.declared.entry(pre.clone()).or_default().insert(n);
                         x.namespaces.insert(part.to_string());
                         x.ns_decl
                             .entry(part.to_string())
@@ -580,9 +607,13 @@ impl CppTypes {
             }
         }
         x.nested_types(results);
-        if !defs.is_empty() {
-            let closure = include_closure(results, &HashSet::new(), true);
-            x.folds = x.prove_folds(&decls, &defs, &bodies, &closure);
+        if !defs.is_empty() || !x.scoped.is_empty() {
+            x.root_closure = include_closure(results, &HashSet::new(), true);
+            x.folds = x.prove_folds(&decls, &defs, &bodies, &x.root_closure);
+        }
+        if !x.scoped.is_empty() {
+            let has = results.iter().filter(|r| !r.imps.is_empty());
+            x.includes = has.map(|r| r.file.clone()).collect();
         }
         if !fwds.is_empty() {
             x.forwards = prove_forwards(&include_closure(results, &cond, false), &fwds, &heads);
@@ -1023,53 +1054,15 @@ impl CppTypes {
             return true;
         }
         for (scope, written, kind) in self.usings.get(file).into_iter().flatten() {
-            let base: Vec<String> = if scope.is_empty() {
-                Vec::new()
-            } else if scope == &format!("f:{caller}") {
-                pk.clone()
-            } else {
-                let sc = comps(scope);
-                if sc.len() > pk.len() || pk[..sc.len()] != sc[..] {
-                    continue;
-                }
-                sc
+            if kind == "f" && written.rsplit("::").next() != Some(callee) {
+                continue;
+            }
+            let Some(named) = self.using_ns((scope, written, kind), caller, &pk, file) else {
+                continue;
             };
-            let mut w: Vec<String> = written.split("::").map(str::to_string).collect();
-            let absolute = w.first().is_some_and(String::is_empty);
-            w.retain(|c| !c.is_empty());
-            if kind == "f" && w.pop().as_deref() != Some(callee) {
-                continue;
-            }
-            if let Some(t) = w.first().and_then(|a| self.aliases.get(a)) {
-                let mut r: Vec<String> = t
-                    .split("::")
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                r.extend(w.drain(1..));
-                w = r;
-            }
-            let mut hits: Vec<Vec<String>> = Vec::new();
-            let top = if absolute { base.len() } else { 0 };
-            for k in (top..=base.len()).rev() {
-                let mut t: Vec<String> = base[..k].to_vec();
-                t.extend(w.iter().cloned());
-                if (t.is_empty() && kind == "f") || self.declared.contains(&t.join("::")) {
-                    hits.push(t);
-                }
-                if absolute {
-                    break;
-                }
-            }
-            if absolute {
-                hits.retain(|t| t.len() == w.len());
-            }
-            if hits.len() != 1 {
-                continue;
-            }
             let mut c = pc.clone();
             loop {
-                if c == hits[0] {
+                if c == named {
                     return true;
                 }
                 if !self.inline.contains(&c.join("::")) {
@@ -1097,46 +1090,149 @@ impl CppTypes {
         raw
     }
 
-    /// #870: the one function of `cands` (all defined with the callee's name) that a call
-    /// `recv::callee()` in `file` names, `recv` a namespace. The namespace is the nearest one of
-    /// that name from the caller's own outwards; `at` gives a function's owner and file. An
-    /// alias, or a name that is also a class, names nothing here.
-    pub(crate) fn ns_callee<'a>(
+    /// The one namespace a `using` names (for `using N::f;` it is `N`), in scope for `caller`, whose
+    /// own namespace is `pk`; `None` when it is not in scope or is not one namespace.
+    fn using_ns(
         &self,
-        cands: &'a [Text],
+        (scope, written, kind): (&str, &str, &str),
+        caller: &str,
+        pk: &[String],
+        file: &str,
+    ) -> Option<Vec<String>> {
+        let base: Vec<String> = if scope.is_empty() {
+            Vec::new()
+        } else if scope == format!("f:{caller}") {
+            pk.to_vec()
+        } else {
+            let sc = ns_comps(scope, file);
+            if sc.len() > pk.len() || pk[..sc.len()] != sc[..] {
+                return None;
+            }
+            sc
+        };
+        let mut w: Vec<String> = written.split("::").map(str::to_string).collect();
+        let absolute = w.first().is_some_and(String::is_empty);
+        w.retain(|c| !c.is_empty());
+        if kind == "f" {
+            w.pop();
+        }
+        if let Some(t) = w.first().and_then(|a| self.aliases.get(a)) {
+            let mut r: Vec<String> = t
+                .split("::")
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect();
+            r.extend(w.drain(1..));
+            w = r;
+        }
+        let mut hits: Vec<Vec<String>> = Vec::new();
+        let top = if absolute { base.len() } else { 0 };
+        for k in (top..=base.len()).rev() {
+            let mut t: Vec<String> = base[..k].to_vec();
+            t.extend(w.iter().cloned());
+            if (t.is_empty() && kind == "f") || self.declared.contains_key(&t.join("::")) {
+                hits.push(t);
+            }
+            if absolute {
+                break;
+            }
+        }
+        if absolute {
+            hits.retain(|t| t.len() == w.len());
+        }
+        (hits.len() == 1).then(|| hits.remove(0))
+    }
+
+    /// Indexes the functions `defs` (name, id, owner, file) for [`CppTypes::ns_callee`].
+    pub(crate) fn index_ns_fns<'a>(
+        &mut self,
+        defs: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) {
+        if self.scoped.is_empty() {
+            return;
+        }
+        let mut out: HashMap<(String, String), Vec<NsFn>> = HashMap::new();
+        for (name, id, owner, file) in defs {
+            if self.paths.contains_key(id) && self.fn_kind(id, owner, file) == FnKind::Free {
+                let full = self.fn_path(id, file, name);
+                let path: Vec<&str> = (full.split("::"))
+                    .filter(|c| !c.starts_with("@anon:"))
+                    .collect();
+                let own = path.len() != full.split("::").count();
+                let f = NsFn {
+                    id: id.to_string(),
+                    file: file.to_string(),
+                    own,
+                };
+                out.entry((path.join("::"), name.to_string()))
+                    .or_default()
+                    .push(f);
+            }
+        }
+        self.ns_fns = out;
+    }
+
+    /// #870: the one function that a call `recv::callee()` in `file` names, `recv` a namespace: the
+    /// nearest one of that name from the caller's own outwards, or one inside a namespace of a
+    /// `using`. The file or one it includes must declare it, and so must the function's file; a
+    /// file that includes nothing takes any namespace of the corpus. An alias, or a name that is
+    /// also a class, names nothing here.
+    pub(crate) fn ns_callee(
+        &self,
         (caller, recv, callee, loc): (&str, &str, &str, Loc),
         file: &str,
-        at: impl Fn(&str) -> (&'a str, &'a str),
-    ) -> Option<&'a str> {
+    ) -> Option<&str> {
         let key = (caller.to_string(), line_of(loc), recv.to_string());
         if !self.scoped.contains(&key) {
             return None;
         }
         let name = recv.trim_start_matches("::");
         let (first, last) = (name.split("::").next()?, name.rsplit("::").next()?);
-        if self.aliases.contains_key(first) || self.is_class(last) {
+        if self.aliases.contains_key(first)
+            || self.alias.contains_key(first)
+            || self.alias.contains_key(last)
+            || self.is_class(last)
+        {
             return None;
         }
-        let from = if name == recv {
-            ns_comps(self.paths.get(caller).map_or("", String::as_str), file)
-        } else {
-            Vec::new()
+        let bare = !self.includes.contains(file);
+        let seen = |p: &String| {
+            let at = self.declared.get(p);
+            at.is_some_and(|fs| bare || self.root_closure.has_any(file, fs))
         };
-        let path = (0..=from.len()).rev().find_map(|k| {
-            let mut p = from[..k].join("::");
-            if k > 0 {
-                p.push_str("::");
+        let pk = ns_comps(self.paths.get(caller).map_or("", String::as_str), file);
+        let under = |ns: &[String]| match ns.join("::") {
+            p if p.is_empty() => name.to_string(),
+            p => format!("{p}::{name}"),
+        };
+        let mut paths: Vec<String> = Vec::new();
+        if name == recv {
+            paths.extend((0..=pk.len()).rev().map(|k| under(&pk[..k])).find(seen));
+            for (scope, written, kind) in self.usings.get(file).into_iter().flatten() {
+                if kind == "d"
+                    && let Some(ns) = self.using_ns((scope, written, kind), caller, &pk, file)
+                {
+                    paths.extend(Some(under(&ns)).filter(seen));
+                }
             }
-            p.push_str(name);
-            self.declared.contains(&p).then_some(p)
-        })?;
-        let mut hits = cands.iter().map(|id| id.as_str()).filter(|id| {
-            let (owner, cand_file) = at(id);
-            ns_comps(&self.fn_path(id, cand_file, callee), file).join("::") == path
-                && self.fn_kind(id, owner, cand_file) == FnKind::Free
-        });
+        } else {
+            paths.extend(Some(name.to_string()).filter(seen));
+        }
+        paths.sort();
+        paths.dedup();
+        let [path] = <[String; 1]>::try_from(paths).ok()?;
+        let declared = &self.declared[&path];
+        let mut hits = self
+            .ns_fns
+            .get(&(path, callee.to_string()))?
+            .iter()
+            .filter(|f| !f.own || f.file == file)
+            .filter(|f| {
+                bare || self.root_closure.has(file, &f.file)
+                    || self.root_closure.share(file, &f.file, declared)
+            });
         let one = hits.next()?;
-        hits.all(|id| id == one).then_some(one)
+        hits.all(|f| f.id == one.id).then_some(one.id.as_str())
     }
 
     /// Whether `name` is a class, struct, union or enum some file defines (not a namespace).
