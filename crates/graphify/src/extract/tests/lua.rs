@@ -220,16 +220,17 @@ fn test_lua_bare_require_without_parens_single_quotes() {
     );
 }
 
-// pins Go v0.12.0 (`foo.require("mod")` and `bar:require("mod")` are imports of `mod`: the callee name `require` is all it checks); upstream 0.9.107 emits no import -> P3
-// lua test (ihc.39): needs resolve
+// Upstream: only a bare `require` is an import.
 #[test]
 fn test_lua_method_style_require_is_not_an_import() {
-    assert_external_imports(
-        &[
-            ("mod.lua", "-- mod\n"),
-            ("init.lua", "foo.require(\"mod\")\nbar:require(\"mod\")\n"),
-        ],
-        &["mod"],
+    let ext = run(&[
+        ("mod.lua", "-- mod\n"),
+        ("init.lua", "foo.require(\"mod\")\nbar:require(\"mod\")\n"),
+    ]);
+    assert!(
+        pairs(&ext, "imports").is_empty() && pairs(&ext, "imports_from").is_empty(),
+        "{:?}",
+        ext.edges
     );
 }
 
@@ -567,4 +568,94 @@ fn test_lua_declarations_in_blocks_and_call_arguments() {
     assert!(labels.contains("Animal:outer()"), "{labels:?}");
     assert!(!labels.contains("Animal:nested()"), "{labels:?}");
     assert!(!labels.contains("inner()"), "{labels:?}");
+}
+
+// #788: `require` names the file, from the directory of the importer or a parent of it.
+#[test]
+fn test_lua_require_resolves_to_the_file() {
+    let ext = run(&[
+        (
+            "app/main.lua",
+            "local a = require(\"pkg.b\")\nrequire \"c\"\n",
+        ),
+        ("pkg/b.lua", "-- b\n"),
+        ("app/c/init.luau", "-- c\n"),
+    ]);
+    for file in ["b.lua", "init.luau"] {
+        assert!(
+            has_edge(&ext, "main.lua", "imports", file),
+            "{file}: {:?}",
+            pairs(&ext, "imports")
+        );
+    }
+}
+
+// #788: a `require` in a function makes no edge in `.luau`, as in `.lua`.
+#[test]
+fn test_luau_require_in_a_function_makes_no_edge() {
+    let ext = run(&[
+        (
+            "a.luau",
+            "local function f() require(\"b\") require(\"x\") end\n",
+        ),
+        ("b.luau", "-- b\n"),
+    ]);
+    assert!(
+        pairs(&ext, "imports").is_empty(),
+        "{:?}",
+        pairs(&ext, "imports")
+    );
+}
+
+// #788: the time for a long `require` chain grows with its length, not with its cube.
+#[test]
+fn test_lua_long_require_chain_is_quick() {
+    let src = format!(
+        "local x = require(\"a\"){}\n",
+        " .. require(\"a\")".repeat(3000)
+    );
+    let start = std::time::Instant::now();
+    let ext = run(&[("m.lua", &src), ("a.lua", "-- a\n")]);
+    assert!(has_edge(&ext, "m.lua", "imports", "a.lua"));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+// #788: a `require` is no evidence for a call, and `x.require` in a `local` is an import.
+#[test]
+fn test_lua_require_gives_no_call_evidence() {
+    let ext = run(&[
+        (
+            "x/main.lua",
+            "local a = require(\"lib.a\")\nlocal function go()\n  log()\nend\n",
+        ),
+        ("lib/a.lua", "local function log() end\n"),
+        ("x/b.lua", "function log() end\n"),
+        ("x/c.lua", "local m = lazy.require(\"lib.a\")\n"),
+    ]);
+    let calls: Vec<_> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(calls, ["x_b_lua_log"], "{:?}", ext.edges);
+    assert!(has_edge(&ext, "c.lua", "imports", "a.lua"));
+}
+
+// #788: a relative or computed name finds no file, as upstream.
+#[test]
+fn test_lua_require_of_a_relative_or_computed_name_finds_no_file() {
+    let ext = run(&[
+        (
+            "app/main.lua",
+            "local b = require(\"../b\")\nrequire(p .. \".config\")\n",
+        ),
+        ("app/b.lua", "-- b\n"),
+        ("app/config.lua", "-- config\n"),
+    ]);
+    for file in ["b.lua", "config.lua"] {
+        assert!(
+            !has_edge(&ext, "main.lua", "imports", file),
+            "{file}: {:?}",
+            pairs(&ext, "imports")
+        );
+    }
 }

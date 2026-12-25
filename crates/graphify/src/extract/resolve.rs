@@ -2596,8 +2596,9 @@ fn import_edges<'r>(
                     ImpRec {
                         imp: im,
                         tgt: tid,
-                        // D-134: a resolved C include is `imports`, as upstream.
-                        rel: if c_fam {
+                        // D-134: a resolved C include is `imports`, as upstream; so is a Lua
+                        // `require` (#788).
+                        rel: if c_fam || matches!(path::ext(&im.file), ".lua" | ".luau") {
                             Relation::IMPORTS
                         } else {
                             Relation::default()
@@ -2761,7 +2762,12 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
     };
     // A bare Bash `source lib.sh` (`bash.py:786-798`) carries its spec; the script may have no
     // extension (a shebang).
-    if !im.up.is_empty() && matches!(ext.as_str(), ".rs" | ".cs" | ".lua" | ".sh" | ".bash" | "") {
+    if !im.up.is_empty()
+        && matches!(
+            ext.as_str(),
+            ".rs" | ".cs" | ".lua" | ".luau" | ".sh" | ".bash" | ""
+        )
+    {
         return Some(named(relation));
     }
     Some(match ext.as_str() {
@@ -2792,7 +2798,7 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
             }
         }
         // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
-        ".cs" | ".lua" | ".swift" => one(Relation::IMPORTS, &im.spec),
+        ".cs" | ".lua" | ".luau" | ".swift" => one(Relation::IMPORTS, &im.spec),
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -7619,6 +7625,11 @@ impl<'a> ImportedSet<'a> {
 
     /// Go `s.of(file)[t]`.
     fn has(&self, file: &str, t: &str) -> bool {
+        // A Lua `require` brings no name into scope, and upstream takes call evidence from
+        // `imports_from` only (`extract.py:14431`).
+        if matches!(path::ext(file), ".lua" | ".luau") {
+            return false;
+        }
         let mut memo = self.memo.borrow_mut();
         if memo.as_ref().is_none_or(|(f, _)| f != file) {
             let mut set = HashSet::new();
@@ -7777,6 +7788,11 @@ pub(crate) fn import_targets(
         {
             add(&mut out, resolve_beside_script(from, &im.spec, corpus));
         }
+        ".lua" | ".luau" => {
+            // The name upstream reads; empty for a `require` it does not see.
+            let module = im.up.first().unwrap_or(&im.spec);
+            add(&mut out, resolve_lua_module(from, module, corpus));
+        }
         _ => {
             let mut spec = im.spec.clone();
             if im.rel && !spec.starts_with('.') && !spec.starts_with('/') {
@@ -7801,6 +7817,34 @@ pub(crate) fn import_targets(
         }
     }
     out
+}
+
+/// Upstream `_resolve_lua_import_target` (`resolution.py:1035-1072`): the file of
+/// `require("a.b")`, `a/b.lua` or `a/b/init.lua` (or `.luau`) under the directory of `from` or
+/// one of its five parents; "" when there is none.
+fn resolve_lua_module(from: &str, module: &str, corpus: &Corpus) -> String {
+    if module.is_empty() {
+        return String::new();
+    }
+    let rel = module.replace('.', "/");
+    // `../b` becomes `///b`, an absolute path to upstream, which finds nothing there.
+    if rel.starts_with('/') {
+        return String::new();
+    }
+    let mut dir = path::dir(from);
+    for _ in 0..6 {
+        for tail in [".lua", ".luau", "/init.lua", "/init.luau"] {
+            let file = path::join(&[&dir, &format!("{rel}{tail}")]);
+            if corpus.contains(&file) {
+                return file;
+            }
+        }
+        if dir == "." {
+            break;
+        }
+        dir = path::dir(&dir);
+    }
+    String::new()
 }
 
 /// [`resolve_module_path`] for an import of `from`: in JS/TS, a missing `.js` or `.jsx` file
