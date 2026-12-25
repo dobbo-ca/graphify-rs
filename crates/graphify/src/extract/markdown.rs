@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
-use gostd::strings::trim_space;
+use gostd::strings::{to_lower, trim_space};
 
 use super::builder::{go_text, itoa};
 use super::extract::{MdRef, Result};
@@ -19,7 +19,10 @@ static MD_LINK: LazyLock<Regexp> =
 
 /// Go `mdRefDef`: a reference definition `[label]: target` at the start of a line.
 static MD_REF_DEF: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?"));
+    LazyLock::new(|| Regexp::must_compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?"));
+/// `[text][label]` and `[label][]`.
+static MD_REF_USE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"\[([^\]]*)\]\[([^\]]*)\]"));
 
 /// Go `mdWikilink`: a `[[target]]` wikilink, without its `#section` or `|alias`.
 static MD_WIKILINK: LazyLock<Regexp> =
@@ -80,6 +83,12 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     let mut seen: HashSet<String> = HashSet::from([concept_id.clone()]);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut open_fence: Option<(u8, usize)> = None;
+    // ponytail: the shortcut form `[label]` is no use site; add it if a document needs it.
+    let ref_defs: BTreeMap<String, String> = body
+        .split('\n')
+        .filter_map(|l| MD_REF_DEF.find_string_submatch(l))
+        .map(|m| (to_lower(m[1].unwrap_or("")), m[2].unwrap_or("").to_string()))
+        .collect();
 
     for (i, line_text) in body.split('\n').enumerate() {
         let n = (offset + i + 1) as i64;
@@ -112,7 +121,21 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, true);
         }
         if let Some(m) = MD_REF_DEF.find_string_submatch(line_text) {
-            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, false);
+            add_ref(refs, &concept_id, rel, m[2].unwrap_or(""), loc, false);
+            if let Some(r) = refs.last_mut() {
+                r.definition = true;
+            }
+        }
+        // #567 (upstream `evidence_owner`): a reference used here is evidence here, though
+        // its definition line lies in another section.
+        for m in MD_REF_USE.find_all_string_submatch(line_text, -1) {
+            let label = m[2].filter(|l| !l.is_empty()).or(m[1]).unwrap_or("");
+            if let Some(target) = ref_defs.get(&to_lower(label)) {
+                add_ref(refs, &concept_id, rel, target, loc, false);
+                if let Some(r) = refs.last_mut() {
+                    r.cite_only = true;
+                }
+            }
         }
         for m in MD_CODE_SPAN.find_all_string_submatch(line_text, -1) {
             let sym = trim_space(m[1].unwrap_or(""));
@@ -214,6 +237,8 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
             file: rel.to_string(),
             loc,
             wiki,
+            cite_only: false,
+            definition: false,
         });
     }
 }

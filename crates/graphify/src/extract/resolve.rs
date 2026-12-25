@@ -5774,22 +5774,23 @@ fn match_cited_file(
     hits.next().is_none().then(|| (*one).to_string())
 }
 
-/// Whether the document names evidence for a bare function or method span: a method needs its
+/// Whether the section chain of a span names evidence for a bare function or method span: a method needs its
 /// owner cited; a function needs a distinct identifier, or its file or a sibling definition of
 /// its file cited.
 fn md_evidence(
     id: &str,
     defs: &HashMap<&str, &Def>,
     owner: &HashMap<String, String>,
-    cited_ids: &HashSet<String>,
-    cited_files: &HashSet<String>,
+    cited_ids: &[&HashSet<String>],
+    cited_files: &[&HashSet<String>],
 ) -> bool {
+    let cited = |id: &str| cited_ids.iter().any(|s| s.contains(id));
     let Some(d) = defs.get(id) else {
         return false;
     };
     let o = text(owner, id);
     if defs.contains_key(o) {
-        return cited_ids.contains(o);
+        return cited(o);
     }
     // A Go method, or a method whose class sits in its own file: the owner is "dir\0Type".
     if let Some((dir, ty)) = o.split_once('\0') {
@@ -5797,13 +5798,15 @@ fn md_evidence(
             t.name == ty
                 && t.owner.is_empty()
                 && path::dir(&t.file) == dir.trim_end_matches('\x02')
-                && cited_ids.contains(&t.id)
+                && cited(&t.id)
         });
     }
     distinct_identifier(&d.name, &d.file)
-        || cited_files.contains(&d.file)
+        || cited_files.iter().any(|s| s.contains(&d.file))
         || cited_ids
             .iter()
+            .copied()
+            .flatten()
             .any(|c| defs.get(c.as_str()).is_some_and(|s| s.file == d.file))
 }
 
@@ -5858,24 +5861,45 @@ fn resolve_markdown(
         }
     }
     for r in results {
-        // First pass (upstream `cited_targets`): what the document names without needing
+        // First pass (upstream `cited_targets`): what each section names without needing
         // evidence: the files it links or quotes, and the definitions a qualified span, a
-        // class or a type names. A bare function or method binds only given such evidence.
-        let mut cited_ids: HashSet<String> = HashSet::new();
-        let mut cited_files: HashSet<String> = HashSet::new();
+        // class or a type names. A bare function or method binds only given such evidence
+        // from its own section or one enclosing it (#567, upstream #4804). A markdown
+        // result's edges are its heading tree, in line order.
+        let parent: HashMap<&str, &str> = r
+            .edges
+            .iter()
+            .map(|e| (e.target.as_str(), e.source.as_str()))
+            .collect();
+        let sections: Vec<&str> = r
+            .md_refs
+            .iter()
+            .map(|m| {
+                let n = r.edges.partition_point(|e| e.source_location.0 <= m.loc.0);
+                n.checked_sub(1)
+                    .map_or(m.from_id.as_str(), |i| r.edges[i].target.as_str())
+            })
+            .collect();
+        let mut cited_ids: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut cited_files: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut hits: Vec<(String, String, bool)> = Vec::with_capacity(r.md_refs.len());
-        for m in &r.md_refs {
+        for (m, &sec) in r.md_refs.iter().zip(&sections) {
             let tgt = resolve_md_target(&m.file, &m.target, m.wiki, corpus);
             if !tgt.is_empty() {
-                cited_files.insert(tgt.clone());
+                // Upstream: a definition cites nothing; its uses do (#4804).
+                if !m.definition {
+                    cited_files.entry(sec).or_default().insert(tgt.clone());
+                }
                 hits.push((tgt, String::new(), false));
                 continue;
             }
-            // Not a markdown link: a span quoting a corpus file is evidence, not an edge.
-            if m.target.contains('.')
+            // Not a markdown link: a span quoting a corpus file is evidence, not an edge. A
+            // definition that resolves only here cites nothing either.
+            if !m.definition
+                && m.target.contains('.')
                 && let Some(f) = match_cited_file(&m.file, &m.target, corpus, &by_base)
             {
-                cited_files.insert(f);
+                cited_files.entry(sec).or_default().insert(f);
             }
             // A backtick symbol naming one code definition.
             let sym = m.target.strip_suffix("()").unwrap_or(&m.target);
@@ -5908,11 +5932,14 @@ fn resolve_markdown(
             // D-158: a trailing `()` is explicit evidence (upstream pass 1).
             let gated = bare && !m.target.ends_with("()") && funcs.contains(id.as_str());
             if !id.is_empty() && !gated {
-                cited_ids.insert(id.clone());
+                cited_ids.entry(sec).or_default().insert(id.clone());
             }
             hits.push((tgt, id, gated));
         }
-        for (m, (tgt, id, gated)) in r.md_refs.iter().zip(hits) {
+        for ((m, (tgt, id, gated)), &sec) in r.md_refs.iter().zip(hits).zip(&sections) {
+            if m.cite_only {
+                continue;
+            }
             if !tgt.is_empty() {
                 out.push(Edge {
                     source: m.from_id.clone(),
@@ -5935,8 +5962,20 @@ fn resolve_markdown(
                 });
                 continue;
             }
+            // Upstream `_section_chain`: the section and those enclosing it, each once (a
+            // repeated heading title can close a loop).
+            let mut chain: Vec<&str> = Vec::new();
+            let mut next = gated.then_some(sec);
+            while let Some(s) = next.filter(|s| !chain.contains(s)) {
+                chain.push(s);
+                next = parent.get(s).copied();
+            }
+            let ids: Vec<&HashSet<String>> =
+                chain.iter().filter_map(|s| cited_ids.get(s)).collect();
+            let files: Vec<&HashSet<String>> =
+                chain.iter().filter_map(|s| cited_files.get(s)).collect();
             if id.is_empty()
-                || (gated && !md_evidence(&id, &defs, owner, &cited_ids, &cited_files))
+                || (gated && !md_evidence(&id, &defs, owner, &ids, &files))
                 || !seen_sym.insert(format!("{}\x00{id}", m.from_id))
             {
                 continue;
