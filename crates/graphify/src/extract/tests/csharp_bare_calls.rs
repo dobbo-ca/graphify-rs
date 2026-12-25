@@ -531,15 +531,20 @@ fn the_type_argument_of_a_skipped_name_keeps_its_own_qualifier() {
     }
 }
 
-/// `A.B<C.D<int>>` is read as a reference to `D`: `A.B` says nothing of it.
+/// `A.B<C.D<int>>` names `B`, with `D` as its argument (D-398): each is judged by its own name.
 #[test]
 fn a_type_argument_read_from_a_qualified_generic_binds() {
-    for t in [
-        "System.Lazy<N.Box<int>>",
-        "global::System.Func<string, N.Box<int>>",
+    for (name, t) in [
+        ("Lazy", "System.Lazy<N.Box<int>>"),
+        ("Func", "global::System.Func<string, N.Box<int>>"),
     ] {
         let e = format!("using Box = Ext.Crate;\nnamespace Q {{ public class E {{ {t} f; }} }}\n");
-        assert_eq!(with_one(BOX_T, &e), ["E references Box[A.cs]"], "{t}");
+        let stub = format!("E references {name}[]");
+        assert_eq!(
+            with_one(BOX_T, &e),
+            ["E references Box[A.cs]", &stub],
+            "{t}"
+        );
     }
 }
 
@@ -906,4 +911,24 @@ fn a_long_namespace_is_not_read() {
     );
     let got = binds(&[("A.cs", BOX), ("E.cs", &e)]);
     assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+}
+
+#[test]
+fn a_dot_in_a_type_argument_does_not_cut_the_name() {
+    let list = "namespace N { public class List<T> { public void A() {} } }\n";
+    let e = "namespace Q { public class E : N.List<N.Box<int>> { public void M(N.List<N.Box> b) { this.A(); } } }\n";
+    let got = binds(&[("A.cs", list), ("B.cs", BOX), ("E.cs", e)]);
+    assert!(
+        got.contains(&"E inherits List[A.cs]".to_string()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"E.M() calls List.A()[A.cs]".to_string()),
+        "{got:?}"
+    );
+    assert!(!got.iter().any(|g| g.contains('>')), "{got:?}");
+    assert!(
+        !got.iter().any(|g| g.starts_with("E inherits Box")),
+        "{got:?}"
+    );
 }

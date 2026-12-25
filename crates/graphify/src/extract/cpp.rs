@@ -11,7 +11,9 @@ use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::{c_typedef, sig_types};
-use super::cpp_blank::{Excluded, blank_decl_macros, blank_define_comments, cond_views};
+use super::cpp_blank::{
+    Excluded, blank_decl_macros, blank_define_comments, cond_views, has_cuda_specifier,
+};
 use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::idutil::make_id;
@@ -31,6 +33,8 @@ struct Cpp {
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
+    /// #848: the id of each specialization, by its name with the arguments.
+    spec_ids: HashMap<String, String>,
     /// The enumerators seen so far, emitted once the whole file is read.
     late_enums: Vec<LateEnum>,
     /// The variables seen so far, emitted once the whole file is read.
@@ -184,6 +188,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             late_decls: Vec::new(),
             out_of_line: HashSet::new(),
             stub_ids: HashSet::new(),
+            spec_ids: HashMap::new(),
             late_enums: Vec::new(),
             late_globals: Vec::new(),
             ns: Vec::new(),
@@ -647,8 +652,9 @@ impl Cpp {
     /// `Server::start`). Out-of-line definitions whose declarator names a scope are scoped under
     /// that type so they share the type's method node.
     fn cpp_func(&mut self, n: Node<'_>, src: &[u8]) {
-        let (scope, name) = cpp_declarator_name(n.child_by_field_name("declarator"), src);
-        if name.is_empty() {
+        let (scope, mut name) = cpp_declarator_name(n.child_by_field_name("declarator"), src);
+        let spec = cpp_specialization(n, src);
+        if name.is_empty() && spec.is_none() {
             return;
         }
         if !scope.is_empty() {
@@ -718,7 +724,26 @@ impl Cpp {
             self.qual.clear();
             return;
         }
-        let id = self.b.id(&[&name]);
+        // #848: a specialization has its own id and is named with its arguments. A call site
+        // names `f` also for `f<0>()`, so no call binds to it, and it cannot take the calls,
+        // the facts or the namespace of its primary.
+        let id = match spec {
+            Some((base, args)) => {
+                name = format!("{base}{args}");
+                // One node per name, as for overloads: an id probe per repeat is quadratic.
+                match self.spec_ids.get(&name) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = self.cpp_free_id(&[&base, &args, "spec"], "dup");
+                        // Claimed, so a later `void f_int_spec()` is salted and stays a node.
+                        let id = self.b.claim(id, &name);
+                        self.spec_ids.insert(name.clone(), id.clone());
+                        id
+                    }
+                }
+            }
+            None => self.b.id(&[&name]),
+        };
         self.b.def(&id, &name, &format!("{name}()"), line(n));
         self.cpp_record_types(&id, n, "", src);
         self.cpp_signature(&id, n, src);
@@ -2353,6 +2378,46 @@ fn cpp_declarator_name(n: Option<Node<'_>>, src: &[u8]) -> (String, String) {
         }
     }
     (String::new(), String::new())
+}
+
+/// `("f", "<0>")` for the explicit specialization `template <> int f<0>() {..}` of a function
+/// template. A qualified name is not one of these: it goes the way of an out-of-line definition.
+/// Nor is one whose head has a parse error: an unknown macro before the return type makes the
+/// grammar name it after the macro or the type.
+/// Nor is a CUDA one: `cpp_blank` leaves its specifiers, and the misread they cause has its calls.
+fn cpp_specialization(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
+    let template = n.parent().filter(|p| p.kind() == "template_declaration")?;
+    if template
+        .child_by_field_name("parameters")?
+        .named_child_count()
+        != 0
+    {
+        return None;
+    }
+    let body = n.child_by_field_name("body").map(|b| b.start_byte());
+    if (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .any(|c| Some(c.start_byte()) != body && c.has_error())
+    {
+        return None;
+    }
+    let mut d = n.child_by_field_name("declarator")?;
+    while matches!(d.kind(), "pointer_declarator" | "reference_declarator") {
+        d = d
+            .child_by_field_name("declarator")
+            .or_else(|| first_named(d))?;
+    }
+    // `template <> class API Foo<int> {..}` parses alike, without the parameter list.
+    let f = Some(d)
+        .filter(|d| d.kind() == "function_declarator")?
+        .child_by_field_name("declarator")
+        .filter(|f| f.kind() == "template_function")?;
+    if has_cuda_specifier(&src[template.start_byte() as usize..f.start_byte() as usize]) {
+        return None;
+    }
+    let name = node_text(f.child_by_field_name("name")?, src).into_owned();
+    let args = node_text(f.child_by_field_name("arguments")?, src);
+    Some((name, gostd::strings::fields(&args).join(" ")))
 }
 
 /// The whole qualifier of an out-of-line definition (`net::io` for `net::io::f`).

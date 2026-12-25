@@ -354,8 +354,8 @@ fn test_rust_function_call_still_emits_calls() {
     );
 }
 
-// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge and no `references`);
-// upstream 0.9.107 emits `references` with context constructor -> P3
+// #845: as upstream, a tuple-struct construction is a `references` edge (context `constructor`)
+// and no `calls`; Go v0.12.0 writes `calls`.
 #[test]
 fn test_rust_newtype_construction_is_reference_not_call() {
     let ext = run(&[
@@ -366,11 +366,33 @@ fn test_rust_newtype_construction_is_reference_not_call() {
              pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
         ),
     ]);
+    assert!(!has_edge(&ext, "wrap()", "calls", "ClientId"));
+    let e = ext.edges.iter().find(|e| e.context == "constructor");
+    let e = e.expect("a constructor edge");
     assert_eq!(
-        call_conf(&ext, "use_ids.rs:wrap()", "ids.rs:ClientId"),
-        ["INFERRED"]
+        (e.relation.as_str(), e.confidence.as_str()),
+        ("references", "INFERRED")
     );
-    assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
+}
+
+// A pair holds one `references` edge: the construction takes the signature reference's
+// confidence, as upstream (`constructor`, `EXTRACTED`).
+#[test]
+fn test_rust_construction_keeps_the_confidence_of_the_signature_reference() {
+    let ext = run(&[
+        ("ids.rs", "pub struct ClientId(pub u32);\n"),
+        (
+            "use_ids.rs",
+            "use crate::ids::ClientId;\n\
+             pub fn wrap(raw: u32) -> ClientId {\n    ClientId(raw)\n}\n",
+        ),
+    ]);
+    let e = ext.edges.iter().find(|e| e.context == "constructor");
+    let e = e.expect("a constructor edge");
+    assert_eq!(
+        (e.confidence.as_str(), e.confidence_score),
+        ("EXTRACTED", 1.0)
+    );
 }
 
 // pins Go v0.12.0 (a tuple-struct construction is a `calls` edge and no `references`);
@@ -382,11 +404,14 @@ fn test_rust_same_file_construction_is_reference_not_call() {
         "pub struct ClientId(pub u32);\n\
          pub fn wrap(raw: u32) -> u32 {\n    let _id = ClientId(raw);\n    raw\n}\n",
     )]);
+    // #845: as upstream, a construction is a `references` edge with context `constructor`.
+    assert!(!has_edge(&ext, "wrap()", "calls", "ClientId"));
+    let e = ext.edges.iter().find(|e| e.context == "constructor");
+    let e = e.expect("a constructor edge");
     assert_eq!(
-        call_conf(&ext, "ids.rs:wrap()", "ids.rs:ClientId"),
-        ["EXTRACTED"]
+        (e.relation.as_str(), e.confidence.as_str()),
+        ("references", "EXTRACTED")
     );
-    assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
 }
 
 // test_rust_case_collisions.py: names that fold to one id are two nodes (D-040; Go kept the first
@@ -6618,4 +6643,21 @@ fn test_rust_long_comment_in_grouped_use_head_keeps_the_imports() {
         .map(|m| m.split('\t').next().unwrap_or_default())
         .collect();
     assert_eq!(up, ["BTreeMap", "HashMap"]);
+}
+
+// D-412: an associated `type` of a struct's name declares no second type: the field keeps its
+// type, and the call binds nothing by the name of the file.
+#[test]
+fn test_rust_associated_type_is_no_second_declaration() {
+    let vec = (
+        "src/vec.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n\
+         pub struct Other;\nimpl Other { pub fn push(&mut self, x: u8) {} }\n\
+         pub struct IntoIter { vec: Vec<u8>, db: Pg }\n\
+         impl IntoIter { pub fn own(&mut self) { self.vec.push(1); } pub fn go(&self) { self.db.get(); } }\n\
+         impl IntoIterator for W { type IntoIter = IntoIter; }\n",
+    );
+    let files = [("src/lib.rs", "mod vec;\n"), vec];
+    assert!(call_files(&files, "IntoIter.own()").is_empty());
+    assert_eq!(call_files(&files, "IntoIter.go()"), ["src/vec.rs"]);
 }

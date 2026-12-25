@@ -296,6 +296,12 @@ fn in_specialization(before: &[u8]) -> bool {
     })
 }
 
+/// Whether `text` has one of the `CUDA_SPECIFIERS` as a word.
+pub(super) fn has_cuda_specifier(text: &[u8]) -> bool {
+    text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        .any(|w| CUDA_SPECIFIERS.contains(&w))
+}
+
 /// Whether the declarator that `after` starts with is `operator T`, not `operator+` or `f`.
 fn is_conversion(after: &[u8]) -> bool {
     let head = after.split(|c| b"(;{}".contains(c)).next().unwrap_or(after);

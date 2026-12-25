@@ -19,6 +19,7 @@ use super::html::escape;
 use crate::cli::save_result::civil_from_days;
 use crate::detect::go_lossy;
 use crate::fsutil::write_file_atomic;
+use crate::query::is_construction;
 
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
 const PAGE: &str = include_str!("callflow.html");
@@ -119,10 +120,15 @@ fn load(json_path: &Path) -> Result<(Row, Vec<Node>, Vec<Edge>), Error> {
         }
         add(source.clone(), Row::new());
         add(target.clone(), Row::new());
+        let mut relation = to_lower(&text(e, "relation").unwrap_or_else(|| "relates".to_string()));
+        // #845: a diagram draws and lists a construction as the call it is.
+        if is_construction(&relation, &text(e, "context").unwrap_or_default()) {
+            relation = "calls".to_string();
+        }
         edges.push(Edge {
             source,
             target,
-            relation: to_lower(&text(e, "relation").unwrap_or_else(|| "relates".to_string())),
+            relation,
             confidence: to_upper(&text(e, "confidence").unwrap_or_else(|| "EXTRACTED".to_string())),
             score: first(e, &["confidence_score", "weight"])
                 .and_then(|s| s.parse().ok())

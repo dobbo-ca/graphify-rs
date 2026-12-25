@@ -102,6 +102,7 @@ pub fn context_of(s: &str) -> &'static str {
         "command",
         "communitytoolkit_observable_property",
         "communitytoolkit_relay_command",
+        "constructor",
         "copybook_perform",
         "decorator",
         "dependency",

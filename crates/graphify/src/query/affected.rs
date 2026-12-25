@@ -73,7 +73,7 @@ pub fn affected_seeds(
     // reaches its dependent A.
     let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
     for l in &g.links {
-        if rel_set.contains(l.relation.as_str()) {
+        if l.matches(|r| rel_set.contains(r)) {
             rev.entry(l.target.as_str())
                 .or_default()
                 .push(l.source.as_str());

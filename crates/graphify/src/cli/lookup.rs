@@ -34,7 +34,6 @@ use crate::query::{Graph, Link, Node, prefer_named};
 pub(crate) const EXIT_AMBIGUOUS: i32 = 3;
 pub(crate) const EXIT_NOT_FOUND: i32 = 4;
 
-const CALLS: [&str; 2] = ["calls", "indirect_call"];
 const IMPORTS: [&str; 2] = ["imports", "imports_from"];
 /// Node file types that are prose or evidence about a file, never a code symbol.
 const NON_SYMBOL: [&str; 8] = [
@@ -614,7 +613,7 @@ pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Str
 }
 
 fn is_call(l: &Link) -> bool {
-    CALLS.contains(&l.relation.as_str())
+    l.is_call()
 }
 
 // ------------------------------------------------------------------ commands

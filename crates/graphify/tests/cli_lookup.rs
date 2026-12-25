@@ -519,3 +519,46 @@ fn show_of_a_package_node_prints_the_manifest() {
     assert!(r.stdout.contains("version = \"1.0.0\""), "{}", r.stdout);
     assert!(!r.stderr.contains("does not mention"), "{}", r.stderr);
 }
+
+/// #845: a Rust construction is a `references` edge with context `constructor`; the call
+/// commands still read it as the call it is, so rg finds no line the graph does not have.
+#[test]
+fn a_rust_construction_is_a_call_site() {
+    let d = TempDir::new();
+    d.write("src/ids.rs", "pub struct ClientId(pub u32);\n");
+    d.write(
+        "src/uses.rs",
+        "use crate::ids::ClientId;\npub fn wrap(raw: u32) -> ClientId {\n    ClientId(raw)\n}\n",
+    );
+    common::ok_in(d.path(), &["update", "."], &[]);
+    let r = common::ok_in(d.path(), &["callers", "ClientId"], &[]);
+    assert!(r.stdout.contains("src/uses.rs:3  wrap()"), "{}", r.stdout);
+    assert!(!r.stdout.contains("no edge for"), "{}", r.stdout);
+    let r = common::ok_in(d.path(), &["chain", "wrap", "ClientId"], &[]);
+    assert!(r.stdout.contains("src/uses.rs:3"), "{}", r.stdout);
+    // A filter on `calls` keeps it too.
+    let r = common::ok_in(
+        d.path(),
+        &["affected", "src/ids.rs", "--relation", "calls"],
+        &[],
+    );
+    assert!(r.stdout.contains("wrap()"), "{}", r.stdout);
+    let r = common::ok_in(
+        d.path(),
+        &["ask", "src/ids.rs::ClientId", "--context", "calls"],
+        &[],
+    );
+    assert!(r.stdout.contains("wrap()"), "{}", r.stdout);
+    common::ok_in(d.path(), &["export", "callflow-html"], &[]);
+    let out = d.join("graphify-out");
+    let html = std::fs::read_dir(&out)
+        .expect("graphify-out")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|p| p.to_string_lossy().ends_with("-callflow.html"))
+        .expect("a callflow page");
+    let html = common::read(&html);
+    assert!(
+        html.contains(">calls<") || html.contains("|calls|"),
+        "{html}"
+    );
+}
