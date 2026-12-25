@@ -10902,7 +10902,8 @@ pub(crate) fn import_targets(
                 _ if js_imports(&im.file) && !spec.starts_with(['.', '/']) => {
                     corpus.workspaces.alias(&im.file, &spec, corpus)
                 }
-                Some(base) => (Some(&base).filter(|_| lang_ext(from) == ".rb"))
+                Some(base) => (lang_ext(from) == ".rb")
+                    .then_some(&base)
                     .and_then(|b| corpus.native(b))
                     .unwrap_or_else(|| resolve_js_path(&base, &im.file, corpus)),
                 None => String::new(),
