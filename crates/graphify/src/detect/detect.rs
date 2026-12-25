@@ -319,7 +319,7 @@ const GRAPHIFY_OUT: &str = "graphify-out";
 pub(crate) fn graphify_out_env() -> Option<OsString> {
     let mut v = std::env::var_os("GRAPHIFY_OUT")?;
     if let Some(s) = v.to_str() {
-        v = s.trim().into();
+        v = gostd::strings::trim_space(s).into();
     }
     if v.is_empty() {
         return None;

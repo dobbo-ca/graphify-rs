@@ -731,6 +731,9 @@ pub(crate) fn lock_current(
     }
 }
 
+/// The graph and communities [`write_outputs`] wrote.
+type Written = (Graph, BTreeMap<i64, Vec<Text>>);
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok(None)`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -752,7 +755,7 @@ pub(crate) fn write_outputs(
     held: Option<fs::File>,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<Option<(Graph, BTreeMap<i64, Vec<Text>>)>, Error> {
+) -> Result<Option<Written>, Error> {
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
