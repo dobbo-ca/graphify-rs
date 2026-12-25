@@ -3,6 +3,7 @@
 //! `explain`, `ask` and GRAPH_REPORT.md read. Topics come from graph.json's `community_name`
 //! (D-245).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
@@ -315,7 +316,7 @@ impl Bucket {
         };
         let used = |l: &[(&String, &Score)]| {
             l.iter()
-                .map(|(n, s)| format!("- `{n}` ({}× useful)", s.pos))
+                .map(|(n, s)| format!("- `{}` ({}× useful)", one_line(n), s.pos))
                 .collect()
         };
         list(
@@ -342,8 +343,10 @@ impl Bucket {
                         format!(" (latest {day})")
                     };
                     format!(
-                        "- `{n}` — {}× useful, {}× dead end/corrected → {verdict}{latest}",
-                        s.pos, s.neg
+                        "- `{}` — {}× useful, {}× dead end/corrected → {verdict}{latest}",
+                        one_line(n),
+                        s.pos,
+                        s.neg
                     )
                 })
                 .collect(),
@@ -352,20 +355,35 @@ impl Bucket {
             "**Known dead ends** — led nowhere; don't re-derive.".to_string(),
             by_date(&self.dead_ends)
                 .iter()
-                .map(|(q, nodes)| format!("- \"{q}\"{}", cited(" — ", nodes)))
+                .map(|(q, nodes)| format!("- \"{}\"{}", one_line(q), cited(" — ", nodes)))
                 .collect(),
         );
         list(
             "**Corrections** — do these differently.".to_string(),
             by_date(&self.corrections)
                 .iter()
-                .map(|(q, c)| format!("- \"{q}\" → {c}"))
+                .map(|(q, c)| format!("- \"{}\" → {}", one_line(q), one_line(c)))
                 .collect(),
         );
         if empty {
             out.push_str("_No marked outcomes yet._\n\n");
         }
     }
+}
+
+/// D-324: a saved value as one Markdown line, so a newline in it cannot end the list item or
+/// start a heading.
+fn one_line(s: &str) -> Cow<'_, str> {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.contains(breaks) {
+        return Cow::Borrowed(s);
+    }
+    let words = s.split(|c: char| c.is_whitespace() || breaks(c));
+    words
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into()
 }
 
 /// The entries of a question map, by (date, question).
@@ -380,7 +398,7 @@ fn cited(sep: &str, nodes: &[String]) -> String {
     if nodes.is_empty() {
         return String::new();
     }
-    let quoted: Vec<String> = nodes.iter().map(|n| format!("`{n}`")).collect();
+    let quoted: Vec<String> = nodes.iter().map(|n| format!("`{}`", one_line(n))).collect();
     format!("{sep}{}", quoted.join(", "))
 }
 

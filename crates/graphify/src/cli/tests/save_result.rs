@@ -205,3 +205,37 @@ fn test_save_result_keeps_non_utf8_memory_dir() {
     let _ = cmd_save_result_in(cwd.path(), &a, &mut Vec::new());
     assert!(!cwd.path().join("mem\u{fffd}").exists());
 }
+
+// Newlines and long values survive the frontmatter; LESSONS.md keeps each on one line.
+#[test]
+fn test_save_result_keeps_newlines_and_long_text() {
+    let base = TempDir::new();
+    let memory_dir = base.join("memory");
+    let correction = format!("do not use Auth\n## {}THE END", "word ".repeat(80));
+    let path = must(
+        "save_result",
+        save_result(
+            &memory_dir,
+            "a\nb",
+            "x",
+            "query",
+            "corrected",
+            &correction,
+            &[],
+        ),
+    );
+    let got = std::fs::read_to_string(&path).unwrap();
+    assert!(got.contains(r#"question: "a\nb""#), "{got}");
+    let out = base.join("LESSONS.md");
+    let o = crate::reflect::Options {
+        memory_dir,
+        out: out.clone(),
+        graph: None,
+        half_life_days: 30.0,
+        min_corroboration: 2,
+    };
+    crate::reflect::reflect(&o).unwrap();
+    let md = std::fs::read_to_string(out).unwrap();
+    let want = format!("- \"a b\" → {}\n", correction.replace('\n', " "));
+    assert!(md.contains(&want), "{md}");
+}

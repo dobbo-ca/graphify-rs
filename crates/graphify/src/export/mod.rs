@@ -29,6 +29,7 @@ pub(crate) use html::HTML_PAGE;
 pub use html::{Html, MAX_NODES_FOR_VIZ, html_from_json};
 pub(crate) use lenient::decode_graph;
 pub use obsidian::obsidian_from_json;
+pub(crate) use obsidian::yaml;
 pub use okf::okf_from_json;
 pub use push::{push_to_falkordb, push_to_neo4j};
 pub use svg::svg_from_json;
