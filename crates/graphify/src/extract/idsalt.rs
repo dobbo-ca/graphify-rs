@@ -88,6 +88,28 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
             .any(|&i| results[i].file != results[same[0]].file)
         {
             renames.extend(same.iter().map(|&i| (i, id, salt_id(id, &results[i].file))));
+            // #650: a symbol id is built from the file id, so one name in two of these files is
+            // one id too. An id that does not start with the file id is shared on purpose.
+            let prefix = format!("{id}_");
+            let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
+            for &i in &same {
+                for n in &results[i].nodes {
+                    if n.id.starts_with(&prefix) && n.source_file == results[i].file {
+                        holders.entry(&n.id).or_default().push(i);
+                    }
+                }
+            }
+            for (sym, held) in holders {
+                if held
+                    .iter()
+                    .any(|&i| results[i].file != results[held[0]].file)
+                {
+                    renames.extend(
+                        held.iter()
+                            .map(|&i| (i, sym, salt_id(sym, &results[i].file))),
+                    );
+                }
+            }
         }
     }
     if renames.is_empty() {
@@ -200,6 +222,24 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     for m in &mut r.imps {
         fix(&mut m.file_id);
     }
+    // #650: C++ facts name a function as a tab field, `f:`-prefixed for a `using` scope.
+    for t in &mut r.cpp_types {
+        if t.contains(old) {
+            let field = |f: &str| match f.strip_prefix("f:") {
+                Some(id) if id == old => format!("f:{new}"),
+                _ if f == old => new.to_string(),
+                _ => f.to_string(),
+            };
+            *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");
+        }
+    }
+    r.no_recursion
+        .iter_mut()
+        .for_each(|s| match s.strip_prefix(old) {
+            Some("") => *s = new.to_string(),
+            Some(callee) if callee.starts_with('\0') => *s = format!("{new}{callee}"),
+            _ => {}
+        });
     for g in &mut r.go_generics {
         if let Some(rest) = g.strip_prefix(old).filter(|x| x.starts_with(' ')) {
             *g = format!("{new}{rest}");
