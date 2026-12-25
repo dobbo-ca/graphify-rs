@@ -47,6 +47,43 @@ fn test_import_under_a_block_binds_its_receiver() {
 }
 
 #[test]
+fn test_except_none_fallback_keeps_the_calls() {
+    let want = [("b.py".into(), "helper()".into(), "EXTRACTED".into())];
+    for head in [
+        "try:\n    import b as m\nexcept ImportError:\n    m = None\n",
+        "try:\n    import b as m\nexcept:\n    m = None\n",
+    ] {
+        assert_eq!(calls(head), want, "{head}");
+    }
+    for head in [
+        "import b as m\nm = None\n",
+        "try:\n    import b as m\nexcept ImportError:\n    m = Stub()\n",
+    ] {
+        assert_eq!(calls(head), [], "{head}");
+    }
+}
+
+#[test]
+fn test_except_none_fallback_adds_no_external_or_table_edge() {
+    crate::extract::kinds::register_kinds();
+    let helper = "def helper():\n    pass\n";
+    for (head, call) in [
+        ("numpy as m", "def f():\n    m.helper()\n"),
+        ("b as m", "T = {\"a\": m.helper}\n"),
+    ] {
+        let src = format!("try:\n    import {head}\nexcept ImportError:\n    m = None\n\n{call}");
+        let results = [
+            file_from_bytes("a.py", src.as_bytes()),
+            file_from_bytes("b.py", helper.as_bytes()),
+        ];
+        let ext = resolve(&results, &["a.py".to_string(), "b.py".to_string()], 1);
+        let n = (ext.edges.iter())
+            .filter(|e| [Relation::CALLS, Relation::INDIRECT_CALL].contains(&e.relation));
+        assert_eq!(n.count(), 0, "{head}");
+    }
+}
+
+#[test]
 fn test_two_bindings_or_a_class_body_bind_nothing() {
     for head in [
         "if x:\n    import b as m\nelse:\n    import c as m\n",
