@@ -49,6 +49,8 @@ pub(crate) struct Hyper {
     pub sources: BTreeSet<String>,
     /// Concept ids that took a salted id this run (#824).
     pub salted: HashMap<String, String>,
+    /// Concept ids of graph.json from before #903, and the ids of now.
+    pub respelled: HashMap<String, String>,
     /// A note was refused, so the layer is not complete.
     pub failed: bool,
 }
@@ -80,12 +82,12 @@ pub(crate) fn has_layer(out_dir: &str) -> bool {
 
 /// The semantic layer each of `notes` has in graph.json, as cache entries (#790). A note is found
 /// by its file, because an id can change owner between runs. Each concept node is given once, to
-/// the first note that links it: a copy per link has no bound.
-pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
+/// the first note that links it: a copy per link has no bound. Also the ids that it changed.
+pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> (semantic::Cache, HashMap<String, String>) {
     let mut out = semantic::Cache::new();
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let Ok(stored) = StoredGraph::read(data) else {
-        return out;
+        return (out, HashMap::new());
     };
     let files: HashMap<&str, &str> = stored
         .nodes
@@ -101,6 +103,9 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
                     .contains(&n.file_type.as_str())
         })
         .map(|n| (n.id.as_str(), n))
+        .collect();
+    let respelled: HashMap<String, String> = (layer.values())
+        .filter_map(|n| semantic::respelled(n))
         .collect();
     let mut owners: HashMap<&str, Vec<&Note>> = HashMap::new();
     for &n in notes {
@@ -135,14 +140,21 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
             if let Some(&n) = layer.get(e.target.as_str())
                 && given.insert(n.id.as_str())
             {
-                entry.nodes.push(n.clone());
+                let mut n = n.clone();
+                if let Some(id) = respelled.get(n.id.as_str()) {
+                    n.id = id.into();
+                }
+                entry.nodes.push(n);
             }
             let mut e = e.clone();
+            if let Some(id) = respelled.get(e.target.as_str()) {
+                e.target = id.into();
+            }
             e.source = (&note.id).into();
             entry.edges.push(e);
         }
     }
-    out
+    (out, respelled)
 }
 
 /// The semantic layer `update` keeps, with no backend: the cache beside graph.json, and for a
@@ -193,9 +205,9 @@ pub(crate) fn keep(
         }
         None => Vec::new(),
     };
-    let stored = match graph {
+    let (stored, respelled) = match graph {
         Some(data) if !missing.is_empty() => layer_of(&data, &missing.iter().collect::<Vec<_>>()),
-        _ => semantic::Cache::new(),
+        _ => Default::default(),
     };
     let from_graph: Vec<String> = stored.keys().cloned().collect();
     // The note's id can be the key of another file's entry, which stays (#826).
@@ -219,6 +231,7 @@ pub(crate) fn keep(
     }
     let mut hyper = hyper(&names, &used);
     hyper.salted = salted;
+    hyper.respelled = respelled;
     (out, hyper)
 }
 

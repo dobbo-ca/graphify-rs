@@ -171,3 +171,60 @@ fn update_moves_a_shared_concept_off_a_new_pages_id() {
     assert_eq!(salted, 2, "{graph}");
     assert!(graph.contains(r#""nodes":["concept_flux_"#), "{graph}");
 }
+
+// #903: an older version cached `C++` and `C#` as `concept_c`. `update` gives each its id of now,
+// from the cache and from a graph.json with no cache.
+#[test]
+fn update_splits_the_cached_concepts_c_cpp_and_csharp() {
+    let t = TempDir::new();
+    for (note, label) in [("one", "C"), ("two", "C++"), ("three", "C#")] {
+        write(&t.join(&format!("{note}.md")), &format!("# {label}\n"));
+    }
+    let bare = run(&t, &["build", "."]);
+    let entry = |note: &str, label: &str| {
+        format!(
+            r#""{note}":{{"hash":"old","nodes":[{{"id":"concept_c","label":"{label}"}}],
+"edges":[{{"source":"{note}","target":"concept_c","relation":"cites"}}],
+"hyperedges":[{{"id":"h_{note}","nodes":["concept_c"]}}]}}"#
+        )
+    };
+    let cache = t.join("graphify-out/.graphify_semantic.json");
+    let entries = [entry("one", "C"), entry("two", "C++"), entry("three", "C#")];
+    write(&cache, &format!("{{{}}}", entries.join(",")));
+    let graph = run(&t, &["update", ".", "--force"]);
+    let check = |graph: &str, note: &str, id: &str| {
+        for want in [
+            format!(r#""id":"{id}""#),
+            format!(r#""source":"{note}","target":"{id}""#),
+            format!(r#""nodes":["{id}"],"source_file":"{note}.md""#),
+        ] {
+            assert!(graph.contains(&want), "{want} not in {graph}");
+        }
+    };
+    check(&graph, "one", "concept_c");
+    check(&graph, "two", "concept_cplusplus");
+    check(&graph, "three", "concept_csharp");
+
+    std::fs::remove_file(&cache).expect("remove the cache");
+    let link = |note: &str| {
+        format!(
+            r#"{{"source":"{note}","target":"concept_c","relation":"cites","confidence":"INFERRED"}},"#
+        )
+    };
+    let concept = r#""nodes":[{"id":"concept_c","label":"C++","file_type":"semantic_concept"},"#;
+    let links = format!(r#""links":[{}{}"#, link("one"), link("two"));
+    let hyper = |note: &str| {
+        format!(r#"{{"id":"h_{note}","nodes":["concept_c"],"source_file":"{note}.md"}}"#)
+    };
+    let hypers = format!(r#""hyperedges":[{},{}]"#, hyper("one"), hyper("two"));
+    write(
+        &t.join("graphify-out/graph.json"),
+        &bare
+            .replacen(r#""nodes":["#, concept, 1)
+            .replacen(r#""links":["#, &links, 1)
+            .replacen(r#""hyperedges":[]"#, &hypers, 1),
+    );
+    let graph = run(&t, &["update", ".", "--force"]);
+    check(&graph, "one", "concept_cplusplus");
+    check(&graph, "two", "concept_cplusplus");
+}

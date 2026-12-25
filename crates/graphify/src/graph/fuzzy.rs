@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use gostd::regexp::Regexp;
 use gostd::unicode::{category, is, is_number, is_upper};
 
-use super::dedup::{ENTROPY_THRESHOLD, Union, entropy, norm};
+use super::dedup::{ENTROPY_THRESHOLD, SIGNS, Union, entropy, norm};
 use super::minhash::{BANDS, Hasher, ROWS};
 use crate::model::Node;
 
@@ -112,8 +112,11 @@ fn numbers_differ(a: &str, b: &str) -> bool {
 
 /// Upstream `_same_word_variant`: one word misspelt, not two words (#2576). Stricter: a changed
 /// first letter (in/out), a changed last letter (employee/employer) or one letter of a short
-/// word (get/set) makes another word.
+/// word (get/set) makes another word, and so does a `+` or `#` (#903).
 fn same_word(x: &str, y: &str) -> bool {
+    if x.matches(SIGNS).ne(y.matches(SIGNS)) {
+        return false;
+    }
     let (a, b): (Vec<char>, Vec<char>) = (x.chars().collect(), y.chars().collect());
     if a.first() != b.first() || (a.len() == b.len() && a[..a.len() - 1] == b[..b.len() - 1]) {
         return false;

@@ -11,6 +11,7 @@ use std::sync::Once;
 use gostd::json::Value;
 
 use super::semantic::{Backend, CONCEPT_TYPE, Error, Fragments, Note, VALID_RELATIONS};
+use crate::graph::norm;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, rel};
 use crate::security::redact_secrets;
@@ -138,8 +139,19 @@ pub(super) fn invoke_error(media: bool, e: &::bedrock::Error) -> Error {
     }
 }
 
+/// The id of the concept `name`. The signs that tell `C`, `C++` and `C#` apart are spelled out:
+/// `make_id` drops them (#903).
+pub(super) fn concept_id(name: &str) -> String {
+    let words = norm(name);
+    if !words.contains(['+', '#']) {
+        return make_id(&["concept", name]);
+    }
+    let words = words.replace('+', "plus").replace('#', "sharp");
+    make_id(&["concept", &words])
+}
+
 /// Go `parseConcepts` (bedrock.go:142): converts the record_concepts tool input into concept
-/// nodes and the note's edges. Each concept becomes a stable concept node (id via `make_id`, so
+/// nodes and the note's edges. Each concept becomes a stable concept node (id via `concept_id`, so
 /// notes naming the same concept converge on one node) and an edge from the note carrying the
 /// relation and score. Unknown relations are dropped; low-score edges are AMBIGUOUS. Malformed
 /// JSON is `bedrock: bad tool output: <err>` so the caller skips the note.
@@ -153,7 +165,7 @@ pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<Fragments, Error> {
         if c.name.is_empty() || !VALID_RELATIONS.contains(&c.relation.as_str()) {
             continue;
         }
-        let id = make_id(&["concept", &c.name]);
+        let id = concept_id(&c.name);
         if id.is_empty() {
             continue;
         }
@@ -203,7 +215,7 @@ fn hyperedge(h: &Value) -> Option<Value> {
         return None;
     };
     let members = names.iter().filter_map(|m| match m {
-        Value::String(name) => Some(Value::String(make_id(&["concept", name]))),
+        Value::String(name) => Some(Value::String(concept_id(name))),
         _ => None,
     });
     let score = match h.get("score") {

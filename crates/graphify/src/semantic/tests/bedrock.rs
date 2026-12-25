@@ -145,3 +145,31 @@ fn test_only_a_media_400_or_413_that_names_the_file_is_a_refusal() {
         );
     }
 }
+
+/// #903: `C`, `C++` and `C#` are three concepts, also as members of a hyperedge.
+#[test]
+fn test_concept_ids_keep_the_signs_of_a_name() {
+    let raw = r#"{"concepts": [
+		{"name": "C", "relation": "cites", "score": 0.9},
+		{"name": "C++", "relation": "cites", "score": 0.9},
+		{"name": "C#", "relation": "cites", "score": 0.9},
+		{"name": "C++17", "relation": "cites", "score": 0.9},
+		{"name": "Ctrl+C", "relation": "cites", "score": 0.9}
+	], "hyperedges": [{"label": "h", "nodes": ["C#", "C++"], "relation": "form", "score": 1}]}"#;
+    let got = parse_concepts(&Note::default(), raw.as_bytes()).expect("parseConcepts");
+    let ids: Vec<&str> = got.nodes.iter().map(|n| n.id.as_str()).collect();
+    let want = [
+        "concept_c",
+        "concept_cplusplus",
+        "concept_csharp",
+        "concept_cplusplus17",
+        "concept_ctrl_c",
+    ];
+    assert_eq!(ids, want);
+    let hyper = gostd::json::marshal(&got.hyperedges).expect("marshal");
+    let hyper = String::from_utf8(hyper).expect("UTF-8");
+    assert!(
+        hyper.contains(r#""nodes":["concept_csharp","concept_cplusplus"]"#),
+        "{hyper}"
+    );
+}

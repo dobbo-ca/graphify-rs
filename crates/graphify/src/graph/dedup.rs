@@ -16,14 +16,25 @@ use crate::semantic::CONCEPT_TYPE;
 /// Upstream `_ENTROPY_THRESHOLD`: bits per char under which a label is too generic to join.
 pub(super) const ENTROPY_THRESHOLD: f64 = 2.5;
 
+/// The signs that tell `C`, `C++` and `C#` apart.
+pub(super) const SIGNS: [char; 2] = ['+', '#'];
+
 /// Upstream `_norm`: NFKC, casefold, then every run of non-word chars is one space. Combining
-/// marks are part of the word.
-pub(super) fn norm(label: &str) -> String {
+/// marks are part of the word. So is a `+` or `#` on its end, unlike upstream (`C++`, `C#`;
+/// #903), but not one that joins two words (`a+b`).
+pub(crate) fn norm(label: &str) -> String {
     let marks = category("M");
+    let word = |c: char| is_letter(c) || is_number(c) || marks.is_some_and(|m| is(m, c));
     let mut out = String::new();
     let mut gap = false;
-    for c in fold(&nfkc(label)).chars() {
-        if is_letter(c) || is_number(c) || marks.is_some_and(|m| is(m, c)) {
+    let label = fold(&nfkc(label));
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut on_end = || {
+            !gap && !out.is_empty()
+                && (out.ends_with(SIGNS) || chars.peek().is_none_or(|&n| !word(n)))
+        };
+        if word(c) || SIGNS.contains(&c) && on_end() {
             if gap && !out.is_empty() {
                 out.push(' ');
             }
