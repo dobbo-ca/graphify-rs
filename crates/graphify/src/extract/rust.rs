@@ -1293,7 +1293,8 @@ fn field_type_name(
                             .split("::")
                             .next(),
                         Some("std" | "alloc" | "core")
-                    ) =>
+                    ) || node_text(base.child_by_field_name("path")?, src) == "parking_lot"
+                        && rs_lot_guard(&field_text(base, "name", src)) =>
                 {
                     field_text(base, "name", src)
                 }
@@ -1432,6 +1433,11 @@ pub(crate) const RS_DEREF_TYPES: [&str; 10] = [
     "Cow",
     "LazyLock",
 ];
+
+/// Whether `name` is a lock guard that `parking_lot` shares with `std`.
+fn rs_lot_guard(name: &str) -> bool {
+    matches!(name, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard")
+}
 
 /// What is behind the `&` or the pointer of [`RS_DEREF_TYPES`] that `t` is.
 fn rs_behind<'t>(t: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
@@ -2136,7 +2142,9 @@ impl Ex<'_> {
                         },
                         // A crate of the corpus by its name, or one outside it. A std name
                         // keeps what the extractor knows of it (`Arc`, `Debug`).
+                        // A `parking_lot` guard derefs as the `std` one and has no method.
                         None if rs_std_path(&path)
+                            || path == "parking_lot" && name == orig && rs_lot_guard(&orig)
                             || name == orig
                                 && (rust_builtin(&name)
                                     || RS_PLAIN_BOUNDS.contains(&name.as_str())) =>
@@ -2569,6 +2577,13 @@ impl Ex<'_> {
                     ) {
                         // `let x: _` writes no type.
                         (Some(p), Some(mut t)) if node_text(t, src) != "_" => {
+                            // `&mut T`, not `&mut &T`: `&mut self` takes it as it is.
+                            let by_mut = t
+                                .child_by_field_name("type")
+                                .is_some_and(|x| x.kind() != "reference_type")
+                                && (0..t.child_count())
+                                    .filter_map(|i| t.child(i))
+                                    .any(|c| c.kind() == "mutable_specifier");
                             // `other: &Self` is the type of the `impl`.
                             let mut inner = t;
                             while inner.kind() == "reference_type"
@@ -2601,13 +2616,21 @@ impl Ex<'_> {
                             {
                                 ty.clear();
                             }
+                            // `\x08`: written `&mut`.
+                            if by_mut && !ty.is_empty() && !ty.starts_with(['\x02', '\x07']) {
+                                ty.insert(0, '\x08');
+                            }
                             // `\x02`: a written type that does not bind, or two of them.
                             let p = node_text(p, src);
                             let at = out
                                 .entry(p.trim_start_matches("r#").to_string())
                                 .or_insert_with(|| ty.clone());
-                            if *at != ty || ty.is_empty() {
+                            if at.trim_start_matches('\x08') != ty.trim_start_matches('\x08')
+                                || ty.is_empty()
+                            {
                                 *at = "\x02".to_string();
+                            } else if *at != ty {
+                                *at = at.trim_start_matches('\x08').to_string();
                             }
                         }
                         _ => rest.extend(pat),

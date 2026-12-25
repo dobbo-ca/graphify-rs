@@ -91,6 +91,15 @@ fn run(srcs: &[(&str, &str)]) -> Extraction {
 /// with a stub node and a `depends_on` edge for each dependency, as `introspect_manifests` makes
 /// them. An empty directory is the root manifest.
 fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extraction {
+    run_crates_with(srcs, pkgs, &[])
+}
+
+/// [`run_crates`] with more lines of the manifest pass (`.R`, `.B`).
+fn run_crates_with(
+    srcs: &[(&str, &str)],
+    pkgs: &[(&str, &str, &[&str])],
+    layout: &[&str],
+) -> Extraction {
     kinds::register_kinds();
     let mut results: Vec<_> = srcs
         .iter()
@@ -105,7 +114,10 @@ fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extracti
         source_location: "L1".into(),
         ..Node::default()
     };
-    let mut manifest = Extracted::default();
+    let mut manifest = Extracted {
+        rs_mods: layout.iter().map(|l| (*l).to_string()).collect(),
+        ..Extracted::default()
+    };
     for (dir, name, _) in pkgs {
         let rel = if dir.is_empty() {
             "Cargo.toml".to_string()
@@ -6282,4 +6294,296 @@ fn test_rust_wrapper_namesake_of_many_impls_is_looked_up_once() {
     run(&files);
     let took = start.elapsed();
     assert!(took.as_secs() < 30, "{took:?}");
+}
+
+// D-412 (#751): `&mut self` takes a `&mut T` receiver as it is, before a `&self` default.
+#[test]
+fn test_rust_mut_receiver_takes_the_method_that_needs_no_new_borrow() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    for (inherent, default, recv, binds) in [
+        ("&mut self", "&self", "&mut Pg", true),
+        ("&mut self", "&self", "&Pg", false),
+        ("&mut self", "&self", "Pg", false),
+        ("&mut self", "&self", "&mut &Pg", false),
+        ("&self", "&mut self", "&mut Pg", false),
+        ("&self", "&mut self", "Pg", true),
+        ("&self", "self", "&mut Pg", false),
+    ] {
+        let db = format!(
+            "pub trait Repo {{ fn flush({default}) {{}} }}\npub struct Pg;\nimpl Repo for Pg {{}}\nimpl Pg {{ pub fn flush({inherent}) {{}} }}\n"
+        );
+        let app = format!("use crate::db::{{Pg, Repo}};\nfn go(p: {recv}) {{ p.flush(); }}\n");
+        let files = [lib, ("src/db.rs", db.as_str()), ("src/app.rs", &app)];
+        assert_eq!(
+            !call_files(&files, "go()").is_empty(),
+            binds,
+            "{inherent} {default} {recv}"
+        );
+    }
+}
+
+// D-413 (#751): a renamed dependency and a crate that a `use` at the root renames.
+#[test]
+fn test_rust_type_through_a_renamed_package_binds() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let core = ("core/src/lib.rs", "pub mod db;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let renamed = ".R\tkernel\tmy_core\tapp/Cargo.toml";
+    let go = "use kernel::db::Pg;\nfn go(p: Pg) { p.flush(); }\n";
+    let got = run_crates_with(&[core, db, ("app/src/lib.rs", go)], &pkgs, &[renamed]);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+    // The name is the package's that renames: not another's.
+    let got = run_crates_with(
+        &[core, db, ("app/src/lib.rs", go)],
+        &pkgs,
+        &[".R\tkernel\tmy_core\tother/Cargo.toml"],
+    );
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+    let root = ("app/src/lib.rs", "pub use my_core as core;\npub mod a;\n");
+    let a = (
+        "app/src/a.rs",
+        "use crate::core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    let got = run_crates(&[core, db, root, a], &pkgs);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
+// D-413 (#751): a library whose root is not `src/lib.rs`.
+#[test]
+fn test_rust_type_binds_through_a_lib_path_of_its_own() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/core.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    for (root, binds) in [("pub mod db;\n", true), ("pub mod other;\n", false)] {
+        let got = run_crates_with(&[("core/src/core.rs", root), db, app], &pkgs, &[path]);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Pg.flush()"),
+            binds,
+            "{root}"
+        );
+    }
+}
+
+// D-413 (#751): below a `[lib] path` root too, each module is a plain `mod` of the one before.
+#[test]
+fn test_rust_lib_path_follows_the_mod_declarations_all_the_way() {
+    let pg = (
+        "core/src/db/pg.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let root = ("core/src/core.rs", "pub mod db;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/core.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::pg::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    for (db, binds) in [
+        ("pub mod pg;\n", true),
+        ("pub mod pg { pub struct Pg; }\n", false),
+        ("#[path = \"pg_v2.rs\"]\npub mod pg;\n", false),
+        ("pub use crate::other as pg;\n", false),
+    ] {
+        let files = [root, ("core/src/db.rs", db), pg, app];
+        let got = run_crates_with(&files, &pkgs, &[path]);
+        assert_eq!(has_edge(&got, "go()", "calls", "Pg.flush()"), binds, "{db}");
+    }
+}
+
+// D-413 (#751): a crate that renames itself at its root is followed a few times, not along the
+// whole path.
+#[test]
+fn test_rust_root_rename_of_the_own_package_is_followed_a_bounded_number_of_times() {
+    let lib = ("src/lib.rs", "pub use a as x;\npub mod db;\npub mod m;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 1] = [("", "a", &[])];
+    for (hops, binds) in [(1, true), (1_000, false)] {
+        let m = format!(
+            "use crate::{}db::Pg;\nfn go(p: Pg) {{ p.flush(); }}\n",
+            "x::".repeat(hops)
+        );
+        let got = run_crates(&[lib, db, ("src/m.rs", &m)], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Pg.flush()"),
+            binds,
+            "{hops}"
+        );
+    }
+}
+
+// D-413 (#751): `use proto as pb;` beside a `mod proto` names the module, not the package.
+#[test]
+fn test_rust_root_rename_of_a_module_is_not_a_package() {
+    let types = (
+        "proto/src/types.rs",
+        "pub struct Req;\nimpl Req { pub fn check(&self) {} }\n",
+    );
+    let proto = ("proto/src/lib.rs", "pub mod types;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("proto", "proto", &[]), ("app", "app", &[])];
+    let a = (
+        "app/src/a.rs",
+        "use crate::pb::types::Req;\nfn go(r: Req) { r.check(); }\n",
+    );
+    let inline = "pub mod types { pub struct Req; impl Req { pub fn check(&self) {} } }";
+    for (decl, binds) in [
+        (String::new(), true),
+        (format!("pub mod proto {{ {inline} }}\n"), false),
+        ("#[path = \"gen.rs\"]\npub mod proto;\n".to_string(), false),
+    ] {
+        let lib = format!("{decl}pub use proto as pb;\npub mod a;\n");
+        let got = run_crates(&[types, proto, ("app/src/lib.rs", &lib), a], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Req.check()"),
+            binds,
+            "{decl}"
+        );
+    }
+}
+
+// D-413 (#751): one name for two packages (`[target.*]` tables) names neither.
+#[test]
+fn test_rust_dependency_name_of_two_packages_makes_no_edge() {
+    let db = "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n";
+    let srcs = [
+        ("sys/src/lib.rs", "pub mod db;\n"),
+        ("sys/src/db.rs", db),
+        (
+            "app/src/lib.rs",
+            "use sys::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+        ),
+    ];
+    let pkgs: [(&str, &str, &[&str]); 2] = [("sys", "sys", &[]), ("app", "app", &[])];
+    let got = run_crates(&srcs, &pkgs);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+    let got = run_crates_with(&srcs, &pkgs, &[".R\tsys\t\tapp/Cargo.toml"]);
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
+// D-413 (#751): the modules of a root below `src/` sit beside it, so `src/` is not read for them.
+#[test]
+fn test_rust_lib_path_below_src_does_not_read_the_module_beside_main() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/server/server.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    let root = ("core/src/server/server.rs", "pub mod db;\n");
+    let got = run_crates_with(&[root, db, app], &pkgs, &[path]);
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
+// D-412 (#751): a `parking_lot` guard is read through as the `std` one is.
+#[test]
+fn test_rust_parking_lot_guard_is_read_through() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for app in [
+        "use crate::db::Pg;\nuse parking_lot::MutexGuard;\nfn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n",
+        "use crate::db::Pg;\nfn go(g: parking_lot::RwLockReadGuard<'_, Pg>) { g.flush(); }\n",
+    ] {
+        let files = [lib, db, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), ["src/db.rs"], "{app}");
+    }
+}
+
+// D-413 (#751): a rename at one crate root says nothing about `crate::` under another.
+#[test]
+fn test_rust_rename_at_the_root_of_another_crate_is_not_read() {
+    let other = (
+        "store/src/lib.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let mine = (
+        "app/src/store.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let jobs = (
+        "app/src/jobs.rs",
+        "use crate::store::Pg;\nfn go(p: &Pg) { p.flush(); }\n",
+    );
+    let main = ("app/src/main.rs", "use acme_store as store;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [
+        ("store", "acme-store", &[]),
+        ("app", "app", &["acme-store"]),
+    ];
+    let lib = ("app/src/lib.rs", "pub mod store;\npub mod jobs;\n");
+    let got = run_crates(&[other, mine, jobs, main, lib], &pkgs);
+    let calls = |got: &Extraction| -> Vec<String> {
+        got.edges
+            .iter()
+            .filter(|e| e.relation == Relation::CALLS)
+            .map(|e| got.nodes.iter().find(|n| n.id == e.target).unwrap())
+            .map(|n| n.source_file.to_string())
+            .collect()
+    };
+    assert_eq!(calls(&got), ["app/src/store.rs"]);
+    // Both roots mount the caller, and one renames: the path has two meanings.
+    let lib = ("app/src/lib.rs", "pub mod store;\npub mod jobs;\n");
+    let main = ("app/src/main.rs", "use acme_store as store;\nmod jobs;\n");
+    let got = run_crates(&[other, mine, jobs, main, lib], &pkgs);
+    assert_eq!(calls(&got), Vec::<String>::new());
+}
+
+// D-413 (#751): the root renames a package only when nothing else of it brings the name.
+#[test]
+fn test_rust_root_rename_of_a_name_that_the_root_binds_makes_no_edge() {
+    let types = (
+        "proto/src/types.rs",
+        "pub struct Req;\nimpl Req { pub fn check(&self) {} }\n",
+    );
+    let proto = ("proto/src/lib.rs", "pub mod types;\n");
+    let inner = (
+        "app/src/inner.rs",
+        "pub mod proto { pub mod types { pub struct Req; impl Req { pub fn check(&self) {} } } }\n",
+    );
+    let a = (
+        "app/src/a.rs",
+        "use crate::pb::types::Req;\npub fn go(r: Req) { r.check(); }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("proto", "proto", &[]), ("app", "app", &[])];
+    for (bound, binds) in [
+        ("use crate::inner::proto;\npub use proto as pb;\n", false),
+        (
+            "pub use crate::inner::proto;\npub use proto as pb;\n",
+            false,
+        ),
+        ("pub use inner::proto;\npub use proto as pb;\n", false),
+        (
+            "use crate::inner::proto;\npub(crate) use proto as pb;\n",
+            false,
+        ),
+        ("use crate::inner::*;\npub use proto as pb;\n", false),
+        ("pub use proto;\npub use proto as pb;\n", true),
+        ("pub use proto as pb;\n", true),
+    ] {
+        let root = format!("pub mod inner;\npub mod a;\n{bound}");
+        let root = ("app/src/lib.rs", root.as_str());
+        let got = run_crates(&[proto, types, root, inner, a], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Req.check()"),
+            binds,
+            "{bound}"
+        );
+    }
 }
