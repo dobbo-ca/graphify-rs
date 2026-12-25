@@ -6675,3 +6675,24 @@ fn test_rust_long_single_use_path_stays_linear() {
     let kept: usize = r.rs_mods.iter().map(String::len).sum();
     assert!(kept < 4 * src.len(), "{kept} bytes of facts");
 }
+
+/// #889: a comment is not part of a path, and two long paths stay two paths.
+#[test]
+fn test_rust_use_path_past_the_cap_keeps_its_meaning() {
+    let facts = |path: &str| {
+        let src = format!("use {path}::Ty;\nstruct S {{ a: Ty }}\n");
+        let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+        r.rs_mods
+    };
+    let comment = format!("db::/* {} */sub", "x".repeat(300));
+    assert_eq!(facts(&comment), facts("db::sub"));
+    let long = "a".repeat(300);
+    assert_ne!(
+        facts(&format!("foo::{long}::m")),
+        facts(&format!("bar::{long}::m"))
+    );
+    assert_ne!(
+        facts(&format!("foo::{long}::m")),
+        facts(&format!("foo::b{long}::m"))
+    );
+}

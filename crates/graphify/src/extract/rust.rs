@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -356,22 +357,32 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
 }
 
 /// A `use` path is copied into each leaf of its `{..}` list and into each fact that names what it
-/// binds. Past 256 bytes only its first segment (`crate`, `self`, `super`, `std`, `core`, `alloc`) and its last one are kept, around `?`, which names
-/// no module: the copies then stay linear in the source.
+/// binds. Comments and space are not part of it. Past 256 bytes the middle is a `?` and a digest of
+/// the whole path, which names no module and keeps two paths apart: the copies then stay linear in
+/// the source.
 fn rs_head(head: String) -> String {
     if head.len() <= 256 {
         return head;
     }
-    let first = head
-        .split("::")
-        .next()
-        .filter(|s| matches!(*s, "crate" | "self" | "super" | "std" | "core" | "alloc"));
-    let last = head.rsplit("::").next().filter(|s| s.len() <= 64);
-    [first, Some("?"), last]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("::")
+    let code = rs_uncomment(&head).unwrap_or_default();
+    let segments: Vec<&str> = code.split("::").map(trim_space).collect();
+    let path = segments.join("::");
+    if path.len() <= 256 {
+        return path;
+    }
+    let mut digest = DefaultHasher::new();
+    path.hash(&mut digest);
+    let digest = format!("?{:x}", digest.finish());
+    let short = |s: &&str| s.len() <= 64;
+    [
+        segments.first().copied().filter(short),
+        Some(digest.as_str()),
+        segments.last().copied().filter(short),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("::")
 }
 
 /// The names a `use` argument imports from this crate (its path starts at `crate`, `self` or
