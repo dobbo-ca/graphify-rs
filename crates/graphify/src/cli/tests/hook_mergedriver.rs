@@ -1,8 +1,8 @@
 //! Port of `hook_mergedriver_test.go` (2 tests), then the merge-driver cases of upstream
 //! `test_hooks.py` that hold for graphify-go v0.12.0.
 
-use super::MERGE_ATTR_LINE;
 use super::maint_util::{git_config_get, git_run, install_ok, uninstall_ok};
+use super::{MERGE_ATTR_LINE, is_attr_line, merge_attr_line};
 use crate::testutil::TempDir;
 
 fn init(repo: &TempDir) {
@@ -133,4 +133,28 @@ fn test_uninstall_removes_merge_driver_keeps_other_attrs() {
     let content = std::fs::read_to_string(repo.join(".gitattributes")).unwrap();
     assert!(content.contains("*.png binary"));
     assert!(!content.contains("merge=graphify"));
+}
+
+// D-325: the attribute line names the graph under `GRAPHIFY_OUT`.
+#[test]
+fn test_merge_attr_line_follows_graphify_out() {
+    let repo = TempDir::new();
+    let dir = repo.path().to_str().unwrap();
+    let inside = repo.join("kg");
+    for (out, want) in [
+        ("graphify-out", Some(MERGE_ATTR_LINE)),
+        ("./gout/", Some("gout/graph.json merge=graphify")),
+        ("a b", Some("\"a b/graph.json\" merge=graphify")),
+        (".", Some("/graph.json merge=graphify")),
+        (
+            inside.to_str().unwrap(),
+            Some("kg/graph.json merge=graphify"),
+        ),
+        ("../out", None),
+        ("/nowhere/out", None),
+    ] {
+        let got = merge_attr_line(dir, out);
+        assert_eq!(got.as_deref(), want, "{out}");
+        assert!(got.is_none_or(|l| is_attr_line(l.as_bytes())), "{out}");
+    }
 }
