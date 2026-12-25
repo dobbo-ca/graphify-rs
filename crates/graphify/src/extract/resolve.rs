@@ -1037,11 +1037,27 @@ fn resolve_all(
     // #380: a Go file -> the directories of the packages it dot-imports.
     let mut go_dots: HashMap<&str, BTreeSet<String>> = HashMap::new();
     let node_ids: OnceCell<HashSet<&str>> = OnceCell::new();
+    let ps_files = OnceCell::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
+        let ps = langfamily::of(&r.file) == "powershell";
         for im in &r.imps {
-            let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+            let mut t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+            let ps_module = ps
+                .then(|| {
+                    ps_files
+                        .get_or_init(|| PsFiles::new(results))
+                        .module(&im.spec)
+                })
+                .flatten();
+            match ps_module {
+                Some((f, _)) if f == r.file => {
+                    jvm_hit.insert(k2(&r.file, &im.spec));
+                }
+                Some((f, true)) => t.push(f.to_string()),
+                _ => {}
+            }
             // Only the Go import edge reaches test files (D-175); the call evidence does not.
             let mut te = if has_ext(&im.file, ".go") {
                 import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
@@ -1098,6 +1114,11 @@ fn resolve_all(
             // D-238: a header found by path suffix gets the import edge and nothing else: it is
             // set after `external` and `imp_targets`, which the calls read.
             // D-240: a workspace package likewise.
+            if te.is_empty()
+                && let Some((f, _)) = ps_module.filter(|(f, _)| *f != r.file)
+            {
+                te.push(f.to_string());
+            }
             if te.is_empty() {
                 let mut found = resolve_c_header(im, &corpus);
                 if found.is_empty() {
@@ -3209,6 +3230,7 @@ fn resolve_all(
     cpp.fold_forwards(&mut nodes, &mut edges);
     super::razor::bind_csharp(results, &cs, &mut nodes, &mut edges);
     super::dart::bind_files(results, &mut nodes, &mut edges);
+    super::sql::bind_stubs(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);
@@ -3755,6 +3777,7 @@ fn upstream_imports(
                 .unwrap_or_default(),
         ),
         ".py" => py_external(im, corpus),
+        ".ps1" | ".psm1" | ".psd1" => one(Relation::IMPORTS_FROM, &im.spec),
         ".rs" => one(Relation::IMPORTS_FROM, &im.spec),
         // An empty `up`: a `require` outside a declarator, which upstream drops.
         _ if plain_js(&im.file) && im.up.is_empty() => js_ref_id(&im.spec)
@@ -11949,6 +11972,49 @@ pub(crate) fn go_mod_dir(go_mods: &BTreeMap<String, String>, f: &str) -> String 
     }
 }
 
+/// The files of the corpus by the module names a PowerShell import can give them.
+struct PsFiles<'a> {
+    /// The id of the path without its extension -> the files.
+    paths: HashMap<String, Vec<&'a str>>,
+    /// Upstream `_alias_index` (`build.py`): the file name alone, or behind its directory.
+    names: HashMap<String, Vec<&'a str>>,
+}
+
+impl<'a> PsFiles<'a> {
+    fn new(results: &'a [Cow<'_, Result>]) -> Self {
+        let (mut paths, mut names) = (HashMap::new(), HashMap::new());
+        for n in results.iter().flat_map(|r| &r.nodes) {
+            let f = n.source_file.as_str();
+            if f.is_empty() || n.label != path::base(f) {
+                continue;
+            }
+            let id = make_id(&[no_ext(f)]);
+            let stem = stem_name(f);
+            let mut old = vec![
+                make_id(&[&stem]),
+                make_id(&[&path::base(&path::dir(f)), &stem]),
+            ];
+            old.dedup();
+            for k in old.into_iter().filter(|k| *k != id) {
+                names.entry(k).or_insert_with(Vec::new).push(f);
+            }
+            paths.entry(id).or_insert_with(Vec::new).push(f);
+        }
+        PsFiles { paths, names }
+    }
+
+    /// The one PowerShell file that `module` names, and whether by its path from the root: only
+    /// then is the import evidence for a call, as upstream.
+    fn module(&self, module: &str) -> Option<(&'a str, bool)> {
+        let k = make_id(&[module]);
+        let by_path = self.paths.get(&k);
+        match by_path.or_else(|| self.names.get(&k))?.as_slice() {
+            [f] if langfamily::of(f) == "powershell" => Some((f, by_path.is_some())),
+            _ => None,
+        }
+    }
+}
+
 /// Go `importTargets` (`resolve.go:1686`): the corpus files `im` imports, in order, without the
 /// importing file and without repeats. Go passes nil maps where a caller has no Go data; pass
 /// empty ones (`&Default::default()`). `go_targets` is Go's `goTargets`, a cache the call fills
@@ -12021,6 +12087,8 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
+        // A module name, never a path: `PsFiles` finds its file.
+        _ if langfamily::of(from) == "powershell" => {}
         // D-238: a shell `source` (`from_import`) of a bare name (`up` is the name) or of a `$VAR`
         // path (`up` is empty) names the file beside the script, when there is one.
         ".sh" | ".bash" | ""

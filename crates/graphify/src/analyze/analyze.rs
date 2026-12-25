@@ -184,7 +184,7 @@ pub struct Surprise {
 pub(crate) const UPSTREAM_CODE_EXTS: &[&str] = &[
     ".asd", ".cl", ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".erl", ".escript", ".ets", ".ex",
     ".exs", ".f", ".f03", ".f08", ".f90", ".f95", ".hrl", ".ino", ".lisp", ".lsp", ".m", ".ml",
-    ".mli", ".mm", ".ps1", ".psd1", ".psm1", ".r", ".sol", ".sql", ".vb",
+    ".mli", ".mm", ".r", ".sol", ".sql", ".vb",
 ];
 
 /// Upstream `_file_category`.

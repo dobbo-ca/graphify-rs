@@ -1,7 +1,5 @@
 //! Upstream graphify v0.9.107 `tests/test_msbuild_dir_evidence.py`: D-109 (B55) prunes `obj/` and
-//! `bin/` on MSBuild build evidence. Not ported:
-//! `test_vendored_binaries_do_not_prune_bin` (its subject is a `.ps1` file; Go has no PowerShell
-//! extractor).
+//! `bin/` on MSBuild build evidence.
 
 use std::collections::BTreeSet;
 
@@ -139,4 +137,18 @@ fn msb_fixture_prunes_only_evidenced_obj() {
     for f in ["src/A.cs", "src/bin/Bin.cs", "real/bin/RealBin.cs"] {
         assert!(got.contains(f), "{f}: {got:?}");
     }
+}
+
+/// `test_vendored_binaries_do_not_prune_bin`.
+#[test]
+fn vendored_binaries_do_not_prune_bin() {
+    let t = TempDir::new();
+    must_write(&t.join("tools/bin/nuget.exe"), "MZ\u{90}\0");
+    must_write(&t.join("tools/bin/Newtonsoft.Json.dll"), "MZ\u{90}\0");
+    must_write(
+        &t.join("tools/bin/restore.ps1"),
+        "& $PSScriptRoot/nuget.exe restore\n",
+    );
+    let got = collected(t.path());
+    assert!(got.contains("tools/bin/restore.ps1"), "{got:?}");
 }
