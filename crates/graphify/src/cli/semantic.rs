@@ -107,7 +107,13 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
             continue;
         };
         let entry = out.entry(note.id.clone()).or_default();
-        for &e in edges {
+        // A link that would get the whole note refused is left out, so that the note cannot
+        // take a shared concept with it. Past the edge limit nothing is read.
+        for &e in edges
+            .iter()
+            .filter(|e| semantic::valid_id(&e.target))
+            .take(semantic::MAX_EDGES)
+        {
             if let Some(&n) = layer.get(e.target.as_str())
                 && given.insert(n.id.as_str())
             {

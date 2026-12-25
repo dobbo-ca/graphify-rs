@@ -139,6 +139,8 @@ fn test_stored_layer_gives_each_concept_once() {
         link("a", "concept_flux"),
         link("b", "concept_flux"),
         link("b", "concept_x"),
+        // An id no fragment may hold: left out, or `a` is refused and the concept goes with it.
+        link("a", "bad/id"),
     ]
     .join(",");
     let out = layer(&nodes, &links, &[("a", "a.md"), ("b", "b.md")]);

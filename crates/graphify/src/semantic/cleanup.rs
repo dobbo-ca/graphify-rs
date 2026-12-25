@@ -7,7 +7,7 @@ use crate::model::{Edge, Node};
 
 const MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_NODES: usize = 10_000;
-const MAX_EDGES: usize = 100_000;
+pub const MAX_EDGES: usize = 100_000;
 const MAX_ID_LENGTH: usize = 256;
 
 /// The errors of one note's fragment; empty means valid.
@@ -43,6 +43,13 @@ pub(super) fn validate_fragment(nodes: &[Node], edges: &[Edge]) -> Vec<String> {
         validate_id(&mut errors, || format!("edges[{i}].target"), &e.target);
     }
     errors
+}
+
+/// Whether [`validate_fragment`] takes `id`.
+pub fn valid_id(id: &str) -> bool {
+    let mut errors = Vec::new();
+    validate_id(&mut errors, String::new, id);
+    errors.is_empty()
 }
 
 fn validate_id(errors: &mut Vec<String>, field: impl Fn() -> String, id: &str) {
