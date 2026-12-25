@@ -1,12 +1,13 @@
 //! Port of `analyze.go`: god nodes, surprising cross-file connections, and file-level import
 //! cycles.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use gostd::strings;
 
-use crate::model::{Graph, Node, Relation, Text};
+use crate::model::{Edge, Graph, Node, Relation, Text};
 
 /// Go `g.Nodes[id]` on a missing id: the zero `Node`.
 static ZERO_NODE: Node = Node {
@@ -159,11 +160,8 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<
         }
     }
 
-    struct Scored {
-        s: Surprise,
-        score: i64,
-    }
-    let mut cands: Vec<Scored> = Vec::new();
+    // (score, whether it bridges two communities, edge): only the few that are shown get their text.
+    let mut cands: Vec<(i64, bool, &Edge)> = Vec::new();
     for e in g.edges() {
         if e.relation == Relation::IMPORTS
             || e.relation == Relation::IMPORTS_FROM
@@ -173,6 +171,10 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<
             continue;
         }
         let (u, v) = (e.source.as_str(), e.target.as_str());
+        let (uf, vf) = (entity_loc(g, u), entity_loc(g, v));
+        if uf.is_empty() || vf.is_empty() || uf == vf {
+            continue;
+        }
         // A semantic edge (LLM-inferred relation into a concept) is itself the insight: a prose
         // note linking to a concept is meaningful even when the note looks like a file hub (its
         // label is the file basename). So the file-hub exclusion, which suppresses mechanical
@@ -184,43 +186,38 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<
         if !sem && (is_file_node(g, u) || is_file_node(g, v)) {
             continue;
         }
-        let (uf, vf) = (entity_loc(g, u), entity_loc(g, v));
-        if uf.is_empty() || vf.is_empty() || uf == vf {
-            continue;
-        }
         let mut score = match e.confidence.as_str() {
             "AMBIGUOUS" => 3,
             "INFERRED" => 2,
             "EXTRACTED" => 1,
             _ => 0,
         };
-        let mut note = "";
         let (cu, cv) = (
             nc.get(u).copied().unwrap_or(0),
             nc.get(v).copied().unwrap_or(0),
         );
-        if cu != cv {
-            score += 1;
-            note = "bridges separate communities";
-        }
-        cands.push(Scored {
-            s: Surprise {
-                source: node_of(g, u).label.to_string(),
-                target: node_of(g, v).label.to_string(),
-                relation: e.relation.as_str().to_string(),
-                confidence: e.confidence.as_str().to_string(),
-                source_files: [uf, vf],
-                note: note.to_string(),
-            },
-            score,
-        });
+        let bridge = cu != cv;
+        score += i64::from(bridge);
+        cands.push((score, bridge, e));
     }
     // Go `sort.SliceStable` by score descending (`analyze.go:157`).
-    cands.sort_by_key(|c| Reverse(c.score));
+    cands.sort_by_key(|c| Reverse(c.0));
     cands
         .into_iter()
         .take(top_n.max(0) as usize)
-        .map(|c| c.s)
+        .map(|(_, bridge, e)| Surprise {
+            source: node_of(g, &e.source).label.to_string(),
+            target: node_of(g, &e.target).label.to_string(),
+            relation: e.relation.as_str().to_string(),
+            confidence: e.confidence.as_str().to_string(),
+            source_files: [entity_loc(g, &e.source), entity_loc(g, &e.target)].map(Cow::into_owned),
+            note: if bridge {
+                "bridges separate communities"
+            } else {
+                ""
+            }
+            .to_string(),
+        })
         .collect()
 }
 
@@ -459,15 +456,15 @@ fn is_semantic_entity_type(s: &str) -> bool {
 /// Go `entityLoc` (`analyze.go:373`): a "where" key for the surprising-connection cross-file
 /// check. For a normal node that is its source file; for a semantic entity (which has none) it is
 /// the node id, so a note-to-concept edge is treated as cross-location.
-fn entity_loc(g: &Graph, id: &str) -> String {
+fn entity_loc<'g>(g: &'g Graph, id: &str) -> Cow<'g, str> {
     let n = node_of(g, id);
     if !n.source_file.is_empty() {
-        return n.source_file.to_string();
+        return Cow::Borrowed(&n.source_file);
     }
     if is_semantic_entity_type(&n.file_type) {
-        return format!("concept:{id}");
+        return Cow::Owned(format!("concept:{id}"));
     }
-    String::new()
+    Cow::Borrowed("")
 }
 
 /// Go `isConceptNode` (`analyze.go:384`).

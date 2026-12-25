@@ -71,13 +71,13 @@ pub fn suggest_questions(
 
     if g.num_edges() > 0 {
         let scores = betweenness(g);
-        let mut bridges: Vec<(&String, f64)> = ids
-            .iter()
-            .zip(scores)
-            .filter(|(id, s)| *s > 0.0 && !is_file_node(g, id) && !is_concept_node(g, id))
-            .collect();
+        let mut bridges: Vec<(&String, f64)> =
+            ids.iter().zip(scores).filter(|(_, s)| *s > 0.0).collect();
         bridges.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (id, score) in bridges.into_iter().take(3) {
+        let bridges = bridges
+            .into_iter()
+            .filter(|(id, _)| !is_file_node(g, id) && !is_concept_node(g, id));
+        for (id, score) in bridges.take(3) {
             let cid = community.get(id).copied();
             let others: BTreeSet<i64> = g
                 .neighbor_indexes(id)
@@ -108,9 +108,9 @@ pub fn suggest_questions(
         }
     }
 
-    let mut top: Vec<&String> = ids.iter().filter(|id| !is_file_node(g, id)).collect();
-    top.sort_by_key(|id| Reverse(g.degree(id)));
-    for id in top.into_iter().take(5) {
+    let mut top: Vec<&String> = ids.iter().collect();
+    top.sort_by_cached_key(|id| Reverse(g.degree(id)));
+    for id in top.into_iter().filter(|id| !is_file_node(g, id)).take(5) {
         // The neighbours an INFERRED edge reaches, each once, in edge order.
         let mut others: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -211,7 +211,7 @@ pub fn suggest_questions(
 /// most one connection, and not a file, concept, rationale or value node, nor a declaration
 /// whose only edge is its file's `contains`.
 pub fn isolated_nodes(g: &Graph) -> Vec<&String> {
-    let mut not_contained: BTreeSet<&str> = BTreeSet::new();
+    let mut not_contained: HashSet<&str> = HashSet::new();
     for e in g.edges() {
         if e.relation != Relation::CONTAINS {
             not_contained.extend([e.source.as_str(), e.target.as_str()]);
@@ -220,13 +220,15 @@ pub fn isolated_nodes(g: &Graph) -> Vec<&String> {
     g.node_ids()
         .iter()
         .filter(|id| {
+            if g.degree(id) > 1 {
+                return false;
+            }
             let n = g.node(id).unwrap();
             let ast = n
                 .source_location
                 .strip_prefix('L')
                 .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
-            g.degree(id) <= 1
-                && !is_file_node(g, id)
+            !is_file_node(g, id)
                 && !is_concept_node(g, id)
                 && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
                 && n.file_type != "rationale"
@@ -245,47 +247,37 @@ fn betweenness(g: &Graph) -> Vec<f64> {
     let n = ids.len();
     let adj: Vec<&[u32]> = ids.iter().map(|id| g.neighbor_indexes(id)).collect();
     let k = if n > SAMPLE_ABOVE { SAMPLES } else { n };
+    // Each search has its own state; the scores are added in the order of the sources, so the sums
+    // do not depend on the threads. A small graph is not worth a thread.
+    let workers = if n > SAMPLE_ABOVE {
+        std::thread::available_parallelism().map_or(1, |w| w.get())
+    } else {
+        1
+    };
     let mut score = vec![0.0; n];
     let mut sampled = vec![false; n];
-    let (mut dist, mut paths, mut delta) = (vec![usize::MAX; n], vec![0.0; n], vec![0.0; n]);
-    let mut queue = Vec::with_capacity(n);
-    for i in 0..k {
-        let source = i * n / k;
-        sampled[source] = true;
-        dist[source] = 0;
-        paths[source] = 1.0;
-        queue.push(source);
-        let mut head = 0;
-        while head < queue.len() {
-            let v = queue[head];
-            head += 1;
-            for &w in adj[v] {
-                let w = w as usize;
-                if dist[w] == usize::MAX {
-                    dist[w] = dist[v] + 1;
-                    queue.push(w);
+    let mut searches: Vec<Search> = (0..workers).map(|_| Search::new(n)).collect();
+    let sources: Vec<usize> = (0..k).map(|i| i * n / k).collect();
+    for batch in sources.chunks(workers) {
+        if let [source] = batch {
+            searches[0].run(*source, &adj);
+        } else {
+            std::thread::scope(|s| {
+                for (search, &source) in searches.iter_mut().zip(batch) {
+                    let adj = &adj;
+                    s.spawn(move || search.run(source, adj));
                 }
-                if dist[w] == dist[v] + 1 {
-                    paths[w] += paths[v];
+            });
+        }
+        for (search, &source) in searches.iter_mut().zip(batch) {
+            sampled[source] = true;
+            for v in search.queue.drain(..) {
+                if v != source {
+                    score[v] += search.at[v].delta;
                 }
+                search.at[v] = Visit::default();
             }
         }
-        // Farthest first: each node's dependency is complete before its predecessors read it.
-        for &v in queue.iter().rev() {
-            for &w in adj[v] {
-                let w = w as usize;
-                if dist[w] == dist[v] + 1 {
-                    delta[v] += paths[v] / paths[w] * (1.0 + delta[w]);
-                }
-            }
-            if v != source {
-                score[v] += delta[v];
-            }
-        }
-        for &v in &queue {
-            (dist[v], paths[v], delta[v]) = (usize::MAX, 0.0, 0.0);
-        }
-        queue.clear();
     }
     if n > 2 {
         for (i, s) in score.iter_mut().enumerate() {
@@ -301,4 +293,101 @@ fn betweenness(g: &Graph) -> Vec<f64> {
         }
     }
     score
+}
+
+/// What one search knows of a node: its distance + 1 (0 is not reached), the number of shortest
+/// paths to it, and the dependency of the source on it.
+#[derive(Clone, Default)]
+struct Visit {
+    dist: u32,
+    paths: f64,
+    delta: f64,
+}
+
+/// One breadth-first search of [`betweenness`], with the nodes it reached in order.
+struct Search {
+    at: Vec<Visit>,
+    queue: Vec<usize>,
+}
+
+impl Search {
+    fn new(n: usize) -> Search {
+        Search {
+            at: vec![Visit::default(); n],
+            queue: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, source: usize, adj: &[&[u32]]) {
+        let Search { at, queue } = self;
+        (at[source].dist, at[source].paths) = (1, 1.0);
+        queue.push(source);
+        let mut head = 0;
+        while head < queue.len() {
+            let v = queue[head];
+            head += 1;
+            let (next, paths) = (at[v].dist + 1, at[v].paths);
+            for &w in adj[v] {
+                let to = &mut at[w as usize];
+                if to.dist == 0 {
+                    to.dist = next;
+                    queue.push(w as usize);
+                }
+                if to.dist == next {
+                    to.paths += paths;
+                }
+            }
+        }
+        // Farthest first: each node's dependency is complete before its predecessors read it.
+        for &v in queue.iter().rev() {
+            let (next, paths) = (at[v].dist + 1, at[v].paths);
+            let mut delta = 0.0;
+            for &w in adj[v] {
+                let from = &at[w as usize];
+                if from.dist == next {
+                    delta += paths / from.paths * (1.0 + from.delta);
+                }
+            }
+            at[v].delta = delta;
+        }
+    }
+}
+
+#[cfg(test)]
+mod betweenness_tests {
+    use super::*;
+    use crate::model::{Edge, Node};
+
+    /// #371: on a line of nodes the score of a node is the count of (source, target) pairs on its
+    /// two sides, whichever thread searched from the source.
+    #[test]
+    fn sampled_searches_add_up_on_a_line() {
+        let n = SAMPLE_ABOVE + 234;
+        let mut g = Graph::new();
+        for i in 0..n {
+            g.add_node(Node {
+                id: i.to_string().into(),
+                ..Node::default()
+            });
+        }
+        for i in 1..n {
+            g.add_edge(Edge {
+                source: (i - 1).to_string().into(),
+                target: i.to_string().into(),
+                ..Edge::default()
+            });
+        }
+        let sources: Vec<usize> = (0..SAMPLES).map(|i| i * n / SAMPLES).collect();
+        for (v, score) in betweenness(&g).into_iter().enumerate() {
+            let pairs: usize = (sources.iter())
+                .map(|&s| match s.cmp(&v) {
+                    std::cmp::Ordering::Less => n - 1 - v,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => v,
+                })
+                .sum();
+            let others = SAMPLES - usize::from(sources.contains(&v));
+            assert_eq!(score, pairs as f64 / (others * (n - 2)) as f64, "node {v}");
+        }
+    }
 }

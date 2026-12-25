@@ -88,9 +88,13 @@ pub(crate) fn is_file_node_label(label: &str, source_file: &str) -> bool {
     if label.is_empty() || source_file.is_empty() {
         return false;
     }
-    let sf = source_file.replace('\\', "/");
-    sf.rsplit('/').next() == Some(label)
-        || (label.contains('/') && (sf == label || sf.ends_with(&format!("/{label}"))))
+    // `/` and `\\` of the path both match a `/` of the label.
+    let (sf, l) = (source_file.as_bytes(), label.as_bytes());
+    let Some(at) = sf.len().checked_sub(l.len()) else {
+        return false;
+    };
+    let same = |(&s, &l): (&u8, &u8)| (if s == b'\\' { b'/' } else { s }) == l;
+    (at == 0 || matches!(sf[at - 1], b'/' | b'\\')) && sf[at..].iter().zip(l).all(same)
 }
 
 /// Upstream `_file_label_reassignments` / `_disambiguate_file_node_labels` (0.9.126
