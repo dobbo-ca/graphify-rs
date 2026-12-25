@@ -120,6 +120,14 @@ fn merge_graphs_externals_hyperedges_tags_and_previous() {
     ok_in(dir.path(), &args, &[]);
     assert_eq!(read(&out), merged);
 
+    // A link a repository committed at the output is replaced, its target untouched.
+    let victim = dir.write("victim", "mine");
+    std::fs::remove_file(&out).unwrap();
+    std::os::unix::fs::symlink(&victim, &out).unwrap();
+    ok_in(dir.path(), &args, &[]);
+    assert!(!out.is_symlink());
+    assert_eq!(read(&victim), "mine");
+
     dir.write("previous.json", "{ not json");
     let bad = run_in(dir.path(), &args, &[]);
     assert_eq!(bad.code, Some(1));

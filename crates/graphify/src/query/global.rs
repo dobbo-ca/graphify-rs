@@ -258,8 +258,6 @@ fn write_json(path: &Path, v: &Value, indent: bool) -> Result<(), Error> {
         json::marshal(v)
     }
     .map_err(|e| Error::Other(e.to_string()))?;
-    // Write through a symlink, as upstream `_atomic_replace` does.
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     write_file_atomic(path, &data, 0o644).map_err(|e| Error::Other(e.to_string()))
 }
 
@@ -387,6 +385,8 @@ pub fn merge_graphs(
             .graph
             .insert("hyperedges".to_string(), Value::Array(hyperedges.clone()));
     }
+    // A link at `out` is replaced, not followed: a repository can commit one in graphify-out
+    // (D-450; upstream writes through it).
     save(out, &merged, Some(Value::Array(hyperedges)), false)?;
     Ok(Merged {
         nodes: merged.ids.len(),
@@ -412,6 +412,11 @@ pub struct Added {
 impl Global {
     pub fn graph_path(&self) -> PathBuf {
         self.dir.join("global-graph.json")
+    }
+
+    /// Where to write a store file: through a user's symlink, as upstream `_atomic_replace`.
+    fn target(path: PathBuf) -> PathBuf {
+        std::fs::canonicalize(&path).unwrap_or(path)
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -479,7 +484,8 @@ impl Global {
 
     fn save_repos(&self, mut manifest: Attrs, repos: Attrs) -> Result<(), Error> {
         manifest.insert("repos".to_string(), Value::Object(repos));
-        write_json(&self.manifest_path(), &Value::Object(manifest), true)
+        let path = Self::target(self.manifest_path());
+        write_json(&path, &Value::Object(manifest), true)
     }
 
     fn graph(&self) -> Result<Simple, Error> {
@@ -565,7 +571,7 @@ impl Global {
             }
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::Other(e.to_string()))?;
-        save(&self.graph_path(), &g, None, true)?;
+        save(&Self::target(self.graph_path()), &g, None, true)?;
 
         let entry = Attrs::from([
             ("added_at".to_string(), string(timestamp())),
@@ -595,7 +601,7 @@ impl Global {
         let mut g = self.graph()?;
         let removed = prune(&mut g, tag);
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::Other(e.to_string()))?;
-        save(&self.graph_path(), &g, None, true)?;
+        save(&Self::target(self.graph_path()), &g, None, true)?;
         self.save_repos(manifest, repos)?;
         Ok(removed)
     }
