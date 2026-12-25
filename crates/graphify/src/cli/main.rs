@@ -2386,6 +2386,12 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
+    // An option before the format would make its value the folder, which is printed back.
+    if format.starts_with('-') {
+        let name = format.split('=').next().unwrap_or_default();
+        w!(stderr, "error: unknown export option: {name}\n")?;
+        return Err(Error::Exit(2));
+    }
     let (mut root, mut graph) = (".", None);
     let (mut push, mut user, mut password) = (None, None, None);
     let mut rest = args[1..].iter();

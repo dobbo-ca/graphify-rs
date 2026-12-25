@@ -146,6 +146,8 @@ fn test_export_reads_equals_options_and_prints_no_credential() {
     let typo = run_in(r, &["export", "neo4j", "--pasword=hunter2"], &[]);
     assert_eq!(typo.code, Some(2));
     assert_eq!(typo.stderr, "error: unknown export option: --pasword\n");
+    let first = run_in(r, &["export", "--password=hunter2", "neo4j"], &[]);
+    assert_eq!(first.stderr, "error: unknown export option: --password\n");
 }
 
 // #542: the cached wrapper module keeps its null-label inputs, so an update that re-extracts only
