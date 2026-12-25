@@ -22,8 +22,8 @@ class Graph:
     def __init__(self, path):
         with open(path, encoding="utf-8") as f:
             g = json.load(f)
-        self.nodes = g["nodes"]
-        self.edges = g.get("links", g.get("edges"))
+        self.nodes = g["nodes"] or []
+        self.edges = g.get("links") or g.get("edges") or []
         self.ids = {n["id"] for n in self.nodes}
         self.files = {n["source_file"] for n in self.nodes if n.get("source_file")}
         self.owner = {}
@@ -55,6 +55,11 @@ def last_name(label):
     return re.split(r"[.:/#]+", label.removesuffix("()"))[-1].strip()
 
 
+def cell(text):
+    """`text` on one line, with no column separator."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
 def table(head, rows, top):
     """The rows with the largest difference (last column), and the sum of the others."""
     print(f"| {' | '.join(head)} |\n|{'---|' * len(head)}")
@@ -64,7 +69,7 @@ def table(head, rows, top):
         sums = [sum(c) for c in list(zip(*rest))[1:]]
         rows = rows[:top] + [(f"{len(rest)} others", *sums)]
     for r in rows:
-        print(f"| {' | '.join(map(str, r))} |")
+        print(f"| {' | '.join(cell(str(c)) for c in r)} |")
     print()
 
 
@@ -155,16 +160,18 @@ def main(argv):
     for k in sorted(a.keys() | b.keys()):
         # A few from across the list, not neighbours from one file.
         examples = [x for x in b[k][:: max(1, len(b[k]) // 4)][:4] if x]
-        text = "; ".join(examples).replace("|", "\\|")
+        text = cell("; ".join(examples))
         print(f"| {k} | {len(a[k])} | {len(b[k])} | {text} |")
     common = Counter(last_name(n["label"]) for n in rs.nodes if n["id"] not in go.ids).most_common(15)
-    names = ", ".join(f"`{k}` {v}" for k, v in common).replace("|", "\\|")
-    print(f"\nMost frequent names that only rust has: {names}\n")
+    names = ", ".join(f"`{k}` {v}" for k, v in common)
+    print(f"\nMost frequent names that only rust has: {cell(names)}\n")
 
     if len(argv) == 8 and "-" not in argv[4:]:
         gt, gm, rt, rm = map(float, argv[4:])
         print("| build | go | rust | rust/go |\n|---|---|---|---|")
         for what, x, y in (("node", len(go.nodes), len(rs.nodes)), ("edge", len(go.edges), len(rs.edges))):
+            if not x or not y:
+                continue
             p, q = gt / 1e3 / x, rt / 1e3 / y
             print(f"| µs per {what} | {p:.1f} | {q:.1f} | {q / p:.2f} |")
             p, q = gm / x, rm / y
