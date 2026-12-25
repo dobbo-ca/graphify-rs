@@ -234,6 +234,7 @@ impl Result {
             (r#","RazorInjects":"#, &self.razor_injects),
             (r#","JlBase":"#, &self.jl_base),
             (r#","PathRefs":"#, &self.path_refs),
+            (r#","JsonRefs":"#, &self.json_refs),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

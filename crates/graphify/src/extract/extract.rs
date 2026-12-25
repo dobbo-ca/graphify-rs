@@ -559,6 +559,10 @@ pub struct Result {
     pub jl_base: Vec<String>,
     /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
     pub path_refs: Vec<String>,
+    /// #924: what a JSON config names by path, split by tabs: `e node loc path` for a relative
+    /// `extends` of `nodes[node]`, `p loc target..` for an exact alias of `compilerOptions.paths`,
+    /// `b path` for its `baseUrl` and `x name` for the last `extends` (empty when it is no string).
+    pub json_refs: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -610,6 +614,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     razor_injects => "RazorInjects" omitempty,
     jl_base => "JlBase" omitempty,
     path_refs => "PathRefs" omitempty,
+    json_refs => "JsonRefs" omitempty,
 });
 
 impl Result {

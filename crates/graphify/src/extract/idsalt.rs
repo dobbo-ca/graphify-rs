@@ -279,7 +279,7 @@ pub(crate) fn salt_file_collisions<'a>(
 
 /// The path of a result's file. Terraform, YAML, JSON and MCP results carry no `file`: the
 /// first node, the file's own, has it.
-fn path_of(r: &Result) -> &str {
+pub(super) fn path_of(r: &Result) -> &str {
     match r.nodes.first() {
         Some(n) if r.file.is_empty() => &n.source_file,
         _ => &r.file,

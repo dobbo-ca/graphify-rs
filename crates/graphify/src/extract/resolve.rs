@@ -2955,6 +2955,7 @@ fn resolve_all(
     nodes.push(out_nodes);
     edges.push(out_edges);
     edges.push(md_edges);
+    edges.push(super::json_resolve::config_edges(results, &corpus, &fids));
 
     // Stage C: complete partial null-label ids; it writes to the nodes, so it gets a joined copy.
     if results.iter().any(|r| !r.null_labels.is_empty()) {
