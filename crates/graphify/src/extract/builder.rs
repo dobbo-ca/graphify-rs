@@ -643,7 +643,7 @@ pub(crate) fn rationale_label(text: &str) -> String {
 }
 
 /// Python `str.isspace` / `str.split()` separators.
-fn py_space(c: char) -> bool {
+pub(crate) fn py_space(c: char) -> bool {
     gostd::unicode::is_space(c) || ('\x1c'..='\x1f').contains(&c)
 }
 
