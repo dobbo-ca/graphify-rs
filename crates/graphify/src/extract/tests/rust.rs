@@ -338,7 +338,7 @@ fn test_rust_function_call_still_emits_calls() {
     );
 }
 
-// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge, INFERRED, and no `references`);
+// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge and no `references`);
 // upstream 0.9.107 emits `references` with context constructor -> P3
 #[test]
 fn test_rust_newtype_construction_is_reference_not_call() {
@@ -357,7 +357,7 @@ fn test_rust_newtype_construction_is_reference_not_call() {
     assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
 }
 
-// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge, INFERRED, and no `references`);
+// pins Go v0.12.0 (a tuple-struct construction is a `calls` edge and no `references`);
 // upstream 0.9.107 emits `references` with context constructor -> P3
 #[test]
 fn test_rust_same_file_construction_is_reference_not_call() {
@@ -368,7 +368,7 @@ fn test_rust_same_file_construction_is_reference_not_call() {
     )]);
     assert_eq!(
         call_conf(&ext, "ids.rs:wrap()", "ids.rs:ClientId"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
     assert!(!has_edge(&ext, "wrap()", "references", "ClientId"));
 }
@@ -1050,7 +1050,7 @@ fn test_dsl_macros_are_not_scanned() {
     );
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3 (#339)
+// D-423: EXTRACTED, as upstream
 #[test]
 fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
     // The call inside `println!` is read too (L2, first); both calls are the one deduped edge.
@@ -1061,7 +1061,7 @@ fn test_a_parsed_call_keeps_extracted_when_the_macro_comes_first() {
     )]);
     assert_eq!(
         call_conf(&ext, "lib.rs:run()", "lib.rs:compute()"),
-        ["INFERRED"]
+        ["EXTRACTED"]
     );
 }
 

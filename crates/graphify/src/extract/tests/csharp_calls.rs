@@ -185,7 +185,7 @@ pub(super) const CASES: &[Case] = &[
         want: &[
             "M.NoParam()[M.cs] -> Piece[K.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
-            "M.Order()[M.cs] -> M.Helper()[M.cs] INFERRED 0.85",
+            "M.Order()[M.cs] -> M.Helper()[M.cs] EXTRACTED 1",
             "M.Same()[M.cs] -> Local[M.cs] EXTRACTED 1",
             "M.Twice()[M.cs] -> Piece.Use()[K.cs] INFERRED 0.85",
             // D-142: Go lets the references edge of the signature stand for the `new`.
@@ -397,13 +397,13 @@ namespace App {
             "Use.CasePat()[Use.cs] -> Decoy.Step()[Model.cs] INFERRED 0.85",
             "Use.Explicit()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
-            "Use.Explicit()[Use.cs] -> Use.Make()[Use.cs] INFERRED 0.85",
+            "Use.Explicit()[Use.cs] -> Use.Make()[Use.cs] EXTRACTED 1",
             "Use.IsPat()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Use.LambdaTyped()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Use.LocalFn()[Use.cs] -> Decoy.Step()[Model.cs] INFERRED 0.85",
             "Use.OutTyped()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
-            "Use.OutTyped()[Use.cs] -> Use.Try()[Use.cs] INFERRED 0.85",
-            "Use.OutVar()[Use.cs] -> Use.Try()[Use.cs] INFERRED 0.85",
+            "Use.OutTyped()[Use.cs] -> Use.Try()[Use.cs] EXTRACTED 1",
+            "Use.OutVar()[Use.cs] -> Use.Try()[Use.cs] EXTRACTED 1",
             "Use.UsingStmt()[Use.cs] -> Agent[Model.cs] INFERRED 0.85",
             "Use.UsingVar()[Use.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Use.UsingVar()[Use.cs] -> Agent[Model.cs] INFERRED 0.85",
@@ -585,7 +585,7 @@ namespace Three {
             // D-232: var u = Make() is typed by Make's return type.
             "Crowd.Untyped()[Crowd.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
-            "Crowd.Untyped()[Crowd.cs] -> Crowd.Make()[Crowd.cs] INFERRED 0.85",
+            "Crowd.Untyped()[Crowd.cs] -> Crowd.Make()[Crowd.cs] EXTRACTED 1",
         ],
     },
     Case {
@@ -622,7 +622,7 @@ namespace Three {
             "Maker.Make()[Same.cs] -> Gadget[Same.cs] INFERRED 0.85",
             "Shop.Buy()[Shop.cs] -> Piece[Kit.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
-            "Shop.Buy()[Shop.cs] -> Shop.Piece()[Shop.cs] INFERRED 0.85",
+            "Shop.Buy()[Shop.cs] -> Shop.Piece()[Shop.cs] EXTRACTED 1",
         ],
     },
     Case {

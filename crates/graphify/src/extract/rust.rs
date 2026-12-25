@@ -26,10 +26,15 @@ pub(crate) const RS_MODULE_RECV: &str = "\x00mod:";
 /// path names no file that declares the callee (a re-export, a `#[path]` module).
 pub(crate) const RS_USED_RECV: &str = "\x00use:";
 
-/// The receiver of a bare call whose callee name is also bound by a parameter or a pattern of
-/// the caller (`let next = || ..; next()`), or that is a macro call: it is a variable or a macro,
-/// not a free function. The resolver strips it and skips the free-function preference.
+/// The receiver of a bare call whose callee name a `use` in scope binds: it may name no free
+/// function of the crate. The resolver strips it and skips the free-function preference.
 pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
+/// As [`RS_LOCAL_RECV`], for a macro call, or a name that a parameter or a pattern of the
+/// caller binds (`let next = || ..; next()`): an edge to a function of that name is a guess.
+pub(crate) const RS_SHADOWED_RECV: &str = "\x00shadow:";
+/// D-423: the prefix on the receiver of a call read from the tokens of a macro's arguments. The
+/// resolver strips it: the call is read as written, but it stays a guess.
+pub(crate) const RS_MACRO_ARG_RECV: &str = "\x00macro-arg:";
 
 /// Prefix of a call receiver `self.field` whose declared type is known: `\0ty:` + the type name +
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
@@ -2669,10 +2674,10 @@ impl Ex<'_> {
         // is the item of the module that the path names, or no item.
         // A `use` of the file does not reach into an inline module.
         let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
-        if rust_bound(c, &name, src)
-            || use_in_scope(c, &name, src)
-            || imp.is_some_and(String::is_empty)
-        {
+        if rust_bound(c, &name, src) {
+            self.b
+                .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(c));
+        } else if use_in_scope(c, &name, src) || imp.is_some_and(String::is_empty) {
             self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
         } else if let Some(path) = imp {
             let recv = format!("{RS_USED_RECV}{path}");
@@ -2720,6 +2725,7 @@ impl Ex<'_> {
         let mut deferred = Vec::new();
         let func = body.and_then(|b| b.parent());
         let locals = func.map(|f| self.local_types(f)).unwrap_or_default();
+        let parsed = self.b.res.calls.len();
         walk_kinds(body, mask, |c| {
             match c.kind() {
                 "call_expression" => {
@@ -2787,7 +2793,8 @@ impl Ex<'_> {
                     }
                     let name = node_text(m, src);
                     // A macro is no free function: the resolver skips the preference.
-                    self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                    self.b
+                        .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(c));
                     if macro_args_are_exprs(&name) {
                         let at = self.b.res.calls.len();
                         for i in 0..c.child_count() {
@@ -2802,6 +2809,18 @@ impl Ex<'_> {
             }
             true
         });
+        // D-423: a parsed call of the same name is the one edge, with its own confidence
+        let calls = &self.b.res.calls[parsed..];
+        deferred.retain(|d| {
+            !calls
+                .iter()
+                .any(|c| (c.caller_id, c.callee, c.recv) == (d.caller_id, d.callee, d.recv))
+        });
+        for c in &mut deferred {
+            let recv = &self.b.res.call_text[c.recv as usize];
+            let marked = format!("{RS_MACRO_ARG_RECV}{recv}");
+            c.recv = self.b.text(&marked);
+        }
         self.b.res.calls.extend(deferred);
     }
 }

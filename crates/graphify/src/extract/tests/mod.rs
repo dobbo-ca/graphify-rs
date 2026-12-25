@@ -5,6 +5,7 @@ mod budget;
 mod builder;
 mod c_include;
 mod cobol;
+mod confidence_339;
 mod cpp_blank;
 mod cpp_fwd_tmpl;
 mod cpp_header_routing;
