@@ -23,7 +23,7 @@ fn ids(nodes: &[Node], label: &str) -> Vec<String> {
     nodes
         .iter()
         .filter(|n| !n.source_file.is_empty() && n.label == label)
-        .map(|n| n.id.clone())
+        .map(|n| n.id.to_string())
         .collect()
 }
 
@@ -31,7 +31,7 @@ fn locs(nodes: &[Node], label: &str) -> BTreeSet<String> {
     nodes
         .iter()
         .filter(|n| !n.source_file.is_empty() && n.label == label)
-        .map(|n| n.source_location.clone())
+        .map(|n| n.source_location.to_string())
         .collect()
 }
 
@@ -60,8 +60,8 @@ pub(crate) fn same_named_nested(
         assert_eq!(locs(&nodes, method).len(), 2);
         let member: BTreeSet<_> = edges
             .iter()
-            .filter(|e| e.relation.as_str() == rel && methods.contains(&e.target))
-            .map(|e| (e.source.clone(), e.target.clone()))
+            .filter(|e| e.relation.as_str() == rel && methods.contains(&e.target.to_string()))
+            .map(|e| (e.source.to_string(), e.target.to_string()))
             .collect();
         assert_eq!(member.len(), 2, "{file} member edges");
         assert!(member.iter().all(|(s, _)| builders.contains(s)));
@@ -69,16 +69,16 @@ pub(crate) fn same_named_nested(
             let outer: Vec<_> = nodes
                 .iter()
                 .filter(|n| n.label == "Left" || n.label == "Right")
-                .map(|n| n.id.clone())
+                .map(|n| n.id)
                 .collect();
             let own: BTreeSet<_> = edges
                 .iter()
                 .filter(|e| {
                     e.relation.as_str() == "contains"
                         && outer.contains(&e.source)
-                        && builders.contains(&e.target)
+                        && builders.contains(&e.target.to_string())
                 })
-                .map(|e| (e.source.clone(), e.target.clone()))
+                .map(|e| (e.source, e.target))
                 .collect();
             assert_eq!(own.len(), 2, "{file} owner edges");
         }
@@ -108,7 +108,7 @@ fn run_targets(nodes: &[Node], edges: &[Edge]) -> Vec<(String, String)> {
         .filter_map(|e| {
             let (s, t) = (label(&e.source)?, label(&e.target)?);
             (s.label == "Loader.run()" && t.label == "Builder.setEnabled()")
-                .then(|| (t.source_file.clone(), t.source_location.clone()))
+                .then(|| (t.source_file.to_string(), t.source_location.to_string()))
         })
         .collect()
 }
@@ -223,7 +223,12 @@ fn test_scala_same_named_nested_types_preserve_both_owners() {
 
 /// The labels of `rel` edges leaving a node labelled `from`.
 fn out_of(nodes: &[Node], edges: &[Edge], from: &str, rel: &str) -> Vec<String> {
-    let label = |id: &str| nodes.iter().find(|n| n.id == id).map(|n| n.label.clone());
+    let label = |id: &str| {
+        nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.label.to_string())
+    };
     edges
         .iter()
         .filter(|e| e.relation.as_str() == rel && label(&e.source).as_deref() == Some(from))
@@ -330,7 +335,7 @@ fn test_csharp_scala_nested_calls_through_the_owner_chain() {
             let t: Vec<_> = edges
                 .iter()
                 .filter(|e| &e.source == r && e.relation.as_str() == "calls")
-                .map(|e| e.target.clone())
+                .map(|e| e.target.to_string())
                 .collect();
             assert_eq!(t.len(), 1, "{ext}");
             assert!(ids(&nodes, make_label).contains(&t[0]));
@@ -342,7 +347,7 @@ fn test_csharp_scala_nested_calls_through_the_owner_chain() {
         let from_go: Vec<_> = edges
             .iter()
             .filter(|e| e.source == go_id && e.relation.as_str() == "calls")
-            .map(|e| e.target.clone())
+            .map(|e| e.target)
             .collect();
         assert_eq!(from_go, [targets[0].clone()], "{ext}");
     }
@@ -584,7 +589,7 @@ fn test_cpp_receivers_typed_by_a_nested_type() {
             .filter(|e| e.relation.as_str() == "calls")
             .filter_map(|e| {
                 let (s, t) = (label(&e.source)?, label(&e.target)?);
-                (s.label == caller).then(|| (t.label.clone(), t.source_location.clone()))
+                (s.label == caller).then(|| (t.label.to_string(), t.source_location.to_string()))
             })
             .collect();
         assert_eq!(
@@ -626,8 +631,7 @@ fn test_scala_receivers_typed_by_a_nested_type() {
             .filter(|e| e.relation.as_str() == "calls")
             .filter_map(|e| {
                 let (s, t) = (label(&e.source)?, label(&e.target)?);
-                (s.label == "App.run()" && t.label == "Builder.done()")
-                    .then(|| t.source_location.clone())
+                (s.label == "App.run()" && t.label == "Builder.done()").then_some(t.source_location)
             })
             .collect();
         assert_eq!(got, [want], "{body}");

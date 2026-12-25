@@ -14,7 +14,7 @@ fn ids(ext: &Extraction, label: &str) -> Vec<String> {
     ext.nodes
         .iter()
         .filter(|n| n.label == label)
-        .map(|n| n.id.clone())
+        .map(|n| n.id.to_string())
         .collect()
 }
 
@@ -24,7 +24,7 @@ fn methods_of(ext: &Extraction, id: &str) -> Vec<String> {
         .iter()
         .filter(|e| e.relation.as_str() == "method" && e.source == id)
         .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
-        .map(|n| n.label.clone())
+        .map(|n| n.label.to_string())
         .collect();
     v.sort();
     v

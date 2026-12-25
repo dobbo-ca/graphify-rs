@@ -425,8 +425,8 @@ fn test_cache_roundtrip() {
     let f = dir.write("sample.txt", b"hello world");
     let result = ExtractResult {
         nodes: vec![Node {
-            id: "n1".to_string(),
-            label: "Node1".to_string(),
+            id: "n1".into(),
+            label: "Node1".into(),
             ..Node::default()
         }],
         ..ExtractResult::default()

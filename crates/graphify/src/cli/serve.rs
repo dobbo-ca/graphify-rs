@@ -644,18 +644,18 @@ fn model_of(g: &query::Graph) -> model::Graph {
     let mut m = model::Graph::new();
     for n in &g.nodes {
         m.add_node(model::Node {
-            id: n.id.clone(),
-            label: n.label.clone(),
-            file_type: n.file_type.clone(),
-            source_file: n.source_file.clone(),
-            source_location: n.source_location.clone(),
+            id: (&n.id).into(),
+            label: (&n.label).into(),
+            file_type: (&n.file_type).into(),
+            source_file: (&n.source_file).into(),
+            source_location: (&n.source_location).into(),
             ..Default::default()
         });
     }
     for l in &g.links {
         m.add_edge(model::Edge {
-            source: l.source.clone(),
-            target: l.target.clone(),
+            source: (&l.source).into(),
+            target: (&l.target).into(),
             relation: model::rel(&l.relation),
             confidence: model::conf(&l.confidence),
             ..Default::default()

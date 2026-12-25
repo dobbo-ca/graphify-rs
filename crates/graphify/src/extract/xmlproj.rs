@@ -245,11 +245,11 @@ impl Out {
             return false;
         }
         self.res.nodes.push(crate::model::Node {
-            id: id.to_string(),
-            label: label.to_string(),
-            file_type: file_type.to_string(),
-            source_file: sf.to_string(),
-            source_location: loc.to_string(),
+            id: id.into(),
+            label: label.into(),
+            file_type: file_type.into(),
+            source_file: sf.into(),
+            source_location: loc.to_string().into(),
             ..crate::model::Node::default()
         });
         true
@@ -257,8 +257,8 @@ impl Out {
 
     fn edge(&mut self, src: &str, tgt: &str, relation: Relation, loc: Loc) {
         self.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&self.rel),
@@ -306,7 +306,7 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
             && no_ext(&sf) == no_ext(rel)
         {
             let n = &mut o.res.nodes[0];
-            (n.id, n.label, n.source_file) = (id.clone(), name.to_string(), sf.clone());
+            (n.id, n.label, n.source_file) = (id.as_str().into(), name.into(), sf.as_str().into());
             o.seen.insert(id.clone());
             file_id.clone_from(&id);
             o.edge(&file_id, &id, Relation::CONTAINS, Loc::default());

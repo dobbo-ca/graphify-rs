@@ -13,7 +13,7 @@ fn contexts(file: &str, src: &str) -> Vec<(String, &'static str)> {
         .filter(|e| e.relation.as_str() == "references")
         .filter_map(|e| {
             let t = ext.nodes.iter().find(|n| n.id == e.target)?;
-            Some((t.label.clone(), e.context))
+            Some((t.label.to_string(), e.context))
         })
         .collect();
     out.sort();

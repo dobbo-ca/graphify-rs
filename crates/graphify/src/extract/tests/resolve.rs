@@ -20,9 +20,9 @@ fn strs(v: &[&str]) -> Vec<String> {
 
 fn def(id: &str, name: &str, file: &str) -> Def {
     Def {
-        id: id.to_string(),
-        name: name.to_string(),
-        file: file.to_string(),
+        id: id.into(),
+        name: name.into(),
+        file: file.into(),
         ..Def::default()
     }
 }
@@ -51,9 +51,9 @@ fn resolved(results: &[Result], files: &[&str]) -> Vec<(String, String, String)>
         .iter()
         .map(|e| {
             (
-                e.source.clone(),
+                e.source.to_string(),
                 e.relation.as_str().to_string(),
-                e.target.clone(),
+                e.target.to_string(),
             )
         })
         .collect()
@@ -621,8 +621,8 @@ fn test_resolve_import_edges_across_batches() {
         .iter()
         .map(|e| {
             (
-                e.source.clone(),
-                e.target.clone(),
+                e.source.to_string(),
+                e.target.to_string(),
                 e.relation.as_str().to_string(),
                 e.type_only(),
             )
@@ -666,7 +666,7 @@ fn test_resolve_call_edges_across_parts() {
                 "part of {} call edges, want at most {IMP_PART}",
                 p.len()
             );
-            got.push(e.source.clone());
+            got.push(e.source.to_string());
         }
     }
     assert!(
@@ -801,7 +801,7 @@ fn test_resolve_markdown_edges_after_module_refs() {
     let got: Vec<String> = resolve(&results, &strs(&["main.tf", "a.md", "b.md"]), workers())
         .edges
         .iter()
-        .map(|e| e.source.clone())
+        .map(|e| e.source.to_string())
         .collect();
     // D-244: `tfmodule` is the anchor of the root directory, which holds `main.tf`.
     assert_eq!(

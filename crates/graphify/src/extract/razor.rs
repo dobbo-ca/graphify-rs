@@ -56,19 +56,19 @@ struct Razor<'a> {
 impl Razor<'_> {
     fn node(&mut self, id: &str, label: &str, file_type: &str, source_file: &str, loc: Loc) {
         self.res.nodes.push(Node {
-            id: id.to_string(),
-            label: label.to_string(),
-            file_type: file_type.to_string(),
-            source_file: source_file.to_string(),
-            source_location: loc.to_string(),
+            id: id.into(),
+            label: label.into(),
+            file_type: file_type.into(),
+            source_file: source_file.into(),
+            source_location: loc.to_string().into(),
             ..Node::default()
         });
     }
 
     fn edge(&mut self, target: &str, relation: Relation, loc: Loc) {
         self.res.edges.push(Edge {
-            source: self.file_id.clone(),
-            target: target.to_string(),
+            source: (&self.file_id).into(),
+            target: target.into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: file_of(self.rel),
@@ -312,7 +312,7 @@ pub(crate) fn bind_csharp(
                         continue;
                     };
                     let edge = Edge {
-                        target: to,
+                        target: to.into(),
                         relation: Relation::REFERENCES,
                         source_location: line(at),
                         ..e.clone()
@@ -327,7 +327,7 @@ pub(crate) fn bind_csharp(
                     }
                 }
                 if all {
-                    bound.insert((f.to_string(), n.id.clone()));
+                    bound.insert((f.to_string(), n.id.to_string()));
                 }
             } else if e.relation == Relation::REFERENCES
                 && let Some(to) = bind(f, &n.label, "")
@@ -348,14 +348,14 @@ pub(crate) fn bind_csharp(
     for (part, new) in edges.iter_mut().zip(added) {
         part.retain(|e| {
             e.relation != Relation::REFERENCES
-                || !bound.contains(&(e.source_file.as_str().to_string(), e.target.clone()))
+                || !bound.contains(&(e.source_file.as_str().to_string(), e.target.to_string()))
         });
         part.extend(new);
     }
     for e in edges.iter_mut().flatten() {
-        let key = (e.source_file.as_str().to_string(), e.target.clone());
+        let key = (e.source_file.as_str().to_string(), e.target.to_string());
         if let Some(to) = remap.get(&key) {
-            e.target.clone_from(to);
+            e.target = to.into();
         }
     }
     let used: HashSet<&str> = edges
@@ -413,9 +413,10 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     let remap: HashMap<String, (String, String)> = named
         .iter()
         .filter_map(|&id| match real.get(&alnum(stubs[id])).map(Vec::as_slice) {
-            Some([one]) if one.id != id => {
-                Some((id.to_string(), (one.id.clone(), one.source_file.clone())))
-            }
+            Some([one]) if one.id != id => Some((
+                id.to_string(),
+                (one.id.to_string(), one.source_file.to_string()),
+            )),
             _ => None,
         })
         .collect();
@@ -428,11 +429,11 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
         if !razor(f) {
             continue;
         }
-        if let Some((to, to_file)) = remap.get(&e.target)
+        if let Some((to, to_file)) = remap.get(e.target.as_str())
             && gostd::filepath::ext(to_file) != ".cs"
             && !langfamily::cross(f, to_file)
         {
-            e.target.clone_from(to);
+            e.target = to.into();
         }
     }
     let used: HashSet<&str> = edges
@@ -446,7 +447,7 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
         .cloned()
         .collect();
     for p in nodes.iter_mut() {
-        p.retain(|n| !(n.source_file.is_empty() && gone.contains(&n.id)));
+        p.retain(|n| !(n.source_file.is_empty() && gone.contains(n.id.as_str())));
     }
 }
 

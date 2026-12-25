@@ -17,10 +17,10 @@ use crate::testutil::TempDir;
 /// A `code` node in `source_file`, label = id.
 fn node(id: &str, source_file: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: id.to_string(),
-        file_type: "code".to_string(),
-        source_file: source_file.to_string(),
+        id: id.into(),
+        label: id.into(),
+        file_type: "code".into(),
+        source_file: source_file.into(),
         ..Node::default()
     }
 }
@@ -320,31 +320,31 @@ fn test_to_json_unparseable_existing_refused() {
 fn test_to_json() {
     let mut g = Graph::new();
     g.add_node(Node {
-        id: "fa".to_string(),
-        label: "a.go".to_string(),
-        file_type: "code".to_string(),
-        source_file: "pkg/a.go".to_string(),
-        source_location: "L1".to_string(),
+        id: "fa".into(),
+        label: "a.go".into(),
+        file_type: "code".into(),
+        source_file: "pkg/a.go".into(),
+        source_location: "L1".into(),
         ..Node::default()
     });
     g.add_node(Node {
-        id: "a1".to_string(),
-        label: "Add()".to_string(),
-        file_type: "code".to_string(),
-        source_file: "pkg/a.go".to_string(),
-        source_location: "L3".to_string(),
+        id: "a1".into(),
+        label: "Add()".into(),
+        file_type: "code".into(),
+        source_file: "pkg/a.go".into(),
+        source_location: "L3".into(),
         ..Node::default()
     });
     g.add_edge(Edge {
-        source: "fa".to_string(),
-        target: "a1".to_string(),
+        source: "fa".into(),
+        target: "a1".into(),
         relation: Relation::CONTAINS,
         confidence: Confidence::EXTRACTED,
         ..Edge::default()
     });
     g.add_edge(Edge {
-        source: "a1".to_string(),
-        target: "fa".to_string(),
+        source: "a1".into(),
+        target: "fa".into(),
         relation: Relation::CALLS,
         confidence: Confidence::INFERRED,
         ..Edge::default()
@@ -423,16 +423,16 @@ fn test_to_json_edge_weight() {
     g.add_node(node("b", "pkg/b.go"));
     // One edge carries a non-zero weight, the other leaves it unset.
     g.add_edge(Edge {
-        source: "a".to_string(),
-        target: "b".to_string(),
+        source: "a".into(),
+        target: "b".into(),
         relation: Relation::CALLS,
         confidence: Confidence::EXTRACTED,
         weight: 3.5,
         ..Edge::default()
     });
     g.add_edge(Edge {
-        source: "b".to_string(),
-        target: "a".to_string(),
+        source: "b".into(),
+        target: "a".into(),
         relation: Relation::CALLS,
         confidence: Confidence::EXTRACTED,
         ..Edge::default()
@@ -494,12 +494,12 @@ fn raw_links(data: &[u8]) -> Vec<BTreeMap<String, Value>> {
 fn test_to_json_computed_name() {
     let mut g = Graph::new();
     g.add_node(Node {
-        id: "m1".to_string(),
-        label: "module.this [null-label]".to_string(),
-        file_type: "code".to_string(),
-        source_file: "main.tf".to_string(),
-        source_location: "L1".to_string(),
-        computed_name: "eg-prod-app".to_string(),
+        id: "m1".into(),
+        label: "module.this [null-label]".into(),
+        file_type: "code".into(),
+        source_file: "main.tf".into(),
+        source_location: "L1".into(),
+        computed_name: "eg-prod-app".into(),
         ..Node::default()
     });
     let communities = BTreeMap::from([(0, vec!["m1".to_string()])]);
@@ -525,11 +525,11 @@ fn test_to_json_computed_name() {
 fn test_to_json_sanitizes_computed_name() {
     let mut g = Graph::new();
     g.add_node(Node {
-        id: "n0".to_string(),
-        label: "module.big".to_string(),
-        file_type: "code".to_string(),
-        source_file: "main.tf".to_string(),
-        computed_name: format!("{}\u{0}bad\u{7}", "a".repeat(5000)),
+        id: "n0".into(),
+        label: "module.big".into(),
+        file_type: "code".into(),
+        source_file: "main.tf".into(),
+        computed_name: format!("{}\u{0}bad\u{7}", "a".repeat(5000)).into(),
         ..Node::default()
     });
     let dir = TempDir::new();
@@ -562,15 +562,15 @@ fn upstream_graph() -> (Graph, BTreeMap<i64, Vec<String>>) {
     g.add_node(node("n_attention", "model.py"));
     g.add_node(node("n_loss", "train.py"));
     g.add_edge(Edge {
-        source: "n_transformer".to_string(),
-        target: "n_attention".to_string(),
+        source: "n_transformer".into(),
+        target: "n_attention".into(),
         relation: Relation::CONTAINS,
         confidence: Confidence::EXTRACTED,
         ..Edge::default()
     });
     g.add_edge(Edge {
-        source: "n_loss".to_string(),
-        target: "n_transformer".to_string(),
+        source: "n_loss".into(),
+        target: "n_transformer".into(),
         relation: Relation::CALLS,
         confidence: Confidence::INFERRED,
         ..Edge::default()
@@ -838,8 +838,8 @@ fn norm_label_cgj_run() {
 #[test]
 fn link_source_location_strips_flag_bits() {
     let mut e = Edge {
-        source: "a".to_string(),
-        target: "b".to_string(),
+        source: "a".into(),
+        target: "b".into(),
         relation: Relation::CALLS,
         confidence: Confidence::EXTRACTED,
         source_location: line(12),
@@ -879,8 +879,8 @@ fn link_source_location_strips_flag_bits() {
 fn link_carries_type_only_d228() {
     let mk = |t: &str, type_only: bool| {
         let mut e = Edge {
-            source: "a".to_string(),
-            target: t.to_string(),
+            source: "a".into(),
+            target: t.into(),
             relation: Relation::IMPORTS_FROM,
             confidence: Confidence::EXTRACTED,
             source_location: line(1),
@@ -918,8 +918,8 @@ fn link_carries_type_only_d228() {
 #[test]
 fn test_to_json_declares_multigraph_when_links_are_parallel() {
     let edge = |s: &str, t: &str, r: &str| Edge {
-        source: s.to_string(),
-        target: t.to_string(),
+        source: s.into(),
+        target: t.into(),
         relation: rel(r),
         confidence: Confidence::EXTRACTED,
         ..Edge::default()
@@ -983,10 +983,10 @@ fn skipped_file_losses_and_derived_nodes() {
     let root = TempDir::new();
     let mut dirs = Vec::new();
     let node = |id: &str, sf: &str| Node {
-        id: id.to_string(),
-        label: id.to_string(),
-        file_type: "code".to_string(),
-        source_file: sf.to_string(),
+        id: id.into(),
+        label: id.into(),
+        file_type: "code".into(),
+        source_file: sf.into(),
         ..Node::default()
     };
     let keep = node("a", "a.go");

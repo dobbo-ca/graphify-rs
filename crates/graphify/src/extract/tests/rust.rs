@@ -98,11 +98,11 @@ fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extracti
         .collect();
     let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
     let pkg = |name: &str, rel: &str| Node {
-        id: make_id(&["pkg", name]),
-        label: name.to_string(),
-        file_type: "package".to_string(),
-        source_file: rel.to_string(),
-        source_location: "L1".to_string(),
+        id: make_id(&["pkg", name]).into(),
+        label: name.into(),
+        file_type: "package".into(),
+        source_file: rel.into(),
+        source_location: "L1".into(),
         ..Node::default()
     };
     let mut manifest = Extracted::default();
@@ -123,8 +123,8 @@ fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extracti
         for dep in *deps {
             manifest.nodes.push(pkg(dep, &rel));
             manifest.edges.push(Edge {
-                source: make_id(&["pkg", *name]),
-                target: make_id(&["pkg", *dep]),
+                source: make_id(&["pkg", *name]).into(),
+                target: make_id(&["pkg", *dep]).into(),
                 relation: Relation::DEPENDS_ON,
                 confidence: Confidence::EXTRACTED,
                 ..Edge::default()
@@ -171,7 +171,11 @@ fn calls_at(ext: &Extraction) -> BTreeSet<CallAt> {
         .filter_map(|e| {
             let s = by_id.get(e.source.as_str())?;
             let t = by_id.get(e.target.as_str())?;
-            Some((s.label.clone(), t.label.clone(), t.source_location.clone()))
+            Some((
+                s.label.to_string(),
+                t.label.to_string(),
+                t.source_location.to_string(),
+            ))
         })
         .collect()
 }
@@ -405,7 +409,7 @@ fn test_struct_keeps_its_id_and_methods_when_a_function_shares_it() {
         ext.nodes
             .iter()
             .filter(|n| n.label == "Ignore" || n.label == "Ignore.matched()")
-            .map(|n| n.id.clone())
+            .map(|n| n.id.to_string())
             .collect()
     };
     let solo = run(&[(
@@ -469,7 +473,7 @@ fn test_cfg_twins_still_share_one_node() {
         ext.nodes
             .iter()
             .filter(|n| n.label == label && !n.source_file.is_empty())
-            .map(|n| n.source_location.clone())
+            .map(|n| n.source_location.to_string())
             .collect()
     };
     let solo = run(&[("walk.rs", twins)]);
@@ -3741,7 +3745,7 @@ fn reached_files(ext: &Extraction, src: &str, rel: &str, tgt: &str) -> BTreeSet<
         .filter_map(|e| {
             let s = by_id.get(e.source.as_str())?;
             let t = by_id.get(e.target.as_str())?;
-            (s.label == src && t.label == tgt).then(|| t.source_file.clone())
+            (s.label == src && t.label == tgt).then(|| t.source_file.to_string())
         })
         .collect()
 }
@@ -4876,7 +4880,7 @@ fn files_go_calls(files: &[(&str, &str)]) -> Vec<String> {
         .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == "go()")
         .map(|e| node(&e.target))
         .filter(|n| n.label.contains('.'))
-        .map(|n| n.source_file.clone())
+        .map(|n| n.source_file.to_string())
         .collect()
 }
 
@@ -4983,7 +4987,7 @@ fn call_files(files: &[(&str, &str)], caller: &str) -> Vec<String> {
     ext.edges
         .iter()
         .filter(|e| e.relation == Relation::CALLS && node(&e.source).label == caller)
-        .map(|e| node(&e.target).source_file.clone())
+        .map(|e| node(&e.target).source_file.to_string())
         .collect()
 }
 

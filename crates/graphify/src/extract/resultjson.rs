@@ -275,7 +275,7 @@ fn any<T: Marshal + ?Sized>(
 }
 
 /// Go `appendJSONFields`: each key (with its punctuation) and its value as a JSON string.
-fn fields(b: &mut Vec<u8>, kv: &[(&str, &String)]) {
+fn fields(b: &mut Vec<u8>, kv: &[(&str, &str)]) {
     for (k, v) in kv {
         b.extend_from_slice(k.as_bytes());
         append_json_string(b, v);
@@ -335,10 +335,7 @@ fn append_edge(b: &mut Vec<u8>, e: &Edge) -> std::result::Result<(), JsonError> 
         b.extend_from_slice(br#","deferred":true"#);
     }
     if e.source_file.0 != 0 {
-        fields(
-            b,
-            &[(r#","source_file":"#, &e.source_file.as_str().to_string())],
-        );
+        fields(b, &[(r#","source_file":"#, e.source_file.as_str())]);
     }
     let l = e.loc();
     if l.0 != 0 {

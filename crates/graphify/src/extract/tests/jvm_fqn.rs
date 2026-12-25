@@ -17,7 +17,7 @@ fn edges(srcs: &[(&str, &str)]) -> Vec<(String, String, String, Confidence)> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_else(|| format!("?{id}"))
     };
     ext.edges

@@ -95,11 +95,11 @@ impl Builder {
             return;
         }
         self.res.nodes.push(crate::model::Node {
-            id: id.to_string(),
-            label: label.to_string(),
-            file_type: "code".to_string(),
-            source_file: self.file.clone(),
-            source_location: loc.to_string(),
+            id: id.into(),
+            label: label.into(),
+            file_type: "code".into(),
+            source_file: (&self.file).into(),
+            source_location: loc.to_string().into(),
             ..crate::model::Node::default()
         });
     }
@@ -241,8 +241,8 @@ impl Builder {
         }
         self.add_node(&id, name, loc);
         self.res.edges.push(Edge {
-            source: enum_id.to_string(),
-            target: id,
+            source: enum_id.into(),
+            target: id.into(),
             relation: Relation::CASE_OF,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -254,8 +254,8 @@ impl Builder {
     /// Go `contains`: a `contains` edge from the file node.
     pub(crate) fn contains(&mut self, child_id: &str, loc: Loc) {
         self.res.edges.push(Edge {
-            source: self.file_id.clone(),
-            target: child_id.to_string(),
+            source: (&self.file_id).into(),
+            target: child_id.into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -270,9 +270,9 @@ impl Builder {
         self.add_node(id, display_label, loc);
         self.contains(id, loc);
         let d = Def {
-            id: id.to_string(),
-            name: name.to_string(),
-            file: self.file.clone(),
+            id: id.into(),
+            name: name.into(),
+            file: (&self.file).into(),
             ..Def::default()
         };
         if !self.js_ns.is_empty() {
@@ -336,10 +336,10 @@ impl Builder {
             return;
         }
         self.res.type_refs.push(TypeRef {
-            from_id: from_id.to_string(),
-            name: name.to_string(),
-            relation: relation.to_string(),
-            file: self.file.clone(),
+            from_id: from_id.into(),
+            name: name.into(),
+            relation: relation.into(),
+            file: (&self.file).into(),
             loc,
             ..TypeRef::default()
         });
@@ -352,10 +352,10 @@ impl Builder {
             return;
         }
         self.res.type_refs.push(TypeRef {
-            from_id: from_id.to_string(),
-            name: name.to_string(),
-            relation: relation.to_string(),
-            file: self.file.clone(),
+            from_id: from_id.into(),
+            name: name.into(),
+            relation: relation.into(),
+            file: (&self.file).into(),
             loc,
             stub: true,
             deco,
@@ -368,7 +368,7 @@ impl Builder {
         let before = self.res.type_refs.len();
         self.ref_(from_id, name, relation, false, loc);
         if let Some(t) = self.res.type_refs.get_mut(before) {
-            t.qual = q.to_string();
+            t.qual = q.into();
         }
     }
 
@@ -429,17 +429,17 @@ impl Builder {
         let loc = model_line(line_num);
         if self.seen.insert(rid.clone()) {
             self.res.nodes.push(crate::model::Node {
-                id: rid.clone(),
-                label: rationale_label(text),
-                file_type: "rationale".to_string(),
-                source_file: self.file.clone(),
-                source_location: loc.to_string(),
+                id: (&rid).into(),
+                label: rationale_label(text).into(),
+                file_type: "rationale".into(),
+                source_file: (&self.file).into(),
+                source_location: loc.to_string().into(),
                 ..crate::model::Node::default()
             });
         }
         self.res.edges.push(Edge {
-            source: rid,
-            target: parent_id.to_string(),
+            source: rid.into(),
+            target: parent_id.into(),
             relation: Relation::RATIONALE_FOR,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,

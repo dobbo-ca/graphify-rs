@@ -18,7 +18,7 @@ fn graph(srcs: &[(&str, &str)]) -> (Vec<String>, BTreeSet<(String, String)>) {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_default()
     };
     let calls = ext
@@ -27,7 +27,10 @@ fn graph(srcs: &[(&str, &str)]) -> (Vec<String>, BTreeSet<(String, String)>) {
         .filter(|e| e.relation.as_str() == "calls")
         .map(|e| (label(&e.source), label(&e.target)))
         .collect();
-    (ext.nodes.iter().map(|n| n.label.clone()).collect(), calls)
+    (
+        ext.nodes.iter().map(|n| n.label.to_string()).collect(),
+        calls,
+    )
 }
 
 const MODEL: &str = "import lombok.Getter;

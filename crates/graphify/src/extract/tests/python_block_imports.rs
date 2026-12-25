@@ -22,7 +22,7 @@ fn calls(head: &str) -> Vec<(String, String, String)> {
             let t = node(&e.target)?;
             Some((
                 t.source_file.to_string(),
-                t.label.clone(),
+                t.label.to_string(),
                 e.confidence.to_string(),
             ))
         })

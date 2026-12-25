@@ -193,11 +193,11 @@ impl Out {
             return;
         }
         self.res.nodes.push(crate::model::Node {
-            id: id.to_string(),
-            label: sanitize_label(label),
-            file_type: "code".to_string(),
-            source_file: self.rel.clone(),
-            source_location: loc.to_string(),
+            id: id.into(),
+            label: sanitize_label(label).into(),
+            file_type: "code".into(),
+            source_file: (&self.rel).into(),
+            source_location: loc.to_string().into(),
             ..crate::model::Node::default()
         });
     }
@@ -213,8 +213,8 @@ impl Out {
             return;
         }
         self.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation: model_rel("contains"),
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&self.rel),
@@ -546,7 +546,7 @@ impl Out {
                     if relation != "calls" && relation != "invokes" {
                         continue;
                     }
-                    e.source = file_id.to_string();
+                    e.source = file_id.into();
                     e.source_file = file_of(&self.rel);
                     e.source_location = moved(e.source_location);
                     self.add_run_edge(e);
@@ -565,8 +565,8 @@ impl Out {
                     }
                     let at = gostd::path::join(&[&gostd::path::dir(&virtual_rel), &im.spec]);
                     self.add_run_edge(Edge {
-                        source: file_id.to_string(),
-                        target: make_id(&[&at]),
+                        source: file_id.into(),
+                        target: make_id(&[&at]).into(),
                         relation: model_rel("imports_from"),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&self.rel),
@@ -579,7 +579,11 @@ impl Out {
     }
 
     fn add_run_edge(&mut self, e: Edge) {
-        let key = (e.source.clone(), e.target.clone(), e.relation.to_string());
+        let key = (
+            e.source.to_string(),
+            e.target.to_string(),
+            e.relation.to_string(),
+        );
         if e.source != e.target && self.seen_edge.insert(key) {
             self.res.edges.push(e);
         }

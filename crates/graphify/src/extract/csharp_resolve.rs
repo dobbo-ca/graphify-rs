@@ -356,27 +356,30 @@ pub(crate) fn new_cs_index<'a>(
             let o = text(owner, &d.id);
             if !o.is_empty() {
                 let key = cs_key(&d.name);
-                x.mname.insert(d.id.clone(), key.clone());
+                x.mname.insert(d.id.to_string(), key.clone());
                 let ids = x.mkey.entry(format!("{o}\0{key}")).or_default();
                 if !contains(ids, &d.id) {
-                    ids.push(d.id.clone());
+                    ids.push(d.id.to_string());
                 }
             }
-            let n = decls.get(&d.id).copied().unwrap_or(0);
+            let n = decls.get(d.id.as_str()).copied().unwrap_or(0);
             if n > 0 && !contains(list(&x.by_name, &d.name), &d.id) {
                 let key = cs_key(&d.name);
                 for _ in 0..n {
                     x.by_name
-                        .entry(d.name.clone())
+                        .entry(d.name.to_string())
                         .or_default()
-                        .push(d.id.clone());
-                    x.by_key.entry(key.clone()).or_default().push(d.id.clone());
+                        .push(d.id.to_string());
+                    x.by_key
+                        .entry(key.clone())
+                        .or_default()
+                        .push(d.id.to_string());
                 }
             }
         }
         for t in &r.type_refs {
             if !t.arg {
-                x.stubs.insert([r.file.clone(), t.name.clone()]);
+                x.stubs.insert([r.file.clone(), t.name.to_string()]);
             }
         }
     }

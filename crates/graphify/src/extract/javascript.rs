@@ -441,7 +441,8 @@ fn extract_js_typed(
         });
         // An exported namespace member is no call target of plain code when the file has a plain one.
         for d in std::mem::take(&mut js.b.js_ns_defs) {
-            if js.js_exp.contains(&d.id) && !js.b.res.defs.iter().any(|p| p.name == d.name) {
+            if js.js_exp.contains(d.id.as_str()) && !js.b.res.defs.iter().any(|p| p.name == d.name)
+            {
                 js.b.res.defs.push(d);
             }
         }
@@ -597,8 +598,8 @@ fn push_method(b: &mut Builder, source: &str, target: &str, loc: Loc) {
 
 fn push_rel(b: &mut Builder, relation: Relation, source: &str, target: &str, loc: Loc) {
     b.res.edges.push(Edge {
-        source: source.to_string(),
-        target: target.to_string(),
+        source: source.into(),
+        target: target.into(),
         relation,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
@@ -1156,7 +1157,7 @@ impl Js {
             && !JS_NEW_BUILTINS.contains(class.as_str())
             && let Some(d) = self.b.res.defs.last_mut().filter(|d| d.id == id)
         {
-            d.returns = class;
+            d.returns = class.into();
         }
     }
 
@@ -1328,9 +1329,9 @@ impl Js {
                 self.b
                     .add_node(&mid, &format!("{owner}.{mname}()"), line(m));
                 self.b.res.defs.push(Def {
-                    id: mid.clone(),
-                    name: mname.clone(),
-                    file: self.b.file.clone(),
+                    id: (&mid).into(),
+                    name: (&mname).into(),
+                    file: (&self.b.file).into(),
                     is_abstract: m.kind() != "method_definition" && !field_fn,
                     ..Def::default()
                 });
@@ -1559,8 +1560,8 @@ impl Js {
                 }
             }
             self.b.res.edges.push(Edge {
-                source: class_id,
-                target: id,
+                source: class_id.into(),
+                target: id.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1661,7 +1662,7 @@ impl Js {
                 .ref_(id, &node_text(x, src), "references", true, line(d));
             // D-424: the position of the decorator says nothing about it
             if let Some(t) = self.b.res.type_refs.get_mut(before) {
-                t.context = "decorator".to_string();
+                t.context = "decorator".to_string().into();
             }
         }
     }
@@ -1767,8 +1768,8 @@ impl Js {
             made.insert(pid.clone());
             self.b.add_node(&pid, &format!("{type_name}.{pname}"), loc);
             self.b.res.edges.push(Edge {
-                source: type_id,
-                target: pid,
+                source: type_id.into(),
+                target: pid.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1841,8 +1842,8 @@ impl Js {
     fn enum_member(&mut self, enum_id: &str, mid: &str, name: &str, loc: Loc) {
         self.b.add_node(mid, name, loc);
         self.b.res.edges.push(Edge {
-            source: enum_id.to_string(),
-            target: mid.to_string(),
+            source: enum_id.into(),
+            target: mid.into(),
             relation: Relation::CASE_OF,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -1903,9 +1904,9 @@ impl Js {
         self.b
             .res
             .type_refs
-            .retain_mut(|r| match fin.get(&r.from_id) {
+            .retain_mut(|r| match fin.get(r.from_id.as_str()) {
                 Some(Some(id)) => {
-                    r.from_id.clone_from(id);
+                    r.from_id = id.into();
                     true
                 }
                 Some(None) => false,
@@ -2105,9 +2106,9 @@ impl Js {
         self.const_node(id, name, loc);
         // Abstract: a function of the same name wins the call.
         self.b.res.defs.push(Def {
-            id: id.to_string(),
-            name: name.to_string(),
-            file: self.b.file.clone(),
+            id: id.into(),
+            name: name.into(),
+            file: (&self.b.file).into(),
             is_abstract: true,
             value: true,
             ..Def::default()
@@ -2180,9 +2181,9 @@ impl Js {
                 oid,
             });
             self.b.res.defs.push(Def {
-                id: id.clone(),
-                name,
-                file: self.b.file.clone(),
+                id: (&id).into(),
+                name: name.into(),
+                file: (&self.b.file).into(),
                 ..Def::default()
             });
         } else if kind == "object"
@@ -2200,9 +2201,9 @@ impl Js {
             id = self.b.id(&[&owner, &name]);
             self.js_method_node(&oid, &id, &owner, &name, line(n));
             self.b.res.defs.push(Def {
-                id: id.clone(),
-                name,
-                file: self.b.file.clone(),
+                id: (&id).into(),
+                name: name.into(),
+                file: (&self.b.file).into(),
                 export: true,
                 ..Def::default()
             });
@@ -2886,7 +2887,7 @@ impl Js {
             for ds in [&self.b.res.defs, &self.b.js_ns_defs] {
                 for d in ds {
                     if own.contains(d.id.as_str()) {
-                        owned.insert(d.name.clone());
+                        owned.insert(d.name.to_string());
                     }
                 }
             }
@@ -3715,17 +3716,17 @@ pub(crate) fn add_doc_ref(
     let loc = model_line(line_num);
     if b.seen.insert(rid.clone()) {
         b.res.nodes.push(ModelNode {
-            id: rid.clone(),
-            label,
-            file_type: "doc_ref".to_string(),
-            source_file: b.file.clone(),
-            source_location: loc.to_string(),
+            id: (&rid).into(),
+            label: label.into(),
+            file_type: "doc_ref".into(),
+            source_file: (&b.file).into(),
+            source_location: loc.to_string().into(),
             ..ModelNode::default()
         });
     }
     b.res.edges.push(Edge {
-        source: b.file_id.clone(),
-        target: rid,
+        source: (&b.file_id).into(),
+        target: rid.into(),
         relation: Relation::CITES,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
@@ -3783,8 +3784,8 @@ pub(crate) fn js_nested_call(
         return;
     }
     b.res.edges.push(crate::model::Edge {
-        source: caller_id.to_string(),
-        target: id.to_string(),
+        source: caller_id.into(),
+        target: id.into(),
         relation: crate::model::Relation::CALLS,
         confidence: crate::model::Confidence::EXTRACTED,
         source_file: b.src,

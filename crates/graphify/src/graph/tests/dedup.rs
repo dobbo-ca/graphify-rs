@@ -5,10 +5,10 @@ use crate::model::{Edge, Node, Relation};
 
 pub(super) fn node(id: &str, label: &str, file_type: &str, source_file: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        file_type: file_type.to_string(),
-        source_file: source_file.to_string(),
+        id: id.into(),
+        label: label.into(),
+        file_type: file_type.into(),
+        source_file: source_file.into(),
         ..Node::default()
     }
 }
@@ -22,17 +22,17 @@ pub(super) fn entity(id: &str, label: &str) -> Node {
 pub(super) fn left(nodes: &[Node]) -> Vec<String> {
     let mut parts = [nodes.to_vec()];
     dedup(&mut parts, &mut []);
-    parts[0].iter().map(|n| n.id.clone()).collect()
+    parts[0].iter().map(|n| n.id.to_string()).collect()
 }
 
 #[test]
 fn test_one_entity_label_is_one_node_and_edges_follow() {
     let mut rich = entity("rate_limiting", "rate limiting!");
-    rich.computed_name = "why".to_string();
+    rich.computed_name = "why".into();
     let mut nodes = [vec![entity("limit_a", "Rate Limiting"), rich]];
     let edge = |s: &str, t: &str| Edge {
-        source: s.to_string(),
-        target: t.to_string(),
+        source: s.into(),
+        target: t.into(),
         relation: Relation::CONTAINS,
         ..Edge::default()
     };

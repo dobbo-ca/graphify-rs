@@ -19,7 +19,7 @@ func f() {\n\tconst local = 1\n\tvar lv int\n}\n",
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let contained: Vec<String> = r
         .edges
@@ -60,7 +60,7 @@ fn nodes(src: &str) -> (Vec<(String, String)>, crate::extract::Result) {
     (
         r.nodes
             .iter()
-            .map(|n| (n.id.clone(), n.label.clone()))
+            .map(|n| (n.id.to_string(), n.label.to_string()))
             .collect(),
         r,
     )

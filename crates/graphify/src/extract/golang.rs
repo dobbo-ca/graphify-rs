@@ -367,8 +367,8 @@ impl Builder {
             self.add_node(&id, &label, line(n));
             self.res.edges.push(Edge {
                 // plain, not claimed: a receiver spelling must not take an id from a function
-                source: self.plain_id(&[&recv]),
-                target: id.clone(),
+                source: self.plain_id(&[&recv]).into(),
+                target: (&id).into(),
                 relation: Relation::METHOD,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,
@@ -379,10 +379,10 @@ impl Builder {
                 self.res.go_generics.push(format!("{id} {recv} {name}"));
             } else {
                 self.res.defs.push(Def {
-                    id: id.clone(),
-                    name: name.clone(),
-                    file: self.file.clone(),
-                    owner: recv,
+                    id: (&id).into(),
+                    name: name.into(),
+                    file: (&self.file).into(),
+                    owner: recv.into(),
                     ..Def::default()
                 });
             }
@@ -563,8 +563,8 @@ impl Builder {
                 self.go_refs(&id, typ, &no_skip, src, line(s), pkgs);
                 if is_const && seq_iota {
                     self.res.edges.push(Edge {
-                        source: self.id(&[&seq_type]),
-                        target: id,
+                        source: self.id(&[&seq_type]).into(),
+                        target: id.into(),
                         relation: Relation::CASE_OF,
                         confidence: Confidence::EXTRACTED,
                         source_file: self.src,
@@ -669,8 +669,8 @@ impl Builder {
             };
             self.add_node(&fid, &format!("{owner}.{fname}"), line(fi));
             self.res.edges.push(Edge {
-                source: owner_id.to_string(),
-                target: fid,
+                source: owner_id.into(),
+                target: fid.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,
@@ -749,8 +749,8 @@ impl Builder {
         };
         self.add_node(&mid, &format!("{iface}.{mname}()"), line(m));
         self.res.edges.push(Edge {
-            source: iface_id.to_string(),
-            target: mid.clone(),
+            source: iface_id.into(),
+            target: (&mid).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -758,10 +758,10 @@ impl Builder {
             ..Edge::default()
         });
         self.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: self.file.clone(),
-            owner: iface.to_string(),
+            id: (&mid).into(),
+            name: mname.into(),
+            file: (&self.file).into(),
+            owner: iface.into(),
             is_abstract: true,
             ..Def::default()
         });
@@ -788,7 +788,7 @@ impl Builder {
         self.go_refs(id, t, skip, src, loc, pkgs);
         if named {
             for r in &mut self.res.type_refs[before..] {
-                r.relation = "embeds".to_string();
+                r.relation = "embeds".into();
             }
         }
     }
@@ -860,7 +860,7 @@ impl Builder {
                     if let Some(p) = pkgs.get(&pkg).filter(|p| !p.is_empty()) {
                         pkg = p.clone();
                     }
-                    self.res.type_refs[before].qual = pkg;
+                    self.res.type_refs[before].qual = pkg.into();
                 }
                 return false;
             }

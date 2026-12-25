@@ -38,7 +38,7 @@ fn edges(ext: &Extraction) -> BTreeSet<(String, String, String)> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_default()
     };
     ext.edges
@@ -146,7 +146,7 @@ fn test_python_docstring_of_the_salted_method_stays_on_it() {
         ext.nodes
             .iter()
             .find(|n| n.label == l)
-            .map(|n| n.id.clone())
+            .map(|n| n.id)
             .unwrap_or_default()
     };
     let (private, public) = (id_of("A._x()"), id_of("A.x()"));

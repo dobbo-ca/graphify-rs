@@ -34,7 +34,7 @@ fn test_py_calls_one_walk() {
     let mut run = String::new();
     for d in &res.defs {
         if d.name == "run" {
-            run = d.id.clone();
+            run = d.id.to_string();
         }
     }
     let inner = make_id(&[run.as_str(), "inner"]);

@@ -238,8 +238,8 @@ impl Builder {
         self.nested.add_type(&path);
         self.add_node(&type_id, &name, line(n));
         self.res.edges.push(Edge {
-            source: outer_id.to_string(),
-            target: type_id.clone(),
+            source: outer_id.into(),
+            target: (&type_id).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -307,8 +307,8 @@ impl Builder {
         }
         self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: mid.clone(),
+            source: type_id.into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -318,9 +318,9 @@ impl Builder {
         // Register under the bare method name so `x.method()` call sites resolve.
         if !nested {
             self.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.file.clone(),
+                id: (&mid).into(),
+                name: mname.into(),
+                file: (&self.file).into(),
                 is_abstract: m.kind() == "function_declaration",
                 ..Def::default()
             });

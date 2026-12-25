@@ -10,7 +10,7 @@ fn labels(rel: &str, src: &str) -> BTreeSet<String> {
     file_from_bytes(rel, src.as_bytes())
         .nodes
         .into_iter()
-        .map(|n| n.label)
+        .map(|n| n.label.to_string())
         .collect()
 }
 
@@ -109,12 +109,7 @@ fn cuda_and_metal_includes_follow_the_c_family() {
     }
     files.sort();
     let out = resolve(&results, &files, 1);
-    let label = |id: &str| {
-        out.nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map(|n| n.label.clone())
-    };
+    let label = |id: &str| out.nodes.iter().find(|n| n.id == id).map(|n| n.label);
     let got: BTreeSet<String> = out
         .edges
         .iter()

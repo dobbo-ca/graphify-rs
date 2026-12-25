@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use super::extract::Result;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
-use crate::model::Node;
+use crate::model::{Node, Text};
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides. Only a file
 /// with a renamed id is copied (#764). A code file node keeps its id.
@@ -222,27 +222,28 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
 /// Every id of one file's result that names `old`. ponytail: `call_text` also holds callee
 /// names, so a callee spelled exactly like a colliding id would be renamed too.
 fn rename(r: &mut Result, old: &str, new: &str) {
+    let (from, to) = (Text::from(old), Text::from(new));
+    let ends = r
+        .edges
+        .iter_mut()
+        .flat_map(|e| [&mut e.source, &mut e.target]);
+    for s in (r.nodes.iter_mut().map(|n| &mut n.id))
+        .chain(ends)
+        .chain(r.defs.iter_mut().map(|d| &mut d.id))
+        .chain(r.type_refs.iter_mut().map(|t| &mut t.from_id))
+    {
+        if *s == from {
+            *s = to;
+        }
+    }
     let fix = |s: &mut String| {
         if *s == old {
             *s = new.to_string();
         }
     };
-    for n in &mut r.nodes {
-        fix(&mut n.id);
-    }
-    for e in &mut r.edges {
-        fix(&mut e.source);
-        fix(&mut e.target);
-    }
-    for d in &mut r.defs {
-        fix(&mut d.id);
-    }
     r.call_text.iter_mut().for_each(fix);
     r.rust_only.iter_mut().for_each(fix);
     r.rb_classes.iter_mut().for_each(fix);
-    for t in &mut r.type_refs {
-        fix(&mut t.from_id);
-    }
     for m in &mut r.mod_refs {
         fix(&mut m.from_id);
     }

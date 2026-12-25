@@ -18,7 +18,7 @@ fn compose_from_hcl(body: &str) -> String {
     );
     for n in &res.nodes {
         if n.label == "module.this [null-label]" {
-            return n.computed_name.clone();
+            return n.computed_name.to_string();
         }
     }
     panic!("no null-label module node found")
@@ -38,7 +38,7 @@ fn computed_name_of(ext: &Extraction, dir: &str) -> String {
     let want = make_id(&[dir, "module.this"]);
     for n in &ext.nodes {
         if n.id == want {
-            return n.computed_name.clone();
+            return n.computed_name.to_string();
         }
     }
     String::new()

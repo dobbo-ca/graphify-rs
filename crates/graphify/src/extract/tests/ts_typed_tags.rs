@@ -101,7 +101,7 @@ fn an_import_type_in_the_arguments_keeps_its_edge() {
 /// Every edge of `src`, and every node, as text.
 fn all(app: &str, src: &str) -> Vec<String> {
     let g = graph(app, src);
-    let mut out: Vec<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
+    let mut out: Vec<String> = g.nodes.iter().map(|n| n.id.to_string()).collect();
     out.extend(
         g.edges
             .iter()

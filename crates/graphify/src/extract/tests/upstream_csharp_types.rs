@@ -994,7 +994,7 @@ fn test_csharp_ambiguous_static_imports_dangle() {
 fn ends(ext: &Extraction, relation: &str, src: &str) -> Vec<(String, bool)> {
     targets_from(ext, relation, src)
         .into_iter()
-        .map(|n| (n.label.clone(), !n.source_file.is_empty()))
+        .map(|n| (n.label.to_string(), !n.source_file.is_empty()))
         .collect()
 }
 

@@ -196,9 +196,9 @@ fn affected_reaches_an_except_clause() {
     let g = load(&dir.write("graph.json", body.as_bytes())).unwrap_or_else(|e| panic!("{e}"));
     let seed = (ext.nodes.iter())
         .find(|n| n.label == "ApiError")
-        .map(|n| n.id.clone())
+        .map(|n| n.id)
         .unwrap_or_default();
-    let res = affected_seeds(&g, &[], &[seed], &AffectedOptions::default());
+    let res = affected_seeds(&g, &[], &[seed.to_string()], &AffectedOptions::default());
     assert!(
         res.impacted.iter().any(|n| n.label == "catches()"),
         "{:?}",

@@ -165,8 +165,8 @@ impl Builder {
                 Some(o) if o != id => {
                     self.add_node(&id, &name, loc);
                     self.res.edges.push(Edge {
-                        source: o.to_string(),
-                        target: id.clone(),
+                        source: o.into(),
+                        target: (&id).into(),
                         relation: Relation::CONTAINS,
                         confidence: Confidence::EXTRACTED,
                         source_file: self.src,
@@ -174,9 +174,9 @@ impl Builder {
                         ..Edge::default()
                     });
                     self.res.defs.push(Def {
-                        id: id.clone(),
-                        name: name.clone(),
-                        file: self.file.clone(),
+                        id: (&id).into(),
+                        name: (&name).into(),
+                        file: (&self.file).into(),
                         ..Def::default()
                     });
                 }
@@ -262,8 +262,8 @@ impl Builder {
         if !self.seen.contains(&mid) {
             self.add_node(&mid, &format!(".{name}()"), line(m));
             self.res.edges.push(Edge {
-                source: owner_id.to_string(),
-                target: mid.clone(),
+                source: owner_id.into(),
+                target: (&mid).into(),
                 relation: Relation::METHOD,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,
@@ -271,9 +271,9 @@ impl Builder {
                 ..Edge::default()
             });
             self.res.defs.push(Def {
-                id: mid.clone(),
-                name,
-                file: self.file.clone(),
+                id: (&mid).into(),
+                name: name.into(),
+                file: (&self.file).into(),
                 is_abstract: m.kind() == "protocol_function_declaration",
                 ..Def::default()
             });
@@ -337,8 +337,8 @@ impl Builder {
         if !self.seen.contains(&pid) {
             self.add_node(&pid, &format!(".{name}"), loc);
             self.res.edges.push(Edge {
-                source: owner_id.to_string(),
-                target: pid.clone(),
+                source: owner_id.into(),
+                target: (&pid).into(),
                 relation: Relation::METHOD,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,

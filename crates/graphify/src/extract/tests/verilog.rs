@@ -148,7 +148,7 @@ fn test_verilog_class_lines_multibyte_d200() {
         res.nodes
             .iter()
             .find(|n| n.label == l)
-            .map(|n| n.source_location.clone())
+            .map(|n| n.source_location)
     };
     assert_ne!(loc("A"), loc("B"));
     assert!(loc("A").is_some());

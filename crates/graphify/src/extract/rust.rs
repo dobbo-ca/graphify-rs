@@ -167,7 +167,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         ex.rust_trait_methods(root);
         // An impl of a type declared elsewhere has no node to start from.
         let b = &mut ex.b;
-        b.res.type_refs.retain(|r| b.seen.contains(&r.from_id));
+        b.res
+            .type_refs
+            .retain(|r| b.seen.contains(r.from_id.as_str()));
         // D-197: upstream keeps one edge per pair, `inherits` over `implements`
         // (`trait Foo: C {}` with `impl Foo for C {}` is `Foo inherits C` only).
         let labels: HashMap<&str, &str> = b
@@ -182,7 +184,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .type_refs
             .iter()
             .filter(|r| r.relation == "inherits")
-            .filter_map(|r| Some((label(&r.from_id)?, r.name.clone())))
+            .filter_map(|r| Some((label(&r.from_id)?, r.name.to_string())))
             .collect();
         let drop: Vec<bool> = b
             .res
@@ -190,7 +192,8 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .iter()
             .map(|r| {
                 r.relation == "implements"
-                    && label(&r.from_id).is_some_and(|l| inherits.contains(&(r.name.clone(), l)))
+                    && label(&r.from_id)
+                        .is_some_and(|l| inherits.contains(&(r.name.to_string(), l)))
             })
             .collect();
         let mut i = 0;
@@ -1589,7 +1592,7 @@ impl Ex<'_> {
                 && let Some(root) = self.roots.get(name).filter(|r| !r.is_empty()).cloned()
                 && let Some(t) = self.b.res.type_refs.get_mut(n)
             {
-                t.qual = root;
+                t.qual = root.into();
             }
         }
     }
@@ -1710,8 +1713,8 @@ impl Ex<'_> {
             let id = self.free_id(id, "case");
             self.b.add_node(&id, &vname, line(v));
             self.b.res.edges.push(Edge {
-                source: enum_id.clone(),
-                target: id,
+                source: (&enum_id).into(),
+                target: id.into(),
                 relation: Relation::CASE_OF,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1739,7 +1742,7 @@ impl Ex<'_> {
             .res
             .nodes
             .iter()
-            .any(|n| n.id == type_id && n.label == name)
+            .any(|n| n.id == type_id && *n.label == *name)
         {
             return;
         }
@@ -1762,8 +1765,8 @@ impl Ex<'_> {
             self.b.add_node(&id, fname, line(f));
             self.b.res.rust_only.push(id.clone());
             self.b.res.edges.push(Edge {
-                source: type_id.clone(),
-                target: id,
+                source: (&type_id).into(),
+                target: id.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1848,8 +1851,8 @@ impl Ex<'_> {
         match owner {
             None => self.b.contains(&id, line(n)),
             Some(_) => self.b.res.edges.push(Edge {
-                source: from,
-                target: id.clone(),
+                source: from.into(),
+                target: (&id).into(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1859,8 +1862,8 @@ impl Ex<'_> {
         }
         // An empty name: no call binds to it. `value` marks the node for the Java and C# type counts.
         self.b.res.defs.push(Def {
-            id: id.clone(),
-            file: self.b.file.clone(),
+            id: (&id).into(),
+            file: (&self.b.file).into(),
             value: true,
             ..Def::default()
         });
@@ -2574,7 +2577,7 @@ impl Ex<'_> {
         if !self.mods.is_empty()
             && let Some(d) = self.b.res.defs.last_mut()
         {
-            d.mods = self.mods.join("::");
+            d.mods = self.mods.join("::").into();
         }
         self.rust_signature(&id, n);
         self.rust_calls(n.child_by_field_name("body"), &id, None);
@@ -2825,8 +2828,8 @@ impl Ex<'_> {
         self.b
             .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
         self.b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: mid.clone(),
+            source: type_id.into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -2835,9 +2838,9 @@ impl Ex<'_> {
         });
         // Register under the bare method name so `x.method()` call sites resolve.
         self.b.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname.into_owned(),
-            file: self.b.file.clone(),
+            id: (&mid).into(),
+            name: mname.into_owned().into(),
+            file: (&self.b.file).into(),
             trait_method: step_aside,
             ..Def::default()
         });

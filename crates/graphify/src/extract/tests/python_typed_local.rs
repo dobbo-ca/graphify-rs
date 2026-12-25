@@ -21,7 +21,7 @@ fn calls(srcs: &[(&str, &str)]) -> Vec<(String, String, String)> {
             (e.source_file.to_string() == "main.py" && named).then(|| {
                 (
                     t.source_file.to_string(),
-                    t.label.clone(),
+                    t.label.to_string(),
                     e.confidence.to_string(),
                 )
             })

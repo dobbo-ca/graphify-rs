@@ -185,8 +185,8 @@ fn c_type(b: &mut Builder, n: Node<'_>, src: &[u8]) {
         let mid = b.id(&[&name, &mname]);
         b.add_node(&mid, &format!("{name}.{mname}()"), line(f));
         b.res.edges.push(Edge {
-            source: type_id.clone(),
-            target: mid.clone(),
+            source: (&type_id).into(),
+            target: (&mid).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -194,9 +194,9 @@ fn c_type(b: &mut Builder, n: Node<'_>, src: &[u8]) {
             ..Edge::default()
         });
         b.res.defs.push(Def {
-            id: mid,
-            name: mname,
-            file: b.file.clone(),
+            id: mid.into(),
+            name: mname.into(),
+            file: (&b.file).into(),
             ..Def::default()
         });
     }

@@ -450,7 +450,7 @@ fn real_labels(g: &Graph, nodes: &[String]) -> Vec<String> {
         if !n.source_file.is_empty() && n.label == base(&n.source_file) {
             continue; // file-hub node
         }
-        out.push(n.label.clone());
+        out.push(n.label.to_string());
     }
     out
 }

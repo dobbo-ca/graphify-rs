@@ -11,10 +11,10 @@ fn run(rel: &str, src: &str) -> (Vec<String>, Vec<(String, String, String)>) {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     (
-        ext.nodes.iter().map(|n| n.label.clone()).collect(),
+        ext.nodes.iter().map(|n| n.label.to_string()).collect(),
         ext.edges
             .iter()
             .map(|e| (label(&e.source), e.relation.to_string(), label(&e.target)))

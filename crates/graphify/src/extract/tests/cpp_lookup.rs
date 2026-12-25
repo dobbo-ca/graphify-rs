@@ -18,9 +18,9 @@ fn graph(files: &[(&str, &str)]) -> (BTreeSet<String>, BTreeSet<(String, String,
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
-    let nodes = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    let nodes = ext.nodes.iter().map(|n| n.label.to_string()).collect();
     let edges = ext
         .edges
         .iter()
@@ -47,11 +47,17 @@ fn raw(files: &[(&str, &str)]) -> RawGraph {
     (
         ext.nodes
             .iter()
-            .map(|n| (n.id.clone(), n.label.clone()))
+            .map(|n| (n.id.to_string(), n.label.to_string()))
             .collect(),
         ext.edges
             .iter()
-            .map(|e| (e.source.clone(), e.relation.to_string(), e.target.clone()))
+            .map(|e| {
+                (
+                    e.source.to_string(),
+                    e.relation.to_string(),
+                    e.target.to_string(),
+                )
+            })
             .collect(),
     )
 }
@@ -1685,7 +1691,7 @@ fn node_attrs(files: &[(&str, &str)]) -> (Attrs, BTreeSet<(String, String, Strin
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let edges = ext
         .edges
@@ -1697,8 +1703,8 @@ fn node_attrs(files: &[(&str, &str)]) -> (Attrs, BTreeSet<(String, String, Strin
         .iter()
         .map(|n| {
             (
-                n.label.clone(),
-                n.id.clone(),
+                n.label.to_string(),
+                n.id.to_string(),
                 n.attributes
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))

@@ -22,9 +22,9 @@ fn files(fs: &[&str]) -> Vec<String> {
 /// A code definition as the Go tests write one (`Def{ID, Name, File}`).
 fn def(id: &str, name: &str, file: &str) -> Def {
     Def {
-        id: id.to_string(),
-        name: name.to_string(),
-        file: file.to_string(),
+        id: id.into(),
+        name: name.into(),
+        file: file.into(),
         ..Def::default()
     }
 }
@@ -375,13 +375,13 @@ fn test_resolve_qualified_code_symbol() {
 
     let code = Result {
         nodes: vec![Node {
-            id: "WIDGET".to_string(),
-            label: "Widget".to_string(),
+            id: "WIDGET".into(),
+            label: "Widget".into(),
             ..Node::default()
         }],
         edges: vec![Edge {
-            source: "WIDGET".to_string(),
-            target: "RENDER".to_string(),
+            source: "WIDGET".into(),
+            target: "RENDER".into(),
             relation: Relation::CONTAINS,
             ..Edge::default()
         }],
@@ -433,7 +433,7 @@ fn test_markdown_spaced_and_escaped_links() {
         let r = extract_markdown("notes.md", doc.as_bytes());
         let md_refs = r.md_refs.clone();
         let note = extract_markdown("My Note.md", b"# N\n");
-        let note_id = note.nodes[0].id.clone();
+        let note_id = note.nodes[0].id;
         let ext = resolve(&[r, note], &files(&["notes.md", "My Note.md"]), workers());
         assert!(
             has_edge(&ext, "notes", Relation::REFERENCES, &note_id),

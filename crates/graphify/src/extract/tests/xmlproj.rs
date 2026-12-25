@@ -15,10 +15,10 @@ fn nodes(res: &Result) -> Vec<(String, String, String, String)> {
         .iter()
         .map(|n| {
             (
-                n.label.clone(),
-                n.file_type.clone(),
-                n.source_file.clone(),
-                n.source_location.clone(),
+                n.label.to_string(),
+                n.file_type.to_string(),
+                n.source_file.to_string(),
+                n.source_location.to_string(),
             )
         })
         .collect()
@@ -46,9 +46,9 @@ fn node(res: &Result, label: &str) -> (String, String, String) {
         .find(|n| n.label == label)
         .unwrap_or_else(|| panic!("node {label}: {:?}", nodes(res)));
     (
-        n.file_type.clone(),
-        n.source_file.clone(),
-        n.source_location.clone(),
+        n.file_type.to_string(),
+        n.source_file.to_string(),
+        n.source_location.to_string(),
     )
 }
 

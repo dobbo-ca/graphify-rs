@@ -177,8 +177,8 @@ impl Builder {
         let mid = self.child_id(owner_id, &mname);
         self.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
-            source: owner_id.to_string(),
-            target: mid.clone(),
+            source: owner_id.into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -186,9 +186,9 @@ impl Builder {
             ..Edge::default()
         });
         self.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: self.file.clone(),
+            id: (&mid).into(),
+            name: mname.into(),
+            file: (&self.file).into(),
             ..Def::default()
         });
         self.kt_signature(&mid, m, skip, src);
@@ -230,8 +230,8 @@ impl Builder {
         let cid = self.child_id(type_id, &cname);
         self.add_node(&cid, &cname, line(n));
         self.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: cid.clone(),
+            source: type_id.into(),
+            target: (&cid).into(),
             relation: Relation::CASE_OF,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,
@@ -340,8 +340,8 @@ impl Builder {
         let id = self.child_id(owner_id, &name);
         self.add_node(&id, &name, line(n));
         self.res.edges.push(Edge {
-            source: owner_id.to_string(),
-            target: id.clone(),
+            source: owner_id.into(),
+            target: (&id).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,

@@ -86,7 +86,6 @@ fn test_extract_zig_unresolved() {
             .find(|n| n.label == label)
             .unwrap_or_else(|| panic!("missing node label {label:?}"))
             .id
-            .clone()
     };
     let calls = |res: &crate::extract::Result, caller: &str| -> Vec<(String, String, String)> {
         let id = id_of(res, caller);
@@ -158,13 +157,13 @@ fn test_zig_bare_call_skips_methods_d098() {
         let id2label: BTreeMap<String, String> = ext
             .nodes
             .iter()
-            .map(|n| (n.id.clone(), n.label.clone()))
+            .map(|n| (n.id.to_string(), n.label.to_string()))
             .collect();
         let mut got: Vec<String> = ext
             .edges
             .iter()
             .filter(|e| e.relation.as_str() == "calls")
-            .map(|e| format!("{}->{}", id2label[&e.source], id2label[&e.target]))
+            .map(|e| format!("{}->{}", id2label[&*e.source], id2label[&*e.target]))
             .collect();
         got.sort();
         got

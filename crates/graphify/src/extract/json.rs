@@ -91,11 +91,11 @@ impl Out {
             return;
         }
         self.res.nodes.push(crate::model::Node {
-            id: id.to_string(),
-            label: sanitize_label(label),
-            file_type: file_type.to_string(),
-            source_file: self.rel.clone(),
-            source_location: loc.to_string(),
+            id: id.into(),
+            label: sanitize_label(label).into(),
+            file_type: file_type.into(),
+            source_file: (&self.rel).into(),
+            source_location: loc.to_string().into(),
             ..crate::model::Node::default()
         });
     }
@@ -113,8 +113,8 @@ impl Out {
             return;
         }
         self.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation: model_rel(relation),
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&self.rel),
@@ -226,7 +226,7 @@ impl Out {
                                 .iter_mut()
                                 .find(|n| n.id == key_id && n.source_location == loc_s)
                             {
-                                n.label = sanitize_label(&format!("{key}@{range}"));
+                                n.label = sanitize_label(&format!("{key}@{range}")).into();
                             }
                         }
                     }
@@ -263,11 +263,11 @@ pub(crate) fn extract_json(rel: &str, src: &[u8]) -> Option<Result> {
             pair_count: 0,
         };
         out.res.nodes.push(crate::model::Node {
-            id: file_id.clone(),
-            label: gostd::filepath::base(rel),
-            file_type: "code".to_string(),
-            source_file: rel.to_string(),
-            source_location: "L1".to_string(),
+            id: (&file_id).into(),
+            label: gostd::filepath::base(rel).into(),
+            file_type: "code".into(),
+            source_file: rel.into(),
+            source_location: "L1".into(),
             ..crate::model::Node::default()
         });
         out.walk_object(doc, src, &file_id, "", 0);

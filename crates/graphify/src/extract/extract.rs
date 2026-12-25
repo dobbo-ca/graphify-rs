@@ -12,15 +12,15 @@ use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarsh
 
 use super::builder::Builder;
 use super::nulllabel::SegState;
-use crate::model::{Edge, Loc, Node};
+use crate::model::{Edge, Loc, Node, Text};
 
 /// Go `extract.Def`: a definition a call or reference can bind to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Def {
-    pub id: String,
-    pub name: String,
-    pub file: String,
-    pub owner: String,
+    pub id: Text,
+    pub name: Text,
+    pub file: Text,
+    pub owner: Text,
     /// Go `Abstract`: a bodiless declaration. Python (D-235): a method under `if TYPE_CHECKING:`.
     pub is_abstract: bool,
     /// Go `Value`: a const, no markdown span names it.
@@ -34,12 +34,12 @@ pub struct Def {
     /// name alone reaches it.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
-    pub mods: String,
+    pub mods: Text,
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
     /// still needs evidence to bind it.
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
-    pub returns: String,
+    pub returns: Text,
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -109,14 +109,14 @@ gostd::json_fields!(decode ImportAlias, "extract.ImportAlias", {
 /// Go `extract.TypeRef`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TypeRef {
-    pub from_id: String,
-    pub name: String,
-    pub relation: String,
-    pub file: String,
+    pub from_id: Text,
+    pub name: Text,
+    pub relation: Text,
+    pub file: Text,
     pub loc: Loc,
     pub stub: bool,
     pub deco: bool,
-    pub qual: String,
+    pub qual: Text,
     pub arg: bool,
     /// A C# stub shared by every file under the bare name's id.
     pub bare: bool,
@@ -124,7 +124,7 @@ pub struct TypeRef {
     /// holds `from_id`, or an import of its body binds it.
     pub scoped: bool,
     /// D-424: upstream's `context` of a `references` edge; empty when the position gives none.
-    pub context: String,
+    pub context: Text,
 }
 
 gostd::json_fields!(decode TypeRef, "extract.TypeRef", {
@@ -624,6 +624,15 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
     super::kinds::register_kinds();
     let parsed = file_from_bytes_inner(rel, src).map(|mut r| {
         super::type_context::apply(&mut r.type_refs);
+        // All results stay in memory until the resolve, so the spare room of the large ones counts.
+        r.nodes.shrink_to_fit();
+        r.edges.shrink_to_fit();
+        r.defs.shrink_to_fit();
+        r.calls.shrink_to_fit();
+        r.call_text.shrink_to_fit();
+        r.type_refs.shrink_to_fit();
+        r.go_typed.shrink_to_fit();
+        r.imps.shrink_to_fit();
         r
     });
     match parsed {

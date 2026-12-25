@@ -29,7 +29,7 @@ fn py_resolve(srcs: &[(&str, &str)]) -> (Vec<String>, BTreeSet<String>) {
         edges.push(s);
     }
     edges.sort();
-    let ids = ext.nodes.iter().map(|n| n.id.clone()).collect();
+    let ids = ext.nodes.iter().map(|n| n.id.to_string()).collect();
     (edges, ids)
 }
 

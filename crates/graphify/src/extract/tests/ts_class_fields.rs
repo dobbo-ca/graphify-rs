@@ -13,7 +13,7 @@ fn class_fields_and_parameter_properties_are_nodes() {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let defs: Vec<(String, String)> = r
         .edges
@@ -40,7 +40,7 @@ fn labels(file: &str, src: &str) -> Vec<(String, String)> {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     r.edges
         .iter()
@@ -61,7 +61,7 @@ fn field_does_not_take_the_id_of_a_later_function() {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let edges: Vec<_> = ext
         .edges

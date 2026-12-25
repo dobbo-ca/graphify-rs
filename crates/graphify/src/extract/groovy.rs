@@ -444,9 +444,9 @@ impl G<'_> {
         let id = b.child_id(&o.id, &name);
         method_node(b, &o.id, &id, &name, loc);
         b.res.defs.push(Def {
-            id: id.clone(),
-            name,
-            file: b.file.clone(),
+            id: (&id).into(),
+            name: name.into(),
+            file: (&b.file).into(),
             ..Def::default()
         });
         self.calls(b, &id, body);
@@ -505,7 +505,7 @@ impl G<'_> {
             .filter(|n| !cases.contains(n.id.as_str()))
             .map(|n| {
                 let l = n.label.trim_matches(['(', ')']).trim_start_matches('.');
-                (l.to_string(), n.id.clone())
+                (l.to_string(), n.id.to_string())
             })
             .collect();
         let mut pairs = HashSet::new();
@@ -817,8 +817,8 @@ fn stub(b: &mut Builder, from: &str, name: &str, relation: &str, loc: Loc) {
 
 fn edge(b: &mut Builder, from: &str, to: &str, rel: Relation, loc: Loc) {
     b.res.edges.push(Edge {
-        source: from.to_string(),
-        target: to.to_string(),
+        source: from.into(),
+        target: to.into(),
         relation: rel,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,

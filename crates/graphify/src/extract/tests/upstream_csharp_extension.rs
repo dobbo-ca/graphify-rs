@@ -569,7 +569,7 @@ fn graph_bindings(f: &Fixture) -> Bindings {
         let target = ext.nodes.iter().find(|n| n.id == e.target);
         let hit = call.zip(target).and_then(|(c, t)| {
             let m = marker_at(&t.source_file, &t.source_location)?;
-            Some((c, (t.source_file.clone(), m)))
+            Some((c, (t.source_file.to_string(), m)))
         });
         if let Some(b) = hit {
             bound.insert(b);
@@ -915,7 +915,7 @@ fn test_mixed_corpus_links_the_csharp_pair_and_the_jvm_pair() {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.source_file.clone())
+            .map(|n| n.source_file.to_string())
             .unwrap_or_default()
     };
     let linked: BTreeSet<(String, String)> = ext

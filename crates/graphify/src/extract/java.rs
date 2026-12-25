@@ -34,7 +34,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
 
         java_walk(&mut b, &mut rets, root, src);
         for d in &b.res.defs {
-            if let Some(t) = rets.remove(&d.id)
+            if let Some(t) = rets.remove(d.id.as_str())
                 && !t.is_empty()
             {
                 b.res.java_rets.push(format!("{} {}", d.id, t));
@@ -168,8 +168,8 @@ fn java_type(
         let id = b.child_id(oid, &name);
         b.add_node(&id, &name, line(n));
         b.res.edges.push(Edge {
-            source: oid.to_string(),
-            target: id.clone(),
+            source: oid.into(),
+            target: (&id).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -432,8 +432,8 @@ fn java_lombok_getters(
         b.res.java_ovl.push(format!("a {gid} 0"));
         b.add_node(&gid, &format!("{type_name}.{getter}()"), line(f));
         b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: gid.clone(),
+            source: type_id.into(),
+            target: (&gid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -441,9 +441,9 @@ fn java_lombok_getters(
             ..Edge::default()
         });
         b.res.defs.push(Def {
-            id: gid.clone(),
-            name: getter,
-            file: b.file.clone(),
+            id: (&gid).into(),
+            name: getter.into(),
+            file: (&b.file).into(),
             ..Def::default()
         });
         bind_type(rets, &gid, &t);
@@ -472,13 +472,7 @@ fn java_member(
     let (arity, sig) = java_signature(m, src);
     let mut first_id = None;
     // ponytail: a scan of the file's defs per method; an index if a file with thousands of methods shows up
-    if let Some(first) = b
-        .res
-        .defs
-        .iter()
-        .find(|d| d.id == mid)
-        .map(|d| d.id.clone())
-    {
+    if let Some(first) = b.res.defs.iter().find(|d| d.id == mid).map(|d| d.id) {
         let key = format!("m {first} {first} ");
         if !b.res.java_ovl.iter().any(|s| s.starts_with(&key)) {
             let a = rets.get(&format!("{first}\0")).cloned().unwrap_or_default();
@@ -493,8 +487,8 @@ fn java_member(
     rets.insert(format!("{mid}\0"), arity);
     b.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
     b.res.edges.push(Edge {
-        source: owner_id.to_string(),
-        target: mid.clone(),
+        source: owner_id.into(),
+        target: (&mid).into(),
         relation: Relation::METHOD,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
@@ -502,9 +496,9 @@ fn java_member(
         ..Edge::default()
     });
     b.res.defs.push(Def {
-        id: mid.clone(),
-        name: mname,
-        file: b.file.clone(),
+        id: (&mid).into(),
+        name: mname.into(),
+        file: (&b.file).into(),
         ..Def::default()
     });
     let anon = java_anon_classes(m.child_by_field_name("body"));
@@ -608,8 +602,8 @@ fn java_anon(
         );
         b.add_node(&id, label, loc);
         b.res.edges.push(Edge {
-            source: method_id.to_string(),
-            target: id.clone(),
+            source: method_id.into(),
+            target: (&id).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -692,8 +686,8 @@ fn java_enum_constant(
     let cid = b.child_id(type_id, &cname);
     b.add_node(&cid, &cname, line(n));
     b.res.edges.push(Edge {
-        source: type_id.to_string(),
-        target: cid.clone(),
+        source: type_id.into(),
+        target: (&cid).into(),
         relation: Relation::CASE_OF,
         confidence: Confidence::EXTRACTED,
         source_file: b.src,
@@ -916,13 +910,13 @@ pub(crate) fn java_without_later<'a>(
     results: &[Cow<'a, Result>],
     later: &HashSet<String>,
 ) -> Option<Vec<Cow<'a, Result>>> {
-    let has = |r: &Result| r.defs.iter().any(|d| later.contains(&d.id));
+    let has = |r: &Result| r.defs.iter().any(|d| later.contains(d.id.as_str()));
     if !results.iter().any(|r| has(r)) {
         return None;
     }
     let mut out = results.to_vec();
     for r in out.iter_mut().filter(|r| has(r)) {
-        r.to_mut().defs.retain(|d| !later.contains(&d.id));
+        r.to_mut().defs.retain(|d| !later.contains(d.id.as_str()));
     }
     Some(out)
 }
@@ -1642,7 +1636,7 @@ fn java_class_literals(
             java_type_refs(b, id, n.named_child(0), skip, true, src);
             // Drop what the declaration already references.
             for r in b.res.type_refs.split_off(before) {
-                if seen.insert(r.name.clone()) {
+                if seen.insert(r.name.to_string()) {
                     b.res.type_refs.push(r);
                 }
             }
@@ -1746,14 +1740,14 @@ pub(crate) fn resolve_java_chains(
         .collect();
     for r in results {
         for n in &r.nodes {
-            if types.contains_key(&n.label)
+            if types.contains_key(n.label.as_str())
                 && !consts.contains(n.id.as_str())
                 && !n.label.is_empty()
                 && !n.source_file.is_empty()
                 && n.file_type == "code"
             {
-                node_file.insert(n.id.clone(), n.source_file.clone());
-                label.insert(n.id.clone(), n.label.clone());
+                node_file.insert(n.id.to_string(), n.source_file.to_string());
+                label.insert(n.id.to_string(), n.label.to_string());
             }
         }
     }
@@ -1762,11 +1756,11 @@ pub(crate) fn resolve_java_chains(
             if e.relation != Relation::CONTAINS {
                 continue;
             }
-            if let Some(l) = label.get(&e.target)
+            if let Some(l) = label.get(e.target.as_str())
                 && let Some(defs) = types.get_mut(l)
                 && !contains(defs, &e.target)
             {
-                defs.push(e.target.clone());
+                defs.push(e.target.to_string());
             }
         }
     }
@@ -2006,7 +2000,7 @@ pub(crate) fn resolve_java_chains(
             if !callers.contains(e.source.as_str()) {
                 continue;
             }
-            if let Some(v) = pairs.get_mut(&(e.source.clone(), e.target.clone())) {
+            if let Some(v) = pairs.get_mut(&(e.source.to_string(), e.target.to_string())) {
                 *v = true;
             }
         }
@@ -2020,8 +2014,8 @@ pub(crate) fn resolve_java_chains(
         }
         pairs.insert(k.clone(), true);
         out.push(Edge {
-            source: k.0,
-            target: k.1,
+            source: k.0.into(),
+            target: k.1.into(),
             relation: Relation::CALLS,
             confidence: Confidence::INFERRED,
             confidence_score: 0.85,

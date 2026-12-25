@@ -194,7 +194,7 @@ fn members(ext: &Extraction, class: &str) -> BTreeSet<String> {
     ext.nodes
         .iter()
         .filter(|n| n.label.starts_with(&prefix))
-        .map(|n| n.label.clone())
+        .map(|n| n.label.to_string())
         .collect()
 }
 
@@ -204,7 +204,7 @@ fn members(ext: &Extraction, class: &str) -> BTreeSet<String> {
 
 fn labels_of(file: &str, src: &str) -> BTreeSet<String> {
     let ext = run(&[(file, src)]);
-    ext.nodes.iter().map(|n| n.label.clone()).collect()
+    ext.nodes.iter().map(|n| n.label.to_string()).collect()
 }
 
 #[test]
@@ -1332,7 +1332,7 @@ fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
     let page_defs = class_defs(&ext, "Page");
     assert_eq!(page_defs.len(), 1);
     assert!(page_defs[0].source_file.contains("Models"));
-    let internal_page_id = page_defs[0].id.clone();
+    let internal_page_id = page_defs[0].id;
 
     let inherits = edges_from(&ext, "ManageSiteSettings", "inherits");
     assert!(
@@ -1534,7 +1534,7 @@ fn test_php_import_resolves_when_target_name_prefixes_sibling_classes() {
     }
     let srcs: Vec<(&str, &str)> = srcs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let ext = run(&srcs);
-    let pivot_id = class_defs(&ext, "Pivot")[0].id.clone();
+    let pivot_id = class_defs(&ext, "Pivot")[0].id;
     let imports = edges_from(&ext, "ModelWithRelation.php", "imports");
     assert_eq!(imports.len(), 1);
     assert_ne!(imports[0].target, pivot_id);

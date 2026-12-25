@@ -16,8 +16,8 @@ fn test_edge_order_matches_stable_sort() {
         let k = 1 + n / 200;
         let edges: Vec<Edge> = (0..n)
             .map(|i| Edge {
-                source: format!("s{}", rng.intn(k)),
-                target: format!("t{}", rng.intn(3)),
+                source: format!("s{}", rng.intn(k)).into(),
+                target: format!("t{}", rng.intn(3)).into(),
                 relation: rel(["calls", "imports", "contains"][rng.intn(3)]),
                 source_location: loc_of(&i.to_string()),
                 ..Edge::default()
@@ -56,16 +56,16 @@ fn test_build_parts_matches_build() {
             // endpoints found by their normalized form.
             let id = format!("{}{}", ["n", "N.", "m"][rng.intn(3)], rng.intn(4));
             ext.nodes.push(Node {
-                id,
-                label: i.to_string(),
+                id: id.into(),
+                label: i.to_string().into(),
                 source_file: ["", "a.go", "b.py"][rng.intn(3)].into(),
                 ..Node::default()
             });
         }
         for i in 0..rng.intn(80) {
             ext.edges.push(Edge {
-                source: format!("{}{}", ["n", "N.", "m", "x"][rng.intn(4)], rng.intn(4)),
-                target: format!("{}{}", ["n", "n.", "m"][rng.intn(3)], rng.intn(4)),
+                source: format!("{}{}", ["n", "N.", "m", "x"][rng.intn(4)], rng.intn(4)).into(),
+                target: format!("{}{}", ["n", "n.", "m"][rng.intn(3)], rng.intn(4)).into(),
                 relation: rel(["calls", "imports", "contains"][rng.intn(3)]),
                 confidence: conf(["INFERRED", "EXTRACTED"][rng.intn(2)]),
                 weight: i as f64,

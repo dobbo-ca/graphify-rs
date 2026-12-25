@@ -43,11 +43,11 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
     let rel_f = file_of(rel);
     let mut res = Result::default();
     res.nodes.push(Node {
-        id: file_id.clone(),
-        label: gostd::filepath::base(rel),
-        file_type: "code".to_string(),
-        source_file: rel.to_string(),
-        source_location: "L1".to_string(),
+        id: (&file_id).into(),
+        label: gostd::filepath::base(rel).into(),
+        file_type: "code".into(),
+        source_file: rel.into(),
+        source_location: "L1".into(),
         ..Node::default()
     });
     let mut seen_node: HashSet<String> = HashSet::from([file_id.clone()]);
@@ -59,11 +59,11 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
             return;
         }
         res.nodes.push(Node {
-            id: id.to_string(),
-            label: sanitize_label(label),
-            file_type: "code".to_string(),
-            source_file: rel.to_string(),
-            source_location: "L1".to_string(),
+            id: id.into(),
+            label: sanitize_label(label).into(),
+            file_type: "code".into(),
+            source_file: rel.into(),
+            source_location: "L1".into(),
             ..Node::default()
         });
     };
@@ -75,8 +75,8 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
             return;
         }
         res.edges.push(Edge {
-            source: src_id.to_string(),
-            target: tgt_id.to_string(),
+            source: src_id.into(),
+            target: tgt_id.into(),
             relation: relation_of(relation),
             confidence: Confidence::EXTRACTED,
             source_file: rel_f,

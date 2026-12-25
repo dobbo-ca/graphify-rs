@@ -180,13 +180,13 @@ fn test_build_keeps_component_edges() {
 }
 
 fn labels_of(nodes: Vec<Node>) -> Vec<String> {
-    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.to_string()).collect();
     let g = build(Extraction {
         nodes,
         edges: vec![],
     });
     ids.iter()
-        .map(|i| g.node(i).unwrap().label.clone())
+        .map(|i| g.node(i).unwrap().label.to_string())
         .collect()
 }
 

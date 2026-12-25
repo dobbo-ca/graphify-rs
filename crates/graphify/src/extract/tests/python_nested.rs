@@ -27,7 +27,7 @@ fn py_edges(srcs: &[(&str, &str)], rels: &[Relation]) -> Vec<String> {
     let ext = resolve_py(srcs);
     let mut label: HashMap<String, String> = HashMap::new();
     for n in &ext.nodes {
-        label.insert(n.id.clone(), n.label.clone());
+        label.insert(n.id.to_string(), n.label.to_string());
     }
     // A label of two files shows with its file.
     let mut files: HashMap<&str, &str> = HashMap::new();
@@ -49,11 +49,11 @@ fn py_edges(srcs: &[(&str, &str)], rels: &[Relation]) -> Vec<String> {
     }
     for n in &ext.nodes {
         if dup.contains(n.label.as_str()) {
-            label.insert(n.id.clone(), format!("{}:{}", n.source_file, n.label));
+            label.insert(n.id.to_string(), format!("{}:{}", n.source_file, n.label));
         }
         // Two nodes of one label in a file show as their ids.
         if in_file[&(n.source_file.as_str(), n.label.as_str())] > 1 {
-            label.insert(n.id.clone(), n.id.clone());
+            label.insert(n.id.to_string(), n.id.to_string());
         }
     }
     let file_ids: Vec<(String, &str)> = srcs.iter().map(|(f, _)| (make_id(&[f]), *f)).collect();
@@ -63,11 +63,11 @@ fn py_edges(srcs: &[(&str, &str)], rels: &[Relation]) -> Vec<String> {
     let mut out = Vec::new();
     for e in &ext.edges {
         if rels.contains(&e.relation) {
-            let mut tgt = label.get(&e.target).cloned().unwrap_or_default();
+            let mut tgt = label.get(&*e.target).cloned().unwrap_or_default();
             if tgt.is_empty() {
-                tgt = e.target.clone();
+                tgt = e.target.to_string();
             }
-            let src = label.get(&e.source).cloned().unwrap_or_default();
+            let src = label.get(&*e.source).cloned().unwrap_or_default();
             out.push(format!("{src} -{}-> {tgt}", e.relation.as_str()));
         }
     }

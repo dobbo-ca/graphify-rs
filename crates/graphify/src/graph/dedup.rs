@@ -139,31 +139,31 @@ pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> (HashMap<Strin
         let mut merged = winner.clone();
         for n in group.iter().filter(|n| n.id != winner.id) {
             fill(&mut merged, n);
-            remap.insert(n.id.clone(), winner.id.clone());
+            remap.insert(n.id.to_string(), winner.id.to_string());
         }
-        enriched.insert(winner.id.clone(), merged);
+        enriched.insert(winner.id.to_string(), merged);
     }
     if remap.is_empty() {
         return (remap, exact);
     }
 
     for part in nodes {
-        part.retain(|n| !remap.contains_key(&n.id));
+        part.retain(|n| !remap.contains_key(n.id.as_str()));
         for n in part {
-            if let Some(m) = enriched.remove(&n.id) {
+            if let Some(m) = enriched.remove(n.id.as_str()) {
                 *n = m;
             }
         }
     }
     for part in parts {
         part.retain_mut(|e| {
-            let (s, t) = (remap.get(&e.source), remap.get(&e.target));
+            let (s, t) = (remap.get(e.source.as_str()), remap.get(e.target.as_str()));
             let was_loop = e.source == e.target;
             if let Some(s) = s {
-                e.source.clone_from(s);
+                e.source = s.into();
             }
             if let Some(t) = t {
-                e.target.clone_from(t);
+                e.target = t.into();
             }
             // Only the self-loops the merge made are dropped (#3809).
             was_loop || e.source != e.target

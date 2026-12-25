@@ -83,7 +83,7 @@ impl<'a> JsMods<'a> {
                 continue;
             }
             m.values
-                .extend(r.defs.iter().filter(|d| d.value).map(|d| d.id.clone()));
+                .extend(r.defs.iter().filter(|d| d.value).map(|d| d.id.to_string()));
             if !r.default.is_empty() {
                 m.defaults.insert(r.file.clone(), r.default.clone());
             }
@@ -91,8 +91,8 @@ impl<'a> JsMods<'a> {
                 let members = r
                     .nodes
                     .iter()
-                    .filter(|n| r.default_members.contains(&n.id))
-                    .map(|n| (n.label.trim_end_matches("()").to_string(), n.id.clone()))
+                    .filter(|n| r.default_members.iter().any(|m| n.id == *m))
+                    .map(|n| (n.label.trim_end_matches("()").to_string(), n.id.to_string()))
                     .collect();
                 m.default_objs.insert(r.file.clone(), members);
             }
@@ -301,8 +301,8 @@ impl<'a> JsMods<'a> {
             }
             self.each(r, true, &mut |im, _, id, file| {
                 let mut e = Edge {
-                    source: im.file_id.clone(),
-                    target: id.to_string(),
+                    source: (&im.file_id).into(),
+                    target: id.into(),
                     relation: Relation::IMPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: of(&im.file),
@@ -310,7 +310,7 @@ impl<'a> JsMods<'a> {
                     ..Edge::default()
                 };
                 if im.export && id.is_empty() {
-                    e.target = make_id(&[file]);
+                    e.target = make_id(&[file]).into();
                     e.relation = Relation::RE_EXPORTS;
                 } else if im.export {
                     e.relation = Relation::RE_EXPORTS;
@@ -328,8 +328,8 @@ impl<'a> JsMods<'a> {
                         continue;
                     }
                     out.push(Edge {
-                        source: im.file_id.clone(),
-                        target,
+                        source: (&im.file_id).into(),
+                        target: target.into(),
                         relation: Relation::IMPORTS,
                         confidence: Confidence::EXTRACTED,
                         source_file: of(&im.file),
@@ -340,8 +340,8 @@ impl<'a> JsMods<'a> {
             }
             for im in self.exp.get(&r.file).map_or(&[][..], Vec::as_slice) {
                 out.push(Edge {
-                    source: im.file_id.clone(),
-                    target: make_id(&[&self.target(im).unwrap_or_default().0]),
+                    source: (&im.file_id).into(),
+                    target: make_id(&[&self.target(im).unwrap_or_default().0]).into(),
                     relation: Relation::RE_EXPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: of(&im.file),
@@ -467,14 +467,14 @@ impl<'a> JsMods<'a> {
         let id = if !ids.is_empty() {
             ids[0].clone()
         } else {
-            let mut id = bound.get(&t.name).cloned().unwrap_or_default();
+            let mut id = bound.get(t.name.as_str()).cloned().unwrap_or_default();
             if id.is_empty()
                 && let Some(n) = r
                     .nodes
                     .iter()
                     .find(|n| n.label == t.name && n.id != t.from_id)
             {
-                id = n.id.clone();
+                id = n.id.to_string();
             }
             id
         };

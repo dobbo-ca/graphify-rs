@@ -130,8 +130,8 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, past_err: bool, sr
         let owner = if past_err { "" } else { name };
         b.add_node(&mid, &format!("{owner}.{mname}()"), line(m));
         b.res.edges.push(Edge {
-            source: type_id.clone(),
-            target: mid.clone(),
+            source: (&type_id).into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -140,9 +140,9 @@ fn zig_type(b: &mut Builder, name: &str, container: Node<'_>, past_err: bool, sr
         });
         // Register under the bare method name so `x.method()` call sites resolve.
         b.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: b.file.clone(),
+            id: (&mid).into(),
+            name: mname.into(),
+            file: (&b.file).into(),
             ..Def::default()
         });
         zig_calls(b, m.child_by_field_name("body"), &mid, src);

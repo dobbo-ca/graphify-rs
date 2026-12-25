@@ -19,7 +19,7 @@ fn members(src: &str) -> Vec<(String, String)> {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let mut out: Vec<(String, String)> = r
         .edges

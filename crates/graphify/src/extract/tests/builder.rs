@@ -26,13 +26,13 @@ fn member_id_sees_references_that_come_between_calls() {
     let id = |name: &str| make_id(&["a.go", name]);
     assert_eq!(b.member_id(id("T"), "field"), Some(id("T")));
     let mut t = crate::extract::TypeRef {
-        name: "T".to_string(),
-        file: "a.go".to_string(),
+        name: "T".into(),
+        file: "a.go".into(),
         ..Default::default()
     };
     b.res.type_refs.push(t.clone());
-    t.name = "U".to_string();
-    t.qual = "pkg".to_string();
+    t.name = "U".into();
+    t.qual = "pkg".into();
     b.res.type_refs.push(t);
     assert_eq!(b.member_id(id("T"), "field"), Some(id("T_field")));
     assert_eq!(b.member_id(id("U"), "field"), Some(id("U")));

@@ -34,7 +34,7 @@ fn resolve_src(srcs: &[(&str, &str)]) -> (Nodes, Edges) {
     let mut nodes = Nodes::new(); // source file, label
     let mut at: BTreeMap<&str, (String, String)> = BTreeMap::new();
     for n in &ext.nodes {
-        let k = (n.source_file.clone(), n.label.clone());
+        let k = (n.source_file.to_string(), n.label.to_string());
         nodes.insert(k.clone());
         at.insert(n.id.as_str(), k);
     }
@@ -548,7 +548,7 @@ function A_B_u() {}
     crate::extract::kinds::register_kinds();
     let mut got: BTreeMap<String, usize> = BTreeMap::new();
     for n in &file_from_bytes("m.ts", src.as_bytes()).nodes {
-        *got.entry(n.label.clone()).or_insert(0) += 1;
+        *got.entry(n.label.to_string()).or_insert(0) += 1;
     }
     for (l, c) in [
         ("create()", 1),

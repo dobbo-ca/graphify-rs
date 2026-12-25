@@ -94,8 +94,9 @@ impl Run {
             .iter()
             .flat_map(|r| &r.defs)
             .find(|d| d.file == file && d.name == name)
-            .map(|d| d.id.clone())
+            .map(|d| d.id)
             .unwrap_or_else(|| panic!("no definition {name} in {file}"))
+            .to_string()
     }
 
     /// The targets of the `references` edges from `src`.
@@ -104,7 +105,7 @@ impl Run {
             .edges
             .iter()
             .filter(|e| e.relation == Relation::REFERENCES && e.source == src)
-            .map(|e| e.target.clone())
+            .map(|e| e.target.to_string())
             .collect()
     }
 }

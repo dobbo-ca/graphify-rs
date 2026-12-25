@@ -18,15 +18,15 @@ fn build(n: usize, pairs: &[[usize; 2]]) -> Graph {
     let mut g = Graph::new();
     for i in 0..n {
         g.add_node(Node {
-            id: format!("n{i:03}"),
+            id: format!("n{i:03}").into(),
             ..Node::default()
         });
     }
     let ids = g.node_ids().to_vec();
     for p in pairs {
         g.add_edge(Edge {
-            source: ids[p[0]].clone(),
-            target: ids[p[1]].clone(),
+            source: ids[p[0]].clone().into(),
+            target: ids[p[1]].clone().into(),
             relation: Relation::CALLS,
             ..Edge::default()
         });

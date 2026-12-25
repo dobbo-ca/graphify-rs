@@ -38,11 +38,11 @@ pub(super) fn has_edge(res: &Result, want: &Edge) -> bool {
 /// A crate node as `IntrospectCargo` writes one.
 pub(super) fn crate_node(id: &str, label: &str, source_file: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        file_type: "code".to_string(),
-        source_file: source_file.to_string(),
-        source_location: "L1".to_string(),
+        id: id.into(),
+        label: label.into(),
+        file_type: "code".into(),
+        source_file: source_file.into(),
+        source_location: "L1".into(),
         ..Node::default()
     }
 }
@@ -50,8 +50,8 @@ pub(super) fn crate_node(id: &str, label: &str, source_file: &str) -> Node {
 /// A `crate_depends_on` edge as `IntrospectCargo` writes one.
 pub(super) fn crate_edge(source: &str, target: &str, manifest: &str) -> Edge {
     Edge {
-        source: source.to_string(),
-        target: target.to_string(),
+        source: source.into(),
+        target: target.into(),
         relation: Relation::CRATE_DEPENDS_ON,
         confidence: Confidence::EXTRACTED,
         weight: 1.0,

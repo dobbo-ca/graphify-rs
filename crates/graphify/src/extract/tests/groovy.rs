@@ -19,7 +19,7 @@ fn run(files: &[(&str, &str)]) -> (BTreeSet<String>, BTreeSet<String>) {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let nodes = ext
         .nodes

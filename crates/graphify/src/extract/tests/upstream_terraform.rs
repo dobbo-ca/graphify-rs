@@ -183,7 +183,7 @@ fn test_cross_file_references_resolve_after_merge() {
     let r_user = extract("nic.tf", user);
 
     // The cross-file edge target id equals the definition's node id.
-    let rg_id = node(&r_defn, "azurerm_resource_group.main").id.clone();
+    let rg_id = node(&r_defn, "azurerm_resource_group.main").id;
     let nic_ref_targets: BTreeSet<&str> = r_user
         .edges
         .iter()
@@ -193,7 +193,7 @@ fn test_cross_file_references_resolve_after_merge() {
     assert!(nic_ref_targets.contains(rg_id.as_str()));
 
     // And it survives the merge: the edge is present.
-    let nic_id = node(&r_user, "azurerm_network_interface.nic").id.clone();
+    let nic_id = node(&r_user, "azurerm_network_interface.nic").id;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let ext = resolve(
         &[r_defn, r_user],

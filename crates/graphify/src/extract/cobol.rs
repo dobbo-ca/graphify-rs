@@ -315,9 +315,9 @@ impl Cob {
         self.b.add_node(id, label, line(ln as i64));
         if callable {
             self.b.res.defs.push(Def {
-                id: id.to_string(),
-                name: label.to_string(),
-                file: self.b.file.clone(),
+                id: id.into(),
+                name: label.into(),
+                file: (&self.b.file).into(),
                 ..Def::default()
             });
         }
@@ -335,8 +335,8 @@ impl Cob {
             return;
         }
         self.b.res.edges.push(Edge {
-            source: from.to_string(),
-            target: to.to_string(),
+            source: from.into(),
+            target: to.into(),
             relation: rel,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -631,7 +631,7 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         .iter()
         .flatten()
         .filter(|e| e.relation == Relation::CALLS)
-        .map(|e| (e.source.clone(), e.target.clone()))
+        .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
     let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::new();
     for (&p, &scope) in &owner {
@@ -689,8 +689,8 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
                 }
                 let n: i64 = loc.parse().unwrap_or(0);
                 made.push(Edge {
-                    source: caller.to_string(),
-                    target: cand[0].to_string(),
+                    source: caller.into(),
+                    target: cand[0].into(),
                     relation: Relation::CALLS,
                     confidence: Confidence::EXTRACTED,
                     confidence_score: 1.0,

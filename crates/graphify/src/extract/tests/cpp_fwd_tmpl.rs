@@ -20,12 +20,12 @@ fn run(files: &[(&str, &str)]) -> Raw {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     (
         ext.nodes
             .iter()
-            .map(|n| (n.id.clone(), n.label.clone()))
+            .map(|n| (n.id.to_string(), n.label.to_string()))
             .collect(),
         ext.edges
             .iter()

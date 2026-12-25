@@ -647,9 +647,9 @@ impl Ex<'_> {
             }
             // Register under the bare method name so `x.Method()` call sites resolve.
             self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name: mname,
-                file: self.b.file.clone(),
+                id: (&mid).into(),
+                name: mname.into(),
+                file: (&self.b.file).into(),
                 ..Def::default()
             });
             cs_signature(&mut self.b, &mid, m, &skip, src);
@@ -969,8 +969,8 @@ impl Ex<'_> {
     /// A `contains` (a type), `defines` (a property) or `method` (D-167: a member) edge from `from` to `to`, declared at `at`.
     fn cs_contains(&mut self, from: &str, to: &str, at: Node<'_>, relation: Relation) {
         self.b.res.edges.push(Edge {
-            source: from.to_string(),
-            target: to.to_string(),
+            source: from.into(),
+            target: to.into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -1011,8 +1011,8 @@ impl Ex<'_> {
         };
         self.b.add_node(&mid, &full, line(m));
         self.b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: mid.clone(),
+            source: type_id.into(),
+            target: (&mid).into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,

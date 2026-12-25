@@ -920,7 +920,7 @@ fn kotlin_bare_builtin_call_binds_nothing() {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let calls: Vec<_> = ext
         .edges

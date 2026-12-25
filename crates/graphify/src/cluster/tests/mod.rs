@@ -17,8 +17,8 @@ fn strs(v: &[&str]) -> Vec<String> {
 /// Go `model.Edge{Source: s, Target: t, Relation: model.RelCalls}`.
 fn calls(s: &str, t: &str) -> Edge {
     Edge {
-        source: s.to_string(),
-        target: t.to_string(),
+        source: s.into(),
+        target: t.into(),
         relation: Relation::CALLS,
         ..Edge::default()
     }
@@ -43,9 +43,9 @@ fn two_triangles() -> Graph {
     let mut g = Graph::new();
     for id in ["a1", "a2", "a3", "b1", "b2", "b3"] {
         g.add_node(Node {
-            id: id.to_string(),
-            label: id.to_string(),
-            source_file: format!("pkg/{id}.go"),
+            id: id.into(),
+            label: id.into(),
+            source_file: format!("pkg/{id}.go").into(),
             ..Node::default()
         });
     }

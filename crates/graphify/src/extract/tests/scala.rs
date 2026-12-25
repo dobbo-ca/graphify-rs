@@ -323,16 +323,16 @@ fn test_extension_is_deterministic() {
     // Go reads no `extension_definition`, so the extension methods are no nodes.
     type Key = (Vec<String>, Vec<(String, String, String)>);
     let key = |ext: &Extraction| -> Key {
-        let mut nodes: Vec<String> = ext.nodes.iter().map(|n| n.id.clone()).collect();
+        let mut nodes: Vec<String> = ext.nodes.iter().map(|n| n.id.to_string()).collect();
         nodes.sort();
         let mut edges: Vec<(String, String, String)> = ext
             .edges
             .iter()
             .map(|e| {
                 (
-                    e.source.clone(),
+                    e.source.to_string(),
                     e.relation.as_str().to_string(),
-                    e.target.clone(),
+                    e.target.to_string(),
                 )
             })
             .collect();

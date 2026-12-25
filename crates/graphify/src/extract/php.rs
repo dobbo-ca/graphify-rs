@@ -128,8 +128,8 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         let mid = b.id(&[&name, &mname]);
         b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         b.res.edges.push(Edge {
-            source: type_id.clone(),
-            target: mid.clone(),
+            source: (&type_id).into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
@@ -138,9 +138,9 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         });
         // Register under the bare method name so `$x->method()` call sites resolve.
         b.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: b.file.clone(),
+            id: (&mid).into(),
+            name: mname.into(),
+            file: (&b.file).into(),
             ..Def::default()
         });
         php_signature(b, cx, &mid, &type_id, m, src);
@@ -359,7 +359,7 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
     for n in &b.res.nodes {
         by_label
             .entry(to_lower(&n.label))
-            .or_insert_with(|| n.id.clone());
+            .or_insert_with(|| n.id.to_string());
     }
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for (from, name, loc) in cx.consts {
@@ -370,8 +370,8 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
             continue;
         }
         b.res.edges.push(Edge {
-            source: from,
-            target: to.clone(),
+            source: from.into(),
+            target: to.into(),
             relation: rel("references_constant"),
             confidence: Confidence::EXTRACTED,
             source_file: b.src,
