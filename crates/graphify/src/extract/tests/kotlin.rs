@@ -638,6 +638,17 @@ fn test_kotlin_init_block_in_top_level_class() {
     assert!(has_edge(&ext, "Nested.m()", "calls", "helper()"));
 }
 
+// #315 (D-395): a member followed on its line by `}` or a declaration is one.
+#[test]
+fn test_kotlin_one_line_members() {
+    let ext = run(&[(
+        "A.kt",
+        "fun f() {}\nclass A { companion object { init { f() } } fun g() {} }\n",
+    )]);
+    assert!(has_edge(&ext, "A", "method", "A.g()"), "{:?}", ext.nodes);
+    assert!(has_edge(&ext, "A", "calls", "f()"), "{:?}", ext.edges);
+}
+
 // ---- test_kotlin_generic_type_params.py ----
 
 #[test]
