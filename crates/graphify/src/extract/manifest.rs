@@ -48,6 +48,19 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     let mut files = files.to_vec();
     files.sort();
 
+    let cargo: BTreeMap<&String, Table> = files
+        .iter()
+        .filter(|f| gostd::filepath::base(f) == "Cargo.toml")
+        .filter_map(|f| {
+            let src = std::fs::read(root.join(f)).ok()?;
+            Some((f, toml::decode(&src).ok()?))
+        })
+        .collect();
+    let workspaces: Workspaces = cargo
+        .iter()
+        .filter_map(|(f, data)| Some((gostd::filepath::dir(f), as_table(data.get("workspace"))?)))
+        .collect();
+
     // Pass 1: parse each manifest, grouped by canonical package id.
     let mut modules: BTreeMap<String, Vec<ManifestInfo>> = BTreeMap::new();
     let mut go_mods: BTreeMap<String, String> = BTreeMap::new();
@@ -62,10 +75,9 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         }
         let id = make_id(&["pkg", &name]);
         if eco == "cargo"
-            && let Ok(src) = std::fs::read(root.join(rel))
-            && let Ok(data) = toml::decode(&src)
+            && let Some(data) = cargo.get(rel)
         {
-            libs.extend(cargo_layout(&data, rel));
+            libs.extend(cargo_layout(data, rel, &workspaces));
         }
         if eco == "go" {
             go_mods.insert(gostd::filepath::dir(rel), name.clone());
@@ -311,12 +323,36 @@ fn parse_cargo(data: &Table) -> Parsed {
     (name.to_string(), deps, version.to_string())
 }
 
+/// The directory of each Cargo workspace root to its `[workspace]`.
+type Workspaces<'a> = BTreeMap<String, &'a Table>;
+
+/// The `[workspace.dependencies]` entry `name` of the workspace that the manifest in `dir`
+/// belongs to, the nearest at or above it, and the directory of that workspace.
+fn workspace_dep<'a>(
+    dir: &str,
+    name: &str,
+    workspaces: &Workspaces<'a>,
+) -> Option<(String, &'a Value)> {
+    let mut at = dir.to_string();
+    loop {
+        if let Some(ws) = workspaces.get(&at) {
+            return Some((at, as_table(ws.get("dependencies"))?.get(name)?));
+        }
+        let up = gostd::filepath::dir(&at);
+        if up == at {
+            return None;
+        }
+        at = up;
+    }
+}
+
 /// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
 /// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
 /// under another name than its package (`kernel = { package = "my-core" }`), with no package when
 /// its tables give the name two of them (`[target.*]`); `.Q` (D-522), the directory of each
-/// dependency with a `path`, with none when two of its tables give different ones.
-fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
+/// dependency with a `path`, with none when two of its tables give different ones. A dependency
+/// with `workspace = true` is the one of its `[workspace.dependencies]` (#904).
+fn cargo_layout(data: &Table, rel: &str, workspaces: &Workspaces) -> Vec<String> {
     let mut out = Vec::new();
     let lib = as_table(data.get("lib"));
     for (tag, key) in [(".L", "name"), (".B", "path")] {
@@ -334,11 +370,18 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     for table in std::iter::once(data).chain(targets) {
         for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
             for (name, dep) in as_table(table.get(kind)).into_iter().flatten() {
+                let mut dep = as_table(Some(dep));
+                let mut base = gostd::filepath::dir(rel);
+                if dep.is_some_and(|d| d.get("workspace") == Some(&Value::Bool(true))) {
+                    match workspace_dep(&base, name, workspaces) {
+                        Some((dir, of)) => (base, dep) = (dir, as_table(Some(of))),
+                        None => dep = None,
+                    }
+                }
                 let name = name.replace('-', "_");
-                let dep = as_table(Some(dep));
                 let dir = match as_str(dep.and_then(|d| d.get("path"))) {
                     "" => String::new(),
-                    p => gostd::filepath::join(&[&gostd::filepath::dir(rel), p]),
+                    p => gostd::filepath::join(&[&base, p]),
                 };
                 if !dir.is_empty() {
                     let at = paths.entry(name.clone()).or_insert_with(|| dir.clone());

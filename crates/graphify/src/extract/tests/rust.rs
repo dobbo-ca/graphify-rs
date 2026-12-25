@@ -6726,12 +6726,24 @@ fn test_rust_use_path_past_the_cap_keeps_its_meaning() {
 // when it was the only node; `depends_on` takes the one at the dependency's `path`, else the
 // last one.
 #[test]
-fn test_rust_shared_package_name_keeps_the_last_holder() {
+fn test_rust_shared_package_name_binds_the_crate_of_the_dependency() {
     kinds::register_kinds();
     let root = crate::testutil::TempDir::new();
     let manifests = [
+        (
+            "Cargo.toml",
+            "[workspace.dependencies]\nmylib = { path = \"mylib\" }\n\
+             kern = { package = \"mylib\", path = \"zzz\" }\n",
+        ),
         ("mylib/Cargo.toml", "[package]\nname = \"mylib\"\n"),
-        ("zzz/Cargo.toml", "[package]\nname = \"mylib\"\n"),
+        (
+            "zzz/Cargo.toml",
+            "[package]\nname = \"mylib\"\n[lib]\nname = \"zlib\"\n",
+        ),
+        (
+            "yyy/Cargo.toml",
+            "[package]\nname = \"y\"\n[lib]\nname = \"zlib\"\n",
+        ),
         ("mat/Cargo.toml", "[package]\nname = \"mat\"\n"),
         ("mat/pyproject.toml", "[project]\nname = \"mat\"\n"),
         (
@@ -6744,7 +6756,16 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
         ),
         (
             "ws/Cargo.toml",
-            "[package]\nname = \"ws\"\n[dependencies]\nmylib = { workspace = true }\n",
+            "[package]\nname = \"ws\"\n[dependencies]\nmylib = { workspace = true }\n\
+             kern.workspace = true\n",
+        ),
+        (
+            "lib/Cargo.toml",
+            "[package]\nname = \"lib\"\n[dependencies]\nmylib = { path = \"../zzz\" }\n",
+        ),
+        (
+            "reg/Cargo.toml",
+            "[package]\nname = \"reg\"\n[dependencies]\nmylib = \"1\"\n",
         ),
     ];
     for (rel, src) in manifests {
@@ -6761,6 +6782,28 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
         ("mat/src/lib.rs", "pub struct Conf;\n"),
         (
             "app/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "ws/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "ws/src/other.rs",
+            "use kern::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "lib/src/main.rs",
+            "use zlib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        // the crate of crates.io, not one of the two here
+        (
+            "reg/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        // the binary of a package names its library
+        (
+            "mylib/src/main.rs",
             "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
         ),
         ("app/src/conf.rs", "use mat::Conf;\nfn show(_c: &Conf) {}\n"),
@@ -6791,16 +6834,25 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
     };
     assert_eq!(
         targets("calls"),
-        BTreeSet::from([("app/src/main.rs", "zzz/src/db.rs")])
+        BTreeSet::from([
+            ("app/src/main.rs", "mylib/src/db.rs"),
+            ("ws/src/main.rs", "mylib/src/db.rs"),
+            ("ws/src/other.rs", "zzz/src/db.rs"),
+            ("lib/src/main.rs", "zzz/src/db.rs"),
+            ("mylib/src/main.rs", "mylib/src/db.rs"),
+        ])
     );
-    // `mat`'s last manifest is its `pyproject.toml`, so its crate is not found by name.
-    assert!(!targets("references").contains(&("app/src/conf.rs", "mat/src/lib.rs")));
+    // A `pyproject.toml` of the name does not hide the crate.
+    assert!(targets("references").contains(&("app/src/conf.rs", "mat/src/lib.rs")));
     assert_eq!(
         targets("depends_on"),
         BTreeSet::from([
             ("app/Cargo.toml", "mylib/Cargo.toml"),
             ("ren/Cargo.toml", "mat/pyproject.toml"),
-            ("ws/Cargo.toml", "zzz/Cargo.toml"),
+            ("ws/Cargo.toml", "mylib/Cargo.toml"),
+            ("ws/Cargo.toml", "ws/Cargo.toml"),
+            ("lib/Cargo.toml", "zzz/Cargo.toml"),
+            ("reg/Cargo.toml", "zzz/Cargo.toml"),
         ])
     );
 }
