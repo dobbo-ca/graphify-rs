@@ -1146,6 +1146,7 @@ fn resolve_all(
         // What the imports of this file bind each alias name to, by (name, reference, decorator):
         // the answer and whether it is all there is.
         let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
+        let cs_scopes: OnceCell<CsScopes> = OnceCell::new();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::new();
@@ -1568,7 +1569,8 @@ fn resolve_all(
                 // D-393: several declarations of one C# type.
                 if tgt.is_empty() && all.len() > 1 && t.file.ends_with(".cs") {
                     let decls = cs_decls.get_or_init(|| cs_decls_of(results));
-                    tgt = cs_first_decl(&all, t, r, decls, &id_file);
+                    let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
+                    tgt = cs_first_decl(&all, t, scopes, decls, &id_file);
                 }
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
@@ -7859,7 +7861,7 @@ fn nearby(
     unique(ids, |id| path::dir(text(id_file, id)) == dir)
 }
 
-/// A C# type's namespace and arity field ("" when not generic).
+/// A C# type's namespace and arity ("" when not generic).
 type CsKind<'a> = (&'a str, &'a str);
 
 /// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ; and the
@@ -7873,7 +7875,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
         let (Some(id), Some(ns)) = (f.next(), f.next()) else {
             continue;
         };
-        let kind = (ns, f.find(|f| f.starts_with('`')).unwrap_or(""));
+        let kind = (ns, f.find_map(|f| f.strip_prefix(['`', '<'])).unwrap_or(""));
         let at = kinds.entry(id).or_insert(Some(kind));
         if *at != Some(kind) {
             *at = None;
@@ -7885,18 +7887,76 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     (kinds, nested)
 }
 
-/// D-393: the declaration the reference `t` of the file `r` names, when the candidates are all of
-/// one namespace, which it sees or writes, and of its arity: the one with the most directories in
-/// common with `t`, then the first by file, as upstream `_build_csharp_type_def_index`. Else "".
+/// What the types of one C# file see (D-393), read from its result once.
+struct CsScopes<'a> {
+    /// type id -> the scope of each of its declarations
+    types: HashMap<&'a str, Vec<CsScope<'a>>>,
+    /// member or nested type id -> the type that holds it
+    up: HashMap<&'a str, &'a str>,
+}
+
+/// The namespace of a C# type declaration, its `using`s and the names of its aliases.
+#[derive(Default, PartialEq)]
+struct CsScope<'a> {
+    ns: &'a str,
+    usings: HashSet<&'a str>,
+    aliases: HashSet<&'a str>,
+}
+
+impl<'a> CsScopes<'a> {
+    fn new(r: &'a Result) -> Self {
+        let mut types: HashMap<&str, Vec<CsScope>> = HashMap::new();
+        for e in &r.cs_types {
+            let mut f = e.split(' ');
+            let id = f.next().unwrap_or("");
+            let mut s = CsScope {
+                ns: f.next().unwrap_or(""),
+                ..CsScope::default()
+            };
+            for c in f {
+                if let Some(u) = c.strip_prefix('+') {
+                    s.usings.insert(u);
+                } else if let Some((a, _)) = c.strip_prefix('&').and_then(|a| a.split_once('=')) {
+                    s.aliases.insert(a);
+                }
+            }
+            let at = types.entry(id).or_default();
+            if !at.contains(&s) {
+                at.push(s);
+            }
+        }
+        let mut up = HashMap::new();
+        for e in &r.edges {
+            if matches!(e.relation.as_str(), "method" | "defines" | "contains") {
+                up.entry(e.target.as_str()).or_insert(e.source.as_str());
+            }
+        }
+        CsScopes { types, up }
+    }
+
+    /// The scopes of the top-level type that is or holds `id`; empty for none. The climb stops
+    /// after 64 types.
+    fn of(&self, id: &str) -> &[CsScope<'a>] {
+        std::iter::successors(Some(id), |at| self.up.get(at).copied())
+            .take(64)
+            .find_map(|at| self.types.get(at))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// D-393: the declaration the reference `t` names, when the candidates are all of one namespace,
+/// which it sees or writes, and of its arity: the one with the most directories in common with
+/// `t`, then the first by file, as upstream `_build_csharp_type_def_index`. Else "", also when
+/// they lie in several directories and share none with `t`. `scopes` are those of its file.
 fn cs_first_decl(
     ids: &[String],
     t: &TypeRef,
-    r: &Result,
+    scopes: &CsScopes<'_>,
     (kinds, nested): &CsDecls<'_>,
     id_file: &HashMap<String, String>,
 ) -> String {
     let kind = |id: &String| kinds.get(id.as_str()).copied().flatten();
-    let (qual, args) = t.qual.split_at(t.qual.rfind('`').unwrap_or(t.qual.len()));
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
     let Some((ns, arity)) = kind(&ids[0]) else {
         return String::new();
     };
@@ -7908,51 +7968,38 @@ fn cs_first_decl(
     {
         return String::new();
     }
-    // The entries of the top-level type that is or holds the referrer.
-    let mut at = t.from_id.as_str();
-    let own = loop {
-        let own: Vec<&String> = (r.cs_types.iter())
-            .filter(|e| e.split(' ').next() == Some(at))
-            .collect();
-        if !own.is_empty() {
-            break own;
-        }
-        let up = r.edges.iter().find(|e| {
-            e.target == at && matches!(e.relation.as_str(), "method" | "defines" | "contains")
-        });
-        let Some(up) = up else {
-            return String::new();
-        };
-        at = &up.source;
-    };
+    let own = scopes.of(&t.from_id);
     let qual = qual.strip_prefix("global::").unwrap_or(qual);
     // A `using` alias of the first name written decides alone.
     let head = qual.split('.').next().filter(|h| !h.is_empty());
-    let alias = format!("&{}=", head.unwrap_or(&t.name));
-    let sees = |e: &&String| {
-        let mut f = e.split(' ').skip(1);
-        let inner = f.next().unwrap_or("").strip_prefix(ns);
-        let codes: Vec<&str> = f.collect();
+    let sees = |s: &CsScope| {
+        let inner = s.ns.strip_prefix(ns);
         let open = if qual.is_empty() {
             ns.is_empty()
                 || inner.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                || codes.iter().any(|c| c.strip_prefix('+') == Some(ns))
+                || s.usings.contains(ns)
         } else {
             qual == ns
         };
-        open && !codes.iter().any(|c| c.starts_with(&alias))
+        open && !s.aliases.contains(head.unwrap_or(&t.name))
     };
-    if !own.iter().all(sees) {
+    if own.is_empty() || !own.iter().all(sees) {
         return String::new();
     }
     let dir = path::dir(&t.file);
+    let dir_of = |id: &String| path::dir(text(id_file, id));
     let shared = |id: &String| {
-        let d = path::dir(text(id_file, id));
+        let d = dir_of(id);
         let same = dir.split('/').zip(d.split('/')).take_while(|(a, b)| a == b);
         same.count()
     };
-    (ids.iter())
-        .min_by_key(|id| (std::cmp::Reverse(shared(id)), text(id_file, id)))
+    let best = ids
+        .iter()
+        .min_by_key(|id| (std::cmp::Reverse(shared(id)), text(id_file, id)));
+    // Copies in several projects, none of them the referrer's: as likely a type of a package.
+    // ponytail: projects under one parent (`src/a`, `src/b`) share it, so the first by file wins
+    // there; read the `.csproj` files if those edges are wrong too often.
+    best.filter(|b| shared(b) > 0 || ids.iter().all(|id| dir_of(id) == dir_of(b)))
         .cloned()
         .unwrap_or_default()
 }

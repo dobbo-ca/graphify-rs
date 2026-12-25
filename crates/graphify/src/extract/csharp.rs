@@ -423,10 +423,11 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
         self.cs_delegate_ctor(&id, &name, n);
-        // D-393: `H` and `H<T>` are two types.
+        // D-393: `H` and `H<T>` are two types. Not the "`" of a class: the index counts those,
+        // and `new H(..)` binds the one node of both.
         let arity = match cs_type_params(n, &HashSet::new(), self.src).len() {
             0 => String::new(),
-            n => format!(" `{n}"),
+            n => format!(" <{n}"),
         };
         self.b.res.cs_types.push(format!("{id} {ns}{arity}"));
     }

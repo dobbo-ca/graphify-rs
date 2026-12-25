@@ -183,3 +183,53 @@ fn the_declaration_of_the_nearest_directory_wins() {
     // No nearest one: the first by file, as upstream.
     assert_eq!(of("samples/C/E.cs"), bound("samples/A"));
 }
+
+#[test]
+fn a_new_of_a_delegate_binds_beside_its_generic_twin() {
+    let two = "namespace N { public delegate void H(); public delegate void H<T>(T x); }\n";
+    let user = "namespace N { public class U { void Foo() {} public void M() { var h = new H(Foo); } } }\n";
+    assert_eq!(
+        binds(&[("A.cs", two), ("U.cs", user)]),
+        ["U.M() calls H[A.cs]"]
+    );
+}
+
+#[test]
+fn copies_of_two_projects_leave_a_third_its_stub() {
+    let copy = "namespace System { public struct HashCode { public void Add(int x) {} } }\n";
+    let key = "using System;\nnamespace App { public class Key { int Hash(HashCode h) { return 1; } } }\n";
+    let of = |a: &str, b: &str, k: &str| binds(&[(a, copy), (b, copy), (k, key)]);
+    let (a, b) = ("a/Compat/HashCode.cs", "b/Compat/HashCode.cs");
+    let stub = ["Key.Hash() references HashCode[]"];
+    assert_eq!(of(a, b, "c/Key.cs"), stub);
+    assert_eq!(of(a, b, "Key.cs"), stub);
+    assert_eq!(
+        of(a, b, "b/Key.cs"),
+        ["Key.Hash() references HashCode[b/Compat/HashCode.cs]"]
+    );
+    // The copies of one directory are one type.
+    assert_eq!(
+        of("lib/A.cs", "lib/B.cs", "c/Key.cs"),
+        ["Key.Hash() references HashCode[lib/A.cs]"]
+    );
+}
+
+/// The scopes of a file are read once, not once per reference (a debug build took 6.5 s for 8000
+/// types, and four times that for twice as many).
+#[test]
+fn many_references_of_one_file_stay_fast() {
+    kinds::register_kinds();
+    let types: String = (0..12_000)
+        .map(|i| format!("public class K{i} {{ void M(Box b) {{}} void O() {{}} }}\n"))
+        .collect();
+    let e = format!("namespace N {{\n{types}}}\n");
+    let rels = ["A.cs", "B.cs", "E.cs"].map(str::to_string);
+    let results: Vec<_> = (rels.iter().zip([BOX, BOX, &e]))
+        .map(|(rel, src)| crate::extract::file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let start = std::time::Instant::now();
+    let ext = resolve(&results, &rels, 1);
+    assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+    let bound = ext.edges.iter().filter(|e| e.target == "a_cs_box").count();
+    assert!(bound >= 12_000, "{bound} edges");
+}
