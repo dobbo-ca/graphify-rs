@@ -39,6 +39,9 @@ pub(crate) const RS_MACRO_RECV: &str = "\x00macro:";
 /// D-423: the prefix on the receiver of a call read from the tokens of a macro's arguments. The
 /// resolver strips it: the call is read as written, but it stays a guess.
 pub(crate) const RS_MACRO_ARG_RECV: &str = "\x00macro-arg:";
+/// D-412: the prefix on the receiver of a method call `x.m()`, not on `self.m()`. The resolver
+/// strips it: such a call keeps its edge into a trait's method of an outside type.
+pub(crate) const RS_DOT_RECV: &str = "\x00dot:";
 
 /// Prefix of a call receiver `self.field` whose declared type is known: `\0ty:` + the type name +
 /// `\0` + the receiver text. The resolver strips it and falls back to the text.
@@ -3521,6 +3524,7 @@ impl Ex<'_> {
                         "field_expression" => {
                             if let Some(fld) = f.child_by_field_name("field") {
                                 let mut recv = recv_text(Some(f), Some(fld), src);
+                                let dot = recv != "self";
                                 if !nested_impl(&ups, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
@@ -3543,6 +3547,9 @@ impl Ex<'_> {
                                         _ => rs_near_uses(&ups, src, &mut self.near_uses),
                                     };
                                     recv = format!("{RS_TYPED_RECV}{t}{near}\0{recv}");
+                                }
+                                if dot {
+                                    recv = format!("{RS_DOT_RECV}{recv}");
                                 }
                                 self.b
                                     .call_recv(caller_id, &node_text(fld, src), &recv, line(c));

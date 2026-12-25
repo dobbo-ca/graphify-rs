@@ -41,7 +41,7 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
+    RS_DEREF_TYPES, RS_DOT_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
     RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path,
     rs_unmark, rust_builtin,
 };
@@ -4350,8 +4350,9 @@ impl RsCrates {
     }
 
     /// The one method `name` of an `impl` of the type that the key `recv` names, when no file of
-    /// the corpus declares it and it is no `std` type or type of another crate: a macro declares
-    /// it. A trait's needs the trait in scope. Empty otherwise.
+    /// the corpus declares it and it is no `std` type: a macro declares it, or it is a type of
+    /// another crate that the corpus extends. A trait's needs the trait in scope, and the `impl`
+    /// must not take the type name from another crate than the receiver does. Empty otherwise.
     fn undeclared_method(
         &self,
         recv: &str,
@@ -4368,8 +4369,6 @@ impl RsCrates {
             || rust_builtin(ty)
             || matches!(head, "std" | "core" | "alloc")
             || self.type_files.contains_key(ty)
-            // Another crate's type (D-412).
-            || !matches!(head, "" | "crate" | "self" | "super") && !self.in_corpus(caller, head)
         {
             return String::new();
         }
@@ -4383,28 +4382,36 @@ impl RsCrates {
         let Some((file, _, impls)) = self.methods.get(id) else {
             return String::new();
         };
-        // A macro declares it, in the file of the `impl`: the receiver must be in that file, or
-        // name it by a path. A re-export or a glob can bring another type.
-        let same = !self.uses.contains_key(&(file.clone(), ty.to_string()))
-            && match from {
-                // Bare: no `use` of the caller's file, by name or an outside glob, can bring
-                // another type.
-                "" => {
-                    file == caller
-                        || !self
-                            .uses
-                            .contains_key(&(caller.to_string(), ty.to_string()))
-                            && !self
-                                .globs
-                                .get(caller)
-                                .into_iter()
-                                .flatten()
-                                .any(|g| g.path.is_empty() && !self.in_corpus(caller, &g.root))
-                }
-                p => p.trim_start_matches('*').split('|').any(|p| {
-                    self.module_of(caller, p, corpus)
-                        .is_some_and(|f| f.contains(file))
-                }),
+        let uses = self.uses.get(&(file.clone(), ty.to_string()));
+        let outside = !head.is_empty()
+            && !matches!(head, "crate" | "self" | "super")
+            && !self.in_corpus(caller, head);
+        let same =
+            if outside {
+                // An outside type: the `impl` file takes the name by the same path.
+                let from = from.trim_start_matches(':');
+                uses.is_some_and(|u| u.iter().all(|u| u.root.trim_start_matches(':') == from))
+            } else {
+                // A macro declares it, in the file of the `impl`: the receiver must be in that
+                // file, or name it by a path. A re-export or a glob can bring another type.
+                uses.is_none()
+                    && match from {
+                        // Bare: no `use` of the caller's file, by name or an outside glob, can
+                        // bring another type.
+                        "" => {
+                            file == caller
+                                || !self
+                                    .uses
+                                    .contains_key(&(caller.to_string(), ty.to_string()))
+                                    && !self.globs.get(caller).into_iter().flatten().any(|g| {
+                                        g.path.is_empty() && !self.in_corpus(caller, &g.root)
+                                    })
+                        }
+                        p => p.trim_start_matches('*').split('|').any(|p| {
+                            self.module_of(caller, p, corpus)
+                                .is_some_and(|f| f.contains(file))
+                        }),
+                    }
             };
         if !same
             || self.delegates.contains(id)
@@ -5702,6 +5709,11 @@ impl<'a> Binder<'a, '_> {
                 let macro_arg = c.recv.starts_with(RS_MACRO_ARG_RECV);
                 if macro_arg {
                     c.recv.drain(..RS_MACRO_ARG_RECV.len());
+                }
+                // D-412: `x.m()`, not `self.m()`.
+                let dot = c.recv.starts_with(RS_DOT_RECV);
+                if dot {
+                    c.recv.drain(..RS_DOT_RECV.len());
                 }
                 let ind = c.recv.starts_with(INDIRECT_RECV);
                 if ind {
@@ -7226,8 +7238,8 @@ impl<'a> Binder<'a, '_> {
                     continue;
                 }
                 // D-412: a trait's method of an outside type makes no edge: the type may have
-                // its own of that name.
-                if self.rs_crates.extensions.contains(&tgt) {
+                // its own of that name. `x.m()` keeps it.
+                if !dot && self.rs_crates.extensions.contains(&tgt) {
                     continue;
                 }
                 if rs_macro

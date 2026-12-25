@@ -5596,7 +5596,28 @@ fn test_rust_default_method_self_and_guard_bind() {
     }
 }
 
-// D-412: a trait's method of an outside type makes no edge: the type may have its own.
+// D-412: an `impl` for another crate's type binds only with its trait in scope, for that crate.
+#[test]
+fn test_rust_impl_for_an_outside_type_needs_its_trait_and_crate() {
+    let lib = ("src/lib.rs", "pub mod ext;\npub mod app;\n");
+    let ext = (
+        "src/ext.rs",
+        "use toml::Value;\npub trait Look { fn get(&self) {} fn at(&self); }\n\
+         impl Look for Value { fn at(&self) {} }\n",
+    );
+    let go = |app| call_files(&[lib, ext, ("src/app.rs", app)], "go()");
+    let app = "use toml::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n";
+    assert_eq!(go(app), ["src/ext.rs"]);
+    for app in [
+        "use toml::Value;\nfn go(v: &Value) { v.at(); }\n",
+        "use serde_json::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n",
+    ] {
+        assert!(go(app).is_empty(), "{app}");
+    }
+}
+
+// D-412: `T::m()`, `self.m()` and `m()` make no edge into a trait's method of an outside type: the
+// type may have its own. `x.m()` keeps its edge.
 #[test]
 fn test_rust_extension_of_an_outside_type_makes_no_edge() {
     let lib = ("src/lib.rs", "pub mod ext;\npub mod app;\n");
@@ -5614,7 +5635,6 @@ fn test_rust_extension_of_an_outside_type_makes_no_edge() {
          impl Own for Client { fn mine(&self) {} }\n",
     );
     for app in [
-        "use toml::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n",
         "use toml::Value;\nfn go() { Value::at(); }\n",
         "use std::time::SystemTime;\nfn go() { SystemTime::now(); }\n",
         "use std::fs::File;\nfn go(f: &File) { File::sync_all(f); }\n",
@@ -5626,6 +5646,19 @@ fn test_rust_extension_of_an_outside_type_makes_no_edge() {
     }
     let files = [lib, ext, ("src/app.rs", "")];
     assert!(call_files(&files, "Wrapping.both()").is_empty());
+    // `x.m()` keeps its edge: a parameter, an annotated `let` and a `self.field` receiver.
+    for (app, caller) in [
+        ("fn go(v: &Value) { v.at(); }", "go()"),
+        ("fn go() { let v: Value = make(); v.at(); }", "go()"),
+        (
+            "pub struct S { f: Value }\nimpl S { fn go(&self) { self.f.at(); } }",
+            "S.go()",
+        ),
+    ] {
+        let app = format!("use toml::Value;\nuse crate::ext::Look;\n{app}\n");
+        let files = [lib, ext, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, caller), ["src/ext.rs"], "{app}");
+    }
     // A type the corpus declares, and a blanket `impl`, keep their edges.
     for app in [
         "use crate::ext::{Client, Own};\nfn go(c: &Client) { c.mine(); }\n",
@@ -6067,25 +6100,25 @@ fn test_rust_trait_on_a_guard_comes_before_the_inner_method() {
     }
 }
 
-// D-412 (#751): a trait method that calls `self.m()` shows that the macro-declared type has its own
-// `m`.
+// D-412 (#751): a trait method that calls `self.m()` shows that the outside type has its own `m`.
 #[test]
-fn test_rust_delegating_impl_of_a_macro_declared_type_makes_no_edge() {
+fn test_rust_delegating_impl_of_an_outside_type_makes_no_edge() {
     let lib = ("src/lib.rs", "pub mod http;\npub mod app;\n");
     let app = (
         "src/app.rs",
-        "use crate::http::{Client, Http};\npub fn go(client: Client) { client.get(); }\n",
+        "use reqwest::Client;\nuse crate::http::Http;\npub fn go(client: Client) { client.get(); }\n",
     );
     for (body, want) in [
         ("self.get();", vec![]),
         ("Client::get(self);", vec![]),
+        ("reqwest::Client::get(&self);", vec![]),
         ("Self::get(self);", vec![]),
         ("Http::get(self);", vec!["src/http.rs"]),
         ("self.inner.get();", vec!["src/http.rs"]),
         ("self.send();", vec!["src/http.rs"]),
     ] {
         let http = format!(
-            "def! {{ pub struct Client; }}\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
+            "use reqwest::Client;\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
         );
         let files = [lib, ("src/http.rs", http.as_str()), app];
         assert_eq!(call_files(&files, "go()"), want, "{body}");
