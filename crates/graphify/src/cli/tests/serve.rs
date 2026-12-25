@@ -112,6 +112,19 @@ fn test_tool_query_graph_dfs_and_depth_cap() {
 }
 
 #[test]
+fn test_tool_query_graph_seeds() {
+    let srv = new_server();
+    let q = |seeds: Value| {
+        srv.tool_query_graph(&args(&[("question", s("authValidate")), ("seeds", seeds)]))
+    };
+    let out = q(Value::Array(vec![s("log()")]));
+    assert!(out.contains("Start: ['log()']"), "{out}");
+    assert_eq!(q(s("log()")), out);
+    assert!(q(s("nothing")).starts_with("No unique node match for seeds: nothing"));
+    assert!(q(n(1.0)).starts_with("error: seeds must be"));
+}
+
+#[test]
 fn test_tool_query_graph_missing_question() {
     let out = new_server().tool_query_graph(&args(&[]));
     assert!(
@@ -841,6 +854,7 @@ fn test_explain_error_keeps_all_candidates() {
             })
             .collect(),
         more: 7,
+        shared_file: false,
     };
     let got = explain_error("Handler", &query::Error::Ambiguous(amb.clone()));
     for c in &amb.candidates {

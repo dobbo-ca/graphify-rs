@@ -979,7 +979,7 @@ fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
 
 /// Go `normLabel` (`export.go:441`): NFKD (x/text, Unicode 15), drop `unicode.Mn` (Unicode 17),
 /// `strings.ToLower` (Unicode 17).
-pub(super) fn norm_label(label: &str) -> String {
+pub(crate) fn norm_label(label: &str) -> String {
     let b: String = nfkd(label)
         .chars()
         .filter(|&r| !unicode::is(&MN, r))

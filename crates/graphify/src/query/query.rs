@@ -14,6 +14,7 @@ use gostd::strconv::quote;
 use gostd::strings::{equal_fold, to_lower};
 
 use super::affected::normalize_seed;
+use super::ask::{fold, search_tokens};
 use crate::security::{check_graph_file_size, sanitize_label};
 
 /// Go `ErrNoDirectedPath`: a directed search found no route ([`Error::NoDirectedPath`] starts
@@ -405,9 +406,16 @@ impl Graph {
         if let Some(i) = s.rfind("::")
             && i > 0
             && i + 2 < s.len()
-            && let Some(r) = one_of(s, in_file(nodes(), &s[..i], &s[i + 2..]))?
         {
-            return Ok(Some(r));
+            let (path, sym) = (&s[..i], &s[i + 2..]);
+            let mut hits = in_file(nodes(), path, sym, false);
+            if hits.is_empty() {
+                // a bare method name, `a.py::run` of `A.run()`; only here (D-380)
+                hits = in_file(nodes().filter(|n| !is_file_label(n)), path, sym, true);
+            }
+            if let Some(r) = one_of(s, hits)? {
+                return Ok(Some(r));
+            }
         }
         let low = to_lower(s);
         if low.is_empty() {
@@ -507,6 +515,28 @@ impl Graph {
         if let (Some(n), None) = (exact.next(), exact.next()) {
             return Ok(Some(n));
         }
+        // Then the label's words, folded as `norm_label` is: `write out` is `write_out()`,
+        // `cafe setup` is `Café Setup`, and a file also answers without its extension. A dotted
+        // or `::` query names only a file this way: `App.start` is no `app_start()`.
+        let want = search_tokens(&fold(s));
+        let file_only = s.contains('.') || s.contains("::");
+        for stem in [false, true] {
+            if want.is_empty() || (stem && (file_only || want.len() < 2)) {
+                break;
+            }
+            let hits = named.iter().copied().filter(|n| {
+                let file = is_file_label(n);
+                let label = match n.label.rsplit_once('.') {
+                    _ if !stem => n.label.as_str(),
+                    Some((head, _)) if file => head,
+                    _ => return false,
+                };
+                (file || !file_only) && search_tokens(&fold(label)) == want
+            });
+            if let Some(r) = one_of(s, hits.collect())? {
+                return Ok(Some(r));
+            }
+        }
         // Tier 2: a case-insensitive prefix of the label or its tail. A `Type.Member` query that
         // missed fails closed.
         let prefix = |pool: &[&'a Node]| {
@@ -542,7 +572,7 @@ impl Graph {
                 for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
                     // a method (`.run()`) is no name of its module
                     let top = nodes().filter(|n| !n.label.starts_with('.'));
-                    if let Some(r) = one_of(s, in_file(top, &file, sym))? {
+                    if let Some(r) = one_of(s, in_file(top, &file, sym, false))? {
                         return Ok(Some(r));
                     }
                 }
@@ -613,9 +643,8 @@ impl Graph {
                 if !undirected && self.edge_of(cur, nb).is_none() {
                     // contains is walkable upward so symbols reach their file (D-167: not method,
                     // as upstream)
-                    match self.edge_of(nb, cur) {
-                        Some(l) if l.relation == "contains" => {}
-                        _ => continue,
+                    if !self.edges_of(nb, cur).any(|l| l.relation == "contains") {
+                        continue;
                     }
                 }
                 match dist.get(nb.as_str()) {
@@ -891,8 +920,18 @@ fn member_tail(s: &str) -> &str {
 }
 
 /// The nodes named `sym`, with or without `()` or a leading `.`, in the source file `path` or
-/// a file whose path ends in it. A label spelled as `sym` goes first.
-fn in_file<'a>(nodes: impl Iterator<Item = &'a Node>, path: &str, sym: &str) -> Vec<&'a Node> {
+/// a file whose path ends in it. A label spelled as `sym` goes first. With `tail`, `sym` names
+/// the member tail: `run` is `A.run()`.
+fn in_file<'a>(
+    nodes: impl Iterator<Item = &'a Node>,
+    path: &str,
+    sym: &str,
+    tail: bool,
+) -> Vec<&'a Node> {
+    fn name(label: &str, tail: bool) -> &str {
+        let m = member_name(label);
+        if tail { member_tail(m) } else { m }
+    }
     let (path, whole) = (to_lower(path), to_lower(sym));
     let (suffix, low) = (format!("/{path}"), member_name(&whole));
     let at = |f: &str| {
@@ -901,12 +940,12 @@ fn in_file<'a>(nodes: impl Iterator<Item = &'a Node>, path: &str, sym: &str) -> 
     };
     let hits: Vec<&Node> = nodes
         .filter(|n| {
-            to_lower(member_name(&n.label)) == low
+            to_lower(name(&n.label, tail)) == low
                 && (at(&n.source_file) || n.definition().is_some_and(|d| at(d.0)))
         })
         .collect();
     let bare = member_name(sym);
-    prefer_named(prefer_case(hits, |n| member_name(&n.label) == bare))
+    prefer_named(prefer_case(hits, |n| name(&n.label, tail) == bare))
 }
 
 /// The module and symbol of a dotted Python name: `a.b.sym` or `a.b:sym`, `()` optional.
@@ -1137,13 +1176,15 @@ impl fmt::Display for MaxHopsError {
     }
 }
 
-/// Go `AmbiguousError`: `candidates` is `"label (file:line)"` per match, capped at 10, `more`
-/// the matches left out. Query and candidates are already sanitized.
+/// Go `AmbiguousError`: `candidates` is `"label (file:line, id x)"` per match, capped at 10,
+/// `more` the matches left out, `shared_file` whether two matches are in one source file, so a
+/// path cannot tell them apart. Query and candidates are already sanitized.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AmbiguousError {
     pub query: String,
     pub candidates: Vec<String>,
     pub more: i64,
+    pub shared_file: bool,
 }
 
 impl fmt::Display for AmbiguousError {
@@ -1157,7 +1198,11 @@ impl fmt::Display for AmbiguousError {
         if self.more > 0 {
             write!(f, " (and {} more)", self.more)?;
         }
-        f.write_str("; disambiguate with path/to/file::Symbol or the exact node ID")
+        f.write_str(if self.shared_file {
+            "; disambiguate with the exact node ID"
+        } else {
+            "; disambiguate with path/to/file::Symbol or the exact node ID"
+        })
     }
 }
 
@@ -1170,23 +1215,33 @@ pub(super) fn ambiguous(s: &str, hits: &[&Node], total: usize) -> AmbiguousError
         query: sanitize_label(s),
         candidates: Vec::new(),
         more: 0,
+        shared_file: false,
     };
+    let mut files = HashSet::new();
+    e.shared_file = hits
+        .iter()
+        .any(|n| !n.source_file.is_empty() && !files.insert(n.source_file.as_str()));
     for n in hits {
         if e.candidates.len() == MAX_CANDIDATES {
             break;
         }
-        let mut c = n.label.clone();
-        let l = loc(n);
-        if !l.is_empty() {
-            c = format!("{c} ({l})");
-        }
-        // Two repos of a merged graph that would read the same: name the repo and the id.
+        let at = loc(n);
+        let mut l = sanitize_label(&at);
+        // Two repos of a merged graph that would read the same: name the repo too.
         if !n.repo.is_empty()
-            && (hits.iter()).any(|m| m.id != n.id && m.label == n.label && loc(m) == l)
+            && (hits.iter()).any(|m| m.id != n.id && m.label == n.label && loc(m) == at)
         {
-            c = format!("{} ({}/{l}, id {})", n.label, n.repo, n.id);
+            l = format!("{}/{l}", sanitize_label(&n.repo));
         }
-        e.candidates.push(sanitize_label(&c));
+        if !l.is_empty() {
+            l += ", ";
+        }
+        // the id is outside the label's cut: it is the one retry that always works
+        e.candidates.push(format!(
+            "{} ({l}id {})",
+            sanitize_label(&n.label),
+            sanitize_label(&n.id)
+        ));
     }
     if total > MAX_CANDIDATES {
         e.more = (total - MAX_CANDIDATES) as i64;

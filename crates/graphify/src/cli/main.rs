@@ -2097,7 +2097,7 @@ fn ask_depth(s: &str) -> Result<i64, Error> {
 /// question). `--` ends them. A flag `ask` does not know before a question, or no question at
 /// all, is the usage; an unknown flag that is alone stays the question.
 pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    const USAGE: &str = r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#;
+    const USAGE: &str = r#"usage: graphify ask "<question>" [--dfs] [--budget N] [--depth N] [--context call|import|REL] [--seed X]... [--no-tests] [--exclude REGEX]... [--graph path]"#;
     let args = strs(args);
     // One word, up to any `=`: `--depth flag parsing` is a question.
     let is_flag = |a: &str| {

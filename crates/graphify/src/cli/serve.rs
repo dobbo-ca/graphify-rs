@@ -338,15 +338,37 @@ impl McpServer {
             Ok(_) => 2000,
             Err(e) => return e,
         };
+        // Upstream `seeds`: a list of non-empty strings, or one string.
+        let seeds = match args.get("seeds") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::String(v)) => Some(vec![v.clone()]),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            Some(_) => None,
+        };
+        let Some(seeds) = seeds.filter(|s| s.iter().all(|s| !s.trim().is_empty())) else {
+            return "error: seeds must be a list of non-empty strings (node id, label or file path)"
+                .to_string();
+        };
+        let relations = arg_strings(args, "context_filter");
         let started = Instant::now();
-        let out = query::ask(
-            &self.ctx.g,
-            question,
-            dfs,
-            depth,
-            budget,
-            &arg_strings(args, "context_filter"),
-        );
+        let g = &self.ctx.g;
+        // only with seeds: without them `ask_cli` refuses ambiguous names, the tool does not
+        let out = if seeds.is_empty() {
+            query::ask(g, question, dfs, depth, budget, &relations)
+        } else {
+            match query::ask_cli(g, question, dfs, depth, budget, &relations, &seeds, true) {
+                Ok(out) => {
+                    out.replacen(query::NO_SEED_MATCH, "No unique node match for seeds: ", 1)
+                }
+                Err(e) => e.to_string(),
+            }
+        };
         let extra = querylog::traversal(dfs, depth, budget, started);
         let corpus = &self.ctx.g.path;
         querylog::log_query("mcp_query", question, corpus, Some(&out), None, extra);
@@ -1017,7 +1039,20 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
                             (
                                 "description",
                                 s(
-                                    "Optional: restrict traversal to these edge relations (e.g. [\"calls\"])",
+                                    "Optional: restrict traversal to these edge contexts or relations (e.g. [\"call\"], [\"import\"], [\"inherits\"]); without it, call and import words of the question filter",
+                                ),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "seeds",
+                        object(vec![
+                            ("type", s("array")),
+                            ("items", str_()),
+                            (
+                                "description",
+                                s(
+                                    "Optional: explicit start nodes (node id, unique label or file path); skips keyword matching",
                                 ),
                             ),
                         ]),
