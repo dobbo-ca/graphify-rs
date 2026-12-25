@@ -16,6 +16,16 @@ pub const PY_VALUE: &str = "py_value";
 /// D-340: as [`PY_VALUE`], for a JS/TS module-level const or let that nothing else makes a node.
 pub const JS_VALUE: &str = "js_value";
 
+/// D-390: the same mark for a Java field, constant or record component (`field`, `const`).
+pub const MEMBER_VALUE: &str = "member_value";
+
+/// A node marked [`PY_VALUE`], [`JS_VALUE`] or [`MEMBER_VALUE`], by its attributes.
+pub fn is_value(attributes: &BTreeMap<String, String>) -> bool {
+    [PY_VALUE, JS_VALUE, MEMBER_VALUE]
+        .iter()
+        .any(|k| attributes.contains_key(*k))
+}
+
 /// Go `model.Node`. JSON keys: `id`, `label`, `file_type`, `source_file`,
 /// `source_location` (omitempty), `computed_name` (omitempty), `attributes` (omitempty).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,7 +37,7 @@ pub struct Node {
     pub source_location: Text,
     pub computed_name: Text,
     /// A Terraform block's literal key/value pairs, a C++ member's `definition_file` (D-260), or
-    /// [`PY_VALUE`] or [`JS_VALUE`].
+    /// [`PY_VALUE`], [`JS_VALUE`] or [`MEMBER_VALUE`].
     pub attributes: BTreeMap<String, String>,
 }
 

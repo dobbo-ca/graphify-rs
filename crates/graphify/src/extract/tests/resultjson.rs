@@ -56,7 +56,7 @@ fn full() -> Result {
                 nested: true,
                 mods: s(6).into(),
                 func: false,
-                returns: String::new().into(),
+                returns: s(7).into(),
             },
             Def {
                 id: s(5).into(),

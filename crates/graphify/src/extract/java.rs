@@ -34,6 +34,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
         let mut rets: HashMap<String, String> = HashMap::new();
 
         java_walk(&mut b, &mut rets, root, src);
+        b.flush_fields();
         for d in &b.res.defs {
             if let Some(t) = rets.remove(d.id.as_str())
                 && !t.is_empty()
@@ -194,7 +195,7 @@ fn java_type(
     java_supertypes(b, &type_id, n, &skip, src);
     java_annotations(b, &type_id, n, &skip, src);
     if n.kind() == "record_declaration" {
-        java_record_components(b, &type_id, n, &skip, src);
+        java_record_components(b, &type_id, &name, n, &skip, src);
     }
 
     if let Some(body) = n.child_by_field_name("body") {
@@ -220,10 +221,16 @@ fn java_body(
             "method_declaration" | "constructor_declaration" => {
                 java_member(b, rets, type_id, name, m, skip, src)
             }
-            "field_declaration" => {
-                java_field_types(b, type_id, m, src);
-                java_lombok_getters(b, rets, type_id, name, owner, m, src);
-                java_type_refs(b, type_id, m.child_by_field_name("type"), skip, false, src)
+            "field_declaration" | "constant_declaration" => {
+                if m.kind() == "field_declaration" {
+                    java_field_types(b, type_id, m, src);
+                    java_lombok_getters(b, rets, type_id, name, owner, m, src);
+                    java_type_refs(b, type_id, m.child_by_field_name("type"), skip, false, src);
+                }
+                // D-390: an anonymous class is named after its base, so its fields get no node.
+                if owner.kind() != "object_creation_expression" {
+                    java_field_nodes(b, type_id, name, m, src);
+                }
             }
             "annotation_type_element_declaration" => {
                 java_type_refs(b, type_id, m.child_by_field_name("type"), skip, true, src)
@@ -244,14 +251,17 @@ fn java_body(
                         "method_declaration" | "constructor_declaration" => {
                             java_member(b, rets, type_id, "", f, skip, src)
                         }
-                        "field_declaration" => java_type_refs(
-                            b,
-                            type_id,
-                            f.child_by_field_name("type"),
-                            skip,
-                            false,
-                            src,
-                        ),
+                        "field_declaration" => {
+                            java_type_refs(
+                                b,
+                                type_id,
+                                f.child_by_field_name("type"),
+                                skip,
+                                false,
+                                src,
+                            );
+                            java_field_nodes(b, type_id, name, f, src);
+                        }
                         "class_declaration"
                         | "interface_declaration"
                         | "enum_declaration"
@@ -264,6 +274,22 @@ fn java_body(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// D-390: keeps each name a field or constant declaration `f` of the type `owner` declares.
+fn java_field_nodes(b: &mut Builder, owner_id: &str, owner: &str, f: Node<'_>, src: &[u8]) {
+    let kind = if f.kind() == "constant_declaration" {
+        "const"
+    } else {
+        "field"
+    };
+    for i in 0..f.named_child_count() {
+        if let Some(d) = f.named_child(i)
+            && d.kind() == "variable_declarator"
+        {
+            b.field(owner_id, owner, &field_text(d, "name", src), kind, line(d));
         }
     }
 }
@@ -1570,6 +1596,7 @@ fn java_type_args(b: &mut Builder, id: &str, t: Node<'_>, skip: &HashSet<String>
 fn java_record_components(
     b: &mut Builder,
     type_id: &str,
+    name: &str,
     n: Node<'_>,
     skip: &HashSet<String>,
     src: &[u8],
@@ -1586,6 +1613,12 @@ fn java_record_components(
             "spread_parameter" => java_type_refs(b, type_id, java_spread_type(p), skip, false, src),
             _ => {}
         }
+        // D-390: each component is a private final field. A `...` one names it in a declarator.
+        let d = (0..p.named_child_count())
+            .filter_map(|j| p.named_child(j))
+            .find(|c| c.kind() == "variable_declarator")
+            .unwrap_or(p);
+        b.field(type_id, name, &field_text(d, "name", src), "field", line(p));
     }
 }
 

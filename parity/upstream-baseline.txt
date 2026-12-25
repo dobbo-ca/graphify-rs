@@ -11,38 +11,38 @@ edges per relation (only in upstream / only in rs):
   method: 1 / 0
   references: 107 / 176
   uses: 0 / 62
-== ggo-testdata: upstream 132 nodes 138 edges, rs 153 nodes 165 edges
-nodes only in upstream: 1, only in rs: 22
+== ggo-testdata: upstream 132 nodes 138 edges, rs 154 nodes 166 edges
+nodes only in upstream: 1, only in rs: 23
 labels differ: 15
 edges per relation (only in upstream / only in rs):
   calls: 5 / 4
   contains: 0 / 18
-  defines: 2 / 2
+  defines: 2 / 3
   depends_on: 0 / 1
   imports: 1 / 4
   references: 0 / 6
-== ggo: upstream 2657 nodes 9642 edges, rs 3731 nodes 10824 edges
-nodes only in upstream: 1, only in rs: 1075
+== ggo: upstream 2657 nodes 9642 edges, rs 3732 nodes 10825 edges
+nodes only in upstream: 1, only in rs: 1076
 labels differ: 361
 edges per relation (only in upstream / only in rs):
   calls: 19 / 244
   case_of: 0 / 21
   contains: 0 / 377
-  defines: 2 / 519
+  defines: 2 / 520
   depends_on: 0 / 31
   imports: 1 / 4
   indirect_call: 1 / 0
   invokes: 2 / 3
   method: 2 / 0
   references: 85 / 95
-== gositter: upstream 5858 nodes 11100 edges, rs 16357 nodes 22091 edges
-nodes only in upstream: 68, only in rs: 10567
+== gositter: upstream 5858 nodes 11100 edges, rs 16372 nodes 22106 edges
+nodes only in upstream: 68, only in rs: 10582
 labels differ: 893
 edges per relation (only in upstream / only in rs):
   calls: 115 / 237
   case_of: 7 / 6
   contains: 24 / 9962
-  defines: 12 / 543
+  defines: 12 / 558
   depends_on: 0 / 64
   imports: 35 / 67
   imports_from: 2 / 276
@@ -66,14 +66,14 @@ edges per relation (only in upstream / only in rs):
   invokes: 1 / 0
   method: 3 / 0
   references: 4898 / 4900
-== upstream: upstream 1862 nodes 2368 edges, rs 1803 nodes 2287 edges
-nodes only in upstream: 89, only in rs: 30
+== upstream: upstream 1862 nodes 2368 edges, rs 1805 nodes 2289 edges
+nodes only in upstream: 89, only in rs: 32
 labels differ: 165
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
   calls: 11 / 6
   contains: 28 / 24
-  defines: 13 / 8
+  defines: 13 / 10
   extends: 0 / 1
   implements: 2 / 0
   imports: 11 / 4

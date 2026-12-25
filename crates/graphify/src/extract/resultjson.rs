@@ -36,6 +36,9 @@ impl Result {
             if d.func {
                 boolean(b, r#","Func":"#, true);
             }
+            if !d.returns.is_empty() {
+                fields(b, &[(r#","Returns":"#, &d.returns)]);
+            }
             b.push(b'}');
             Ok(())
         })?;

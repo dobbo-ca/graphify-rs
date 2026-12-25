@@ -606,7 +606,9 @@ impl<'t> Py<'t> {
             .collect();
         for v in py_scope_values(root, src) {
             let plain = self.b.plain_id(&[&v.name]);
-            let id = self.py_value_node(plain, &v.name, "var", v.loc, &stubs);
+            let id = self
+                .b
+                .value_node(plain, &v.name, PY_VALUE, "var", v.loc, &stubs);
             let kind = if v.alias {
                 Some("alias")
             } else {
@@ -630,7 +632,9 @@ impl<'t> Py<'t> {
                 let kind = if member { "member" } else { "field" };
                 let label = format!("{class}.{}", v.name);
                 let plain = make_id(&[&class_id, &v.name]);
-                let id = self.py_value_node(plain, &label, kind, v.loc, &stubs);
+                let id = self
+                    .b
+                    .value_node(plain, &label, PY_VALUE, kind, v.loc, &stubs);
                 self.b.res.edges.push(Edge {
                     source: (&class_id).into(),
                     target: id.into(),
@@ -646,33 +650,6 @@ impl<'t> Py<'t> {
                 });
             }
         }
-    }
-
-    /// D-265: the node, marked [`PY_VALUE`], under `plain` or, when that is taken, under `plain`
-    /// with `kind` and a number; its id.
-    fn py_value_node(
-        &mut self,
-        plain: String,
-        label: &str,
-        kind: &str,
-        loc: Loc,
-        stubs: &HashSet<String>,
-    ) -> String {
-        let mut id = plain.clone();
-        let mut n = 1;
-        while self.b.seen.contains(&id) || stubs.contains(&id) {
-            id = match n {
-                1 => make_id(&[&plain, kind]),
-                _ => make_id(&[&plain, kind, &n.to_string()]),
-            };
-            n += 1;
-        }
-        self.b.add_node(&id, label, loc);
-        if let Some(node) = self.b.res.nodes.last_mut() {
-            node.attributes
-                .insert(PY_VALUE.to_string(), kind.to_string());
-        }
-        id
     }
 
     /// D-248 (upstream `_resolve_cross_file_imports`): a `uses` reference from each module-level
