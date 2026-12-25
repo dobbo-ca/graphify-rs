@@ -729,7 +729,7 @@ impl McpServer {
         lines.join("\n")
     }
 
-    /// Go `toolSurprising`: the report's cross-file "surprising connections".
+    /// Go `toolSurprising`: the report's "surprising connections".
     fn tool_surprising(&self, args: &Args) -> String {
         let top_n = match safe_int_arg(args, "top_n", 5) {
             Ok(n) => n,
@@ -739,8 +739,7 @@ impl McpServer {
         if found.is_empty() {
             return "No surprising connections found.".to_string();
         }
-        let mut lines =
-            vec!["Surprising connections (cross-file, ranked by how non-obvious):".to_string()];
+        let mut lines = vec!["Surprising connections (ranked by how non-obvious):".to_string()];
         for (i, c) in found.iter().enumerate() {
             let note = if c.note.is_empty() {
                 String::new()
@@ -1380,7 +1379,7 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
         ),
         tool(
             "surprising_connections",
-            "Return non-obvious cross-file connections, ranked by how surprising they are (uncertain links across file types and directories rank highest). Use to discover what unexpectedly couples two subsystems.",
+            "Return non-obvious cross-file connections, ranked by how surprising they are (uncertain links across file types and directories rank highest). Use to discover what unexpectedly couples two subsystems. With no cross-file connection, returns edges that bridge two communities.",
             schema(vec![("top_n", int())], &[]),
         ),
         tool(

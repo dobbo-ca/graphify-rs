@@ -72,13 +72,15 @@ same() {
           !j { print; next }
           /^  }/ { print r; r = ""; next } { r = r $0 }'
       }
-      # the labels of Go's headings, and of its methods (D-662: the targets of `method` links): JSON
+      # the labels of Go's headings, and of its methods (D-662: the targets of `method` links, and `Type.name()` under `contains`): JSON
       # strings, and as the text rows print them
       heads() {
         awk '/^      "id": / { id = $0; sub(/^      "id": /, "", id) }
           /^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l); label[id] = l }
           /^      "file_type": "heading"/ { print l }
+          /^      "source": / { s = $0; sub(/^      "source": /, "", s) }
           /^      "target": / { t = $0; sub(/^      "target": /, "", t) }
+          /^      "relation": "contains"/ { if (label[t] ~ /\(\)$/ && index(label[t], label[s] ".") == 1) print label[t] }
           /^      "relation": "method"/ { if (label[t] ~ /\(\)$/) print label[t] }' "$1" |
           sed -e p -e 's/\\u0026/\&/g; s/\\u003c/</g; s/\\u003e/>/g; s/\\\(["\\]\)/\1/g'
       }

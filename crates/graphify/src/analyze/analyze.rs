@@ -154,6 +154,14 @@ pub struct Surprise {
     pub note: String,
 }
 
+/// The suffixes of upstream `CODE_EXTENSIONS` that no extractor here reads: a graph.json that
+/// Python built has such files.
+const UPSTREAM_CODE_EXTS: &[&str] = &[
+    ".asd", ".cl", ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".erl", ".escript", ".ets", ".ex",
+    ".exs", ".f", ".f03", ".f08", ".f90", ".f95", ".hrl", ".ino", ".lisp", ".lsp", ".m", ".ml",
+    ".mli", ".mm", ".ps1", ".psd1", ".psm1", ".r", ".sol", ".sql", ".vb",
+];
+
 /// Upstream `_file_category`.
 fn file_category(path: &str) -> &'static str {
     let ext = path
@@ -163,6 +171,7 @@ fn file_category(path: &str) -> &'static str {
         ".pdf" => "paper",
         ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" => "image",
         e if SUPPORTED_EXTENSIONS.contains(&e) && !is_document(path) => "code",
+        e if UPSTREAM_CODE_EXTS.contains(&e) => "code",
         _ => "doc",
     }
 }
@@ -201,13 +210,9 @@ fn surprise_score(g: &Graph, nc: &BTreeMap<&str, i64>, e: &Edge) -> (i64, bool) 
         if files && cats[0] != cats[1] {
             score += 2;
         }
-        let top = |n: &'_ Node| {
-            (
-                n.attributes.get("repo").cloned(),
-                top_level_dir(&n.source_file).to_string(),
-            )
-        };
-        if files && top(a) != top(b) {
+        // merge-graphs and global prefix each id with `repo::`; the model has no `repo` field.
+        let repo = |id: &'_ str| id.split_once("::").map(|(r, _)| r.to_string());
+        if files && (repo(u), top_level_dir(su)) != (repo(v), top_level_dir(sv)) {
             score += 2;
         }
         score += i64::from(bridge);
@@ -534,17 +539,23 @@ fn scc(adj: &[Vec<usize>]) -> Vec<i64> {
     comp
 }
 
-/// The nodes a `method` edge points at.
+/// The nodes a `method` edge points at, and those a type `contains` under its own name
+/// (`Type.name()`, a Go interface method).
 pub(crate) fn method_ids(g: &Graph) -> HashSet<&str> {
+    let owned = |e: &Edge| {
+        let (owner, member) = (node_of(g, &e.source), node_of(g, &e.target));
+        let rest = member.label.strip_prefix(owner.label.as_str());
+        rest.is_some_and(|r| r.starts_with('.'))
+    };
     g.edges()
         .iter()
-        .filter(|e| e.relation == Relation::METHOD)
+        .filter(|e| e.relation == Relation::METHOD || e.relation == Relation::CONTAINS && owned(e))
         .map(|e| e.target.as_str())
         .collect()
 }
 
 /// Go `isFileNode` (`analyze.go:341`), with the [`method_ids`]: a method is labelled
-/// `Type.name()`, and upstream leaves methods out.
+/// `Type.name()`, and upstream leaves methods out. A bare `name()` (Pascal, Elixir) stays.
 pub(super) fn is_file_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool {
     let n = node_of(g, id);
     if n.label.is_empty() {
@@ -553,7 +564,8 @@ pub(super) fn is_file_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool
     if !n.source_file.is_empty() && crate::graph::is_file_node_label(&n.label, &n.source_file) {
         return true;
     }
-    if n.label.ends_with("()") && (n.label.starts_with('.') || methods.contains(id)) {
+    let method = |name: &str| name.starts_with('.') || methods.contains(id) && name.contains('.');
+    if n.label.strip_suffix("()").is_some_and(method) {
         return true;
     }
     if n.label.ends_with("()") && g.degree(id) <= 1 {

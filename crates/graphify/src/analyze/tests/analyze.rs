@@ -615,6 +615,67 @@ fn test_god_nodes_leave_methods_out() {
     assert!(god_nodes(&g, 10, 0).iter().all(|n| n.id != "m"));
 }
 
+/// Pascal labels a procedure `Check()`: no stub, whatever its `method` edge says.
+#[test]
+fn test_god_nodes_keep_bare_method_names() {
+    let mut g = Graph::new();
+    g.add_node(node("c", "TAcct", "acct.pas"));
+    g.add_node(node("m", "Check()", "acct.pas"));
+    g.add_node(node("n", "Norm()", "acct.pas"));
+    g.add_edge(edge("c", "m", Relation::METHOD, Confidence::EXTRACTED));
+    g.add_edge(edge("c", "n", Relation::METHOD, Confidence::EXTRACTED));
+    g.add_edge(edge("m", "n", Relation::CALLS, Confidence::EXTRACTED));
+    assert!(god_nodes(&g, 10, 0).iter().any(|n| n.id == "m"));
+}
+
+/// A Go interface method hangs off its type by `contains`.
+#[test]
+fn test_god_nodes_leave_interface_methods_out() {
+    let mut g = Graph::new();
+    g.add_node(node("c", "Store", "s.go"));
+    g.add_node(node("m", "Store.Get()", "s.go"));
+    g.add_edge(edge("c", "m", Relation::CONTAINS, Confidence::EXTRACTED));
+    for id in ["x", "y"] {
+        g.add_node(node(id, &format!("{id}()"), "s.go"));
+        g.add_edge(edge(id, "m", Relation::CALLS, Confidence::EXTRACTED));
+    }
+    assert!(god_nodes(&g, 10, 0).iter().all(|n| n.id != "m"));
+}
+
+/// Two repos of a merged graph can share every directory name.
+#[test]
+fn test_surprising_ranks_cross_repo_first() {
+    let mut g = Graph::new();
+    for (id, label) in [("x::a", "A"), ("x::b", "B"), ("y::c", "C")] {
+        g.add_node(node(id, label, &format!("src/{label}.py")));
+    }
+    g.add_edge(edge(
+        "x::a",
+        "x::b",
+        rel("references"),
+        Confidence::INFERRED,
+    ));
+    g.add_edge(edge(
+        "x::a",
+        "y::c",
+        rel("references"),
+        Confidence::EXTRACTED,
+    ));
+    assert_eq!(surprising(&g, &BTreeMap::new(), 5)[0].target, "C");
+}
+
+/// Upstream `CODE_EXTENSIONS`: a `.sql` file is code, though no extractor here reads it.
+#[test]
+fn test_surprising_counts_upstream_code_files_as_code() {
+    let mut g = Graph::new();
+    g.add_node(node("a", "A", "src/a.py"));
+    g.add_node(node("b", "B", "src/b.py"));
+    g.add_node(node("s", "users", "src/schema.sql"));
+    g.add_edge(edge("a", "s", rel("references"), Confidence::EXTRACTED));
+    g.add_edge(edge("a", "b", rel("references"), Confidence::INFERRED));
+    assert_eq!(surprising(&g, &BTreeMap::new(), 5)[0].target, "B");
+}
+
 /// Upstream `_surprise_score`: a reference from code to a paper in another directory outranks
 /// guessed calls within one.
 #[test]
