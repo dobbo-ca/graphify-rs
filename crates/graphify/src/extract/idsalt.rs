@@ -8,9 +8,10 @@ use std::collections::{HashMap, HashSet};
 use super::extract::Result;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
+use crate::model::Node;
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides. Only a file
-/// with a renamed id is copied (#764). The file node and the headings keep their ids.
+/// with a renamed id is copied (#764). A code file node keeps its id.
 pub(crate) fn salt_file_collisions<'a>(
     results: &[Cow<'a, Result>],
 ) -> Option<Vec<Cow<'a, Result>>> {
@@ -61,17 +62,22 @@ pub(crate) fn salt_file_collisions<'a>(
     // (`_OUTPUT.md` and `output.md` are both `docs_cmdline_opts_output`; the heading `DEFAULT` of
     // `CURLOPT_SSLENGINE.md` and the page `CURLOPT_SSLENGINE_DEFAULT.md`) takes a salted id. A
     // markdown result carries no `file`, so a node's own source file salts it.
+    // A `.skill` page too (#791); it is no link target, so `is_markdown` leaves it out.
+    let markdown = |n: &&Node| {
+        super::resolve::is_markdown(&n.source_file) || n.source_file.ends_with(".skill")
+    };
+    // #810: nor may it take a code file node's id (`x.md` and a script `x`; the heading `py` of
+    // `x.md` and `x.py`). The code file keeps it. A symbol that meets a heading moved above.
+    let code_files: HashSet<&str> = results
+        .iter()
+        .filter_map(|r| r.nodes.first())
+        .filter(|n| !markdown(n))
+        .map(|n| n.id.as_str())
+        .collect();
     let mut md_owner: HashMap<&str, usize> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
-        for n in r
-            .nodes
-            .iter()
-            // A `.skill` page too (#791); it is no link target, so `is_markdown` leaves it out.
-            .filter(|n| {
-                super::resolve::is_markdown(&n.source_file) || n.source_file.ends_with(".skill")
-            })
-        {
-            if md_owner.entry(&n.id).or_insert(i) != &i {
+        for n in r.nodes.iter().filter(markdown) {
+            if md_owner.entry(&n.id).or_insert(i) != &i || code_files.contains(n.id.as_str()) {
                 renames.push((i, &n.id, salt_id(&n.id, &n.source_file)));
             }
         }

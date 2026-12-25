@@ -554,3 +554,23 @@ fn a_collision_copies_only_the_renamed_files() {
     let owned: Vec<bool> = out.iter().map(|r| matches!(r, Cow::Owned(_))).collect();
     assert_eq!(owned, [true, true, false]);
 }
+
+/// #810: a markdown node never takes the id of a code file node, and both stay.
+#[test]
+fn test_markdown_node_does_not_take_a_code_file_id() {
+    let ext = run(&[
+        ("x.py", "def run():\n    pass\n"),
+        ("x.md", "# py\n"),
+        ("y", "#!/usr/bin/env python3\ndef go():\n    pass\n"),
+        ("y.md", "# Title\n"),
+    ]);
+    assert_unique_ids(&ext);
+    let labels = labels(&ext);
+    for l in ["x.py", "x.md", "py", "y", "y.md", "Title"] {
+        assert!(labels.contains(l), "{l}: {labels:?}");
+    }
+    let edges = edges(&ext);
+    for (file, inner) in [("x.md", "py"), ("x.py", "run()"), ("y.md", "Title")] {
+        assert!(has_edge(&ext, file, "contains", inner), "{file}: {edges:?}");
+    }
+}
