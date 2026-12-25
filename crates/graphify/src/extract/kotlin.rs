@@ -19,12 +19,18 @@ use crate::model::{Confidence, Edge, Relation};
 struct KtScope<'a> {
     /// D-394: the type it is nested in.
     outer: Option<&'a KtScope<'a>>,
+    /// How many types are around it.
+    depth: usize,
     id: &'a str,
     /// The names that have no ref in it.
     skip: Cow<'a, HashSet<String>>,
     /// The declared types of its properties, see [`kt_props`].
     props: HashMap<String, String>,
 }
+
+/// D-394: the depth from which a nested type is no node of its own (see `kt_deep_init`): each id
+/// repeats those of all the types around it.
+const KT_DEEP: usize = 64;
 
 impl KtScope<'_> {
     /// The declared type of the property `name` of the nearest type that has one.
@@ -96,6 +102,9 @@ impl Builder {
         if name.is_empty() {
             return;
         }
+        if let Some(o) = outer.filter(|o| o.depth >= KT_DEEP) {
+            return self.kt_deep_init(o.id, n, src);
+        }
         let first = self.res.defs.len();
         let type_id = match outer {
             None => {
@@ -142,6 +151,7 @@ impl Builder {
         );
         let scope = KtScope {
             outer,
+            depth: outer.map_or(0, |o| o.depth + 1),
             id: &type_id,
             skip: list_type_params(n, "type_parameters", &nested, src),
             props: kt_props(n, src),
@@ -228,6 +238,38 @@ impl Builder {
         if outer.is_some() {
             for d in &mut self.res.defs[first..] {
                 d.nested = true;
+            }
+        }
+    }
+
+    /// D-110: a type nested in `owner_id` deeper than [`KT_DEEP`] gets a node only when its
+    /// `init {}` blocks or property initializers (or those of a type nested in it) hold a call: it
+    /// is the caller of them.
+    fn kt_deep_init(&mut self, owner_id: &str, n: Node<'_>, src: &[u8]) {
+        let name = field_text(n, "name", src);
+        let Some(body) = kt_class_body(n).filter(|_| kt_has_init_calls(n) && !name.is_empty())
+        else {
+            return;
+        };
+        let id = self.child_id(owner_id, &name);
+        self.add_node(&id, &name, line(n));
+        self.res.edges.push(Edge {
+            source: owner_id.to_string(),
+            target: id.clone(),
+            relation: Relation::CONTAINS,
+            confidence: Confidence::EXTRACTED,
+            source_file: self.src,
+            source_location: line(n),
+            ..Edge::default()
+        });
+        let bare = kt_first(n, "delegation_specifiers").is_none();
+        for m in kt_members(body) {
+            match m.kind() {
+                "property_declaration" | "anonymous_initializer" => {
+                    self.kt_calls_in(m, Some(m), &id, bare, None, src);
+                }
+                "class_declaration" | "object_declaration" => self.kt_deep_init(&id, m, src),
+                _ => {}
             }
         }
     }
@@ -832,6 +874,49 @@ fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
     (0..n.child_count())
         .filter_map(|i| n.child(i))
         .rfind(|c| c.kind() == "identifier")
+}
+
+/// graphify-rs-0gc.43: whether a type's `init {}` blocks or property initializers, or those of a
+/// type nested in it, hold a call.
+fn kt_has_init_calls(n: Node<'_>) -> bool {
+    let mask = *KT_CALL_KINDS
+        .get()
+        .expect("kinds::register_kinds not called before extract_kotlin");
+    let Some(body) = kt_class_body(n) else {
+        return false;
+    };
+    kt_members(body).into_iter().any(|m| match m.kind() {
+        "property_declaration" | "anonymous_initializer" => {
+            let mut hit = false;
+            walk_kinds(Some(m), mask, |_| {
+                hit = true;
+                false
+            });
+            hit
+        }
+        "class_declaration" | "object_declaration" => kt_has_init_calls(m),
+        _ => false,
+    })
+}
+
+/// The `class_body` or `enum_class_body` of a type.
+fn kt_class_body(n: Node<'_>) -> Option<Node<'_>> {
+    kt_first(n, "class_body").or_else(|| kt_first(n, "enum_class_body"))
+}
+
+/// The members of a type body, a `companion object` being transparent as upstream treats it.
+fn kt_members(body: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    for m in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
+        if m.kind() == "companion_object" {
+            if let Some(cb) = kt_first(m, "class_body") {
+                out.extend((0..cb.named_child_count()).filter_map(|i| cb.named_child(i)));
+            }
+        } else {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. No ref to one

@@ -919,15 +919,150 @@ fn test_kotlin_nested_implementer_dispatch() {
     }
 }
 
+/// #433 (D-394): an extension function on a nested type, in a file or directory of the type's name,
+/// answers to a receiver of that type; a method of a namesake does not.
+#[test]
+fn test_kotlin_extension_function_on_a_nested_type() {
+    let kind = "class Token {\n enum class Kind {\n  A, B\n }\n val kind: Kind = Kind.A\n fun check() {\n  kind.isOp()\n }\n}\n";
+    let vm = "class Vm {\n class State\n class Use {\n  fun f(s: State) { s.render() }\n }\n}\nfun show(s: Vm.State) { s.render() }\n";
+    let calls = |srcs: &[(&str, &str)]| kt_edges(srcs, &["calls"]);
+    assert_eq!(
+        calls(&[("Kind.kt", &format!("{kind}fun Token.Kind.isOp() {{}}\n"))]),
+        set(&["kind_kt_token_check calls kind_kt_isop"])
+    );
+    assert_eq!(
+        calls(&[("State.kt", "fun Vm.State.render() {}\n"), ("Vm.kt", vm),]),
+        set(&[
+            "vm_kt_show calls state_kt_render",
+            "vm_kt_vm_use_f calls state_kt_render"
+        ])
+    );
+    let none = calls(&[
+        ("Kind.kt", kind),
+        ("z/Kind.kt", "package z\nclass Kind {\n fun isOp() {}\n}\n"),
+    ]);
+    assert_eq!(none, set(&[]));
+}
+
+/// #433 (D-394): a nested type calls through a type nested in a Java type of the corpus, by path, by
+/// import or as a declared type, and not through a namesake of it.
+#[test]
+fn test_kotlin_nested_calls_through_a_nested_java_type() {
+    let java = |pkg: &str, name: &str| {
+        format!(
+            "package {pkg};\npublic class {name} {{\n public static class Item {{\n  public void size() {{}}\n  public static void make() {{}}\n }}\n}}\n"
+        )
+    };
+    let (lib, other) = (java("lib", "Box"), java("other", "Crate"));
+    let calls = |src: &str| {
+        let srcs = [("Box.java", &*lib), ("o/Crate.java", &other), ("A.kt", src)];
+        let mut got = kt_edges(&srcs, &["calls"]);
+        got.retain(|e| e.starts_with("top_in"));
+        got
+    };
+    let path = "class Top {\n class In {\n  val a = Box.Item.make()\n  fun f(b: Box.Item) { b.size() }\n }\n}\n";
+    let want = set(&[
+        "top_in calls box_java_box_item_make",
+        "top_in_f calls box_java_box_item_size",
+    ]);
+    assert_eq!(calls(&format!("package app\nimport lib.Box\n{path}")), want);
+    // A wildcard import tells no name: the path alone does.
+    assert_eq!(calls(&format!("package app\nimport lib.*\n{path}")), want);
+    let item = path.replace("Box.Item", "Item");
+    assert_eq!(
+        calls(&format!("package app\nimport lib.Box.Item\n{item}")),
+        want
+    );
+    // Outside the corpus.
+    assert_eq!(
+        calls(&format!("package app\nimport ext.Box\n{path}")),
+        set(&[])
+    );
+}
+
+/// #433 (D-394): a type that the type around inherits goes before a top-level namesake, in a
+/// reference and as a base.
+#[test]
+fn test_kotlin_nested_reference_to_an_inherited_type() {
+    let base = "open class Base {\n open class Item {\n  fun size() {}\n }\n}\n";
+    let sub = "class Sub : Base() {\n class In {\n  fun g(i: Item) { i.size() }\n }\n class Own : Item()\n}\n";
+    let top = "open class Item {\n fun size() {}\n}\n";
+    let rels = ["calls", "references", "inherits"];
+    let want = set(&[
+        "sub inherits base",
+        "sub_in_g calls base_item_size",
+        "sub_in_g references base_item",
+        "sub_own inherits base_item",
+    ]);
+    let one = format!("{base}{sub}");
+    assert_eq!(kt_edges(&[("A.kt", &one), ("B.kt", top)], &rels), want);
+    // From another package, by a wildcard import; a type outside the types around stays.
+    let base = format!("package lib\n{base}");
+    let sub = format!(
+        "package app\nimport lib.*\n{sub}class Two {{\n class In {{\n  fun h(i: Item) {{}}\n }}\n}}\n"
+    );
+    let top = format!("package app\n{top}");
+    let got = kt_edges(&[("A.kt", &sub), ("B.kt", &top), ("Base.kt", &base)], &rels);
+    let want = [
+        "sub inherits base_kt_base",
+        "sub_in_g calls base_kt_base_item_size",
+        "sub_in_g references base_kt_base_item",
+        "sub_own inherits base_kt_base_item",
+        "two_in_h references b_kt_item",
+    ];
+    assert_eq!(got, set(&want));
+    // A Java type's: it has no definition to bind, so the reference stays a stub.
+    let java = "package lib;\npublic class Base {\n public static class Item {}\n}\n";
+    let got = kt_edges(
+        &[("A.kt", &sub), ("B.kt", &top), ("Base.java", java)],
+        &rels,
+    );
+    assert!(
+        !got.iter()
+            .any(|e| e.starts_with("sub") && e.contains("b_kt_item")),
+        "{got:?}"
+    );
+}
+
+/// #433 (D-394): below 64 levels a nested type has a node only for the calls of its initializers,
+/// as before, so the ids do not grow with the depth (38 s at 10,000 levels).
+#[test]
+fn test_kotlin_types_nested_past_64_levels_have_no_node() {
+    let nest = |n: usize, last: &str| {
+        let open: String = (0..n)
+            .map(|i| format!("class N{i} {{\n fun f{i}() {{ g{i}() }}\n"))
+            .collect();
+        let src = format!("{open}{last}{}", "}\n".repeat(n));
+        let run = move || crate::extract::file_from_bytes("A.kt", src.as_bytes());
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread
+            .spawn(run)
+            .expect("a thread")
+            .join()
+            .expect("a result")
+    };
+    let start = std::time::Instant::now();
+    let r = nest(3000, "");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let types = r
+        .nodes
+        .iter()
+        .filter(|n| n.label.starts_with('N') && !n.label.contains('.'));
+    assert_eq!(types.count(), 65);
+    let r = nest(70, "val x = go()\n");
+    assert!(r.nodes.iter().any(|n| n.label == "N69"));
+    assert!(!r.nodes.iter().any(|n| n.label == "N69.f69()"));
+}
+
 /// #433 (D-394): the scopes around a call are not read once per call: large and deep types stay
-/// fast (a debug build took 12 s for 1000 methods and 28 s for 400 levels).
+/// fast (a debug build took 12 s for 1000 methods).
 #[test]
 fn test_kotlin_large_and_deep_types_stay_fast() {
     let calls = " a()\n b()\n c()\n d()\n e()\n".repeat(2);
     let wide: String = (0..1000)
         .map(|i| format!(" fun m{i}() {{\n{calls} }}\n"))
         .collect();
-    let deep = 400;
+    let deep = 60;
     let nest = |i| format!("class N{i} {{\n fun f{i}() {{ g{i}() }}\n");
     let mut src = format!("class Wide {{\n{wide}}}\n");
     src.extend((0..deep).map(nest));

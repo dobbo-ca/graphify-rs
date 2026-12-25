@@ -667,6 +667,24 @@ fn resolve_all(
         }
     }
 
+    // D-394: the types nested in a Java type, which have no def, by owner\0name.
+    let mut java_types: HashMap<String, Vec<String>> = HashMap::new();
+    if results.iter().any(|r| is_kotlin(&r.file)) {
+        for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+            let label: HashMap<&str, &str> = (r.nodes.iter())
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
+            for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
+                if let Some(l) = label.get(e.target.as_str()).filter(|l| !l.ends_with(')'))
+                    && !id_file.contains_key(&e.target)
+                {
+                    let v = java_types.entry(format!("{}\0{l}", e.source)).or_default();
+                    v.push(e.target.clone());
+                }
+            }
+        }
+    }
+
     // D-263: the Go methods with type parameters of their own by name; `global` leaves them out.
     let mut go_generics: HashMap<Text, Vec<Text>> = HashMap::new();
     for r in results {
@@ -1114,6 +1132,9 @@ fn resolve_all(
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
+    // D-394: the superclass of each Kotlin type, as its name is written there.
+    let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    let kt_member = |k: &str, n: &str| unique(ids(&methods, &format!("{k}\0{n}")), is_type);
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1291,19 +1312,63 @@ fn resolve_all(
             } else {
                 None
             };
-            // D-394: the base of a nested Kotlin type and a qualified reference in it, found from the
-            // types around it, else what the file imports by the name. "" is outside the corpus,
-            // `None` leaves a bare name to the binding by name.
+            // D-394: what a nested Kotlin type names: a member of the types around it or of their
+            // superclasses, else what the file imports by the name; a base and a qualified
+            // reference also a top-level type the file sees. "" is outside the corpus, `None`
+            // leaves a bare name to the binding by name.
             let kt_base = kt_in && !is_ref;
             let kt_type = if kt_in {
-                let on = |k: &str, n: &str| unique(ids(&methods, &format!("{k}\0{n}")), is_type);
+                let bases = kt_bases.get_or_init(|| {
+                    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+                    for r in results.iter().filter(|r| is_kotlin(&r.file)) {
+                        for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
+                            let path = [t.qual.as_str(), &t.name].join(".");
+                            let path = path.trim_start_matches('.');
+                            let top = |n: &str| kt_top_type(n, r, &fqn, &id_file, kt_member);
+                            let mut id = kt_path(path, &t.from_id, &owner, kt_member, top);
+                            // A wildcard import leaves only the name.
+                            if id.is_empty()
+                                && t.qual.is_empty()
+                                && kt_import(&t.name, r, &fqn, true, kt_member).is_none()
+                            {
+                                id = unique(ids(&global, &t.name), is_type);
+                            }
+                            if !id.is_empty() {
+                                m.entry(t.from_id.clone()).or_default().push(id);
+                            }
+                        }
+                    }
+                    m
+                });
+                // The member types of a type, inherited ones too.
+                let none = HashSet::new();
+                let on = |k: &str, n: &str| {
+                    let sets = [&nested, &none];
+                    self_target_where(k, n, false, &methods, bases, &none, sets, &is_type)
+                };
+                // One inherited from a Java type has no def, so no reference binds to it.
+                let java = |k| {
+                    let sets = [&none, &none];
+                    !self_target(k, &t.name, false, &java_types, bases, &none, sets).is_empty()
+                };
+                let java =
+                    bare && !java_types.is_empty() && kt_scopes(&t.from_id, &owner).any(java);
+                let top = |n: &str| {
+                    if (kt_base || !bare) && !java {
+                        kt_top_type(n, r, &fqn, &id_file, on)
+                    } else {
+                        String::new()
+                    }
+                };
                 let path = [t.qual.as_str(), &t.name].join(".");
-                let top = |n: &str| kt_top_type(n, r, &fqn, &id_file, on);
-                (kt_base || !bare)
-                    .then_some(path.trim_start_matches('.'))
-                    .map(|p| kt_path(p, &t.from_id, &owner, on, top))
-                    .filter(|id| !bare || !id.is_empty())
-                    .or_else(|| kt_import(&t.name, r, &fqn, false, on))
+                let id = kt_path(path.trim_start_matches('.'), &t.from_id, &owner, on, top);
+                if !bare || !id.is_empty() {
+                    Some(id)
+                } else if java {
+                    Some(String::new())
+                } else {
+                    kt_import(&t.name, r, &fqn, false, on)
+                }
             } else {
                 None
             };
@@ -2133,6 +2198,7 @@ fn resolve_all(
         refd: &refd,
         jvm_imp: &jvm_imp,
         fqn: &fqn,
+        java_types: &java_types,
         jovl: &jovl,
         no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
@@ -4505,6 +4571,8 @@ struct Binder<'a, 'j> {
     jvm_imp: &'a HashMap<Key2, String>,
     /// The top-level types of the Java and Kotlin files by `pkg.Type`.
     fqn: &'a HashMap<String, Vec<String>>,
+    /// D-394: the types nested in a Java type, by owner\0name.
+    java_types: &'a HashMap<String, Vec<String>>,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
     /// #442: see `Result::no_recursion`.
@@ -4617,7 +4685,14 @@ impl<'a> Binder<'a, '_> {
     /// the type around the caller, else of the next one out, a base's before that, else what the
     /// file imports by that name; a receiver is a type found the same way. `Some("")`, no edge, when
     /// what Kotlin finds is not known or outside the corpus. `None` leaves the call to its name.
-    fn kt_call(&self, r: &Result, caller: &str, recv: &str, name: &str) -> Option<String> {
+    fn kt_call(
+        &self,
+        r: &Result,
+        caller: &str,
+        recv: &str,
+        name: &str,
+        imported: &ImportedSet<'_>,
+    ) -> Option<String> {
         if self.nested.is_empty() || !is_kotlin(&r.file) {
             return None;
         }
@@ -4663,16 +4738,59 @@ impl<'a> Binder<'a, '_> {
                 .filter(|id| nested || self.nested.contains(id));
         }
         let member = |k: &str, n: &str| on(k, n, false, &|_| true);
+        // A type nested in a Java type has no def.
+        let or_java = |id: String, k: &str, n: &str| {
+            if !id.is_empty() || self.java_types.is_empty() {
+                return id;
+            }
+            let (java, supers) = (self.java_types, self.supers);
+            self_target(k, n, false, java, supers, self.open_super, sets)
+        };
+        let declared = |k: &str, n: &str| or_java(declared(k, n), k, n);
+        let types = |k: &str, n: &str| or_java(member(k, n), k, n);
         let top = |n: &str| kt_top_type(n, r, self.fqn, self.id_file, declared);
-        let ty = kt_path(recv, caller, self.owner, member, top);
-        let tgt = member(&ty, name);
-        let known = self.nested.contains(&ty) && is_type(&ty);
+        let ty = kt_path(recv, caller, self.owner, types, top);
+        let mut tgt = member(&ty, name);
+        let q = recv_tail(recv);
+        // Only a nested caller's call through a nested Java type is decided here.
+        let in_java = || {
+            let key = format!("{}\0{q}", text(self.owner, &ty));
+            contains(ids(self.java_types, &key), &ty)
+        };
+        let known = self.nested.contains(&ty) && is_type(&ty) || nested && in_java();
+        let by_name = |ok: &dyn Fn(&str) -> bool| {
+            let here = keep(ids2(self.local, &r.file, name), ok);
+            if let [one] = &here[..] {
+                return one.clone();
+            }
+            let all = keep(ids(self.global, name), ok);
+            disambiguate(&all, &r.file, self.id_file, imported)
+        };
+        if tgt.is_empty() && known {
+            // An extension function (`fun Box.Item.f()`) records no receiver: by the path token.
+            tgt = by_name(&|id| {
+                text(self.owner, id).is_empty()
+                    && !is_type(id)
+                    && is_kotlin(text(self.id_file, id))
+                    && qual_has(self.quals, id, q)
+            });
+        }
         // The path of a type, or an imported one, that is not in the corpus.
         let outside = nested
             && ty.is_empty()
             && recv.split('.').all(kt_upper)
             && (recv.contains('.')
                 || kt_import(recv, r, self.fqn, true, declared).is_some_and(|id| id.is_empty()));
+        // A wildcard import tells no name: a method whose types are all those of the path.
+        let root = recv.split('.').next().unwrap_or_default();
+        if outside
+            && recv.contains('.')
+            && kt_path(root, caller, self.owner, types, top).is_empty()
+            && kt_import(root, r, self.fqn, true, declared).is_none()
+        {
+            let own = |id: &str, s| self.quals.get(id).is_some_and(|q| q.has_own(s));
+            tgt = by_name(&|id| recv.split('.').all(|s| own(id, s)));
+        }
         // `Box.Item()` names a nested type of a top-level one.
         (known || outside || self.nested.contains(&tgt)).then_some(tgt)
     }
@@ -5448,7 +5566,8 @@ impl<'a> Binder<'a, '_> {
                     None
                 };
                 let in_anon = lexical.is_some();
-                let lexical = lexical.or_else(|| self.kt_call(r, &c.caller_id, &c.recv, &c.callee));
+                let lexical = lexical
+                    .or_else(|| self.kt_call(r, &c.caller_id, &c.recv, &c.callee, &imported));
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
