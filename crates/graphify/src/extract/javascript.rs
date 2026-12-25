@@ -99,6 +99,10 @@ pub(crate) const TS_DESTRUCTURED_RECV: &str = "\x00td:";
 /// the file declares or imports by name, or not at all.
 pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
 
+/// The receiver of a bare call of a file's variable that holds what a module gives (#925): `\0`
+/// and a specifier for each module follow. After [`TS_RETURNED_RECV`] they do for a local.
+pub(crate) const JS_GIVEN_RECV: &str = "\x00gv:";
+
 /// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
 /// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
 /// classes the class inherits from (#491).
@@ -609,9 +613,34 @@ fn push_rel(b: &mut Builder, relation: Relation, source: &str, target: &str, loc
     });
 }
 
+/// The names in the expression `n` that its value can be or hold: not a function it calls, nor
+/// what a function in it reads.
+fn js_wrapped(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match n.kind() {
+        "identifier" | "shorthand_property_identifier" => {
+            out.insert(node_text(n, src).into_owned());
+        }
+        "arrow_function"
+        | "function_expression"
+        | "generator_function"
+        | "class"
+        | "member_expression" => {}
+        kind => {
+            for c in (0..n.named_child_count()).filter_map(|i| n.named_child(i)) {
+                let callee = matches!(kind, "call_expression" | "new_expression")
+                    && c.kind() == "identifier";
+                if !callee {
+                    js_wrapped(c, src, out);
+                }
+            }
+        }
+    }
+}
+
 impl Js {
     /// #925: marks the definitions that an ES module (a file with a top-level `import` or
-    /// `export`) does not export.
+    /// `export`) does not export. What an `export default` wraps or casts (`observer(Obs)`) is
+    /// exported.
     // ponytail: a function a module hangs on `window` or `globalThis` counts as not exported.
     fn js_private(&mut self, root: Node<'_>, src: &[u8]) {
         let mut module = false;
@@ -620,6 +649,9 @@ impl Js {
             module |= matches!(st.kind(), "import_statement" | "export_statement");
             if st.kind() != "export_statement" {
                 continue;
+            }
+            if let Some(v) = st.child_by_field_name("value") {
+                js_wrapped(v, src, &mut names);
             }
             let Some(d) = st.child_by_field_name("declaration") else {
                 // `export = f`
@@ -2753,9 +2785,8 @@ impl Js {
             }
             return;
         }
-        if self.js_news.is_local(c, &name) {
-            self.b
-                .call_recv(&body.caller_id, &name, TS_RETURNED_RECV, line(c));
+        if let Some(recv) = self.js_news.local_recv(c, &name, src) {
+            self.b.call_recv(&body.caller_id, &name, &recv, line(c));
             return;
         }
         self.b.call(&body.caller_id, &name, line(c));
@@ -2846,9 +2877,13 @@ impl Js {
                 if *caller_id == self.b.file_id && self.js_file_owns(&name) {
                     return;
                 }
-                if body.returned || self.js_news.is_local(c, &name) {
+                if body.returned {
                     self.b
                         .call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
+                    return;
+                }
+                if let Some(recv) = self.js_news.local_recv(c, &name, src) {
+                    self.b.call_recv(caller_id, &name, &recv, line(c));
                     return;
                 }
                 self.b.call(caller_id, &name, line(c));

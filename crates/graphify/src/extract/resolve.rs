@@ -35,8 +35,8 @@ use super::java::{
     java_type_path, java_without_later, resolve_java_chains,
 };
 use super::javascript::{
-    JS_FACTORY_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV,
-    TS_RETURNED_RECV, TS_TYPED_RECV,
+    JS_FACTORY_RECV, JS_GIVEN_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV,
+    TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV,
 };
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
@@ -6920,8 +6920,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                 let mut conf = Confidence::INFERRED;
                 // `this.field.m()` with a declared field type: bind to that type's `m` below.
                 let mut typed = String::new();
-                let returned = c.recv == TS_RETURNED_RECV;
-                if returned {
+                let returned = c.recv.starts_with(TS_RETURNED_RECV);
+                // #925: the modules a variable takes its value from.
+                let mut given = None;
+                if returned || c.recv.starts_with(JS_GIVEN_RECV) {
+                    given = c.recv.split_once(":\0").map(|(_, s)| s.to_string());
                     c.recv.clear();
                 }
                 // #569: the receiver is a function's own `require`.
@@ -8356,11 +8359,33 @@ impl<'a, 'j> Binder<'a, 'j> {
                         tgt.clear();
                     }
                 }
-                if (returned || self.private.contains(tgt.as_str()))
+                // #925: a variable that holds what a module gives calls a function of its file, or
+                // one that the module exports or, as CommonJS can, takes from an import.
+                let private = self.private.contains(tgt.as_str());
+                let gives = |spec: &str| {
+                    if spec.is_empty() {
+                        return !private;
+                    }
+                    let Some(f) = self.jm().file_of(r, spec) else {
+                        return false;
+                    };
+                    let file = text(id_file, &tgt);
+                    let imports = || {
+                        let of = self.imp_targets.get(&f).into_iter().flatten();
+                        of.flatten().any(|t| t == file)
+                    };
+                    file == f
+                        || ["default", &c.callee]
+                            .iter()
+                            .any(|n| self.jm().def(&f, n, true) == tgt)
+                        || !private && imports()
+                };
+                if (returned || private)
                     && c.recv.is_empty()
                     && langfamily::of(&r.file) == "jsts"
                     && text(id_file, &tgt) != r.file
                     && !sym_bound(&tgt)
+                    && !given.is_some_and(|specs| specs.split('\0').any(gives))
                 {
                     tgt.clear();
                 }

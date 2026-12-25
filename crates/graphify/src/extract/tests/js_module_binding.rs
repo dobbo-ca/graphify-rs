@@ -516,3 +516,111 @@ fn a_class_exported_under_another_name_keeps_its_edges() {
         assert!(has(&o, s, rel, t), "{s} {rel} {t}: {o:?}");
     }
 }
+
+// #925: what an `export default` wraps or casts is exported; a name it only reads is not.
+#[test]
+fn a_wrapped_default_export_is_no_private_function() {
+    for (def, value) in [
+        ("const F = () => 1;", "observer(F)"),
+        ("function F() {}", "React.memo(F)"),
+        ("class F {}", "connect(a => a)(F)"),
+        ("function F() {}", "F as React.FC<{}>"),
+        ("function F() {}", "styled(F)(s)"),
+    ] {
+        let o = resolve_src(&[
+            ("m.ts", &format!("{def}\nexport default {value};\n")),
+            (
+                "a.ts",
+                "import F from './m';\nexport function run() { F(); }\n",
+            ),
+        ]);
+        let got = calls_from(&o, "a.ts");
+        assert!(got.len() == 1, "{value} {o:?}");
+    }
+    let o = resolve_src(&[
+        (
+            "m.ts",
+            "function F() {}\nexport default make(F(), () => F());\n",
+        ),
+        (
+            "a.ts",
+            "import x from 'x';\nexport function run() { F(); }\n",
+        ),
+    ]);
+    assert_eq!(calls_from(&o, "a.ts"), [""; 0], "{o:?}");
+}
+
+// #925: a local that takes a function out of a module in any way calls it; one that takes the name
+// out of anything else does not.
+#[test]
+fn a_local_that_holds_what_a_module_gives_calls_it() {
+    let m = (
+        "m.js",
+        "export function go() {}\nfunction inner() {}\nexport const api = { inner };\nexport default { inner };\n",
+    );
+    let head = "import dflt, { api } from './m';\nimport React from 'react';\n";
+    for (body, to) in [
+        ("import('./m').then(({ go }) => go());", "go"),
+        (
+            "import('./m').then(function (m) { const { go } = m; go(); });",
+            "go",
+        ),
+        ("let go; ({ go } = await import('./m')); go();", "go"),
+        (
+            "let go; it(() => { go = require('./m').go; }); it(() => { go(); });",
+            "go",
+        ),
+        ("const { go } = await vi.importActual('./m'); go();", "go"),
+        (
+            "const m = jest.requireActual('./m'); const { go } = m; go();",
+            "go",
+        ),
+        (
+            "const [{ go }] = await Promise.all([import('./m')]); go();",
+            "go",
+        ),
+        (
+            "const go = await import('./m').then((m) => m.go); go();",
+            "go",
+        ),
+        ("const { go } = await import('./barrel'); go();", "go"),
+        ("const { go } = require('./cjs'); go();", "go"),
+        ("const { go } = await import(`./${x}`); go();", "go"),
+        ("const { go } = await load(); go();", "go"),
+        ("const { inner } = api; inner();", "inner"),
+        ("const { inner } = dflt; inner();", "inner"),
+        ("const { go } = React; go();", ""),
+        ("const { go } = require('./other'); go();", ""),
+        ("const { go } = lib(); go();", ""),
+        (
+            "const { go } = lib(); go(); { const { go } = require('./m'); }",
+            "",
+        ),
+        ("import('./m').then(() => {}); f(({ go }) => go());", ""),
+    ] {
+        let a = format!(
+            "{head}async function run() {{ {body} }}\nasync function load() {{ return import('./m'); }}\n"
+        );
+        let o = resolve_src(&[
+            m,
+            ("a.js", &a),
+            ("barrel.js", "export * from './m';\n"),
+            ("cjs.js", "module.exports = { ...require('./m') };\n"),
+            ("other.js", "export function no() {}\n"),
+        ]);
+        let mut got = calls_from(&o, "a.js:run()");
+        got.retain(|t| t.starts_with("m.js"));
+        let want: Vec<_> = (Some(to).filter(|t| !t.is_empty()).into_iter())
+            .map(|t| format!("m.js:{t}()"))
+            .collect();
+        assert_eq!(got, want, "{body} {o:?}");
+    }
+    let o = resolve_src(&[
+        m,
+        (
+            "a.js",
+            "import { api } from './m';\nconst { inner } = api;\nexport function run() { inner(); }\n",
+        ),
+    ]);
+    assert!(has(&o, "a.js:run()", "calls", "m.js:inner()"), "{o:?}");
+}
