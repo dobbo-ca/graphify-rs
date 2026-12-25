@@ -142,6 +142,12 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"query" | b"ask" | b"explain" if matches!(rest, [a] if a == "--help" || a == "-h") => {
             usage(stdout)
         }
+        // D-493: as upstream's help guard, a help flag anywhere runs nothing.
+        b"check-update" | b"provider"
+            if rest.iter().any(|a| a == "--help" || a == "-h" || a == "-?") =>
+        {
+            usage(stdout)
+        }
         b"query" if rest.is_empty() => return must_arg(stderr, "query <pattern>"),
         b"query" => main::cmd_query(rest, stdout, stderr),
         b"ask" => main::cmd_ask(rest, stdout, stderr),
@@ -270,7 +276,7 @@ usage:
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
-  graphify check-update <path>  say if <path>/graphify-out/needs_update flags a pending semantic re-extraction; always exits 0
+  graphify check-update <path>  say if <path>/graphify-out/needs_update flags a pending semantic re-extraction; exits 0 pending or not
   graphify provider list       custom LLM providers are not supported (the only semantic backend is bedrock)
   graphify version             print version"#
     )

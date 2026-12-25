@@ -373,11 +373,17 @@ pub(super) fn cmd_check_update(
         w!(stderr, "Usage: graphify check-update <path>\n")?;
         return Err(Error::Exit(1));
     };
+    // Python `Path("")` is `.`.
+    let arg = if arg.is_empty() { OsStr::new(".") } else { arg };
     let path = std::fs::canonicalize(arg)
         .or_else(|_| std::path::absolute(arg))
         .map_err(msg)?;
-    let root = go_lossy(path.as_os_str().as_encoded_bytes());
-    if Path::new(&out_dir_for(&root)).join("needs_update").exists() {
+    // A relative GRAPHIFY_OUT is under <path>, where upstream `watch` writes the flag, not under
+    // the current directory as in `out_dir_for`. An absolute one replaces <path> in `join`.
+    let out = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
+    if path.join(out).join("needs_update").exists() {
+        let root = go_lossy(path.as_os_str().as_encoded_bytes());
         w!(
             stdout,
             "[graphify check-update] Pending non-code changes in {root}.\n\
