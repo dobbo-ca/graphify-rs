@@ -3311,7 +3311,7 @@ fn import_edges<'r>(
                     }
                 }
                 // #871: a C# `using` of a namespace or type of the corpus ends on its node.
-                let cs = (im.up.first()).filter(|_| im.file.ends_with(".cs"));
+                let cs = (im.up.first()).filter(|_| has_ext(&im.file, ".cs"));
                 let cs = cs.and_then(|up| {
                     let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                     decls.using(up, &im.file)
@@ -10525,7 +10525,7 @@ impl<'a> CsDecls<'a> {
 fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     let mut types: HashMap<_, CsNamed> = HashMap::new();
     let mut spaces: HashMap<&str, Option<&str>> = HashMap::new();
-    for r in results.iter().filter(|r| r.file.ends_with(".cs")) {
+    for r in results.iter().filter(|r| has_ext(&r.file, ".cs")) {
         let names: HashMap<&str, &str> = (r.defs.iter())
             .map(|d| (d.id.as_str(), d.name.as_str()))
             .collect();
