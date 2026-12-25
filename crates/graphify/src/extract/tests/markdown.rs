@@ -595,3 +595,33 @@ fn test_reference_definition_of_a_source_file() {
     let used = "[src]: x.py\n# T\nsee [it][src]\n";
     assert_eq!(references_of(&files(used)), ["def x_py L3"]);
 }
+
+/// #934: a shortcut `[label]` and a link broken over two lines use the definition too; code, an
+/// image, the text of another link and a definition in a code block do not.
+#[test]
+fn test_shortcut_reference_to_a_source_file() {
+    let page = |doc: &str| {
+        references_of(&[
+            ("def.md", doc),
+            ("x.py", "def x(): pass\n"),
+            ("y.py", "def y(): pass\n"),
+            ("z.py", "def z(): pass\n"),
+        ])
+    };
+    let defs = "\n[x.py]: x.py\n[`y`]: y.py\n[the z]: z.py\n";
+    let used = format!("# T\nSee [x.py].\nand [`y`] too\n{defs}");
+    assert_eq!(page(&used), ["def x_py L2", "def y_py L3", "def y_py_y L3"]);
+    let broken = format!("see [it\nhere][x.py], [the\n  z] and [x.py]\n{defs}");
+    assert_eq!(page(&broken), ["def x_py L2", "def z_py L2"]);
+    for unused in [
+        "`a[x.py]`",
+        "![x.py]",
+        "![alt][x.py]",
+        "[x.py](https://e.org)",
+        "[x.py][gone]",
+        "\\[x.py]",
+    ] {
+        assert_eq!(page(&format!("{unused}\n{defs}")), [""; 0], "{unused}");
+    }
+    assert_eq!(page("[x]\n```\n[x]: x.py\n```\n"), [""; 0]);
+}

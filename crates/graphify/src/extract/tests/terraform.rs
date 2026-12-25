@@ -1209,3 +1209,36 @@ locals {
         ]
     );
 }
+
+/// #933: a `.context` passed through a function, parentheses or a splat is a label context; the
+/// other addresses in the call are not.
+#[test]
+fn test_context_in_a_call_933() {
+    for (value, want) in [
+        (
+            "one(module.l[*].context)",
+            &["inherits_context module_l"][..],
+        ),
+        ("one(module.l[*]).context", &["inherits_context module_l"]),
+        ("(module.l[0].context)", &["inherits_context module_l"]),
+        (
+            "merge(module.l.context, { a = var.a })",
+            &["inherits_context module_l", "references var_a"],
+        ),
+        (
+            "{ dir = module.l.context_dir, id = module.l.context.id }",
+            &["references module_l", "references module_l"],
+        ),
+    ] {
+        let src = format!("module \"s3\" {{\n  source  = \"a/b/c\"\n  context = {value}\n}}\n");
+        let res = extract_bytes("main.tf", src.as_bytes());
+        let got: Vec<String> = (res.edges.iter())
+            .filter(|e| e.source == "tf_module_s3" && e.relation.as_str() != "contains")
+            .map(|e| {
+                let to = e.target.trim_start_matches("tf_");
+                format!("{} {to}", e.relation.as_str())
+            })
+            .collect();
+        assert_eq!(got, want, "{value}");
+    }
+}

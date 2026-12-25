@@ -562,7 +562,7 @@ pub struct Result {
     pub path_refs: Vec<String>,
     /// #924: what a JSON config names by path, split by tabs: `e node loc path` for a relative
     /// `extends` of `nodes[node]`, `p loc target..` for an exact alias of `compilerOptions.paths`,
-    /// `b path` for its `baseUrl` and `x name` for the last `extends` (empty when it is no string).
+    /// `b path` for its `baseUrl` and `x name` for each `extends`.
     pub json_refs: Vec<String>,
 }
 

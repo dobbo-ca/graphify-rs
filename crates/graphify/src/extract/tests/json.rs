@@ -465,3 +465,54 @@ fn test_paths_alias_references_its_module() {
     let package = r#"{"extends": "pkg", "compilerOptions": {"paths": {"@api": ["./src/api.ts"]}}}"#;
     assert!(edges(&[api, ("tsconfig.json", package)]).is_empty());
 }
+
+/// #924: the `baseUrl` of an `extends` array is that of the last entry that has one, itself or by
+/// its own `extends`; an entry that is not known, or a cycle, before it gives no edge.
+#[test]
+fn test_paths_base_of_an_extends_array() {
+    let targets = |extends: &str| -> Vec<String> {
+        let app = format!(
+            r#"{{"extends": {extends}, "compilerOptions": {{"paths": {{"@api": ["./api.ts"]}}}}}}"#
+        );
+        let srcs = [
+            ("app/tsconfig.json", app.as_str()),
+            ("app/api.ts", "export const a = 1;\n"),
+            ("src/api.ts", "export const a = 1;\n"),
+            (
+                "cfg/base.json",
+                r#"{"compilerOptions": {"baseUrl": "../src"}}"#,
+            ),
+            ("cfg/mid.json", r#"{"extends": "./base.json"}"#),
+            (
+                "cfg/strict.json",
+                r#"{"compilerOptions": {"strict": true}}"#,
+            ),
+            ("cfg/loop.json", r#"{"extends": "./loop.json"}"#),
+        ];
+        let results = srcs.map(|(f, s)| extract_bytes(f, s.as_bytes()));
+        let files = srcs.map(|(f, _)| f.to_string());
+        crate::extract::resolve(&results, &files, 1)
+            .edges
+            .iter()
+            .filter(|e| e.relation == rel("references"))
+            .map(|e| e.target.to_string())
+            .collect()
+    };
+    for (extends, want) in [
+        (
+            r#"["../cfg/base.json", "../cfg/strict.json"]"#,
+            &["src_api_ts"][..],
+        ),
+        (
+            r#"["../cfg/mid.json", "../cfg/strict.json", "../cfg/strict.json"]"#,
+            &["src_api_ts"],
+        ),
+        (r#"["pkg", "../cfg/base.json"]"#, &["src_api_ts"]),
+        (r#"["../cfg/strict.json"]"#, &["app_api_ts"]),
+        (r#"["pkg", "../cfg/strict.json"]"#, &[]),
+        (r#"["../cfg/base.json", "pkg"]"#, &[]),
+        (r#""../cfg/loop.json""#, &[]),
+    ] {
+        assert_eq!(targets(extends), want, "{extends}");
+    }
+}

@@ -89,20 +89,19 @@ impl Tf<'_> {
             let key = tf_child(c, "identifier", src);
             // D-043: `provider = aws.west` in a resource/data/module block names a provider node.
             let is_provider = in_block && key == "provider";
-            let rel2 = match &*key {
+            // #933: a label context is what a null-label module takes, or the `context` of
+            // another module or variable that a wrapper of one passes on.
+            let context = btype == "module" && key == "context";
+            let all_context =
+                context && (null_label || trim_space(&node_text(c, src)).ends_with(".context"));
+            let relation = |v: Node<'_>| match &*key {
                 "depends_on" => Relation::DEPENDS_ON,
-                // #933: a label context is what a null-label module takes, or the `context` of
-                // another module or variable that a wrapper of one passes on.
-                "context"
-                    if null_label
-                        || btype == "module"
-                            && trim_space(&node_text(c, src)).ends_with(".context") =>
-                {
+                _ if all_context || context && takes_context(v, src) => {
                     model::rel("inherits_context")
                 }
                 _ => Relation::REFERENCES,
             };
-            self.expr_refs(src_id, Some(c), rel2, is_provider, line(c));
+            self.expr_refs(src_id, Some(c), relation, is_provider, line(c));
             true
         });
     }
@@ -113,7 +112,7 @@ impl Tf<'_> {
         &mut self,
         src_id: &str,
         node: Option<Node<'_>>,
-        relation: Relation,
+        relation: impl Fn(Node<'_>) -> Relation,
         is_provider: bool,
         loc: Loc,
     ) {
@@ -134,7 +133,7 @@ impl Tf<'_> {
                     self.res.edges.push(Edge {
                         source: src_id.into(),
                         target: tgt.into(),
-                        relation,
+                        relation: relation(v),
                         confidence: Confidence::EXTRACTED,
                         source_file: self.rel_f,
                         source_location: loc,
@@ -288,7 +287,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         let k = format!("local.{key}");
                         let id = t.def(&k, &k, line(a));
                         // The name of a local (`depends_on`, `context`) is no meta-argument.
-                        t.expr_refs(&id, Some(a), Relation::REFERENCES, false, line(a));
+                        t.expr_refs(&id, Some(a), |_| Relation::REFERENCES, false, line(a));
                     }
                 }
                 _ => {}
@@ -639,6 +638,20 @@ pub(super) fn tf_ref_address(var_expr: Node<'_>, src: &[u8]) -> String {
         _ if parts.len() >= 2 => format!("{}.{}", parts[0], parts[1]),
         _ => String::new(),
     }
+}
+
+/// Whether the reference `var_expr` ends in `.context`: `module.x.context`, `module.x[*].context`.
+fn takes_context(var_expr: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = var_expr.parent() else {
+        return false;
+    };
+    (0..parent.child_count())
+        .filter_map(|i| parent.child(i))
+        .skip_while(|c| !c.equals(var_expr))
+        .skip(1)
+        .take_while(|c| matches!(c.kind(), "get_attr" | "index" | "splat"))
+        .last()
+        .is_some_and(|c| node_text(c, src).ends_with(".context"))
 }
 
 /// Go `firstIdent`.

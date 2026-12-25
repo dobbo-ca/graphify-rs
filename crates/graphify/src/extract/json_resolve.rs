@@ -85,22 +85,39 @@ fn local_config(from: &str, name: &str, corpus: &Corpus) -> Option<String> {
 }
 
 /// Upstream `_paths_base`: the directory the `paths` of a config are relative to: the nearest
-/// `baseUrl` of it and the configs it extends, else its own directory. `None` when it extends a
-/// config out of the corpus, which could hold a `baseUrl`.
+/// `baseUrl` of it and the configs it extends, a later one before an earlier one, else its own
+/// directory. `None` when a config out of the corpus, which could hold a `baseUrl`, comes first,
+/// or when a config extends itself.
 fn paths_base(config: &str, facts: &HashMap<&str, &[String]>, corpus: &Corpus) -> Option<String> {
-    let mut seen = HashSet::new();
-    let mut at = config.to_string();
-    while seen.insert(at.clone()) {
+    // Each config read, and whether all that it extends is read too.
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut todo = vec![(Some(config.to_string()), false)];
+    while let Some((at, done)) = todo.pop() {
+        let at = at?;
+        if done {
+            seen.insert(at, true);
+            continue;
+        }
+        match seen.insert(at.clone(), false) {
+            None => {}
+            Some(false) => return None,
+            Some(true) => {
+                seen.insert(at, true);
+                continue;
+            }
+        }
         let own = facts.get(at.as_str()).copied().unwrap_or_default();
-        let get = |kind: &str| own.iter().find_map(|f| f.strip_prefix(kind));
-        if let Some(b) = get("b\t").filter(|b| !b.is_empty()) {
+        let base = own.iter().find_map(|f| f.strip_prefix("b\t"));
+        if let Some(b) = base.filter(|b| !b.is_empty()) {
             // An absolute one is outside the corpus.
             return (!b.starts_with('/')).then(|| path::join(&[&path::dir(&at), b]));
         }
-        match get("x\t") {
-            None => return Some(path::dir(config)),
-            Some(name) => at = local_config(&at, name, corpus)?,
-        }
+        let extends = own.iter().filter_map(|f| f.strip_prefix("x\t"));
+        let bases: Vec<_> = extends
+            .map(|n| (local_config(&at, n, corpus), false))
+            .collect();
+        todo.push((Some(at), true));
+        todo.extend(bases);
     }
-    None
+    Some(path::dir(config))
 }

@@ -1,6 +1,7 @@
 //! Port of `markdown.go`: the regexp-based Markdown extractor. Filled by
 //! graphify-rs-ihc.17.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
@@ -23,6 +24,9 @@ static MD_REF_DEF: LazyLock<Regexp> =
 /// `[text][label]` and `[label][]`; with the first group an image embed.
 static MD_REF_USE: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"(!)?\[([^\]]*)\]\[([^\]]*)\]"));
+/// #934: one pair of brackets; with the first group an image embed or no link.
+static MD_BRACKET: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"([!\\])?\[([^\[\]]+)\]"));
 
 /// Go `mdWikilink`: a `[[target]]` wikilink, without its `#section` or `|alias`.
 static MD_WIKILINK: LazyLock<Regexp> =
@@ -128,9 +132,10 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     let mut seen: HashSet<String> = HashSet::from([concept_id.clone()]);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut block = Block::default();
-    // ponytail: the shortcut form `[label]` is no use site; add it if a document needs it.
+    let mut defs_block = Block::default();
     let ref_defs: BTreeMap<String, String> = body
         .split('\n')
+        .filter(|l| defs_block.read(l).is_some())
         .filter_map(|l| MD_REF_DEF.find_string_submatch(l))
         .map(|m| (to_lower(m[1].unwrap_or("")), m[2].unwrap_or("").to_string()))
         .collect();
@@ -149,7 +154,8 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         );
     }
 
-    for (i, line_text) in body.split('\n').enumerate() {
+    let mut body_lines = body.split('\n').enumerate().peekable();
+    while let Some((i, line_text)) = body_lines.next() {
         let n = (offset + i + 1) as i64;
         let loc = line(n);
         let Some(markdown) = block.read(line_text) else {
@@ -167,6 +173,11 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             }
         }
         add_ref_uses(refs, &concept_id, rel, line_text, loc, &ref_defs);
+        if !ref_defs.is_empty() {
+            for label in shortcuts(line_text, body_lines.peek().map_or("", |(_, l)| l)) {
+                add_ref_use(refs, &concept_id, rel, &label, loc, &ref_defs);
+            }
+        }
         for m in MD_CODE_SPAN.find_all_string_submatch(line_text, -1) {
             let sym = trim_space(m[1].unwrap_or(""));
             if !sym.is_empty() && !sym.contains([' ', '\t']) {
@@ -282,13 +293,61 @@ fn add_ref_uses(
             continue;
         }
         let label = m[3].filter(|l| !l.is_empty()).or(m[2]).unwrap_or("");
-        if let Some(target) = ref_defs.get(&to_lower(label)) {
-            add_ref(refs, from_id, rel, target, loc, false);
-            if let Some(r) = refs.last_mut() {
-                r.cite_only = true;
-            }
+        add_ref_use(refs, from_id, rel, label, loc, ref_defs);
+    }
+}
+
+/// Records the use of the reference `label`, if it is defined.
+fn add_ref_use(
+    refs: &mut Vec<MdRef>,
+    from_id: &str,
+    rel: &str,
+    label: &str,
+    loc: Loc,
+    ref_defs: &BTreeMap<String, String>,
+) {
+    if let Some(target) = ref_defs.get(&to_lower(label)) {
+        add_ref(refs, from_id, rel, target, loc, false);
+        if let Some(r) = refs.last_mut() {
+            r.cite_only = true;
         }
     }
+}
+
+/// #934: the labels of the links that [`MD_REF_USE`] does not find in `line_text`: the shortcut
+/// `[label]`, and the `[label]` of a `[text][label]` whose text begins on the line before. A pair
+/// of brackets can end on the `next` line.
+fn shortcuts(line_text: &str, next: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !line_text.contains('[') || MD_REF_DEF.match_string(line_text) {
+        return out;
+    }
+    let line_text = line_text.trim_end_matches(gostd::unicode::is_space);
+    let mut text = Cow::Borrowed(line_text);
+    if line_text.rfind('[') > line_text.rfind(']') {
+        let next = next.trim_start_matches(gostd::unicode::is_space);
+        text = format!("{line_text} {next}").into();
+    }
+    let code = MD_CODE_SPAN.find_all_string_index(&text, -1);
+    let mut end = 0;
+    for m in MD_BRACKET.find_all_submatch_index(text.as_bytes(), -1) {
+        let (Some((from, to)), Some((a, b))) = (m[0], m[2]) else {
+            continue;
+        };
+        // The label of a full reference or image, whose text is on this line.
+        let is_label = from == end && end > 0;
+        end = to;
+        let rest = &text[to..];
+        // The text of an inline link or of a full reference.
+        let is_text = rest.starts_with('(') || rest.starts_with('[') && !rest.starts_with("[]");
+        let in_code = code[..code.partition_point(|&(s, _)| s < from)]
+            .last()
+            .is_some_and(|c| from < c.1);
+        if m[1].is_none() && !is_label && !is_text && !in_code && from < line_text.len() {
+            out.push(text[a..b].to_string());
+        }
+    }
+    out
 }
 
 /// Go `addRef`: records `target`, trimmed, as an MDRef of the concept node unless it is empty.

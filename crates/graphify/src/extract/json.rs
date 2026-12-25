@@ -292,10 +292,8 @@ fn tsconfig_facts(doc: Node<'_>, src: &[u8], out: &mut Vec<String>) {
         Some(v) if v.kind() == "string" => {
             out.push(format!("x\t{}", json_string_content(v, src)));
         }
-        // A later entry overrides an earlier one, so the last wins.
         Some(v) if v.kind() == "array" => {
-            let last = json_strings(v, src).pop().unwrap_or_default();
-            out.push(format!("x\t{last}"));
+            out.extend(json_strings(v, src).iter().map(|name| format!("x\t{name}")));
         }
         _ => {}
     }
