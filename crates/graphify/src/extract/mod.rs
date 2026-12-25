@@ -32,6 +32,7 @@ mod jsworkspace;
 mod julia;
 pub mod kinds;
 mod kotlin;
+mod kotlin_calls;
 mod lua;
 mod manifest;
 mod markdown;

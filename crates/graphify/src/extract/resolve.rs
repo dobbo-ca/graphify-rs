@@ -24,7 +24,8 @@ use super::dispatch::{
     resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
 };
 use super::extract::{
-    DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef, is_kotlin,
+    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef,
+    is_kotlin,
 };
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
@@ -37,6 +38,7 @@ use super::javascript::{
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::kotlin::kt_upper;
+use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_pick, kt_sigs};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
@@ -870,6 +872,9 @@ fn resolve_all(
                 }
                 let name = im.spec.rsplit('.').next().unwrap_or_default();
                 jvm_imp.insert(k2(&r.file, name), id.clone());
+                for alias in &im.binds {
+                    jvm_imp.insert(k2(&r.file, alias), id.clone());
+                }
                 jvm_hit.insert(k2(&r.file, &im.spec));
                 let mut edge = |target: String| {
                     jvm_edges.push(Edge {
@@ -1141,6 +1146,7 @@ fn resolve_all(
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
+    let kt_class = kt_classes(results.iter().map(|r| &**r));
     // D-394: the superclass of each Kotlin and Java type, as its name is written there.
     let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
@@ -1804,6 +1810,20 @@ fn resolve_all(
             {
                 tgt.clear();
             }
+            // D-564: a class with only secondary constructors names its superclass without `()`.
+            let superclass;
+            let t = if t.relation == "implements"
+                && kt_class.contains(tgt.as_str())
+                && kt_class.contains(t.from_id.as_str())
+            {
+                superclass = TypeRef {
+                    relation: "inherits".into(),
+                    ..t.clone()
+                };
+                &superclass
+            } else {
+                t
+            };
             let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
@@ -2282,6 +2302,7 @@ fn resolve_all(
     } else {
         java_arities(results)
     };
+    let kt_sigs = kt_sigs(results.iter().map(|r| &**r));
     let no_recursion: HashSet<&str> = results
         .iter()
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
@@ -2353,6 +2374,7 @@ fn resolve_all(
         fqn: &fqn,
         java_types: &java_types,
         jovl: &jovl,
+        kt_sigs: &kt_sigs,
         no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
@@ -5196,6 +5218,8 @@ struct Binder<'a, 'j> {
     java_types: &'a NamesIn,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
+    /// D-564: the parameters of each Kotlin method.
+    kt_sigs: &'a HashMap<String, KtSig>,
     /// #442: see `Result::no_recursion`.
     no_recursion: &'a HashSet<&'a str>,
     /// Rust, Python and Kotlin `Def`s whose node is not a function: a type that took the id of a
@@ -5302,6 +5326,16 @@ impl<'a> Binder<'a, '_> {
         find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
     }
 
+    /// D-564: whether a call with `args` fits the Kotlin method `id` or an overload of it. What is
+    /// not known fits.
+    fn kt_fits(&self, id: &str, args: Option<&KtCall>) -> bool {
+        let fits = |id: &str| {
+            args.zip(self.kt_sigs.get(id))
+                .is_none_or(|(args, sig)| sig.fits(args))
+        };
+        fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
+    }
+
     /// D-394: a Kotlin call that a nested type makes or that names one: a bare name is a member of
     /// the type around the caller, else of the next one out, a base's before that, else what the
     /// file imports by that name; a receiver is a type found the same way. `Some("")`, no edge, when
@@ -5309,11 +5343,11 @@ impl<'a> Binder<'a, '_> {
     fn kt_call(
         &self,
         r: &Result,
-        caller: &str,
-        recv: &str,
-        name: &str,
+        c: &CallText,
+        args: Option<&KtCall>,
         imported: &ImportedSet<'_>,
     ) -> Option<String> {
+        let (caller, recv, name) = (c.caller_id.as_str(), c.recv.as_str(), c.callee.as_str());
         if self.nested.is_empty() || !is_kotlin(&r.file) {
             return None;
         }
@@ -5338,11 +5372,17 @@ impl<'a> Binder<'a, '_> {
             // none; the rest sees the types, the companion and an `object`.
             let is_static = |id: &str| self.kt_static.contains(id);
             let mut reach = !is_static(caller);
+            // D-564: an anonymous object, which a function owns. Its base outside the corpus does
+            // not hide the type around it, as in Java (D-242).
+            let anon = |k: &str| {
+                let o = text(self.owner, k);
+                is_type(k) && self.kt_inner.contains(k) && !o.is_empty() && !is_type(o)
+            };
             for k in kt_scopes(caller, self.owner) {
                 let all = reach || is_static(k);
                 let seen = std::cell::Cell::new(false);
                 let tgt = on(k, name, false, &|id| {
-                    let ok = all || is_type(id) || is_static(id);
+                    let ok = (all || is_type(id) || is_static(id)) && self.kt_fits(id, args);
                     seen.set(seen.get() || ok);
                     ok
                 });
@@ -5350,10 +5390,14 @@ impl<'a> Binder<'a, '_> {
                 if !tgt.is_empty() || seen.get() {
                     return (nested || self.nested.contains(tgt.as_str())).then_some(tgt);
                 }
-                if open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
+                if !anon(k) && open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
                     break;
                 }
-                reach &= !is_type(k) || self.kt_inner.contains(k);
+                reach &= if is_type(k) {
+                    self.kt_inner.contains(k)
+                } else {
+                    !is_static(k)
+                };
             }
             return kt_import(name, r, self.fqn, false, declared)
                 .filter(|id| nested || self.nested.contains(id.as_str()));
@@ -5575,6 +5619,11 @@ impl<'a> Binder<'a, '_> {
                 HashMap::new()
             } else {
                 java_argc(r, "k")
+            };
+            let kt_calls = if is_kotlin(&r.file) {
+                kt_file_calls(r)
+            } else {
+                HashMap::new()
             };
             let typed_recv: HashMap<usize, (&str, bool)> = r
                 .go_typed
@@ -6198,8 +6247,7 @@ impl<'a> Binder<'a, '_> {
                     None
                 };
                 let in_anon = lexical.is_some();
-                let lexical = lexical
-                    .or_else(|| self.kt_call(r, &c.caller_id, &c.recv, &c.callee, &imported));
+                let lexical = lexical.or_else(|| self.kt_call(r, &c, kt_calls.get(&i), &imported));
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
@@ -7029,6 +7077,18 @@ impl<'a> Binder<'a, '_> {
                     };
                     tgt = java_pick(self.jovl, &tgt, argc);
                 }
+                // D-564: the arguments pick the Kotlin overload.
+                let mut kt_unsure = false;
+                if let (Some(args), Some(group)) = (kt_calls.get(&i), self.jovl.get(&tgt)) {
+                    let group: Vec<_> = (group.iter())
+                        .filter_map(|(id, _, _)| Some((id.as_str(), self.kt_sigs.get(id)?)))
+                        .collect();
+                    let pick = kt_pick(&group, args);
+                    kt_unsure = pick.is_none_or(|(_, sure)| !sure);
+                    if let Some((id, _)) = pick {
+                        tgt = id.to_string();
+                    }
+                }
                 if tgt.is_empty()
                     && let Some(t) = var_recv.get(&i)
                 {
@@ -7091,6 +7151,7 @@ impl<'a> Binder<'a, '_> {
                 // #442: a function that calls itself keeps the edge, where upstream does.
                 // An overload that calls its name calls another signature.
                 let recursion = tgt == c.caller_id
+                    && !kt_unsure
                     && !prop
                     && !ind
                     && {

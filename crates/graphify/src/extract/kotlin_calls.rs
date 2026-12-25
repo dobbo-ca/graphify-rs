@@ -1,0 +1,674 @@
+//! What a Kotlin call site says (#864): the names a function binds, which hide a member of the
+//! name, and the arguments of a call, which pick the overload it means (D-564).
+
+use std::collections::{HashMap, HashSet};
+
+use arborist::Node;
+
+use super::builder::node_text;
+use super::extract::Result;
+use super::kotlin::{KT_BUILTIN, kt_children, kt_first};
+
+/// What a name stands for in a part of a function.
+#[derive(Clone, Copy)]
+enum Bound<'t> {
+    /// A parameter or local: its written type and its initializer.
+    Var(Option<Node<'t>>, Option<Node<'t>>),
+    /// A local function.
+    Fun,
+    /// A method that a type written in the function declares.
+    Member,
+}
+
+/// A binding and the bytes of the file it holds for.
+struct Bind<'t> {
+    from: u32,
+    to: u32,
+    what: Bound<'t>,
+}
+
+/// The top-level types of a file (whether each is a `fun interface`) and its type aliases.
+type FileTypes<'t> = (HashMap<String, bool>, HashMap<String, Node<'t>>);
+
+/// The names that a function, and the functions and types written in it, bind.
+pub(super) struct KtNames<'t> {
+    binds: HashMap<String, Vec<Bind<'t>>>,
+}
+
+/// The type or expression after the token `sep` of `n`.
+fn after<'t>(n: Node<'t>, sep: &str) -> Option<Node<'t>> {
+    let mut kids = (0..n.child_count()).filter_map(|i| n.child(i));
+    kids.find(|c| c.kind() == sep)?;
+    kids.find(|c| c.is_named() && !c.kind().ends_with("comment"))
+}
+
+impl<'t> KtNames<'t> {
+    pub(super) fn new(fun: Node<'t>, src: &[u8]) -> Self {
+        let mut out = KtNames {
+            binds: HashMap::new(),
+        };
+        // A node, what is around it, the place its names hold from and its property.
+        let mut stack = vec![(fun, fun, None, None)];
+        while let Some((n, scope, from, property)) = stack.pop() {
+            let mut bind = |name: Option<Node<'t>>, from, to, what| {
+                if let Some(name) = name {
+                    let v: &mut Vec<_> = out
+                        .binds
+                        .entry(node_text(name, src).into_owned())
+                        .or_default();
+                    v.push(Bind { from, to, what });
+                }
+            };
+            let in_type = matches!(scope.kind(), "class_body" | "enum_class_body");
+            // What is around the children, and for the names that `n` declares.
+            let (mut around, mut at, mut prop) = (n, None, None);
+            match n.kind() {
+                "property_declaration" | "when_subject" => {
+                    // A property of a type is seen in all of it.
+                    let from = if in_type {
+                        scope.start_byte()
+                    } else {
+                        n.end_byte()
+                    };
+                    (around, at, prop) = (scope, Some(from), Some(n));
+                }
+                "multi_variable_declaration" => (around, at) = (scope, from),
+                "lambda_parameters" | "function_value_parameters" => around = scope,
+                "variable_declaration" | "parameter" => {
+                    let init = property.and_then(|p| after(p, "="));
+                    let what = Bound::Var(after(n, ":"), init);
+                    let from = from.unwrap_or(n.end_byte());
+                    bind(kt_first(n, "identifier"), from, scope.end_byte(), what);
+                }
+                "catch_block" => {
+                    let what = Bound::Var(after(n, ":"), None);
+                    bind(
+                        kt_first(n, "identifier"),
+                        n.start_byte(),
+                        n.end_byte(),
+                        what,
+                    );
+                }
+                "function_declaration" if n != fun => {
+                    let name = n.child_by_field_name("name");
+                    if in_type {
+                        bind(name, scope.start_byte(), scope.end_byte(), Bound::Member);
+                    } else {
+                        bind(name, n.start_byte(), scope.end_byte(), Bound::Fun);
+                    }
+                }
+                _ => {}
+            }
+            // The parameters of a function type are no names.
+            for c in kt_children(n).filter(|c| c.kind() != "function_type") {
+                let name = c.kind().ends_with("variable_declaration");
+                stack.push((c, around, at.filter(|_| name), prop.filter(|_| name)));
+            }
+        }
+        out
+    }
+
+    /// The innermost binding of `name` that `ok` holds for at the byte `at`.
+    // ponytail: a scan of the bindings of one name; sort them if a generated file has thousands
+    fn at(&self, name: &str, at: u32, ok: impl Fn(&Bound<'t>) -> bool) -> Option<&Bind<'t>> {
+        (self.binds.get(name)?.iter())
+            .filter(|b| b.from <= at && at < b.to && ok(&b.what))
+            .max_by_key(|b| b.from)
+    }
+
+    /// The parameter or local `name` at `c`: `Some(None)` for one without a written type.
+    pub(super) fn var(&self, name: &str, c: Node<'_>) -> Option<Option<Node<'t>>> {
+        let var = |b: &Bound<'_>| matches!(b, Bound::Var(..));
+        match self.at(name, c.start_byte(), var)?.what {
+            Bound::Var(t, _) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether the bare call `c` of `name` in `fun` calls, or may call, a value or function that a
+    /// function binds, or a method of a type written in `fun`, and so no declaration of the name.
+    pub(super) fn hides(&self, name: &str, c: Node<'_>, fun: Node<'_>, src: &[u8]) -> bool {
+        let Some(b) = self.at(name, c.start_byte(), |_| true) else {
+            return false;
+        };
+        match b.what {
+            Bound::Fun => true,
+            Bound::Member => fun.start_byte() < b.from || b.to < fun.end_byte(),
+            Bound::Var(None, init) => init.is_none_or(|i| kt_literal(i, src).is_none()),
+            Bound::Var(Some(t), _) => self.takes(t, c, &file_types(c, src), src),
+        }
+    }
+
+    /// Whether a value of the type `t` can be what `c` calls.
+    fn takes<'a>(&self, mut t: Node<'a>, c: Node<'_>, file: &FileTypes<'a>, src: &[u8]) -> bool {
+        // Bounded so aliases of each other can't hang.
+        for _ in 0..16 {
+            match t.kind() {
+                "nullable_type" | "parenthesized_type" => match t.named_child(0) {
+                    Some(inner) => t = inner,
+                    None => return true,
+                },
+                "user_type" => {
+                    let name = path(t, src);
+                    match file.1.get(&name) {
+                        Some(alias) => t = *alias,
+                        // Another type can be an alias of a function type, or have an `invoke`.
+                        None => return !KT_BUILTIN.contains(name.as_str()),
+                    }
+                }
+                "function_type" => return self.accepts(t, c, file, src),
+                _ => return true,
+            }
+        }
+        true
+    }
+
+    /// Upstream `_kotlin_callback_inputs`: whether the function type `f` can take the arguments of
+    /// `c`. What the file does not tell is a yes: no edge then.
+    fn accepts(&self, f: Node<'_>, c: Node<'_>, file: &FileTypes<'_>, src: &[u8]) -> bool {
+        // The receiver of `T.(Int) -> Unit` may be implicit or the first argument.
+        if kt_children(f).any(|c| c.kind() == ".") {
+            return true;
+        }
+        let Some(slots) = kt_first(f, "function_type_parameters") else {
+            return true;
+        };
+        let slots: Vec<_> = kt_children(slots)
+            .filter(|s| s.is_named() && !s.kind().ends_with("comment"))
+            .collect();
+        let (args, lambdas) = call_args(c, src);
+        if args.len() + lambdas != slots.len() {
+            return false;
+        }
+        let types = &file.0;
+        slots.iter().enumerate().all(|(i, slot)| {
+            let arg = args.get(i);
+            // A function value has no named arguments and no `vararg`.
+            if arg.is_some_and(|(name, value)| !name.is_empty() || value.is_none()) {
+                return false;
+            }
+            let slot = if slot.kind() == "parameter" {
+                after(*slot, ":")
+            } else {
+                Some(*slot)
+            };
+            let Some(want) = slot.and_then(|s| plain(s, file, src)) else {
+                return true;
+            };
+            let basic = LITERALS.contains(&want.as_str());
+            let known = basic || types.contains_key(&want);
+            let Some(value) = arg.and_then(|a| a.1).map(unwrapped) else {
+                return !known || types.get(&want) == Some(&true);
+            };
+            if value.kind() == "lambda_literal" {
+                return !known || types.get(&want) == Some(&true);
+            }
+            if let Some((t, _)) = kt_literal(value, src) {
+                return !known || fits(t, &want);
+            }
+            let is = (value.kind() == "identifier")
+                .then(|| self.var(&node_text(value, src), c))
+                .flatten()
+                .flatten()
+                .and_then(|t| plain(t, file, src));
+            !known || is.is_none_or(|is| is == want || !LITERALS.contains(&is.as_str()))
+        })
+    }
+}
+
+/// The name of the type `t` behind its aliases, or `None` when the file does not tell it.
+fn plain<'a>(mut t: Node<'a>, file: &FileTypes<'a>, src: &[u8]) -> Option<String> {
+    for _ in 0..16 {
+        if t.kind() == "nullable_type" {
+            t = t.named_child(0)?;
+        }
+        if t.kind() != "user_type" {
+            return None;
+        }
+        let name = path(t, src);
+        let around = std::iter::successors(Some(t), |n| n.parent());
+        let own = |n: Node<'_>| {
+            kt_first(n, "type_parameters").is_some_and(|l| {
+                kt_children(l)
+                    .filter_map(|p| kt_first(p, "identifier"))
+                    .any(|p| node_text(p, src) == name)
+            })
+        };
+        if around.into_iter().any(own) {
+            return None;
+        }
+        match file.1.get(&name) {
+            Some(alias) => t = *alias,
+            None => return Some(name.strip_prefix("kotlin.").unwrap_or(&name).to_string()),
+        }
+    }
+    None
+}
+
+// ponytail: read again for each call of a parameter with a type; keep it per file if one is slow
+fn file_types<'t>(at: Node<'t>, src: &[u8]) -> FileTypes<'t> {
+    let root = std::iter::successors(Some(at), |n| n.parent()).last();
+    let mut out = FileTypes::default();
+    for n in root.into_iter().flat_map(kt_children) {
+        let name = kt_first(n, "identifier").map(|c| node_text(c, src).into_owned());
+        match n.kind() {
+            "class_declaration" | "object_declaration" => {
+                let sam = kt_children(n).any(|c| c.kind() == "fun");
+                out.0.extend(name.map(|name| (name, sam)));
+            }
+            "type_alias" => out.1.extend(name.zip(after(n, "="))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The dotted name of a `user_type`, without type arguments.
+fn path(t: Node<'_>, src: &[u8]) -> String {
+    kt_children(t)
+        .filter(|c| c.kind() == "identifier")
+        .map(|c| node_text(c, src))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `n` without its parentheses and labels.
+fn unwrapped(mut n: Node<'_>) -> Node<'_> {
+    while matches!(
+        n.kind(),
+        "parenthesized_expression" | "labeled_expression" | "annotated_expression"
+    ) && let Some(c) = kt_children(n)
+        .filter(|c| c.is_named() && !c.kind().ends_with("comment"))
+        .last()
+    {
+        n = c;
+    }
+    n
+}
+
+/// The types a literal can have.
+const LITERALS: [&str; 9] = [
+    "Int", "Long", "Short", "Byte", "Double", "Float", "String", "Char", "Boolean",
+];
+
+/// Whether a literal of the type `lit` can be a `want`, one of [`LITERALS`].
+fn fits(lit: &str, want: &str) -> bool {
+    lit == want || lit == "Int" && matches!(want, "Long" | "Short" | "Byte")
+}
+
+/// The type of the literal `n`, and the value of an `Int`.
+fn kt_literal(n: Node<'_>, src: &[u8]) -> Option<(&'static str, Option<i128>)> {
+    let text = node_text(n, src);
+    match n.kind() {
+        "string_literal" | "multiline_string_literal" => Some(("String", None)),
+        "character_literal" => Some(("Char", None)),
+        "boolean_literal" => Some(("Boolean", None)),
+        "identifier" if matches!(&*text, "true" | "false") => Some(("Boolean", None)),
+        "float_literal" if text.ends_with(['f', 'F']) => Some(("Float", None)),
+        "float_literal" => Some(("Double", None)),
+        "number_literal" => {
+            let digits = text.replace('_', "").to_lowercase();
+            if digits.trim_end_matches('l').ends_with('u') {
+                return None;
+            }
+            let value = if let Some(hex) = digits.strip_prefix("0x") {
+                i128::from_str_radix(hex, 16)
+            } else if let Some(bits) = digits.strip_prefix("0b") {
+                i128::from_str_radix(bits, 2)
+            } else {
+                digits.parse()
+            };
+            // One with an `L`, or past the range of `Int`.
+            Some(match value {
+                Ok(v) if v <= i128::from(i32::MAX) => ("Int", Some(v)),
+                _ => ("Long", None),
+            })
+        }
+        "unary_expression" if matches!(n.child(0)?.kind(), "-" | "+") => {
+            let number = n
+                .child_by_field_name("argument")
+                .or_else(|| n.named_child(0))?;
+            let minus = n.child(0)?.kind() == "-";
+            match kt_literal(number, src)? {
+                ("Int", Some(v)) => Some(("Int", Some(if minus { -v } else { v }))),
+                (t @ ("Long" | "Float" | "Double"), v) => Some((t, v)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `n` is the call that a trailing lambda adds around another (`f(1) { }`).
+fn lambda_wrapper(n: Node<'_>) -> bool {
+    n.kind() == "call_expression"
+        && n.child_count() == 2
+        && n.child(0).is_some_and(|c| c.kind() == "call_expression")
+        && n.child(1).is_some_and(|c| c.kind() == "annotated_lambda")
+}
+
+/// The arguments in the parentheses of the call `c`, each its name or "" and its value (`None` for
+/// a spread), and the number of trailing lambdas.
+fn call_args<'t>(c: Node<'t>, src: &[u8]) -> (Vec<(String, Option<Node<'t>>)>, usize) {
+    let mut lambdas = 0;
+    let mut top = c;
+    while let Some(p) = top.parent().filter(|p| lambda_wrapper(*p)) {
+        lambdas += 1;
+        top = p;
+    }
+    let mut args = Vec::new();
+    for k in kt_children(c) {
+        match k.kind() {
+            "annotated_lambda" => lambdas += 1,
+            "value_arguments" => {
+                for a in kt_children(k).filter(|a| a.kind() == "value_argument") {
+                    let kids: Vec<_> = kt_children(a).collect();
+                    let spread = |x: &Node<'_>| matches!(x.kind(), "*" | "spread_expression");
+                    args.push(if kids.iter().any(spread) {
+                        (String::new(), None)
+                    } else if let [name, eq, value, ..] = kids[..]
+                        && eq.kind() == "="
+                    {
+                        (node_text(name, src).into_owned(), Some(value))
+                    } else {
+                        let value = kids.iter().find(|x| x.is_named()).copied();
+                        (String::new(), value.or(Some(a)))
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (args, lambdas)
+}
+
+/// The arguments of a call.
+pub(crate) struct KtCall {
+    /// Only the functions of a companion are in scope.
+    companion: bool,
+    lambdas: usize,
+    /// The name or "", the type of a literal, `*` for a spread, or "", and the value of an `Int`.
+    args: Vec<(String, String, Option<i128>)>,
+}
+
+/// The line of `Result::java_ovl` for the call `c`, number `i`: `c`, the number, `c` when only
+/// functions of a companion are in scope, the trailing lambdas, then `name:type` of each argument,
+/// `Int=5` for a known value.
+pub(super) fn call_line(i: usize, c: Node<'_>, companion: bool, src: &[u8]) -> String {
+    let (args, lambdas) = call_args(c, src);
+    let mut s = format!("c\t{i}\t{}\t{lambdas}", if companion { "c" } else { "" });
+    for (name, value) in args {
+        s += &format!("\t{name}:");
+        match value.map(|v| kt_literal(v, src)) {
+            None => s.push('*'),
+            Some(Some((t, Some(v)))) => s += &format!("{t}={v}"),
+            Some(Some((t, None))) => s += t,
+            Some(None) => {}
+        }
+    }
+    s
+}
+
+/// The calls of one file by number.
+pub(crate) fn kt_file_calls(r: &Result) -> HashMap<usize, KtCall> {
+    let lines = r.java_ovl.iter().filter_map(|s| s.strip_prefix("c\t"));
+    let parse = |s: &str| {
+        let mut p = s.split('\t');
+        let i = p.next()?.parse().ok()?;
+        let companion = p.next()? == "c";
+        let lambdas = p.next()?.parse().ok()?;
+        let args = p.filter_map(|a| {
+            let (name, t) = a.rsplit_once(':')?;
+            let (t, v) = t.split_once('=').unwrap_or((t, ""));
+            Some((name.to_string(), t.to_string(), v.parse().ok()))
+        });
+        let args = args.collect();
+        Some((
+            i,
+            KtCall {
+                companion,
+                lambdas,
+                args,
+            },
+        ))
+    };
+    lines.filter_map(parse).collect()
+}
+
+/// The parameters of a Kotlin method.
+#[derive(Default)]
+pub(crate) struct KtSig {
+    companion: bool,
+    /// An `override`: it repeats no default of its base.
+    overrides: bool,
+    /// The type an extension function extends.
+    receiver: String,
+    /// `r` for one that a call must give, `o` for one with a default, `v` for a `vararg`; then its
+    /// name and type.
+    params: Vec<(char, String, String)>,
+}
+
+impl KtSig {
+    pub(super) fn of(m: Node<'_>, companion: bool, src: &[u8]) -> KtSig {
+        let text = |n: Option<Node<'_>>| {
+            let text = n
+                .map(|n| node_text(n, src).into_owned())
+                .unwrap_or_default();
+            text.split_whitespace().collect::<String>()
+        };
+        let mut sig = KtSig {
+            companion,
+            overrides: kt_first(m, "modifiers")
+                .is_some_and(|l| kt_children(l).any(|c| node_text(c, src) == "override")),
+            ..KtSig::default()
+        };
+        let kids: Vec<_> = kt_children(m).collect();
+        if let Some(dot) = kids.iter().position(|c| c.kind() == ".") {
+            sig.receiver = text(dot.checked_sub(1).map(|i| kids[i]));
+        }
+        let mut vararg = false;
+        for p in kt_first(m, "function_value_parameters")
+            .into_iter()
+            .flat_map(kt_children)
+        {
+            match p.kind() {
+                "parameter_modifiers" => {
+                    vararg = kt_children(p).any(|c| node_text(c, src) == "vararg");
+                }
+                "parameter" => {
+                    let kind = if vararg { 'v' } else { 'r' };
+                    let name = text(kt_first(p, "identifier"));
+                    sig.params.push((kind, name, text(after(p, ":"))));
+                    vararg = false;
+                }
+                // The default follows the parameter.
+                "=" => {
+                    if let Some(p) = sig.params.last_mut().filter(|p| p.0 == 'r') {
+                        p.0 = 'o';
+                    }
+                }
+                _ => {}
+            }
+        }
+        sig
+    }
+
+    /// What tells the overloads of one name apart, as upstream `_kotlin_function_signature`.
+    pub(super) fn key(&self) -> String {
+        let types: Vec<_> = (self.params.iter())
+            .map(|(k, _, t)| {
+                if *k == 'v' {
+                    format!("vararg {t}")
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        format!(
+            "{}{}{}{}",
+            if self.companion { "companion " } else { "" },
+            self.receiver,
+            if self.receiver.is_empty() { "" } else { "." },
+            types.join(","),
+        )
+    }
+
+    /// The parameter count as Java writes it (D-128): `2`, or `2+` with a `vararg`.
+    pub(super) fn arity(&self) -> String {
+        let more = self.params.iter().any(|p| p.0 == 'v');
+        format!("{}{}", self.params.len(), if more { "+" } else { "" })
+    }
+
+    /// The line of `Result::java_ovl` for the method `id`.
+    pub(super) fn line(&self, id: &str) -> String {
+        let mut s = format!("s\t{id}\t");
+        s.extend(self.companion.then_some('c'));
+        s.extend(self.overrides.then_some('o'));
+        s += &format!("\t{}", self.receiver);
+        for (kind, name, t) in &self.params {
+            s += &format!("\t{kind}{name}:{t}");
+        }
+        s
+    }
+
+    /// The id and signature that `line` wrote.
+    pub(super) fn parse(line: &str) -> Option<(&str, KtSig)> {
+        let mut p = line.strip_prefix("s\t")?.split('\t');
+        let id = p.next()?;
+        let flags = p.next()?;
+        let receiver = p.next()?.to_string();
+        let params = p.filter_map(|p| {
+            let (name, t) = p.get(1..)?.split_once(':')?;
+            Some((p.chars().next()?, name.to_string(), t.to_string()))
+        });
+        let sig = KtSig {
+            companion: flags.contains('c'),
+            overrides: flags.contains('o'),
+            receiver,
+            params: params.collect(),
+        };
+        Some((id, sig))
+    }
+
+    /// Whether `call` can call it.
+    pub(crate) fn fits(&self, call: &KtCall) -> bool {
+        self.bind(call, self.overrides).is_some()
+    }
+
+    /// Upstream `_kotlin_bind_args`: the parameter that each argument of `call` lands on, or `None`
+    /// when it cannot take them. `free` asks for no argument.
+    fn bind(&self, call: &KtCall, free: bool) -> Option<Vec<usize>> {
+        let n = self.params.len();
+        let vararg = self.params.iter().position(|p| p.0 == 'v').unwrap_or(n);
+        let mut bound = vec![false; n];
+        let mut out = Vec::new();
+        let mut pos = 0;
+        for (name, t, _) in &call.args {
+            let i = if name.is_empty() {
+                // A named argument in its own position lets positional ones follow it.
+                while pos < vararg && bound[pos] {
+                    pos += 1;
+                }
+                let i = pos;
+                pos += usize::from(pos < vararg);
+                // Only a `vararg` takes a spread.
+                if i >= n || (t == "*" && i != vararg) {
+                    return None;
+                }
+                i
+            } else {
+                let i = self.params.iter().position(|p| p.1 == *name)?;
+                if bound[i] {
+                    return None;
+                }
+                i
+            };
+            bound[i] = true;
+            out.push(i);
+        }
+        if call.lambdas > 0 {
+            let last = n.checked_sub(1)?;
+            // A lambda is no `Int` or `String`; another type can be a function type.
+            if call.lambdas > 1 || (bound[last] && last != vararg) || self.basic(last).is_some() {
+                return None;
+            }
+            bound[last] = true;
+        }
+        let missing = |(p, bound): (&(char, String, String), &bool)| p.0 == 'r' && !bound;
+        (free || !self.params.iter().zip(&bound).any(missing)).then_some(out)
+    }
+
+    /// The type of the parameter `i` when it is one of [`LITERALS`].
+    fn basic(&self, i: usize) -> Option<&str> {
+        let t = self.params[i].2.trim_end_matches('?');
+        let t = t.strip_prefix("kotlin.").unwrap_or(t);
+        LITERALS.contains(&t).then_some(t)
+    }
+
+    /// Whether the literals of `call` can be, or with `exact` are, of the types of the parameters.
+    fn takes_literals(&self, call: &KtCall, exact: bool) -> bool {
+        let slots = self.bind(call, false).unwrap_or_default();
+        (slots.iter().zip(&call.args)).all(|(&i, (_, lit, value))| {
+            let Some(want) = self.basic(i).filter(|_| LITERALS.contains(&lit.as_str())) else {
+                return true;
+            };
+            let bits = match want {
+                "Byte" => 7,
+                "Short" => 15,
+                "Int" => 31,
+                _ => 63,
+            };
+            (if exact { lit == want } else { fits(lit, want) })
+                && value.is_none_or(|v| (-(1i128 << bits)..1i128 << bits).contains(&v))
+        })
+    }
+}
+
+/// D-564: the overload of `group`, in order of declaration, that `call` means, and whether only that
+/// one can be meant; `None` when it can call none.
+pub(crate) fn kt_pick<'a>(group: &[(&'a str, &KtSig)], call: &KtCall) -> Option<(&'a str, bool)> {
+    // The functions of the class come before those of its companion, which are the only ones in
+    // scope inside it.
+    let (near, far): (Vec<_>, Vec<_>) = group
+        .iter()
+        .partition(|(_, s)| s.companion == call.companion);
+    let far = if call.companion && !near.is_empty() {
+        Vec::new()
+    } else {
+        far
+    };
+    [near, far].into_iter().find_map(|pool| {
+        let mut fit = pool;
+        fit.retain(|(_, s)| s.bind(call, false).is_some());
+        // Each rule holds only when an overload meets it. The last: Kotlin takes the one that
+        // needs no default.
+        let rules: [&dyn Fn(&KtSig) -> bool; 3] = [
+            &|s| s.takes_literals(call, false),
+            &|s| s.takes_literals(call, true),
+            &|s| s.params.len() == call.args.len() + call.lambdas,
+        ];
+        for rule in rules {
+            if fit.len() > 1 && fit.iter().any(|(_, s)| rule(s)) {
+                fit.retain(|(_, s)| rule(s));
+            }
+        }
+        fit.first().map(|(id, _)| (*id, fit.len() == 1))
+    })
+}
+
+/// The signatures of the Kotlin methods of `results`.
+pub(crate) fn kt_sigs<'a>(results: impl Iterator<Item = &'a Result>) -> HashMap<String, KtSig> {
+    results
+        .flat_map(|r| &r.java_ovl)
+        .filter_map(|s| KtSig::parse(s))
+        .map(|(id, sig)| (id.to_string(), sig))
+        .collect()
+}
+
+/// D-564: the Kotlin types written with `class`.
+pub(crate) fn kt_classes<'a>(results: impl Iterator<Item = &'a Result>) -> HashSet<&'a str> {
+    results
+        .flat_map(|r| &r.java_ovl)
+        .filter_map(|s| s.strip_prefix("t\t"))
+        .collect()
+}
