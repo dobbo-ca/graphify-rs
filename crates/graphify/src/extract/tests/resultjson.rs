@@ -222,6 +222,8 @@ fn full() -> Result {
                 ..MdRef::default()
             },
         ],
+        // not cached: the manifest pass runs each time
+        manifests_read: Vec::new(),
         go_mods: BTreeMap::from([(s(1), s(2)), (s(3), s(4))]),
         js_workspaces: vec![".\t\t\t".to_string()],
         default: s(13),

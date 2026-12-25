@@ -16,6 +16,17 @@ const DEFAULT_MAX_CHARS: usize = 8000;
 
 const SECTION_USAGE: &str = "usage: graphify section \"<heading>\" | \"path/file.md::<heading>\" [--max-chars N] [--graph path]";
 
+/// `section` and `cycles` read the current tree only: a skipped `--ref` would answer for it.
+fn reject_ref(args: &[String]) -> Result<(), Error> {
+    match args
+        .iter()
+        .find(|a| *a == "--ref" || a.starts_with("--ref="))
+    {
+        Some(a) => Err(Error::Msg(format!("unknown flag {a}"))),
+        None => Ok(()),
+    }
+}
+
 /// `section "<heading>" [--max-chars N] [--graph path]`: the heading's text through the line
 /// before the next heading of the same or a shallower level, read from the file as it is now.
 pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
@@ -24,6 +35,7 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         return w!(stdout, "{SECTION_USAGE}\n");
     }
     let (positionals, graph_path) = parse_graph_flag(args);
+    reject_ref(&positionals)?;
     let Some((label, flags)) = positionals.split_first() else {
         return Err(Error::Msg(SECTION_USAGE.to_string()));
     };
@@ -160,6 +172,7 @@ gostd::json_fields!(CycleRecord, "cli.CycleRecord", {
 /// import dependencies at the file level.
 pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (positionals, graph_path) = parse_graph_flag(strs(args));
+    reject_ref(&positionals)?;
     let (mut max_len, mut top, mut as_json) = (5, 20, false);
     let int =
         |flag: &str, v: &str| atoi(v).map_err(|_| Error::Msg(format!("{flag} must be an integer")));

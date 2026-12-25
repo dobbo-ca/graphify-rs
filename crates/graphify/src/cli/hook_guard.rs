@@ -167,7 +167,7 @@ fn search() -> Option<String> {
     }
 
     let mut text = NUDGE.to_string();
-    if std::env::var_os("GRAPHIFY_OUT").is_some_and(|v| !v.is_empty()) {
+    if crate::detect::graphify_out_env().is_some() {
         text = text.replace(DEFAULT_GRAPH, &graph.display().to_string());
     }
     let terms = if is_grep {

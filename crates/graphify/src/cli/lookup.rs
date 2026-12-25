@@ -288,10 +288,18 @@ pub(super) fn cmd_lookup(
 }
 
 /// The source tree the graph at `graph_path` was built from: the root its `.graphify_root`
-/// marker records when that is usable, else the directory above graphify-out.
+/// marker records when that is usable, else the directory above graphify-out. A `--graph` file
+/// that is in no out directory has its own directory, as upstream `graph_root_for`: the one above
+/// may hold unrelated files of the same names.
 pub(super) fn source_root(graph_path: &str) -> String {
     let out = gostd::filepath::dir(graph_path);
-    let base = gostd::filepath::dir(&out);
+    let in_out = gostd::filepath::base(&out) == "graphify-out"
+        || out == gostd::filepath::dir(&default_graph_path());
+    let base = if in_out {
+        gostd::filepath::dir(&out)
+    } else {
+        out.clone()
+    };
     let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
     if rec.is_empty() {
         rec = base.clone();

@@ -599,7 +599,7 @@ fn source_path(src: &str, graph: &Path, root: Option<&Path>) -> Option<PathBuf> 
     let recorded = trim_space(recorded.trim_start_matches('\u{feff}'));
     let mut roots = vec![out, parent];
     // graphify-out sits under the root; a flat layout has graph.json at the root.
-    let out_name = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out_name = crate::detect::graphify_out_env();
     let out_name = out_name
         .as_ref()
         .map_or(Path::new("graphify-out"), Path::new);

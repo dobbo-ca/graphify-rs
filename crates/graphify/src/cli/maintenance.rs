@@ -320,7 +320,7 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
 /// (D-493). A relative `GRAPHIFY_OUT` is under `root`, where upstream writes the flag, not under
 /// the current directory as in `out_dir_for`. An absolute one replaces `root` in `join`.
 pub(super) fn needs_update_path(root: &Path) -> PathBuf {
-    let out = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out = crate::detect::graphify_out_env();
     let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
     root.join(out).join("needs_update")
 }
@@ -397,7 +397,11 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     // Before the first update, so that a document edited during it is flagged.
     let mut docs = HashMap::new();
     watch_tick(Path::new(&root), &mut docs)?;
-    cmd_update(&first, stdout, stderr)?;
+    match cmd_update(&first, stdout, stderr) {
+        // A refused write, already reported: keep watching.
+        Err(Error::Exit(1)) => {}
+        r => r?,
+    }
     w!(stdout, "watching for changes (Ctrl-C to stop)…\n")?;
     // D-003: no signal handler (it needs FFI to libc), so SIGINT and SIGTERM end the process with
     // the default signal exit where Go prints "stopped" and exits 0. Go's ticker drops ticks while
@@ -413,7 +417,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
             }
         };
         match cmd_update(&[OsString::from(&root)], stdout, stderr) {
-            Ok(()) => {}
+            Ok(()) | Err(Error::Exit(1)) => {}
             Err(Error::BrokenPipe) => return Err(Error::BrokenPipe),
             Err(e) => w!(stderr, "graphify: {e}\n")?,
         }
@@ -542,6 +546,8 @@ fn hook_script(h: &str, self_: &str, sub: &str) -> String {
 (
 set +eu
 [ "${{GRAPHIFY_SKIP_HOOK:-0}}" = "1" ] && exit 0
+# A blank value, `.` or `..` is no output directory, as graphify itself reads it.
+case "${{GRAPHIFY_OUT:-}}" in *[!./[:space:]]*) ;; *) unset GRAPHIFY_OUT ;; esac
 {args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
 cd "$_gfy_root${{_gfy_sub:+/$_gfy_sub}}" 2>/dev/null || exit 0
 # Nothing to update until a graph was built here.

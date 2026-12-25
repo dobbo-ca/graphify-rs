@@ -443,6 +443,9 @@ pub struct Result {
     pub mod_invokes: Vec<ModInvoke>,
     pub import_aliases: Vec<ImportAlias>,
     pub md_refs: Vec<MdRef>,
+    /// The manifests that were read and parsed, named or not (manifest pass only). The shrink
+    /// guard lets their old nodes go.
+    pub manifests_read: Vec<String>,
     /// A go.mod's directory to its module path (manifest pass only).
     pub go_mods: BTreeMap<String, String>,
     /// D-240: the JS workspaces (manifest pass only), the lines of `jsworkspace::members`.

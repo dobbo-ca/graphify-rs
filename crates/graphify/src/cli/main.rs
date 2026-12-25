@@ -106,6 +106,11 @@ fn getenv(k: &str) -> String {
     std::env::var_os(k).map_or_else(String::new, |v| go_lossy(v.as_encoded_bytes()))
 }
 
+/// [`detect::graphify_out_env`] as a string, empty for none.
+fn env_out() -> String {
+    detect::graphify_out_env().map_or_else(String::new, |v| go_lossy(v.as_encoded_bytes()))
+}
+
 /// Go `os.Getwd`.
 fn getwd() -> io::Result<String> {
     abs(Path::new(".")).map(|p| path_str(&p))
@@ -124,7 +129,7 @@ fn escapes(rel: &str) -> bool {
 /// ends at the top of a linked git worktree, as a graph above it is of another checkout; with no
 /// graph there, this is the directory the first read builds (D-310).
 pub(crate) fn out_dir() -> String {
-    let v = getenv("GRAPHIFY_OUT");
+    let v = env_out();
     if !v.is_empty() {
         return v;
     }
@@ -184,7 +189,7 @@ fn linked_top(d: &str) -> Option<(String, String)> {
 /// repository) or does not exist (a bare repository).
 pub(super) fn worktree_root(from: &str) -> Option<String> {
     let from = physical_in_worktree(path_str(&abs(Path::new(from)).ok()?));
-    if !getenv("GRAPHIFY_OUT").is_empty() || !Path::new(&from).is_dir() {
+    if !env_out().is_empty() || !Path::new(&from).is_dir() {
         return None;
     }
     let (top, common) = linked_top(&from)?;
@@ -284,7 +289,7 @@ pub(super) fn ensure_graph(graph: &str, loose: &[String], stderr: Out<'_>) -> Re
 /// Go `outDirFor`: the out directory of a command that takes a root. `GRAPHIFY_OUT` wins, else
 /// the root's own graphify-out; it never walks upward.
 pub(crate) fn out_dir_for(root: &str) -> String {
-    let v = getenv("GRAPHIFY_OUT");
+    let v = env_out();
     if !v.is_empty() {
         return v;
     }
@@ -728,7 +733,7 @@ pub(crate) fn lock_current(
 
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
-/// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
+/// on `stderr` and `Ok(None)`, with nothing written. `workers` is the fan-out of the build (R5).
 #[allow(clippy::too_many_arguments)] // Go's parameter list
 pub(crate) fn write_outputs(
     root: &str,
@@ -747,7 +752,7 @@ pub(crate) fn write_outputs(
     held: Option<fs::File>,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<(Graph, BTreeMap<i64, Vec<Text>>), Error> {
+) -> Result<Option<(Graph, BTreeMap<i64, Vec<Text>>)>, Error> {
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
@@ -808,6 +813,10 @@ pub(crate) fn write_outputs(
             shown.join(", ")
         )?;
     }
+    let manifests_read: Vec<String> = results
+        .iter()
+        .flat_map(|r| r.manifests_read.iter().cloned())
+        .collect();
     let results = Arc::new(results);
     // The cache is encoded beside resolve, build and cluster; the file is only moved into place after
     // graph.json and the report are written, and a run that writes nothing drops it.
@@ -924,7 +933,7 @@ pub(crate) fn write_outputs(
             &g,
             &skipped,
             root,
-            &[&walk.ignored, &walk.pruned, files],
+            &[&walk.ignored, &walk.pruned, files, &manifests_read],
         )
     {
         drop_cache(&mut saved);
@@ -932,7 +941,7 @@ pub(crate) fn write_outputs(
         return match e {
             export::Error::GraphShrink(_) | export::Error::GraphUnverifiable(_) => {
                 w!(stderr, "[graphify] WARNING: {e}\n")?;
-                Ok((g, communities))
+                Ok(None)
             }
             e => Err(msg(e)),
         };
@@ -1049,7 +1058,7 @@ pub(crate) fn write_outputs(
         // A link is removed, not followed; with no flag there is nothing to do.
         let _ = fs::remove_file(needs_update_path(Path::new(root)));
     }
-    Ok((g, communities))
+    Ok(Some((g, communities)))
 }
 
 /// Go `envForce`: `GRAPHIFY_FORCE` set to 1, true or yes (any case, spaces trimmed).
@@ -1108,6 +1117,16 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
 }
 
 /// The error of a walk that found nothing.
+/// The end of a `build` or `update` whose write was refused: exit 1, as upstream.
+fn not_written(out_dir: &str, stderr: Out<'_>) -> Result<(), Error> {
+    let graph = join(&[out_dir, "graph.json"]);
+    w!(
+        stderr,
+        "graphify: graph.json not written; {graph} is unchanged\n"
+    )?;
+    Err(Error::Exit(1))
+}
+
 fn no_files(root: &str) -> Error {
     Error::Msg(format!("no supported source files found under {root}"))
 }
@@ -1163,7 +1182,7 @@ pub(crate) fn cmd_build_with(
         opts.knobs,
         &results,
     );
-    let (g, communities) = write_outputs(
+    let Some((g, communities)) = write_outputs(
         root,
         &rep,
         results,
@@ -1179,7 +1198,10 @@ pub(crate) fn cmd_build_with(
         held,
         stdout,
         stderr,
-    )?;
+    )?
+    else {
+        return not_written(&out_dir_for(root), stderr);
+    };
     w!(
         stdout,
         "built graph: {} files · {} nodes · {} edges · {} communities → {}\n",
@@ -1406,7 +1428,7 @@ pub(crate) fn update_root(
 ) -> Result<String, Error> {
     let picked = pick_root(root, root_set, stderr)?;
     // D-243: scan roots can share `GRAPHIFY_OUT`, and a wrong one would delete its graph.
-    let out = getenv("GRAPHIFY_OUT");
+    let out = env_out();
     if force
         || out.is_empty()
         || fs::metadata(join(&[&out, "graph.json"])).is_err()
@@ -1433,7 +1455,12 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         }
         return Ok(sr);
     }
-    // With no graph yet, a mistyped path must not build the tree around it (D-310).
+    // A mistyped path must not update or build the tree around it.
+    if !root.is_empty() && !Path::new(root).exists() {
+        w!(stderr, "error: path not found: {root}\n")?;
+        return Err(Error::Exit(1));
+    }
+    // With no graph yet, a file must not build the tree around it (D-310).
     if !Path::new(root).is_dir() && fs::metadata(default_graph_path()).is_err() {
         return Ok(root.to_string());
     }
@@ -1442,11 +1469,11 @@ fn pick_root(root: &str, root_set: bool, stderr: Out<'_>) -> Result<String, Erro
         // shrink the repo one.
         let (mut sr, marked) = scan_root_marked(stderr)?;
         // With GRAPHIFY_OUT the parent fallback is not a scan root.
-        if !getenv("GRAPHIFY_OUT").is_empty() && !marked {
+        if !env_out().is_empty() && !marked {
             sr = root.to_string();
         }
         // D-385: a path outside the cwd's graph takes the graph of its own tree (#613).
-        if getenv("GRAPHIFY_OUT").is_empty()
+        if env_out().is_empty()
             && Path::new(root).is_dir()
             && let Ok(a) = abs(Path::new(root))
             && let a = physical_in_worktree(path_str(&a))
@@ -1566,8 +1593,13 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         let mut manifests = start_manifests(&root, no_manifests);
         let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
         let files = &rep.files;
-        // A tree of documents only is updated when there is a layer to keep.
-        if files.is_empty() && !(!rep.docs.is_empty() && has_layer(&out_dir)) {
+        // A tree of documents only is updated when there is a layer to keep. With a graph and a
+        // complete walk, an empty tree empties it; the shrink guard still decides.
+        if files.is_empty()
+            && !(!rep.docs.is_empty() && has_layer(&out_dir))
+            && !(rep.walk_errors.is_empty()
+                && fs::metadata(join(&[&out_dir, "graph.json"])).is_ok())
+        {
             warn_walk_report(&rep, stderr)?;
             return Err(no_files(&root));
         }
@@ -1651,7 +1683,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         opts.knobs,
         &results,
     );
-    let (g, communities) = write_outputs(
+    let Some((g, communities)) = write_outputs(
         &root,
         &rep,
         results,
@@ -1671,7 +1703,10 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         held,
         stdout,
         stderr,
-    )?;
+    )?
+    else {
+        return not_written(&out_dir_for(&root), stderr);
+    };
     w!(
         stdout,
         "updated graph: {} files ({} reparsed, {} reused, {} removed) · {} nodes · {} edges · {} communities → {}\n",
@@ -1953,7 +1988,7 @@ pub(super) fn graph_root_for(graph_path: &str) -> String {
     {
         return path_str(&r);
     }
-    let mut out = getenv("GRAPHIFY_OUT");
+    let mut out = env_out();
     if out.is_empty() {
         out = "graphify-out".to_string();
     }
@@ -2204,10 +2239,14 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
     Ok(())
 }
 
-/// Go `safeGraphPath`: a user-supplied `--graph` path must resolve inside the graphify-out
-/// directory.
+/// A graph path typed on the command line (`--graph`, `diff`, `validate`): any regular file, as
+/// upstream (D-914); `query_load` applies the size cap. No MCP client's path comes here.
 fn safe_graph_path(path: &str) -> Result<String, Error> {
-    security::validate_graph_path(path, &out_dir()).map_err(msg)
+    let abs = abs(Path::new(path)).map_or_else(|_| path.to_string(), |p| path_str(&p));
+    if !fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
+        return Err(Error::Msg(format!("graph file not found: {abs}")));
+    }
+    Ok(abs)
 }
 
 /// Go `cmdExplain`: `explain <node> [--graph path]`.
@@ -2502,7 +2541,7 @@ pub(super) fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
     (positionals, graph_path)
 }
 
-/// Go `loadGraphAt`: the containment guard for a path other than the default, then the load.
+/// Go `loadGraphAt`: the check of a path other than the default, then the load.
 pub(super) fn load_graph_at(graph_path: String) -> Result<query::Graph, Error> {
     let graph_path = if graph_path != default_graph_path() {
         safe_graph_path(&graph_path)?
@@ -3057,9 +3096,23 @@ pub fn cmd_merge_driver(
     query::merge(base, current, other).map_err(msg)
 }
 
-/// Go `cmdValidate`: `validate`.
-pub fn cmd_validate(_args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let graph = default_graph_path();
+/// Go `cmdValidate`: `validate [graph.json | --graph path]`.
+pub fn cmd_validate(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let mut args = strs(args);
+    // A bare path is `--graph path`.
+    if args.len() == 1 && !args[0].starts_with('-') {
+        args.insert(0, "--graph".to_string());
+    }
+    let graph = match args.as_slice() {
+        [] => default_graph_path(),
+        [flag, p] if flag == "--graph" => safe_graph_path(p)?,
+        [a] if a.starts_with("--graph=") => safe_graph_path(&a["--graph=".len()..])?,
+        _ => {
+            return Err(Error::Msg(
+                "usage: graphify validate [graph.json | --graph path]".to_string(),
+            ));
+        }
+    };
     ensure_graph(&graph, &[], stderr)?;
     let (issues, nodes, links, unclassified) = query::validate(Path::new(&graph)).map_err(msg)?;
     let res = validate_report(&issues, nodes, links, &mut *stdout);

@@ -45,7 +45,7 @@ pub fn cmd_merge_graphs(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         ));
     }
     let out = out.unwrap_or_else(|| {
-        let dir = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+        let dir = crate::detect::graphify_out_env();
         PathBuf::from(dir.unwrap_or_else(|| "graphify-out".into())).join("merged-graph.json")
     });
     if let Some(p) = previous.as_deref().filter(|p| !p.exists()) {
