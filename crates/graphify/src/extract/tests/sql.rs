@@ -222,3 +222,160 @@ fn test_each_file_binds_its_own_spelling() {
         set(&["v -reads_from-> Users", "w -reads_from-> users"])
     );
 }
+
+/// The `schema -contains-> object` edges as `(schema, object)` labels.
+fn members(ext: &Extraction) -> BTreeSet<String> {
+    let labels: HashMap<&str, &str> = ext
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .collect();
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "contains" && e.source.starts_with("sql:schema:"))
+        .map(|e| {
+            format!(
+                "{}: {}",
+                labels[e.source.as_str()],
+                labels[e.target.as_str()]
+            )
+        })
+        .collect()
+}
+
+/// `(id, label, source_file)` of the schema nodes.
+fn schemas(ext: &Extraction) -> Vec<(&str, &str, &str)> {
+    let mut out: Vec<_> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.id.starts_with("sql:schema:"))
+        .map(|n| (n.id.as_str(), n.label.as_str(), n.source_file.as_str()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// D-972: one node per schema, that contains what is named in it.
+#[test]
+fn test_schema_contains_its_qualified_objects() {
+    let ext = run(&[
+        (
+            "a.sql",
+            "CREATE TABLE sales.users (id int);\n\
+             CREATE TABLE hr.users (id int);\n\
+             CREATE TABLE plain (id int REFERENCES shop.hr.staff(id));\n\
+             CREATE VIEW \"Sales\".v AS SELECT * FROM [sales].[users], ops.missing;\n\
+             CREATE FUNCTION sales.f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\n\
+             CREATE TRIGGER sales.tr AFTER INSERT ON sales.users FOR EACH ROW EXECUTE FUNCTION sales.f();\n",
+        ),
+        (
+            "b.sql",
+            "CREATE VIEW w AS SELECT * FROM SALES.users JOIN ops.missing ON 1 = 1;\n",
+        ),
+        (
+            "c.sql",
+            "CREATE SCHEMA IF NOT EXISTS sales AUTHORIZATION joe;\n",
+        ),
+    ]);
+    assert_eq!(
+        schemas(&ext),
+        [
+            ("sql:schema:hr", "hr", ""),
+            ("sql:schema:ops", "ops", ""),
+            ("sql:schema:sales", "sales", "c.sql"),
+        ]
+    );
+    assert_eq!(
+        members(&ext),
+        set(&[
+            "sales: sales.users",
+            "hr: hr.users",
+            "hr: shop.hr.staff",
+            "sales: \"Sales\".v",
+            "sales: sales.f()",
+            "sales: sales.tr",
+            "ops: ops.missing",
+        ])
+    );
+    assert!(ext.edges.iter().any(|e| e.source == "c_sql"
+        && e.target == "sql:schema:sales"
+        && e.relation.as_str() == "contains"));
+}
+
+#[test]
+fn test_create_schema_forms() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE SCHEMA [Audit] AUTHORIZATION [dbo]\nGO\n\
+         CREATE SCHEMA AUTHORIZATION joe;\n\
+         CREATE OR REPLACE TRANSIENT SCHEMA db.raw;\n\
+         -- CREATE SCHEMA ghost;\n\
+         SELECT 'CREATE SCHEMA fake';\n\
+         CREATE PROCEDURE p @x INT AS SELECT 1\n",
+    )]);
+    assert_eq!(
+        schemas(&ext),
+        [
+            ("sql:schema:audit", "Audit", "a.sql"),
+            ("sql:schema:joe", "joe", "a.sql"),
+            ("sql:schema:raw", "raw", "a.sql"),
+        ]
+    );
+}
+
+#[test]
+fn test_no_schema_without_a_qualified_name() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE TABLE a (id int);\nCREATE VIEW v AS SELECT * FROM a, db..b;\n",
+    )]);
+    assert_eq!(schemas(&ext), []);
+}
+
+/// A stub that binds to a definition takes no schema of its own spelling.
+#[test]
+fn test_bound_stub_leaves_no_schema() {
+    let ext = run(&[
+        ("a.sql", "CREATE TABLE salesusers (id int);"),
+        ("b.sql", "CREATE VIEW v AS SELECT * FROM sales.users;"),
+    ]);
+    assert_eq!(schemas(&ext), []);
+    assert_eq!(edges(&ext), set(&["v -reads_from-> salesusers"]));
+}
+
+/// No other language binds to a schema, and analysis takes it for a file-like node.
+#[test]
+fn test_schema_captures_nothing() {
+    let sql = "CREATE SCHEMA Sales;\nCREATE TABLE Sales.a (id int);\n\
+               CREATE TABLE Sales.b (id int);\n\
+               CREATE FUNCTION Sales.f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\n";
+    let py = "def run():\n    Sales()\n    f()\n\nclass C(Sales):\n    pass\n";
+    let md = "# Doc\n\nSee `Sales` and `Sales()` and `f()`.\n";
+    let java = "import x.Sales;\nclass D extends Sales {}\n";
+    let files = [("m.py", py), ("d.md", md), ("D.java", java)];
+    let alone = run(&files);
+    let mut all = vec![("s.sql", sql)];
+    all.extend(files);
+    let ext = run(&all);
+    let into_sql = |e: &&crate::model::Edge| {
+        e.source_file.as_str() != "s.sql"
+            && (e.target.starts_with("sql:schema:") || e.target.starts_with("s_"))
+    };
+    assert_eq!(ext.edges.iter().filter(into_sql).count(), 0);
+    assert_eq!(
+        edges(&alone),
+        edges(&ext)
+            .into_iter()
+            .filter(|e| !e.starts_with("s.sql ") && !e.starts_with("Sales -contains-> "))
+            .collect()
+    );
+
+    let g = crate::graph::build(ext);
+    let gods = crate::analyze::god_nodes(&g, 10, 0);
+    assert!(gods.iter().all(|n| n.id != "sql:schema:sales"), "{gods:?}");
+    assert!(
+        crate::analyze::method_ids(&g)
+            .iter()
+            .all(|id| *id != "s_sql_sales_f")
+    );
+}
