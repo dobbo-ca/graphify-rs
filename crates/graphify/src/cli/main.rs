@@ -975,7 +975,15 @@ pub(crate) fn write_outputs(
     )
     .map_err(|e| path_error("open", Path::new(&marker), &e))?;
     // D-493: only a semantic run that read every note settles what `watch` flagged.
-    if sem.enabled && !hyper.failed {
+    // An unread document has no node, or no note, so `hyper.failed` cannot see it.
+    let unread = || {
+        !walk.walk_errors.is_empty()
+            || files.iter().filter(|f| detect::is_document(f)).any(|f| {
+                let rel = walk.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
+                fs::File::open(Path::new(root).join(rel)).is_err()
+            })
+    };
+    if sem.enabled && !hyper.failed && !unread() {
         // A link is removed, not followed; with no flag there is nothing to do.
         let _ = fs::remove_file(needs_update_path(Path::new(root)));
     }

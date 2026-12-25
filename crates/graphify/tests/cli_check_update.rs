@@ -4,6 +4,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -142,4 +143,12 @@ fn a_semantic_run_clears_the_flag_and_a_failed_or_plain_one_keeps_it() {
         common::ok_in(&root, &semantic, &env);
         assert_eq!(!flag.exists(), cleared, "{dir}");
     }
+
+    // A document that cannot be read was never sent: the flag stays.
+    let note = d.write("locked/m.md", "# M\n\nbody\n");
+    let flag = d.write("locked/graphify-out/needs_update", "1");
+    let root = d.join("locked");
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    common::ok_in(&root, &semantic, &env);
+    assert!(flag.exists(), "locked: an unread document kept the flag");
 }
