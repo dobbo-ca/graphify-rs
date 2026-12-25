@@ -3,8 +3,7 @@
 # new commit does not install it again.
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy && rustup target add aarch64-unknown-linux-gnu
-# ripgrep: the `callers` cross-check tests (cli_lookup, cli_lookup_review) run it. Under qemu-user
-# (the aarch64 stages) the x86 rg cannot start from an aarch64 process, and those tests skip.
+# ripgrep: the `callers` cross-check tests (cli_lookup, cli_lookup_review) run it.
 RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
@@ -114,35 +113,26 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     sh ci/fresh.sh && { grep -o -m1 -w sha_ni /proc/cpuinfo || echo "cpu: no sha_ni"; } \
     && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers
 
-# qemu-user and the aarch64 cross toolchain, for the arm64 stage.
-FROM toolchain AS qemu-tools
-RUN apt-get update && apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-    && rm -rf /var/lib/apt/lists/*
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
-    GRAPHIFY_TEST_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
-
-FROM qemu-tools AS qemu-arm64
-COPY . .
-
-# The full test suite for aarch64 under qemu-user.
-FROM qemu-arm64 AS arm64
-# bedrock's tests start child processes (credential_process, the aws CLI). Under qemu-user a fork
-# while other test threads run can hang the child before its exec, so bedrock runs on one test
-# thread here, with its safety deadlines scaled 10x (BEDROCK_TEST_TIME_SCALE). graphify's
-# cli::maintenance tests start git and met the same (a hung test and then an OOM kill; a git that
-# "is not a git repository"), so they run on one thread too.
+# The full test suite on aarch64, natively: ci.yml runs this stage on an arm64 runner (#575:
+# under qemu-user it ran out of memory, and timed tests failed).
+FROM src AS arm64
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     --mount=type=bind,from=testinputs,source=/gotest,target=/gotest \
     --mount=type=bind,from=ucd,source=/ucd,target=/ucd \
-    sh ci/fresh.sh && GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked --workspace --exclude bedrock --target aarch64-unknown-linux-gnu -- --skip cli::maintenance:: \
-    && cargo test --locked -p graphify --lib --target aarch64-unknown-linux-gnu cli::maintenance:: -- --test-threads=1 \
-    && BEDROCK_TEST_TIME_SCALE=10 cargo test --locked -p bedrock --target aarch64-unknown-linux-gnu -- --test-threads=1
+    test "$(uname -m)" = aarch64 \
+    && sh ci/fresh.sh && GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked --workspace
 # The scalar SHA-256 tier on aarch64 (the default run above uses the ARMv8 tier).
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers --target aarch64-unknown-linux-gnu
+    sh ci/fresh.sh && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers
+
+# qemu-user and the aarch64 cross toolchain, for the parity-arm64 stage.
+FROM toolchain AS qemu-tools
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
 
 # gostd against the Go oracle: the two output trees must be equal. A difference is a Rust bug.
 # The Go trees are rw bind mounts from go-run (as in deflate-rs: keyed by go-run's cache key, not by
@@ -160,7 +150,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     && rm -rf /rust-out /rust-out-scalar
 
 # The same on aarch64 under qemu-user (the ARMv8 SHA-256 tier, unsigned char paths).
-FROM qemu-arm64 AS parity-arm64
+FROM qemu-tools AS parity-arm64
+COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     --mount=type=bind,from=go-run,source=/inputs,target=/inputs,rw \
