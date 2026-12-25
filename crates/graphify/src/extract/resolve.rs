@@ -498,6 +498,20 @@ fn keep_early(
     (nodes, edges)
 }
 
+/// `few` as a part of its own, without the edges on a pair that `edges` links. The set is of the
+/// pairs of `few`: one of every edge's pair was the peak of a Python corpus (#764).
+fn push_unlinked(edges: &mut Vec<Vec<Edge>>, mut few: Vec<Edge>) {
+    if few.is_empty() {
+        return;
+    }
+    let mut open: HashSet<(Text, Text)> = few.iter().map(|e| (e.source, e.target)).collect();
+    for e in edges.iter().flatten() {
+        open.remove(&(e.source, e.target));
+    }
+    few.retain(|e| open.contains(&(e.source, e.target)));
+    edges.push(few);
+}
+
 /// What the type references of one run of files bind to; [`TypeRefs::join`] puts the runs
 /// together in file order, so the result is that of one walk over all files.
 #[derive(Default)]
@@ -2469,7 +2483,7 @@ fn resolve_all(
     let refs_runs = runs(results, workers, |r| r.type_refs.len());
     let TypeRefs {
         inherit,
-        mut py_uses,
+        py_uses,
         supers: super_list,
         open_super,
         edged_super,
@@ -2978,22 +2992,9 @@ fn resolve_all(
     edges.push(py_syms);
     edges.push(rs_syms);
     // D-248 (upstream build.py): a specific relation on the pair wins over `uses`.
-    if !py_uses.is_empty() {
-        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
-            .map(|e| (e.source.as_str(), e.target.as_str()))
-            .collect();
-        py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
-        edges.push(py_uses);
-    }
+    push_unlinked(&mut edges, py_uses);
     // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
-    let mut rb_new = ruby_const_calls(results);
-    if !rb_new.is_empty() {
-        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
-            .map(|e| (e.source.as_str(), e.target.as_str()))
-            .collect();
-        rb_new.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
-        edges.push(rb_new);
-    }
+    push_unlinked(&mut edges, ruby_const_calls(results));
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
