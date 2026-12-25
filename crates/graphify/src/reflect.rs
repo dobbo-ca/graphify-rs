@@ -762,7 +762,7 @@ pub fn report_section(graph: &Path, root: &Path) -> String {
     if !all.dead_ends.is_empty() {
         out.push_str("\n**Known dead ends** — questions that led nowhere; don't re-derive.\n");
         for (q, nodes) in by_date(&all.dead_ends) {
-            let _ = writeln!(out, "- \"{q}\"{}", cited(" -> ", nodes));
+            let _ = writeln!(out, "- \"{}\"{}", one_line(q), cited(" -> ", nodes));
         }
     }
     out

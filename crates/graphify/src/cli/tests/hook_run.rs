@@ -473,6 +473,21 @@ fn merge_driver_path_is_not_expanded() {
     assert!(!tmp.join("ran").exists());
 }
 
+/// The driver says why it fails; a silent exit 1 reads to git as a plain conflict.
+#[test]
+fn merge_driver_reports_a_missing_binary() {
+    let driver = driver_command("/gone/graphify");
+    assert!(!driver.replace("%O %A %B", "").contains('%'), "{driver}");
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(driver.replace("%O %A %B", "o a b"))
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("sh");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(out.stderr).contains("run graphify hook install again"));
+}
+
 #[test]
 fn a_moved_graphify_is_looked_up_on_path() {
     let r = Repo::new();

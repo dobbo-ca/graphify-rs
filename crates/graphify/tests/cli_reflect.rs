@@ -196,6 +196,29 @@ fn reflect_without_graph_or_memory() {
     assert!(!dir.join("graphify-out/.graphify_learning.json").exists());
 }
 
+/// D-324: a line break in a saved question cannot start a heading in GRAPH_REPORT.md.
+#[test]
+fn report_dead_end_question_is_one_line() {
+    let dir = TempDir::new();
+    let cwd = dir.path();
+    write(&dir.join("m.py"), "def Foo():\n    pass\n");
+    go(
+        cwd,
+        &[
+            "save-result",
+            "--question",
+            "q\n## Injected\n- x",
+            "--answer",
+            "a",
+            "--outcome",
+            "dead_end",
+        ],
+    );
+    go(cwd, &["build", "."]);
+    let report = read(&dir, "graphify-out/GRAPH_REPORT.md");
+    assert!(report.contains("- \"q ## Injected - x\""), "{report}");
+}
+
 #[test]
 fn reflect_with_graphify_out_reads_what_save_result_wrote() {
     let dir = TempDir::new();

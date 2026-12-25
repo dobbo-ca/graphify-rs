@@ -746,7 +746,7 @@ fn driver_command(self_: &str) -> String {
     };
     // D-326: as in `RUNNER`, a `graphify` on PATH that is this port stands in for a moved one.
     format!(
-        r#"g={word}; [ -x "$g" ] || {{ g=$(command -v graphify) && "$g" --help 2>/dev/null | grep -q -e "--ref REV"; }} || exit 1; "$g" merge-driver %O %A %B"#
+        r#"g={word}; [ -x "$g" ] || {{ g=$(command -v graphify) && "$g" --help 2>/dev/null | grep -q -e "--ref REV"; }} || {{ echo "graphify: the merge driver binary is gone and PATH has no graphify-rs: run graphify hook install again" >&2; exit 1; }}; "$g" merge-driver %O %A %B"#
     )
 }
 
