@@ -1,15 +1,21 @@
 //! Upstream 0.9.126 `push_to_neo4j` and `push_to_falkordb` (`exporters/graphdb.py`), by hand:
-//! Bolt 4.4 and RESP over a plain TCP socket. There is no TLS, so only loopback is accepted
-//! (D-474).
+//! Bolt 4.4 over TLS (`+s`, `+ssc`) or plain TCP, and RESP over plain TCP. Without TLS only
+//! loopback is accepted (D-474).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gostd::json::Value;
 use gostd::strings::to_upper;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 use super::cypher::{Row, arc, capitalize, identifier, py_str, read_graph, text};
 use super::export::Error;
@@ -26,19 +32,32 @@ trait Sink {
 
 /// Where `--push` connects.
 struct Target {
+    /// The name or address as written, without port and brackets.
+    host: String,
     addrs: Vec<SocketAddr>,
+    tls: Tls,
     /// Credentials written in the URI.
     user: Option<String>,
     password: Option<String>,
 }
 
+/// The end of the URI scheme, as the Neo4j drivers define it.
+#[derive(Clone, Copy, PartialEq)]
+enum Tls {
+    None,
+    /// `+s`: the certificate chain and the host name are verified.
+    Verified,
+    /// `+ssc`: any certificate is accepted.
+    AnyCertificate,
+}
+
 /// Reads a `[scheme://][user[:password]@]host[:port]` URI. Errors name the host only, never the
-/// credentials.
+/// credentials: a scheme, host or port that is not one may be a piece of a password.
 fn target(uri: &str, schemes: &[&str], port: u16) -> Result<Target, String> {
     let (scheme, rest) = uri.split_once("://").unwrap_or(("", uri));
     if !schemes.contains(&scheme) {
         return Err(format!(
-            "--push: unsupported URI scheme {scheme:?} (want {}): there is no TLS support",
+            "--push: unsupported URI scheme (want {})",
             schemes
                 .iter()
                 .filter(|s| !s.is_empty())
@@ -52,23 +71,36 @@ fn target(uri: &str, schemes: &[&str], port: u16) -> Result<Target, String> {
         None => (None, rest),
     };
     let host = host.split(['/', '?']).next().unwrap_or_default();
-    let has_port = host
-        .rsplit_once(':')
-        .is_some_and(|(h, _)| h.ends_with(']') || !h.contains(':'));
-    let with_port = match (host, has_port) {
-        ("", _) => format!("localhost:{port}"),
-        (h, true) => h.to_string(),
-        (h, false) => format!("{h}:{port}"),
+    let (host, port) = match host.rsplit_once(':') {
+        Some((h, p)) if h.ends_with(']') || !h.contains(':') => (
+            h,
+            p.parse().map_err(|_| "--push: invalid port".to_string())?,
+        ),
+        _ => (host, port),
     };
-    let addrs: Vec<SocketAddr> = with_port
+    let host = match host.trim_start_matches('[').trim_end_matches(']') {
+        "" => "localhost",
+        h => h,
+    };
+    // Only an IPv6 address, before its `%zone`, has colons: else an `@` may be mistyped as `:`.
+    let address = host.split('%').next().unwrap_or_default();
+    if host.contains(':') && address.parse::<Ipv6Addr>().is_err() {
+        return Err("--push: invalid host".to_string());
+    }
+    let tls = match scheme.split_once('+') {
+        Some((_, "s")) => Tls::Verified,
+        Some(_) => Tls::AnyCertificate,
+        None => Tls::None,
+    };
+    let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("--push: {with_port}: {e}"))?
+        .map_err(|e| format!("--push: {host}: {e}"))?
         .collect();
-    if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
+    if addrs.is_empty() || (tls == Tls::None && !addrs.iter().all(|a| a.ip().is_loopback())) {
         return Err(format!(
-            "--push: {with_port} is not a loopback address. The connection is not encrypted, so \
-             only this machine is accepted: forward the port over SSH, or load cypher.txt with \
-             your database's own client"
+            "--push: {host} is not a loopback address. The connection is not encrypted, so only \
+             this machine is accepted: use bolt+s:// or neo4j+s:// (Neo4j), forward the port over \
+             SSH, or load cypher.txt with your database's own client"
         ));
     }
     let (user, password) = match auth.map(|a| a.split_once(':').unwrap_or((a, ""))) {
@@ -79,7 +111,9 @@ fn target(uri: &str, schemes: &[&str], port: u16) -> Result<Target, String> {
         None => (None, None),
     };
     Ok(Target {
+        host: host.to_string(),
         addrs,
+        tls,
         user,
         password,
     })
@@ -94,6 +128,107 @@ fn connect(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+// --- TLS ---
+
+/// `+ssc`: accepts any certificate, but still checks that the server holds its key.
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The certificates of the PEM file `SSL_CERT_FILE` when it is set, as OpenSSL (so upstream)
+/// reads it, else the Mozilla roots.
+fn roots() -> io::Result<RootCertStore> {
+    let Some(file) = std::env::var_os("SSL_CERT_FILE").filter(|f| !f.is_empty()) else {
+        return Ok(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        });
+    };
+    let fail = |e: String| bad(&format!("SSL_CERT_FILE {}: {e}", file.display()));
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&file).map_err(|e| fail(e.to_string()))? {
+        let cert = cert.map_err(|e| fail(e.to_string()))?;
+        roots.add(cert).map_err(|e| fail(e.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(fail("no certificate".to_string()));
+    }
+    Ok(roots)
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// The connection to `t`. Over TLS the handshake, with its verification, is done on return.
+fn open(t: &Target) -> io::Result<Box<dyn Stream>> {
+    if t.tls == Tls::None {
+        return Ok(Box::new(connect(&t.addrs)?));
+    }
+    let provider = Arc::new(rustls_graviola::default_provider());
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    let config = if t.tls == Tls::Verified {
+        config.with_root_certificates(roots()?)
+    } else {
+        config
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+    }
+    .with_no_client_auth();
+    let name = ServerName::try_from(t.host.clone()).map_err(io::Error::other)?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    let mut tcp = connect(&t.addrs)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)?;
+    }
+    Ok(Box::new(rustls::StreamOwned::new(conn, tcp)))
 }
 
 // --- FalkorDB (RESP) ---
@@ -239,11 +374,11 @@ fn pack_map(out: &mut Vec<u8>, entries: &[(&str, &Value)]) {
     }
 }
 
-struct Bolt(TcpStream);
+struct Bolt(Box<dyn Stream>);
 
 impl Bolt {
-    fn connect(addrs: &[SocketAddr], user: &str, password: &str) -> io::Result<Self> {
-        let mut s = connect(addrs)?;
+    fn connect(t: &Target, user: &str, password: &str) -> io::Result<Self> {
+        let mut s = open(t)?;
         // Magic, then four proposals: 4.4 down to 4.2, and three empty ones.
         s.write_all(&[0x60, 0x60, 0xB0, 0x17, 0, 2, 4, 4])?;
         s.write_all(&[0; 12])?;
@@ -444,11 +579,26 @@ fn push(
     Ok((nodes.len(), links.len()))
 }
 
-/// The server words part of the error: its control characters must not reach the terminal.
-fn failed(server: &str, e: io::Error) -> Error {
-    let e: String = e.to_string().chars().filter(|c| !c.is_control()).collect();
+/// The server words part of the error: its control characters must not reach the terminal, nor
+/// the password if it repeats it.
+fn failed(server: &str, e: io::Error, password: Option<&str>) -> Error {
+    // Without control characters first: one inside a repeated password would hide it.
+    let printable = |s: &str| s.replace(char::is_control, "");
+    let mut e = printable(&e.to_string());
+    if let Some(p) = password.map(printable).filter(|p| !p.is_empty()) {
+        e = e.replace(&p, "***");
+    }
     Error::Other(format!("push to {server}: {e}"))
 }
+
+const NEO4J_SCHEMES: [&str; 6] = [
+    "bolt",
+    "bolt+s",
+    "bolt+ssc",
+    "neo4j",
+    "neo4j+s",
+    "neo4j+ssc",
+];
 
 /// `export neo4j --push URI`.
 pub fn push_to_neo4j(
@@ -457,7 +607,7 @@ pub fn push_to_neo4j(
     user: Option<&str>,
     password: Option<&str>,
 ) -> Result<(usize, usize), Error> {
-    let t = target(uri, &["bolt", "neo4j"], 7687).map_err(Error::Other)?;
+    let t = target(uri, &NEO4J_SCHEMES, 7687).map_err(Error::Other)?;
     let user = t.user.as_deref().or(user).unwrap_or("neo4j");
     let password = t
         .password
@@ -465,9 +615,9 @@ pub fn push_to_neo4j(
         .or(password)
         .ok_or_else(|| Error::Other("--password required for --push".to_string()))?;
     let (_, nodes, links) = read_graph(json_path)?;
-    Bolt::connect(&t.addrs, user, password)
+    Bolt::connect(&t, user, password)
         .and_then(|mut db| push(&mut db, &nodes, &links, "IF NOT EXISTS "))
-        .map_err(|e| failed("Neo4j", e))
+        .map_err(|e| failed("Neo4j", e, Some(password)))
 }
 
 /// `export falkordb --push URI`: into the graph named `graphify`. Credentials are optional.
@@ -489,5 +639,5 @@ pub fn push_to_falkordb(
         }
         push(&mut db, &nodes, &links, "")
     };
-    run().map_err(|e| failed("FalkorDB", e))
+    run().map_err(|e| failed("FalkorDB", e, password))
 }

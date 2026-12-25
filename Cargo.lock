@@ -98,6 +98,9 @@ dependencies = [
  "bedrock",
  "deflate",
  "gostd",
+ "rustls",
+ "rustls-graviola",
+ "webpki-roots",
  "yaml-rs",
 ]
 
