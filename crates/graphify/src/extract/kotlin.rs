@@ -32,6 +32,8 @@ struct KtScope<'a> {
     names: Option<&'a KtNames>,
     /// #864: the name of the type, in the companion object of it.
     companion: Option<&'a str>,
+    /// #864: the type parameters of the type itself.
+    generic: HashSet<String>,
 }
 
 /// D-394: the depth from which a nested type is no node of its own (see `kt_deep_init`): each id
@@ -168,6 +170,7 @@ impl Builder {
             props: kt_props(n, src),
             names: outer.and_then(|o| o.names),
             companion: None,
+            generic: list_type_params(n, "type_parameters", &HashSet::new(), src).into_owned(),
         };
         let skip = &*scope.skip;
         self.kt_supertypes(&type_id, n, skip, src);
@@ -230,6 +233,7 @@ impl Builder {
                             props: scope.props.clone(),
                             names: scope.names,
                             companion: Some(name),
+                            generic: HashSet::new(),
                         };
                         for k in 0..m.named_child_count() {
                             let Some(cb) = m.named_child(k) else { continue };
@@ -343,7 +347,12 @@ impl Builder {
             self.child_id(owner_id, &mname),
             owner_id,
             &mname,
-            KtSig::of(m, scope.companion.is_some(), src),
+            KtSig::of(
+                m,
+                scope.companion.is_some(),
+                list_type_params(m, "type_parameters", &scope.generic, src).into_owned(),
+                src,
+            ),
         );
         self.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
@@ -648,7 +657,8 @@ impl Builder {
                 _ => {}
             }
             if self.res.calls.len() > calls {
-                let call = call_line(calls, (c, lambdas), companion, src);
+                let place = (companion, names.in_lambda(c));
+                let call = call_line(calls, (c, lambdas), place, src);
                 self.res.java_ovl.push(call);
             }
             true
@@ -711,6 +721,7 @@ impl Builder {
             props: kt_props(n, src),
             names: Some(names),
             companion: None,
+            generic: HashSet::new(),
         };
         let refs = self.res.type_refs.len();
         self.kt_supertypes(&id, n, &scope.skip, src);

@@ -116,6 +116,8 @@ pub(super) struct KtNames {
     binds: HashMap<String, Vec<Bind>>,
     /// The type parameters.
     generic: HashSet<String>,
+    /// The bytes of the outermost lambdas, in order.
+    lambdas: Vec<(u32, u32)>,
 }
 
 /// Whether `n` is no token and no comment.
@@ -178,6 +180,7 @@ impl KtNames {
                     let name = kt_first(n, "identifier").map(|c| node_text(c, src).into_owned());
                     out.generic.extend(name);
                 }
+                "lambda_literal" => out.lambdas.push((n.start_byte(), n.end_byte())),
                 "function_declaration" if n != fun => {
                     let name = n.child_by_field_name("name");
                     if in_type {
@@ -196,7 +199,20 @@ impl KtNames {
                 }
             }
         }
+        out.lambdas.sort();
+        let mut end = 0;
+        out.lambdas.retain(|l| {
+            let outermost = l.0 >= end;
+            end = end.max(l.1);
+            outermost
+        });
         out
+    }
+
+    /// Whether `c` is in a lambda, which can have a receiver of its own.
+    pub(super) fn in_lambda(&self, c: Node<'_>) -> bool {
+        let i = self.lambdas.partition_point(|l| l.1 <= c.start_byte());
+        self.lambdas.get(i).is_some_and(|l| l.0 <= c.start_byte())
     }
 
     /// The innermost binding of `name` that `ok` holds for at the byte `at`.
@@ -428,22 +444,26 @@ fn call_args<'t>(
 pub(crate) struct KtCall {
     /// Only the functions of a companion are in scope.
     companion: bool,
+    /// The call is in a lambda.
+    in_lambda: bool,
     lambdas: usize,
     /// The name or "", the type of a literal, `*` for a spread, or "", and the value of an `Int`.
     args: Vec<(String, String, Option<i128>)>,
 }
 
 /// The line of `Result::java_ovl` for the call `c`, number `i`: `c`, the number, `c` when only
-/// functions of a companion are in scope, the trailing lambdas, then `name:type` of each argument,
+/// functions of a companion are in scope and `l` when in a lambda, the trailing lambdas, then `name:type` of each argument,
 /// `Int=5` for a known value.
 pub(super) fn call_line(
     i: usize,
     (c, lambdas): (Node<'_>, usize),
-    companion: bool,
+    (companion, in_lambda): (bool, bool),
     src: &[u8],
 ) -> String {
     let (args, lambdas) = call_args(c, lambdas, src);
-    let mut s = format!("c\t{i}\t{}\t{lambdas}", if companion { "c" } else { "" });
+    let companion = if companion { "c" } else { "" };
+    let in_lambda = if in_lambda { "l" } else { "" };
+    let mut s = format!("c\t{i}\t{companion}{in_lambda}\t{lambdas}");
     for (name, value) in args {
         s += &format!("\t{name}:");
         match value.map(|v| kt_literal(v, src)) {
@@ -462,7 +482,7 @@ pub(crate) fn kt_file_calls(r: &Result) -> HashMap<usize, KtCall> {
     let parse = |s: &str| {
         let mut p = s.split('\t');
         let i = p.next()?.parse().ok()?;
-        let companion = p.next()? == "c";
+        let flags = p.next()?;
         let lambdas = p.next()?.parse().ok()?;
         let args = p.filter_map(|a| {
             let (name, t) = a.rsplit_once(':')?;
@@ -473,7 +493,8 @@ pub(crate) fn kt_file_calls(r: &Result) -> HashMap<usize, KtCall> {
         Some((
             i,
             KtCall {
-                companion,
+                companion: flags.contains('c'),
+                in_lambda: flags.contains('l'),
                 lambdas,
                 args,
             },
@@ -488,6 +509,8 @@ pub(crate) struct KtSig {
     companion: bool,
     /// An `override`: it repeats no default of its base.
     overrides: bool,
+    /// The type parameters of the method and its type, sorted.
+    generic: Vec<String>,
     /// The type an extension function extends.
     receiver: String,
     /// `r` for one that a call must give, `o` for one with a default, `v` for a `vararg`; then its
@@ -496,7 +519,7 @@ pub(crate) struct KtSig {
 }
 
 impl KtSig {
-    pub(super) fn of(m: Node<'_>, companion: bool, src: &[u8]) -> KtSig {
+    pub(super) fn of(m: Node<'_>, companion: bool, generic: HashSet<String>, src: &[u8]) -> KtSig {
         let text = |n: Option<Node<'_>>| {
             let text = n
                 .map(|n| node_text(n, src).into_owned())
@@ -510,8 +533,10 @@ impl KtSig {
                     .iter()
                     .any(|c| node_text(*c, src) == "override")
             }),
+            generic: generic.into_iter().collect(),
             ..KtSig::default()
         };
+        sig.generic.sort();
         let kids = kt_children(m);
         if let Some(dot) = kids.iter().position(|c| c.kind() == ".") {
             sig.receiver = text(dot.checked_sub(1).map(|i| kids[i]));
@@ -576,6 +601,9 @@ impl KtSig {
         let mut s = format!("s\t{id}\t");
         s.extend(self.companion.then_some('c'));
         s.extend(self.overrides.then_some('o'));
+        for t in &self.generic {
+            s += &format!("<{t}");
+        }
         s += &format!("\t{}", self.receiver);
         for (kind, name, t) in &self.params {
             s += &format!("\t{kind}{name}:{t}");
@@ -587,7 +615,8 @@ impl KtSig {
     pub(super) fn parse(line: &str) -> Option<(&str, KtSig)> {
         let mut p = line.strip_prefix("s\t")?.split('\t');
         let id = p.next()?;
-        let flags = p.next()?;
+        let mut generic = p.next()?.split('<').map(str::to_string);
+        let flags = generic.next()?;
         let receiver = p.next()?.to_string();
         let params = p.filter_map(|p| {
             let (name, t) = p.get(1..)?.split_once(':')?;
@@ -596,10 +625,39 @@ impl KtSig {
         let sig = KtSig {
             companion: flags.contains('c'),
             overrides: flags.contains('o'),
+            generic: generic.collect(),
             receiver,
             params: params.collect(),
         };
         Some((id, sig))
+    }
+
+    /// Whether the `override` `m` can implement this method of an interface: the same types, or
+    /// with `generic` any type for a type parameter.
+    fn implemented_by(&self, m: &KtSig, generic: bool) -> bool {
+        let same = |a: &str, b: &str| a == b || generic && self.can_be(a, b);
+        self.params.len() == m.params.len()
+            && same(&self.receiver, &m.receiver)
+            && (self.params.iter().zip(&m.params))
+                .all(|(a, b)| (a.0 == 'v') == (b.0 == 'v') && same(&a.2, &b.2))
+    }
+
+    /// Whether the type `t` is `other` for some types of its type parameters, by the text before
+    /// the first and after the last of them.
+    fn can_be(&self, t: &str, other: &str) -> bool {
+        let mut span: Option<(usize, usize)> = None;
+        let word = |c| gostd::unicode::is_letter(c) || gostd::unicode::is_number(c) || c == '_';
+        for w in t.split(|c| !word(c)) {
+            if self.generic.iter().any(|g| g == w) {
+                let at = w.as_ptr().addr() - t.as_ptr().addr();
+                span = Some((span.map_or(at, |s| s.0), at + w.len()));
+            }
+        }
+        span.is_some_and(|(from, to)| {
+            other.len() > from + t.len() - to
+                && other.starts_with(&t[..from])
+                && other.ends_with(&t[to..])
+        })
     }
 
     /// Whether `call` can call it.
@@ -706,6 +764,49 @@ pub(crate) fn kt_pick<'a>(group: &[(&'a str, &KtSig)], call: &KtCall) -> Option<
         }
         fit.first().map(|(id, _)| (*id, fit.len() == 1))
     })
+}
+
+/// D-564: whether the bare `call` is of a method of the overload `group` of the type around it. In
+/// a lambda it can be one of the lambda's receiver.
+pub(crate) fn kt_own<'a>(group: impl Iterator<Item = &'a KtSig>, call: &KtCall) -> bool {
+    let mut group = group.filter(|s| s.companion || !call.companion);
+    !call.in_lambda && group.any(|s| s.bind(call, false).is_some())
+}
+
+/// D-564: the methods `declared` of an interface and the methods `candidates` of its implementer,
+/// all of one name, that implement them. One of each is a pair, as for other languages; of
+/// overloads only an `override` is one, of the same signature, else of the one that fits when the
+/// interface has type parameters.
+pub(super) fn kt_overrides<'a>(
+    declared: &'a [String],
+    candidates: &'a [String],
+    sigs: &HashMap<String, KtSig>,
+) -> Vec<(&'a String, &'a String)> {
+    if let ([d], [c]) = (declared, candidates) {
+        return vec![(d, c)];
+    }
+    let mut pairs: Vec<(&String, &String)> = Vec::new();
+    for generic in [false, true] {
+        let mut found = Vec::new();
+        for d in declared.iter().filter(|d| pairs.iter().all(|p| p.0 != *d)) {
+            let Some(sig) = sigs.get(d).filter(|s| !s.companion) else {
+                continue;
+            };
+            let mut hits = candidates.iter().filter(|c| {
+                pairs.iter().all(|p| p.1 != *c)
+                    && (sigs.get(*c)).is_some_and(|m| {
+                        m.overrides && !m.companion && sig.implemented_by(m, generic)
+                    })
+            });
+            if let (Some(c), None) = (hits.next(), hits.next()) {
+                found.push((d, c));
+            }
+        }
+        // Two methods of the interface on one of the implementer: neither is certain.
+        let once = |c| found.iter().filter(|p| p.1 == c).count() == 1;
+        pairs.extend(found.iter().filter(|p| once(p.1)));
+    }
+    pairs
 }
 
 /// The signatures of the Kotlin methods of `results`.

@@ -38,7 +38,7 @@ use super::javascript::{
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::kotlin::kt_upper;
-use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_pick, kt_sigs};
+use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_own, kt_pick, kt_sigs};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
@@ -2781,7 +2781,9 @@ fn resolve_all(
     let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
-    dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater, &nested));
+    dispatch.extend(resolve_jvm_dispatch(
+        &nodes, &edges, &jlater, &nested, &kt_sigs,
+    ));
     // D-204: and Swift protocols (`swift_dispatch.py`).
     dispatch.extend(resolve_swift_dispatch(&nodes, &edges));
     // D-136: Go interfaces are implemented implicitly, by method set.
@@ -6309,6 +6311,13 @@ impl<'a> Binder<'a, '_> {
                     tgt = fixture;
                 } else if let Some(id) = lexical {
                     tgt = id;
+                } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())
+                    && let [id] = ids2(self.methods, text(owner, &c.caller_id), &c.callee)
+                    && let Some(group) = self.jovl.get(id.as_str())
+                    && kt_own(group.iter().filter_map(|o| self.kt_sigs.get(&o.0)), args)
+                {
+                    // D-564: an overload of the caller's own type, whatever another type declares.
+                    tgt = id.to_string();
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
