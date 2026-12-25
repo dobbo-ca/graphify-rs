@@ -13,7 +13,7 @@
 //! set, as Go's `FileFromBytes` recover does.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -538,8 +538,56 @@ pub(crate) fn parse_root<R>(
 ) -> Option<R> {
     crate::ts::parse(src, lang, |root| {
         super::type_context::note(root, src);
-        f(root)
+        let out = f(root);
+        // After `f`: the file's own parse is the last one to end.
+        SYNTAX_ERROR.set(syntax_error(root));
+        out
     })
+}
+
+thread_local! {
+    static SYNTAX_ERROR: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
+}
+
+/// The [`syntax_error`] of the last [`parse_root`] on this thread.
+pub(crate) fn take_syntax_error() -> Option<(u32, bool)> {
+    SYNTAX_ERROR.take()
+}
+
+/// Upstream's `parse_errors`: the line of the first `ERROR` over several lines and `true`, else
+/// the line of the first error and `false`. `None` for a clean tree.
+fn syntax_error(root: Node<'_>) -> Option<(u32, bool)> {
+    if !root.has_error() {
+        return None;
+    }
+    let row = |n: Node<'_>| n.start_position().row + 1;
+    let mut kids = Vec::new();
+    let mut stack = vec![root];
+    let mut first: Option<Node<'_>> = None;
+    while let Some(n) = stack.pop() {
+        if n.is_error()
+            && n.end_position().row > n.start_position().row
+            && first.is_none_or(|f| n.start_byte() < f.start_byte())
+        {
+            first = Some(n);
+        }
+        kids.clear();
+        n.children(&mut kids);
+        stack.extend(kids.iter().filter(|c| c.has_error()));
+    }
+    if let Some(n) = first {
+        return Some((row(n), true));
+    }
+    let mut n = root;
+    while !n.is_error() && !n.is_missing() {
+        kids.clear();
+        n.children(&mut kids);
+        let Some(c) = kids.iter().find(|c| c.has_error()) else {
+            break;
+        };
+        n = *c;
+    }
+    Some((row(n), false))
 }
 
 /// Go `n.Utf8Text(src)` as text. arborist-rs returns the bytes; `src` went through `to_utf8`

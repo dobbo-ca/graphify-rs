@@ -243,6 +243,9 @@ impl Result {
         if self.over_budget {
             b.extend_from_slice(br#","OverBudget":true"#);
         }
+        if self.error_line != 0 {
+            b.extend_from_slice(format!(r#","ErrorLine":{}"#, self.error_line).as_bytes());
+        }
         if self.plain_c {
             b.extend_from_slice(br#","PlainC":true"#);
         }

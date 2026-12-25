@@ -574,6 +574,21 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
             qname = q.trim_end_matches(['(', ')']).to_string();
         }
     }
+    // Upstream #6185: two adjacent terms as one identifier (`selection report` is SelectionReport),
+    // as (spaced, fused, weight). From the terms as typed: no pair skips a repeated word.
+    let mut pairs: Vec<(String, String, f64)> = Vec::new();
+    if query.is_some() {
+        for w in terms.windows(2) {
+            let (spaced, fused) = (format!("{} {}", w[0], w[1]), w.concat());
+            if !pairs.iter().any(|p| p.0 == spaced) {
+                pairs.push((
+                    spaced,
+                    fused,
+                    idf[w[0].as_str()].max(idf[w[1].as_str()]).max(1.0),
+                ));
+            }
+        }
+    }
     // per term: (singleton score, degree, label length, id), the best by score, degree desc,
     // shorter label, id
     let mut best: HashMap<&str, (f64, usize, usize, &str)> = HashMap::new();
@@ -608,6 +623,13 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
                 && tail == joined
             {
                 score += QUALIFIED_MATCH_BONUS * joined_w / q as f64;
+            }
+        }
+        for (spaced, fused, w) in &pairs {
+            if words == Some(spaced) || *fused == norm || fused == bare {
+                score += EXACT_MATCH_BONUS * 5.0 * w;
+            } else if words.is_some_and(|l| l.starts_with(spaced)) || norm.starts_with(fused) {
+                score += PREFIX_MATCH_BONUS * 10.0 * w;
             }
         }
         if !qname.is_empty() && (qname == norm || qname == bare) {

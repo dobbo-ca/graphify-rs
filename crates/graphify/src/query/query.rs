@@ -137,6 +137,8 @@ pub struct Node {
     pub norm_label: String,
     pub computed_name: String,
     pub attributes: BTreeMap<String, String>,
+    /// Of a file node: `{error_line, symbols_extracted}` when a syntax error lost symbols.
+    pub partial_extraction: Value,
 }
 
 impl Node {
@@ -180,6 +182,7 @@ gostd::json_fields!(decode Node, "query.Node", {
     norm_label => "norm_label",
     computed_name => "computed_name",
     attributes => "attributes",
+    partial_extraction => "partial_extraction",
 });
 
 /// Go `Link`: a graph.json edge.

@@ -455,7 +455,10 @@ pub(super) fn write_json(
         // Upstream `_mint_external_stub`, derived again on every write as there.
         let stub =
             jn.source_file.is_empty() && jn.file_type == "concept" && stubs.contains(n.id.as_str());
-        append_json_node(b, &jn, stub)
+        let partial = g.partial.get(&jn.source_file).filter(|_| {
+            jn.file_type == "code" && crate::graph::is_file_node_label(&jn.label, &jn.source_file)
+        });
+        append_json_node(b, &jn, stub, partial)
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
@@ -547,7 +550,13 @@ fn write_chunks(
 
 /// Go `appendJSONNode` (`export.go:217`). `stub` adds upstream's `type` and `external` of an
 /// import stub (#789); no export reads them back, so [`JsonNode`] does not decode them.
-fn append_json_node(b: &mut Vec<u8>, n: &JsonNode, stub: bool) -> Result<(), JsonError> {
+/// `partial` is the file's entry in [`Graph::partial`].
+fn append_json_node(
+    b: &mut Vec<u8>,
+    n: &JsonNode,
+    stub: bool,
+    partial: Option<&(u32, usize)>,
+) -> Result<(), JsonError> {
     b.extend_from_slice(b",\n    {\n      \"id\": ");
     append_json_string(b, &n.id);
     b.extend_from_slice(b",\n      \"label\": ");
@@ -582,6 +591,12 @@ fn append_json_node(b: &mut Vec<u8>, n: &JsonNode, stub: bool) -> Result<(), Jso
         let q = marshal_indent(&n.attributes, "      ", "  ")?;
         b.extend_from_slice(b",\n      \"attributes\": ");
         b.extend_from_slice(&q);
+    }
+    if let Some((line, kept)) = partial {
+        let p = format!(
+            ",\n      \"partial_extraction\": {{\n        \"error_line\": {line},\n        \"symbols_extracted\": {kept}\n      }}"
+        );
+        b.extend_from_slice(p.as_bytes());
     }
     b.extend_from_slice(b"\n    }");
     Ok(())

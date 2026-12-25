@@ -85,7 +85,7 @@ note: normal graph.json is post-build; raw producer loss must be measured earlie
     );
     let json = graphify(
         &dir,
-        &["diagnose", "multigraph", "--graph", "g.json", "--json"],
+        &["diagnose", "multigraph", "--graph=g.json", "--json"],
     );
     assert!(
         json.starts_with("{\n  \"schema_version\": 1,\n  \"summary\": {\n    \"node_count\": 2,"),

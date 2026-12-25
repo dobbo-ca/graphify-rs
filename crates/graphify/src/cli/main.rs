@@ -780,6 +780,34 @@ pub(crate) fn write_outputs(
             )?;
         }
     }
+    let partial: BTreeMap<String, (u32, usize)> = results
+        .iter()
+        .filter(|r| r.error_line > 0)
+        .map(|r| {
+            let kept = r.nodes.len().saturating_sub(1);
+            (r.file.clone(), (r.error_line, kept))
+        })
+        .collect();
+    if !partial.is_empty() {
+        let shown: Vec<String> = partial
+            .iter()
+            .take(5)
+            .map(|(file, (line, kept))| match kept {
+                0 => format!("{file} (error region at line {line}, no symbols extracted)"),
+                n => format!("{file} (error region at line {line}, {n} symbol(s) extracted)"),
+            })
+            .collect();
+        let more = match partial.len() {
+            n @ 6.. => format!(" (+{} more)", n - 5),
+            _ => String::new(),
+        };
+        w!(
+            stderr,
+            "  warning: {} file(s) had syntax errors and may be partially extracted: {}{more}\n",
+            partial.len(),
+            shown.join(", ")
+        )?;
+    }
     let results = Arc::new(results);
     // The cache is encoded beside resolve, build and cluster; the file is only moved into place after
     // graph.json and the report are written, and a run that writes nothing drops it.
@@ -857,6 +885,7 @@ pub(crate) fn write_outputs(
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
     g.over_budget_dart = over_budget_dart;
+    g.partial = partial;
     carried.retain(|h| {
         let source = export::hyperedge_source(h);
         source.is_empty()
@@ -2910,7 +2939,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
             files.push(a.clone());
         } else {
             // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
-            seeds.push(super::lookup::resolve_seed(&g, a, stderr)?);
+            seeds.extend(super::lookup::resolve_seed(&g, a, stderr)?);
         }
     }
     if files.is_empty() && seeds.is_empty() {

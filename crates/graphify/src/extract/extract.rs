@@ -520,6 +520,9 @@ pub struct Result {
     pub pas: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
+    /// The line of the syntax error that lost symbols (upstream's `parse_errors` and the gate of
+    /// its warning, #6182); 0 for none.
+    pub error_line: u32,
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
     /// the target of a C-family reference.
     pub plain_c: bool,
@@ -594,6 +597,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     py_rebound => "PyRebound" omitempty,
     pas => "Pas" omitempty,
     over_budget => "OverBudget" omitempty,
+    error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
@@ -723,7 +727,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use arborist_grammars::{javascript, tsx, typescript};
-    super::idsalt::two_pass(rel, || match ext.as_str() {
+    let mut out = super::idsalt::two_pass(rel, || match ext.as_str() {
         ".go" => super::golang::extract_go(rel, src),
         ".js" | ".jsx" | ".mjs" | ".cjs" => {
             super::javascript::extract_js_file(rel, src, javascript::language())
@@ -797,7 +801,57 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".astro" => super::component::extract_component(rel, src, true),
         ".ejs" => super::component::extract_ejs(rel, src),
         _ => Some(Result::default()),
-    })
+    })?;
+    if let Some((line, multiline)) = super::builder::take_syntax_error()
+        && is_generic(&ext)
+        && (multiline || out.nodes.len() <= 1)
+    {
+        out.error_line = line;
+    }
+    Some(out)
+}
+
+/// The languages of upstream's `_extract_generic`, the one extractor that records syntax errors.
+fn is_generic(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".py"
+            | ".js"
+            | ".jsx"
+            | ".mjs"
+            | ".cjs"
+            | ".ts"
+            | ".tsx"
+            | ".mts"
+            | ".cts"
+            | ".vue"
+            | ".svelte"
+            | ".astro"
+            | ".java"
+            | ".c"
+            | ".h"
+            | ".cpp"
+            | ".cc"
+            | ".cxx"
+            | ".hpp"
+            | ".hh"
+            | ".hxx"
+            | ".cu"
+            | ".cuh"
+            | ".metal"
+            | ".rb"
+            | ".rake"
+            | ".cs"
+            | ".kt"
+            | ".kts"
+            | ".scala"
+            | ".sc"
+            | ".php"
+            | ".phtml"
+            | ".lua"
+            | ".luau"
+            | ".swift"
+    )
 }
 
 /// Go `cppHeaderMarkers`: tokens no plain C header contains. `extern "C"` is D-140 (upstream
