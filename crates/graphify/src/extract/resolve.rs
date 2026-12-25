@@ -1,15 +1,16 @@
 //! Port of `resolve.go`: stitches the per-file results into one extraction (plan Task 17).
 //!
 //! Go runs the index builds, the import edges and the markdown pass on goroutines beside each
-//! other; each reads only finished inputs, so here they run one after another. The call binding
-//! runs on `workers` threads, one run of files each, and the runs are joined in file order, so
-//! the output does not depend on `workers`. Go's `map` iteration never reaches the output: every
-//! map below is only looked up (`jm.bound` is ranged over into a set).
+//! other; each reads only finished inputs, so here they run one after another. The type
+//! references and the calls are bound on `workers` threads, one run of files each, and the runs
+//! are joined in file order, so the output does not depend on `workers`. Go's `map` iteration
+//! never reaches the output: every map below is only looked up (`jm.bound` is ranged over into a
+//! set).
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use gostd::path;
 use gostd::regexp::Regexp;
@@ -336,6 +337,100 @@ fn keep_early(
     (nodes, edges)
 }
 
+/// What the type references of one run of files bind to; [`TypeRefs::join`] puts the runs
+/// together in file order, so the result is that of one walk over all files.
+#[derive(Default)]
+struct TypeRefs {
+    inherit: Vec<Edge>,
+    /// D-248: added last, to the pairs that no other edge links.
+    py_uses: Vec<Edge>,
+    /// (type, base, whether a base it already has is left out)
+    supers: Vec<(String, String, bool)>,
+    open_super: HashSet<String>,
+    edged_super: HashSet<String>,
+    /// 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
+    php_traits: Vec<(String, String)>,
+    /// D-361: (class, base) where the source itself names the base.
+    py_bases: HashSet<Key2>,
+    stubs: Vec<Node>,
+    stub_seen: HashSet<String>,
+    /// D-247: the stub a Rust file's capitalised `use`d name got, by (file, the module node's
+    /// id); and the module nodes something else reaches.
+    rs_use_stub: HashMap<Key2, String>,
+    rs_use_kept: HashSet<String>,
+    groovy_ref: HashMap<Key2, String>,
+    /// D-195: the stubs of Groovy references, which an `import` of the same name shares.
+    groovy_stubs: HashSet<String>,
+}
+
+impl TypeRefs {
+    fn join(parts: Vec<TypeRefs>) -> TypeRefs {
+        let mut all = TypeRefs::default();
+        // Upstream draws no second mixin edge between two Ruby constants.
+        let mut mixed: HashSet<(String, String)> = HashSet::new();
+        for p in parts {
+            all.inherit.extend(p.inherit.into_iter().filter(|e| {
+                e.relation.as_str() != "mixes_in"
+                    || langfamily::of(e.source_file.as_str()) != "ruby"
+                    || mixed.insert((e.source.clone(), e.target.clone()))
+            }));
+            all.py_uses.extend(p.py_uses);
+            all.supers.extend(p.supers);
+            all.open_super.extend(p.open_super);
+            all.edged_super.extend(p.edged_super);
+            all.php_traits.extend(p.php_traits);
+            all.py_bases.extend(p.py_bases);
+            for n in p.stubs {
+                if all.stub_seen.insert(n.id.clone()) {
+                    all.stubs.push(n);
+                }
+            }
+            all.rs_use_stub.extend(p.rs_use_stub);
+            all.rs_use_kept.extend(p.rs_use_kept);
+            for (k, v) in p.groovy_ref {
+                all.groovy_ref.entry(k).or_insert(v);
+            }
+            all.groovy_stubs.extend(p.groovy_stubs);
+        }
+        all
+    }
+}
+
+/// `items` in at most `workers` runs of about the same total `weight`, in order.
+fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T]> {
+    let per_run = items.iter().map(&weight).sum::<usize>() / workers.max(1) + 1;
+    let mut runs = Vec::new();
+    let (mut lo, mut n) = (0, 0);
+    for (hi, r) in items.iter().enumerate() {
+        n += weight(r);
+        if n >= per_run || hi + 1 == items.len() {
+            runs.push(&items[lo..=hi]);
+            (lo, n) = (hi + 1, 0);
+        }
+    }
+    runs
+}
+
+/// `f` of each run on a thread of its own, the answers in the order of the runs.
+fn side_by_side<T: Sync, R: Send>(runs: &[&[T]], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|&run| {
+                std::thread::Builder::new()
+                    .stack_size(crate::STACK_BYTES)
+                    .spawn_scoped(s, move || f(run))
+                    .expect("spawn a resolve thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
     results: &[Cow<'_, Result>],
@@ -586,7 +681,6 @@ fn resolve_all(
     // D-195: the Groovy import edges, each with its target or the (file, name) of the bare
     // reference whose target it takes.
     let mut groovy_imps: Vec<(Edge, Option<String>, Key2)> = Vec::new();
-    let mut groovy_ref: HashMap<Key2, String> = HashMap::new();
     {
         let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
         // D-195: the types by simple name with their file and line, for a Groovy import.
@@ -912,23 +1006,11 @@ fn resolve_all(
     }
 
     // Inheritance: a declared supertype name binds the way a call does.
-    let mut inherit: Vec<Edge> = Vec::new();
-    // D-248: added last, to the pairs that no other edge links.
-    let mut py_uses: Vec<Edge> = Vec::new();
-    let mut py_use_mods: HashMap<Key2, String> = HashMap::new();
-    let imported = ImportedSet::new(&imp_targets);
-    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
-    let mut open_super: HashSet<String> = HashSet::new();
-    // 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
-    let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
-    let mut edged_super: HashSet<String> = HashSet::new();
-    // D-361: (class, base) where the source itself names the base.
-    let mut py_bases: HashSet<Key2> = HashSet::new();
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
     let js_alias = jm.aliases();
     let ws_names = jm.workspace_names(&js_alias);
     // Every node id, true for a function; made for the first reference.
-    let node_fn: OnceCell<HashMap<&str, bool>> = OnceCell::new();
+    let node_fn: OnceLock<HashMap<&str, bool>> = OnceLock::new();
     let node = |id: &str| -> Option<bool> {
         node_fn
             .get_or_init(|| {
@@ -948,8 +1030,6 @@ fn resolve_all(
             .copied()
     };
     let is_type = |id: &str| !node(id).unwrap_or(false) && !value.contains(id);
-    let mut stub_seen: HashSet<String> = HashSet::new();
-    let mut stubs: Vec<Node> = Vec::new();
     // D-197: the module nodes a Rust file's `use` declarations make (`use libc::c_int` is `c_int`).
     let rs_use_ids: HashMap<&str, HashSet<String>> = results
         .iter()
@@ -964,14 +1044,8 @@ fn resolve_all(
             (r.file.as_str(), ids)
         })
         .collect();
-    // D-247: the stub a Rust file's capitalised `use`d name got, by (file, the module node's id);
-    // and the module nodes something else reaches.
-    let mut rs_use_stub: HashMap<Key2, String> = HashMap::new();
-    let mut rs_use_kept: HashSet<String> = HashSet::new();
-    // D-195: the stubs of Groovy references, which an `import` of the same name shares.
-    let mut groovy_stubs: HashSet<String> = HashSet::new();
     let cpp = CppTypes::new(results);
-    let mut c_includes: Option<CIncludes> = None;
+    let c_includes: Mutex<Option<CIncludes>> = Mutex::new(None);
     // Files of plain C: upstream makes no type node for them, so none is a reference target.
     let plain_c: HashSet<&str> = results
         .iter()
@@ -981,8 +1055,8 @@ fn resolve_all(
     // Names used as a base type: a stub for one is never bound to a function.
     // Upstream `_is_type_like_definition`: every sourced code node whose label has no `(` and no
     // `.` is one (a struct field too), by its label without punctuation.
-    let type_like: OnceCell<HashMap<String, Vec<(&str, &str)>>> = OnceCell::new();
-    let mut rb_consts: Option<RbConsts> = None;
+    let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
+    let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -990,9 +1064,15 @@ fn resolve_all(
         .filter(|t| matches!(t.relation.as_str(), "inherits" | "implements" | "extends"))
         .map(|t| t.name.as_str())
         .collect();
-    for r in results {
+    let jm_lock = Mutex::new(jm);
+    let jm = || jm_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let bind_refs = |r: &Result,
+                     out: &mut TypeRefs,
+                     go_targets: &mut HashMap<[String; 2], Vec<String>>,
+                     py_use_mods: &mut HashMap<Key2, String>| {
+        let imported = ImportedSet::new(&imp_targets);
         let js = !r.type_refs.is_empty() && js_like(&r.file);
-        let mut bound = if js { jm.bound(r) } else { HashMap::new() };
+        let mut bound = if js { jm().bound(r) } else { HashMap::new() };
         if js && let Some(names) = ws_names.get(&r.file) {
             bound.extend(names.iter().map(|(n, (id, _))| (n.clone(), id.clone())));
         }
@@ -1031,9 +1111,9 @@ fn resolve_all(
         for t in &r.type_refs {
             // D-231: a Ruby mixin binds by its constant path only (upstream ruby_resolution).
             if t.relation == "mixes_in" && langfamily::of(&t.file) == "ruby" {
-                let rb = rb_consts.get_or_insert_with(|| RbConsts::new(results));
+                let rb = rb_consts.get_or_init(|| RbConsts::new(results));
                 if let Some(tgt) = rb.mixin(&t.from_id, &t.name) {
-                    inherit.push(Edge {
+                    out.inherit.push(Edge {
                         source: t.from_id.clone(),
                         target: tgt,
                         relation: rel(&t.relation),
@@ -1050,7 +1130,7 @@ fn resolve_all(
                 let mut hits: Vec<String> = (t.qual.split(' '))
                     .filter_map(|from| from.split_once(':'))
                     .filter(|(_, name)| !name.starts_with('_'))
-                    .map(|(spec, name)| py.symbol(&r.file, spec, name, &mut py_use_mods))
+                    .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
                     .filter(|id| {
                         classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
                     })
@@ -1058,7 +1138,7 @@ fn resolve_all(
                 hits.sort_by(Ord::cmp);
                 hits.dedup();
                 if let [tgt] = hits.as_slice() {
-                    py_uses.push(Edge {
+                    out.py_uses.push(Edge {
                         source: t.from_id.clone(),
                         target: tgt.clone(),
                         relation: rel(&t.relation),
@@ -1107,7 +1187,7 @@ fn resolve_all(
             // D-242: "-", an anonymous class's base that is a member type in scope.
             if t.relation == JAVA_ANON_BASE && name == "-" {
                 if let Some(id) = java_member_base(r, &t.from_id) {
-                    supers.entry(t.from_id.clone()).or_default().push(id);
+                    out.supers.push((t.from_id.clone(), id, false));
                 }
                 continue;
             }
@@ -1176,7 +1256,7 @@ fn resolve_all(
                     }
                 }
             } else if js {
-                tgt = jm.supertype(t, r, &bound);
+                tgt = jm().supertype(t, r, &bound);
             } else if go_qual {
                 // pkg.T names T in the package of that import path only.
                 let im = Imp {
@@ -1184,7 +1264,7 @@ fn resolve_all(
                     spec: t.qual.clone(),
                     ..Imp::default()
                 };
-                let files = import_targets(&im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+                let files = import_targets(&im, &corpus, &go_pkgs, &go_mods, go_targets);
                 tgt = unique(&cands(ids(&global, &name), &name), |id| {
                     contains(&files, text(&id_file, id))
                 });
@@ -1229,8 +1309,7 @@ fn resolve_all(
                             {
                                 continue;
                             }
-                            let files =
-                                import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
+                            let files = import_targets(im, &corpus, &go_pkgs, &go_mods, go_targets);
                             tgt = unique(&cands(ids(&global, &a.imported), &a.imported), |id| {
                                 contains(&files, text(&id_file, id))
                             });
@@ -1369,7 +1448,8 @@ fn resolve_all(
                 };
                 tgt = cpp.c_typedef(&t.file, &name, bodies, |from, to| cpp.reaches(from, to));
                 if tgt.is_empty() && cpp.is_c_typedef(&name) {
-                    let inc = c_includes.get_or_insert_with(|| CIncludes::new(results));
+                    let mut inc = c_includes.lock().unwrap_or_else(PoisonError::into_inner);
+                    let inc = inc.get_or_insert_with(|| CIncludes::new(results));
                     tgt = cpp.c_typedef(&t.file, &name, bodies, |from, to| inc.reaches(from, to));
                 }
             }
@@ -1410,8 +1490,7 @@ fn resolve_all(
                         a.module_stem.is_empty()
                             || stem_name(f) == a.module_stem
                             || path::base(&path::dir(f)) == a.module_stem
-                    })
-                {
+                }) {
                     tgt.clear();
                 }
             }
@@ -1429,10 +1508,10 @@ fn resolve_all(
                 || langfamily::cross(&t.file, text(&id_file, &tgt))
             {
                 if t.relation == "inherits" {
-                    open_super.insert(t.from_id.clone());
+                    out.open_super.insert(t.from_id.clone());
                     // Upstream draws no edge to a builtin.
                     if t.stub || !tgt.is_empty() {
-                        edged_super.insert(t.from_id.clone());
+                        out.edged_super.insert(t.from_id.clone());
                     }
                 }
                 if !t.stub || tgt == t.from_id {
@@ -1473,7 +1552,7 @@ fn resolve_all(
                         .is_some_and(|ids| ids.contains(&make_id(&[&label])));
                 if used {
                     tgt = make_id(&[&label]);
-                    rs_use_kept.insert(tgt.clone());
+                    out.rs_use_kept.insert(tgt.clone());
                 }
                 // D-197: the node an `impl` of a type declared elsewhere makes is no definition the
                 // global index knows, but a reference to its name is still to it.
@@ -1495,7 +1574,7 @@ fn resolve_all(
                     tgt = salt_id(&tgt, &t.file);
                 }
                 if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
-                    groovy_stubs.insert(tgt.clone());
+                    out.groovy_stubs.insert(tgt.clone());
                 }
                 let id = make_id(&[&label]);
                 if !used
@@ -1507,10 +1586,10 @@ fn resolve_all(
                         .get(t.file.as_str())
                         .is_some_and(|ids| ids.contains(&id))
                 {
-                    rs_use_stub.insert(k2(&t.file, &id), tgt.clone());
+                    out.rs_use_stub.insert(k2(&t.file, &id), tgt.clone());
                 }
-                if !used && !impl_node && stub_seen.insert(tgt.clone()) {
-                    stubs.push(Node {
+                if !used && !impl_node && out.stub_seen.insert(tgt.clone()) {
+                    out.stubs.push(Node {
                         id: tgt.clone(),
                         label,
                         file_type: "code".to_string(),
@@ -1530,21 +1609,14 @@ fn resolve_all(
                 {
                     continue;
                 }
-                supers.entry(t.from_id.clone()).or_default().push(tgt);
+                out.supers.push((t.from_id.clone(), tgt, false));
                 continue;
             } else {
                 bound = true;
                 if t.relation == "inherits" {
-                    // D-233: two halves of a partial type can name one base.
-                    let bs = supers.entry(t.from_id.clone()).or_default();
-                    if !bs.contains(&tgt) {
-                        bs.push(tgt.clone());
-                    }
+                    out.supers.push((t.from_id.clone(), tgt.clone(), true));
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
-                    php_traits
-                        .entry(t.from_id.clone())
-                        .or_default()
-                        .push(tgt.clone());
+                    out.php_traits.push((t.from_id.clone(), tgt.clone()));
                 }
             }
             // graphify-rs-02k (B05): a Rust name bound with no `use` of this crate or of a corpus
@@ -1566,7 +1638,7 @@ fn resolve_all(
                     py.path(r, &segs, None) == PyName::Def(tgt.clone())
                 });
             if py_sure {
-                py_bases.insert(k2(&t.from_id, &tgt));
+                out.py_bases.insert(k2(&t.from_id, &tgt));
             }
             let confidence = if by_name {
                 Confidence::INFERRED
@@ -1587,11 +1659,11 @@ fn resolve_all(
                 Confidence::INFERRED
             };
             if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
-                groovy_ref
+                out.groovy_ref
                     .entry(k2(&t.file, &t.name))
                     .or_insert_with(|| tgt.clone());
             }
-            inherit.push(Edge {
+            out.inherit.push(Edge {
                 source: t.from_id.clone(),
                 target: tgt,
                 relation: rel(&t.relation),
@@ -1602,6 +1674,41 @@ fn resolve_all(
                 ..Edge::default()
             });
         }
+    };
+    let refs_runs = runs(results, workers, |r| r.type_refs.len());
+    let TypeRefs {
+        inherit,
+        mut py_uses,
+        supers: super_list,
+        open_super,
+        edged_super,
+        php_traits: trait_list,
+        py_bases,
+        stubs,
+        stub_seen: _,
+        rs_use_stub,
+        mut rs_use_kept,
+        groovy_ref,
+        groovy_stubs,
+    } = TypeRefs::join(side_by_side(&refs_runs, |run| {
+        let mut out = TypeRefs::default();
+        let (mut go_targets, mut py_use_mods) = (HashMap::new(), HashMap::new());
+        for r in run {
+            bind_refs(r, &mut out, &mut go_targets, &mut py_use_mods);
+        }
+        out
+    }));
+    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    for (from, base, once) in super_list {
+        // D-233: two halves of a partial type can name one base.
+        let bs = supers.entry(from).or_default();
+        if !once || !bs.contains(&base) {
+            bs.push(base);
+        }
+    }
+    let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
+    for (from, used) in trait_list {
+        php_traits.entry(from).or_default().push(used);
     }
 
     // D-144: `Child::m()` cites the using type by its label, so a trait method answers to it too.
@@ -1740,17 +1847,7 @@ fn resolve_all(
 
     // Calls: each run of files binds against the indexes above, side by side; the edges are
     // joined in file order.
-    let n_calls: usize = results.iter().map(|r| r.calls.len()).sum();
-    let per_run = n_calls / workers.max(1) + 1;
-    let mut runs: Vec<&[Cow<'_, Result>]> = Vec::new();
-    let (mut lo, mut n) = (0, 0);
-    for (hi, r) in results.iter().enumerate() {
-        n += r.calls.len();
-        if n >= per_run || hi + 1 == results.len() {
-            runs.push(&results[lo..=hi]);
-            (lo, n) = (hi + 1, 0);
-        }
-    }
+    let call_runs = runs(results, workers, |r| r.calls.len());
     // Go struct field types by package directory, struct and field.
     let mut go_fields: HashMap<String, String> = HashMap::new();
     let clauses = go_clauses(results);
@@ -1792,7 +1889,6 @@ fn resolve_all(
             ts_fields.insert(format!("{c}\0{k}\0{n}"), t.to_string());
         }
     }
-    let jm_lock = Mutex::new(jm);
     let rs_trait_method: HashSet<String> = results
         .iter()
         .flat_map(|r| &r.defs)
@@ -1909,22 +2005,7 @@ fn resolve_all(
         rs_crates: &rs_crates,
         jm: &jm_lock,
     };
-    let call_edges: Vec<Vec<Vec<Edge>>> = std::thread::scope(|s| {
-        let binder = &binder;
-        let handles: Vec<_> = runs
-            .iter()
-            .map(|&run| {
-                std::thread::Builder::new()
-                    .stack_size(crate::STACK_BYTES)
-                    .spawn_scoped(s, move || binder.bind(run))
-                    .expect("spawn a call binding thread")
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    });
+    let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
     let mut jm = jm_lock
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6261,7 +6342,7 @@ fn resolve_markdown(
             by_base.entry(path::base(f)).or_default().push(f);
         }
     }
-    for r in results {
+    for r in results.iter().filter(|r| !r.md_refs.is_empty()) {
         // First pass (upstream `cited_targets`): what each section names without needing
         // evidence: the files it links or quotes, and the definitions a qualified span, a
         // class or a type names. A bare function or method binds only given such evidence

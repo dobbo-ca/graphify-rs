@@ -49,7 +49,12 @@ pub fn of(source_file: &str) -> &'static str {
     if source_file.is_empty() {
         return "";
     }
-    by_ext(&to_lower(ext(source_file)))
+    let e = ext(source_file);
+    // Resolve asks this for each candidate of each call: the usual extension copies nothing.
+    if e.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        return by_ext(e);
+    }
+    by_ext(&to_lower(e))
 }
 
 /// Go `langfamily.Cross`: whether `a` and `b` are in different, both-known families.
