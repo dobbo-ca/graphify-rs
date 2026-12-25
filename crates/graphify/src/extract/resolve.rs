@@ -1683,7 +1683,6 @@ fn resolve_all(
             }
             // D-237: a Go embedded type is a type position too, and so is a PHP `new Foo` (#869).
             let is_ref = matches!(t.relation.as_str(), "references" | "embeds" | "calls");
-            let name = t.name;
             let ext = to_lower(lang_ext(&t.file));
             let qual_files = ext == ".java";
             let php_new = t.relation == "calls";
@@ -1695,6 +1694,13 @@ fn resolve_all(
                 .filter(|ids| t.qual.starts_with('\\') || !ids.is_empty())
                 .map(|ids| disambiguate(&ids, &t.file, &id_file, &imported));
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
+            // #932: a C++ base with the arguments of a specialization is that.
+            let spec = if c_fam && t.qual.ends_with('>') {
+                cpp.base_spec(&t.qual)
+            } else {
+                None
+            };
+            let name = spec.map_or(t.name, |s| s.as_str().into());
             // A supertype or a type position names a type; a decorator can name a function.
             let cands = |ids: &[Text], name: &str| -> Vec<Text> {
                 let mut ids = type_defs(ids, name, &id_file);
@@ -2945,8 +2951,13 @@ fn resolve_all(
         for d in &r.defs {
             let o = text(&owner, &d.id);
             if !d.owner.is_empty() && !o.contains('\x00') {
-                let ctor =
-                    d.name.starts_with('~') || d.owner.rsplit("::").next() == Some(d.name.as_str());
+                let class = super::cpp::cpp_split_qual(&d.owner).1;
+                let class = if c_fam {
+                    super::cpp::cpp_base_name(class)
+                } else {
+                    class
+                };
+                let ctor = d.name.starts_with('~') || class == d.name;
                 in_sibling.insert(&d.id, (o, c_fam && !ctor));
             }
         }
@@ -8027,7 +8038,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                     } else if c.recv.is_empty()
                         && langfamily::of(&r.file) == "native"
-                        && self.cpp.owns_member(&c.caller_id, &c.callee)
+                        && let Some(class) = self.cpp.member_class(&c.caller_id, &c.callee)
                         && self
                             .cpp
                             .fn_kind(&c.caller_id, text(owner, &c.caller_id), &r.file)
@@ -8037,7 +8048,6 @@ impl<'a, 'j> Binder<'a, 'j> {
                         // of the method's own class when the class has one of that name: a free
                         // function of that name is not a candidate. A definition is preferred to
                         // a declaration. Otherwise the set stands.
-                        let class = self.cpp.class_of(&c.caller_id);
                         let own = |id: &str| self.cpp.class_of(id) == class;
                         let pick = |concrete: &[Text], full: &[Text]| -> Vec<Text> {
                             let m = keep(concrete, own);
@@ -8151,10 +8161,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                     if !c.recv.is_empty() && !module_path {
                         // #932: a C++ specialization (`Box<int>`) is named with its arguments.
-                        let q = if fam == "native" && c.recv.ends_with('>') {
-                            &c.recv
+                        let spec = if fam == "native" && c.recv.ends_with('>') {
+                            self.cpp.spec(&c.recv)
                         } else {
-                            recv_tail(&c.recv)
+                            String::new()
+                        };
+                        let q = match super::cpp::cpp_split_qual(&spec).1 {
+                            q if q.contains('<') => q,
+                            _ => recv_tail(&c.recv),
                         };
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped

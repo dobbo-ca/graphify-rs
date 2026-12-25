@@ -35,9 +35,8 @@ struct Cpp {
     stub_ids: HashSet<String>,
     /// #848: the id of each specialization, by its name with the arguments.
     spec_ids: HashMap<String, String>,
-    /// #932: the names of the class template specializations defined so far (`Box<int>`), by their
-    /// spelling without spaces.
-    spec_types: HashMap<String, String>,
+    /// #932: the names of the class template specializations defined so far (`Box<int>`).
+    spec_types: HashSet<String>,
     /// The enumerators seen so far, emitted once the whole file is read.
     late_enums: Vec<LateEnum>,
     /// The variables seen so far, emitted once the whole file is read.
@@ -192,7 +191,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             out_of_line: HashSet::new(),
             stub_ids: HashSet::new(),
             spec_ids: HashMap::new(),
-            spec_types: HashMap::new(),
+            spec_types: HashSet::new(),
             late_enums: Vec::new(),
             late_globals: Vec::new(),
             ns: Vec::new(),
@@ -777,8 +776,9 @@ impl Cpp {
     }
 
     /// #932: the name of the specialization that the out-of-line member definition `n` is of
-    /// (`Box<int>` for `void Box<int>::f() {..}`), when the file defines it. With no template
-    /// parameters it can also be one of another file; the resolver takes the primary when none is.
+    /// (`Box<int>` for `void Box<int>::f() {..}`), when the file defines it. With no `template`
+    /// before it, it can also be one of another file; the resolver takes the primary when none is.
+    /// `template <> void Box<int>::f() {..}` is a member of the primary.
     fn cpp_spec_scope(&self, n: Node<'_>, src: &[u8]) -> Option<String> {
         let mut d = n.child_by_field_name("declarator")?;
         while d.kind() != "qualified_identifier" {
@@ -792,15 +792,12 @@ impl Cpp {
             d = x;
         }
         let full = cpp_template_name(d.child_by_field_name("scope"), src)?;
-        if let Some(name) = self.spec_types.get(&full.replace(' ', "")) {
-            return Some(name.clone());
+        if self.spec_types.contains(&full) {
+            return Some(full);
         }
-        let params = n
-            .parent()
-            .filter(|p| p.kind() == "template_declaration")
-            .and_then(|p| p.child_by_field_name("parameters"));
         let primary = cpp_base_name(&full);
-        (params.is_none_or(|p| p.named_child_count() == 0)
+        (n.parent()
+            .is_none_or(|p| p.kind() != "template_declaration")
             && !self.b.seen.contains(&self.b.plain_id(&[primary])))
         .then_some(full)
     }
@@ -968,8 +965,15 @@ impl Cpp {
         if n.child_by_field_name("body").is_some()
             && let Some(full) = cpp_template_name(n.child_by_field_name("name"), src)
         {
-            let key = full.replace(' ', "");
-            name.clone_from(self.spec_types.entry(key).or_insert(full));
+            // A partial one: with its parameters as `\x01`, for `CppTypes::spec`.
+            let glob = cpp_words(&full)
+                .map(|w| if self.t_params.contains(w) { "\x01" } else { w })
+                .collect::<String>();
+            if glob != full {
+                self.b.res.cpp_types.push(format!("E\t{glob}"));
+            }
+            self.spec_types.insert(full.clone());
+            name = full;
         }
         let type_id = match outer {
             None => {
@@ -1025,13 +1029,15 @@ impl Cpp {
                 let bname = cpp_name_text(Some(base), src);
                 // A qualified base (`ext::Base`) is not the corpus class `Base`.
                 let written = if base.kind() == "qualified_identifier" {
-                    node_text(base, src).into_owned()
+                    cpp_fold_spaces(&node_text(base, src))
                 } else {
-                    bname.clone()
+                    cpp_template_name(Some(base), src).unwrap_or_else(|| bname.clone())
                 };
                 self.b.res.cpp_types.push(format!("B\t{name}\t{written}"));
                 if !self.t_params.contains(&bname) {
-                    self.b.ref_(&type_id, &bname, "inherits", false, line(n));
+                    // The arguments: the base can be a specialization.
+                    let args = if written.ends_with('>') { &written } else { "" };
+                    self.b.ref_q(&type_id, &bname, "inherits", args, line(n));
                 }
                 if base.kind() == "qualified_identifier" {
                     match base.child_by_field_name("name") {
@@ -1220,12 +1226,12 @@ impl Cpp {
                         format!("~{inner}")
                     };
                 }
-                // #932: a value of a specialization that the file defines.
-                let full = cpp_template_name(Some(t), src).unwrap_or_default();
-                self.spec_types
-                    .get(&full.replace(' ', ""))
-                    .cloned()
-                    .unwrap_or(n)
+                if self.t_params.contains(&n) {
+                    return String::new();
+                }
+                // #932: the arguments stay; the resolver drops them unless they name a
+                // specialization.
+                cpp_template_name(Some(t), src).unwrap_or(n)
             }
             _ => String::new(),
         };
@@ -2511,15 +2517,56 @@ fn cpp_specialization(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
     Some((name, gostd::strings::fields(&args).join(" ")))
 }
 
-/// The template type `n` with its arguments, its spaces folded; `None` for any other name.
+/// The template type `n` with its arguments, in one spelling; `None` for any other name.
 fn cpp_template_name(n: Option<Node<'_>>, src: &[u8]) -> Option<String> {
     let n = n.filter(|n| n.kind() == "template_type" && !n.has_error())?;
-    Some(gostd::strings::fields(&node_text(n, src)).join(" "))
+    Some(cpp_fold_spaces(&node_text(n, src)))
+}
+
+/// The one spelling of a type name: a space only between two words and after a comma.
+pub(super) fn cpp_fold_spaces(name: &str) -> String {
+    let word = |c: char| c == '_' || c.is_alphanumeric();
+    let (mut out, mut gap) = (String::new(), false);
+    for c in name.chars() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if out.ends_with(',') || gap && word(c) && out.ends_with(word) {
+            out.push(' ');
+        }
+        out.push(c);
+        gap = false;
+    }
+    out
+}
+
+/// The words of a type name (`n::K` is one) and each character between them.
+pub(super) fn cpp_words(name: &str) -> impl Iterator<Item = &str> {
+    let word = |c: char| c == '_' || c == ':' || c.is_alphanumeric();
+    name.split_inclusive(move |c| !word(c)).flat_map(move |s| {
+        let end = s.trim_end_matches(|c| !word(c)).len();
+        [&s[..end], &s[end..]].into_iter().filter(|s| !s.is_empty())
+    })
 }
 
 /// The name of a type without its template arguments.
 pub(super) fn cpp_base_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name)
+}
+
+/// The type `name` split after its qualifier: `n::` and `Box<n::K>`.
+pub(super) fn cpp_split_qual(name: &str) -> (&str, &str) {
+    let (mut depth, mut at) = (0, 0);
+    for (i, c) in name.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ':' if depth == 0 => at = i + 1,
+            _ => {}
+        }
+    }
+    name.split_at(at)
 }
 
 /// The whole qualifier of an out-of-line definition (`net::io` for `net::io::f`).

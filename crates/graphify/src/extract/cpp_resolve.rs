@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use gostd::path;
 
-use super::cpp::cpp_base_name;
+use super::cpp::{cpp_base_name, cpp_fold_spaces, cpp_split_qual, cpp_words};
 use super::extract::Result;
 use super::resolve::{SYSTEM_DIRS, is_c_family};
 use crate::model::{Edge, Loc, Node, Relation};
@@ -50,6 +50,10 @@ pub(crate) struct CppTypes {
     class_of: HashMap<String, String>,
     /// Class name to where it is defined.
     classes: HashMap<String, HashSet<String>>,
+    /// #932: a class template to its specializations (`Box<int>`), and to the partial ones with
+    /// their parameters as `\x01`.
+    specs: HashMap<String, HashSet<String>>,
+    partial: HashMap<String, HashSet<String>>,
     /// (function id, line, receiver) of the calls made with `.`.
     dots: HashSet<(String, u32, String)>,
     /// The calls made with `::` (`util::helper()`), as `dots`.
@@ -438,6 +442,19 @@ impl CppTypes {
         let (mut fwds, mut heads): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
         let mut cond: HashSet<(&str, &str)> = HashSet::new();
         x.closure = include_closure(results, &HashSet::new(), false);
+        for e in results.iter().flat_map(|r| &r.cpp_types) {
+            if let Some((class, at)) = e.strip_prefix("C\t").and_then(|c| c.split_once('\t')) {
+                let at_of = x.classes.entry(class.to_string()).or_default();
+                at_of.insert(at.to_string());
+                if class.contains('<') {
+                    let of = x.specs.entry(cpp_base_name(class).to_string());
+                    of.or_default().insert(class.to_string());
+                }
+            } else if let Some(glob) = e.strip_prefix("E\t") {
+                let of = x.partial.entry(cpp_base_name(glob).to_string());
+                of.or_default().insert(glob.to_string());
+            }
+        }
         for (file, e) in results
             .iter()
             .flat_map(|r| r.cpp_types.iter().map(move |e| (&r.file, e)))
@@ -445,10 +462,11 @@ impl CppTypes {
             let p: Vec<&str> = e.split('\t').collect();
             match p[..] {
                 ["F", class, name, typ] => {
+                    let typ = x.spec(typ);
                     let k = (class.to_string(), name.to_string());
                     let t = match x.fields.get(&k) {
-                        Some(old) if old != typ => "",
-                        _ => typ,
+                        Some(old) if *old != typ => "",
+                        _ => &typ,
                     };
                     x.field_names.insert(name.to_string());
                     x.fields.insert(k, t.to_string());
@@ -458,20 +476,17 @@ impl CppTypes {
                     else {
                         continue;
                     };
+                    let ty = x.spec(ty);
                     x.locals
                         .entry((id.to_string(), name.to_string()))
                         .or_default()
-                        .push(Local {
-                            ty: ty.to_string(),
-                            decl,
-                            from,
-                            to,
-                        });
+                        .push(Local { ty, decl, from, to });
                 }
                 ["N", name, target] => {
+                    let target = x.spec(target);
                     let t = match x.alias.get(name) {
-                        Some(old) if old != target => "",
-                        _ => target,
+                        Some(old) if *old != target => "",
+                        _ => &target,
                     };
                     x.alias.insert(name.to_string(), t.to_string());
                 }
@@ -485,10 +500,8 @@ impl CppTypes {
                     x.broken_bodies.insert((file.to_string(), tag.to_string()));
                 }
                 ["B", class, base] => {
-                    x.bases
-                        .entry(class.to_string())
-                        .or_default()
-                        .push(base.to_string());
+                    let base = x.spec(base);
+                    x.bases.entry(class.to_string()).or_default().push(base);
                 }
                 ["G", name] => {
                     x.globals.insert(name.to_string());
@@ -499,12 +512,6 @@ impl CppTypes {
                         _ => class,
                     };
                     x.class_of.insert(id.to_string(), c.to_string());
-                }
-                ["C", class, at] => {
-                    x.classes
-                        .entry(class.to_string())
-                        .or_default()
-                        .insert(at.to_string());
                 }
                 ["D", id, line, recv] => {
                     if let Ok(line) = line.parse() {
@@ -600,11 +607,7 @@ impl CppTypes {
             }
         }
         for d in &mut defs {
-            let at = d
-                .qual
-                .find('<')
-                .map_or(0, |i| d.qual[..i].rfind("::").map_or(0, |i| i + 2));
-            if d.qual.contains('<') && !x.classes.contains_key(&d.qual[at..]) {
+            if d.qual.contains('<') && !x.classes.contains_key(cpp_split_qual(d.qual).1) {
                 d.qual = cpp_base_name(d.qual);
             }
         }
@@ -705,9 +708,64 @@ impl CppTypes {
         }
     }
 
+    /// #932: the type `ty` with its template arguments when they name a specialization of the corpus,
+    /// else without them. "" when that is not certain: two spellings of an argument that can be two
+    /// types, or a partial specialization that can take the arguments.
+    pub(crate) fn spec(&self, ty: &str) -> String {
+        if !ty.ends_with('>') {
+            return ty.to_string();
+        }
+        let (smart, rest) = match ty.strip_prefix('~') {
+            Some(rest) => ("~", rest),
+            None => ("", ty),
+        };
+        let (qual, name) = cpp_split_qual(rest);
+        let (name, base) = (cpp_fold_spaces(name), cpp_base_name(name).trim_end());
+        if self.classes.contains_key(&name) {
+            return format!("{smart}{qual}{name}");
+        }
+        // `Box<K>` and `Box<n::K>` are one type when the corpus has one `K`.
+        let last = |w: &str| w.rsplit("::").next().unwrap_or(w).to_string();
+        let bare = |t: &str| cpp_words(t).map(last).collect::<Vec<_>>();
+        let near: Vec<&String> = (self.specs.get(base).into_iter().flatten())
+            .filter(|s| bare(s) == bare(&name))
+            .collect();
+        if let [one] = near[..]
+            && cpp_words(one).zip(cpp_words(&name)).all(|(a, b)| {
+                let tail = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|q| q.ends_with("::"));
+                a == b
+                    || (tail(a, b) || tail(b, a))
+                        && self.classes.get(&last(a)).is_none_or(|d| d.len() < 2)
+            })
+        {
+            return format!("{smart}{qual}{one}");
+        }
+        let takes = |glob: &String| {
+            let mut parts = glob.split('\x01');
+            let mut rest = name.strip_prefix(parts.next().unwrap_or_default());
+            let end = parts.next_back().unwrap_or_default();
+            for p in parts {
+                rest = rest.and_then(|r| r.split_once(p)).map(|r| r.1);
+            }
+            rest.is_some_and(|r| r.ends_with(end))
+        };
+        if !near.is_empty() || self.partial.get(base).is_some_and(|p| p.iter().any(takes)) {
+            return String::new();
+        }
+        format!("{smart}{qual}{base}")
+    }
+
+    /// The specialization of the corpus, defined once, that a base written `base` names.
+    pub(crate) fn base_spec(&self, base: &str) -> Option<String> {
+        let spec = self.spec(base);
+        let spec = cpp_split_qual(&spec).1;
+        (spec.contains('<') && self.classes.get(spec).is_some_and(|d| d.len() == 1))
+            .then(|| spec.to_string())
+    }
+
     /// #493: a qualified type is its last segment, unless two classes share that name.
     fn unqualified<'a>(&self, t: &'a str) -> &'a str {
-        match t.rsplit_once("::") {
+        match Some(cpp_split_qual(t)).filter(|(q, _)| !q.is_empty()) {
             Some((_, last)) if !self.classes.get(last).is_some_and(|d| d.len() > 1) => last,
             _ => t,
         }
@@ -996,13 +1054,20 @@ impl CppTypes {
         self.class_of.get(id).map_or("", String::as_str)
     }
 
-    /// Whether `caller` is a member of a class that has a member `name`.
-    pub(crate) fn owns_member(&self, caller: &str, name: &str) -> bool {
+    /// The class whose member `name` a bare call in `caller` means: that of `caller`, or (#932) the
+    /// template specialization it inherits the member from.
+    // ponytail: a plain base is left to the binding by name.
+    pub(crate) fn member_class(&self, caller: &str, name: &str) -> Option<String> {
         let class = self.class_of(caller);
-        !class.is_empty()
-            && self
-                .members
-                .contains(&(class.to_string(), name.to_string()))
+        if class.is_empty() {
+            return None;
+        }
+        let own = (class.to_string(), name.to_string());
+        if self.members.contains(&own) {
+            return Some(own.0);
+        }
+        self.declaring(class, name)
+            .filter(|c| c != class && c.contains('<'))
     }
 
     /// Whether the class `name` is defined in `file` or one it includes.
@@ -1380,7 +1445,7 @@ impl CppTypes {
     /// D-171: the corpus class a base written `b` names: `b` itself, else its last `::` segment
     /// (`app::Base` is `Base`).
     fn base_class<'a>(&self, b: &'a str) -> &'a str {
-        match b.rsplit_once("::") {
+        match Some(cpp_split_qual(b)).filter(|(q, _)| !q.is_empty()) {
             Some((_, last)) if !self.classes.contains_key(b) => last,
             _ => b,
         }
