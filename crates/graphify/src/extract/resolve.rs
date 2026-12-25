@@ -28,6 +28,7 @@ use super::extract::{
     PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
 use super::idsalt::FileIds;
+use super::golang::{GO_CALLED, GO_STORED_RECV};
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_type_path, java_without_later, resolve_java_chains,
@@ -2352,11 +2353,25 @@ fn resolve_all(
     let call_runs = runs(results, workers, |r| r.calls.len());
     // Go struct field types by package directory, struct and field.
     let mut go_fields: HashMap<String, String> = HashMap::new();
+    let mut go_types: HashMap<String, GoType> = HashMap::new();
     let clauses = go_clauses(results);
     for r in results {
         for f in &r.go_fields {
             let mut p = f.splitn(3, ' ');
             if let (Some(o), Some(n), Some(t)) = (p.next(), p.next(), p.next()) {
+                let key = format!("{}\0{o}", go_owner_dir(&r.file, &r.go_pkg, &clauses));
+                let ty = go_types.entry(key).or_insert_with(|| GoType {
+                    file: &r.file,
+                    pkg: &r.go_pkg,
+                    ..GoType::default()
+                });
+                ty.twice |= ty.file != r.file;
+                if n == "=" {
+                    continue;
+                }
+                if n.starts_with('+') {
+                    ty.embeds.push(t);
+                }
                 // A second declaration of the owner (a build-tag file pair) leaves it unknown.
                 let e = go_fields
                     .entry(format!(
@@ -2469,6 +2484,8 @@ fn resolve_all(
         py_props: &py_props,
         abs_go: &abs_go,
         go_fields: &go_fields,
+        go_types: &go_types,
+        go_clauses: &clauses,
         go_vars: &go_vars,
         go_generics: &go_generics,
         ts_fields: &ts_fields,
@@ -3486,7 +3503,19 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
     id(&name, Relation::IMPORTS_FROM)
 }
 
+/// #867: a Go type that a file of the corpus declares.
+#[derive(Default)]
+struct GoType<'a> {
+    file: &'a str,
+    pkg: &'a str,
+    /// Two files declare it (build tags): which fields and embedded types it has is unknown.
+    twice: bool,
+    /// The embedded types, as in [`Result::go_fields`].
+    embeds: Vec<&'a str>,
+}
+
 /// Where the type of a Go field call must be declared.
+#[derive(Clone)]
 enum GoScope {
     None,
     /// The package of the struct: its directory and its `package` clause (`p_test` is no `p`).
@@ -5495,6 +5524,8 @@ struct Binder<'a, 'j> {
     arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<Text, Text>,
     go_fields: &'a HashMap<String, String>,
+    go_types: &'a HashMap<String, GoType<'a>>,
+    go_clauses: &'a HashSet<String>,
     go_vars: &'a HashMap<String, String>,
     go_generics: &'a HashMap<Text, Vec<Text>>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
@@ -5892,24 +5923,36 @@ impl<'a> Binder<'a, '_> {
     }
 
     /// D-261: the method `callee` of the Go variable `name` that a call in r names: of the type
-    /// `typ`, or of the package variable's when that is empty. Only the one method the type
-    /// itself declares, in the package its name stands for; else "".
+    /// `typ`, or of the package variable's when that is empty; else "".
     fn go_var_method(&self, r: &Result, name: &str, typ: &str, callee: &str) -> String {
-        let dir = path::dir(&r.file);
-        let typ = if typ.is_empty() {
-            text(self.go_vars, &format!("{dir}\0{}\0{name}", r.go_pkg))
+        let (mut dir, mut pkg) = (path::dir(&r.file), r.go_pkg.clone());
+        let mut typ = if typ.is_empty() {
+            text(self.go_vars, &format!("{dir}\0{pkg}\0{name}"))
         } else {
             typ
         };
-        let (scope, typ) = match typ.rsplit_once('.') {
-            Some((p, t)) => (self.go_path(p), t),
-            None => (GoScope::Dir(dir, r.go_pkg.clone()), typ),
-        };
-        let tgt = self.go_declared(ids(self.global, callee), typ, &scope);
-        if tgt.is_empty() {
-            return self.go_declared(ids(self.go_generics, callee), typ, &scope);
+        // #867: the first result of a function, in terms of the package of that function.
+        if let Some(f) = typ.strip_prefix(GO_CALLED) {
+            let (pkgs, f) = match f.rsplit_once('.') {
+                Some((p, f)) => (
+                    ids(self.go_pkgs, p)
+                        .iter()
+                        .map(|file| (path::dir(file), text(self.go_pkg_of, file).to_string()))
+                        .collect(),
+                    f,
+                ),
+                None => (BTreeSet::from([(dir, pkg)]), f),
+            };
+            let mut found = pkgs.into_iter().filter_map(|(d, p)| {
+                let t = text(self.go_vars, &format!("{d}\0{p}\0{f}{GO_CALLED}"));
+                (!t.is_empty()).then_some((t, d, p))
+            });
+            let (Some(hit), None) = (found.next(), found.next()) else {
+                return String::new();
+            };
+            (typ, dir, pkg) = hit;
         }
-        tgt
+        self.go_method(typ, GoScope::Dir(dir, pkg), callee)
     }
 
     /// The package at the import path p.
@@ -5917,14 +5960,89 @@ impl<'a> Binder<'a, '_> {
         GoScope::Path(ids(self.go_pkgs, p).iter().map(|f| path::dir(f)).collect())
     }
 
-    /// The one method of `among` that the type `typ` of the scope declares; else "".
-    fn go_declared(&self, among: &[Text], typ: &str, scope: &GoScope) -> String {
-        unique(among, |id| {
-            let of = text(self.owner, id).rsplit_once('\0');
-            !typ.is_empty()
-                && of.is_some_and(|(_, t)| t == typ)
-                && scope.has(text(self.id_file, id), self.go_pkg_of)
-        })
+    /// The type `typ`, bare or after an import path, as code of `scope` writes it: its name and
+    /// where it is declared.
+    fn go_named<'t>(&self, typ: &'t str, scope: GoScope) -> (&'t str, GoScope) {
+        match typ.rsplit_once('.') {
+            Some((p, t)) => (t, self.go_path(p)),
+            None => (typ, scope),
+        }
+    }
+
+    /// #867: the keys that the type `typ` of the scope can have in `methods` and `go_types`.
+    fn go_keys(&self, typ: &str, scope: &GoScope) -> BTreeSet<String> {
+        let dirs = match scope {
+            _ if typ.is_empty() => Vec::new(),
+            GoScope::None => Vec::new(),
+            GoScope::Dir(d, pkg) => {
+                let of = |p| self.go_clauses.contains(&format!("{d}\0{p}"));
+                let external = pkg.strip_suffix("_test").is_some_and(of);
+                vec![if external {
+                    format!("{d}\x02")
+                } else {
+                    d.clone()
+                }]
+            }
+            GoScope::Path(ds) => ds.clone(),
+        };
+        dirs.iter().map(|d| format!("{d}\0{typ}")).collect()
+    }
+
+    /// The method `callee` that a value of the type `typ` of the scope has: the one the type
+    /// declares or (#867, upstream #6031) the one that the shallowest embedded types declare, by
+    /// Go's selector rule; else "". A field of the name hides it, as does a type of the corpus that
+    /// is not known nearer than it.
+    fn go_method(&self, typ: &str, scope: GoScope, callee: &str) -> String {
+        let (typ, scope) = self.go_named(typ, scope);
+        let mut level = vec![(typ, scope)];
+        let mut seen: HashSet<String> = HashSet::new();
+        while !level.is_empty() {
+            let (mut hits, mut hidden, mut unknown) = (Vec::<&Text>::new(), false, false);
+            let mut next: Vec<(&str, GoScope)> = Vec::new();
+            let mut count: HashMap<String, u8> = HashMap::new();
+            for (typ, scope) in &level {
+                let keys = self.go_keys(typ, scope);
+                let own = keys.iter().flat_map(|k| {
+                    let late = ids(self.go_generics, callee).iter();
+                    let late = late.filter(move |id| text(self.owner, id) == k);
+                    ids2(self.methods, k, callee).iter().chain(late)
+                });
+                let n = hits.len();
+                hits.extend(own.filter(|id| scope.has(text(self.id_file, id), self.go_pkg_of)));
+                if hits.len() > n {
+                    continue;
+                }
+                let mut known = (keys.iter()).filter_map(|k| Some((k, self.go_types.get(k)?)));
+                let (Some((key, ty)), None) = (known.next(), known.next()) else {
+                    unknown = true;
+                    continue;
+                };
+                unknown |= ty.twice;
+                hidden |= ["", "+"]
+                    .iter()
+                    .any(|mark| (self.go_fields).contains_key(&format!("{key}\0{mark}{callee}")));
+                for t in &ty.embeds {
+                    let at = GoScope::Dir(path::dir(ty.file), ty.pkg.to_string());
+                    let (t, at) = self.go_named(t, at);
+                    let k = format!("{t}\0{}", at.key());
+                    // Twice at one depth is as ambiguous as any more.
+                    let n = count.entry(k.clone()).or_default();
+                    if *n < 2 && !seen.contains(&k) {
+                        *n += 1;
+                        next.push((t, at));
+                    }
+                }
+            }
+            if let ([hit], false) = (&hits[..], hidden) {
+                return hit.to_string();
+            }
+            if !hits.is_empty() || hidden || unknown {
+                break;
+            }
+            seen.extend(count.into_keys());
+            level = next;
+        }
+        String::new()
     }
 
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
@@ -6004,6 +6122,11 @@ impl<'a> Binder<'a, '_> {
                 .collect();
             // D-261: after the other edges, so that one the file had keeps its line.
             let mut late: Vec<Edge> = Vec::new();
+            // #867: the calls of a Go file with a method value: a call of a method comes before its
+            // value (upstream `test_a_direct_call_takes_priority_over_a_method_value`).
+            let has_values =
+                r.file.ends_with(".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
+            let mut called: HashSet<(Text, Text)> = HashSet::new();
             let var_recv: HashMap<usize, &str> = r
                 .go_recvs
                 .iter()
@@ -6027,6 +6150,10 @@ impl<'a> Binder<'a, '_> {
                 let ind = c.recv.starts_with(INDIRECT_RECV);
                 if ind {
                     c.recv.drain(..INDIRECT_RECV.len());
+                }
+                let stored = ind && c.recv.starts_with(GO_STORED_RECV);
+                if stored {
+                    c.recv.remove(0);
                 }
                 // D-137: an attribute read of a Python property.
                 let prop = c.recv.starts_with(PY_PROP_RECV);
@@ -7527,15 +7654,22 @@ impl<'a> Binder<'a, '_> {
                         tgt = id.to_string();
                     }
                 }
-                if tgt.is_empty()
-                    && let Some(t) = var_recv.get(&i)
+                let go_context = if stored { "collection" } else { "argument" };
+                if let Some(t) = var_recv.get(&i)
+                    // A name alone does not make `x.f` a method value.
+                    && (tgt.is_empty() || ind)
                 {
                     let target = self.go_var_method(r, &c.recv, t, &c.callee);
                     if !target.is_empty() && target != c.caller_id {
                         late.push(Edge {
                             source: c.caller_id.into(),
                             target: target.into(),
-                            relation: Relation::CALLS,
+                            relation: if ind {
+                                Relation::INDIRECT_CALL
+                            } else {
+                                Relation::CALLS
+                            },
+                            context: if ind { go_context } else { "" },
                             confidence: conf,
                             source_file: rf,
                             source_location: c.loc,
@@ -7567,24 +7701,21 @@ impl<'a> Binder<'a, '_> {
                     continue;
                 }
                 // D-263: a method with type parameters of its own, of exactly the receiver's type.
-                if tgt.is_empty()
-                    && let among @ [_, ..] = ids(self.go_generics, &c.callee)
-                    && r.file.ends_with(".go")
-                {
+                // #867: or one that an embedded type gives it.
+                if tgt.is_empty() && !c.recv.is_empty() && r.file.ends_with(".go") {
                     let here = || GoScope::Dir(path::dir(&r.file), r.go_pkg.clone());
-                    tgt = match typed_recv.get(&i) {
-                        Some(("", true)) => self.go_declared(among, &c.recv, &here()),
-                        Some((p, true)) => self.go_declared(among, &c.recv, &self.go_path(p)),
-                        Some(_) => String::new(),
-                        None if !matches!(scope, GoScope::None) => {
-                            self.go_declared(among, &c.recv, &scope)
-                        }
+                    let at = match typed_recv.get(&i) {
+                        Some(("", true)) => Some((c.recv.as_str(), here())),
+                        Some((p, true)) => Some((c.recv.as_str(), self.go_path(p))),
+                        Some(_) => None,
+                        None if !matches!(scope, GoScope::None) => Some((c.recv.as_str(), scope)),
                         None if is_self && !shadowed.contains(&i) => {
                             let own = text(owner, &c.caller_id).rsplit_once('\0');
-                            self.go_declared(among, own.map_or("", |o| o.1), &here())
+                            own.map(|o| (o.1, here()))
                         }
-                        None => String::new(),
+                        None => None,
                     };
+                    tgt = at.map_or_else(String::new, |(t, at)| self.go_method(t, at, &c.callee));
                 }
                 // #442: a function that calls itself keeps the edge, where upstream does.
                 // An overload that calls its name calls another signature.
@@ -7699,32 +7830,44 @@ impl<'a> Binder<'a, '_> {
                 let macro_arg = macro_arg && text(id_file, &tgt) == r.file;
                 // a zig call into another file is `call`; `link_context` gives the others none
                 let zig_cross = r.file.ends_with(".zig") && text(id_file, &tgt) != r.file;
-                add(
-                    &mut edges,
-                    Edge {
-                        source: c.caller_id.into(),
-                        target: tgt.into(),
-                        relation,
-                        confidence: conf,
-                        source_file: rf,
-                        source_location: c.loc,
-                        context: if prop {
-                            "property_read"
-                        } else if ind && r.file.ends_with(".go") {
-                            "argument"
-                        } else if ind {
-                            "collection"
-                        } else if macro_arg {
-                            "macro_argument_call"
-                        } else if zig_cross || super::cobol::is_cobol(&r.file) {
-                            "call" // a COBOL `CALL`; a `PERFORM` has none (`link_context`)
-                        } else {
-                            ""
-                        },
-                        confidence_score: score,
-                        ..Edge::default()
+                let e = Edge {
+                    source: c.caller_id.into(),
+                    target: tgt.into(),
+                    relation,
+                    confidence: conf,
+                    source_file: rf,
+                    source_location: c.loc,
+                    context: if prop {
+                        "property_read"
+                    } else if ind && r.file.ends_with(".go") {
+                        go_context
+                    } else if ind {
+                        "collection"
+                    } else if macro_arg {
+                        "macro_argument_call"
+                    } else if zig_cross || super::cobol::is_cobol(&r.file) {
+                        "call" // a COBOL `CALL`; a `PERFORM` has none (`link_context`)
+                    } else {
+                        ""
                     },
-                );
+                    confidence_score: score,
+                    ..Edge::default()
+                };
+                if has_values && ind {
+                    late.push(e);
+                    continue;
+                }
+                if has_values {
+                    called.insert((e.source, e.target));
+                }
+                add(&mut edges, e);
+            }
+            if has_values {
+                let calls = late.iter().filter(|e| e.relation == Relation::CALLS);
+                called.extend(calls.map(|e| (e.source, e.target)));
+                late.retain(|e| {
+                    e.relation == Relation::CALLS || !called.contains(&(e.source, e.target))
+                });
             }
             for e in late {
                 add(&mut edges, e);

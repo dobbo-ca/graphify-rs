@@ -113,11 +113,10 @@ fn unsure_receivers_bind_nothing() {
         "func F[T any]() { var x = T{}; x.Do() }",
         "func (g *G[T]) F() { var x = T{}; x.Do() }",
         "func id[T any](t T) T { return t }\nfunc F() { var x = id(1); x.Do() }",
-        // A slice, a type of no corpus package, a method of an embedded type.
+        // A slice, a type of no corpus package.
         "func F() { var x = []T{}; x.Do() }",
         "import \"net/http\"\nfunc F() { var x = http.T{}; x.Do() }",
         "import . \"net/http\"\nfunc F() { var x = T{}; x.Do() }",
-        "func F() { var x = E{}; x.Do() }",
         "func F() { var x, y = T{}, U{}; x.y.Do() }",
     ] {
         let srcs = format!("package p\n{f}\n");

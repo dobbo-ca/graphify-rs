@@ -29,6 +29,7 @@ mod go_fields;
 mod go_generic_method;
 mod go_iface;
 mod go_iota;
+mod go_made_recv;
 mod go_pkg_receivers;
 mod go_var_init;
 mod go_var_recv;
