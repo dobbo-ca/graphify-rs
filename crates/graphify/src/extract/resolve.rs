@@ -3021,7 +3021,7 @@ fn import_edges<'r>(
                         tgt: tid,
                         // D-134: a resolved C include is `imports`, as upstream; so is a Lua
                         // `require` (#788).
-                        rel: if c_fam || matches!(path::ext(&im.file), ".lua" | ".luau") {
+                        rel: if c_fam || matches!(path::ext(&im.file), ".lua" | ".luau" | ".toc") {
                             Relation::IMPORTS
                         } else {
                             Relation::default()
@@ -3204,7 +3204,7 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
     if !im.up.is_empty()
         && matches!(
             ext.as_str(),
-            ".rs" | ".cs" | ".lua" | ".luau" | ".sh" | ".bash" | ""
+            ".rs" | ".cs" | ".lua" | ".luau" | ".toc" | ".sh" | ".bash" | ""
         )
     {
         return Some(named(relation));
@@ -3237,7 +3237,7 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
             }
         }
         // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
-        ".cs" | ".lua" | ".luau" | ".swift" => one(Relation::IMPORTS, &im.spec),
+        ".cs" | ".lua" | ".luau" | ".toc" | ".swift" => one(Relation::IMPORTS, &im.spec),
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -7825,7 +7825,7 @@ fn keeps_recursion(file: &str, self_recv: Option<bool>, method: bool) -> bool {
     let family = langfamily::of(file);
     if !matches!(
         family,
-        "jsts" | "py" | "jvm" | "native" | "dotnet" | "ruby" | "php" | "lua" | "julia"
+        "jsts" | "py" | "jvm" | "native" | "dotnet" | "ruby" | "php" | "lua" | "wowtoc" | "julia"
     ) || matches!(path::ext(file), ".m" | ".mm")
     {
         return false;
@@ -9160,7 +9160,7 @@ impl<'a> ImportedSet<'a> {
     fn of(&self, file: &str) -> Option<Ref<'_, HashSet<String>>> {
         // A Lua `require` brings no name into scope, and upstream takes call evidence from
         // `imports_from` only (`extract.py:14431`).
-        if matches!(path::ext(file), ".lua" | ".luau") {
+        if matches!(path::ext(file), ".lua" | ".luau" | ".toc") {
             return None;
         }
         if (self.memo.borrow().as_ref()).is_none_or(|(f, _)| f != file) {
@@ -9320,7 +9320,7 @@ pub(crate) fn import_targets(
         {
             add(&mut out, resolve_beside_script(from, &im.spec, corpus));
         }
-        ".lua" | ".luau" => {
+        ".lua" | ".luau" | ".toc" => {
             // The name upstream reads; empty for a `require` it does not see.
             let module = im.up.first().unwrap_or(&im.spec);
             add(&mut out, resolve_lua_module(from, module, corpus));

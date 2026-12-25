@@ -198,3 +198,60 @@ fn luau_is_lua_and_a_file_level_call_draws_no_calls_edge() {
         "main() still calls Server.new()"
     );
 }
+
+#[test]
+fn wow_toc_is_read_by_the_lua_extractor() {
+    kinds::register_kinds();
+    let rel = "a.toc";
+    assert!(crate::detect::SUPPORTED_EXTENSIONS.contains(&".toc"));
+    let src = "## Interface: 100207\nlocal x = require(\"Core\")\nfunction Hello() end\nfunction Fact(n) return Fact(n - 1) end\nfunction f() require(\"in.fn\") end\n";
+    let results = vec![file_from_bytes(rel, src.as_bytes())];
+    let ext = resolve(&results, &[rel.to_string()], 1);
+    assert!(
+        ext.nodes.iter().any(|n| n.label == "Hello()"),
+        "{:#?}",
+        ext.nodes
+    );
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation == Relation::IMPORTS && e.target == "core"),
+        "{:#?}",
+        ext.edges
+    );
+    // as in `.lua`: a require inside a function draws no edge, and recursion keeps its self edge
+    assert!(
+        !ext.edges.iter().any(|e| e.target == "in_fn"),
+        "{:#?}",
+        ext.edges
+    );
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation == Relation::CALLS && e.source == e.target),
+        "{:#?}",
+        ext.edges
+    );
+    // upstream drops a guessed call between a `.toc` and any known language
+    assert!(crate::langfamily::cross("a.toc", "b.py"));
+    assert!(crate::langfamily::cross("a.toc", "b.lua"));
+    assert!(!crate::langfamily::cross("a.toc", "b.toc"));
+}
+
+// #788: a `.toc` `require` names the Lua file, and `graph::build` keeps the edge.
+#[test]
+fn wow_toc_require_resolves_to_the_lua_file() {
+    kinds::register_kinds();
+    let files = [("a.toc", "require(\"Core\")\n"), ("Core.lua", "-- c\n")];
+    let results: Vec<_> = (files.iter())
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|(rel, _)| rel.to_string()).collect();
+    let g = crate::graph::build(resolve(&results, &rels, 1));
+    assert!(
+        (g.edges().iter())
+            .any(|e| e.relation == Relation::IMPORTS && e.target.contains("core_lua")),
+        "{:#?}",
+        g.edges()
+    );
+}

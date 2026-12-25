@@ -25,6 +25,8 @@ fn by_ext(e: &str) -> &'static str {
         ".rb" | ".rake" => "ruby",
         ".php" | ".phtml" | ".php3" | ".php4" | ".php5" | ".php7" | ".phps" => "php",
         ".lua" | ".luau" => "lua",
+        // D-481: upstream has no family for a WoW `.toc`, so its Lua calls stay inside `.toc`
+        ".toc" => "wowtoc",
         ".jl" => "julia",
         ".zig" => "zig",
         ".v" | ".sv" | ".svh" | ".vh" => "verilog",

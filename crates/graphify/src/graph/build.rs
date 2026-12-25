@@ -53,6 +53,11 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
                 && langfamily::of(&s.source_file) != langfamily::of(&t.source_file)
                 && !component()
         };
+        // D-481: a `.toc` `require` of a Lua file is no phantom.
+        let toc_lua = || {
+            gostd::filepath::ext(&s.source_file) == ".toc"
+                && langfamily::of(&t.source_file) == "lua"
+        };
         let phantom = match e.relation {
             Relation::CALLS => e.confidence == Confidence::INFERRED && call_cross(),
             // The same guard for EXTRACTED imports and references: an unresolved `import time`
@@ -60,7 +65,10 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
             // A non-code endpoint has no family, so config/manifest/md -> code edges stay.
             // A `.liquid` file legitimately places assets of other languages: its extractor emits
             // only file-verified edges (D-483).
-            Relation::IMPORTS | Relation::IMPORTS_FROM | Relation::REFERENCES => {
+            Relation::IMPORTS => {
+                cross() && !toc_lua() && langfamily::of(&s.source_file) != "liquid"
+            }
+            Relation::IMPORTS_FROM | Relation::REFERENCES => {
                 cross() && langfamily::of(&s.source_file) != "liquid"
             }
             _ => false,

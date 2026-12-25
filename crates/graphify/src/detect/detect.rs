@@ -223,6 +223,8 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".kts",
     ".lua",
     ".luau",
+    // Upstream reads a WoW add-on manifest with the Lua extractor.
+    ".toc",
     ".zig",
     ".swift",
     ".css",
