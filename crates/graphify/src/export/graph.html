@@ -175,6 +175,8 @@ const nodesDS = new vis.DataSet(RAW_NODES.map((n, i) => ({
   community: n.community, community_name: n.community_name,
   source_file: n.source_file, file_type: n.file_type, degree: n.degree,
   member_count: n.member_count,
+  // The ring of a node with a lesson: dashed when its code changed.
+  ...(n.borderWidth ? { borderWidth: n.borderWidth, shapeProperties: n.shapeProperties } : {}),
 })));
 
 const edgesDS = new vis.DataSet(RAW_EDGES.map((e, i) => ({

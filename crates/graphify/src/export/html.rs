@@ -10,6 +10,7 @@ use super::export::Error;
 use super::obsidian::COLORS;
 use super::view::View;
 use crate::fsutil::write_file_atomic;
+use crate::reflect::{Lesson, load_overlay, py_float};
 use crate::security::sanitize_label;
 
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
@@ -38,6 +39,7 @@ struct Node {
     file_type: String,
     degree: usize,
     members: Option<usize>,
+    lesson: Option<Lesson>,
 }
 
 struct Edge {
@@ -86,6 +88,47 @@ fn title(out: &Path) -> String {
         .position(|p| p.starts_with("graphify-out"))
         .unwrap_or(parts.len().saturating_sub(1));
     parts[from..].join("/")
+}
+
+/// Upstream's marks of a node with an entry in `.graphify_learning.json`: a ring by its status,
+/// and the lesson under the label in the tooltip.
+fn mark(node: &mut BTreeMap<String, Value>, label: &str, e: &Lesson) {
+    let mut set = |k: &str, v| node.insert(k.into(), v);
+    set("learning_status", s(e.status.as_str()));
+    set("learning_stale", Value::Bool(e.stale));
+    let uses = e.uses;
+    let (ring, mut lesson) = match e.status.as_str() {
+        "preferred" => (
+            Some("#22c55e"),
+            format!(
+                "Lesson: preferred source ({uses} useful, score={})",
+                py_float(e.score)
+            ),
+        ),
+        "contested" => (
+            Some("#f59e0b"),
+            format!("Lesson: contested (useful {uses} / dead-end {})", e.neg),
+        ),
+        status => (None, format!("Lesson: {status} ({uses} useful)")),
+    };
+    if e.stale {
+        lesson.push_str(" [code changed — re-verify]");
+    }
+    set("title", s(format!("{label}\n{}", sanitize_label(&lesson))));
+    let Some(ring) = ring else { return };
+    let (ring, dashes) = if e.stale {
+        ("#9ca3af", Value::Array(vec![n(4), n(4)]))
+    } else {
+        (ring, Value::Bool(false))
+    };
+    set("borderWidth", n(3));
+    set("shapeProperties", object([("borderDashes", dashes)]));
+    if let Some(Value::Object(color)) = node.get_mut("color") {
+        color.insert("border".into(), s(ring));
+        if let Some(Value::Object(highlight)) = color.get_mut("highlight") {
+            highlight.insert("border".into(), s(ring));
+        }
+    }
 }
 
 fn render(
@@ -143,8 +186,13 @@ fn render(
             ("file_type", s(x.file_type.as_str())),
             ("degree", n(x.degree)),
         ]);
-        if let (Value::Object(o), Some(m)) = (&mut v, x.members) {
-            o.insert("member_count".into(), n(m));
+        if let Value::Object(o) = &mut v {
+            if let Some(m) = x.members {
+                o.insert("member_count".into(), n(m));
+            }
+            if let Some(e) = &x.lesson {
+                mark(o, &x.label, e);
+            }
         }
         v
     });
@@ -258,6 +306,7 @@ pub fn html_from_json(
                 file_type: String::new(),
                 degree: links.keys().filter(|(a, b)| *a == c || *b == c).count(),
                 members: Some(*count),
+                lesson: None,
             })
             .collect();
         let edges: Vec<Edge> = links
@@ -304,6 +353,7 @@ pub fn html_from_json(
     }
 
     let attr = |i: usize, k: &str| sanitize_label(&text(&v.nodes[i], k).unwrap_or_default());
+    let mut lessons = load_overlay(json_path, None);
     let nodes: Vec<Node> = (0..v.nodes.len())
         .map(|i| Node {
             id: v.ids[i].clone(),
@@ -314,6 +364,7 @@ pub fn html_from_json(
             file_type: attr(i, "file_type"),
             degree: v.degree(i),
             members: None,
+            lesson: lessons.remove(&v.ids[i]),
         })
         .collect();
     let edges: Vec<Edge> = v

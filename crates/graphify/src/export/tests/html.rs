@@ -37,3 +37,43 @@ fn html_keeps_hostile_names_out_of_the_markup() {
         assert!(html.contains(r"\u0026lt;/script"));
     }
 }
+
+/// The overlay that `reflect` writes beside graph.json rings its nodes; the others stay as they
+/// are.
+#[test]
+fn html_marks_the_nodes_with_a_lesson() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    fs::write(
+        p("graph.json"),
+        r#"{"nodes":[{"id":"a","label":"a"},{"id":"b","label":"b"},{"id":"c","label":"c"},{"id":"d","label":"d"}],"links":[]}"#,
+    )
+    .unwrap();
+    let page = || {
+        html_from_json(&p("graph.json"), &p("none"), &p("graph.html"), 5000).unwrap();
+        let html = fs::read_to_string(p("graph.html")).unwrap();
+        let line = html.lines().find(|l| l.starts_with("const RAW_NODES = "));
+        line.unwrap().to_string()
+    };
+    assert!(!page().contains("learning"));
+    fs::write(
+        p(".graphify_learning.json"),
+        r#"{"nodes":{"a":{"status":"preferred","uses":3,"score":2},
+"b":{"status":"contested","uses":1,"neg":2,"source_file":"gone.py"},
+"c":{"status":"tentative","uses":1}}}"#,
+    )
+    .unwrap();
+    let nodes = page();
+    for want in [
+        r#""title":"a\nLesson: preferred source (3 useful, score=2.0)""#,
+        r##""border":"#22c55e""##,
+        r#""title":"b\nLesson: contested (useful 1 / dead-end 2) [code changed — re-verify]""#,
+        r##""border":"#9ca3af""##,
+        r#""shapeProperties":{"borderDashes":[4,4]}"#,
+        r#""title":"c\nLesson: tentative (1 useful)""#,
+        r#""title":"d""#,
+    ] {
+        assert!(nodes.contains(want), "{want} not in {nodes}");
+    }
+    assert_eq!(nodes.matches(r#""borderWidth":3"#).count(), 2, "{nodes}");
+}
