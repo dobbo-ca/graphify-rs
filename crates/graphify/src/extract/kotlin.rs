@@ -311,7 +311,9 @@ impl Builder {
                         let mut recv = recv_text(Some(callee), Some(nm), src);
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
                         // that type.
-                        if let Some(t) = declared.get(&recv).filter(|t| !t.is_empty()) {
+                        if let Some(t) = declared.get(&recv).filter(|t| !t.is_empty())
+                            && (!recv.starts_with("this.") || kt_this_is_the_type(c))
+                        {
                             recv.clone_from(t);
                         }
                         self.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
@@ -667,6 +669,9 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
                 }
             }
         }
+        // `this.x` is the property of the innermost type, whatever a local `x` shadows (#563).
+        out.retain(|k, _| !k.starts_with("this."));
+        out.extend(level.iter().map(|(k, v)| (format!("this.{k}"), v.clone())));
         out.extend(level);
     }
     let mut level = HashMap::new();
@@ -690,6 +695,27 @@ fn kt_declared_types(fun: Node<'_>, body: Option<Node<'_>>, src: &[u8]) -> HashM
     }
     out.extend(level);
     out
+}
+
+/// Whether `this` at `n` is the enclosing class or object: not an anonymous object, a companion
+/// object or the receiver of an extension function (#563).
+fn kt_this_is_the_type(n: Node<'_>) -> bool {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "object_literal" | "companion_object" => return false,
+            // `fun Foo.bar()`: the receiver is followed by a dot.
+            "function_declaration"
+                if (0..x.child_count()).any(|i| x.child(i).is_some_and(|c| c.kind() == ".")) =>
+            {
+                return false;
+            }
+            "class_declaration" | "object_declaration" => return true,
+            _ => {}
+        }
+        p = x.parent();
+    }
+    true
 }
 
 /// graphify-rs-0gc.91: the name of the type `t` stands for (`Foo?` and `a.Foo<B>` are `Foo`).

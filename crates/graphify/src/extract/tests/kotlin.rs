@@ -934,3 +934,56 @@ fn kotlin_bare_builtin_call_binds_nothing() {
     );
     assert!(!calls.iter().any(|c| c.1 == "set()"), "{calls:?}");
 }
+
+/// #563: `this.repo.find(k)` binds on the property's declared type, not on a local of that name.
+#[test]
+fn kotlin_this_property_call_binds_on_the_declared_type() {
+    let src = "class Repo {
+    fun find(k: Int) {}
+}
+class Other {
+    fun find(k: Int) {}
+}
+class Svc(private val repo: Repo) {
+    fun get(k: Int) {
+        val repo: Other = Other()
+        this.repo.find(k)
+    }
+}
+";
+    let ext = run(&[("t.kt", src)]);
+    let id = |label: &str| ext.nodes.iter().find(|n| n.label == label).map(|n| &n.id);
+    let called: Vec<&str> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| e.target.as_str())
+        .collect();
+    assert!(
+        called.contains(&"t_kt_repo_find"),
+        "{called:?} {:?}",
+        id("Repo")
+    );
+    assert!(!called.contains(&"t_kt_other_find"), "{called:?}");
+}
+
+/// #563: `this` in an anonymous object, a companion or an extension function is not the class.
+#[test]
+fn kotlin_this_of_another_object_takes_no_property_type() {
+    let repo = "class Repo {\n    fun find(k: Int) {}\n}\n";
+    for body in [
+        "fun go() {\n        val cb = object : Cb {\n            override fun on(k: Int) { this.repo.find(k) }\n        }\n    }",
+        "companion object {\n        fun go(k: Int) { this.repo.find(k) }\n    }",
+        "fun Foo.bar(k: Int) { this.repo.find(k) }",
+    ] {
+        let src = format!("{repo}class Svc(private val repo: Repo) {{\n    {body}\n}}\n");
+        let ext = run(&[("t.kt", &src)]);
+        assert!(
+            !ext.edges
+                .iter()
+                .any(|e| e.target == "t_kt_repo_find" && e.relation.as_str() == "calls"),
+            "{body}: {:?}",
+            ext.edges
+        );
+    }
+}
