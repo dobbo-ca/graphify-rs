@@ -16,6 +16,7 @@ fn run(t: &TempDir, args: &[&str]) -> Run {
         .env("HOME", t.join("home"))
         .env("GIT_CONFIG_GLOBAL", t.join("home/.gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
         .output()
         .expect("run graphify");
     Run {
@@ -55,18 +56,63 @@ fn rejects_parts_that_escape_and_dash_branches() {
     for url in [
         "https://github.com/../r",
         "https://github.com/o/..",
-        "https://github.com/o/...git.git",
+        "https://github.com/o/.",
+        "https://github.com/o/...git",
         "git@github.com:./r",
         "https://example.com/o/r",
+        "file:///tmp/github.com/owner/repo",
+        "/tmp/github.com/owner/repo",
+        "https://evil.example/github.com/owner/repo",
+        "ssh://untrusted.example/github.com/owner/repo",
+        "ext::sh -c touch% /tmp/pwned github.com/owner/repo",
+        "https://github.com.evil.example/o/r",
+        // D-460: curl reads the host of these as evil.example.
+        "https://evil.example?@github.com/o/r",
+        "https://evil.example#@github.com/o/r",
     ] {
         let r = run(&t, &["clone", url]);
         assert_eq!(r.code, Some(1), "{url}");
-        assert!(r.stderr.contains("not a recognised GitHub URL"), "{url}");
+        assert_eq!(r.stderr, "graphify: not a recognised GitHub URL\n", "{url}");
     }
     let r = run(&t, &["clone", URL, "--branch", "--upload-pack=x"]);
     assert_eq!(r.code, Some(1));
     assert!(r.stderr.contains("invalid branch name"), "{}", r.stderr);
     assert!(!t.join("home/.graphify").exists());
+}
+
+// Upstream `test_clone_repo_accepts_valid_github_urls`.
+#[test]
+fn accepts_the_forms_of_a_github_url() {
+    let t = TempDir::new();
+    let prefixes = [
+        "https://github.com/",
+        "https://www.github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "ssh://github.com/",
+        "github.com:",
+        "https://TOKEN@github.com/",
+    ];
+    let src = t.join("src/My-Org/next.js.git");
+    std::fs::create_dir_all(&src).expect("src");
+    git(&src, &["init", "-q", "-b", "main"]);
+    commit(&src, "a");
+    let mut config = format!("[url \"file://{}/\"]\n", t.join("src").display());
+    for p in prefixes {
+        config += &format!("\tinsteadOf = {p}\n");
+    }
+    std::fs::create_dir_all(t.join("home")).expect("home");
+    write(&t.join("home/.gitconfig"), &config);
+    let dest = t.join("home/.graphify/repos/My-Org/next.js");
+    for p in prefixes {
+        for end in ["", ".git"] {
+            let r = run(&t, &["clone", &format!("{p}My-Org/next.js{end}")]);
+            assert_eq!(r.code, Some(0), "{p}: {}", r.stderr);
+            assert!(dest.join("a").exists(), "{p}");
+            std::fs::remove_dir_all(&dest).expect("remove the clone");
+        }
+    }
 }
 
 #[test]

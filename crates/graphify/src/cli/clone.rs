@@ -7,6 +7,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gostd::regexp::Regexp;
+
 use super::githead::GIT_ENV;
 use super::{Error, Out, msg};
 use crate::detect::hardened_git;
@@ -42,19 +44,15 @@ fn clone_key(k: &str) -> bool {
         || named("lfs.", &["access"])
 }
 
-/// `owner` and `repo` of a URL with no trailing `/` or `.git`: upstream's
-/// `github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$`.
+/// `owner` and `repo` of a GitHub URL with no trailing `/` or `.git`: upstream's anchored pattern.
+/// D-460: the user part holds no `?` or `#`, at which curl ends the host before the `@`.
 fn owner_repo(url: &str) -> Option<(&str, &str)> {
-    url.match_indices("github.com").find_map(|(i, host)| {
-        let (owner, repo) = url[i + host.len()..]
-            .strip_prefix([':', '/'])?
-            .split_once('/')?;
-        let repo = repo
-            .strip_suffix(".git")
-            .filter(|r| !r.is_empty())
-            .unwrap_or(repo);
-        (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then_some((owner, repo))
-    })
+    let m = Regexp::must_compile(
+        r"\A(?:https?://(?:[^/@\s?#]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)\z",
+    )
+    .find_string_submatch(url)?;
+    let (owner, repo) = (m[1]?, m[2]?);
+    (repo != "." && repo != "..").then_some((owner, repo))
 }
 
 /// The first symbolic link under `dir`, or a directory that cannot be listed. git opens
@@ -137,12 +135,9 @@ pub(super) fn cmd_clone(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     };
     let url = url.strip_suffix(".git").unwrap_or(url);
     let Some((owner, repo)) = owner_repo(url) else {
-        return Err(msg(format!("not a recognised GitHub URL: {url}")));
+        // Not the URL: it can hold a token.
+        return Err(msg("not a recognised GitHub URL"));
     };
-    // D-460: these would leave ~/.graphify/repos/<owner>/<repo>.
-    if [owner, repo].iter().any(|p| *p == "." || *p == "..") {
-        return Err(msg(format!("not a recognised GitHub URL: {url}")));
-    }
     let branch = branch.filter(|b| !b.is_empty());
     if let Some(b) = branch
         && b.as_encoded_bytes().starts_with(b"-")

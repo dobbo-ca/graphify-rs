@@ -11,6 +11,7 @@ use gostd::json::Value;
 use super::semantic::{Backend, CONCEPT_TYPE, Error, Fragments, Note, VALID_RELATIONS};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, rel};
+use crate::security::redact_secrets;
 
 /// Go `ambiguousScore` (bedrock.go:22): the score floor below which a semantic edge is recorded
 /// AMBIGUOUS rather than INFERRED.
@@ -79,8 +80,10 @@ impl Backend for BedrockBackend {
     /// Go `Extract` (bedrock.go:102): asks Claude to record the concepts the note is about and
     /// turns the tool call into concept nodes and edges. A note with no usable tool call yields
     /// nothing rather than an error. Go checks `ctx` only inside the SDK call; it is dropped.
+    /// Credentials are redacted here, as in upstream `_wrap_untrusted`: the cache hashes the note
+    /// as it is on disk.
     fn extract(&self, n: &Note) -> Result<Fragments, Error> {
-        match self.client.record_concepts(&n.file, &n.content) {
+        match (self.client).record_concepts(&n.file, &redact_secrets(&n.content)) {
             Err(e) => Err(Error::Msg(format!("bedrock invoke: {e}"))),
             Ok(Some(raw)) => parse_concepts(n, raw.as_bytes()),
             Ok(None) => Ok(Fragments::default()),
