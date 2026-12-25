@@ -353,26 +353,14 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    // Each vector is a temporary, freed when its `resolve_all` returns.
-    let all = resolve_all(
-        &results.iter().map(Cow::Borrowed).collect::<Vec<_>>(),
-        files,
-        workers,
-    );
+    let all = resolve_all(results.iter().map(Cow::Borrowed).collect(), files, workers);
     if results.iter().all(|r| r.go_early.is_empty()) {
         return all;
     }
     // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
     // that is ever too slow.
-    let early = resolve_all(
-        &results
-            .iter()
-            .map(Result::go_without_late)
-            .collect::<Vec<_>>(),
-        files,
-        workers,
-    );
-    keep_early(early, all)
+    let early = results.iter().map(Result::go_without_late).collect();
+    keep_early(resolve_all(early, files, workers), all)
 }
 
 /// #424: an `includes` edge of an EJS template names the template beside it, `x`, `x.ejs` or
@@ -614,25 +602,31 @@ fn side_by_side<T: Sync, R: Send>(runs: &[&[T]], f: impl Fn(&[T]) -> R + Sync) -
 
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
-    results: &[Cow<'_, Result>],
+    results: Vec<Cow<'_, Result>>,
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
-        return resolve_all(&fixed, files, workers);
+    // A pass that rewrites results starts again, without the vector it replaces (#764).
+    if let Some(fixed) = super::idsalt::salt_file_collisions(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
-    if let Some(fixed) = super::idsalt::merge_cs_partials(results) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = super::idsalt::merge_cs_partials(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
-    let jovl = java_overloads(results);
+    let jovl = java_overloads(&results);
     let jlater = java_later(&jovl);
-    if let Some(fixed) = java_without_later(results, &jlater) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = java_without_later(&results, &jlater) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
-    if let Some(fixed) = php_without_stubs(results) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = php_without_stubs(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
+    let results = &results[..];
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
