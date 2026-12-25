@@ -5,8 +5,10 @@
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -74,6 +76,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             impl_scope: None,
             layered: HashMap::new(),
             near_uses: HashMap::new(),
+            uses_in: RefCell::default(),
+            block_names: RefCell::default(),
+            bound_in: HashMap::new(),
             generic_fields: HashMap::new(),
             declared: HashMap::new(),
             impl_args: Vec::new(),
@@ -81,6 +86,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             scopes: HashMap::new(),
             mod_depth: 0,
         };
+        let mut mods_at = HashMap::new();
         walk(Some(root), |cv| {
             // A `use` of a module or a function body binds in that scope only: ignored here.
             if cv.kind() == "use_declaration"
@@ -120,7 +126,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 }
             }
             match cv.kind() {
-                "mod_item" => rust_mod_decl(cv, src, &mut ex.b.res.rs_mods),
+                "mod_item" => rust_mod_decl(cv, src, &mut mods_at, &mut ex.b.res.rs_mods),
                 "token_tree" => rust_macro_mods(cv, src, &mut ex.b.res.rs_mods),
                 "type_item" if cv.parent().is_some_and(|p| p.kind() == "source_file") => {
                     let name = field_text(cv, "name", src);
@@ -753,10 +759,16 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
-/// Whether a `use` tree may bind `name`: it holds a glob (but `self::*` and `super::*`, which
-/// reach the module that holds the call), an identifier or an alias equal to `name`. `prefix`
-/// is the path of the enclosing `{..}` list. When unsure it counts as a hit.
-fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8]) -> bool {
+/// Puts into `out` each name a `use` tree may bind: its identifiers and aliases. True when it holds
+/// a glob, which may bind any name (but `self::*` and `super::*`, which reach the module that holds
+/// the call). `prefix` is the path of the enclosing `{..}` list. When unsure a name counts.
+fn use_tree_names(
+    n: Node<'_>,
+    prefix: &str,
+    depth: usize,
+    src: &[u8],
+    out: &mut HashSet<String>,
+) -> bool {
     let join = |p: &str, t: &str| {
         if p.is_empty() {
             t.to_string()
@@ -765,7 +777,10 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8])
         }
     };
     match n.kind() {
-        "identifier" => node_text(n, src) == name,
+        "identifier" => {
+            out.insert(node_text(n, src).into_owned());
+            false
+        }
         "use_wildcard" => {
             let full = join(prefix, &node_text(n, src));
             let path = full.strip_suffix("*").unwrap_or(&full);
@@ -775,18 +790,18 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8])
             let ups = segs.iter().filter(|s| **s == "super").count();
             !(segs.iter().all(|s| matches!(*s, "self" | "super")) && ups == depth)
         }
-        "scoped_use_list" => {
-            let pre = n
-                .child_by_field_name("path")
-                .map(|p| rs_head(join(prefix, &node_text(p, src))))
-                .unwrap_or_else(|| prefix.to_string());
-            (0..n.child_count())
-                .filter_map(|i| n.child(i))
-                .any(|c| use_tree_hit(c, &pre, depth, name, src))
+        kind => {
+            let pre = (kind == "scoped_use_list")
+                .then(|| n.child_by_field_name("path"))
+                .flatten()
+                .map(|p| rs_head(join(prefix, &node_text(p, src))));
+            let prefix = pre.as_deref().unwrap_or(prefix);
+            let mut glob = false;
+            for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+                glob |= use_tree_names(c, prefix, depth, src, out);
+            }
+            glob
         }
-        _ => (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .any(|c| use_tree_hit(c, prefix, depth, name, src)),
     }
 }
 
@@ -802,15 +817,30 @@ fn mods_in(ups: &[Node<'_>]) -> usize {
 
 /// Whether a `use` of a function body, a block or an inline `mod` of `ups`, the [`climb`] of a
 /// node, may bind `name`, by name, alias or glob. Where the name comes from is then not known
-/// here, so the call keeps the candidates of main.
-fn use_in_scope(ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
+/// here, so the call keeps the candidates of main. Each scope is read once, into `seen`.
+fn use_in_scope(ups: &[Node<'_>], name: &str, src: &[u8], seen: &UsesIn) -> bool {
+    let mut seen = seen.borrow_mut();
     ups.iter().enumerate().any(|(at, a)| {
-        matches!(a.kind(), "block" | "declaration_list")
-            && (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
-                s.kind() == "use_declaration" && use_tree_hit(s, "", mods_in(&ups[at..]), name, src)
-            })
+        if !matches!(a.kind(), "block" | "declaration_list") {
+            return false;
+        }
+        let (glob, names) = seen.entry(a.start_byte()).or_insert_with(|| {
+            let (mut glob, mut names) = (false, HashSet::new());
+            let depth = mods_in(&ups[at..]);
+            let mut items = Vec::new();
+            a.children(&mut items);
+            for s in items.iter().filter(|s| s.kind() == "use_declaration") {
+                glob |= use_tree_names(*s, "", depth, src, &mut names);
+            }
+            (glob, names)
+        });
+        *glob || names.contains(name)
     })
 }
+
+/// The start of a block or an inline `mod` body to whether a `use` of it is a glob, and the names
+/// its `use`s may bind.
+type UsesIn = RefCell<HashMap<u32, (bool, HashSet<String>)>>;
 
 /// `\x05path\x06name` for each name, `*` for a glob, that a `use` of a block or an inline `mod`
 /// of `ups`, the [`climb`] of a node, binds; `path` is empty for one out of the crate.
@@ -849,8 +879,13 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
 
 /// Whether a block of `ups` may give a name of the type `t` another meaning than the file does: a
 /// `use` there binds it (`use crate::fake as db;` for `db::Pg`), or a statement macro is given it
-/// (`mk! { struct Row; }`).
-fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
+/// (`mk! { struct Row; }`). Each block is read once, into `seen`.
+fn rs_block_hides(
+    ups: &[Node<'_>],
+    t: Node<'_>,
+    src: &[u8],
+    seen: &RefCell<HashMap<u32, HashSet<String>>>,
+) -> bool {
     let mut names = HashSet::new();
     walk(Some(t), |x| {
         if matches!(x.kind(), "identifier" | "type_identifier") {
@@ -858,39 +893,52 @@ fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
         }
         true
     });
+    let mut seen = seen.borrow_mut();
     ups.iter().filter(|a| a.kind() == "block").any(|a| {
-        let mut items = Vec::new();
-        a.children(&mut items);
-        items.into_iter().any(|s| {
-            if s.kind() == "use_declaration" {
-                let mut leaves = Vec::new();
-                if let Some(arg) = s.child_by_field_name("argument") {
-                    use_leaves(arg, "", src, &mut leaves);
-                }
-                return leaves.iter().any(|(name, ..)| names.contains(name));
-            }
-            let m = match s.kind() {
-                "expression_statement" => s.named_child(0),
-                _ => Some(s),
-            };
-            let Some(m) = m.filter(|m| m.kind() == "macro_invocation") else {
-                return false;
-            };
-            let name = field_text(m, "macro", src);
-            let name = name.rsplit("::").next().unwrap_or("");
-            if macro_args_are_exprs(name) || macro_binds_nothing(name) {
-                return false;
-            }
-            let mut given = false;
-            walk(Some(m), |x| {
-                given |= x.kind() == "identifier"
-                    && x.parent().is_some_and(|p| p.kind() == "token_tree")
-                    && names.contains(&*node_text(x, src));
-                !given
-            });
-            given
-        })
+        let hidden = seen
+            .entry(a.start_byte())
+            .or_insert_with(|| rs_block_names(*a, src));
+        names.iter().any(|n| hidden.contains(n))
     })
+}
+
+/// The names for [`rs_block_hides`] of the block `a`.
+fn rs_block_names(a: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut items = Vec::new();
+    a.children(&mut items);
+    for s in items {
+        if s.kind() == "use_declaration" {
+            let mut leaves = Vec::new();
+            if let Some(arg) = s.child_by_field_name("argument") {
+                use_leaves(arg, "", src, &mut leaves);
+            }
+            out.extend(leaves.into_iter().map(|(name, ..)| name));
+            continue;
+        }
+        let m = match s.kind() {
+            "expression_statement" => s.named_child(0),
+            _ => Some(s),
+        };
+        let Some(m) = m.filter(|m| m.kind() == "macro_invocation") else {
+            continue;
+        };
+        let name = field_text(m, "macro", src);
+        let name = name.rsplit("::").next().unwrap_or("");
+        if macro_args_are_exprs(name) || macro_binds_nothing(name) {
+            continue;
+        }
+        walk(Some(m), |x| {
+            if x.kind() == "token_tree" {
+                let mut tokens = Vec::new();
+                x.children(&mut tokens);
+                let names = tokens.iter().filter(|x| x.kind() == "identifier");
+                out.extend(names.map(|x| node_text(*x, src).into_owned()));
+            }
+            true
+        });
+    }
+    out
 }
 
 /// Whether every segment of the path is `crate`, `self` or `super`.
@@ -899,15 +947,25 @@ pub(crate) fn rs_root_path(path: &str) -> bool {
         .all(|s| matches!(s, "crate" | "self" | "super"))
 }
 
-/// Records what the `mod` item `n` mounts, as [`Result::rs_mods`].
-fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let Some(parent) = n.parent() else { return };
-    // The `path = ".."` of the attributes right above `n`, `cfg_attr` ones included.
+/// What [`rust_mod_decl`] knows of a `mod` from the scope that holds it.
+struct ModAt {
+    /// The scope is the file.
+    top: bool,
+    /// The `mod`s around it, outermost first; one cell for the scope. Only a `mod x;` fills it: a
+    /// climb for each scope is cubic in the depth of nested `mod`s (#889).
+    above: Rc<OnceCell<Vec<String>>>,
+    /// The `path = ".."` of the attributes right above it, `cfg_attr` ones included.
+    paths: Vec<String>,
+}
+
+/// Reads the [`ModAt`] of each `mod` of the scope `parent`, by its start.
+fn rust_mods_at(parent: Node<'_>, src: &[u8], out: &mut HashMap<u32, ModAt>) {
+    let above = Rc::new(OnceCell::new());
+    let top = parent.kind() == "source_file";
     let mut paths = Vec::new();
-    for s in (0..parent.child_count()).filter_map(|i| parent.child(i)) {
-        if same(s, n) {
-            break;
-        }
+    let mut items = Vec::new();
+    parent.children(&mut items);
+    for s in items {
         match s.kind() {
             "attribute_item" => {
                 for after in node_text(s, src).split("path").skip(1) {
@@ -924,29 +982,59 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                 }
             }
             "line_comment" | "block_comment" => {}
+            "mod_item" => {
+                let at = ModAt {
+                    top,
+                    above: above.clone(),
+                    paths: std::mem::take(&mut paths),
+                };
+                out.insert(s.start_byte(), at);
+            }
             _ => paths.clear(),
         }
     }
+}
+
+/// The names of the `mod`s around `n`, outermost first.
+fn rust_mods_above(n: Node<'_>, src: &[u8]) -> Vec<String> {
+    let mut above: Vec<String> = climb(n)
+        .into_iter()
+        .filter(|p| p.kind() == "mod_item")
+        .map(|p| field_text(p, "name", src).into_owned())
+        .collect();
+    above.reverse();
+    above
+}
+
+/// Records what the `mod` item `n` mounts, as [`Result::rs_mods`]. `seen` keeps what a scope says
+/// of its `mod`s: each scope is read once.
+fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &mut Vec<String>) {
+    let at = n.start_byte();
+    if !seen.contains_key(&at)
+        && let Some(parent) = n.parent()
+    {
+        rust_mods_at(parent, src, seen);
+    }
+    let Some(ModAt {
+        top,
+        above,
+        mut paths,
+    }) = seen.remove(&at)
+    else {
+        return;
+    };
     let name = field_text(n, "name", src);
     let name = name.strip_prefix("r#").unwrap_or(&name);
-    let top = parent.kind() == "source_file";
     let body = n.child_by_field_name("body").is_some();
     if top && (body || !paths.is_empty()) {
         out.push(format!("!{name}"));
     } else if top {
         out.push(name.to_string());
     } else if !body {
-        let mut at = vec![name.to_string()];
-        let mut up = n.parent();
-        while let Some(p) = up {
-            if p.kind() == "mod_item" {
-                at.insert(0, field_text(p, "name", src).into_owned());
-            }
-            up = p.parent();
-        }
-        out.push(match at.len() {
-            1 => format!("?{name}"),
-            _ => at.join("/"),
+        let above = above.get_or_init(|| rust_mods_above(n, src));
+        out.push(match above.is_empty() {
+            true => format!("?{name}"),
+            false => format!("{}/{name}", above.join("/")),
         });
     }
     out.append(&mut paths);
@@ -1108,31 +1196,44 @@ fn macro_binds_nothing(name: &str) -> bool {
 /// Whether the pattern `n` binds `name`. A path (`parse::K`), a type and the type of a
 /// `Some(x)` or `S { .. }` pattern name no binding.
 fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
-    let Some(n) = n else { return false };
-    match n.kind() {
-        "identifier" | "shorthand_field_identifier" => {
-            node_text(n, src).trim_start_matches("r#") == name
-        }
-        "scoped_identifier"
-        | "scoped_type_identifier"
-        | "generic_type"
-        | "type_identifier"
-        | "primitive_type"
-        | "attribute_item"
-        | "lifetime"
-        | "self_parameter" => false,
-        _ => {
-            // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
-            let skip = [
-                n.child_by_field_name("type"),
-                n.child_by_field_name("condition"),
-            ];
-            (0..n.child_count())
-                .filter_map(|i| n.child(i))
-                .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c)))
-                .any(|c| rust_pat_binds(Some(c), name, src))
+    rust_pat_any(n, src, &mut |b| b == name)
+}
+
+/// Whether `f` holds for a name that the pattern `n` binds; it is not asked after the first.
+/// The stack is a `Vec`: a deep pattern must not overflow the one of the thread (#889).
+fn rust_pat_any(n: Option<Node<'_>>, src: &[u8], f: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut todo: Vec<Node<'_>> = n.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        match n.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                if f(node_text(n, src).trim_start_matches("r#")) {
+                    return true;
+                }
+            }
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "generic_type"
+            | "type_identifier"
+            | "primitive_type"
+            | "attribute_item"
+            | "lifetime"
+            | "self_parameter" => {}
+            _ => {
+                // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
+                let skip = [
+                    n.child_by_field_name("type"),
+                    n.child_by_field_name("condition"),
+                ];
+                todo.extend(
+                    (0..n.child_count())
+                        .rev()
+                        .filter_map(|i| n.child(i))
+                        .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c))),
+                );
+            }
         }
     }
+    false
 }
 
 /// Whether a parameter list binds `name`: the pattern of each parameter, never its type.
@@ -1153,7 +1254,13 @@ fn same(a: Node<'_>, b: Node<'_>) -> bool {
     a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte() && a.kind() == b.kind()
 }
 
-fn rust_bound(c: Node<'_>, ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
+fn rust_bound(
+    c: Node<'_>,
+    ups: &[Node<'_>],
+    name: &str,
+    src: &[u8],
+    seen: &mut HashMap<u32, HashMap<String, u32>>,
+) -> bool {
     let mut prev = c;
     for &a in ups {
         let hit = match a.kind() {
@@ -1164,12 +1271,12 @@ fn rust_bound(c: Node<'_>, ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
                 rust_params_bind(a.child_by_field_name("parameters"), name, src)
             }
             // An item of the block (a nested `fn`) is visible in the whole block.
-            "block" => (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
-                (s.kind() == "function_item" && field_text(s, "name", src) == name)
-                    || (s.end_byte() <= prev.start_byte()
-                        && s.kind() == "let_declaration"
-                        && rust_pat_binds(s.child_by_field_name("pattern"), name, src))
-            }),
+            // Each block is read once, into `seen`.
+            "block" => seen
+                .entry(a.start_byte())
+                .or_insert_with(|| rust_block_binds(a, src))
+                .get(name)
+                .is_some_and(|from| *from <= prev.start_byte()),
             "match_arm" | "for_expression" => {
                 let field = if a.kind() == "match_arm" {
                     "value"
@@ -1205,6 +1312,28 @@ fn rust_bound(c: Node<'_>, ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
         prev = a;
     }
     false
+}
+
+/// Each name that a `let` or a nested `fn` of the block `a` binds, to the byte it is bound from.
+fn rust_block_binds(a: Node<'_>, src: &[u8]) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let mut items = Vec::new();
+    a.children(&mut items);
+    for s in items {
+        match s.kind() {
+            "function_item" => {
+                out.insert(field_text(s, "name", src).into_owned(), 0);
+            }
+            "let_declaration" => {
+                rust_pat_any(s.child_by_field_name("pattern"), src, &mut |b| {
+                    out.entry(b.to_string()).or_insert(s.end_byte());
+                    false
+                });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The scope of an item of a file or an inline `mod`: the start of the file or of the `mod` body.
@@ -1742,7 +1871,10 @@ struct Scope {
     /// The types it declares.
     decls: HashSet<String>,
     /// The paths it globs from this crate, `|` between them; empty when one of them is not certain.
+    /// A long list is a mark, `?*` and a digest, of its `.G` fact.
     globs: String,
+    /// One of them is `self` or starts at `crate`.
+    file_globs: bool,
     /// The names that any `use` of it binds.
     bound: HashSet<String>,
     /// Its child `mod`s.
@@ -1820,6 +1952,12 @@ struct Ex<'a> {
     layered: HashMap<String, (String, String)>,
     /// A scope's first byte to its [`rs_near_uses`] entries.
     near_uses: HashMap<u32, String>,
+    /// See [`use_in_scope`].
+    uses_in: UsesIn,
+    /// See [`rs_block_hides`].
+    block_names: RefCell<HashMap<u32, HashSet<String>>>,
+    /// A block's first byte to its [`rust_block_binds`].
+    bound_in: HashMap<u32, HashMap<String, u32>>,
     /// `scope\0Struct\0field` of a field of a type parameter to the place of the parameter, and
     /// whether an `Arc`, `Rc` or `Box` holds it.
     generic_fields: HashMap<String, (usize, u8, String)>,
@@ -2291,14 +2429,25 @@ impl Ex<'_> {
                 self.mod_depth -= 1;
             }
         }
+        let file_globs = !unsure && globs.iter().any(|g| g == "self" || g.starts_with("crate"));
+        let mut globs = if unsure {
+            String::new()
+        } else {
+            globs.join("|")
+        };
+        // Each name that a glob may bring takes a copy: a long list is one `.G` fact and its mark.
+        if globs.len() > 256 {
+            let mut digest = DefaultHasher::new();
+            globs.hash(&mut digest);
+            let mark = format!("?*{:x}", digest.finish());
+            self.b.res.rs_mods.push(format!(".G\t{mark}\t{globs}"));
+            globs = mark;
+        }
         let scope = Scope {
             imports,
             decls,
-            globs: if unsure {
-                String::new()
-            } else {
-                globs.join("|")
-            },
+            globs,
+            file_globs,
             bound,
             mods,
         };
@@ -2537,10 +2686,7 @@ impl Ex<'_> {
             && (!self.type_decls.contains_key(ty)
                 || self.top_decls.contains(ty)
                     && self.type_decls.get(ty) == Some(&1)
-                    && scope
-                    .globs
-                    .split('|')
-                    .any(|g| g == "self" || g.starts_with("crate")))
+                    && scope.file_globs)
             && !rust_builtin(ty)
     }
 
@@ -2689,9 +2835,9 @@ impl Ex<'_> {
                             // Only for a `let`: the climb walks the siblings before the node.
                             if n.kind() == "let_declaration"
                                 && let ups = climb_in(f, &outer, n)
-                                && (rs_block_hides(&ups, t, src)
-                                    || use_in_scope(&ups, bare, src)
-                                    || use_in_scope(&ups, &written, src)
+                                && (rs_block_hides(&ups, t, src, &self.block_names)
+                                    || use_in_scope(&ups, bare, src, &self.uses_in)
+                                    || use_in_scope(&ups, &written, src, &self.uses_in)
                                     || bounds.contains_key(&written)
                                         && self.type_decls.contains_key(&written)
                                     || !decls.contains(bare)
@@ -2738,8 +2884,15 @@ impl Ex<'_> {
             }
             true
         });
+        let mut again = HashSet::new();
+        for p in rest {
+            rust_pat_any(Some(p), src, &mut |b| {
+                again.insert(b.to_string());
+                false
+            });
+        }
         for (name, ty) in &mut out {
-            if rest.iter().any(|p| rust_pat_binds(Some(*p), name, src)) {
+            if again.contains(name) {
                 ty.clear();
             }
             // What the name is then is not known: no edge, by type or by name.
@@ -3338,10 +3491,11 @@ impl Ex<'_> {
         // is the item of the module that the path names, or no item.
         // A `use` of the file does not reach into an inline module.
         let imp = self.used.get(&*name).filter(|_| mods_in(ups) == 0);
-        if rust_bound(c, ups, &name, src) {
+        if rust_bound(c, ups, &name, src, &mut self.bound_in) {
             self.b
                 .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(f));
-        } else if use_in_scope(ups, &name, src) || imp.is_some_and(String::is_empty) {
+        } else if use_in_scope(ups, &name, src, &self.uses_in) || imp.is_some_and(String::is_empty)
+        {
             self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(f));
         } else if let Some(path) = imp {
             let recv = format!("{RS_USED_RECV}{path}");

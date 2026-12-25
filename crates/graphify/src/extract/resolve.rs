@@ -3592,9 +3592,13 @@ struct RsCrates {
     globs: HashMap<String, Vec<RsUse>>,
     /// [`RsCrates::find_type`] by asker, path and name: many typed calls ask the same, and each
     /// answer reads every glob on the way.
-    // ponytail: still one pass over the globs of a file for each name asked. An index of what a
-    // file's globs bring, if distinct names times distinct globs ever matters.
     found: Mutex<HashMap<[String; 3], Option<RsTypes>>>,
+    /// The mark of a long list of globs to the list (`.G` of [`Result::rs_mods`]).
+    glob_lists: HashMap<String, String>,
+    /// [`RsCrates::listed`] by asker and list, and [`RsCrates::globbed`] by file: distinct names
+    /// ask the same globs.
+    listed: Mutex<HashMap<(String, String), RsFiles>>,
+    globbed: Mutex<HashMap<String, Arc<RsGlobbed>>>,
     /// The files with a macro call among their items.
     macros: HashSet<String>,
     /// A file, a struct at its top and a field to the key of the field's type.
@@ -3605,8 +3609,10 @@ struct RsCrates {
     inner_cfg: HashSet<String>,
     /// A trait and the name of a default method of it, with how it takes `self`.
     defaults: HashMap<(String, String), char>,
-    /// A type name with each file and trait of an `impl Tr for` it.
-    implers: HashMap<String, Vec<(String, String)>>,
+    /// The name of a default method to the traits that have it.
+    defaulting: HashMap<String, HashSet<String>>,
+    /// A type name and a trait to the files with an `impl Tr for` it.
+    implers: HashMap<String, HashMap<String, RsImplFiles>>,
     /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
     foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
 }
@@ -3623,6 +3629,20 @@ struct RsUse {
     cfg: bool,
     /// The module path of a name out of the crate.
     root: String,
+}
+
+/// The files that a list of globs brings names from.
+type RsFiles = Arc<Vec<String>>;
+
+/// What the globs at the top of a file bring names from.
+#[derive(Default)]
+struct RsGlobbed {
+    /// One of them is `pub`.
+    public: bool,
+    /// One of them is under `cfg`: `files` is then not read.
+    cfg: bool,
+    /// The files of the `pub` ones, and of all, each once and in order.
+    files: [Vec<String>; 2],
 }
 
 /// The wrapper kinds of each name that `edges` lead to from `todo`, the start names and kinds.
@@ -3658,6 +3678,13 @@ struct RsTraitImpl {
     /// [`RsCrates::wrapper_methods`].
     kinds: u8,
     traits: Vec<String>,
+}
+
+/// The files with an `impl` of a trait for a type name, and those that declare no type of it.
+#[derive(Default)]
+struct RsImplFiles {
+    all: HashSet<String>,
+    away: Vec<String>,
 }
 
 /// The methods a `derive` gives.
@@ -4007,6 +4034,14 @@ impl RsCrates {
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
         let mut delegating: HashSet<&str> = HashSet::new();
+        let mut impls: Vec<(&str, &str)> = Vec::new();
+        let labels: LazyCell<HashMap<&str, Vec<&Node>>, _> = LazyCell::new(|| {
+            let mut out: HashMap<&str, Vec<&Node>> = HashMap::new();
+            for n in &r.nodes {
+                out.entry(&n.label).or_default().push(n);
+            }
+            out
+        });
         for m in &r.rs_mods {
             let mut p = m.split('\t');
             match (p.next(), p.next()) {
@@ -4089,17 +4124,17 @@ impl RsCrates {
                     let m = p.next().unwrap_or("").to_string();
                     let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
                     let label = format!("{tr}.{m}()");
+                    let traits = self.defaulting.entry(m.clone()).or_default();
+                    traits.insert(tr.to_string());
                     let key = (tr.to_string(), m);
-                    for n in r.nodes.iter().filter(|n| n.label == label) {
+                    for n in labels.get(label.as_str()).into_iter().flatten() {
                         let ids = self.default_ids.entry(key.clone()).or_default();
                         ids.push((n.id.to_string(), r.file.clone()));
                     }
                     self.defaults.insert(key, on);
                 }
                 (Some(".i"), Some(tr)) => {
-                    let ty = p.next().unwrap_or("").to_string();
-                    let of = (r.file.clone(), tr.to_string());
-                    self.implers.entry(ty).or_default().push(of);
+                    impls.push((p.next().unwrap_or(""), tr));
                 }
                 (Some(".c"), Some(m)) => {
                     self.cfg_mods.insert((r.file.clone(), m.to_string()));
@@ -4116,6 +4151,10 @@ impl RsCrates {
                         root: p.next().unwrap_or("").to_string(),
                     };
                     self.globs.entry(r.file.clone()).or_default().push(g);
+                }
+                (Some(".G"), Some(mark)) => {
+                    let list = m.splitn(3, '\t').nth(2).unwrap_or("").to_string();
+                    self.glob_lists.insert(mark.to_string(), list);
                 }
                 (Some(".m"), Some(label)) => {
                     let _kind = p.next();
@@ -4136,6 +4175,15 @@ impl RsCrates {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (ty, tr) in impls {
+            let traits = self.implers.entry(ty.to_string()).or_default();
+            let files = traits.entry(tr.to_string()).or_default();
+            if files.all.insert(r.file.clone())
+                && !self.types.contains(&(r.file.clone(), ty.to_string()))
+            {
+                files.away.push(r.file.clone());
             }
         }
         for n in &r.nodes {
@@ -4200,14 +4248,13 @@ impl RsCrates {
         let rank = |on: char| order.find(on).unwrap_or(3);
         let m = label.split_once('.').map_or("", |(_, m)| m);
         if let Some(last) = inherent.iter().map(|on| rank(*on)).max()
-            && self.implers.get(ty).into_iter().flatten().any(|(f, tr)| {
-                self.of(f) == self.of(file)
-                    && (f == file || !self.types.contains(&(f.clone(), ty.to_string())))
-                    && self
-                        .defaults
-                        .get(&(tr.clone(), m.to_string()))
-                        .is_some_and(|on| rank(*on) < last)
-                    && self.trait_seen(caller, f, tr, near, corpus)
+            && self.default_impls(ty, m).any(|(tr, files)| {
+                self.defaults
+                    .get(&(tr.to_string(), m.to_string()))
+                    .is_some_and(|on| rank(*on) < last)
+                    && (files.all.get(file).into_iter())
+                        .chain(files.away.iter().filter(|f| self.of(f) == self.of(file)))
+                        .any(|f| self.trait_seen(caller, f, tr, near, corpus))
             })
         {
             return false;
@@ -4254,6 +4301,29 @@ impl RsCrates {
                 || rs_below(caller, file)
                 || i.seen == 2 && rs_in_parent(caller, file)
         })
+    }
+
+    /// The traits with a default method `m` that an `impl` gives the type name `ty`.
+    fn default_impls<'a>(
+        &'a self,
+        ty: &str,
+        m: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a RsImplFiles)> {
+        let both = self.implers.get(ty).zip(self.defaulting.get(m));
+        // Whichever are fewer: one type can have thousands of traits, and `m` as well.
+        let (few, by_name) = match both {
+            Some((of, with)) if of.len() <= with.len() => (Some((of, with)), None),
+            _ => (None, both),
+        };
+        let few = few.into_iter().flat_map(|(of, with)| {
+            let of = of.iter().filter(|(tr, _)| with.contains(*tr));
+            of.map(|(tr, files)| (tr.as_str(), files))
+        });
+        let by_name = by_name.into_iter().flat_map(|(of, with)| {
+            with.iter()
+                .filter_map(|tr| Some((tr.as_str(), of.get(tr)?)))
+        });
+        few.chain(by_name)
     }
 
     /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
@@ -4415,10 +4485,13 @@ impl RsCrates {
         let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
         let (from, ty) = recv.rsplit_once('\x01').unwrap_or(("", recv));
         let head = from.trim_start_matches(['*', ':']);
-        let head = head.split("::").next().unwrap_or("");
+        let head = self.glob_list(head).trim_start_matches(['*', ':']);
+        let (head, rest) = head.split_at(head.find([':', '|']).unwrap_or(head.len()));
+        // Globs that start with a crate root of no path below it: no one head.
+        let many = rest.starts_with('|');
         if ty.is_empty()
             || rust_builtin(ty)
-            || matches!(head, "std" | "core" | "alloc")
+            || !many && matches!(head, "std" | "core" | "alloc")
             || self.type_files.contains_key(ty)
         {
             return String::new();
@@ -4434,9 +4507,10 @@ impl RsCrates {
             return String::new();
         };
         let uses = self.uses.get(&(file.clone(), ty.to_string()));
-        let outside = !head.is_empty()
-            && !matches!(head, "crate" | "self" | "super")
-            && !self.in_corpus(caller, head);
+        let outside = many
+            || !head.is_empty()
+                && !matches!(head, "crate" | "self" | "super")
+                && !self.in_corpus(caller, head);
         let same =
             if outside {
                 // An outside type: the `impl` file takes the name by the same path.
@@ -4458,10 +4532,9 @@ impl RsCrates {
                                         g.path.is_empty() && !self.in_corpus(caller, &g.root)
                                     })
                         }
-                        p => p.trim_start_matches('*').split('|').any(|p| {
-                            self.module_of(caller, p, corpus)
-                                .is_some_and(|f| f.contains(file))
-                        }),
+                        p => self
+                            .listed(caller, p.trim_start_matches('*'), corpus)
+                            .contains(file),
                     }
             };
         if !same
@@ -4493,8 +4566,9 @@ impl RsCrates {
             return String::new();
         }
         let mut found = HashSet::new();
-        for (f, tr) in self.implers.get(ty).into_iter().flatten() {
-            let key = (tr.clone(), name.to_string());
+        let impls = self.default_impls(ty, name);
+        for (f, tr) in impls.flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr))) {
+            let key = (tr.to_string(), name.to_string());
             let Some(ids) = self.default_ids.get(&key) else {
                 continue;
             };
@@ -4864,28 +4938,71 @@ impl RsCrates {
     fn look_type(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Option<RsTypes> {
         let mut out = HashSet::new();
         let mut seen = HashSet::new();
-        let (glob, paths) = match path.strip_prefix('*') {
-            Some(p) => (true, p),
-            None => (false, path),
+        let (asker, files) = match path.strip_prefix('*') {
+            Some(list) => (Some(from), self.listed(from, list, corpus)),
+            None => (None, Arc::new(self.module_of(from, path, corpus)?)),
         };
-        for p in paths.split('|') {
-            let files = match self.module_of(from, p, corpus) {
-                Some(files) => files,
-                // A glob of no file (an enum, an inline module) brings nothing from one.
-                None if glob => continue,
-                None => return None,
-            };
-            for f in files {
-                let asker = glob.then_some(from);
-                if self
-                    .in_file(&f, name, asker, &mut seen, &mut out, corpus)
-                    .is_none()
-                {
-                    return Some(HashSet::new());
-                }
+        for f in files.iter() {
+            if self
+                .in_file(f, name, asker, &mut seen, &mut out, corpus)
+                .is_none()
+            {
+                return Some(HashSet::new());
             }
         }
         Some(out)
+    }
+
+    /// The globs that `list` stands for: itself, or the long list it is the mark of.
+    fn glob_list<'a>(&'a self, list: &'a str) -> &'a str {
+        self.glob_lists.get(list).map_or(list, String::as_str)
+    }
+
+    /// The files of the modules that `from` globs by the paths `list`, `|` between them; each file
+    /// once. A glob of no file (an enum, an inline module) brings nothing from one.
+    fn listed(&self, from: &str, list: &str, corpus: &Corpus) -> RsFiles {
+        let key = (from.to_string(), list.to_string());
+        let known = || self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(files) = known().get(&key) {
+            return files.clone();
+        }
+        let paths = self.glob_list(list).split('|');
+        let files = paths.filter_map(|p| self.module_of(from, p, corpus));
+        let files = Arc::new(once_each(files.flatten()));
+        known().insert(key, files.clone());
+        files
+    }
+
+    /// The [`RsGlobbed`] of `file`.
+    fn globbed(&self, file: &str, corpus: &Corpus) -> Arc<RsGlobbed> {
+        let known = || self.globbed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(g) = known().get(file) {
+            return g.clone();
+        }
+        let globs = self.globs.get(file).map_or(&[][..], Vec::as_slice);
+        let mut out = RsGlobbed {
+            public: globs.iter().any(|g| g.public),
+            cfg: globs.iter().any(|g| g.cfg),
+            ..RsGlobbed::default()
+        };
+        if !out.cfg {
+            for g in globs {
+                let at = match g.path.is_empty() {
+                    true if self.in_corpus(file, &g.root) => &g.root,
+                    true => continue,
+                    false => &g.path,
+                };
+                let files = self.module_of(file, at, corpus).unwrap_or_default();
+                if g.public {
+                    out.files[0].extend(files.iter().cloned());
+                }
+                out.files[1].extend(files);
+            }
+            out.files = out.files.map(|f| once_each(f.into_iter()));
+        }
+        let out = Arc::new(out);
+        known().insert(file.to_string(), out.clone());
+        out
     }
 
     /// The file of the one type `name` of the corpus.
@@ -4917,10 +5034,9 @@ impl RsCrates {
         }
         let shown =
             |public: bool| public || glob.is_none_or(|from| from == file || rs_below(from, file));
-        let globs = self.globs.get(file).map_or(&[][..], Vec::as_slice);
         if let Some(&(public, cfg)) = self.top.get(&key) {
             // A `use` or a `type` of the name, or a glob beside a `cfg`, is another choice.
-            if self.rebound.contains(&key) || cfg && globs.iter().any(|g| g.public) {
+            if self.rebound.contains(&key) || cfg && self.globbed(file, corpus).public {
                 return None;
             }
             if shown(public) {
@@ -4953,21 +5069,19 @@ impl RsCrates {
         if self.rebound.contains(&key) {
             return None;
         }
-        if globs.is_empty() {
+        if !self.globs.contains_key(file) {
             return Some(());
         }
-        if self.macros.contains(file) || globs.iter().any(|g| g.cfg) {
+        if self.macros.contains(file) {
             return None;
         }
-        for g in globs.iter().filter(|g| shown(g.public)) {
-            let at = match g.path.is_empty() {
-                true if self.in_corpus(file, &g.root) => &g.root,
-                true => continue,
-                false => &g.path,
-            };
-            for f in self.module_of(file, at, corpus).unwrap_or_default() {
-                self.in_file(&f, name, Some(file), seen, out, corpus)?;
-            }
+        let globs = self.globbed(file, corpus);
+        if globs.cfg {
+            return None;
+        }
+        // The same file by a second glob gives nothing new, as a cycle.
+        for f in &globs.files[usize::from(shown(false))] {
+            self.in_file(f, name, Some(file), seen, out, corpus)?;
         }
         Some(())
     }
@@ -5269,6 +5383,12 @@ fn many(index: &HashMap<Text, Vec<Text>>) -> impl Iterator<Item = &str> {
     (index.iter().filter(|(_, ids)| ids.len() >= 8)).map(|(name, _)| name.as_str())
 }
 
+/// The first of each of `files`, in order.
+fn once_each(files: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    files.filter(|f| seen.insert(f.clone())).collect()
+}
+
 /// The positions of `lists`, each once.
 fn in_order<'p>(lists: impl Iterator<Item = &'p Vec<u32>>) -> Vec<u32> {
     let mut at: Vec<u32> = lists.flatten().copied().collect();
@@ -5283,6 +5403,31 @@ fn lone<'p>(ids: &[Text], mut at: impl Iterator<Item = &'p u32>) -> Option<Strin
     at.next()
         .is_none()
         .then(|| ids[*first as usize].to_string())
+}
+
+/// The candidates of a Rust call with no receiver or through a module path, by position.
+struct RsNamed<'a> {
+    /// Those that no trait declares.
+    ids: Vec<Text>,
+    /// The index of `ids`, built when a call asks.
+    namesakes: OnceCell<Namesakes<'a>>,
+    /// The free functions, each contained by its file node, by file. A type that shares its id
+    /// with a function is not one.
+    free: HashMap<&'a str, Vec<u32>>,
+    /// The free functions by each part of the path of their file and of the inline modules
+    /// around them.
+    parts: HashMap<&'a str, Vec<u32>>,
+}
+
+impl RsNamed<'_> {
+    /// The free functions of `files`.
+    fn free_in<'f>(&self, files: impl Iterator<Item = &'f str>) -> Vec<Text> {
+        self.at(&in_order(files.filter_map(|f| self.free.get(f))))
+    }
+
+    fn at(&self, at: &[u32]) -> Vec<Text> {
+        at.iter().map(|&i| self.ids[i as usize]).collect()
+    }
 }
 
 struct Binder<'a, 'j> {
@@ -5382,6 +5527,32 @@ impl<'a> Binder<'a, '_> {
             .position(|index| std::ptr::eq(ids(index, name), all))?;
         let cell = self.namesakes[i].get(name)?;
         Some(cell.get_or_init(|| Namesakes::new(all, self.id_file, self.quals, self.owner)))
+    }
+
+    /// The [`RsNamed`] of the candidates `all`.
+    fn rs_named(&self, all: &[Text]) -> RsNamed<'a> {
+        let mut s = RsNamed {
+            ids: keep(all, |id| !self.rs_trait_method.contains(id)),
+            namesakes: OnceCell::new(),
+            free: HashMap::new(),
+            parts: HashMap::new(),
+        };
+        for (i, id) in (0..).zip(&s.ids) {
+            let (o, f) = (text(self.owner, id), text(self.id_file, id));
+            if !(o.is_empty() || o == self.fids.of(f)) || self.rs_not_fn.contains(id.as_str()) {
+                continue;
+            }
+            s.free.entry(f).or_default().push(i);
+            let mods = self.rs_crates.mods.get(id.as_str());
+            let mods = mods.into_iter().flat_map(|m| m.split("::"));
+            for part in f.strip_suffix(".rs").unwrap_or(f).split('/').chain(mods) {
+                let at = s.parts.entry(part).or_default();
+                if at.last() != Some(&i) {
+                    at.push(i);
+                }
+            }
+        }
+        s
     }
 
     /// D-361: whether every step from the class `cls` to the owner of `tgt` is a lone base that
@@ -5725,7 +5896,7 @@ impl<'a> Binder<'a, '_> {
         let mut kept: HashMap<String, Vec<Text>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<Text>> = HashMap::new();
         let mut bare_go: HashMap<String, Vec<Text>> = HashMap::new();
-        let mut bare_rs: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
         let mut csm = CsMemo::default();
         for r in results {
@@ -5750,6 +5921,16 @@ impl<'a> Binder<'a, '_> {
                     })
                     .contains(id)
             };
+            // By callee: the candidates of the file, their index and, for Rust, those of a bare
+            // call and the free functions among them. By the key of `kept`, those a receiver
+            // leaves. n calls beside n namesakes would else look at n² of them.
+            let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::new();
+            let mut here_kept: HashMap<String, Vec<Text>> = HashMap::new();
+            let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::new();
+            // Rust: a module path and its callee to what it can name, apart for a caller whose id two
+            // functions share; a list of candidates to the nearest of them.
+            let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
+            let mut nearest: HashMap<(*const Text, usize), String> = HashMap::new();
             let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
@@ -6260,11 +6441,13 @@ impl<'a> Binder<'a, '_> {
                     if cls.is_empty() || !hint.is_empty() {
                         // A Rust `use` path picks its files below, whatever the import
                         // graph holds: a root or nested `use` list gives it no edge.
-                        cls = keep(ids(self.global, typed), |id| {
-                            !hint.is_empty()
-                                || typed_file == r.file && sym_imp(id)
-                                || imported.has(typed_file, text(id_file, id))
-                        });
+                        cls = match hint {
+                            "" => keep(ids(self.global, typed), |id| {
+                                typed_file == r.file && sym_imp(id)
+                                    || imported.has(typed_file, text(id_file, id))
+                            }),
+                            _ => Vec::new(),
+                        };
                     }
                     // #347, D-234: PHP has no import of a class; its one class of the corpus
                     // by that name, as upstream.
@@ -6545,12 +6728,18 @@ impl<'a> Binder<'a, '_> {
                             all = Cow::Owned(keep(&all, free));
                         }
                     }
-                    // The candidates of a Rust `module::f()`, before any narrowing.
-                    let rs_cands: Vec<Text> = if module_path && langfamily::of(&r.file) == "rust" {
-                        all.to_vec()
-                    } else {
-                        Vec::new()
-                    };
+                    // A Rust method is called through a receiver or a type path, never as `name()`
+                    // or `module::name()`: a free function of that name wins over the methods that
+                    // share it. With no free function the methods stay candidates.
+                    // `f()` and `module::f()` can never call a trait method (that needs `T::f` or
+                    // `x.f()`).
+                    let mut rs_bare = None;
+                    if (c.recv.is_empty() || module_path) && fam == "rust" {
+                        if !bare_rs.contains_key(&c.callee) {
+                            bare_rs.insert(c.callee.clone(), self.rs_named(&all));
+                        }
+                        rs_bare = bare_rs.get(&c.callee);
+                    }
                     if c.recv.is_empty() && langfamily::of(&r.file) == "jsts" {
                         // A bare JS/TS call names no class method; a member of an exported
                         // object is a module export.
@@ -6763,7 +6952,7 @@ impl<'a> Binder<'a, '_> {
                             here = Cow::Owned(vec![best]);
                         }
                     }
-                    if !c.recv.is_empty() {
+                    if !c.recv.is_empty() && !module_path {
                         let q = recv_tail(&c.recv);
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped
@@ -6815,7 +7004,6 @@ impl<'a> Binder<'a, '_> {
                                         })
                                 })
                         };
-                        here = Cow::Owned(keep(&here, |id| !q.is_empty() && ok(id)));
                         // all depends on the callee alone and can run to thousands of ids, so
                         // the filtered list is kept per qualifier and scope.
                         let key = format!(
@@ -6823,6 +7011,22 @@ impl<'a> Binder<'a, '_> {
                             c.callee,
                             scope.key()
                         );
+                        here = if q.is_empty() {
+                            Cow::Borrowed(&[])
+                        } else if here.len() < 8 {
+                            Cow::Owned(keep(&here, ok))
+                        } else {
+                            let near = here_kept.entry(key.clone()).or_insert_with(|| {
+                                let s = here_sakes.entry(c.callee.clone()).or_insert_with(|| {
+                                    Namesakes::new(&here, id_file, self.quals, owner)
+                                });
+                                let files = (self.path_files.get(q))
+                                    .filter(|_| !js_caller)
+                                    .map_or(&[][..], Vec::as_slice);
+                                s.pick(&here, Some(&s.named(q, files)), ok)
+                            });
+                            Cow::Borrowed(near.as_slice())
+                        };
                         all = Cow::Borrowed(
                             kept.entry(key)
                                 .or_insert_with(|| {
@@ -6842,6 +7046,7 @@ impl<'a> Binder<'a, '_> {
                         // D-253: a field call names the interface method only where no concrete
                         // method answers (`service.Create` beside `Service.Create`, one folded id).
                         if go_typed.is_none()
+                            && !self.abs_go.is_empty()
                             && all.iter().any(|id| self.abs_go.contains_key(id.as_str()))
                         {
                             let concrete = |id: &str| !self.abs_go.contains_key(id);
@@ -6862,74 +7067,37 @@ impl<'a> Binder<'a, '_> {
                             all = Cow::Borrowed(&[]);
                         }
                     }
-                    // A Rust method is called through a receiver or a type path, never as `name()`
-                    // or `module::name()`: a free function of that name wins over the methods that
-                    // share it. With no free function the methods stay candidates.
-                    // `f()` and `module::f()` can never call a trait method (that needs `T::f` or
-                    // `x.f()`).
-                    if (c.recv.is_empty() || module_path)
-                        && !self.rs_trait_method.is_empty()
-                        && langfamily::of(&r.file) == "rust"
+                    if let Some(rs) = rs_bare
+                        && !module_path
                     {
-                        let not_trait = |id: &str| !self.rs_trait_method.contains(id);
-                        if here.iter().any(|id| !not_trait(id)) {
-                            here = Cow::Owned(keep(&here, not_trait));
-                        }
-                        if all.iter().any(|id| !not_trait(id)) {
-                            all = Cow::Owned(keep(&all, not_trait));
-                        }
-                    }
-                    // A name that a `use` binds narrows to the free functions of the one file its
-                    // path names; with none there (a re-export), the old candidates stay.
-                    if used_path && !used_files.is_empty() {
-                        let named = |id: &str| {
-                            let o = text(owner, id);
-                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
-                                && !self.rs_not_fn.contains(id)
-                                && used_files.iter().any(|f| f == text(id_file, id))
-                        };
-                        let n = keep(&all, named);
-                        if !n.is_empty() {
-                            here = Cow::Owned(keep(&here, named));
-                            all = Cow::Owned(n);
-                        }
-                    }
-                    if (c.recv.is_empty() || module_path)
-                        && !used_path
-                        && !local_var
-                        && langfamily::of(&r.file) == "rust"
-                    {
-                        // A free function of the caller's crate, contained by its file node. A
-                        // type that shares its id with a function is not one.
-                        let free = |id: &str| {
-                            let o = text(owner, id);
-                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
-                                && !self.rs_not_fn.contains(id)
-                                && rs_visible(&r.file, text(id_file, id))
-                        };
-                        let f = keep(&here, free);
-                        if !f.is_empty() {
-                            here = Cow::Owned(f);
-                        }
-                        if module_path {
-                            let f = keep(&all, free);
-                            if !f.is_empty() {
-                                all = Cow::Owned(f);
+                        let (near, free) = here_rs.entry(c.callee.clone()).or_insert_with(|| {
+                            let near = self.rs_named(&here);
+                            let files = near.free.keys().copied();
+                            let free = near.free_in(files.filter(|f| rs_visible(&r.file, f)));
+                            (near, free)
+                        });
+                        here = Cow::Borrowed(&near.ids);
+                        all = Cow::Borrowed(&rs.ids);
+                        if used_path {
+                            // A name that a `use` binds narrows to the free functions of the one
+                            // file its path names; with none there (a re-export), the old
+                            // candidates stay.
+                            let n = rs.free_in(used_files.iter().map(String::as_str));
+                            if !n.is_empty() {
+                                let files = used_files.iter().map(String::as_str);
+                                here = Cow::Owned(near.free_in(files));
+                                all = Cow::Owned(n);
                             }
-                        } else {
-                            // The call names the one free function of its own file; with
-                            // none there, the old candidates stay.
-                            let own = bare_rs
-                                .entry(format!("{}\x00{}", c.callee, r.file))
-                                .or_insert_with(|| {
-                                    let own = |id: &str| text(id_file, id) == r.file && free(id);
-                                    match self.namesakes(&c.callee, &all) {
-                                        Some(s) => s.pick(&all, s.file.get(r.file.as_str()), own),
-                                        None => keep(&all, own),
-                                    }
-                                });
-                            if own.len() == 1 {
-                                all = Cow::Borrowed(own.as_slice());
+                        } else if !local_var {
+                            // A free function of the caller's crate.
+                            if !free.is_empty() {
+                                here = Cow::Borrowed(free);
+                            }
+                            // The call names the one free function of its own file; with none
+                            // there, the old candidates stay.
+                            if let Some(own @ [_]) = rs.free.get(r.file.as_str()).map(Vec::as_slice)
+                            {
+                                all = Cow::Owned(rs.at(own));
                             }
                         }
                     }
@@ -6963,74 +7131,71 @@ impl<'a> Binder<'a, '_> {
                     // none or two make no edge. A qualifier that a `use` brings in from outside the
                     // crate (`use std::fs; fs::read()`) names nothing here.
                     let mut rs_surv = false;
-                    if module_path && langfamily::of(&r.file) == "rust" {
+                    if let Some(rs) = rs_bare
+                        && module_path
+                    {
                         rs_surv = true;
-                        let first = c.recv.split("::").next().unwrap_or("");
-                        let outside = !matches!(first, "crate" | "self" | "super")
-                            && r.imps.iter().any(|im| {
-                                im.names
-                                    .iter()
-                                    .chain(&im.binds)
-                                    .any(|n| n.as_str() == first)
-                                    && self
-                                        .rs_crates
-                                        .reach(
-                                            &r.file,
-                                            im.spec.split("::").next().unwrap_or(""),
-                                            corpus,
-                                        )
-                                        .is_empty()
-                            });
-                        let mine = self.rs_crates.of(&r.file);
-                        let free = |id: &str| {
-                            let o = text(owner, id);
-                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
-                                && !self.rs_not_fn.contains(id)
-                                && !self.rs_trait_method.contains(id)
-                                && self.rs_crates.of(text(id_file, id)) == mine
-                        };
-                        let on = |strict: bool| {
-                            keep(&rs_cands, |id| {
-                                free(id)
-                                    && self.rs_crates.on_path(
-                                        id,
-                                        text(id_file, id),
-                                        &c.recv,
-                                        strict,
-                                    )
-                            })
-                        };
-                        // D-300: `crate::f()`, `self::f()`, `super::f()`: a free function at
-                        // the top of the one file the path names, or nothing.
-                        let at_root = rs_root_path(&c.recv);
-                        let mut surv = if at_root {
-                            let crates = self.rs_crates;
-                            // A caller id that an inline and a top-level `fn` share would
-                            // give the call to the wrong one.
-                            let shared = crates.twice.contains(&c.caller_id)
-                                && crates.mods.contains_key(&c.caller_id);
-                            // A name the file also binds by `use` is a `cfg` choice.
-                            let file = crates.root_file(&r.file, &c.recv, corpus).filter(|f| {
-                                !shared && !crates.rebound.contains(&(f.clone(), c.callee.clone()))
-                            });
-                            keep(&rs_cands, |id| {
-                                free(id)
-                                    && !self.rs_crates.mods.contains_key(id)
-                                    && file.as_deref() == Some(text(id_file, id))
-                            })
-                        } else if outside {
-                            Vec::new()
-                        } else {
-                            on(true)
-                        };
-                        if surv.is_empty() && !outside && !at_root {
-                            surv = on(false);
-                        }
-                        if surv.len() != 1 {
-                            surv.clear();
-                        }
-                        here = Cow::Owned(keep(&surv, |id| text(id_file, id) == r.file));
-                        all = Cow::Owned(surv);
+                        // A caller id that an inline and a top-level `fn` share would give the
+                        // call to the wrong one.
+                        let shared = self.rs_crates.twice.contains(&c.caller_id)
+                            && self.rs_crates.mods.contains_key(&c.caller_id);
+                        let key = (shared, k2(&c.recv, &c.callee));
+                        let surv = rs_paths.entry(key).or_insert_with(|| {
+                            let first = c.recv.split("::").next().unwrap_or("");
+                            let outside = !matches!(first, "crate" | "self" | "super")
+                                && r.imps.iter().any(|im| {
+                                    im.names
+                                        .iter()
+                                        .chain(&im.binds)
+                                        .any(|n| n.as_str() == first)
+                                        && self
+                                            .rs_crates
+                                            .reach(
+                                                &r.file,
+                                                im.spec.split("::").next().unwrap_or(""),
+                                                corpus,
+                                            )
+                                            .is_empty()
+                                });
+                            let mine = self.rs_crates.of(&r.file);
+                            let own = |id: &str| self.rs_crates.of(text(id_file, id)) == mine;
+                            let last = c.recv.rsplit("::").next().unwrap_or("");
+                            let last = rs.parts.get(last).map_or(&[][..], Vec::as_slice);
+                            let on = |strict: bool| {
+                                keep(&rs.at(last), |id| {
+                                    self.rs_crates
+                                        .on_path(id, text(id_file, id), &c.recv, strict)
+                                        && own(id)
+                                })
+                            };
+                            // D-300: `crate::f()`, `self::f()`, `super::f()`: a free function at
+                            // the top of the one file the path names, or nothing.
+                            let at_root = rs_root_path(&c.recv);
+                            let mut surv = if at_root {
+                                let crates = self.rs_crates;
+                                // A name the file also binds by `use` is a `cfg` choice.
+                                let file = crates.root_file(&r.file, &c.recv, corpus).filter(|f| {
+                                    !shared
+                                        && !crates.rebound.contains(&(f.clone(), c.callee.clone()))
+                                });
+                                keep(&rs.free_in(file.as_deref().into_iter()), |id| {
+                                    own(id) && !self.rs_crates.mods.contains_key(id)
+                                })
+                            } else if outside {
+                                Vec::new()
+                            } else {
+                                on(true)
+                            };
+                            if surv.is_empty() && !outside && !at_root {
+                                surv = on(false);
+                            }
+                            if surv.len() != 1 {
+                                surv.clear();
+                            }
+                            surv
+                        });
+                        here = Cow::Owned(keep(surv, |id| text(id_file, id) == r.file));
+                        all = Cow::Borrowed(surv);
                     }
                     // D-410: a file that two crate roots mount reads a qualifier or a receiver
                     // name under both: only what both mount answers.
@@ -7078,9 +7243,25 @@ impl<'a> Binder<'a, '_> {
                         }
                     } else if tgt.is_empty()
                         && c.recv.is_empty()
-                        && let Some(s) = self.namesakes(&c.callee, &all)
+                        && let Some(s) = self.namesakes(&c.callee, &all).or_else(|| {
+                            let rs = rs_bare.filter(|rs| std::ptr::eq(&rs.ids[..], &*all))?;
+                            let new = || Namesakes::new(&rs.ids, id_file, self.quals, owner);
+                            (rs.ids.len() >= 8).then(|| rs.namesakes.get_or_init(new))
+                        })
                     {
                         tgt = s.nearest(&all, &r.file, id_file, &imported, fam == "jsts");
+                    } else if tgt.is_empty()
+                        && fam == "rust"
+                        && let Cow::Borrowed(ids @ [_, _, ..]) = all
+                    {
+                        let near = || {
+                            let ids = keep(ids, |id| !foreign(id));
+                            disambiguate(&ids, &r.file, id_file, &imported)
+                        };
+                        let near = nearest
+                            .entry((ids.as_ptr(), ids.len()))
+                            .or_insert_with(near);
+                        tgt.clone_from(near);
                     } else if tgt.is_empty() {
                         let n = all.len();
                         all = Cow::Owned(keep(&all, |id| !foreign(id)));

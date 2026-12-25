@@ -6935,3 +6935,173 @@ fn test_rust_package_name_with_another_lib_name_binds_the_crate_of_the_lib_name(
         ])
     );
 }
+
+/// #889: a `mod` read the items before it, a call each `use`, `let` and `fn` around it: 40 s or more
+/// in a debug build.
+#[test]
+fn test_rust_wide_scopes_stay_fast() {
+    let lines = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let mods = lines(8000, &|i| format!("mod m{i} {{}}\n"));
+    let calls = format!(
+        "mod a {{\nuse crate::x::{{{}}};\n{}}}\n",
+        lines(4000, &|i| format!("g{i},")),
+        lines(4000, &|i| format!("fn c{i}() {{ g{i}(); }}\n")),
+    );
+    let lets = format!(
+        "struct T;\nfn f() {{\n{}}}\n",
+        lines(500, &|i| format!("let z{i}: T = mk(); g{i}();\n"))
+    );
+    crate::extract::kinds::register_kinds();
+    let start = std::time::Instant::now();
+    for src in [mods, calls, lets] {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// #889: what a scope says is read once, and still depends on where the call sits.
+#[test]
+fn test_rust_scope_facts_read_once_keep_their_place() {
+    let src = "#[path = \"x.rs\"]\n/// doc\nmod a;\nmod b;\nmod c {\n    #[path = \"y.rs\"]\n    mod d;\n    mod e;\n}\nfn f() { mod g; }\n";
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let mounts: Vec<&str> = (r.rs_mods.iter().map(String::as_str))
+        .filter(|m| !m.starts_with('.'))
+        .collect();
+    assert_eq!(
+        mounts,
+        ["!a", "=x.rs", "b", "!c", "c/d", "=y.rs", "c/e", "?g"]
+    );
+    crate::extract::kinds::register_kinds();
+    let src = "fn early() { go(); let go = 1; }\nfn late() { let go = mk(); go(); }\nfn inner() { go(); fn go() {} }\nmod m {\n    use crate::x::go;\n    fn used() { go(); }\n}\n";
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let recvs: Vec<String> = (r.calls.iter().map(|c| r.call(c)))
+        .filter(|c| c.callee == "go")
+        .map(|c| c.recv)
+        .collect();
+    let (bound, used) = (
+        crate::extract::rust::RS_SHADOWED_RECV,
+        crate::extract::rust::RS_LOCAL_RECV,
+    );
+    assert_eq!(recvs, ["", bound, bound, used]);
+}
+
+/// #889: past 256 bytes the types carry a mark of the glob list, which still finds their files.
+#[test]
+fn test_rust_long_glob_list_binds_as_a_short_one() {
+    let mods: String = (0..20).map(|i| format!("mod module_{i};\n")).collect();
+    let globs: String = (0..20)
+        .map(|i| format!("use crate::module_{i}::*;\n"))
+        .collect();
+    let user = format!(
+        "{globs}struct S {{ a: Pg }}\nimpl S {{ fn field(&self) {{ self.a.get(); }} }}\nfn param(x: &Pg) {{ x.get(); }}\nimpl Pg {{ pub fn far(&self) {{}} }}\nfn away(x: &Pg) {{ x.far(); }}\n"
+    );
+    let lib = format!("{mods}mod user;\nmod other;\n");
+    let other = "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n";
+    let files = [
+        ("src/lib.rs", lib.as_str()),
+        ("src/module_19.rs", other),
+        ("src/other.rs", other),
+        ("src/user.rs", user.as_str()),
+    ];
+    for caller in ["S.field()", "param()"] {
+        assert_eq!(call_files(&files, caller), ["src/module_19.rs"], "{caller}");
+    }
+    assert_eq!(call_files(&files, "away()"), ["src/user.rs"]);
+}
+
+/// #889: each name that a glob may bring read and copied every glob: 10 s in a release build.
+#[test]
+fn test_rust_many_names_through_many_globs_stay_fast() {
+    let lines = |f: &dyn Fn(usize) -> String| (0..2000).map(f).collect::<String>();
+    let user = lines(&|i| format!("use crate::none{i}::*;\n"))
+        + "use crate::t::*;\n"
+        + &lines(&|i| format!("fn f{i}(a: &T{i}) {{ a.go(); }}\n"));
+    let types = lines(&|i| format!("pub struct T{i};\nimpl T{i} {{ pub fn go(&self) {{}} }}\n"));
+    let files = [
+        ("src/lib.rs", "mod t;\nmod u;\n"),
+        ("src/t.rs", &types),
+        ("src/u.rs", &user),
+    ];
+    let start = std::time::Instant::now();
+    assert_eq!(call_files(&files, "f7()"), ["src/t.rs"]);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// #889: a call looked at each namesake of its callee, and at each trait of its receiver's type:
+/// 6 s in a release build.
+#[test]
+fn test_rust_calls_beside_many_namesakes_stay_fast() {
+    let lines = |f: &dyn Fn(usize) -> String| (0..4000).map(f).collect::<String>();
+    let types = lines(&|i| {
+        format!(
+            "pub struct Y{i};\nimpl Y{i} {{\n    pub fn new() -> Self {{ Y{i} }}\n    pub fn go(&self) {{}}\n}}\nfn n{i}() {{ Y{i}::new(); }}\n"
+        )
+    });
+    let user = "pub fn top() {}\npub struct One;\n".to_string()
+        + &lines(&|i| {
+            format!(
+                "trait Tr{i} {{ fn dd{i}(&self) {{}} }}\nimpl Tr{i} for One {{}}\nfn t{i}(x: &One) {{ x.dd{i}(); }}\nfn c{i}() {{ let y = mk(); y.go(); crate::t::go(); crate::u::top(); go(); }}\n"
+            )
+        });
+    let files = [
+        ("src/lib.rs", "mod t;\nmod u;\n"),
+        ("src/t.rs", &types),
+        ("src/u.rs", &user),
+    ];
+    let start = std::time::Instant::now();
+    let ext = run(&files);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    let calls = |from: &str, to: &str| {
+        (ext.edges.iter())
+            .any(|e| e.relation == Relation::CALLS && e.source == from && e.target == to)
+    };
+    assert!(calls("src_t_rs_n7", "src_t_rs_y7_new"));
+    assert!(calls("src_u_rs_t7", "src_u_rs_tr7_dd7"));
+    assert!(calls("src_u_rs_c7", "src_u_rs_top"));
+}
+
+/// #889: what a path names is read once for a file, but not for a caller whose id two functions
+/// share.
+#[test]
+fn test_rust_shared_caller_id_does_not_hide_the_path_from_others() {
+    let files = [(
+        "src/lib.rs",
+        "mod t { fn a() { crate::go(); } }\nfn a() { crate::go(); }\nfn b() { crate::go(); }\npub fn go() {}\n",
+    )];
+    assert_eq!(call_files(&files, "b()"), ["src/lib.rs"]);
+    assert!(call_files(&files, "a()").is_empty());
+}
+
+/// #889: each of the nested `mod`s climbed to the file: over 100 s in a debug build.
+#[test]
+fn test_rust_deep_mods_stay_fast() {
+    let n = 1000;
+    let src = "mod a {".repeat(n) + "mod x; fn go() {} fn f() { go(); }" + &"}".repeat(n);
+    crate::extract::kinds::register_kinds();
+    let start = std::time::Instant::now();
+    let r = crate::testutil::on_worker_stack(|| {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses")
+    });
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert!(r.rs_mods.contains(&("a/".repeat(n) + "x")));
+}
+
+/// #889: the names of a deep `let` pattern after a call were read by recursion: a stack overflow.
+#[test]
+fn test_rust_deep_let_pattern_after_a_call() {
+    let n = 250_000;
+    let src = format!(
+        "fn go() {{}}\nfn f() {{ go(); let {}go{} = 1; go(); }}\n",
+        "(".repeat(n),
+        ",)".repeat(n)
+    );
+    crate::extract::kinds::register_kinds();
+    let r = crate::testutil::on_worker_stack(|| {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses")
+    });
+    let recvs: Vec<String> = (r.calls.iter().map(|c| r.call(c)))
+        .filter(|c| c.callee == "go")
+        .map(|c| c.recv)
+        .collect();
+    assert_eq!(recvs, ["", crate::extract::rust::RS_SHADOWED_RECV]);
+}
