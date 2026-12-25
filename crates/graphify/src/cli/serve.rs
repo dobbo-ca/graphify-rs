@@ -454,7 +454,7 @@ impl McpServer {
                 sanitize_label(l)
             )
         });
-        [
+        let mut lines = vec![
             format!("Node: {}", sanitize_label(label_or_id(n))),
             format!("  ID: {}", sanitize_label(&n.id)),
             format!(
@@ -465,8 +465,9 @@ impl McpServer {
             format!("  Type: {}", sanitize_label(&n.file_type)),
             format!("  Community: {}", sanitize_label(&comm)),
             format!("  Degree: {}", self.ctx.god.degree(&n.id)),
-        ]
-        .join("\n")
+        ];
+        lines.extend(attributes_line(n));
+        lines.join("\n")
     }
 
     /// Go `toolGetNeighbors`.
@@ -942,6 +943,28 @@ fn explain_error(label: &str, err: &query::Error) -> String {
         query::Error::Ambiguous(amb) => amb.to_string(),
         _ => format!("No node matching '{label}' found."),
     }
+}
+
+/// Upstream `_tool_get_node`'s last line: the attributes as `json.dumps(sort_keys=True)` writes
+/// them, at most 1000 characters. The `definition_*` pair is the `Defined in` line (D-260).
+fn attributes_line(n: &query::Node) -> Option<String> {
+    let quoted = |s: &str| super::diagnose::quoted(s, true);
+    let items: Vec<String> = n
+        .attributes
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "definition_file" | "definition_location"))
+        .map(|(k, v)| format!("{}: {}", quoted(k), quoted(v)))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    // All ASCII, with every control character escaped.
+    let mut json = format!("{{{}}}", items.join(", "));
+    if json.len() > 1000 {
+        json.truncate(997);
+        json.push_str("...");
+    }
+    Some(format!("  Attributes: {json}"))
 }
 
 /// Go `labelOrID`.

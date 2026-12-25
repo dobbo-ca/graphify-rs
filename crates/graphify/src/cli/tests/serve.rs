@@ -225,6 +225,26 @@ fn test_serve_ping() {
     assert!(object(&resps[0].result).is_empty());
 }
 
+// #910: an attribute, `community` or `source_location` that is no string still loads, and
+// `get_node` ends with the attributes.
+#[test]
+fn test_get_node_attributes() {
+    let srv = server_of(
+        r#"{"nodes":[{"id":"a","label":"Alpha","source_location":7,"community":"1",
+  "attributes":{"params":["x"],"line_count":3,"gone":null,"doc":"é\n","definition_file":"a.c","definition_location":"L2"}}],
+  "links":[]}"#,
+    );
+    let out = srv.tool_get_node(&args(&[("label", s("Alpha"))]));
+    assert!(out.contains("  Source:  7\n"), "{out}");
+    assert!(out.contains("  Community: 1\n"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n  Attributes: {\"doc\": \"\\u00e9\\n\", \"line_count\": \"3\", \"params\": \"[\\\"x\\\"]\"}"
+        ),
+        "{out}"
+    );
+}
+
 #[test]
 fn test_tool_get_node_not_found() {
     let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));

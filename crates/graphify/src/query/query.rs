@@ -174,7 +174,7 @@ impl Node {
     }
 }
 
-gostd::json_fields!(decode Node, "query.Node", {
+gostd::json_fields!(Node, "query.Node", {
     id => "id",
     label => "label",
     file_type => "file_type",
@@ -188,6 +188,61 @@ gostd::json_fields!(decode Node, "query.Node", {
     partial_extraction => "partial_extraction",
     repo => "repo",
 });
+
+/// Go's struct decoding of `Node`, lenient where Python reads any JSON value (#910): a number is a
+/// `source_location`, a numeric string or whole float a `community`, and an attribute that is no
+/// string is its compact JSON text, a `null` one left out.
+impl Unmarshal for Node {
+    const GO_TYPE: &'static str = "query.Node";
+
+    fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
+        let keys = [
+            "id",
+            "label",
+            "file_type",
+            "source_file",
+            "source_location",
+            "community",
+            "community_name",
+            "norm_label",
+            "computed_name",
+            "attributes",
+        ];
+        d.read_struct(&keys, |d, key| match key {
+            "id" => d.value(&mut self.id),
+            "label" => d.value(&mut self.label),
+            "file_type" => d.value(&mut self.file_type),
+            "source_file" => d.value(&mut self.source_file),
+            "community_name" => d.value(&mut self.community_name),
+            "norm_label" => d.value(&mut self.norm_label),
+            "computed_name" => d.value(&mut self.computed_name),
+            _ => {
+                let mut v = Value::default();
+                d.value(&mut v)?;
+                match (key, &v) {
+                    ("source_location", Value::String(s)) => self.source_location.clone_from(s),
+                    ("source_location", Value::Number(n)) => self.source_location = n.to_string(),
+                    ("community", Value::String(s)) => self.community = s.parse().ok(),
+                    ("community", Value::Number(n)) => {
+                        self.community = (n.fract() == 0.0).then_some(*n as i64);
+                    }
+                    ("attributes", Value::Object(m)) => {
+                        for (k, v) in m {
+                            let text = match v {
+                                Value::Null => continue,
+                                Value::String(s) => s.clone(),
+                                v => String::from_utf8_lossy(&json::marshal(v)?).into_owned(),
+                            };
+                            self.attributes.insert(k.clone(), text);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        })
+    }
+}
 
 /// Go `Link`: a graph.json edge.
 #[derive(Clone, Debug, Default, PartialEq)]
