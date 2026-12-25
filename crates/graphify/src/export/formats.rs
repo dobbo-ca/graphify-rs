@@ -13,6 +13,7 @@ use gostd::xml::{HEADER, Node, marshal_indent};
 
 use super::export::{Error, JsonGraph, path_err, write_file};
 use crate::fsutil::write_atomic;
+use crate::security::check_graph_file_size;
 
 // Additional export formats derived from a built graph.json. They read the canonical artifact
 // rather than rebuilding, so `graphify export <format>` reflects exactly what was committed.
@@ -27,6 +28,8 @@ pub(super) fn read_graph_json(path: &Path) -> Result<JsonGraph, Error> {
 /// Go `os.ReadFile`: an open error is "open <path>", anything after it "read <path>" (a
 /// directory opens and fails at the read with EISDIR).
 fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
+    // #739, D-451: a huge graph.json is refused before it is read and parsed, as upstream does.
+    check_graph_file_size(path).map_err(|e| Error::Other(e.to_string()))?;
     let mut f = File::open(path).map_err(|e| path_err("open", path, &e))?;
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut f, &mut data).map_err(|e| path_err("read", path, &e))?;

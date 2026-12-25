@@ -114,6 +114,31 @@ fn test_export_graphml_creates_file() {
     assert!(gml.contains("<graphml"), "{gml}");
 }
 
+// #739: every export format refuses a graph.json over the size cap before it reads it.
+#[test]
+fn test_export_refuses_a_graph_over_the_size_cap() {
+    let dir = TempDir::new();
+    dir.write("graphify-out/graph.json", SMALL_GRAPH);
+    for format in [
+        "graphml",
+        "dot",
+        "csv",
+        "okf",
+        "neo4j",
+        "falkordb",
+        "wiki",
+        "obsidian",
+        "html",
+        "svg",
+        "callflow-html",
+    ] {
+        let env = [("GRAPHIFY_MAX_GRAPH_BYTES", "10")];
+        let r = run_in(dir.path(), &["export", format], &env);
+        assert_ne!(r.code, Some(0), "{format}");
+        assert!(r.stderr.contains("-byte cap"), "{format}: {}", r.stderr);
+    }
+}
+
 #[test]
 fn test_missing_graph_fails() {
     // test_query_missing_graph_fails, test_path_missing_graph_fails,
