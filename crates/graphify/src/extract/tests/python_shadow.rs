@@ -302,7 +302,10 @@ fn test_dotted_module_path_call_is_extracted() {
             "import pkg.mod\n\npkg.mod.debug = 1\n\ndef h():\n    pkg.mod.f()\n",
             &["pkg/mod.py"],
         ),
-        ("def h():\n    import pkg.mod\n    pkg.mod.f()\n", &["pkg/mod.py"]),
+        (
+            "def h():\n    import pkg.mod\n    pkg.mod.f()\n",
+            &["pkg/mod.py"],
+        ),
     ] {
         let want: Vec<_> = files
             .iter()

@@ -515,16 +515,16 @@ fn test_the_gate_and_the_decorators() {
 }
 
 #[test]
-fn test_the_fixture_replaces_the_name_guess_only_when_it_finds_a_method() {
+fn test_the_fixture_alone_types_the_receiver() {
     let guess = ("app/runner.py", "def invoke(x): return x\n");
     check("a48", RUN, &[guess], &[CLI]);
-    // An unknown type keeps what the receiver's name bound before.
+    // D-364: with an unknown type the parameter is still no module of its name.
     let conftest = "import pytest\n\n@pytest.fixture\ndef runner():\n    return make()\n";
     check(
         "unknown",
         RUN,
         &[guess, ("tests/conftest.py", conftest)],
-        &["app_runner_py_invoke"],
+        &[],
     );
 }
 
