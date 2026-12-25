@@ -981,3 +981,26 @@ fn test_ask_underscore_words_and_relation_words() {
         "{out}"
     );
 }
+
+#[test]
+fn test_query_terms_drop_short_ascii_pieces_of_a_mixed_token() {
+    let got = query_terms("读取config文件");
+    assert!(got.contains(&"读取".to_string()), "{got:?}");
+    assert!(!got.iter().any(|t| t == "co" || t == "fi"), "{got:?}");
+}
+
+#[test]
+fn test_ask_seeds_named_classes_beside_the_fused_identifier() {
+    let nodes = [
+        node_json("f", "UserService", "facade.py", "L1"),
+        node_json("u", "User", "user.py", "L1"),
+        node_json("s", "Service", "service.py", "L1"),
+    ];
+    let g = load_str(&graph_json(&nodes, &[]));
+    let out = ask(&g, "how do User and Service relate", false, 2, 2000, &[]);
+    let start = out.lines().find(|l| l.contains("Start:")).unwrap_or("");
+    assert!(
+        start.contains("'User',") && start.contains("'Service'"),
+        "want both named classes seeded: {out}"
+    );
+}

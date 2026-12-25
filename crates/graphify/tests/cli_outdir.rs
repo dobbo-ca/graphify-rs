@@ -8,7 +8,9 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{TempDir, ok_in, read, run_in, s, write};
@@ -753,4 +755,34 @@ fn test_update_rename_every_file_applies() {
         let g = read(&out.join("graph.json"));
         assert!(g.contains("\"app.go\""), "{shared_out}: {}\n{g}", r.stderr);
     }
+}
+
+// MCP `project_path` reads GRAPHIFY_OUT as `build` does.
+#[test]
+fn test_project_path_normalises_graphify_out() {
+    let dir = TempDir::new();
+    write(&dir.join("m/graphify-out/graph.json"), ALPHA);
+    // the graph the server starts with
+    write(
+        &dir.join("graphify-out/graph.json"),
+        r#"{"nodes":[],"links":[]}"#,
+    );
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_node","arguments":{{"label":"alpha","project_path":"{}"}}}}}}"#,
+        s(&dir.join("m"))
+    );
+    let mut child = common::graphify(&["serve"])
+        .current_dir(dir.path())
+        .env("GRAPHIFY_OUT", "..")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{call}").expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("Node: alpha"), "{out}");
 }

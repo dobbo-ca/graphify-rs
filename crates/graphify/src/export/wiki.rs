@@ -15,7 +15,7 @@ use super::export::{Error, path_err};
 use super::view::View;
 use crate::analyze::{GodNode, god_nodes_by};
 use crate::fsutil::write_file_atomic;
-use crate::model::{Graph, Node};
+use crate::model::{Edge, Graph, Node, Relation};
 use crate::security::sanitize_label;
 
 const FOOTER: &str =
@@ -310,6 +310,21 @@ pub fn wiki_gods(json_path: &Path, labels: &Path) -> Result<Vec<GodNode>, Error>
             file_type: (&field("file_type")).into(),
             source_file: (&field("source_file")).into(),
             source_location: (&field("source_location")).into(),
+            ..Default::default()
+        });
+    }
+    // The links that make a method stub one; the degrees are the View's.
+    for e in &v.edges {
+        let field = |k: &str| text(e, k).unwrap_or_default();
+        let relation = match field("relation").as_str() {
+            "method" => Relation::METHOD,
+            "contains" => Relation::CONTAINS,
+            _ => continue,
+        };
+        g.add_edge(Edge {
+            source: (&field("source")).into(),
+            target: (&field("target")).into(),
+            relation,
             ..Default::default()
         });
     }

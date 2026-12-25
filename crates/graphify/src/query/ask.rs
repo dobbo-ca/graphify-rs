@@ -463,7 +463,8 @@ pub(super) fn query_terms(question: &str) -> Vec<String> {
             if chinese {
                 let chars: Vec<char> = tok.chars().collect();
                 if chars.len() > 2 {
-                    searchable.extend(chars.windows(2).map(String::from_iter));
+                    let pieces = chars.windows(2).map(String::from_iter);
+                    searchable.extend(pieces.filter(|s| is_searchable(s)));
                 }
             }
             if chinese || is_searchable(tok) {
@@ -803,7 +804,9 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
 /// Upstream `_pick_seeds` with `best_seed_by_term`: [`pick_seeds`], then the best node of each
 /// term no seed already carries in its label, so one term's collision cannot starve the others
 /// (#1445). Upstream skips a winner only when a seed shares its label; here a seed that holds
-/// the term in its label covers it, so `A.nonce()` does not pull in `B.nonce()` (D-120).
+/// the term in its label covers it, so `A.nonce()` does not pull in `B.nonce()` (D-120). A
+/// winner named exactly by the term is covered only by a seed of that name, so `UserService`
+/// does not hide `User`.
 fn pick_seeds_per_term(
     g: &Graph,
     scored: &[ScoredNode],
@@ -811,9 +814,18 @@ fn pick_seeds_per_term(
 ) -> Vec<String> {
     let mut seeds = pick_seeds(g, scored, 3, 0.2);
     for (term, id) in per_term {
+        let named = |id: &String| {
+            g.node(id)
+                .is_some_and(|n| norm_label(n).trim_end_matches(['(', ')']) == term)
+        };
+        let exact = named(id);
         let covered = seeds.iter().any(|s| {
-            g.node(s)
-                .is_some_and(|n| norm_label(n).contains(term.as_str()))
+            if exact {
+                named(s)
+            } else {
+                g.node(s)
+                    .is_some_and(|n| norm_label(n).contains(term.as_str()))
+            }
         });
         if !covered && !seeds.contains(id) {
             seeds.push(id.clone());

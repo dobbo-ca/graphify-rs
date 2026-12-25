@@ -302,11 +302,11 @@ pub(super) fn source_root(graph_path: &str) -> String {
     // By absolute path: `--graph` and GRAPHIFY_OUT may spell the default graph differently.
     let abs = |p: &str| gostd::filepath::abs(std::path::Path::new(p)).ok();
     let default = abs(&out) == abs(&gostd::filepath::dir(&default_graph_path()));
-    let in_out = default || gostd::filepath::base(&out) == "graphify-out";
-    let base = if in_out {
+    let base = if default || gostd::filepath::base(&out) == "graphify-out" {
         gostd::filepath::dir(&out)
     } else {
-        out.clone()
+        // strips a relative GRAPHIFY_OUT, else gives `out`
+        super::main::graph_root_for(graph_path)
     };
     let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
     if !default && is_abs(&rec) && std::path::Path::new(&rec).is_dir() {

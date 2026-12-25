@@ -185,7 +185,8 @@ impl View {
 /// goes to the new community that shares with its old one a strict majority of both, whatever
 /// its id now is. After a graph without communities, a name goes to the community with its saved
 /// signature; without a `.sig` all names stay if the community count is the same, else none.
-/// Its signature in the `.sig` sidecar goes with it. Returns the number of names dropped.
+/// Its signature in the `.sig` sidecar goes with it, rewritten from the members it has now
+/// (upstream writes the current ones). Returns the number of names dropped.
 pub fn prune_labels(
     labels: &Path,
     old: &BTreeMap<String, i64>,
@@ -233,18 +234,20 @@ pub fn prune_labels(
         return Ok(0);
     }
     let ids = || names.keys().filter_map(|k| k.parse::<i64>().ok());
-    if ids().all(|c| moved.get(&c) == Some(&c)) {
+    let unchanged = ids().all(|c| moved.get(&c) == Some(&c));
+    if unchanged && old.is_empty() {
         return Ok(0);
     }
     let dropped = ids().filter(|c| !moved.contains_key(c)).count();
-    let write = |path: &Path, m: BTreeMap<String, Value>| {
-        let m: BTreeMap<String, Value> = m
-            .into_iter()
+    let remap = |m: BTreeMap<String, Value>| -> BTreeMap<String, Value> {
+        m.into_iter()
             .filter_map(|(k, v)| match k.parse::<i64>() {
                 Ok(c) => moved.get(&c).map(|n| (n.to_string(), v)),
                 Err(_) => Some((k, v)),
             })
-            .collect();
+            .collect()
+    };
+    let write = |path: &Path, m: BTreeMap<String, Value>| {
         let mut data = Vec::new();
         let mut enc = Encoder::new(&mut data);
         enc.set_indent("", "  ");
@@ -253,10 +256,26 @@ pub fn prune_labels(
         enc.encode(&Value::Object(m)).map_err(Error::Json)?;
         write_file(path, &data)
     };
+    // With the old communities, a kept name's signature is that of its members now: a stale one
+    // would drop the name after the next unclustered graph.
+    let new_sigs = sigs.as_ref().map(|s| {
+        if old.is_empty() {
+            return remap(s.clone());
+        }
+        let current = |c: &i64| Value::String(member_sig(&new[c]));
+        ids()
+            .filter_map(|c| moved.get(&c))
+            .map(|n| (n.to_string(), current(n)))
+            .collect()
+    });
     // Labels first, as upstream: a signature that trails reads as stale.
-    write(labels, names)?;
-    if let Some(sigs) = sigs {
-        write(&sig, sigs)?;
+    if !unchanged {
+        write(labels, remap(names))?;
+    }
+    if let Some(m) = new_sigs
+        && Some(&m) != sigs.as_ref()
+    {
+        write(&sig, m)?;
     }
     Ok(dropped)
 }

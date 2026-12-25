@@ -312,7 +312,7 @@ impl McpServer {
     /// `graph.json` in the output directory keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
         let key = abs(Path::new(project)).map_err(msg)?;
-        let graph = project_graph(&key, std::env::var_os("GRAPHIFY_OUT").as_deref());
+        let graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
         if !graph.is_file() {
             // D-310: a graphless worktree passed as `project_path` is built as a read there is.
             // Never with GRAPHIFY_OUT set.

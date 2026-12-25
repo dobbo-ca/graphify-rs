@@ -281,7 +281,7 @@ fn merge_attr_line(dir: &str, out: &str) -> Option<String> {
 
 /// [`merge_attr_line`] for this process's `GRAPHIFY_OUT`.
 fn current_attr_line(dir: &str) -> Option<String> {
-    let out = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out = crate::detect::graphify_out_env();
     let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
     merge_attr_line(dir, out.to_str()?)
 }

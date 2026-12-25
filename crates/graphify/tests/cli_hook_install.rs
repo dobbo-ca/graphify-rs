@@ -116,3 +116,17 @@ fn an_upstream_scope_flag_gets_a_hint() {
     assert_eq!(r.code, Some(2));
     assert!(r.stderr.contains(".graphifyignore"), "{}", r.stderr);
 }
+
+/// The merge line names the graph `build` writes, however `GRAPHIFY_OUT` is spelled.
+#[test]
+fn the_merge_line_reads_graphify_out_as_build_does() {
+    for (value, out) in [(".", "graphify-out"), (" gout ", "gout")] {
+        let d = TempDir::new();
+        git(d.path(), &["init", "-q"]);
+        git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+        let r = run_in(d.path(), &["hook", "install"], &[("GRAPHIFY_OUT", value)]);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        let attrs = common::read(&d.join(".gitattributes"));
+        assert_eq!(attrs.trim(), format!("{out}/graph.json merge=graphify"));
+    }
+}

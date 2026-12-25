@@ -142,9 +142,10 @@ fn a_name_follows_its_community_to_a_new_id() {
         fs::read_to_string(&labels).expect("read"),
         "{\n  \"0\": \"Bill\",\n  \"1\": \"Auth & <Co>\"\n}\n"
     );
+    // Upstream `community_member_sigs` of the new members.
     assert_eq!(
         fs::read_to_string(&sig).expect("read"),
-        "{\n  \"0\": \"b\",\n  \"1\": \"a\"\n}\n"
+        "{\n  \"0\": \"8f7144435bc58680\",\n  \"1\": \"50ec1980f25be550\"\n}\n"
     );
     // Every name dropped: the `.sig` empties too.
     let old = BTreeMap::from([("gone".to_string(), 0)]);
@@ -173,5 +174,37 @@ fn after_an_unclustered_graph_only_a_signature_keeps_a_name() {
     assert_eq!(
         prune_labels(&labels, &BTreeMap::new(), &new).expect("prune"),
         1
+    );
+}
+
+#[test]
+fn wiki_god_nodes_leave_out_method_stubs() {
+    let (d, json) = graph(
+        r#"{"nodes":[{"id":"s","label":"Server","source_file":"s.go"},
+        {"id":"h","label":"Server.Handle()","source_file":"s.go"},
+        {"id":"a","label":"A()","source_file":"s.go"}],
+        "links":[{"source":"s","target":"h","relation":"method"},
+        {"source":"a","target":"h","relation":"calls"}]}"#,
+    );
+    let gods = wiki_gods(&json, &d.join("none")).expect("gods");
+    assert!(gods.iter().all(|g| g.id != "h"), "{:?}", gods.len());
+}
+
+#[test]
+fn a_kept_name_gets_the_signature_of_its_members_now() {
+    let d = TempDir::new();
+    let labels = d.write("labels.json", br#"{"0":"Bill"}"#);
+    let sig = d.write("labels.json.sig", br#"{"0":"stale"}"#);
+    let old = BTreeMap::from([("bill".to_string(), 0)]);
+    let new = BTreeMap::from([(0, vec!["bill".into()])]);
+    assert_eq!(prune_labels(&labels, &old, &new).expect("prune"), 0);
+    // Upstream `community_member_sigs({0: ["bill"]})`.
+    assert_eq!(
+        fs::read_to_string(&sig).expect("read"),
+        "{\n  \"0\": \"8f7144435bc58680\"\n}\n"
+    );
+    assert_eq!(
+        prune_labels(&labels, &BTreeMap::new(), &new).expect("prune"),
+        0
     );
 }
