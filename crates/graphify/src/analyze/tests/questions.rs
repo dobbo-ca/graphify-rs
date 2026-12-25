@@ -1,6 +1,7 @@
 //! Upstream `test_analyze.py`, the `suggest_questions` cases.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use super::{edge, node, node_ft};
 use crate::analyze::suggest_questions;
@@ -61,4 +62,44 @@ fn test_suggest_questions_excludes_value_nodes_from_isolated_count() {
     }
     let q = suggest_questions(&g, &BTreeMap::new(), &BTreeMap::new(), 10);
     assert!(q.iter().all(|q| q.kind != "isolated_nodes"), "{q:?}");
+}
+
+// One question per node pair (upstream's `nx.Graph`), whatever the relations and directions.
+#[test]
+fn test_suggest_questions_asks_once_per_ambiguous_pair() {
+    let mut g = Graph::new();
+    g.add_node(node("note", "note", "n.md"));
+    g.add_node(node("c", "Concept", "n.md"));
+    g.add_edge(edge("note", "c", rel("uses"), Confidence::AMBIGUOUS));
+    g.add_edge(edge("note", "c", rel("cites"), Confidence::AMBIGUOUS));
+    g.add_edge(edge("c", "note", rel("uses"), Confidence::AMBIGUOUS));
+    let q = suggest_questions(&g, &BTreeMap::new(), &BTreeMap::new(), 10);
+    assert_eq!(
+        q.iter().filter(|q| q.kind == "ambiguous_edge").count(),
+        1,
+        "{q:?}"
+    );
+}
+
+// A hub's INFERRED neighbours are counted in linear time: a scan per edge takes minutes here.
+#[test]
+fn test_suggest_questions_hub_with_many_inferred_neighbours() {
+    const N: usize = 200_000;
+    let mut g = Graph::new();
+    g.add_node(node("hub", "a()", "a.py"));
+    for i in 0..N {
+        let id = format!("f{i}");
+        g.add_node(node(&id, &id, "b.py"));
+        g.add_edge(edge(&id, "hub", rel("calls"), Confidence::INFERRED));
+    }
+    g.add_edge(edge("f0", "hub", rel("uses"), Confidence::INFERRED));
+    let start = Instant::now();
+    let q = suggest_questions(&g, &BTreeMap::new(), &BTreeMap::new(), 10);
+    let took = start.elapsed();
+    assert!(
+        q.iter()
+            .any(|q| q.question.contains("the 200000 inferred relationships")),
+        "{q:?}"
+    );
+    assert!(took < Duration::from_secs(30), "{took:?}");
 }

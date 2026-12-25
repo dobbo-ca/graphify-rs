@@ -447,6 +447,19 @@ impl Drop for BigHeld<'_> {
     }
 }
 
+/// Upstream `count_words`: the whitespace-separated words of a file, counted in place.
+fn count_words(mut b: &[u8]) -> i64 {
+    let (mut words, mut in_word) = (0, false);
+    while !b.is_empty() {
+        let (r, size) = gostd::utf8::decode_rune(b);
+        b = &b[size..];
+        let space = gostd::unicode::is_space(r);
+        words += i64::from(!space && !in_word);
+        in_word = !space;
+    }
+    words
+}
+
 /// Go `os.ReadFile` with Go's error text (`open <path>: ...` or `read <path>: ...`).
 fn read_file(p: &Path) -> io::Result<Vec<u8>> {
     let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
@@ -501,12 +514,19 @@ pub(crate) fn assemble_with(
         let raw_key = raw.get(key);
         let (ps, ps_ok) = match raw_key {
             Some(_) => (&no_stat, false),
-            None => prev_stat.get(key).map_or((&no_stat, false), |p| (p, true)),
+            // An entry with no word count is read again, to count it.
+            None => prev_stat
+                .get(key)
+                .map_or((&no_stat, false), |p| (p, p.words.is_some())),
         };
         let path = root.join(raw_key.map_or(Path::new(key), PathBuf::as_path));
-        let Some((h, stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
+        let Some((h, mut stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
             return Slot::Skipped(format!("  warning: skipped {key}\n"));
         };
+        // Counted from the bytes just read; a file the stat fastpath skipped keeps its count.
+        if let Some(b) = &src {
+            stat.words = Some(count_words(b));
+        }
         // A XAML result also reads the C# files of its project (`xaml::deps_digest`).
         let deps = extract::deps_digest(key);
         let h = if deps.is_empty() {
@@ -703,27 +723,6 @@ pub(crate) fn lock_current(
     }
 }
 
-/// Upstream `count_words` over the collected files: whitespace-separated words, an unreadable
-/// file counting none.
-// ponytail: reads every file again on each written report; keep the counts in the stat sidecar
-// if that shows in a profile.
-fn count_words(root: &str, walk: &WalkReport, workers: usize) -> usize {
-    let count = |rel: &String| {
-        let path = walk.raw.get(rel).map_or(Path::new(rel), PathBuf::as_path);
-        fs::read(Path::new(root).join(path))
-            .map_or(0, |b| gostd::strings::fields(&detect::go_lossy(&b)).len())
-    };
-    let chunk = walk.files.len().div_ceil(workers.max(1)).max(1);
-    thread::scope(|s| {
-        let parts: Vec<_> = walk
-            .files
-            .chunks(chunk)
-            .map(|files| s.spawn(move || files.iter().map(count).sum::<usize>()))
-            .collect();
-        parts.into_iter().map(|p| joined(p.join())).sum()
-    })
-}
-
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -840,7 +839,7 @@ pub(crate) fn write_outputs(
             .spawn_scoped(s, || {
                 let corpus = report::Corpus {
                     files: files.len(),
-                    words: count_words(root, walk, workers),
+                    words: new_stat.values().filter_map(|e| e.words).sum::<i64>() as usize,
                     unclassified: walk.unclassified.clone(),
                     unclassified_warning: walk.unclassified_warning(),
                 };

@@ -103,7 +103,8 @@ fn test_generate_ambiguous_and_gap_sections() {
     uses.source_file = file_of("pkg/a.go");
     g.add_edge(uses);
     // An isolated real node (degree 1, real source file) hanging off its file hub.
-    g.add_node(node("lonely", "lonely()", "pkg/a.go"));
+    // Not `lonely()`: D-469 leaves a `name()` stub out.
+    g.add_node(node("lonely", "lonely", "pkg/a.go"));
     g.add_edge(edge(
         "fa",
         "lonely",
@@ -119,7 +120,7 @@ fn test_generate_ambiguous_and_gap_sections() {
         "pkg/a.go · relation: uses",
         "## Knowledge Gaps",
         "isolated node(s):",
-        "`lonely()`",
+        "`lonely`",
     ] {
         assert!(out.contains(want), "report missing {want:?}");
     }
@@ -280,4 +281,34 @@ fn test_report_suggested_questions() {
     );
     let empty = generate(&Graph::new(), &BTreeMap::new(), "r", "", &Corpus::default());
     assert!(empty.contains("## Suggested Questions\n_Not enough signal"));
+}
+
+/// A file name's extension cannot add a heading or an escape to the report.
+#[test]
+fn test_report_corpus_check_sanitizes_extensions() {
+    let corpus = Corpus {
+        files: 12,
+        words: 61_234,
+        unclassified: BTreeMap::from([(".zz\n\n## summary\u{1b}[31m".to_string(), 1)]),
+        unclassified_warning: None,
+    };
+    let report = generate(&Graph::new(), &BTreeMap::new(), "r", "", &corpus);
+    assert!(report.contains("(top: .zz## summary[31m 1)\n"), "{report}");
+}
+
+/// Knowledge Gaps and the `isolated_nodes` question leave out the same nodes (D-469).
+#[test]
+fn test_report_knowledge_gaps_match_the_question() {
+    let mut g = report_graph();
+    let mut alias = node("alias", "Alias", "pkg/a.go");
+    alias.source_location = "L5".to_string();
+    g.add_node(alias);
+    g.add_edge(edge(
+        "fa",
+        "alias",
+        Relation::CONTAINS,
+        Confidence::EXTRACTED,
+    ));
+    let report = generate(&g, &cluster(&g), "r", "", &Corpus::default());
+    assert!(!report.contains("isolated node(s)"), "{report}");
 }

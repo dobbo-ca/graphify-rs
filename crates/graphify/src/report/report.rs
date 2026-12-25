@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::analyze::{god_nodes, import_cycles, suggest_questions, surprising};
+use crate::analyze::{god_nodes, import_cycles, isolated_nodes, suggest_questions, surprising};
 use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
 use crate::model::{Confidence, Edge, Graph};
+use crate::security::sanitize_label;
 
 /// Go `minCommunitySize` (report.go:17).
 const MIN_COMMUNITY_SIZE: usize = 3;
@@ -21,7 +22,7 @@ const FILE_COUNT_UPPER: usize = 500;
 pub struct Corpus {
     pub files: usize,
     pub words: usize,
-    /// Files no extractor handles, by lowercased extension.
+    /// Files no extractor handles, by lowercased extension (`(none)` without one).
     pub unclassified: BTreeMap<String, i64>,
     /// Set when those files are a large share of the files seen.
     pub unclassified_warning: Option<String>,
@@ -313,7 +314,8 @@ fn corpus_check(b: &mut String, c: &Corpus) {
         let top: Vec<String> = top
             .iter()
             .take(3)
-            .map(|(ext, n)| format!("{ext} {n}"))
+            // A file name reaches agents here: no newline or escape from it.
+            .map(|(ext, n)| format!("{} {n}", sanitize_label(ext)))
             .collect();
         writeln!(
             b,
@@ -343,34 +345,6 @@ fn commas(n: usize) -> String {
 /// `g.Nodes[id].Label`; Go would panic on a missing node (nil `*Node`), as `unwrap` does.
 fn node_label<'a>(g: &'a Graph, id: &str) -> &'a str {
     &g.node(id).unwrap().label
-}
-
-/// Go `isolatedNodes` (report.go:169): the IDs of real entities (non-file, non-concept) with at
-/// most one connection - candidates for missing edges or undocumented components.
-fn isolated_nodes(g: &Graph) -> Vec<String> {
-    let mut out = Vec::new();
-    for id in g.node_ids() {
-        let n = g.node(id).unwrap();
-        if g.degree(id) > 1 {
-            continue;
-        }
-        if n.source_file.is_empty() || n.label == base(&n.source_file) {
-            // concept node or file hub
-            continue;
-        }
-        if n.attributes.contains_key(crate::model::PY_VALUE)
-            || n.attributes.contains_key(crate::model::JS_VALUE)
-        {
-            // D-265, D-340: always a leaf, so no sign of a missing edge
-            continue;
-        }
-        if !base(&n.source_file).contains('.') {
-            // concept node (no real source file)
-            continue;
-        }
-        out.push(id.clone());
-    }
-    out
 }
 
 /// Go `confidenceBreakdown` (report.go:187).

@@ -1183,12 +1183,20 @@ pub(super) fn collect_files_report_in(
                 } else {
                     ext
                 };
-                *rep.skipped_exts.entry(key.clone()).or_insert(0) += 1;
+                *rep.skipped_exts.entry(key).or_insert(0) += 1;
                 // Upstream order: ignore rules, then sensitive, then classify.
                 if !in_memory_dir(slash_rel) && ign.ignored(slash_rel, false) {
                     rep.ignored.push(rel);
                 } else if !is_sensitive(&rel) {
-                    *rep.unclassified.entry(key).or_insert(0) += 1;
+                    // Upstream `Path(p).suffix or "(none)"`: a dotfile's name is no suffix.
+                    let name = go_lossy(name);
+                    let suffix = match name.rfind('.') {
+                        Some(i) if i > 0 && i + 1 < name.len() => {
+                            gostd::strings::to_lower(&name[i..])
+                        }
+                        _ => "(none)".to_string(),
+                    };
+                    *rep.unclassified.entry(suffix).or_insert(0) += 1;
                 }
                 return Walk::Continue;
             }

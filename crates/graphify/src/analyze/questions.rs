@@ -1,7 +1,7 @@
 //! Port of upstream 0.9.126 `analyze.py` `suggest_questions` (#373); graphify-go has none.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::analyze::{is_concept_node, is_file_node};
 use crate::cluster::{cohesion, node_community};
@@ -48,8 +48,11 @@ pub fn suggest_questions(
         });
     };
 
+    // One question per pair, as upstream's `nx.Graph` holds one edge per pair.
+    let mut asked: HashSet<(&str, &str)> = HashSet::new();
     for e in g.edges() {
-        if e.confidence == Confidence::AMBIGUOUS {
+        let (s, t) = (e.source.as_str(), e.target.as_str());
+        if e.confidence == Confidence::AMBIGUOUS && asked.insert((s.min(t), s.max(t))) {
             ask(
                 0,
                 "ambiguous_edge",
@@ -110,6 +113,7 @@ pub fn suggest_questions(
     for id in top.into_iter().take(5) {
         // The neighbours an INFERRED edge reaches, each once, in edge order.
         let mut others: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for e in g.edges() {
             if e.confidence != Confidence::INFERRED {
                 continue;
@@ -121,7 +125,7 @@ pub fn suggest_questions(
             } else {
                 continue;
             };
-            if !others.contains(&other.as_str()) {
+            if seen.insert(other) {
                 others.push(other);
             }
         }
@@ -142,31 +146,7 @@ pub fn suggest_questions(
         }
     }
 
-    // A declaration whose only edge is its file's `contains` is not a gap.
-    let mut not_contained: BTreeSet<&str> = BTreeSet::new();
-    for e in g.edges() {
-        if e.relation != Relation::CONTAINS {
-            not_contained.extend([e.source.as_str(), e.target.as_str()]);
-        }
-    }
-    let isolated: Vec<&String> = ids
-        .iter()
-        .filter(|id| {
-            let n = node(id);
-            let ast = n
-                .source_location
-                .strip_prefix('L')
-                .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
-            g.degree(id) <= 1
-                && !is_file_node(g, id)
-                && !is_concept_node(g, id)
-                && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
-                && n.file_type != "rationale"
-                // D-265, D-340: always a leaf, as report.rs `isolated_nodes`.
-                && !n.attributes.contains_key(PY_VALUE)
-                && !n.attributes.contains_key(JS_VALUE)
-        })
-        .collect();
+    let isolated = isolated_nodes(g);
     if !isolated.is_empty() {
         let semantic = ids
             .iter()
@@ -224,6 +204,36 @@ pub fn suggest_questions(
         .flat_map(|row| kinds.iter().filter_map(move |k| k.get(row)))
         .take(top_n)
         .cloned()
+        .collect()
+}
+
+/// Upstream's weakly connected nodes, for this question and the report's Knowledge Gaps: at
+/// most one connection, and not a file, concept, rationale or value node, nor a declaration
+/// whose only edge is its file's `contains`.
+pub fn isolated_nodes(g: &Graph) -> Vec<&String> {
+    let mut not_contained: BTreeSet<&str> = BTreeSet::new();
+    for e in g.edges() {
+        if e.relation != Relation::CONTAINS {
+            not_contained.extend([e.source.as_str(), e.target.as_str()]);
+        }
+    }
+    g.node_ids()
+        .iter()
+        .filter(|id| {
+            let n = g.node(id).unwrap();
+            let ast = n
+                .source_location
+                .strip_prefix('L')
+                .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
+            g.degree(id) <= 1
+                && !is_file_node(g, id)
+                && !is_concept_node(g, id)
+                && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
+                && n.file_type != "rationale"
+                // D-265, D-340: always a leaf, so no sign of a missing edge.
+                && !n.attributes.contains_key(PY_VALUE)
+                && !n.attributes.contains_key(JS_VALUE)
+        })
         .collect()
 }
 

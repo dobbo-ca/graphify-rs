@@ -70,12 +70,15 @@ pub struct StatEntry {
     pub mtime_ns: i64,
     pub hash: String,
     pub indexed_at_ns: i64,
+    /// Upstream's `word_count`, for the report's Corpus Check; `None` in an entry with none.
+    pub words: Option<i64>,
 }
 gostd::json_fields!(decode StatEntry, "cache.StatEntry", {
     size => "size",
     mtime_ns => "mtime_ns",
     hash => "hash",
     indexed_at_ns => "indexed_at_ns",
+    words => "words" omitempty,
 });
 
 /// Go `mtimeGranularityNs` (cache.go:68): the assumed filesystem mtime granularity, 2 s.
@@ -617,6 +620,7 @@ pub(super) fn hash_file_with(
         mtime_ns: mtime,
         hash: h.clone(),
         indexed_at_ns: now,
+        words: None,
     };
     Some((h, entry, Some(b)))
 }
