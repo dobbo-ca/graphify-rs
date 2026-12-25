@@ -651,7 +651,7 @@ pub(crate) fn py_space(c: char) -> bool {
 }
 
 /// Python `\w`.
-fn py_word(c: char) -> bool {
+pub(crate) fn py_word(c: char) -> bool {
     gostd::unicode::is_letter(c) || gostd::unicode::is_number(c) || c == '_'
 }
 
