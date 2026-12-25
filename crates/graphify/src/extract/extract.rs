@@ -53,7 +53,7 @@ pub struct Def {
     pub is_instance: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
-    /// #925: a JS/TS definition that its module does not export: no other file calls it.
+    /// #925: a JS/TS definition that its module does not export. #926: a Lua `local function`.
     pub private: bool,
 }
 

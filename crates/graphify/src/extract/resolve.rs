@@ -985,6 +985,7 @@ fn resolve_all(
     // are external.
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
+    let mut sh_sources: HashMap<&str, Vec<String>> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
     let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
@@ -1003,6 +1004,18 @@ fn resolve_all(
                 t.clone()
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
+            if langfamily::of(&r.file) == "shell" {
+                let of = sh_sources.entry(r.file.as_str()).or_default();
+                of.extend(t.iter().cloned());
+                // `. "$LIB/api.sh"`: the one script of that name.
+                if t.is_empty() {
+                    let named = corpus.named(&path::base(&im.spec)).iter();
+                    let mut named = named.filter(|f| langfamily::of(f) == "shell");
+                    if let (Some(f), None) = (named.next(), named.next()) {
+                        of.push(f.clone());
+                    }
+                }
+            }
             if has_ext(&im.file, ".go") && im.binds == ["."] {
                 go_dots
                     .entry(r.file.as_str())
@@ -2641,6 +2654,8 @@ fn resolve_all(
         js_instance: &js_instance,
         kt_ext: &kt_ext,
         private: &private,
+        sh_sources: &sh_sources,
+        sh_sourcers: OnceLock::new(),
         stubs: &py_stubs,
         inner: &inner,
         owner: &owner,
@@ -5825,6 +5840,10 @@ struct Binder<'a, 'j> {
     kt_ext: &'a HashSet<&'a str>,
     /// See `Def::private`.
     private: &'a HashSet<&'a str>,
+    /// #926: a shell script to the files it sources.
+    sh_sources: &'a HashMap<&'a str, Vec<String>>,
+    /// The reverse of `sh_sources`.
+    sh_sourcers: OnceLock<HashMap<&'a str, Vec<&'a str>>>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -5882,6 +5901,44 @@ struct Binder<'a, 'j> {
 }
 
 impl<'a, 'j> Binder<'a, 'j> {
+    /// #926: the files whose functions the shell script `file` can call: those it sources,
+    /// those they source in turn, and those of a script that sources `file`. The nearest of the
+    /// three that has the function decides.
+    fn sh_scopes(&self, file: &str) -> [HashSet<&'a str>; 3] {
+        fn closure<'s>(
+            from: Vec<&'s str>,
+            next: impl Fn(&str) -> Vec<&'s str>,
+        ) -> HashSet<&'s str> {
+            let (mut seen, mut todo) = (HashSet::new(), from);
+            while let Some(f) = todo.pop() {
+                if seen.insert(f) {
+                    todo.extend(next(f));
+                }
+            }
+            seen
+        }
+        let sources = |f: &str| -> Vec<&'a str> {
+            let of = self.sh_sources.get(f).into_iter().flatten();
+            of.map(String::as_str).collect()
+        };
+        let by = self.sh_sourcers.get_or_init(|| {
+            let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+            for f in self.sh_sources.keys() {
+                for t in sources(f) {
+                    by.entry(t).or_default().push(f);
+                }
+            }
+            by
+        });
+        let sourcers = |f: &str| by.get(f).cloned().unwrap_or_default();
+        let around = closure(sourcers(file), sourcers);
+        [
+            sources(file).into_iter().collect(),
+            closure(sources(file), sources),
+            closure(around.into_iter().collect(), sources),
+        ]
+    }
+
     /// The index of `all`, when that is every definition of `name` and they are many.
     fn namesakes(&self, name: &str, all: &[Text]) -> Option<&Namesakes<'a>> {
         let i = [self.global_c, self.global]
@@ -6650,6 +6707,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
+            let sh_scopes: OnceCell<[HashSet<&str>; 3]> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -7735,6 +7793,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                         here = Cow::Owned(h);
                         all = Cow::Owned(a);
                     }
+                    if fam == "shell" && here.is_empty() && !all.is_empty() {
+                        // #926: any other command is a program or a builtin.
+                        let near = (sh_scopes.get_or_init(|| self.sh_scopes(&r.file)).iter())
+                            .map(|s| keep(&all, |id| s.contains(text(id_file, id))))
+                            .find(|ids| !ids.is_empty())
+                            .filter(|ids| ids.len() == 1);
+                        all = Cow::Owned(near.unwrap_or_default());
+                    }
                     if c.recv.is_empty() && has_ext(&r.file, ".zig") {
                         // A bare Zig call names a free function or a method of its own container.
                         let from = text(owner, &c.caller_id);
@@ -8276,8 +8342,23 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     tgt.clear();
                 }
+                // #926: a Lua call reaches a `local function` of another file, or a function that has
+                // the name of a builtin, only through a `require` of that file, and none that is both.
+                if langfamily::of(&r.file) == "lua" && c.recv.is_empty() && !tgt.is_empty() {
+                    let file = text(id_file, &tgt);
+                    let required = || {
+                        let of = self.imp_targets.get(&r.file).into_iter().flatten();
+                        of.flatten().any(|f| f == file)
+                    };
+                    let local = self.private.contains(tgt.as_str());
+                    let builtin = LUA_BUILTINS.contains(&c.callee.as_str());
+                    if file != r.file && (local || builtin) && (local && builtin || !required()) {
+                        tgt.clear();
+                    }
+                }
                 if (returned || self.private.contains(tgt.as_str()))
                     && c.recv.is_empty()
+                    && langfamily::of(&r.file) == "jsts"
                     && text(id_file, &tgt) != r.file
                     && !sym_bound(&tgt)
                 {
@@ -8768,6 +8849,39 @@ pub(crate) const MD_BUILTIN_GLOBALS: &[&str] = &[
     "View",
     "Color",
     "Font",
+];
+
+/// #926: the global functions of Lua 5.1 to 5.4 and LuaJIT.
+const LUA_BUILTINS: &[&str] = &[
+    "assert",
+    "collectgarbage",
+    "dofile",
+    "error",
+    "getfenv",
+    "getmetatable",
+    "ipairs",
+    "load",
+    "loadfile",
+    "loadstring",
+    "module",
+    "next",
+    "pairs",
+    "pcall",
+    "print",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "require",
+    "select",
+    "setfenv",
+    "setmetatable",
+    "tonumber",
+    "tostring",
+    "type",
+    "unpack",
+    "warn",
+    "xpcall",
 ];
 
 /// A name a prose word cannot be: snake_case, camelCase, or (in Go, which exports by case)

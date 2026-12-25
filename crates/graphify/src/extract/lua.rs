@@ -29,7 +29,15 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
         // Upstream emits every `function_declaration` not inside another one (D-183), so the walk
         // recurses through blocks and call arguments but stops at a declaration.
         let mut labels = HashSet::new();
+        // #926: the names of `local f` declarations, which a later `function f()` fills.
+        let mut locals = HashSet::new();
         walk(Some(root), |n| {
+            if n.kind() == "variable_declaration" {
+                let text = node_text(n, src);
+                let names = text.trim_start_matches("local").split('=').next();
+                let names = names.into_iter().flat_map(|s| s.split(','));
+                locals.extend(names.map(|s| s.trim().to_string()));
+            }
             if n.kind() != "function_declaration" {
                 return true;
             }
@@ -77,6 +85,9 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
             }
             _ => true,
         });
+        for d in b.res.defs.iter_mut() {
+            d.private |= locals.contains(d.name.as_str());
+        }
         b.res
     })
 }
@@ -113,6 +124,9 @@ fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) 
         return;
     }
     b.def(&id, &text, &format!("{text}()"), line(n));
+    if let Some(d) = b.res.defs.last_mut() {
+        d.private = n.child(0).is_some_and(|c| c.kind() == "local");
+    }
     // engine.py:12705: `lua_self_table[nid]`: the label up to its last `:` (else `.`).
     let table = text
         .rsplit_once(':')

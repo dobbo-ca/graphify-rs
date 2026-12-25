@@ -77,19 +77,26 @@ fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
 
 /// D-238: the variables the file may point away from the script's own directory: assigned
 /// anything but a spelling of it, a `for`, a bare `local`/`declare`, `unset`, or a non-empty
-/// `${V:=d}` / `${V:-d}` default.
+/// `${V:=d}` / `${V:-d}` default. #926: each with the one file name its values end in, else "".
 // ponytail: `read V` and `printf -v V` are not seen.
-fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut set = HashSet::new();
+fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashMap<String, String> {
+    let mut set = HashMap::new();
+    let mut insert = |name: String, value: &str| {
+        let file = unquote(value).rsplit('/').next().unwrap_or("");
+        let old = set.entry(name).or_insert_with(|| file.to_string());
+        if old != file {
+            old.clear();
+        }
+    };
     n.preorder(|c| {
         match c.kind() {
             "variable_assignment"
                 if !(bash_own_dir(&field_text(c, "value", src)) && bash_pwd_after_cd(c, src)) =>
             {
-                set.insert(field_text(c, "name", src));
+                insert(field_text(c, "name", src), &field_text(c, "value", src));
             }
             "for_statement" => {
-                set.insert(field_text(c, "variable", src));
+                insert(field_text(c, "variable", src), "");
             }
             // `export V` and `readonly V` leave the value.
             "declaration_command" | "unset_command"
@@ -99,7 +106,7 @@ fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashSet<String> {
                 c.children(&mut kids);
                 for k in kids {
                     if matches!(k.kind(), "variable_name" | "word") {
-                        set.insert(node_text(k, src).into_owned());
+                        insert(node_text(k, src).into_owned(), "");
                     }
                 }
             }
@@ -109,7 +116,7 @@ fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashSet<String> {
                     let (name, op) = bash_var_name(t);
                     let op = op.strip_prefix(':').unwrap_or(op);
                     if op.strip_prefix(['=', '-']).is_some_and(|d| d != "}") {
-                        set.insert(name.to_string());
+                        insert(name.to_string(), "");
                     }
                 }
             }
@@ -171,7 +178,7 @@ fn bash_items(
     n: Node<'_>,
     src: &[u8],
     funcs: &HashSet<String>,
-    set: &HashSet<String>,
+    set: &HashMap<String, String>,
     // D-145: file-scope variables holding a directory relative to the script's own.
     mut vars: HashMap<String, String>,
 ) {
@@ -284,7 +291,7 @@ fn bash_command(
     caller_id: &str,
     funcs: &HashSet<String>,
     vars: &HashMap<String, String>,
-    set: &HashSet<String>,
+    set: &HashMap<String, String>,
 ) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
@@ -304,9 +311,19 @@ fn bash_command(
         let unknown = spec
             .split('$')
             .skip(1)
-            .any(|v| set.contains(bash_var_name(v.trim_start_matches('{')).0));
+            .any(|v| set.contains_key(bash_var_name(v.trim_start_matches('{')).0));
+        let spec = if unknown {
+            // #926: only the name of the file is left, as evidence for a call.
+            let var = spec.trim_start_matches(['$', '{']).trim_end_matches('}');
+            let file = set
+                .get(var)
+                .map_or_else(|| gostd::path::base(&spec), String::clone);
+            format!("$/{file}")
+        } else {
+            spec
+        };
         // D-107: a spec that leaves the scan root is dropped, not bound.
-        if !spec.is_empty() && !unknown && !leaves_root(&b.file, &spec) {
+        if !spec.is_empty() && !leaves_root(&b.file, &spec) {
             b.imp(&spec, line(n));
             // `bash.py:786-798`: a bare name that binds no file is `imports` of its id; D-238: a
             // `$VAR` path that binds no file is no edge at all (an empty name).

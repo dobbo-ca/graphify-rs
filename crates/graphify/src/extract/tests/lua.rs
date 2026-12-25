@@ -659,3 +659,35 @@ fn test_lua_require_of_a_relative_or_computed_name_finds_no_file() {
         );
     }
 }
+
+// #926: a `local function` of another file and a function named as a builtin are no targets.
+#[test]
+fn test_lua_local_function_or_builtin_of_another_file_is_no_target() {
+    let calls = |main: &str| {
+        let ext = run(&[
+            (
+                "a.lua",
+                "local function print(m) end\nlocal function helper(m) print(m) end\nlocal later\nfunction later() end\nfunction next(x) end\nfunction global_one() end\nreturn helper\n",
+            ),
+            ("b.lua", main),
+        ]);
+        let calls = ext.edges.iter().filter(|e| e.relation.as_str() == "calls");
+        let mut out: Vec<_> = (calls.filter(|e| e.source.as_str().starts_with("b")))
+            .map(|e| e.target.to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let body = "function go(t) print(t); next(t); later(); global_one(); helper(t) end\n";
+    assert_eq!(calls(body), ["a_lua_global_one"]);
+    let required = format!("local helper = require(\"a\")\n{body}");
+    assert_eq!(
+        calls(&required),
+        [
+            "a_lua_global_one",
+            "a_lua_helper",
+            "a_lua_later",
+            "a_lua_next"
+        ]
+    );
+}

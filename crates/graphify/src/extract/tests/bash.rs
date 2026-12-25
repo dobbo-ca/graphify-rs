@@ -129,3 +129,58 @@ fn smoke_extract_bash_sources() {
         );
     }
 }
+
+// #926: a command names a function of another script only where one of them sources the other or
+// one script sources both.
+#[test]
+fn test_bash_a_command_binds_only_to_a_function_in_reach() {
+    let git = ("b.sh", "git() { :; }\nlog() { :; }\n");
+    let calls = |files: &[(&str, &str)]| {
+        let (_, edges) = crate::extract::tests::util::resolve_src(files);
+        let calls = edges.into_iter().filter(|e| e[1] == "calls");
+        calls
+            .map(|e| format!("{} {}", e[0], e[2]))
+            .collect::<Vec<_>>()
+    };
+    let get = "get() { git status; log x; }\n";
+    let sourced = format!("source ./b.sh\n{get}");
+    let through = format!("source ./c.sh\n{get}");
+    let both = ["a.sh:get() b.sh:git()", "a.sh:get() b.sh:log()"];
+    assert_eq!(calls(&[("a.sh", get), git]), [""; 0]);
+    assert_eq!(calls(&[("a.sh", &sourced), git]), both);
+    assert_eq!(
+        calls(&[("a.sh", &through), git, ("c.sh", "source ./b.sh\n")]),
+        both
+    );
+    assert_eq!(
+        calls(&[
+            ("a.sh", get),
+            git,
+            ("c.sh", "source ./b.sh\nsource ./a.sh\n"),
+            ("d.sh", "log() { :; }\n"),
+        ]),
+        both
+    );
+    // The script that sources the caller defines the function itself.
+    assert_eq!(
+        calls(&[("a.sh", get), ("c.sh", "log() { :; }\nsource ./a.sh\n")]),
+        ["a.sh:get() c.sh:log()"]
+    );
+    // A path that is not known still names its file.
+    for by in [
+        "LIB=/opt\n. \"$LIB/b.sh\"\n",
+        "source /opt/b.sh\n",
+        "lib=\"${LIB}/b.sh\"\nsource \"${lib}\"\n",
+    ] {
+        let a = format!("{by}{get}");
+        assert_eq!(calls(&[("a.sh", &a), ("lib/b.sh", git.1)]).len(), 2, "{by}");
+        let twice = [("a.sh", a.as_str()), ("lib/b.sh", git.1), ("b.sh", "")];
+        assert_eq!(calls(&twice), [""; 0], "{by}");
+    }
+    // Two sourced scripts define it: which one stays is not known.
+    let two = format!("source ./d.sh\n{sourced}");
+    assert_eq!(
+        calls(&[("a.sh", &two), git, ("d.sh", "log() { :; }\n")]),
+        ["a.sh:get() b.sh:git()"]
+    );
+}
