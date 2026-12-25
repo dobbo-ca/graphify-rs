@@ -1044,6 +1044,7 @@ fn resolve_all(
         imps: &py_imps,
         objects: &py_objects,
         root_names: &OnceLock::new(),
+        followed: &Mutex::default(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -1812,7 +1813,7 @@ fn resolve_all(
                     && is_ref
                     && !t.deco
                     && t.file.ends_with(".py")
-                    && py.outside(r, t)
+                    && py.outside(r, t, &alias)
                 {
                     tgt.clear();
                 }
@@ -8395,6 +8396,8 @@ struct Py<'a> {
     objects: &'a HashSet<Key2>,
     /// D-366: see [`Py::root_names`].
     root_names: &'a OnceLock<HashSet<String>>,
+    /// D-366: file, name, whether for a type -> what [`Py::left_bound`] found.
+    followed: &'a Mutex<HashMap<(Key2, bool), String>>,
 }
 
 impl Py<'_> {
@@ -8444,13 +8447,37 @@ impl Py<'_> {
             return String::new();
         }
         let key = k2(&f, name);
+        if !seen.is_empty() || !self.reexports.contains_key(&key) {
+            return self.left_bound(&f, name, types, mods, seen);
+        }
+        // Many calls of a name that many branches import follow the imports once.
+        let memo = || (self.followed.lock()).unwrap_or_else(PoisonError::into_inner);
+        let key = (key, types);
+        let known = memo().get(&key).cloned();
+        known.unwrap_or_else(|| {
+            let id = self.left_bound(&f, name, types, mods, seen);
+            memo().insert(key, id.clone());
+            id
+        })
+    }
+
+    /// D-366: what the file `f` leaves `name` bound to, for [`Self::follow`].
+    fn left_bound(
+        &self,
+        f: &str,
+        name: &str,
+        types: bool,
+        mods: &mut HashMap<Key2, String>,
+        seen: &mut HashSet<Key2>,
+    ) -> String {
+        let key = k2(f, name);
         let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
         // A cycle of re-exports names nothing.
         let aliases = if seen.insert(key) { aliases } else { &[] };
         // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
         let mut bound = |lost: u32| -> Option<String> {
             let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
-                .map(|a| self.follow(&f, &a.spec, &a.imported, types, mods, seen))
+                .map(|a| self.follow(f, &a.spec, &a.imported, types, mods, seen))
                 .filter(|id| !id.is_empty())
                 .collect();
             hits.sort_by(Ord::cmp);
@@ -8464,7 +8491,7 @@ impl Py<'_> {
         }
         // A method or a nested type of that name is not what the import binds.
         let (mut hit, mut n) = ("", 0);
-        for id in ids2(self.local, &f, name) {
+        for id in ids2(self.local, f, name) {
             if text(self.owner, id).is_empty() {
                 (hit, n) = (id, n + 1);
             }
@@ -8740,8 +8767,9 @@ impl Py<'_> {
     }
 
     /// D-366 (upstream #6176): whether the imports of `r` that bind the first name of the type
-    /// reference `t` all name modules that no file of the corpus is, under any root.
-    fn outside(&self, r: &Result, t: &TypeRef) -> bool {
+    /// reference `t` all name modules that no file of the corpus is, under any root. `alias` has
+    /// the module-level from-imports of `r` by name.
+    fn outside(&self, r: &Result, t: &TypeRef, alias: &HashMap<&str, Vec<&ImportAlias>>) -> bool {
         let (first, rest) = t.qual.split_once('.').unwrap_or((&t.qual, ""));
         let first = if first.is_empty() {
             t.name.as_str()
@@ -8750,12 +8778,12 @@ impl Py<'_> {
         };
         // The module of each import, the name it takes of it, and the dotted path that `qual` is
         // by it.
-        let from = (r.import_aliases.iter())
-            .filter(|a| a.in_func == t.scoped && a.local == first)
-            .map(|a| {
-                let path = format!("{}.{}.{rest}", a.spec, a.imported);
-                (a.spec.clone(), a.imported.as_str(), path)
-            });
+        let body = (r.import_aliases.iter()).filter(|a| t.scoped && a.in_func && a.local == first);
+        let top = (alias.get(first).filter(|_| !t.scoped).into_iter()).flatten();
+        let from = body.chain(top.copied()).map(|a| {
+            let path = format!("{}.{}.{rest}", a.spec, a.imported);
+            (a.spec.clone(), a.imported.as_str(), path)
+        });
         let plain = (r.imps.iter())
             .filter(|im| !im.from_import && !t.scoped)
             .filter_map(|im| match im.binds.as_slice() {
