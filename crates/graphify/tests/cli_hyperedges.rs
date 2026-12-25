@@ -136,3 +136,38 @@ fn update_keeps_the_concept_layer_without_a_cache() {
     // The concept of a deleted note goes with it.
     assert!(!graph.contains("concept_old"), "{graph}");
 }
+
+// #824: with no cache, one note of two carries the shared concept of graph.json. A new page takes
+// its id: both notes' edges and the hyperedge still name the concept.
+#[test]
+fn update_moves_a_shared_concept_off_a_new_pages_id() {
+    let t = TempDir::new();
+    write(&t.join("doc.md"), "# Doc\n\ntext\n");
+    write(&t.join("other.md"), "# Other\n\ntext\n");
+    let graph = run(&t, &["build", "."]);
+    let concept =
+        r#""nodes":[{"id":"concept_flux","label":"Flux","file_type":"semantic_concept"},"#;
+    let link = |s: &str| {
+        format!(
+            r#"{{"source":"{s}","target":"concept_flux","relation":"cites","confidence":"INFERRED"}},"#
+        )
+    };
+    let links = format!(r#""links":[{}{}"#, link("doc"), link("other"));
+    let hyper = r#""hyperedges":[{"id":"h","nodes":["concept_flux"],"source_file":"doc.md"}]"#;
+    write(
+        &t.join("graphify-out/graph.json"),
+        &graph
+            .replacen(r#""nodes":["#, concept, 1)
+            .replacen(r#""links":["#, &links, 1)
+            .replacen(r#""hyperedges":[]"#, hyper, 1),
+    );
+
+    write(&t.join("concept/flux.md"), "# Page\n");
+    let graph = run(&t, &["update", "."]);
+    assert!(!graph.contains(r#""target":"concept_flux","#), "{graph}");
+    // The page's own heading is `concept_flux_page`.
+    let targets = |prefix: &str| graph.matches(&format!(r#""target":"{prefix}"#)).count();
+    let salted = targets("concept_flux_") - targets("concept_flux_page");
+    assert_eq!(salted, 2, "{graph}");
+    assert!(graph.contains(r#""nodes":["concept_flux_"#), "{graph}");
+}

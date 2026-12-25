@@ -10,7 +10,7 @@ use gostd::json::Value;
 use super::cleanup::validate_fragment;
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Confidence, Edge, Extraction, File, Loc, Node, Text};
 
 /// Go `ConceptType`: the file_type of semantic concept nodes.
@@ -120,17 +120,8 @@ pub fn enrich(
         return Err(Error::NoBackend);
     };
 
-    // IDs that already exist in the deterministic core. Deterministic nodes win on collision, and
-    // an emitted edge may only target an id that exists in the core or in a concept node emitted
-    // this run.
-    let known: HashSet<&str> = base.nodes.iter().map(|n| n.id.as_str()).collect();
-
     let mut new_cache = Cache::new();
-    let mut add_nodes: Vec<Node> = Vec::new();
-    let mut add_edges: Vec<Edge> = Vec::new();
-    // Concept-node IDs emitted this run, so edges to them resolve and a concept is not appended
-    // twice.
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut entries = Vec::new();
     let prompt = backend.prompt();
     let lookup = Lookup::new(&prev, notes);
 
@@ -179,40 +170,20 @@ pub fn enrich(
                 e
             }
         };
-        collect(
-            &mut add_nodes,
-            &mut add_edges,
-            &mut emitted,
-            &known,
-            &entry.nodes,
-            &entry.edges,
-        );
-        new_cache.insert(note.id.clone(), entry);
+        new_cache.insert(note.id.clone(), entry.clone());
+        entries.push(entry);
     }
 
-    // Go copies base into fresh slices; moving it is the same result (base is owned here).
-    let mut out_nodes = base.nodes;
-    out_nodes.extend(add_nodes);
-    let mut out_edges = base.edges;
-    out_edges.extend(add_edges);
-    Ok((
-        Extraction {
-            nodes: out_nodes,
-            edges: out_edges,
-        },
-        new_cache,
-    ))
+    Ok((merge(base, entries), new_cache))
 }
 
 /// Upstream keeps the semantic layer on an AST-only update (#444): the cached fragments of every
 /// note that is still there, changed or not, with no backend. Returns the enriched extraction and
 /// the entries used.
-pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction, Cache) {
-    let known: HashSet<&str> = base.nodes.iter().map(|n| n.id.as_str()).collect();
-    let (mut add_nodes, mut add_edges) = (Vec::new(), Vec::new());
-    let mut emitted = HashSet::new();
+pub fn replay(base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction, Cache) {
     let mut used = Cache::new();
     let lookup = Lookup::new(prev, notes);
+    let mut entries = Vec::new();
     for note in notes {
         let Some(e) = lookup.get(note) else {
             continue;
@@ -227,19 +198,10 @@ pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction
                 continue;
             }
         };
-        collect(
-            &mut add_nodes,
-            &mut add_edges,
-            &mut emitted,
-            &known,
-            &entry.nodes,
-            &entry.edges,
-        );
-        used.insert(note.id.clone(), entry);
+        used.insert(note.id.clone(), entry.clone());
+        entries.push(entry);
     }
-    base.nodes.extend(add_nodes);
-    base.edges.extend(add_edges);
-    (base, used)
+    (merge(base, entries), used)
 }
 
 /// Finds the cache entry of each note.
@@ -428,6 +390,62 @@ fn sanitize(note: &Note, nodes: Vec<Node>, edges: Vec<Edge>) -> (Vec<Node>, Vec<
     (out_n, out_e)
 }
 
+/// Adds the layer of `entries`, in their order, to `base`. A concept whose id a node of the core
+/// holds takes a salted id (#824: the concept "flux" and the page `concept/flux.md` are both
+/// `concept_flux`), in every entry: an entry can link a concept that another entry carries. The
+/// entries themselves stay as they are, so the cache does not outlive the collision.
+fn merge(mut base: Extraction, entries: Vec<Entry>) -> Extraction {
+    // IDs of the deterministic core. An emitted edge may only target one of them or a concept
+    // node emitted this run.
+    let known: HashSet<&str> = base.nodes.iter().map(|n| n.id.as_str()).collect();
+    let salted: HashMap<Text, Text> = entries
+        .iter()
+        .flat_map(|e| &e.nodes)
+        .filter(|n| known.contains(n.id.as_str()))
+        .map(|n| (n.id, (&salt_id(&n.id, CONCEPT_TYPE)).into()))
+        .collect();
+    let (mut add_nodes, mut add_edges) = (Vec::new(), Vec::new());
+    let mut emitted = HashSet::new();
+    for mut entry in entries {
+        for id in entry
+            .nodes
+            .iter_mut()
+            .map(|n| &mut n.id)
+            .chain(entry.edges.iter_mut().map(|e| &mut e.target))
+        {
+            if let Some(&new) = salted.get(id) {
+                *id = new;
+            }
+        }
+        collect(
+            &mut add_nodes,
+            &mut add_edges,
+            &mut emitted,
+            &known,
+            &entry.nodes,
+            &entry.edges,
+        );
+    }
+    base.nodes.extend(add_nodes);
+    base.edges.extend(add_edges);
+    base
+}
+
+/// The concept ids that [`merge`] salted: the plain id of each concept of `used` whose salted id
+/// `out` has. A hyperedge names its members by the plain ids.
+pub(crate) fn salted_ids<'a>(
+    out: &Extraction,
+    used: impl Iterator<Item = &'a Entry>,
+) -> HashMap<String, String> {
+    let ids: HashSet<&str> = out.nodes.iter().map(|n| n.id.as_str()).collect();
+    used.flat_map(|e| &e.nodes)
+        .filter_map(|n| {
+            let new = salt_id(&n.id, CONCEPT_TYPE);
+            ids.contains(new.as_str()).then(|| (n.id.to_string(), new))
+        })
+        .collect()
+}
+
 /// Go `collect` (semantic.go:204): folds one note's sanitized fragments into the run
 /// accumulators. Appends each concept node once (never overwriting a deterministic node), then
 /// keeps only edges whose target resolves to a known core node or a concept node emitted this run,
@@ -443,7 +461,7 @@ fn collect(
 ) {
     for n in nodes {
         if known.contains(n.id.as_str()) || emitted.contains(n.id.as_str()) {
-            continue; // deterministic node wins; concept already added
+            continue; // concept already added (`merge` moved it off a deterministic node's id)
         }
         emitted.insert(n.id.to_string());
         add_nodes.push(n.clone());
