@@ -30,6 +30,46 @@ const MAX_CONTEXTS: usize = 8;
 /// Go `nodeArgHelp`.
 const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
 
+/// Upstream `list_resources`: (URI after `graphify://`, name, MIME type, description) of each `graphify://` resource.
+const RESOURCES: [(&str, &str, &str, &str); 6] = [
+    (
+        "report",
+        "Graph Report",
+        "text/markdown",
+        "Full GRAPH_REPORT.md",
+    ),
+    (
+        "stats",
+        "Graph Stats",
+        "text/plain",
+        "Node/edge/community counts and confidence breakdown",
+    ),
+    (
+        "god-nodes",
+        "God Nodes",
+        "text/plain",
+        "Top 10 most-connected nodes",
+    ),
+    (
+        "surprises",
+        "Surprising Connections",
+        "text/plain",
+        "Cross-community surprising connections",
+    ),
+    (
+        "audit",
+        "Confidence Audit",
+        "text/plain",
+        "EXTRACTED/INFERRED/AMBIGUOUS edge breakdown",
+    ),
+    (
+        "questions",
+        "Suggested Questions",
+        "text/plain",
+        "Suggested questions for this codebase",
+    ),
+];
+
 /// A tool call's arguments (Go `map[string]any`).
 type Args = BTreeMap<String, Value>;
 
@@ -319,7 +359,13 @@ impl McpServer {
                 &req,
                 object(vec![
                     ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
-                    ("capabilities", object(vec![("tools", object(vec![]))])),
+                    (
+                        "capabilities",
+                        object(vec![
+                            ("tools", object(vec![])),
+                            ("resources", object(vec![])),
+                        ]),
+                    ),
                     (
                         "serverInfo",
                         object(vec![
@@ -337,6 +383,8 @@ impl McpServer {
                 )]),
             )),
             "tools/call" => Some(self.call_tool(&req)),
+            "resources/list" => Some(reply(&req, resource_list())),
+            "resources/read" => Some(self.read_resource(&req)),
             "ping" if !notification => Some(reply(&req, object(vec![]))),
             "notifications/initialized" | "notifications/cancelled" => None,
             _ if notification => None,
@@ -375,6 +423,111 @@ impl McpServer {
             self.ctx = prev;
         }
         text_result(req, text)
+    }
+
+    /// Upstream `read_resource`: always about the launch graph, never a `project_path` one.
+    fn read_resource(&mut self, req: &RpcRequest) -> RpcResponse {
+        let mut params = Args::new();
+        if unmarshal_into(&req.params.0, &mut params).is_err() {
+            return fail(req, -32602, "invalid params");
+        }
+        let uri = arg_string(&params, "uri");
+        let name = uri.strip_prefix("graphify://");
+        let Some(&(name, _, mime, _)) = RESOURCES.iter().find(|r| Some(r.0) == name) else {
+            return fail(req, -32602, &format!("Unknown resource: {uri}"));
+        };
+        // The report is a file of its own: it reads without a graph.
+        let text = if name == "report" {
+            self.report_text()
+        } else if self.refresh().is_err() {
+            "No graph loaded. Run graphify build to generate graphify-out/graph.json first."
+                .to_string()
+        } else {
+            match name {
+                "stats" => self.tool_graph_stats(&Args::new()),
+                "god-nodes" => self.tool_god_nodes(&Args::new()),
+                "surprises" => self.surprises_text(),
+                "audit" => self.audit_text(),
+                _ => self.questions_text(),
+            }
+        };
+        reply(
+            req,
+            object(vec![(
+                "contents",
+                Value::Array(vec![object(vec![
+                    ("uri", s(uri)),
+                    ("mimeType", s(mime)),
+                    ("text", Value::String(text)),
+                ])]),
+            )]),
+        )
+    }
+
+    /// The GRAPH_REPORT.md beside the launch graph.
+    fn report_text(&self) -> String {
+        self.launch
+            .as_ref()
+            .and_then(|(graph, _)| std::fs::read(graph.with_file_name("GRAPH_REPORT.md")).ok())
+            .map_or_else(
+                || "GRAPH_REPORT.md not found. Run graphify build first.".to_string(),
+                |b| go_lossy(&b),
+            )
+    }
+
+    fn surprises_text(&self) -> String {
+        let found = analyze::surprising(&self.ctx.god, &self.ctx.communities, 10);
+        if found.is_empty() {
+            return "No surprising connections found.".to_string();
+        }
+        let mut lines = vec!["Surprising cross-community connections:".to_string()];
+        lines.extend(found.iter().map(|c| {
+            format!(
+                "  {} <-> {} [{}]",
+                sanitize_label(&c.source),
+                sanitize_label(&c.target),
+                c.relation
+            )
+        }));
+        lines.join("\n")
+    }
+
+    fn audit_text(&self) -> String {
+        let links = &self.ctx.g.links;
+        let mut out = format!("Total edges: {}\n", links.len());
+        for kind in ["EXTRACTED", "INFERRED", "AMBIGUOUS"] {
+            let n = links
+                .iter()
+                .filter(|l| {
+                    l.confidence == kind || (l.confidence.is_empty() && kind == "EXTRACTED")
+                })
+                .count();
+            // Python `round`: half to even.
+            let pct = (n as f64 / links.len().max(1) as f64 * 100.0).round_ties_even();
+            out += &format!("{kind}: {n} ({pct}%)\n");
+        }
+        out
+    }
+
+    fn questions_text(&self) -> String {
+        let names = self
+            .ctx
+            .g
+            .nodes
+            .iter()
+            .filter(|n| !n.community_name.is_empty())
+            .filter_map(|n| Some((n.community?, n.community_name.clone())))
+            .collect();
+        let lines: Vec<String> =
+            analyze::suggest_questions(&self.ctx.god, &self.ctx.communities, &names, 10)
+                .iter()
+                .filter(|q| !q.question.is_empty())
+                .map(|q| format!("  - {}", sanitize_label(&q.question)))
+                .collect();
+        if lines.is_empty() {
+            return "No suggested questions available.".to_string();
+        }
+        format!("Suggested questions:\n{}", lines.join("\n"))
     }
 
     /// Go `toolQueryGraph`.
@@ -835,6 +988,19 @@ fn text_result(req: &RpcRequest, text: String) -> RpcResponse {
             ])]),
         )]),
     )
+}
+
+/// The `resources/list` result.
+fn resource_list() -> Value {
+    let list = RESOURCES.iter().map(|&(uri, name, mime, description)| {
+        object(vec![
+            ("uri", Value::String(format!("graphify://{uri}"))),
+            ("name", s(name)),
+            ("description", s(description)),
+            ("mimeType", s(mime)),
+        ])
+    });
+    object(vec![("resources", Value::Array(list.collect()))])
 }
 
 /// Go `map[string]any{...}`.

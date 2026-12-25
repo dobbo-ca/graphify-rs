@@ -245,6 +245,41 @@ fn test_get_node_attributes() {
     );
 }
 
+// #910: the six `graphify://` resources.
+#[test]
+fn test_serve_resources() {
+    let dir = TempDir::new();
+    dir.write("graph.json", SURPRISE_GRAPH.as_bytes());
+    dir.write("GRAPH_REPORT.md", b"# Report");
+    let mut srv = McpServer::open(Path::new(&dir.join("graph.json")));
+    let read = |srv: &mut McpServer, uri: &str| {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+        );
+        drive(srv, &[&line]).remove(0)
+    };
+    let list = drive(
+        &mut srv,
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#],
+    );
+    let Some(Value::Array(resources)) = object(&list[0].result).get("resources") else {
+        panic!("no resources: {list:?}");
+    };
+    assert_eq!(resources.len(), 6);
+    for (uri, want) in [
+        ("report", "# Report"),
+        ("stats", "Nodes: 4"),
+        ("god-nodes", "God nodes (most connected):"),
+        ("surprises", "Surprising cross-community connections:"),
+        ("audit", "Total edges: 4\\nEXTRACTED: 3 (75%)"),
+        ("questions", "Suggested questions:"),
+    ] {
+        let got = format!("{:?}", read(&mut srv, &format!("graphify://{uri}")).result);
+        assert!(got.contains(want), "{uri}: {got}");
+    }
+    assert!(read(&mut srv, "graphify://nope").error.is_some());
+}
+
 #[test]
 fn test_tool_get_node_not_found() {
     let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));
