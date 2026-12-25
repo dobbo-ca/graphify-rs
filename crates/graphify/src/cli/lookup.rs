@@ -1058,7 +1058,7 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
         "tf" | "tfvars" | "hcl" => g::hcl::language(),
         "jl" => g::julia::language(),
         "kt" | "kts" => g::kotlin::language(),
-        "lua" | "luau" => g::lua::language(),
+        "lua" | "luau" | "toc" => g::lua::language(),
         "php" | "phtml" => g::php::language(),
         "py" => g::python::language(),
         "rb" | "rake" => g::ruby::language(),

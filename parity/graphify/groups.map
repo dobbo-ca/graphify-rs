@@ -57,6 +57,7 @@
 .jl julia
 .lua lua
 .luau lua
+.toc lua
 .zig zig
 .v verilog
 .sv verilog
