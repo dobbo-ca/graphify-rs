@@ -3529,6 +3529,9 @@ struct RsCrates {
     /// (manifest directory, name) to the package the manifest takes under that name; empty for
     /// two packages, so that the name is no package of the corpus.
     dep_renames: HashMap<(String, String), String>,
+    /// (manifest directory, name) to the directory of the package that a dependency's `path`
+    /// gives that name.
+    dep_dirs: HashMap<(String, String), String>,
     /// A manifest directory to the root of its library, for a `[lib] path` of its own.
     libs: HashMap<String, String>,
     /// A free function's id to the inline modules around it (`b::c`).
@@ -3681,19 +3684,10 @@ impl RsCrates {
             .filter(|f| path::base(f) == "Cargo.toml")
             .map(|f| path::dir(f))
             .collect();
-        // D-522: of the manifests of one package name, only the last is a package here.
-        let nodes = || results.iter().flat_map(|r| &r.nodes);
-        let holders = || nodes().filter(|n| n.is_package() && n.file_type == "code");
-        let last: HashMap<String, &str> = holders()
-            .map(|n| (make_id(&["pkg", &n.label]), n.source_file.as_str()))
-            .collect();
-        let mut shadowed: HashSet<&str> = holders().map(|n| n.source_file.as_str()).collect();
-        for f in last.values() {
-            shadowed.remove(f);
-        }
-        let pkgs: Vec<&Node> = nodes()
+        let pkgs: Vec<&Node> = results
+            .iter()
+            .flat_map(|r| &r.nodes)
             .filter(|n| n.is_package() && path::base(&n.source_file) == "Cargo.toml")
-            .filter(|n| !shadowed.contains(n.source_file.as_str()))
             .collect();
         for n in &pkgs {
             dirs.insert(path::dir(&n.source_file));
@@ -3723,10 +3717,12 @@ impl RsCrates {
                 }
             }
         }
+        let mut lib_names: HashMap<String, &str> = HashMap::new();
         for l in results.iter().flat_map(|r| &r.rs_mods) {
             if let Some((lib, manifest)) = l.strip_prefix(".L\t").and_then(|l| l.split_once('\t')) {
                 let ds = names.entry(lib.to_string()).or_default();
                 let d = path::dir(manifest);
+                lib_names.insert(d.clone(), lib);
                 if !contains(ds, &d) {
                     ds.push(d);
                 }
@@ -3756,6 +3752,21 @@ impl RsCrates {
                 _ => {}
             }
         }
+        // #904: a dependency with a `path` is the package there. Code names it by the `[lib] name`
+        // of that package, and not by the package name, unless the manifest renames it.
+        for l in results.iter().flat_map(|r| &r.rs_mods) {
+            if let [".Q", name, dir, manifest] = l.split('\t').collect::<Vec<_>>()[..]
+                && me.dirs.contains(dir)
+            {
+                let mut key = (path::dir(manifest), name.to_string());
+                if let Some(lib) = lib_names.get(dir)
+                    && !me.dep_renames.contains_key(&key)
+                {
+                    key.1 = lib.to_string();
+                }
+                me.dep_dirs.insert(key, dir.to_string());
+            }
+        }
         for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
             for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {
                 me.mods.insert(d.id.to_string(), d.mods.to_string());
@@ -3774,7 +3785,7 @@ impl RsCrates {
                 let root = im.spec.split("::").next().unwrap_or("");
                 let from: Vec<String> = me
                     .dirs_of(&r.file, root)
-                    .map_or(&[][..], Vec::as_slice)
+                    .unwrap_or_default()
                     .iter()
                     .filter(|d| **d != at)
                     .cloned()
@@ -4365,10 +4376,22 @@ impl RsCrates {
             || self.near_scope(caller, file, tr, near, corpus)
     }
 
-    /// The directories of the packages of the corpus that `from` names `head`.
-    fn dirs_of(&self, from: &str, head: &str) -> Option<&Vec<String>> {
-        let renamed = self.dep_renames.get(&(self.of(from), head.to_string()));
-        self.names.get(renamed.map_or(head, String::as_str))
+    /// The directory of the package of the corpus that `from` names `head`, as a slice of one: the
+    /// one at the dependency's `path`, else the one of that name. Of several, only the package of
+    /// `from` itself: nothing says which other one it is (D-522).
+    fn dirs_of(&self, from: &str, head: &str) -> Option<&[String]> {
+        let key = (self.of(from), head.to_string());
+        if let Some(dir) = self.dep_dirs.get(&key) {
+            return Some(std::slice::from_ref(dir));
+        }
+        let renamed = self.dep_renames.get(&key);
+        let dirs = self.names.get(renamed.map_or(head, String::as_str))?;
+        if dirs.len() == 1 {
+            return Some(dirs);
+        }
+        dirs.iter()
+            .find(|d| renamed.is_none() && **d == key.0)
+            .map(std::slice::from_ref)
     }
 
     /// Whether the first segment of `path`, written in `from`, names a package of the corpus.
@@ -4685,7 +4708,7 @@ impl RsCrates {
             && let Some(dirs) = self.dirs_of(from, head)
             && rs_module_files(from, &format!("self::{head}"), corpus).is_empty()
         {
-            let [dir] = dirs.as_slice() else {
+            let [dir] = dirs else {
                 return None;
             };
             // A `[lib] path` of its own: below it too, each module is a plain `mod` of the one
@@ -4978,7 +5001,7 @@ impl RsCrates {
         {
             return vec![self.of(file)];
         }
-        self.dirs_of(file, root).cloned().unwrap_or_default()
+        self.dirs_of(file, root).unwrap_or_default().to_vec()
     }
 
     /// Whether the module path `recv` (`crate::b::m`, `b::c`) ends where the definition `id` of

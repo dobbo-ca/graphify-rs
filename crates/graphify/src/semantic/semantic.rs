@@ -8,9 +8,11 @@ use std::path::PathBuf;
 
 use gostd::json::Value;
 
+use super::bedrock::concept_id;
 use super::cleanup::validate_fragment;
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
+use crate::graph::remap_members;
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Confidence, Edge, Extraction, File, Loc, Node, Text};
 
@@ -369,17 +371,34 @@ impl<'a> Lookup<'a> {
 }
 
 /// A cache entry whose hash was not checked: the cache file is in the tree, so it is sanitized
-/// again.
+/// again. A concept that an older version cached without its `+` and `#` takes its id of now.
 fn checked(note: &Note, e: &Entry) -> Entry {
-    let (nodes, edges) = sanitize(note, e.nodes.clone(), e.edges.clone());
+    let (mut nodes, mut edges) = sanitize(note, e.nodes.clone(), e.edges.clone());
+    let mut hyperedges = sanitize_hyperedges(note, e.hyperedges.clone());
+    let ids: HashMap<String, String> = nodes.iter().filter_map(respelled).collect();
+    remap_members(&mut hyperedges, &ids);
+    let nodes_at = nodes.iter_mut().map(|n| &mut n.id);
+    for id in nodes_at.chain(edges.iter_mut().map(|e| &mut e.target)) {
+        if let Some(new) = ids.get(id.as_str()) {
+            *id = new.into();
+        }
+    }
     Entry {
         hash: e.hash.clone(),
         file: note.file.clone(),
         text_hash: e.text_hash.clone(),
         nodes,
         edges,
-        hyperedges: sanitize_hyperedges(note, e.hyperedges.clone()),
+        hyperedges,
     }
+}
+
+/// The id of `n` and its id of now, for a concept that an older version wrote without its `+`
+/// and `#` (#903).
+pub(crate) fn respelled(n: &Node) -> Option<(String, String)> {
+    let new = concept_id(&n.label);
+    (n.file_type == CONCEPT_TYPE && n.id != new && n.id == make_id(&["concept", &n.label]))
+        .then(|| (n.id.to_string(), new))
 }
 
 /// Upstream `_normalize_hyperedge_members` and `_fold_confidence` (`build.py`): each object's

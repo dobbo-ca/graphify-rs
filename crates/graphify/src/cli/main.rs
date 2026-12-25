@@ -866,6 +866,7 @@ pub(crate) fn write_outputs(
                 && !detect::is_sensitive(source)
                 && Path::new(root).join(source).is_file())
     });
+    graph::remap_members(&mut carried, &hyper.respelled);
     carried.append(&mut hyper.hyperedges);
     graph::remap_members(&mut carried, &hyper.salted);
     graph::remap_members(&mut carried, &folded);

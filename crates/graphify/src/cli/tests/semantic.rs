@@ -94,7 +94,7 @@ fn layer(nodes: &str, links: &str, notes: &[(&str, &str)]) -> Cache {
             media: None,
         })
         .collect();
-    layer_of(graph.as_bytes(), &notes.iter().collect::<Vec<_>>())
+    layer_of(graph.as_bytes(), &notes.iter().collect::<Vec<_>>()).0
 }
 
 const CONCEPT: &str = r#"{"id":"concept_flux","label":"Flux","file_type":"semantic_concept"}"#;

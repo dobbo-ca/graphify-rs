@@ -7,6 +7,7 @@ mod minhash;
 
 pub(crate) use build::is_file_node_label;
 pub use build::{build, build_parts};
+pub(crate) use dedup::norm;
 pub use dedup::{dedup, remap_members};
 
 #[cfg(test)]

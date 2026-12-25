@@ -6726,12 +6726,24 @@ fn test_rust_use_path_past_the_cap_keeps_its_meaning() {
 // when it was the only node; `depends_on` takes the one at the dependency's `path`, else the
 // last one.
 #[test]
-fn test_rust_shared_package_name_keeps_the_last_holder() {
+fn test_rust_shared_package_name_binds_the_crate_of_the_dependency() {
     kinds::register_kinds();
     let root = crate::testutil::TempDir::new();
     let manifests = [
+        (
+            "Cargo.toml",
+            "[workspace.dependencies]\nmylib = { path = \"mylib\" }\n\
+             kern = { package = \"mylib\", path = \"zzz\" }\n",
+        ),
         ("mylib/Cargo.toml", "[package]\nname = \"mylib\"\n"),
-        ("zzz/Cargo.toml", "[package]\nname = \"mylib\"\n"),
+        (
+            "zzz/Cargo.toml",
+            "[package]\nname = \"mylib\"\n[lib]\nname = \"zlib\"\n",
+        ),
+        (
+            "yyy/Cargo.toml",
+            "[package]\nname = \"y\"\n[lib]\nname = \"zlib\"\n",
+        ),
         ("mat/Cargo.toml", "[package]\nname = \"mat\"\n"),
         ("mat/pyproject.toml", "[project]\nname = \"mat\"\n"),
         (
@@ -6744,7 +6756,16 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
         ),
         (
             "ws/Cargo.toml",
-            "[package]\nname = \"ws\"\n[dependencies]\nmylib = { workspace = true }\n",
+            "[package]\nname = \"ws\"\n[dependencies]\nmylib = { workspace = true }\n\
+             kern.workspace = true\n",
+        ),
+        (
+            "lib/Cargo.toml",
+            "[package]\nname = \"lib\"\n[dependencies]\nmylib = { path = \"../zzz\" }\n",
+        ),
+        (
+            "reg/Cargo.toml",
+            "[package]\nname = \"reg\"\n[dependencies]\nmylib = \"1\"\n",
         ),
     ];
     for (rel, src) in manifests {
@@ -6761,6 +6782,28 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
         ("mat/src/lib.rs", "pub struct Conf;\n"),
         (
             "app/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "ws/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "ws/src/other.rs",
+            "use kern::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        (
+            "lib/src/main.rs",
+            "use zlib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        // the crate of crates.io, not one of the two here
+        (
+            "reg/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        // the binary of a package names its library
+        (
+            "mylib/src/main.rs",
             "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
         ),
         ("app/src/conf.rs", "use mat::Conf;\nfn show(_c: &Conf) {}\n"),
@@ -6791,16 +6834,104 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
     };
     assert_eq!(
         targets("calls"),
-        BTreeSet::from([("app/src/main.rs", "zzz/src/db.rs")])
+        BTreeSet::from([
+            ("app/src/main.rs", "mylib/src/db.rs"),
+            ("ws/src/main.rs", "mylib/src/db.rs"),
+            ("ws/src/other.rs", "zzz/src/db.rs"),
+            ("lib/src/main.rs", "zzz/src/db.rs"),
+            ("mylib/src/main.rs", "mylib/src/db.rs"),
+        ])
     );
-    // `mat`'s last manifest is its `pyproject.toml`, so its crate is not found by name.
-    assert!(!targets("references").contains(&("app/src/conf.rs", "mat/src/lib.rs")));
+    // A `pyproject.toml` of the name does not hide the crate.
+    assert!(targets("references").contains(&("app/src/conf.rs", "mat/src/lib.rs")));
     assert_eq!(
         targets("depends_on"),
         BTreeSet::from([
             ("app/Cargo.toml", "mylib/Cargo.toml"),
             ("ren/Cargo.toml", "mat/pyproject.toml"),
-            ("ws/Cargo.toml", "zzz/Cargo.toml"),
+            ("ws/Cargo.toml", "mylib/Cargo.toml"),
+            ("ws/Cargo.toml", "ws/Cargo.toml"),
+            ("lib/Cargo.toml", "zzz/Cargo.toml"),
+            ("reg/Cargo.toml", "zzz/Cargo.toml"),
+        ])
+    );
+}
+
+// #904: code cannot name a dependency by its package name when that has a `[lib] name`.
+#[test]
+fn test_rust_package_name_with_another_lib_name_binds_the_crate_of_the_lib_name() {
+    kinds::register_kinds();
+    let root = crate::testutil::TempDir::new();
+    let manifests = [
+        (
+            "tool/Cargo.toml",
+            "[package]\nname = \"tool\"\n[lib]\nname = \"tool_cli\"\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"tool-core\"\n[lib]\nname = \"tool\"\n",
+        ),
+        // its own library has the package name of `tool/`
+        (
+            "own/Cargo.toml",
+            "[package]\nname = \"own\"\n[lib]\nname = \"tool\"\n\
+             [dependencies]\ntool = { path = \"../tool\" }\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\ntool = { path = \"../tool\" }\n\
+             tool-core = { path = \"../core\" }\n",
+        ),
+    ];
+    for (rel, src) in manifests {
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), src).unwrap();
+    }
+    let db = "pub struct Store;\nimpl Store { pub fn put(&self) {} }\n";
+    let main = "use tool::db::Store;\nfn run(s: &Store) { s.put(); }\n";
+    let srcs = [
+        ("tool/src/lib.rs", "pub mod db;\n"),
+        ("tool/src/db.rs", db),
+        ("core/src/lib.rs", "pub mod db;\n"),
+        ("core/src/db.rs", db),
+        ("own/src/lib.rs", "pub mod db;\n"),
+        ("own/src/db.rs", db),
+        ("own/src/main.rs", main),
+        ("app/src/main.rs", main),
+        (
+            "app/src/cli.rs",
+            "use tool_cli::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+    ];
+    let mut results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let rels: Vec<String> = manifests
+        .iter()
+        .map(|(rel, _)| (*rel).to_string())
+        .collect();
+    let rels: Vec<String> = manifests.iter().map(|(rel, _)| rel.to_string()).collect();
+    results.push(crate::extract::introspect_manifests(root.path(), &rels));
+    let got = resolve(&results, &files, 1);
+    let file: BTreeMap<_, _> = got
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let calls: BTreeSet<_> = got
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter_map(|e| Some((e.source_file.as_str(), *file.get(e.target.as_str())?)))
+        .collect();
+    assert_eq!(
+        calls,
+        BTreeSet::from([
+            ("own/src/main.rs", "own/src/db.rs"),
+            ("app/src/main.rs", "core/src/db.rs"),
+            ("app/src/cli.rs", "tool/src/db.rs"),
         ])
     );
 }

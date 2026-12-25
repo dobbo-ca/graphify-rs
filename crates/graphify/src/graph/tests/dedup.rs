@@ -137,3 +137,25 @@ fn test_an_overlong_label_is_not_compared() {
     ];
     assert_eq!(left(&nodes).len(), 2);
 }
+
+/// #903: a `+` or `#` on the end of a word is part of the name.
+#[test]
+fn test_cpp_and_csharp_labels_stay_apart() {
+    for (a, b, want) in [
+        ("C#12 language features", "C 12 language features", 2),
+        (
+            "Issue#12 language features",
+            "Issue 12 language features",
+            1,
+        ),
+        ("C++ templates", "C# templates", 2),
+        ("C templates", "C# templates", 2),
+        ("Kubernetes+ cluster setup", "Kubernetes cluster setup", 2),
+        ("C++ templates", "c++ Templates", 1),
+        ("Ctrl+Shift handling", "Ctrl-Shift handling", 1),
+        ("#release notes", "release notes", 1),
+    ] {
+        let nodes = [entity("x_one", a), entity("y_two", b)];
+        assert_eq!(left(&nodes).len(), want, "{a} / {b}");
+    }
+}
