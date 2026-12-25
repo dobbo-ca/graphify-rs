@@ -892,7 +892,8 @@ impl Js {
     /// graphify-rs-0gc.3: names what the `require` call `n`, the last import recorded, binds at
     /// module level. `const X = require('m')` takes the module as `X` (its default export and
     /// its namespace), `const { A, B: C } = require('m')` takes `A` and `B as C`. A `require`
-    /// in a function binds no module-level name.
+    /// in a function binds no module-level name: its `{ A, B: C }` goes to `binds` as `A` and
+    /// `B`, which draws the `imports` edges and nothing else (#637).
     fn js_require_names(&mut self, n: Node<'_>, src: &[u8]) {
         let Some(d) = n.parent().filter(|d| d.kind() == "variable_declarator") else {
             return;
@@ -901,7 +902,7 @@ impl Js {
             .parent()
             .and_then(|x| x.parent())
             .is_some_and(|x| x.kind() == "program");
-        let Some(nm) = d.child_by_field_name("name").filter(|_| top) else {
+        let Some(nm) = d.child_by_field_name("name") else {
             return;
         };
         let mut names: Vec<String> = Vec::new();
@@ -940,7 +941,22 @@ impl Js {
             _ => {}
         }
         if let Some(im) = self.b.res.imps.last_mut() {
-            im.names.extend(names);
+            if top {
+                im.names.extend(names);
+            } else if nm.kind() == "object_pattern" {
+                // Upstream takes every key, whatever its value binds (`a: { x }`, `a: b = 1`).
+                for i in 0..nm.named_child_count() {
+                    let Some(p) = nm.named_child(i) else { continue };
+                    let key = match p.kind() {
+                        "shorthand_property_identifier_pattern" => Some(p),
+                        "pair_pattern" => p.child_by_field_name("key"),
+                        _ => None,
+                    };
+                    if let Some(k) = key {
+                        im.binds.push(node_text(k, src).into_owned());
+                    }
+                }
+            }
         }
     }
 

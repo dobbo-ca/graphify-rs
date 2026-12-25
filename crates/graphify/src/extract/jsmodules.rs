@@ -316,6 +316,27 @@ impl<'a> JsMods<'a> {
                 }
                 out.push(e);
             });
+            // #637: the names a `require` in a function takes.
+            for im in r.imps.iter().filter(|im| !im.binds.is_empty()) {
+                let Some((t, _)) = self.target(im) else {
+                    continue;
+                };
+                for name in &im.binds {
+                    let target = self.def(&t, name, true);
+                    if target.is_empty() {
+                        continue;
+                    }
+                    out.push(Edge {
+                        source: im.file_id.clone(),
+                        target,
+                        relation: Relation::IMPORTS,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: of(&im.file),
+                        source_location: im.loc,
+                        ..Edge::default()
+                    });
+                }
+            }
             for im in self.exp.get(&r.file).map_or(&[][..], Vec::as_slice) {
                 out.push(Edge {
                     source: im.file_id.clone(),
