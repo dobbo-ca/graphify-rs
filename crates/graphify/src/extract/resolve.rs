@@ -11,6 +11,7 @@ use std::borrow::{Borrow, Cow};
 use std::cell::{LazyCell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use gostd::path;
@@ -3699,6 +3700,18 @@ pub(crate) fn holds_path(paths: &HashSet<String>, file: &str) -> bool {
         .any(|(n, &a)| (cuts[n + 1..].iter()).any(|&b| paths.contains(&file[a + 1..b])))
 }
 
+/// Each name that the `use`s of a block or an inline `mod` take, `*` for a glob -> its paths.
+type RsUses<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+/// The [`RsUses`] of a text that `rs_near_uses` wrote.
+fn rs_uses(text: &str) -> RsUses<'_> {
+    let mut out = RsUses::new();
+    for (path, name) in text.split('\x05').filter_map(|u| u.split_once('\x06')) {
+        out.entry(name).or_default().insert(path);
+    }
+    out
+}
+
 /// The Cargo packages of the corpus (graphify-rs-0gc.5, 0gc.26).
 #[derive(Default)]
 struct RsCrates {
@@ -4104,7 +4117,7 @@ impl RsCrates {
         m: &str,
         tgt: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
     ) -> bool {
         if kinds & RS_POINTER != 0 && self.pointer_methods.contains(m) {
             return true;
@@ -4120,8 +4133,6 @@ impl RsCrates {
                 impls.filter(move |at| *on == 'v' || self.trait_impls[**at].1.blanket != 2)
             });
         let mut memo = HashMap::new();
-        // Read once, not once per `impl`: many `use`s and many `impl`s are both cheap to write.
-        let near: HashSet<&str> = near.iter().map(|(_, n)| *n).collect();
         written.chain(defaults).any(|at| {
             let (file, i) = &self.trait_impls[*at];
             i.kinds & kinds != 0
@@ -4133,19 +4144,26 @@ impl RsCrates {
                         || self.default_ids.get(&key).is_some_and(|d| d.iter().any(|d| d.0 == tgt))
                 })
                 // A blanket one only of a trait that the caller can name.
-                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, &near))
+                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, near))
                 && self.meets(i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
         })
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
     /// nothing of it can bring the name: no declaration, `use`, glob or item macro.
-    fn may_name(&self, caller: &str, from: &str, traits: &[String], near: &HashSet<&str>) -> bool {
+    fn may_name(
+        &self,
+        caller: &str,
+        from: &str,
+        traits: &[String],
+        near: &[Rc<RsUses<'_>>],
+    ) -> bool {
+        let near = |name: &str| near.iter().any(|u| u.contains_key(name));
         caller == from
             || self.globs.contains_key(caller)
             || self.macros.contains(caller)
-            || near.contains("*")
-            || traits.iter().any(|t| near.contains(t.as_str()))
+            || near("*")
+            || traits.iter().any(|t| near(t))
             || traits.iter().any(|t| {
                 let key = (caller.to_string(), t.clone());
                 self.types.contains(&key) || self.named.contains_key(&key)
@@ -4404,7 +4422,7 @@ impl RsCrates {
         id: &str,
         caller: &str,
         by_mut: bool,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         let Some((file, label, all)) = self.methods.get(id) else {
@@ -4551,7 +4569,7 @@ impl RsCrates {
         caller: &str,
         from: &str,
         tr: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         let mut theirs = HashSet::new();
@@ -4561,16 +4579,17 @@ impl RsCrates {
         {
             theirs.clear();
         }
-        near.iter().any(|(path, name)| {
-            if theirs.is_empty() {
-                // A trait of another crate, named as such.
-                return path.is_empty() && *name == tr;
-            }
-            let path = match *name {
-                "*" => format!("*{path}"),
-                n if n == tr => (*path).to_string(),
-                _ => return false,
-            };
+        let paths = |name: &str| -> Vec<&str> {
+            let of = near.iter().filter_map(|u| u.get(name));
+            of.flatten().copied().collect()
+        };
+        if theirs.is_empty() {
+            // A trait of another crate, named as such.
+            return paths(tr).contains(&"");
+        }
+        let globs = paths("*").into_iter().map(|path| format!("*{path}"));
+        let mut named = globs.chain(paths(tr).into_iter().map(str::to_string));
+        named.any(|path| {
             !path.is_empty()
                 && path != "*"
                 && self
@@ -4618,7 +4637,7 @@ impl RsCrates {
         caller: &str,
         file: &str,
         tr: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         caller == file
@@ -4659,7 +4678,7 @@ impl RsCrates {
         recv: &str,
         name: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> String {
         let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
@@ -4736,7 +4755,7 @@ impl RsCrates {
         ty: &str,
         name: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> String {
         let Some(file) = self.one_file(ty) else {
@@ -6655,6 +6674,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .iter()
                 .filter_map(|i| i.parse().ok())
                 .collect();
+            // #916: the `use`s around a Rust call, each scope read once.
+            let mut rs_near: HashMap<usize, Rc<RsUses>> = HashMap::new();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 // D-152: a function passed or listed as a value.
@@ -6885,9 +6906,12 @@ impl<'a, 'j> Binder<'a, 'j> {
                     Some(at) if rs_typed => typed.split_off(at),
                     _ => String::new(),
                 };
-                let near: Vec<(&str, &str)> = near
-                    .split('\x05')
-                    .filter_map(|u| u.split_once('\x06'))
+                let near: Vec<Rc<RsUses>> = (near.split('\x05'))
+                    .filter_map(|n| n.parse::<usize>().ok())
+                    .map(|n| {
+                        let uses = || Rc::new(rs_uses(r.call_text.get(n).map_or("", |t| t)));
+                        rs_near.entry(n).or_insert_with(uses).clone()
+                    })
                     .collect();
                 // Rust: `Foo::new().m()`: the receiver is what `Foo::new` returns.
                 let mut made_here = false;

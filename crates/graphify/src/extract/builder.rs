@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use arborist::{Language, Node};
+use arborist::{Language, Node, TreeCursor};
 use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
@@ -842,24 +842,46 @@ pub(crate) fn climb(n: Node<'_>) -> Vec<Node<'_>> {
     std::iter::successors(n.parent(), |p| p.parent()).collect()
 }
 
-/// [`climb`] for a node `n` in `top`, where `outer` is the climb of `top`. It is one walk down
-/// from `top`: `Node::parent` walks down from the root of the file for each step (#371).
-pub(crate) fn climb_in<'t>(top: Node<'t>, outer: &[Node<'t>], n: Node<'t>) -> Vec<Node<'t>> {
-    let mut ups = Vec::new();
-    let mut cur = top.walk();
-    while cur.node() != n {
-        ups.push(cur.node());
-        let mut more = cur.goto_first_child();
-        while more && cur.node().end_byte() < n.end_byte() {
-            more = cur.goto_next_sibling();
-        }
-        if !more {
-            return climb(n);
+/// [`climb`] for nodes in `top`, given in document order. It is one walk down from `top` for all of
+/// them: `Node::parent` walks down from the root of the file for each step (#371), and a walk per
+/// node reads the siblings before it again (#916).
+pub(crate) struct Climber<'t> {
+    top: Node<'t>,
+    /// the climb of `top`
+    outer: Vec<Node<'t>>,
+    cur: TreeCursor<'t>,
+    /// the nodes from `top` down to the parent of `cur`
+    ups: Vec<Node<'t>>,
+}
+
+impl<'t> Climber<'t> {
+    pub(crate) fn new(top: Node<'t>, outer: Vec<Node<'t>>) -> Self {
+        Climber {
+            top,
+            outer,
+            cur: top.walk(),
+            ups: Vec::new(),
         }
     }
-    ups.reverse();
-    ups.extend_from_slice(outer);
-    ups
+
+    /// The nodes above `n`, the nearest first.
+    pub(crate) fn climb(&mut self, n: Node<'t>) -> Vec<Node<'t>> {
+        while self.cur.node() != n {
+            let at = self.cur.node();
+            if at.end_byte() >= n.end_byte() && self.cur.goto_first_child() {
+                self.ups.push(at);
+                continue;
+            }
+            while !self.cur.goto_next_sibling() {
+                if self.ups.pop().is_none() || !self.cur.goto_parent() {
+                    // `n` is not further on.
+                    *self = Climber::new(self.top, std::mem::take(&mut self.outer));
+                    return climb(n);
+                }
+            }
+        }
+        self.ups.iter().rev().chain(&self.outer).copied().collect()
+    }
 }
 
 /// Go `walkKinds`: [`walk`] that calls `f` only for kinds in `mask` (from the language's
