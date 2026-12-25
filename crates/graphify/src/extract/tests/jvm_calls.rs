@@ -45,10 +45,13 @@ const BASE: (&str, &str) = (
     "package p;\npublic class Base {\n  protected Helper inh = new Helper();\n}\n",
 );
 
-/// The calls with the class `A` that has the members `body`, and what `head` says before them.
+/// The calls with the class `A` that has the members `body`, and what `head` says before them. The
+/// call of a type (`new T()`, D-128) is left out.
 fn setup(head: &str, body: &str) -> Vec<String> {
     let a = format!("package p;\n{head} {{\n{body}\n}}\n");
-    links(&[HELPER, OTHER, BASE, ("A.java", &a)])
+    let mut all = links(&[HELPER, OTHER, BASE, ("A.java", &a)]);
+    all.retain(|l| l.ends_with("()"));
+    all
 }
 
 #[test]

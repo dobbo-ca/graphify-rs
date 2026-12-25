@@ -797,8 +797,9 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `javaCalls`: walks a method body and records each invocation and each `new T()`. Both direct
-/// calls (`f()`) and object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
-/// and of their member types belong to those (see [`java_member_spans`]).
+/// calls (`f()`) and object/method calls (`x.f()`) are recorded by the invoked name. Calls
+/// in the methods of `anon` and of their member types belong to those (see
+/// [`java_member_spans`]).
 fn java_calls(
     b: &mut Builder,
     body: Option<Node<'_>>,
