@@ -25,6 +25,7 @@ use gostd::strings::trim_space;
 
 use super::githead::{git_head, linked_common_dir};
 use super::lookup::Filter;
+use super::maintenance::needs_update_path;
 use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
@@ -973,6 +974,11 @@ pub(crate) fn write_outputs(
         0o644,
     )
     .map_err(|e| path_error("open", Path::new(&marker), &e))?;
+    // D-493: only a semantic run that read every note settles what `watch` flagged.
+    if sem.enabled && !hyper.failed {
+        // A link is removed, not followed; with no flag there is nothing to do.
+        let _ = fs::remove_file(needs_update_path(Path::new(root)));
+    }
     Ok((g, communities))
 }
 

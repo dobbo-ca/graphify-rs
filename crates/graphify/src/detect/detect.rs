@@ -983,6 +983,11 @@ const SECRET_PRONE_DATA_EXTS: &[&str] = &[
 /// Go `documentExts`: supported extensions upstream classifies as documents, not code.
 const DOCUMENT_EXTS: &[&str] = &[".md", ".mdx", ".qmd", ".markdown", ".skill"];
 
+/// Whether `name` is a prose document, the only non-code kind the walk collects.
+pub fn is_document(name: &str) -> bool {
+    DOCUMENT_EXTS.contains(&gostd::strings::to_lower(gostd::filepath::ext(name)).as_str())
+}
+
 /// Upstream `_GENERIC_KEYWORD_PATTERNS` without their lookarounds (D-222: Go has only the
 /// first).
 static GENERIC_KEYWORD_PATTERNS: LazyLock<[Regexp; 3]> = LazyLock::new(|| {

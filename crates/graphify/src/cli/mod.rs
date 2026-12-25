@@ -276,7 +276,7 @@ usage:
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
-  graphify check-update <path>  say if <path>/graphify-out/needs_update flags a pending semantic re-extraction; exits 0 pending or not
+  graphify check-update <path>  say if <path>/graphify-out/needs_update flags a pending semantic re-extraction (watch writes it for a changed document; a build --semantic clears it); exits 0 pending or not
   graphify provider list       custom LLM providers are not supported (the only semantic backend is bedrock)
   graphify version             print version"#
     )

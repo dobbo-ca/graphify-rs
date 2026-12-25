@@ -1,6 +1,12 @@
-//! `check-update` and `provider` (upstream `cli.py`, #446; D-493).
+//! `check-update`, its `needs_update` flag and `provider` (upstream `cli.py` and `watch.py`, #446;
+//! D-493).
 
 mod common;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use common::{TempDir, run_in};
 
@@ -48,4 +54,91 @@ fn check_update_reports_the_flag_and_provider_registers_nothing() {
     assert_eq!(r.code, Some(1));
     assert!(r.stderr.contains("not supported"), "{}", r.stderr);
     assert!(!d.join(".graphify").exists());
+}
+
+/// Kills `watch` on drop, so a failed assert leaves none running.
+struct Watch(Child);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn watch_flags_a_changed_document_and_not_changed_code() {
+    let d = TempDir::new();
+    d.write("repo/a.py", "def a():\n    pass\n");
+    d.write("repo/n.md", "# N\n");
+    d.write("victim", "keep");
+    std::fs::create_dir_all(d.join("repo/graphify-out")).expect("out dir");
+    let flag = d.join("repo/graphify-out/needs_update");
+    let mut cmd = common::graphify(&["watch", "."]);
+    cmd.current_dir(d.join("repo"))
+        .env("GRAPHIFY_OUT", "")
+        .stdout(Stdio::piped());
+    let mut watch = Watch(cmd.spawn().expect("spawn watch"));
+    let out = watch.0.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let wait = |start: &str| {
+        while !rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("no {start:?} line: {e}"))
+            .starts_with(start)
+        {}
+    };
+
+    wait("watching for changes");
+    d.write("repo/a.py", "def a():\n    pass\n\ndef b():\n    pass\n");
+    wait("updated graph");
+    // A link committed as the flag is replaced, not written through.
+    std::os::unix::fs::symlink(d.join("victim"), &flag).expect("symlink");
+    d.write("repo/n.md", "# N\n\n## More\n");
+    // The first notice line after the edit: none came from the code change.
+    let next = loop {
+        let line = rx.recv_timeout(Duration::from_secs(60)).expect("notice");
+        if line.starts_with("[graphify watch]") {
+            break line;
+        }
+        assert!(!line.starts_with("watching"), "{line}");
+    };
+    assert!(next.contains("New or changed files"), "{next}");
+    wait("[graphify watch] Flag written to ");
+    assert!(!flag.is_symlink());
+    assert_eq!(common::read(&flag), "1");
+    assert_eq!(common::read(&d.join("victim")), "keep");
+}
+
+#[test]
+fn a_semantic_run_clears_the_flag_and_a_failed_or_plain_one_keeps_it() {
+    let d = TempDir::new();
+    // Nothing listens on port 1, so a note fails; a tree with no note calls nothing.
+    let env = [
+        ("GRAPHIFY_OUT", ""),
+        ("HOME", common::s(d.path())),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_BEARER_TOKEN_BEDROCK", "x"),
+        ("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "http://127.0.0.1:1"),
+        ("NO_PROXY", "127.0.0.1"),
+    ];
+    let semantic = ["build", ".", "--semantic", "--backend", "bedrock"];
+    for (dir, file, body, cleared) in [
+        ("code", "a.py", "def a():\n    pass\n", true),
+        ("docs", "n.md", "# N\n\nbody\n", false),
+    ] {
+        d.write(&format!("{dir}/{file}"), body);
+        let flag = d.write(&format!("{dir}/graphify-out/needs_update"), "1");
+        let root = d.join(dir);
+        common::ok_in(&root, &["build", "."], &env);
+        common::ok_in(&root, &["update", "."], &env);
+        assert!(flag.exists(), "{dir}: a plain run kept the flag");
+        common::ok_in(&root, &semantic, &env);
+        assert_eq!(!flag.exists(), cleared, "{dir}");
+    }
 }

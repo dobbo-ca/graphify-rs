@@ -164,20 +164,19 @@ fn test_watch_tick() {
     must("build", cmd_build(&root_arg, &mut out, &mut err));
 
     let changed = must("watch_tick", watch_tick(root.path()));
-    assert!(!changed, "no edit: changed=true, want false");
+    assert_eq!(changed, None, "no edit");
 
     write("a.go", "package p\n\nfunc A() {}\n\nfunc B() {}\n");
-    assert!(
-        watch_tick(root.path()).unwrap_or(false),
-        "edited file: want changed=true"
-    );
+    let code = watch_tick(root.path()).unwrap_or(None);
+    assert_eq!(code, Some(false), "edited file: a change, all code");
 
     must("update", cmd_update(&root_arg, &mut out, &mut err));
     write("c.go", "package p\n\nfunc C() {}\n");
-    assert!(
-        watch_tick(root.path()).unwrap_or(false),
-        "added file: want changed=true"
-    );
+    let code = watch_tick(root.path()).unwrap_or(None);
+    assert_eq!(code, Some(false), "added file");
+    write("n.md", "# N\n");
+    let docs = watch_tick(root.path()).unwrap_or(None);
+    assert_eq!(docs, Some(true), "added document");
 }
 
 #[test]
