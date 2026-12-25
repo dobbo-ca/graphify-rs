@@ -5927,3 +5927,84 @@ fn test_rust_type_declared_by_a_macro_in_a_body_hides_the_outer_one() {
         assert_eq!(call_files(&files, "go()"), want, "{body}");
     }
 }
+
+// D-413 (#751): a `use` under `cfg` says nothing about what a later `use` through its name means.
+#[test]
+fn test_rust_use_through_a_cfg_name_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for (head, want) in [
+        (
+            "#[cfg(test)] use crate::db as m;\n#[cfg(not(test))] use sqlx_pg as m;\n",
+            vec![],
+        ),
+        (
+            "#[cfg(loom)] use loom::m;\n#[cfg(not(loom))] use crate::db as m;\n",
+            vec![],
+        ),
+        ("#[cfg(test)]\n// mock\nuse crate::db as m;\n", vec![]),
+        ("use crate::db as m;\nuse sqlx_pg as m;\n", vec![]),
+        (
+            "#[cfg(test)] mod t {}\nuse crate::db as m;\n",
+            vec!["src/db.rs"],
+        ),
+    ] {
+        let app = format!("{head}use m::Pg;\nfn go(p: &Pg) {{ p.flush(); }}\n");
+        let files = [lib, db, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, "go()"), want, "{head}");
+    }
+}
+
+// D-412 (#751): an `impl` on a pointer is none of a guard's, and the other way round.
+#[test]
+fn test_rust_wrapper_impl_counts_only_for_its_kind_of_wrapper() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let head = "use std::sync::{Arc, Mutex, MutexGuard};\nuse crate::db::Pg;\nuse crate::ext::G;\n";
+    let chain = "pub struct S { db: TY }\nimpl S { pub fn go(&self) { self.db.lock().unwrap().flush(); } }\n";
+    for (on, app, binds) in [
+        ("Arc<T>", chain.replace("TY", "Mutex<Pg>"), true),
+        ("Box<T>", chain.replace("TY", "Arc<Mutex<Pg>>"), true),
+        ("Box<T>", chain.replace("TY", "Mutex<Box<Pg>>"), false),
+        (
+            "MutexGuard<'_, T>",
+            chain.replace("TY", "Mutex<Box<Pg>>"),
+            false,
+        ),
+        (
+            "MutexGuard<'_, T>",
+            "fn go(p: Arc<Pg>) { p.flush(); }\n".to_string(),
+            true,
+        ),
+        (
+            "Arc<T>",
+            "fn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n".to_string(),
+            true,
+        ),
+        (
+            "MutexGuard<'_, T>",
+            "fn go(p: Box<MutexGuard<'_, Pg>>) { p.flush(); }\n".to_string(),
+            false,
+        ),
+        (
+            "Arc<T>",
+            "fn go(p: &Arc<Pg>) { p.flush(); }\n".to_string(),
+            false,
+        ),
+    ] {
+        let ext = format!(
+            "use std::sync::{{Arc, MutexGuard}};\npub trait G {{ fn flush(&self); }}\nimpl<T> G for {on} {{ fn flush(&self) {{}} }}\n"
+        );
+        let app = format!("{head}{app}");
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", &app)];
+        let mut got = call_files(&files, "S.go()");
+        got.extend(call_files(&files, "go()"));
+        assert_eq!(got.contains(&"src/db.rs".to_string()), binds, "{on}: {app}");
+    }
+}

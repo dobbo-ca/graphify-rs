@@ -482,29 +482,37 @@ fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
     }
 }
 
-/// Each name that a `use` of the scope `n` binds to a path of this crate, with that path: `db` to
-/// `crate::db` for `use crate::db;`. Empty for a name bound to two paths.
+/// Each name that a `use` of the scope `n` binds, with its path in this crate: `db` to `crate::db`
+/// for `use crate::db;`. Empty for a path out of this crate, a `use` under `cfg`, or two paths.
 fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<String, String> {
-    let mut leaves = Vec::new();
-    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
-        if c.kind() == "use_declaration"
-            && let Some(a) = c.child_by_field_name("argument")
-        {
-            use_leaves(a, "", src, &mut leaves);
-        }
-    }
     let mut out: HashMap<String, String> = HashMap::new();
-    for (name, path, orig) in leaves {
-        // A child `mod` of the name is what a path means.
-        if let Some(path) = rs_rooted(&path, mods)
-            && name != "*"
-            && !mods.contains(&name)
-        {
-            let full = format!("{path}::{orig}");
-            let at = out.entry(name).or_insert_with(|| full.clone());
-            if *at != full {
-                at.clear();
+    let mut cfg = false;
+    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+        match c.kind() {
+            "attribute_item" => cfg |= rs_names_cfg(c, src),
+            "line_comment" | "block_comment" => {}
+            "use_declaration" => {
+                let chosen = std::mem::take(&mut cfg);
+                let mut leaves = Vec::new();
+                if let Some(a) = c.child_by_field_name("argument") {
+                    use_leaves(a, "", src, &mut leaves);
+                }
+                for (name, path, orig) in leaves {
+                    // A child `mod` of the name is what a path means.
+                    if name == "*" || mods.contains(&name) {
+                        continue;
+                    }
+                    let full = rs_rooted(&path, mods)
+                        .filter(|_| !chosen)
+                        .map(|p| format!("{p}::{orig}"))
+                        .unwrap_or_default();
+                    let at = out.entry(name).or_insert_with(|| full.clone());
+                    if *at != full {
+                        at.clear();
+                    }
+                }
             }
+            _ => cfg = false,
         }
     }
     out
@@ -1536,6 +1544,57 @@ fn rs_wrapped(mut t: Node<'_>, src: &[u8]) -> bool {
             .is_some_and(|n| RS_DEREF_TYPES.contains(&n))
 }
 
+/// A pointer (`Arc`, `Rc`, `Box`) is among the wrappers of a receiver.
+pub(crate) const RS_POINTER: u8 = 1;
+/// Another type of [`RS_DEREF_TYPES`] is among them.
+pub(crate) const RS_OTHER_DEREF: u8 = 2;
+
+/// The kinds of the wrappers that a receiver of the type `t` derefs through.
+fn rs_wrappers(mut t: Node<'_>, src: &[u8]) -> u8 {
+    let mut kinds = 0;
+    loop {
+        if t.kind() == "generic_type" && rs_wrapped(t, src) {
+            let name = field_text(t, "type", src);
+            kinds |= match name.rsplit("::").next() {
+                Some("Arc" | "Rc" | "Box") => RS_POINTER,
+                _ => RS_OTHER_DEREF,
+            };
+        }
+        let Some(inner) = rs_behind(t, src) else {
+            return kinds;
+        };
+        t = inner;
+    }
+}
+
+/// The wrapper kinds of the receiver key `key`, and the key without their mark: `\x02` for a
+/// pointer, `\x02\x0e` for another wrapper, `\x02\x0f` for both.
+pub(crate) fn rs_unmark(key: &str) -> (u8, &str) {
+    let Some(rest) = key.strip_prefix('\x02') else {
+        return (0, key);
+    };
+    if let Some(rest) = rest.strip_prefix('\x0e') {
+        (RS_OTHER_DEREF, rest)
+    } else if let Some(rest) = rest.strip_prefix('\x0f') {
+        (RS_POINTER | RS_OTHER_DEREF, rest)
+    } else {
+        (RS_POINTER, rest)
+    }
+}
+
+/// `key` with the wrapper kinds `kinds` added to its mark. A key that names no type stays.
+fn rs_mark(kinds: u8, key: &str) -> String {
+    let (old, bare) = rs_unmark(key);
+    let mark = match kinds | old {
+        _ if bare.is_empty() => return key.to_string(),
+        0 => "",
+        RS_POINTER => "\x02",
+        RS_OTHER_DEREF => "\x02\x0e",
+        _ => "\x02\x0f",
+    };
+    format!("{mark}{bare}")
+}
+
 /// Whether the method `m` of an `impl Tr for ty` calls `name` of `self` again: `self.name()`,
 /// `ty::name(self)`. Unless it is a recursion, `ty` then has a method of that name of its own,
 /// which `rustc` takes before the trait's.
@@ -1632,7 +1691,7 @@ struct Ex<'a> {
     near_uses: HashMap<u32, String>,
     /// `scope\0Struct\0field` of a field of a type parameter to the place of the parameter, and
     /// whether an `Arc`, `Rc` or `Box` holds it.
-    generic_fields: HashMap<String, (usize, bool, String)>,
+    generic_fields: HashMap<String, (usize, u8, String)>,
     /// What each field of the table was declared as: one declared twice differently (`cfg`)
     /// has no type.
     declared: HashMap<String, String>,
@@ -2228,14 +2287,11 @@ impl Ex<'_> {
             true => "",
             false => inner,
         };
-        // `\x02`: the guard is the receiver, so a trait's method on it comes first, as on a
-        // pointer. A `clone` and the like the guard passes on.
-        let held = guard
-            && !inner.is_empty()
-            && !inner.starts_with('\x02')
-            && !RS_POINTER_METHODS.contains(&&*method);
-        let held = if held { "\x02" } else { "" };
-        rs_opens(layers, &ops).then(|| format!("\x04{held}{inner}"))
+        // The guard is the receiver, so a trait's method on it comes first, as on a pointer. A
+        // `clone` and the like the guard passes on.
+        let held = guard && !RS_POINTER_METHODS.contains(&&*method);
+        let held = if held { RS_OTHER_DEREF } else { 0 };
+        rs_opens(layers, &ops).then(|| format!("\x04{}", rs_mark(held, inner)))
     }
 
     /// The type that the one bound of `bounds` naming a trait of the corpus gives, as a key;
@@ -2341,13 +2397,10 @@ impl Ex<'_> {
                 }
                 let mut known = corpus.clone();
                 self.glob_known(a, scope, &mut known);
-                let mut key = field_type_name(a, &none, &known, self.src)
+                let key = field_type_name(a, &none, &known, self.src)
                     .map(|t| self.type_key(t, scope, mod_depth(n)))
                     .unwrap_or_default();
-                if !key.is_empty() && rs_wrapped(a, self.src) {
-                    key.insert(0, '\x02');
-                }
-                key
+                rs_mark(rs_wrappers(a, self.src), &key)
             })
             .collect()
     }
@@ -2457,8 +2510,7 @@ impl Ex<'_> {
                 // `\x02`: a generic receiver with no certain trait binds to nothing by name.
                 return match key.is_empty() {
                     true => "\x02".to_string(),
-                    false if rs_wrapped(written, src) => format!("\x02{key}"),
-                    false => key,
+                    false => rs_mark(rs_wrappers(written, src), &key),
                 };
             }
             // `T::Item` of a type parameter names no module.
@@ -2468,10 +2520,7 @@ impl Ex<'_> {
                 return "\x02".to_string();
             }
             let key = self.type_key(ty, scope, mod_depth(f));
-            if !key.is_empty() && rs_wrapped(written, src) {
-                return format!("\x02{key}");
-            }
-            key
+            rs_mark(rs_wrappers(written, src), &key)
         };
         let mut rest = Vec::new();
         let mut hidden = Vec::new();
@@ -2500,7 +2549,10 @@ impl Ex<'_> {
                                 t = own;
                             }
                             let mut ty = type_of(t);
-                            let bare = ty.rsplit(['\x01', '\x02']).next().unwrap_or("");
+                            let bare = ty
+                                .rsplit(['\x01', '\x02', '\x0e', '\x0f'])
+                                .next()
+                                .unwrap_or("");
                             let written = rust_type_name(Some(t), src);
                             // The body may bind the type name, or the type parameter, itself.
                             let ups = climb_in(f, &outer, n);
@@ -2511,7 +2563,7 @@ impl Ex<'_> {
                                     || bounds.contains_key(&written)
                                         && self.type_decls.contains_key(&written)
                                     || !decls.contains(bare)
-                                        && !ty.trim_start_matches('\x02').starts_with('*')
+                                        && !rs_unmark(&ty).1.starts_with('*')
                                         && self.type_decls.contains_key(bare))
                             {
                                 ty.clear();
@@ -2633,11 +2685,8 @@ impl Ex<'_> {
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
             let mut ty = self.type_key(ty, names, self.mod_depth as usize);
-            if !ty.is_empty()
-                && f.child_by_field_name("type")
-                    .is_some_and(|t| rs_wrapped(t, self.src))
-            {
-                ty.insert(0, '\x02');
+            if let Some(t) = f.child_by_field_name("type") {
+                ty = rs_mark(rs_wrappers(t, self.src), &ty);
             }
             if ty.is_empty()
                 && let Some(t) = f.child_by_field_name("type")
@@ -2659,11 +2708,8 @@ impl Ex<'_> {
                 if !layers.is_empty() {
                     let inner = field_type_name(inner, &own, &known, self.src)
                         .map(|ty| {
-                            let mut key = self.type_key(ty, names, self.mod_depth as usize);
-                            if !key.is_empty() && rs_wrapped(inner, self.src) {
-                                key.insert(0, '\x02');
-                            }
-                            key
+                            let key = self.type_key(ty, names, self.mod_depth as usize);
+                            rs_mark(rs_wrappers(inner, self.src), &key)
                         })
                         .unwrap_or_default();
                     self.layered.insert(at.clone(), (layers, inner));
@@ -2674,7 +2720,7 @@ impl Ex<'_> {
                 }
                 let base = node_text(base, self.src);
                 if let Some(i) = params.iter().position(|p| *p == base) {
-                    let wrapped = rs_wrapped(t, self.src);
+                    let wrapped = rs_wrappers(t, self.src);
                     // `<R = Pg>`: what an `impl S` without arguments means.
                     let default = defaults
                         .get(i)
@@ -2682,11 +2728,8 @@ impl Ex<'_> {
                         .flatten()
                         .and_then(|d| {
                             let ty = field_type_name(d, &own, &known, self.src)?;
-                            let mut key = self.type_key(ty, names, self.mod_depth as usize);
-                            if !key.is_empty() && rs_wrapped(d, self.src) {
-                                key.insert(0, '\x02');
-                            }
-                            Some(key)
+                            let key = self.type_key(ty, names, self.mod_depth as usize);
+                            Some(rs_mark(rs_wrappers(d, self.src), &key))
                         })
                         .unwrap_or_default();
                     self.generic_fields
@@ -3013,9 +3056,7 @@ impl Ex<'_> {
             if key.is_empty() {
                 key = self.method_bound(f, i);
             }
-            let pointer = wrapped && !key.is_empty() && !key.starts_with('\x02');
-            let pointer = if pointer { "\x02" } else { "" };
-            return Some(format!("\x04{pointer}{key}"));
+            return Some(format!("\x04{}", rs_mark(wrapped, &key)));
         }
         let ty = self.field_types.get(&at).filter(|t| !t.is_empty()).cloned();
         // A declared field of a type that does not bind (`HashMap`, a clash): no edge.

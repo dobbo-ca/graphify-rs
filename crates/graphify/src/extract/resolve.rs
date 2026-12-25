@@ -42,7 +42,8 @@ use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
-    RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path, rust_builtin,
+    RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path,
+    rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -3336,9 +3337,12 @@ struct RsCrates {
     rebound: HashSet<(String, String)>,
     /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
     twice: HashSet<String>,
-    /// The method names that an `impl` of the corpus gives `Arc`, `Rc`, `Box` or another `std`
-    /// type that derefs ([`RS_DEREF_TYPES`]).
+    /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
     pointer_methods: HashSet<String>,
+    /// The same for another `std` type that derefs ([`RS_DEREF_TYPES`]).
+    // ponytail: by kind, not by type: an `impl` on `Cow` also stops a call through a guard. Mark
+    // each wrapper in the key if a corpus loses an edge to it.
+    deref_methods: HashSet<String>,
     /// D-410: a method id to its file, `T.m` and each `impl` that gives it.
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
     /// The methods of a trait's `impl` that call the type's own method of their name.
@@ -3499,17 +3503,14 @@ impl RsCrates {
                 }
             }
         }
-        // A corpus type named `Ref` is not the `std` one.
-        me.pointer_methods = me
-            .by_label
-            .keys()
-            .filter_map(|l| l.split_once('.'))
-            .filter(|(ty, _)| {
-                RS_DEREF_TYPES.contains(ty)
-                    && (matches!(*ty, "Arc" | "Rc" | "Box") || !me.type_files.contains_key(*ty))
-            })
-            .map(|(_, m)| m.to_string())
-            .collect();
+        for (ty, m) in me.by_label.keys().filter_map(|l| l.split_once('.')) {
+            if matches!(ty, "Arc" | "Rc" | "Box") {
+                me.pointer_methods.insert(m.to_string());
+            // A corpus type named `Ref` is not the `std` one.
+            } else if RS_DEREF_TYPES.contains(&ty) && !me.type_files.contains_key(ty) {
+                me.deref_methods.insert(m.to_string());
+            }
+        }
         me
     }
 
@@ -3865,7 +3866,7 @@ impl RsCrates {
         near: &[(&str, &str)],
         corpus: &Corpus,
     ) -> String {
-        let recv = recv.trim_start_matches(['\x02', '\x04', '\x07']);
+        let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
         let (from, ty) = recv.rsplit_once('\x01').unwrap_or(("", recv));
         let head = from.trim_start_matches(['*', ':']);
         let head = head.split("::").next().unwrap_or("");
@@ -5553,10 +5554,10 @@ impl<'a> Binder<'a, '_> {
                 }
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
-                    // Rust: `\x02` marks a type behind `Arc`, `Rc` or `Box`. A method that the
-                    // corpus implements on one of them is the pointer's, not the type's.
-                    let wrapped = typed.starts_with('\x02');
-                    let typed = typed.trim_start_matches('\x02');
+                    // Rust: `\x02` marks a type behind a `std` type that derefs ([`rs_unmark`]).
+                    // A method that the corpus implements on such a wrapper is the wrapper's, not
+                    // the type's.
+                    let (kinds, typed) = rs_unmark(&typed);
                     let (hint, typed) = typed.split_once('\x01').unwrap_or(("", typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
@@ -5615,8 +5616,12 @@ impl<'a> Binder<'a, '_> {
                     // nothing, by type or by name.
                     let rust = langfamily::of(&r.file) == "rust";
                     if rust
-                        && wrapped
-                        && (typed.is_empty() || self.rs_crates.pointer_methods.contains(&c.callee))
+                        && kinds != 0
+                        && (typed.is_empty()
+                            || kinds & RS_POINTER != 0
+                                && self.rs_crates.pointer_methods.contains(&c.callee)
+                            || kinds & RS_OTHER_DEREF != 0
+                                && self.rs_crates.deref_methods.contains(&c.callee))
                     {
                         continue;
                     }
