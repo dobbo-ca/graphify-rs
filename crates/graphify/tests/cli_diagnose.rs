@@ -157,3 +157,18 @@ note: normal graph.json is post-build; raw producer loss must be measured earlie
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn diagnose_text_drops_control_characters_from_ids() {
+    let dir = std::env::temp_dir().join(format!("graphify-diagnose-ctl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("g.json"),
+        r#"{"nodes":[{"id":"\u001b[2Jx\n"},{"id":"y\u009b\u0007"}],
+"links":[{"source":"\u001b[2Jx\n","target":"y\u009b\u0007"},{"source":"\u001b[2Jx\n","target":"y\u009b\u0007"}]}"#,
+    )
+    .unwrap();
+    let text = graphify(&dir, &["diagnose", "multigraph", "--graph", "g.json"]);
+    assert!(text.contains("\n  - [2Jx -> y edges=2 "), "{text:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

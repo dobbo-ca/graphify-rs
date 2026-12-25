@@ -589,12 +589,14 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
             let items: Vec<String> = v.iter().map(|s| py_repr(s)).collect();
             format!("[{}]", items.join(", "))
         };
+        // ids come from an untrusted graph.json and go to a terminal
+        let shown = |s: &str| s.replace(char::is_control, "");
         for g in &collapsed {
             w!(
                 stdout,
                 "  - {} -> {} edges={} relations={} locations={} contexts={}\n",
-                g[0].source,
-                g[0].target,
+                shown(&g[0].source),
+                shown(&g[0].target),
                 g.len(),
                 list(distinct(g, |e| &e.relation)),
                 list(distinct(g, |e| &e.source_location)),
