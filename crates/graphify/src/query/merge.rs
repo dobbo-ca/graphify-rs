@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use gostd::json::{self, RawMessage};
+use gostd::json::{self, RawMessage, Value};
 
 use super::query::{Error, parsing, read_file};
+use crate::export::read_hyperedges;
 use crate::goerr::path_error;
 
 /// Go `mergeMaxBytes`.
@@ -60,7 +61,8 @@ gostd::json_fields!(decode LinkKey, "query.linkKey", {
 });
 
 /// Go `Merge`: writes the union of `current` and `other` to `current` (nodes by id, current
-/// wins; edges by (source, target, relation)), or fails on corrupt or oversized input.
+/// wins; edges by (source, target, relation); hyperedges by id), or fails on corrupt or
+/// oversized input.
 pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
     let cur = load_raw_graph(current)?;
     let oth = load_raw_graph(other)?;
@@ -91,14 +93,49 @@ pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
         }
     }
 
+    // Upstream `merge-graphs` (#2484): both sides' hyperedges, the first of an id wins, written
+    // to the top level and to a `graph.hyperedges` slot that current already has.
+    let mut hyperedges = Vec::new();
+    let mut seen_hyper = HashSet::new();
+    for h in [current, other].into_iter().flat_map(read_hyperedges) {
+        let id = match &h {
+            Value::Object(m) => m
+                .get("id")
+                .filter(|v| matches!(v, Value::String(s) if !s.is_empty())),
+            _ => None,
+        };
+        // One without an id is only a duplicate of an equal one.
+        let key = json::marshal(id.unwrap_or(&h)).map_err(|e| Error::Other(e.to_string()))?;
+        if seen_hyper.insert(key) {
+            hyperedges.push(h);
+        }
+    }
+    let (mut graph, mut top) = (cur.graph, cur.hyperedges);
+    if !hyperedges.is_empty() {
+        let raw = |v: &Value| {
+            json::marshal(v)
+                .map(RawMessage)
+                .map_err(|e| Error::Other(e.to_string()))
+        };
+        let union = Value::Array(hyperedges);
+        top = raw(&union)?;
+        if let Ok(mut attrs) = json::unmarshal::<Value>(&graph.0)
+            && let Value::Object(m) = &mut attrs
+            && m.contains_key("hyperedges")
+        {
+            m.insert("hyperedges".into(), union);
+            graph = raw(&attrs)?;
+        }
+    }
+
     let out = RawGraph {
         directed: cur.directed,
         multigraph: cur.multigraph,
-        graph: cur.graph,
+        graph,
         // Go appends to nil slices: none is `null`.
         nodes: (!nodes.is_empty()).then_some(nodes),
         links: (!links.is_empty()).then_some(links),
-        hyperedges: cur.hyperedges,
+        hyperedges: top,
         built_at_commit: cur.built_at_commit,
     };
     let mut data = json::marshal_indent(&out, "", "  ").map_err(|e| Error::Other(e.to_string()))?;

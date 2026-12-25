@@ -184,3 +184,21 @@ fn test_merge_rejects_too_many_nodes() {
         r => panic!("expected node-cap error, got {r:?}"),
     }
 }
+
+/// #725, upstream #2484: both sides' hyperedges, current wins an id; a `graph.hyperedges` slot,
+/// which Python writes, is read and kept in step.
+#[test]
+fn test_merge_unions_hyperedges() {
+    let (_c, current) = write_file(
+        r#"{"nodes":[],"links":[],"graph":{"hyperedges":[{"id":"h1","label":"mine"}]},
+"hyperedges":[{"id":"h1","label":"mine"}]}"#,
+    );
+    let (_o, other) = write_file(
+        r#"{"nodes":[],"links":[],
+"graph":{"hyperedges":[{"id":"h1","label":"theirs"},{"id":"h2"}]}}"#,
+    );
+    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    let data = fs::read_to_string(&current).expect("read merged");
+    let union = r#""hyperedges":[{"id":"h1","label":"mine"},{"id":"h2"}]"#;
+    assert_eq!(data.matches(union).count(), 2, "{data}");
+}

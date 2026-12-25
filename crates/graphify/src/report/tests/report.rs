@@ -314,3 +314,17 @@ fn test_report_knowledge_gaps_match_the_question() {
     let report = generate(&g, &cluster(&g), "r", "", &Corpus::default());
     assert!(!report.contains("isolated node(s)"), "{report}");
 }
+
+/// #725: upstream's Hyperedges section; the model's text cannot add a line or markup.
+#[test]
+fn test_generate_hyperedges() {
+    let mut g = report_graph();
+    let hyper = r#"[{"id":"h1","label":"Flow\n## [x](<y>)","nodes":["a1","b1"],
+"confidence":"AMBIGUOUS","confidence_score":0.5},{"id":"h2","nodes":["a2"]}]"#;
+    g.set_hyperedges(gostd::json::unmarshal(hyper.as_bytes()).expect("unmarshal"));
+    let out = generate(&g, &cluster(&g), "testroot", "", &Corpus::default());
+    let want = "## Hyperedges (group relationships)\n\
+- **Flow## \\[x\\](\\<y>)** — a1, b1 [AMBIGUOUS 0.50]\n\
+- **h2** — a2 [INFERRED]\n\n## Communities";
+    assert!(out.contains(want), "{out}");
+}

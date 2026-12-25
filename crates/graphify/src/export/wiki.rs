@@ -64,7 +64,7 @@ fn unique(used: &mut HashSet<String>, base: String) -> String {
 }
 
 /// `s` as Markdown text: no HTML tag, link or code span starts in it.
-pub(super) fn md(s: &str) -> String {
+pub(crate) fn md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if matches!(c, '\\' | '`' | '[' | ']' | '<') {

@@ -1664,6 +1664,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
+    g.set_hyperedges(export::read_hyperedges(Path::new(&graph)));
     let mut communities = cluster::cluster_with(&g, knobs);
     let previous: BTreeMap<String, i64> = old
         .nodes

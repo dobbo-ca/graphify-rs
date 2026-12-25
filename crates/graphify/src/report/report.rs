@@ -6,8 +6,10 @@ use std::fmt::Write;
 use crate::analyze::{god_nodes, import_cycles, isolated_nodes, suggest_questions, surprising};
 use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
+use crate::export::md;
 use crate::model::{Confidence, Edge, Graph};
 use crate::security::sanitize_label;
+use gostd::json::Value;
 
 /// Go `minCommunitySize` (report.go:17).
 const MIN_COMMUNITY_SIZE: usize = 3;
@@ -170,6 +172,8 @@ pub fn generate_excluding(
         )
         .unwrap();
     }
+
+    hyperedges(&mut b, g);
 
     writeln!(b).unwrap();
     writeln!(b, "## Communities ({} total)", c.len()).unwrap();
@@ -345,6 +349,39 @@ fn corpus_check(b: &mut String, c: &Corpus) {
     }
     if let Some(w) = &c.unclassified_warning {
         writeln!(b, "- WARNING: {w}").unwrap();
+    }
+}
+
+/// Upstream `report.py`'s `## Hyperedges`; no section without one. Label, ids and confidence
+/// are model text, so none of them can start a line or Markdown markup (D-466).
+fn hyperedges(b: &mut String, g: &Graph) {
+    if g.hyperedges.is_empty() {
+        return;
+    }
+    let text = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => md(&sanitize_label(s)),
+        _ => String::new(),
+    };
+    writeln!(b).unwrap();
+    writeln!(b, "## Hyperedges (group relationships)").unwrap();
+    for h in &g.hyperedges {
+        let Value::Object(h) = h else { continue };
+        let members = match h.get("nodes") {
+            Some(Value::Array(a)) => a.iter().map(|v| text(Some(v))).collect(),
+            _ => Vec::new(),
+        };
+        let mut label = text(h.get("label"));
+        if label.is_empty() {
+            label = text(h.get("id"));
+        }
+        let mut conf = text(h.get("confidence"));
+        if conf.is_empty() {
+            conf = "INFERRED".to_string();
+        }
+        if let Some(Value::Number(score)) = h.get("confidence_score") {
+            write!(conf, " {score:.2}").unwrap();
+        }
+        writeln!(b, "- **{label}** — {} [{conf}]", members.join(", ")).unwrap();
     }
 }
 
