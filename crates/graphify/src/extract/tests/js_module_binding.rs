@@ -305,3 +305,81 @@ fn import_query_and_fragment_are_stripped_d099() {
     ]);
     assert!(has(&c, "m.c:m.c", "imports", "C#/api.h:api.h"), "{:?}", c.1);
 }
+
+const HELPERS: (&str, &str) = ("helpers.ts", "export function format(x) { return x; }\n");
+const BARREL: (&str, &str) = ("barrel.ts", "export * as ns from './helpers';\n");
+
+// Upstream 0.9.133 `test_js_namespace_import_call_edges.py` (#6090; #863).
+#[test]
+fn a_namespace_re_export_binds_its_members() {
+    let o = resolve_src(&[
+        HELPERS,
+        BARREL,
+        ("again.ts", "export { ns } from './barrel';\n"),
+        (
+            "user.ts",
+            "import { ns } from './barrel';\nexport function go(x) { return ns.format(x); }\n\
+             export function hidden(ns) { return ns.format('a'); }\n",
+        ),
+        (
+            "far.ts",
+            "import { ns as api } from './again';\nexport function run(x) { return api.format(x); }\n",
+        ),
+    ]);
+    for (s, rel, t) in [
+        ("barrel.ts:barrel.ts", "contains", "barrel.ts:ns"),
+        ("barrel.ts:barrel.ts", "re_exports", "helpers.ts:helpers.ts"),
+        ("user.ts:user.ts", "imports", "barrel.ts:ns"),
+        ("user.ts:go()", "calls", "helpers.ts:format()"),
+        ("far.ts:run()", "calls", "helpers.ts:format()"),
+    ] {
+        assert!(has(&o, s, rel, t), "{s} {rel} {t}: {o:?}");
+    }
+    assert!(calls_from(&o, "user.ts:hidden").is_empty(), "{o:?}");
+}
+
+// Upstream 0.9.133 `test_ts_inheritance.py` (#6145; #863).
+#[test]
+fn a_module_qualifies_a_base() {
+    let o = resolve_src(&[
+        (
+            "base.ts",
+            "export class Animal {}\nexport class $Pet {}\nexport interface Walker<T> {}\n\
+             export function mixin() {}\n",
+        ),
+        ("other.ts", "export class Plant {}\n"),
+        ("barrel.ts", "export * as ns from './base';\n"),
+        (
+            "d.ts",
+            "import * as base from './base';\nimport * as other from './other';\n\
+             import { ns } from './barrel';\nimport * as ext from 'ext';\nclass Plant {}\n\
+             export class Dog extends base.Animal implements base.Walker<string> {}\n\
+             export class Cat extends base.$Pet {}\n\
+             export interface Fast extends base.Walker<number> {}\n\
+             export class Far extends ns.Animal {}\n\
+             export class Stray extends other.Animal {}\n\
+             export class Own extends base.Plant {}\n\
+             export class Ext extends ext.Animal {}\n\
+             export class Fn extends base.mixin {}\n",
+        ),
+        (
+            "j.js",
+            "import * as base from './base';\nexport class JsDog extends base.Animal {}\n",
+        ),
+    ]);
+    let got: Vec<String> = (o.1.iter())
+        .filter(|e| e[1] == "inherits" || e[1] == "implements")
+        .map(|e| e.join(" "))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "d.ts:Cat inherits base.ts:$Pet",
+            "d.ts:Dog implements base.ts:Walker",
+            "d.ts:Dog inherits base.ts:Animal",
+            "d.ts:Far inherits base.ts:Animal",
+            "d.ts:Fast inherits base.ts:Walker",
+            "j.js:JsDog inherits base.ts:Animal",
+        ]
+    );
+}

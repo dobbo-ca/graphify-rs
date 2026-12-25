@@ -17,7 +17,7 @@ use gostd::strings::{bytes_trim_space, fields, to_upper};
 use super::builder::{Builder, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{DYN_IMPORT, Def, Imp, Result};
 use super::golang::{field_text, unquote};
-use super::jsnew::{JsNews, is_class_name};
+use super::jsnew::{JsNews, is_class_name, unparen};
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
 use super::resolve::recv_tail;
@@ -1078,16 +1078,24 @@ impl Js {
 
     /// Go `jsImp`: records an import or `export ... from` and the names it binds. An import
     /// entry is "name" or "name as local" (name "default" for the default clause); a re-export
-    /// entry is "name" or "name as exported", name being the one in the source module, "*" for
-    /// `export * as ns`. A plain `export *` has none.
+    /// entry is "name" or "name as exported", name being the one in the source module, "* as ns"
+    /// for `export * as ns`, which is a node as a const is (#863). A plain `export *` has none.
     fn js_imp(&mut self, n: Node<'_>, spec: &str, src: &[u8], export: bool) {
         self.b.imp_typed(spec, line(n), js_type_only_import(n));
         if spec.is_empty() {
             return;
         }
         let mut names: Vec<String> = Vec::new();
-        if child_by_kind(n, "namespace_export").is_some() {
+        if let Some(ns) = child_by_kind(n, "namespace_export") {
             names = vec!["*".to_string()];
+            if let Some(ns) = child_by_kind(ns, "identifier") {
+                let ns = node_text(ns, src);
+                if !degenerate_name(&ns) {
+                    names = vec![format!("* as {ns}")];
+                    let id = self.b.id(&[&ns]);
+                    self.const_def(&id, &ns, line(n));
+                }
+            }
         }
         if let Some(c) = child_by_kind(n, "export_clause") {
             for i in 0..c.named_child_count() {
@@ -1125,8 +1133,8 @@ impl Js {
     }
 
     /// Go `jsHeritage`: records the bases of a class or interface from its extends, implements
-    /// or bare JS heritage clause. Only a plain or generic name is bound: a qualified name or a
-    /// call names no declaration.
+    /// or bare JS heritage clause. Only a plain or generic name is bound, or one a module
+    /// qualifies (`ns.Base`, #863): a call names no declaration.
     fn js_heritage(&mut self, from_id: &str, clause: Node<'_>, src: &[u8]) {
         let rel = if clause.kind() == "implements_clause" {
             "implements"
@@ -1145,6 +1153,26 @@ impl Js {
                 self.b
                     .type_ref(from_id, &node_text(c, src), rel, line(clause));
             }
+            let (ns, name) = match c.kind() {
+                "member_expression" => ("object", "property"),
+                "nested_type_identifier" => ("module", "name"),
+                _ => continue,
+            };
+            let ns = c
+                .child_by_field_name(ns)
+                .filter(|q| q.kind() == "identifier");
+            let Some(ns) = ns.map(|q| node_text(q, src)) else {
+                continue;
+            };
+            if self.js_news.shadows(c, &ns) {
+                continue;
+            }
+            let before = self.b.res.type_refs.len();
+            self.b
+                .type_ref(from_id, &field_text(c, name, src), rel, line(clause));
+            if let Some(t) = self.b.res.type_refs.get_mut(before) {
+                t.qual = ns.as_ref().into();
+            }
         }
     }
 
@@ -1156,6 +1184,20 @@ impl Js {
         {
             d.returns = class.into();
         }
+    }
+
+    /// D-373 (#863): the class the static method `m` returns: the one its return type names, else
+    /// the one it makes.
+    fn js_static_returns(&self, m: Node<'_>, src: &[u8]) -> Option<String> {
+        let is = |k| child_by_kind(m, k).is_some();
+        if m.kind() != "method_definition" || is("get") || is("set") || is("async") || is("*") {
+            return None;
+        }
+        m.child_by_field_name("return_type")
+            .and_then(|t| ts_type_name(t, src))
+            .filter(|t| !js_type_param_in_scope(m, t, src) && !js_binds_type_param(m, t, src))
+            .or_else(|| self.js_news.returned_class(m, "", src))
+            .filter(|t| !JS_NEW_BUILTINS.contains(t.as_str()))
     }
 
     /// Go `jsFunc`.
@@ -1322,6 +1364,7 @@ impl Js {
             // An overload's node sits at its first signature.
             if !self.b.seen.contains(&mid) {
                 let owner = if in_err { "" } else { &name };
+                let returns = is_static.then(|| self.js_static_returns(m, src)).flatten();
                 self.b
                     .add_node(&mid, &format!("{owner}.{mname}()"), line(m));
                 self.b.res.defs.push(Def {
@@ -1331,12 +1374,17 @@ impl Js {
                     is_abstract: m.kind() != "method_definition" && !field_fn,
                     is_static,
                     is_instance: !is_static,
+                    returns: returns.unwrap_or_default().into(),
                     ..Def::default()
                 });
             } else if let Some(d) = self.b.res.defs.iter_mut().rev().find(|d| d.id == mid) {
                 // The implementation after overload signatures is no abstract method.
                 if m.kind() == "method_definition" || field_fn {
                     d.is_abstract = false;
+                }
+                // Overloads can return one class each.
+                if is_static {
+                    d.returns = String::new().into();
                 }
                 d.is_static |= is_static;
                 d.is_instance |= !is_static;
@@ -2795,9 +2843,9 @@ impl Js {
                         .child_by_field_name("object")
                         .is_some_and(|o| o.kind() == "identifier")
                         && self.js_news.shadows(c, &recv)
-                        && self.is_default_import(&recv)
+                        && self.is_import(&recv)
                     {
-                        // A local of the same name hides the default import: `#` keeps
+                        // A local of the same name hides the import: `#` keeps
                         // resolve from binding it through the import (the qualifier is the
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
@@ -2825,6 +2873,13 @@ impl Js {
                     {
                         // `recv` keeps its `#`, so a default import of the name stays hidden.
                         recv = format!("{JS_REQUIRE_RECV}{spec}\0{recv}");
+                    }
+                    // #863: `new C().m()` and `new ns.C().m()`.
+                    if let Some(t) = f
+                        .child_by_field_name("object")
+                        .and_then(|o| self.js_made_class(unparen(o), src))
+                    {
+                        recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
                     }
                     // `this.field.m()` (also `this.field!.m()`): the resolver binds to the
                     // declared type's `m`.
@@ -2893,14 +2948,35 @@ impl Js {
         }
     }
 
-    /// Whether `name` is the local name of a default or namespace import of this file.
-    fn is_default_import(&self, name: &str) -> bool {
+    /// The class `C` or `ns.C` that `n`, a `new C()`, makes, when no function or block around it
+    /// binds the name.
+    fn js_made_class(&self, n: Node<'_>, src: &[u8]) -> Option<String> {
+        let c = n
+            .child_by_field_name("constructor")
+            .filter(|_| n.kind() == "new_expression")?;
+        let root = match c.kind() {
+            "identifier" => c,
+            "member_expression" => c
+                .child_by_field_name("object")
+                .filter(|o| o.kind() == "identifier")?,
+            _ => return None,
+        };
+        let name = node_text(root, src);
+        if self.js_news.shadows(n, &name) {
+            return None;
+        }
+        if root != c {
+            return Some(format!("{name}.{}", field_text(c, "property", src)));
+        }
+        (!JS_NEW_BUILTINS.contains(name.as_ref())).then(|| name.into_owned())
+    }
+
+    /// Whether `name` is the local name of an import of this file.
+    fn is_import(&self, name: &str) -> bool {
         self.b.res.imps.iter().any(|im| {
             !im.export
-                && im.names.iter().any(|n| {
-                    n.strip_prefix("default as ") == Some(name)
-                        || n.strip_prefix("* as ") == Some(name)
-                })
+                && (im.names.iter())
+                    .any(|n| n.split_once(" as ").map_or(n.as_str(), |(_, l)| l) == name)
         })
     }
 

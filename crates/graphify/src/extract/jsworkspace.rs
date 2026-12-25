@@ -21,6 +21,11 @@ const CONDITIONS: [&str; 7] = [
 /// Upstream `_BUILD_OUTPUT_DIRS`.
 const BUILD_DIRS: [&str; 5] = ["dist", "build", "target", "out", "dist-protected"];
 
+/// Upstream `_is_build_output_dir`: `name` is a build directory, dot-prefixed or not (`.build`).
+fn is_build_dir(name: &str) -> bool {
+    BUILD_DIRS.contains(&name.strip_prefix('.').unwrap_or(name))
+}
+
 /// Separates a `paths` pattern from its targets in a config line.
 const SEP: char = '\u{1f}';
 
@@ -442,7 +447,10 @@ impl Workspaces {
                 if decl.is_empty() {
                     decl = t;
                 }
-            } else if in_dir(&t, dir).is_some_and(|r| BUILD_DIRS.iter().any(|b| under(r, b))) {
+            } else if in_dir(&t, dir)
+                .and_then(|r| r.split_once('/'))
+                .is_some_and(|(d, _)| is_build_dir(d))
+            {
                 if build.is_empty() {
                     build = t;
                 }
@@ -665,9 +673,11 @@ fn candidates(dir: &str, manifest: &Value, sub: &str) -> Vec<String> {
         let Some((first, rest)) = in_dir(c, dir).and_then(|r| r.split_once('/')) else {
             continue;
         };
-        if !BUILD_DIRS.contains(&first) {
+        if !is_build_dir(first) {
             continue;
         }
+        // tsc without `rootDir` keeps the `src/` level (`dist/src/sub.js`).
+        let rest = rest.strip_prefix("src/").unwrap_or(rest);
         let stem = [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs"]
             .iter()
             .find_map(|s| rest.strip_suffix(s))

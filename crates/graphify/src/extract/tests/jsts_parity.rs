@@ -856,6 +856,8 @@ interface J extends B2, Unknown {}
         &[
             ("use.ts:Aliased", "inherits", "m.ts:Base"),
             ("use.ts:ViaDef", "inherits", "m.ts:Dm"),
+            // Upstream 0.9.133 (#863).
+            ("use.ts:Q", "inherits", "m.ts:Nm"),
             ("use.ts:G", "inherits", "m.ts:Nm"),
             ("use.ts:Own", "inherits", "use.ts:Later"),
             ("use.ts:Own", "implements", "use.ts:Iface"),
@@ -867,7 +869,6 @@ interface J extends B2, Unknown {}
             ("use.ts:Amb", "inherits", "m.ts:Base"),
             ("use.ts:Amb", "inherits", "other.ts:Base"),
             ("use.ts:OfFn", "inherits", "m.ts:Fn()"),
-            ("use.ts:Q", "inherits", "m.ts:Nm"),
             ("use.ts:Call", "inherits", "m.ts:Base"),
         ],
     );

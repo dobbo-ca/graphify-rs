@@ -124,6 +124,33 @@ fn exports_conditions_wildcard_and_source_twins() {
     );
 }
 
+// Upstream 0.9.133 `test_js_import_resolution.py` (#5956; #863).
+#[test]
+fn a_dot_build_directory_and_a_kept_src_level_name_the_source() {
+    for target in [
+        ".build/sub.js",
+        ".dist/sub.js",
+        ".out/src/sub.js",
+        "dist/src/sub.js",
+    ] {
+        let manifest = format!(r#"{{"name":"a","exports":{{"./sub":{{"import":"./{target}"}}}}}}"#);
+        let built = format!("libs/a/{target}");
+        let main = ("main.ts", "import \"a/sub\";");
+        let root = ("package.json", r#"{"workspaces":["libs/*"]}"#);
+        let mut files = vec![root, ("libs/a/package.json", &manifest), main];
+        files.push((&built, HELLO));
+        assert_edges(
+            &files,
+            &[&format!("main.ts:main.ts imports_from {built}:sub.js")],
+        );
+        files.push(("libs/a/src/sub.ts", HELLO));
+        assert_edges(
+            &files,
+            &["main.ts:main.ts imports_from libs/a/src/sub.ts:sub.ts"],
+        );
+    }
+}
+
 #[test]
 fn pnpm_workspace_wins_over_package_json() {
     assert_edges(

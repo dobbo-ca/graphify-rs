@@ -52,6 +52,9 @@ pub(crate) struct JsMods<'a> {
     reex: HashMap<String, Vec<JsRe>>,
     /// File -> index in `results`, made by `is_fn`.
     by_file: Option<HashMap<String, usize>>,
+    /// #863: the id of `ns` in `export * as ns from './m'` -> the file of `./m`, and whether only
+    /// a workspace names it.
+    spaces: HashMap<String, (String, bool)>,
     /// File -> its exports of imported names, no `names`.
     exp: HashMap<String, Vec<Imp>>,
     /// Ids of the value defs (consts) of the JS/TS files: no call target.
@@ -75,6 +78,7 @@ impl<'a> JsMods<'a> {
             defaults: HashMap::new(),
             default_objs: HashMap::new(),
             reex: HashMap::new(),
+            spaces: HashMap::new(),
             by_file: None,
             exp: HashMap::new(),
             values: HashSet::new(),
@@ -113,6 +117,12 @@ impl<'a> JsMods<'a> {
                 for n in &im.names {
                     let (name, as_) = n.split_once(" as ").unwrap_or((n, ""));
                     let as_ = if as_.is_empty() { name } else { as_ };
+                    if name == "*"
+                        && !target.is_empty()
+                        && let Some(id) = type_defs(m.local_of(&r.file, as_), as_, id_file).first()
+                    {
+                        m.spaces.insert(id.to_string(), (target.clone(), ws));
+                    }
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
                         target: target.clone(),
                         name: name.to_string(),
@@ -374,20 +384,40 @@ impl<'a> JsMods<'a> {
     }
 
     /// graphify-rs-0gc.2: maps each local name `r` binds to a whole module (`import * as ns`,
-    /// `const m = require('./m')`) to the file it names.
+    /// `const m = require('./m')`) to the file it names. #863: also `import { ns }` of an
+    /// `export * as ns from './m'`.
     pub(crate) fn modules(&mut self, r: &Result, ws: bool) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for im in r.imps.iter().filter(|im| !im.export) {
-            let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("* as ")) else {
+            if self.spaces.is_empty() && !im.names.iter().any(|n| n.starts_with("* as ")) {
+                continue;
+            }
+            let Some((f, _)) = self.target(im).filter(|(_, by_ws)| ws || !by_ws) else {
                 continue;
             };
-            if let Some((f, by_ws)) = self.target(im)
-                && (ws || !by_ws)
-            {
-                out.insert(local.to_string(), f);
+            for n in &im.names {
+                let (name, local) = n.split_once(" as ").unwrap_or((n, n));
+                let file = if name == "*" {
+                    Some(f.clone())
+                } else {
+                    let id = self.def(&f, name, ws);
+                    let space = self.spaces.get(&id).filter(|(_, by_ws)| ws || !by_ws);
+                    space.map(|(t, _)| t.clone())
+                };
+                if let Some(file) = file {
+                    out.insert(local.to_string(), file);
+                }
             }
         }
         out
+    }
+
+    /// #863: whether `r` binds `name` by an import that names no file of the corpus.
+    pub(crate) fn outside(&self, r: &Result, name: &str) -> bool {
+        r.imps.iter().filter(|im| !im.export).any(|im| {
+            (im.names.iter()).any(|n| n.split_once(" as ").map_or(n.as_str(), |(_, l)| l) == name)
+                && self.target(im).is_none()
+        })
     }
 
     /// #569: the file of the relative `require(spec)` in `r`.
@@ -482,6 +512,16 @@ impl<'a> JsMods<'a> {
             }
             id
         };
+        if id.is_empty() || self.is_fn(&id) {
+            return String::new();
+        }
+        id
+    }
+
+    /// #863: the base `name` of a heritage clause that qualifies it by the module `file`
+    /// (`extends ns.Base`); a function is no base.
+    pub(crate) fn qualified_base(&mut self, file: &str, name: &str) -> String {
+        let id = self.def(file, name, true);
         if id.is_empty() || self.is_fn(&id) {
             return String::new();
         }

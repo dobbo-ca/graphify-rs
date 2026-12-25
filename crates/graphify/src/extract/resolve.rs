@@ -1366,6 +1366,7 @@ fn resolve_all(
                      py_use_mods: &mut HashMap<Key2, String>| {
         let imported = ImportedSet::new(&imp_targets);
         let js = !r.type_refs.is_empty() && js_like(&r.file);
+        let js_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
         let mut bound = if js { jm().bound(r) } else { HashMap::new() };
         if js && let Some(names) = ws_names.get(&r.file) {
             bound.extend(names.iter().map(|(n, (id, _))| (n.clone(), id.clone())));
@@ -1625,6 +1626,12 @@ fn resolve_all(
                         }
                     }
                 }
+            } else if js && !t.qual.is_empty() {
+                // #863: `extends ns.Base`.
+                let file = js_modules
+                    .get_or_init(|| jm().modules(r, true))
+                    .get(t.qual.as_str());
+                tgt = file.map_or(String::new(), |f| jm().qualified_base(f, &t.name));
             } else if js {
                 tgt = jm().supertype(t, r, &bound);
             } else if go_qual {
@@ -5623,7 +5630,7 @@ struct Binder<'a, 'j> {
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
 }
 
-impl<'a> Binder<'a, '_> {
+impl<'a, 'j> Binder<'a, 'j> {
     /// The index of `all`, when that is every definition of `name` and they are many.
     fn namesakes(&self, name: &str, all: &[Text]) -> Option<&Namesakes<'a>> {
         let i = [self.global_c, self.global]
@@ -6121,6 +6128,10 @@ impl<'a> Binder<'a, '_> {
         Some((ty, text(self.id_file, &id)))
     }
 
+    fn jm(&self) -> std::sync::MutexGuard<'_, JsMods<'j>> {
+        self.jm.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
     fn bind(&self, results: &[Cow<'_, Result>]) -> Vec<Vec<Edge>> {
         fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
@@ -6149,6 +6160,7 @@ impl<'a> Binder<'a, '_> {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
+            let js_bound: OnceCell<HashMap<String, String>> = OnceCell::new();
             // The crate roots that lead to the file; the same for each call in it (#371).
             let rs_roots: OnceCell<HashSet<String>> = OnceCell::new();
             // graphify-rs-0gc.41: `import m from './obj'; m.foo()` with `export default { foo() {} }`.
@@ -6156,15 +6168,10 @@ impl<'a> Binder<'a, '_> {
             // graphify-rs-0gc.2: `ns.f()` through `import * as ns` or `const ns = require('./m')`.
             let modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
+            let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let sym_imp = |id: &str| {
                 named
-                    .get_or_init(|| {
-                        let mut jm = self
-                            .jm
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        jm.bound(r).into_values().collect()
-                    })
+                    .get_or_init(|| js_bound().values().cloned().collect())
                     .contains(id)
             };
             // By callee: the candidates of the file, their index and, for Rust, those of a bare
@@ -6177,6 +6184,22 @@ impl<'a> Binder<'a, '_> {
             // functions share; a list of candidates to the nearest of them.
             let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
             let mut nearest: HashMap<(*const Text, usize), String> = HashMap::new();
+            let all_modules = || ws_modules.get_or_init(|| self.jm().modules(r, true));
+            // #863: the class that `C` or `ns.C` is in a JS/TS file: its own, else the one an
+            // import binds. "" is a name an import takes from outside the corpus.
+            let js_class = |name: &str| -> Option<String> {
+                if let Some((ns, name)) = name.split_once('.') {
+                    let file = all_modules().get(ns);
+                    return Some(file.map_or(String::new(), |f| self.jm().def(f, name, true)));
+                }
+                if let [id] = ids2(self.local, &r.file, name) {
+                    return Some(id.to_string());
+                }
+                if let Some(id) = js_bound().get(name) {
+                    return Some(id.clone());
+                }
+                self.jm().outside(r, name).then(String::new)
+            };
             let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
@@ -6394,7 +6417,24 @@ impl<'a> Binder<'a, '_> {
                     let mut fs = keep(ids2(self.local, &r.file, f), |id| {
                         text(owner, id).is_empty()
                     });
-                    if fs.is_empty() {
+                    if let Some((class, m)) = f.split_once('.') {
+                        // #863: `const s = Svc.create()`.
+                        let class = ws_names
+                            .and_then(|m| m.get(class))
+                            .map(|(id, _)| id.clone())
+                            .or_else(|| js_class(class))
+                            .unwrap_or_default();
+                        let id = self_target(
+                            &class,
+                            m,
+                            false,
+                            self.typed_methods,
+                            self.supers,
+                            self.open_super,
+                            [self.nested, self.stubs],
+                        );
+                        fs = vec![id.into()];
+                    } else if fs.is_empty() {
                         fs = keep(ids(self.global, f), sym_imp);
                     }
                     if let [id] = fs.as_slice()
@@ -6711,9 +6751,17 @@ impl<'a> Binder<'a, '_> {
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<Text> = ids2(self.local, typed_file, typed).to_vec();
+                    // #863: the import of the name says which class it is.
+                    let by_import = (cls.is_empty()
+                        && typed_file == r.file
+                        && langfamily::of(&r.file) == "jsts")
+                        .then(|| js_class(typed))
+                        .flatten();
                     // Rust: with a path, the file it names picks the class below, also past a
                     // namesake of the caller's file (`use crate::db::Pg as Db; struct Pg;`).
-                    if cls.is_empty() || !hint.is_empty() {
+                    if let Some(id) = by_import {
+                        cls = vec![id.into()];
+                    } else if cls.is_empty() || !hint.is_empty() {
                         // A Rust `use` path picks its files below, whatever the import
                         // graph holds: a root or nested `use` list gives it no edge.
                         cls = match hint {
@@ -6850,15 +6898,7 @@ impl<'a> Binder<'a, '_> {
                         if required.is_some() {
                             return None;
                         }
-                        ws_modules
-                            .get_or_init(|| {
-                                let mut jm = self
-                                    .jm
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                jm.modules(r, true)
-                            })
-                            .get(&c.recv)
+                        all_modules().get(&c.recv)
                     })
                 {
                     let mut jm = self

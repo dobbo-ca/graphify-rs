@@ -18,7 +18,8 @@ use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
 /// Marks a name a function binds to a relative module: `REQUIRE\0spec@end`.
 const REQUIRE: &str = "\x00rm:";
 
-/// Marks a name bound to what a function returns: `FACTORY\0name` (D-373).
+/// Marks a name bound to what a function returns: `FACTORY\0name`, or `FACTORY\0Class.name` for
+/// a static method (D-373).
 const FACTORY: &str = "\x00fc:";
 
 /// Marks a name destructured from `this`: `THIS_FIELD\0field@end`.
@@ -168,6 +169,70 @@ fn holder(n: Node<'_>) -> Option<&'static str> {
         .filter(|g| matches!(g.kind(), "internal_module" | "module"))
         .or(Some(p))
         .map(|p| p.kind())
+}
+
+/// `n` without the parentheses around it.
+pub(super) fn unparen(mut n: Node<'_>) -> Node<'_> {
+    while n.kind() == "parenthesized_expression"
+        && let Some(c) = n.named_child(0)
+    {
+        n = c;
+    }
+    n
+}
+
+/// Every `new` expression the value `v` can be, `None` when it can be anything else. In
+/// `x || (x = new T())` and `x ?? (x = new T())` the `x` holds what is assigned to it.
+fn made<'t>(v: Node<'t>, src: &[u8], out: &mut Vec<Node<'t>>) -> Option<()> {
+    let v = unparen(v);
+    let field = |f| v.child_by_field_name(f).map(unparen);
+    match v.kind() {
+        "new_expression" => out.push(v),
+        "assignment_expression" => made(field("right")?, src, out)?,
+        "ternary_expression" => {
+            made(field("consequence")?, src, out)?;
+            made(field("alternative")?, src, out)?;
+        }
+        "binary_expression" => {
+            let (left, right) = (field("left")?, field("right")?);
+            if !matches!(node_text(field("operator")?, src).as_ref(), "||" | "??") {
+                return None;
+            }
+            let kept = right.kind() == "assignment_expression"
+                && right
+                    .child_by_field_name("left")
+                    .is_some_and(|l| node_text(l, src) == node_text(left, src));
+            if !kept {
+                made(left, src, out)?;
+            }
+            made(right, src, out)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The function a call names: `make`, or `Class.make` of a capitalised name.
+fn factory_name(f: Node<'_>, src: &[u8]) -> Option<String> {
+    match f.kind() {
+        "identifier" => Some(node_text(f, src).into_owned()),
+        "member_expression" => {
+            let class = f
+                .child_by_field_name("object")
+                .filter(|o| o.kind() == "identifier")?;
+            let method = f
+                .child_by_field_name("property")
+                .filter(|p| p.kind() == "property_identifier")?;
+            let class = node_text(class, src);
+            is_class_name(&class).then(|| format!("{class}.{}", node_text(method, src)))
+        }
+        _ => None,
+    }
+}
+
+/// The name of the class or function that `f` of [`factory_name`] starts with.
+fn factory_root(f: &str) -> &str {
+    f.split('.').next().unwrap_or(f)
 }
 
 /// The value of each `return` of `n` itself, not of a function or class in it.
@@ -538,14 +603,14 @@ impl JsNews {
             }
         } else {
             // Last resort, after the alias and function-value forms: `const r: Repo = make()`,
-            // else `const r = make()` with `make` no local of a function or block (D-373).
+            // else `const r = make()` or `Class.make()` with that name no local of a function or
+            // block (D-373).
             annotated_class(n, "name", src).unwrap_or_else(|| {
                 value
                     .filter(|v| v.kind() == "call_expression")
                     .and_then(|v| v.child_by_field_name("function"))
-                    .filter(|f| f.kind() == "identifier")
-                    .map(|f| node_text(f, src).into_owned())
-                    .filter(|f| f != "require" && !self.shadows(n, f))
+                    .and_then(|f| factory_name(f, src))
+                    .filter(|f| f != "require" && !self.shadows(n, factory_root(f)))
                     .map(|f| format!("{FACTORY}\0{f}"))
                     .unwrap_or_default()
             })
@@ -658,11 +723,12 @@ impl JsNews {
     /// The function whose result `name` holds at `call`, when nothing assigns that function.
     pub(super) fn factory_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
         let f = self.lookup(call, name)?.strip_prefix(FACTORY)?;
-        f.strip_prefix('\0').filter(|f| !self.assigned.contains(*f))
+        f.strip_prefix('\0')
+            .filter(|f| !self.assigned.contains(factory_root(f)))
     }
 
     /// The class `T` when the function `f`, called `name`, is no generator and no `async`
-    /// function, and every one of its `return`s is `new T()`, `T` being no local of `f`.
+    /// function, and every one of its `return`s is `new T()` ([`made`]), `T` being no local of `f`.
     pub(super) fn returned_class(&self, f: Node<'_>, name: &str, src: &[u8]) -> Option<String> {
         if f.kind().starts_with("generator")
             || (0..f.child_count()).any(|i| f.child(i).is_some_and(|c| c.kind() == "async"))
@@ -678,14 +744,11 @@ impl JsNews {
             values.push(Some(body));
         }
         let mut class: Option<String> = None;
+        let mut news = Vec::new();
         for v in values {
-            let mut v = v?;
-            while v.kind() == "parenthesized_expression" {
-                v = v.named_child(0)?;
-            }
-            if v.kind() != "new_expression" {
-                return None;
-            }
+            made(v?, src, &mut news)?;
+        }
+        for v in news {
             let c = v
                 .child_by_field_name("constructor")
                 .filter(|c| c.kind() == "identifier")?;
