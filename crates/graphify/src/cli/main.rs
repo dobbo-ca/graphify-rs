@@ -817,6 +817,13 @@ pub(crate) fn write_outputs(
         (ext, hyper) = semantic_keep(root, &walk.raw, extract::join(nodes, edges));
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
+    // Only the semantic layer makes nodes that dedup may fold (D-471). `update` replays it from
+    // the cache, so it folds it as `build --semantic` did.
+    let folded = if sem.enabled || sem.keep {
+        graph::dedup(&mut nodes, &mut edges)
+    } else {
+        HashMap::new()
+    };
     let mut g = graph::build_parts(nodes, edges, workers);
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
@@ -830,6 +837,7 @@ pub(crate) fn write_outputs(
                 && Path::new(root).join(source).is_file())
     });
     carried.append(&mut hyper.hyperedges);
+    graph::remap_members(&mut carried, &folded);
     g.set_hyperedges(carried);
     // --no-cluster writes the raw extraction: every node lands with no community.
     let communities = if no_cluster {

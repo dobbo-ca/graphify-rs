@@ -49,3 +49,24 @@ fn update_keeps_hyperedges_and_drops_dead_members() {
     let graph = run(&t, &["cluster-only", "."]);
     assert!(graph.contains(want), "{graph}");
 }
+
+// Two notes name one concept: `update` folds them, and a hyperedge of the folded id follows.
+#[test]
+fn update_moves_hyperedge_members_onto_the_surviving_concept() {
+    let t = TempDir::new();
+    write(&t.join("doc.md"), "# Doc\n\ntext\n");
+    write(&t.join("other.md"), "# Other\n\ntext\n");
+    run(&t, &["build", "."]);
+    write(
+        &t.join("graphify-out/.graphify_semantic.json"),
+        r#"{"doc":{"hash":"old","nodes":[{"id":"concept_flux","label":"Flux Capacitor"}],
+"edges":[{"source":"doc","target":"concept_flux","relation":"cites"}]},
+"other":{"hash":"old","nodes":[{"id":"concept_flux_two","label":"flux capacitor"}],
+"edges":[{"source":"other","target":"concept_flux_two","relation":"cites"}],
+"hyperedges":[{"id":"h","nodes":["concept_flux_two","concept_flux"]}]}}"#,
+    );
+    let graph = run(&t, &["update", "."]);
+    assert!(!graph.contains("concept_flux_two"), "{graph}");
+    let want = r#""nodes":["concept_flux"],"source_file":"other.md""#;
+    assert!(graph.contains(want), "{graph}");
+}
