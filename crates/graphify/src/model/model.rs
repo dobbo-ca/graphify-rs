@@ -87,6 +87,9 @@ pub struct Edge {
     pub confidence_score: f64,
     /// D-424: upstream's `context`, where the extraction knows it; see [`context_of`].
     pub context: &'static str,
+    /// #872: upstream's `declared_predicates` of a Markdown reference, each as `predicate L3`,
+    /// joined by a space. Set when the reference is resolved; graph.json alone holds it.
+    pub predicates: Text,
 }
 
 /// The `context` values [`Edge`] holds; any other text is no context.

@@ -457,7 +457,7 @@ pub(super) fn write_json(
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
-        append_json_link(b, &to_json_link(&edges[i]))
+        append_json_link(b, &to_json_link(&edges[i]), &edges[i].predicates)
     })?;
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
@@ -585,8 +585,9 @@ fn append_json_node(b: &mut Vec<u8>, n: &JsonNode, stub: bool) -> Result<(), Jso
     Ok(())
 }
 
-/// Go `appendJSONLink` (`export.go:253`).
-fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
+/// Go `appendJSONLink` (`export.go:253`). `predicates` is [`Edge::predicates`]; no export reads
+/// them back, so [`JsonLink`] does not decode them.
+fn append_json_link(b: &mut Vec<u8>, l: &JsonLink, predicates: &str) -> Result<(), JsonError> {
     b.extend_from_slice(b",\n    {\n      \"source\": ");
     append_json_string(b, &l.source);
     b.extend_from_slice(b",\n      \"target\": ");
@@ -598,6 +599,21 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
     if !l.context.is_empty() {
         b.extend_from_slice(b",\n      \"context\": ");
         append_json_string(b, &l.context);
+    }
+    if !predicates.is_empty() {
+        b.extend_from_slice(b",\n      \"declared_predicates\": [");
+        let mut words = predicates.split(' ');
+        let mut sep = "";
+        while let (Some(p), Some(at)) = (words.next(), words.next()) {
+            b.extend_from_slice(sep.as_bytes());
+            b.extend_from_slice(b"\n        {\n          \"predicate\": ");
+            append_json_string(b, p);
+            b.extend_from_slice(b",\n          \"source_location\": ");
+            append_json_string(b, at);
+            b.extend_from_slice(b"\n        }");
+            sep = ",";
+        }
+        b.extend_from_slice(b"\n      ]");
     }
     if l.type_only {
         b.extend_from_slice(b",\n      \"type_only\": true");

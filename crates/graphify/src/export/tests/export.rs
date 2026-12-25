@@ -1045,3 +1045,24 @@ fn read_hyperedges_skips_a_bom() {
     std::fs::write(&path, "\u{feff}{\"hyperedges\":[{\"id\":\"h\"}]}").expect("write");
     assert_eq!(crate::export::read_hyperedges(&path).len(), 1);
 }
+
+// #872: a Markdown reference writes its predicates as upstream's `declared_predicates`.
+#[test]
+fn test_link_declared_predicates() {
+    let mut g = graph_of_size(2);
+    let ids = g.node_ids().to_vec();
+    g.add_edge(Edge {
+        source: ids[0],
+        target: ids[1],
+        relation: Relation::REFERENCES,
+        predicates: "supports L3 is_a L4".into(),
+        ..Edge::default()
+    });
+    let d = TempDir::new();
+    let path = d.path().join("graph.json");
+    to_json_at(&g, &BTreeMap::new(), &path, "", false).unwrap();
+    let links = raw_links(&fs::read(&path).unwrap());
+    let want = r#"[{"predicate":"supports","source_location":"L3"},{"predicate":"is_a","source_location":"L4"}]"#;
+    let want: Value = unmarshal(want.as_bytes()).unwrap();
+    assert_eq!(links[0]["declared_predicates"], want);
+}

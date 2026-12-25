@@ -38,6 +38,8 @@ fn full() -> Result {
         weight: f64::from(n) / 4.0,
         confidence_score: f64::from(n) / 8.0,
         context: "",
+        // only a resolved edge has any
+        predicates: "".into(),
     };
     let s = |n: u32| format!("s{n}");
     Result {
@@ -211,6 +213,7 @@ fn full() -> Result {
                 wiki: true,
                 cite_only: false,
                 definition: false,
+                predicate: s(3),
             },
             MdRef {
                 from_id: s(5),

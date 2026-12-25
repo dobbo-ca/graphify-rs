@@ -8,7 +8,7 @@
 //! set).
 
 use std::borrow::{Borrow, Cow};
-use std::cell::{OnceCell, Ref, RefCell};
+use std::cell::{LazyCell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -7243,6 +7243,13 @@ static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
     )
 });
 
+/// Upstream `_MD_PATH_MENTION_RE` (#872): `src/mod.py::Widget::render`, a file and a chain of names.
+static MD_PATH_MENTION: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"^([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+)::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)(?:\(\))?$",
+    )
+});
+
 /// Go `mdCodeSep`: splits a qualified code span into its segments.
 static MD_CODE_SEP: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"::|\.|\\"));
 
@@ -7438,6 +7445,71 @@ fn match_cited_file(
     hits.next().is_none().then(|| (*one).to_string())
 }
 
+/// The code nodes and owners a [`MD_PATH_MENTION`] is looked up in.
+#[derive(Default)]
+struct PathSymbols<'a> {
+    /// (file, name) -> ids, those without a def too: they make a name a tie. A value makes none.
+    ids: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+    /// contained id -> the ids containing it
+    parents: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+impl<'a> PathSymbols<'a> {
+    fn new(results: &'a [Cow<'_, Result>], value: &HashSet<Text>) -> Self {
+        let mut s = Self::default();
+        for r in results {
+            for n in &r.nodes {
+                if n.file_type != "code"
+                    || value.contains(n.id.as_str())
+                    || crate::model::is_value(&n.attributes)
+                    || path::base(&n.source_file) == n.label
+                {
+                    continue;
+                }
+                let label = n.label.trim_end_matches("()");
+                let name = label.rsplit(['.', ':']).next().unwrap_or(label);
+                let ids = s.ids.entry((&n.source_file, name)).or_default();
+                ids.insert(&n.id);
+            }
+            for e in &r.edges {
+                if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
+                    s.parents.entry(&e.target).or_default().insert(&e.source);
+                }
+            }
+        }
+        s
+    }
+
+    fn owners(&self, ids: &HashSet<&'a str>) -> HashSet<&'a str> {
+        ids.iter()
+            .filter_map(|id| self.parents.get(id))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Upstream `_resolve_chain`: the one node of `file` that `Outer::name` names, each
+    /// written owner being the direct owner, or "". A class wins over its own constructor.
+    fn resolve(&self, file: &str, chain: &str) -> &'a str {
+        let named = |n: &str| self.ids.get(&(file, n)).cloned().unwrap_or_default();
+        let mut names = chain.rsplit("::");
+        let mut ids = named(names.next().unwrap_or(""));
+        for (depth, owner) in names.enumerate() {
+            let wanted = named(owner);
+            ids.retain(|id| {
+                let up = (0..=depth).fold(HashSet::from([*id]), |at, _| self.owners(&at));
+                !up.is_disjoint(&wanted)
+            });
+        }
+        let all = ids.clone();
+        ids.retain(|id| self.owners(&HashSet::from([*id])).is_disjoint(&all));
+        match ids.len() {
+            1 => ids.into_iter().next().unwrap_or(""),
+            _ => "",
+        }
+    }
+}
+
 /// Whether the section chain of a span names evidence for a bare function or method span: a method needs its
 /// owner cited; a function needs a distinct identifier, or its file or a sibling definition of
 /// its file cited.
@@ -7489,6 +7561,8 @@ fn resolve_markdown(
 ) -> Vec<Edge> {
     let mut out = Vec::new();
     let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
+    let mut declared: HashMap<usize, Vec<String>> = HashMap::new(); // the predicates of `out[i]`
+    let mut linked: HashMap<(Text, Text), usize> = HashMap::new(); // a link's place in `out`
     let any = results.iter().any(|r| !r.md_refs.is_empty());
     let defs: HashMap<&str, &Def> = results
         .iter()
@@ -7532,6 +7606,7 @@ fn resolve_markdown(
             by_base.entry(path::base(f)).or_default().push(f);
         }
     }
+    let symbols = LazyCell::new(|| PathSymbols::new(results, value));
     for r in results.iter().filter(|r| !r.md_refs.is_empty()) {
         // First pass (upstream `cited_targets`): what each section names without needing
         // evidence: the files it links or quotes, and the definitions a qualified span, a
@@ -7563,6 +7638,19 @@ fn resolve_markdown(
                     cited_files.entry(sec).or_default().insert(tgt.clone());
                 }
                 hits.push((tgt, String::new(), false));
+                continue;
+            }
+            // #872: `file::Name` names its file and binds only there, with no more evidence.
+            if let Some(c) = MD_PATH_MENTION.find_string_submatch(&m.target) {
+                let mut id = "";
+                if let Some(f) = match_cited_file(&m.file, c[1].unwrap_or(""), corpus, &by_base) {
+                    id = symbols.resolve(&f, c[2].unwrap_or(""));
+                    cited_files.entry(sec).or_default().insert(f);
+                }
+                if !id.is_empty() {
+                    cited_ids.entry(sec).or_default().insert(id.to_string());
+                }
+                hits.push((tgt, id.to_string(), false));
                 continue;
             }
             // Not a markdown link: a span quoting a corpus file is evidence, not an edge. A
@@ -7613,22 +7701,36 @@ fn resolve_markdown(
                 continue;
             }
             if !tgt.is_empty() {
+                let source: Text = (&m.from_id).into();
+                // D-158: a source file's node id keeps its extension.
+                let target: Text = page_ids
+                    .get(tgt.as_str())
+                    .map_or_else(
+                        || {
+                            make_id(&[if is_markdown(&tgt) {
+                                no_ext(&tgt)
+                            } else {
+                                &tgt
+                            }])
+                        },
+                        |id| (*id).to_string(),
+                    )
+                    .into();
+                // One edge per linked page, at its first link, with each predicate declared for
+                // it (#872).
+                let at = *linked.entry((source, target)).or_insert(out.len());
+                if !m.predicate.is_empty() && is_markdown(&tgt) {
+                    declared
+                        .entry(at)
+                        .or_default()
+                        .push(format!("{} {}", m.predicate, m.loc));
+                }
+                if at < out.len() {
+                    continue;
+                }
                 out.push(Edge {
-                    source: (&m.from_id).into(),
-                    // D-158: a source file's node id keeps its extension.
-                    target: page_ids
-                        .get(tgt.as_str())
-                        .map_or_else(
-                            || {
-                                make_id(&[if is_markdown(&tgt) {
-                                    no_ext(&tgt)
-                                } else {
-                                    &tgt
-                                }])
-                            },
-                            |id| (*id).to_string(),
-                        )
-                        .into(),
+                    source,
+                    target,
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
@@ -7665,6 +7767,10 @@ fn resolve_markdown(
                 ..Edge::default()
             });
         }
+    }
+
+    for (at, p) in declared {
+        out[at].predicates = p.join(" ").into();
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.
