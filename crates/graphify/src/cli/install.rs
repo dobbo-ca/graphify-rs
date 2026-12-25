@@ -13,7 +13,7 @@ use crate::detect::go_lossy;
 use crate::fsutil;
 
 /// Each platform and its skill directory under `$HOME`, in upstream's order. `gemini` and
-/// `cursor` are not here: upstream installs more than a skill for them.
+/// `cursor` install more than a skill (`platform.rs`); `cursor` has none.
 const PLATFORMS: &[(&str, &str)] = &[
     ("claude", ".claude/skills/graphify"),
     ("codex", ".codex/skills/graphify"),
@@ -37,6 +37,8 @@ const PLATFORMS: &[(&str, &str)] = &[
     ("amp", ".config/agents/skills/graphify"),
     ("agents", ".agents/skills/graphify"),
     ("devin", ".config/devin/skills/graphify"),
+    ("gemini", ".gemini/skills/graphify"),
+    ("cursor", ""),
 ];
 
 const USAGE: &str = "usage: graphify install [--uninstall] [--platform P]";
@@ -45,6 +47,13 @@ const USAGE: &str = "usage: graphify install [--uninstall] [--platform P]";
 pub fn cmd_install(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
     // Go `os.UserHomeDir` on unix.
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    // upstream `install()`: gemini and cursor are their own `<platform> install`
+    if !args.iter().any(|a| a == "-h" || a == "--help")
+        && let Ok((name @ ("gemini" | "cursor"), _, uninstall)) = usage(args)
+    {
+        let verb = if uninstall { "uninstall" } else { "install" };
+        return super::platform::cmd_platform(name.as_bytes(), &[verb.into()], stdout);
+    }
     let (home, config) = (var("HOME"), var("CLAUDE_CONFIG_DIR"));
     install_in(home.as_deref(), config.as_deref(), args, stdout)
 }
@@ -132,7 +141,7 @@ fn retire_upstream(skill_dir: &Path, stdout: Out<'_>) -> Result<(), Error> {
 /// Go `cmdInstall` with `$HOME` and `$CLAUDE_CONFIG_DIR` given, so a test can give it a TempDir
 /// (Go's `t.Setenv("HOME", ...)`; `std::env::set_var` is unsafe in edition 2024). The usage check
 /// comes before any write.
-fn install_in(
+pub(super) fn install_in(
     home: Option<&OsStr>,
     config: Option<&OsStr>,
     args: &[OsString],

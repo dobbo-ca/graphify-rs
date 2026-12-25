@@ -30,6 +30,8 @@ Off by default. `GRAPHIFY_QUERY_LOG=<path>` (or `GRAPHIFY_QUERY_LOG_ENABLE=1`, f
 
 Run `graphify claude install` inside a project to add the hook to its `.claude/settings.json` and a `## graphify` section to its `CLAUDE.md` (or the `AGENTS.md` Claude Code reads); `graphify claude uninstall` takes both out. Nothing outside the project is edited: a file that a link leads out of the project, or into `$CLAUDE_CONFIG_DIR` or `~/.claude`, is refused and nothing changes.
 
+For other agents, `graphify <agent> install` (codex, opencode, gemini, cursor, kiro and others; `graphify --help` lists them) writes the project's rules file, hook or plugin and, for some, a skill in your home directory; `uninstall` takes them out.
+
 `graphify hook-guard search` points an agent's code search (Grep, or `grep`/`rg`/`find` in Bash) at the graph. It never changes your code or settings, never blocks, and speaks at most 5 times per agent (`GRAPHIFY_HOOK_NUDGE_CAP`; no cap if the counter directory is a symlink). To add only the hook by hand, put this entry in `hooks.PreToolUse` in your `.claude/settings.json`; add `graphify-out/cache/` to `.gitignore` if you commit `graphify-out`.
 
 ```json

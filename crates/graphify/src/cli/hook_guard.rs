@@ -78,10 +78,19 @@ graph answers; grep finds exact text in files the graph has already named.";
 const HINT_MAX_NODES: usize = 5;
 const HINT_GRAPH_MAX_BYTES: u64 = 24 << 20;
 
-/// `hook-guard <kind> [--strict]`. Only `search` speaks: hooks that upstream `claude install`
-/// committed also call `read` and `compact`, which must do nothing here.
+/// `hook-guard <kind> [--strict]`. `search` and `gemini` speak: hooks that upstream `claude
+/// install` committed also call `read` and `compact`, which must do nothing here.
 pub(super) fn cmd_hook_guard(rest: &[std::ffi::OsString], stdout: Out<'_>) -> Result<(), Error> {
-    if rest.first().is_some_and(|k| k == "search") {
+    if rest.first().is_some_and(|k| k == "gemini") {
+        // Gemini CLI's BeforeTool hook must always decide, or the tool is blocked.
+        let mut b = br#"{"decision":"allow""#.to_vec();
+        if Path::new(&out_dir()).join("graph.json").is_file() {
+            b.extend_from_slice(br#","additionalContext":"#);
+            json::append_string(&mut b, NUDGE.as_bytes(), false);
+        }
+        b.push(b'}');
+        let _ = stdout.write_all(&b);
+    } else if rest.first().is_some_and(|k| k == "search") {
         // A bug must not surface as a failed hook.
         if let Ok(Some(text)) = std::panic::catch_unwind(search) {
             let mut b =
