@@ -44,7 +44,7 @@ fn test_merge_unions_nodes_and_edges() {
 ]}"#,
     );
 
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let g = load_merged(&current);
     assert_eq!(g.nodes.len(), 3, "nodes, want 3 (a, b deduped, c)");
     assert_eq!(g.links.len(), 2, "links, want 2");
@@ -60,7 +60,7 @@ fn test_merge_driver_compact_output() {
 "links":[]}"#;
     let (_c, current) = write_file(doc);
     let (_o, other) = write_file(doc);
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let out = fs::read_to_string(&current).expect("read");
     assert!(
         out.starts_with(
@@ -90,7 +90,7 @@ fn test_merge_keeps_both_directions_and_relations() {
 ]}"#,
     );
 
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let g = load_merged(&current);
     // a->b calls (deduped), b->a calls, a->b imports = 3.
     assert_eq!(
@@ -109,7 +109,7 @@ fn test_merge_preserves_node_attributes() {
     );
     let (_o, other) =
         write_file(r#"{"directed":true,"multigraph":false,"graph":{},"nodes":[],"links":[]}"#);
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
     for want in [r#""community":2"#, r#""confidence_score":0.5"#] {
         assert!(
@@ -133,7 +133,7 @@ fn test_merge_preserves_provenance_and_hyperedges() {
 "nodes":[{"id":"b","label":"b()"}],"links":[],
 "hyperedges":[],"built_at_commit":"def456"}"#,
     );
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
     for want in [
         r#""hyperedges":["#,
@@ -152,7 +152,7 @@ fn test_merge_rejects_corrupt_input() {
     let (_c, current) = write_file(r#"{"directed":true,"nodes":[],"links":[]}"#);
     let (_o, other) = write_file("{not json");
     assert!(
-        merge(&current, &other).is_err(),
+        merge(Path::new(""), &current, &other).is_err(),
         "expected error on corrupt other graph, got nil"
     );
 }
@@ -162,7 +162,7 @@ fn test_merge_missing_file() {
     let (_c, current) = write_file(r#"{"directed":true,"nodes":[],"links":[]}"#);
     let missing = TempDir::new();
     assert!(
-        merge(&current, &missing.join("nope.json")).is_err(),
+        merge(Path::new(""), &current, &missing.join("nope.json")).is_err(),
         "expected error on missing other graph, got nil"
     );
 }
@@ -179,7 +179,7 @@ fn test_merge_rejects_too_many_nodes() {
     b.push_str(r#"],"links":[]}"#);
     let (_c, current) = write_file(&b);
     let (_o, other) = write_file(r#"{"directed":true,"nodes":[],"links":[]}"#);
-    match merge(&current, &other) {
+    match merge(Path::new(""), &current, &other) {
         Err(e) if e.to_string().contains("node cap") => {}
         r => panic!("expected node-cap error, got {r:?}"),
     }
@@ -198,9 +198,51 @@ fn test_merge_unions_hyperedges() {
         r#"{{"nodes":[],"links":[],
 "graph":{{"hyperedges":[{{"id":"h1","label":"theirs","source_file":"a.md"}},{new}]}}}}"#
     ));
-    merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
     let compact = data.replace([' ', '\n'], "");
     let union = format!(r#""hyperedges":[{mine},{new}]"#);
     assert_eq!(compact.matches(&union).count(), 2, "{data}");
+}
+
+// The base tells a deletion from an addition, and which side edited.
+#[test]
+fn test_merge_hyperedges_three_way() {
+    let file = |list: &str| {
+        write_file(&format!(
+            r#"{{"nodes":[],"links":[],"hyperedges":[{list}]}}"#
+        ))
+    };
+    let (_b, base) = file(r#"{"id":"gone"},{"id":"cut"},{"id":"edit","v":1},{"id":"kept","v":1}"#);
+    let (_c, current) = file(r#"{"id":"cut"},{"id":"edit","v":1}"#);
+    let (_o, other) = file(r#"{"id":"gone"},{"id":"edit","v":2},{"id":"kept","v":2}"#);
+    merge(&base, &current, &other).unwrap_or_else(|e| panic!("{e}"));
+    let data = fs::read_to_string(&current).expect("read merged");
+    let compact = data.replace([' ', '\n'], "");
+    // Each side's deletion holds; other's edit wins; an edit beats a deletion.
+    let want = r#""hyperedges":[{"id":"edit","v":2},{"id":"kept","v":2}]"#;
+    assert!(compact.contains(want), "{data}");
+}
+
+// Both slots are read, and a shape that cannot be read is a conflict, not a silent loss.
+#[test]
+fn test_merge_hyperedges_reads_every_slot_or_fails() {
+    let (_c, current) = write_file(
+        r#"{"nodes":[],"links":[],"graph":{"hyperedges":[]},"hyperedges":[{"id":"h1"}]}"#,
+    );
+    let (_o, other) = write_file(
+        r#"{"nodes":[],"links":[],"graph":{"hyperedges":[{"id":"h3"}]},"hyperedges":[{"id":"h2"}]}"#,
+    );
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
+    let data = fs::read_to_string(&current).expect("read merged");
+    let compact = data.replace([' ', '\n'], "");
+    let want = r#""hyperedges":[{"id":"h1"},{"id":"h2"},{"id":"h3"}]"#;
+    assert_eq!(compact.matches(want).count(), 2, "{data}");
+
+    for bad in [r#"{"h1":{}}"#, "[1e400]"] {
+        let text = format!(r#"{{"nodes":[],"links":[],"hyperedges":{bad}}}"#);
+        let (_c, current) = write_file(&text);
+        assert!(merge(Path::new(""), &current, &other).is_err(), "{bad}");
+        assert_eq!(fs::read_to_string(&current).expect("read"), text);
+    }
 }

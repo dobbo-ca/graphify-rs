@@ -352,6 +352,24 @@ fn corpus_check(b: &mut String, c: &Corpus) {
     }
 }
 
+/// [`md`], plus emphasis and the two link forms GFM makes of bare text. A `_` between two
+/// letters or digits is no emphasis, so node ids stay as they are.
+fn inline(s: &str) -> String {
+    let chars: Vec<char> = md(s).chars().collect();
+    let word = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    };
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '*' | '~') || c == '_' && !(word(i.checked_sub(1)) && word(Some(i + 1))) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.replace("://", "\\://").replace("www.", "www\\.")
+}
+
 /// Upstream `report.py`'s `## Hyperedges`; no section without one. Label, ids and confidence
 /// are model text, so none of them can start a line or Markdown markup (D-466).
 fn hyperedges(b: &mut String, g: &Graph) {
@@ -359,7 +377,7 @@ fn hyperedges(b: &mut String, g: &Graph) {
         return;
     }
     let text = |v: Option<&Value>| match v {
-        Some(Value::String(s)) => md(&sanitize_label(s)),
+        Some(Value::String(s)) => inline(&sanitize_label(s)),
         _ => String::new(),
     };
     writeln!(b).unwrap();

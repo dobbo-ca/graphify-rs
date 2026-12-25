@@ -1,12 +1,12 @@
 //! Port of `merge.go`: the git merge driver for graph.json, the node and edge union of two files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use gostd::json::{self, RawMessage, Value};
 
 use super::query::{Error, parsing, read_file};
-use crate::export::{hyperedge_source, read_hyperedges};
+use crate::export::hyperedge_source;
 use crate::goerr::path_error;
 
 /// Go `mergeMaxBytes`.
@@ -60,10 +60,125 @@ gostd::json_fields!(decode LinkKey, "query.linkKey", {
     relation => "relation",
 });
 
+/// One hyperedge: the bytes to write, and the value to compare.
+type Hyperedge = (RawMessage, Value);
+
+#[derive(Default)]
+struct HyperSlot {
+    hyperedges: RawMessage,
+}
+
+gostd::json_fields!(decode HyperSlot, "query.hyperSlot", { hyperedges => "hyperedges" });
+
+fn encode<T: json::Marshal>(v: &T) -> Result<RawMessage, Error> {
+    json::marshal(v)
+        .map(RawMessage)
+        .map_err(|e| Error::Other(e.to_string()))
+}
+
+fn decode_value(path: &Path, raw: &RawMessage) -> Result<Value, Error> {
+    json::unmarshal(&raw.0).map_err(|e| parsing(path, &e))
+}
+
+fn absent(raw: &RawMessage) -> bool {
+    raw.0.is_empty() || raw.0 == b"null"
+}
+
+/// The `graph` object, when it has a `hyperedges` slot.
+fn hyperedge_attrs(path: &Path, graph: &RawMessage) -> Result<Option<Value>, Error> {
+    let slot: HyperSlot = match json::unmarshal(&graph.0) {
+        Ok(slot) => slot,
+        // Not an object: there is no slot.
+        Err(_) => return Ok(None),
+    };
+    if slot.hyperedges.0.is_empty() {
+        return Ok(None);
+    }
+    decode_value(path, graph).map(Some)
+}
+
+/// The hyperedges of both slots of one file. A shape that cannot be read is an error, so git
+/// reports a conflict and no data goes.
+fn hyperedges(path: &Path, g: &RawGraph) -> Result<Vec<Hyperedge>, Error> {
+    let slot: HyperSlot = json::unmarshal(&g.graph.0).unwrap_or_default();
+    let mut out: Vec<Hyperedge> = Vec::new();
+    for list in [&g.hyperedges, &slot.hyperedges] {
+        if absent(list) {
+            continue;
+        }
+        let raws: Vec<RawMessage> = json::unmarshal(&list.0).map_err(|e| parsing(path, &e))?;
+        let had = out.len();
+        for raw in raws {
+            let value = decode_value(path, &raw)?;
+            if !out[..had].iter().any(|(_, v)| *v == value) {
+                out.push((raw, value));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Upstream's identity (#3981): (id, source_file). One without an id is only itself.
+fn hyper_key(h: &Value) -> Vec<u8> {
+    let id = match h {
+        Value::Object(m) => m
+            .get("id")
+            .filter(|v| matches!(v, Value::String(s) if !s.is_empty())),
+        _ => None,
+    };
+    let id = id.map(|id| Value::Array(vec![id.clone(), Value::String(hyperedge_source(h).into())]));
+    json::marshal(id.as_ref().unwrap_or(h)).unwrap_or_default()
+}
+
+fn by_key(list: &[Hyperedge]) -> HashMap<Vec<u8>, Vec<&Hyperedge>> {
+    let mut out: HashMap<_, Vec<_>> = HashMap::new();
+    for h in list {
+        out.entry(hyper_key(&h.1)).or_default().push(h);
+    }
+    out
+}
+
+fn same(a: Option<&Vec<&Hyperedge>>, b: Option<&Vec<&Hyperedge>>) -> bool {
+    let values = |x: Option<&Vec<&Hyperedge>>| {
+        x.into_iter()
+            .flatten()
+            .map(|h| h.1.clone())
+            .collect::<Vec<_>>()
+    };
+    values(a) == values(b)
+}
+
+/// The three-way union, key by key: the side that changed a key from the base wins, so a
+/// deletion or an edit on one side holds. Where both changed it, current wins, but an edit beats
+/// a deletion.
+fn merge_hyperedges(
+    base: &[Hyperedge],
+    mine: Vec<Hyperedge>,
+    theirs: Vec<Hyperedge>,
+) -> Vec<RawMessage> {
+    let (base, ours, other) = (by_key(base), by_key(&mine), by_key(&theirs));
+    let mut out = Vec::new();
+    let mut done = HashSet::new();
+    for h in mine.iter().chain(&theirs) {
+        let k = hyper_key(&h.1);
+        if !done.insert(k.clone()) {
+            continue;
+        }
+        let (b, c, o) = (base.get(&k), ours.get(&k), other.get(&k));
+        let take = if same(c, b) || c.is_none() && !same(o, b) {
+            o
+        } else {
+            c
+        };
+        out.extend(take.into_iter().flatten().map(|h| h.0.clone()));
+    }
+    out
+}
+
 /// Go `Merge`: writes the union of `current` and `other` to `current` (nodes by id, current
-/// wins; edges by (source, target, relation); hyperedges by (id, source_file)), or fails on
+/// wins; edges by (source, target, relation); hyperedges three-way against `base`), or fails on
 /// corrupt or oversized input.
-pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
+pub fn merge(base: &Path, current: &Path, other: &Path) -> Result<(), Error> {
     let cur = load_raw_graph(current)?;
     let oth = load_raw_graph(other)?;
 
@@ -93,46 +208,22 @@ pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
         }
     }
 
-    // Upstream `merge-graphs` (#2484): both sides' hyperedges, written to the top level and to a
-    // `graph.hyperedges` slot that current already has. All of current's stay; one of other's is
-    // dropped when current has its (id, source_file), upstream's identity (#3981).
-    let key = |h: &Value| {
-        let id = match h {
-            Value::Object(m) => m
-                .get("id")
-                .filter(|v| matches!(v, Value::String(s) if !s.is_empty())),
-            _ => None,
-        };
-        let id =
-            id.map(|id| Value::Array(vec![id.clone(), Value::String(hyperedge_source(h).into())]));
-        // One without an id is only a duplicate of an equal one.
-        json::marshal(id.as_ref().unwrap_or(h)).map_err(|e| Error::Other(e.to_string()))
-    };
-    let mut hyperedges = read_hyperedges(current);
-    let have = hyperedges
-        .iter()
-        .map(key)
-        .collect::<Result<HashSet<_>, _>>()?;
-    for h in read_hyperedges(other) {
-        if !have.contains(&key(&h)?) {
-            hyperedges.push(h);
-        }
-    }
+    let (mine, theirs) = (hyperedges(current, &cur)?, hyperedges(other, &oth)?);
     let (mut graph, mut top) = (cur.graph, cur.hyperedges);
-    if !hyperedges.is_empty() {
-        let raw = |v: &Value| {
-            json::marshal(v)
-                .map(RawMessage)
-                .map_err(|e| Error::Other(e.to_string()))
+    if !mine.is_empty() || !theirs.is_empty() {
+        // git hands an empty base for a file that both sides added.
+        let base = match std::fs::metadata(base) {
+            Ok(m) if m.len() > 0 => hyperedges(base, &load_raw_graph(base)?)?,
+            _ => Vec::new(),
         };
-        let union = Value::Array(hyperedges);
-        top = raw(&union)?;
-        if let Ok(mut attrs) = json::unmarshal::<Value>(&graph.0)
+        let union = merge_hyperedges(&base, mine, theirs);
+        top = encode(&union)?;
+        // A `graph.hyperedges` slot that current already has holds the same list.
+        if let Some(mut attrs) = hyperedge_attrs(current, &graph)?
             && let Value::Object(m) = &mut attrs
-            && m.contains_key("hyperedges")
         {
-            m.insert("hyperedges".into(), union);
-            graph = raw(&attrs)?;
+            m.insert("hyperedges".into(), decode_value(current, &top)?);
+            graph = encode(&attrs)?;
         }
     }
 

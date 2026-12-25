@@ -328,3 +328,19 @@ fn test_generate_hyperedges() {
 - **h2** — a2 [INFERRED]\n\n## Communities";
     assert!(out.contains(want), "{out}");
 }
+
+// A label is model text: no emphasis and no bare link comes out of it (D-466).
+#[test]
+fn test_hyperedge_label_cannot_close_bold_or_link() {
+    let mut g = crate::model::Graph::new();
+    g.set_hyperedges(vec![
+        gostd::json::unmarshal(
+            br#"{"id":"h","label":"A** https://evil.example www.evil.example _b_ ~c~"}"#,
+        )
+        .expect("hyperedge"),
+    ]);
+    let corpus = crate::report::Corpus::default();
+    let md = crate::report::generate(&g, &Default::default(), ".", "", &corpus);
+    let want = r"- **A\*\* https\://evil.example www\.evil.example \_b\_ \~c\~** ";
+    assert!(md.contains(want), "{md}");
+}

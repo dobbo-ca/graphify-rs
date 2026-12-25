@@ -219,12 +219,13 @@ pub fn read_hyperedges(path: &Path) -> Vec<Value> {
     let Ok(data) = fs::read(path) else {
         return Vec::new();
     };
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
     // An empty set, the usual case, needs no parse. The top-level key is near the end.
     let empty = |w: &[u8]| data.windows(w.len()).rev().any(|x| x == w);
     if empty(br#""hyperedges":[]"#) || empty(br#""hyperedges": []"#) {
         return Vec::new();
     }
-    let Ok(stored) = unmarshal::<StoredHyper>(&data) else {
+    let Ok(stored) = unmarshal::<StoredHyper>(data) else {
         return Vec::new();
     };
     let nested = match &stored.graph {

@@ -2869,7 +2869,8 @@ pub fn cmd_merge_driver(
             "usage: graphify merge-driver <base> <current> <other>".to_string(),
         ));
     }
-    query::merge(Path::new(&args[1]), Path::new(&args[2])).map_err(msg)
+    let [base, current, other] = [0, 1, 2].map(|i| Path::new(&args[i]));
+    query::merge(base, current, other).map_err(msg)
 }
 
 /// Go `cmdValidate`: `validate`.
