@@ -7947,7 +7947,7 @@ impl<'a> CsScopes<'a> {
 /// D-393: the declaration the reference `t` names, when the candidates are all of one namespace,
 /// which it sees or writes, and of its arity: the one with the most directories in common with
 /// `t`, then the first by file, as upstream `_build_csharp_type_def_index`. Else "", also when
-/// they lie in several directories and share none with `t`. `scopes` are those of its file.
+/// the nearest ones lie in several directories. `scopes` are those of its file.
 fn cs_first_decl(
     ids: &[String],
     t: &TypeRef,
@@ -7996,10 +7996,11 @@ fn cs_first_decl(
     let best = ids
         .iter()
         .min_by_key(|id| (std::cmp::Reverse(shared(id)), text(id_file, id)));
-    // Copies in several projects, none of them the referrer's: as likely a type of a package.
-    // ponytail: projects under one parent (`src/a`, `src/b`) share it, so the first by file wins
-    // there; read the `.csproj` files if those edges are wrong too often.
-    best.filter(|b| shared(b) > 0 || ids.iter().all(|id| dir_of(id) == dir_of(b)))
+    // Copies in several projects, none nearer to the referrer: as likely a type of a package.
+    // ponytail: a lone nearest one can be of another project (`src/a` from `src/c`, beside
+    // `lib/b`); read the `.csproj` files if those edges are wrong too often.
+    let rival = |b: &String, id: &String| shared(id) == shared(b) && dir_of(id) != dir_of(b);
+    best.filter(|b| !ids.iter().any(|id| rival(b, id)))
         .cloned()
         .unwrap_or_default()
 }

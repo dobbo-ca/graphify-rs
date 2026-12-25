@@ -180,8 +180,8 @@ fn the_declaration_of_the_nearest_directory_wins() {
     let bound = |dir: &str| BOUND.map(|b| b.replace("A.cs", &format!("{dir}/Core/Box.cs")));
     assert_eq!(of("samples/B/Web/E.cs"), bound("samples/B"));
     assert_eq!(of("samples/A/Web/E.cs"), bound("samples/A"));
-    // No nearest one: the first by file, as upstream.
-    assert_eq!(of("samples/C/E.cs"), bound("samples/A"));
+    // No nearest one.
+    assert_eq!(of("samples/C/E.cs"), STUBS);
 }
 
 #[test]
@@ -203,6 +203,13 @@ fn copies_of_two_projects_leave_a_third_its_stub() {
     let stub = ["Key.Hash() references HashCode[]"];
     assert_eq!(of(a, b, "c/Key.cs"), stub);
     assert_eq!(of(a, b, "Key.cs"), stub);
+    // Nor when all the projects have one parent.
+    let (src_a, src_b) = (format!("src/{a}"), format!("src/{b}"));
+    assert_eq!(of(&src_a, &src_b, "src/c/Key.cs"), stub);
+    assert_eq!(
+        of(&src_a, &src_b, "src/b/Key.cs"),
+        ["Key.Hash() references HashCode[src/b/Compat/HashCode.cs]"]
+    );
     assert_eq!(
         of(a, b, "b/Key.cs"),
         ["Key.Hash() references HashCode[b/Compat/HashCode.cs]"]
@@ -211,6 +218,14 @@ fn copies_of_two_projects_leave_a_third_its_stub() {
     assert_eq!(
         of("lib/A.cs", "lib/B.cs", "c/Key.cs"),
         ["Key.Hash() references HashCode[lib/A.cs]"]
+    );
+    // A stub as the base: no call into a copy either.
+    let base = "namespace N { public class Box { protected void A(int x) {} } }\n";
+    let e = "namespace N { public class E : Box { void M() { this.A(1); base.A(2); A(3); } } }\n";
+    let (a, b) = ("src/AppA/Compat/Box.cs", "src/AppB/Compat/Box.cs");
+    assert_eq!(
+        binds(&[(a, base), (b, base), ("src/AppC/E.cs", e)]),
+        ["E inherits Box[]"]
     );
 }
 
