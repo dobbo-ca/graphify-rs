@@ -383,3 +383,71 @@ fn a_module_qualifies_a_base() {
         ]
     );
 }
+
+// An explicit export of a name hides every `export *` of it (ES).
+#[test]
+fn an_explicit_export_hides_a_star_export() {
+    let edges = |barrel: &str| -> Vec<String> {
+        let o = resolve_src(&[
+            (
+                "a.ts",
+                "export class Svc { static g() { return new Svc(); } go() {} }\n",
+            ),
+            ("i.ts", barrel),
+            ("far.ts", "export * from './i';\n"),
+            (
+                "u.ts",
+                "import * as n from './i';\nimport { Svc } from './far';\n\
+                 export class X extends n.Svc {}\nexport class Y extends Svc {}\n\
+                 export function u1() { new n.Svc().go(); }\n\
+                 export function u2() { new Svc().go(); }\n\
+                 export function u3() { const s = Svc.g(); s.go(); }\n",
+            ),
+        ]);
+        (o.1.iter())
+            .filter(|e| e[0].starts_with("u.ts:") && e[2].starts_with("a.ts:"))
+            .filter(|e| e[1] == "inherits" || e[2].ends_with(".go()"))
+            .map(|e| e.join(" "))
+            .collect()
+    };
+    assert_eq!(
+        edges("export * from './a';\n"),
+        [
+            "u.ts:X inherits a.ts:Svc",
+            "u.ts:Y inherits a.ts:Svc",
+            "u.ts:u1() calls a.ts:Svc.go()",
+            "u.ts:u2() calls a.ts:Svc.go()",
+            "u.ts:u3() calls a.ts:Svc.go()",
+        ]
+    );
+    for barrel in [
+        "export { Svc } from 'ext';\nexport * from './a';\n",
+        "export * from './a';\nexport { Svc } from 'ext';\n",
+        "import { Base as B } from 'ext';\nexport { B as Svc };\nexport * from './a';\n",
+        "const B = pick();\nexport { B as Svc };\nexport * from './a';\n",
+    ] {
+        assert!(edges(barrel).is_empty(), "{barrel}: {:?}", edges(barrel));
+    }
+}
+
+#[test]
+fn a_namespace_re_export_with_no_node_binds_its_members() {
+    let o = resolve_src(&[
+        HELPERS,
+        (
+            "barrel.ts",
+            "export * as _ from './helpers';\nexport * as $ from './helpers';\n",
+        ),
+        ("again.ts", "export { _ } from './barrel';\n"),
+        (
+            "user.ts",
+            "import { _, $ } from './barrel';\nimport { _ as far } from './again';\n\
+             export function u() { _.format(1); }\nexport function v() { $.format(1); }\n\
+             export function w() { far.format(1); }\n",
+        ),
+    ]);
+    for s in ["user.ts:u()", "user.ts:v()", "user.ts:w()"] {
+        assert!(has(&o, s, "calls", "helpers.ts:format()"), "{s}: {o:?}");
+    }
+    assert!(!o.1.iter().any(|e| e[2].contains('*')), "{o:?}");
+}

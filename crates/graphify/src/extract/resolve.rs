@@ -6169,6 +6169,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
+            let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -6198,7 +6199,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if let Some(id) = js_bound().get(name) {
                     return Some(id.clone());
                 }
-                self.jm().outside(r, name).then(String::new)
+                js_outside
+                    .get_or_init(|| self.jm().outside(r))
+                    .contains(name)
+                    .then(String::new)
             };
             let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {

@@ -671,3 +671,55 @@ fn a_static_factory_types_its_receiver() {
         assert!(got.is_empty(), "{src}: {got:?}");
     }
 }
+
+/// Whether `x || (x = new Svc())` types the result of the factory: only an `x` that can hold
+/// nothing else does.
+#[test]
+fn a_kept_instance_is_its_class_only_when_nothing_else_is_stored() {
+    let calls = |src: &str| -> Vec<String> {
+        let src = format!(
+            "class Svc {{ go() {{}} }}\nclass Other {{ go() {{}} }}\n{src}\n\
+             export function run() {{ const s = make(); return s.go(); }}\n\
+             export function run2() {{ const s = R.make(); return s.go(); }}\n"
+        );
+        let (_, calls) = graph(&[("a.ts", &src)]);
+        (calls.into_iter())
+            .filter(|(_, t)| t.ends_with(".go()"))
+            .map(|(s, t)| format!("{s} {t}"))
+            .collect()
+    };
+    for src in [
+        "let cur; function make() { return cur || (cur = new Svc()); }",
+        "let cur: Svc | null = null; function make() { return cur ?? (cur = new Svc()); }\n\
+         function reset() { cur = undefined; }",
+    ] {
+        assert_eq!(calls(src), ["run() Svc.go()"], "{src}");
+    }
+    for src in [
+        "class R { static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static #i; static make() { return this.#i ?? (this.#i = new Svc()); } }",
+        "class R extends B { static i = null; static make() { return R.i || (R.i = new Svc()); } }",
+    ] {
+        assert_eq!(calls(src), ["run2() Svc.go()"], "{src}");
+    }
+    for src in [
+        "function make(l) { return l || (l = new Svc()); }",
+        "function make(l: Other) { return l ?? (l = new Svc()); }",
+        "let cur = new Other(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; cur = pick(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; [cur] = pick(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; cur ||= new Other(); function make() { return cur || (cur = new Svc()); }",
+        "declare let cur; function make() { return cur || (cur = new Svc()); }",
+        "function make() { return cur || (cur = new Svc()); }",
+        "import { o } from './o'; function make() { return o.i || (o.i = new Svc()); }",
+        "class R { static make(v: Other) { return v ?? (v = new Svc()); } }",
+        "let cur = new Other(); class R { static make() { return cur || (cur = new Svc()); } }",
+        "class R { static i = new Other(); static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static get i() { return pick(); } static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static make() { return R.i || (R.i = new Svc()); } }\nR.i = pick();",
+        "class R extends B { static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static make() { return Q.i || (Q.i = new Svc()); } }",
+    ] {
+        assert!(calls(src).is_empty(), "{src}: {:?}", calls(src));
+    }
+}

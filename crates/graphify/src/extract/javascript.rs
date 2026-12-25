@@ -1090,8 +1090,8 @@ impl Js {
             names = vec!["*".to_string()];
             if let Some(ns) = child_by_kind(ns, "identifier") {
                 let ns = node_text(ns, src);
+                names = vec![format!("* as {ns}")];
                 if !degenerate_name(&ns) {
-                    names = vec![format!("* as {ns}")];
                     let id = self.b.id(&[&ns]);
                     self.const_def(&id, &ns, line(n));
                 }
