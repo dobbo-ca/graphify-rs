@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gostd::strings;
 
@@ -44,10 +44,32 @@ gostd::json_fields!(GodNode, "analyze.GodNode", {
 /// nodes, generic JSON keys, and prose and media nodes excluded), optionally without nodes above
 /// the degree percentile `exclude_hubs_percentile` (1-100; 0 keeps the historical ranking).
 pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<GodNode> {
+    god_nodes_by(g, &|id| g.degree(id), top_n, exclude_hubs_percentile)
+}
+
+/// #911: the networkx degree of each node over `links`, the ends of every link: a self-loop
+/// counts 2, and so does each parallel link. `Graph::degree` counts distinct neighbours.
+pub fn link_degrees<'a>(links: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, usize> {
+    let mut degrees: HashMap<String, usize> = HashMap::new();
+    for (source, target) in links {
+        for end in [source, target] {
+            *degrees.entry(end.to_string()).or_default() += 1;
+        }
+    }
+    degrees
+}
+
+/// [`god_nodes`] with `degree` as the degree of a node: upstream ranks the graph as loaded.
+pub fn god_nodes_by(
+    g: &Graph,
+    degree: &dyn Fn(&str) -> usize,
+    top_n: i64,
+    exclude_hubs_percentile: i64,
+) -> Vec<GodNode> {
     let ids = g.node_ids();
     let (mut hub_threshold, mut has_threshold) = (0, false);
     if exclude_hubs_percentile > 0 && !ids.is_empty() {
-        let mut degrees: Vec<i64> = ids.iter().map(|id| g.degree(id) as i64).collect();
+        let mut degrees: Vec<i64> = ids.iter().map(|id| degree(id) as i64).collect();
         degrees.sort();
         // Go int arithmetic wraps; an out-of-range index panics in both languages.
         let mut idx = (degrees.len() as i64).wrapping_mul(exclude_hubs_percentile) / 100;
@@ -66,14 +88,17 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
     let top_n = top_n.max(1);
     let mut out: Vec<GodNode> = Vec::new();
     for id in ids {
-        let d = g.degree(id) as i64;
+        let d = degree(id) as i64;
         if out.len() as i64 >= top_n && out.last().is_some_and(|l| d <= l.degree) {
             continue;
         }
         if has_threshold && d > hub_threshold {
             continue;
         }
-        if is_file_node(g, id, &methods) || is_concept_node(g, id) || is_json_key_node(g, id) {
+        if is_file_node_by(g, id, &methods, degree)
+            || is_concept_node(g, id)
+            || is_json_key_node(g, id)
+        {
             continue;
         }
         // Upstream #6184: a changelog's title is not a code abstraction.
@@ -557,6 +582,15 @@ pub(crate) fn method_ids(g: &Graph) -> HashSet<&str> {
 /// Go `isFileNode` (`analyze.go:341`), with the [`method_ids`]: a method is labelled
 /// `Type.name()`, and upstream leaves methods out. A bare `name()` (Pascal, Elixir) stays.
 pub(super) fn is_file_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool {
+    is_file_node_by(g, id, methods, &|id| g.degree(id))
+}
+
+fn is_file_node_by(
+    g: &Graph,
+    id: &str,
+    methods: &HashSet<&str>,
+    degree: &dyn Fn(&str) -> usize,
+) -> bool {
     let n = node_of(g, id);
     if n.label.is_empty() {
         return false;
@@ -568,7 +602,7 @@ pub(super) fn is_file_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool
     if n.label.strip_suffix("()").is_some_and(method) {
         return true;
     }
-    if n.label.ends_with("()") && g.degree(id) <= 1 {
+    if n.label.ends_with("()") && degree(id) <= 1 {
         return true;
     }
     false

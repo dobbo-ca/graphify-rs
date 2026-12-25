@@ -1,19 +1,26 @@
 //! Port of `okf.go`: the Open Knowledge Format bundle.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use gostd::filepath;
+use gostd::json::{Value, marshal};
 use gostd::path;
 use gostd::sort;
 use gostd::strconv::quote;
 use gostd::strings::trim_space;
 
-use super::export::{Error, JsonGraph, JsonNode, mkdir_all, write_file};
-use super::formats::read_graph_json;
+use super::export::{Error, JsonGraph, JsonNode, mkdir_all, path_err, write_file};
+use super::formats::{read_graph_json, read_object};
+use super::wiki::unique;
 use crate::idutil::make_id;
 use crate::security::sanitize_label;
+
+/// The files of the last export, so that the next removes those it no longer writes (#911).
+const MANIFEST: &str = ".graphify_okf_manifest.json";
 
 // --- OKF (Open Knowledge Format) bundle ---
 //
@@ -48,7 +55,8 @@ impl Concept<'_> {
 
 /// Go `OKFFromJSON` (`okf.go:42`).
 pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
-    let g = read_graph_json(json_path)?;
+    let mut g = read_graph_json(json_path)?;
+    add_link_ends(&mut g);
     // Go's error here is os.Getwd's `*os.SyscallError`: "getwd: <errno>".
     let abs_out = filepath::abs(out_dir)
         .map_err(|e| Error::Other(format!("getwd: {}", crate::goerr::errno_text(&e))))?;
@@ -59,11 +67,24 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
     let nodes = g.nodes.as_deref().unwrap_or_default();
     let mut concepts: Vec<Concept> = Vec::with_capacity(nodes.len());
     let mut by_id: HashMap<&str, Concept> = HashMap::with_capacity(nodes.len());
-    for n in nodes {
+    // Each node its own file (#911): `index` is the listing, and two ids can give one name.
+    // Names are given in id order, so they do not move with the order of graph.json.
+    let mut by_name: Vec<&JsonNode> = nodes.iter().collect();
+    by_name.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut used: HashMap<String, HashSet<String>> = HashMap::new();
+    for n in by_name {
+        let dir = concept_dir(&n.source_file);
+        let mut base = make_id(&[&n.id]);
+        if base.is_empty() {
+            base = "unnamed".to_string();
+        }
+        let taken = used
+            .entry(dir.clone())
+            .or_insert_with(|| HashSet::from(["index".to_string()]));
         let c = Concept {
             node: n,
-            dir: concept_dir(&n.source_file),
-            file: make_id(&[&n.id]),
+            dir,
+            file: unique(taken, base),
         };
         concepts.push(c.clone());
         by_id.insert(&n.id, c);
@@ -76,15 +97,6 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
 
     let mut dirs = BTreeSet::from([String::new()]);
     for c in &concepts {
-        let body = concept_doc(
-            c,
-            rels.get(c.node.id.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        );
-        let full = safe_join(&abs_out, &c.dir, &format!("{}.md", c.file))?;
-        mkdir_in_bundle(&abs_out, full.parent().unwrap_or(Path::new(".")))?;
-        write_file(&full, body.as_bytes())?;
         let mut d = c.dir.as_str();
         loop {
             dirs.insert(d.to_string());
@@ -94,8 +106,87 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
             d = parent_dir(d);
         }
     }
+    sweep(&abs_out, &dirs, &concepts)?;
+
+    for c in &concepts {
+        let body = concept_doc(
+            c,
+            rels.get(c.node.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        let full = safe_join(&abs_out, &c.dir, &format!("{}.md", c.file))?;
+        mkdir_in_bundle(&abs_out, full.parent().unwrap_or(Path::new(".")))?;
+        write_file(&full, body.as_bytes())?;
+    }
 
     write_indexes(&abs_out, &dirs, &concepts)
+}
+
+/// A node for each link end the node list lacks, as networkx makes one.
+fn add_link_ends(g: &mut JsonGraph) {
+    let nodes = g.nodes.get_or_insert_default();
+    let mut known: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    for e in g.links.as_deref().unwrap_or_default() {
+        for id in [&e.source, &e.target] {
+            if !id.is_empty() && known.insert(id.clone()) {
+                nodes.push(JsonNode {
+                    id: id.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+/// Removes the files an earlier export wrote and this one will not, with the directories that
+/// leaves empty, then records what this one writes. A file the user added is in no manifest,
+/// and nothing below a symbolic link is touched (D-450).
+fn sweep(out: &Path, dirs: &BTreeSet<String>, concepts: &[Concept]) -> Result<(), Error> {
+    let planned: BTreeSet<String> = concepts
+        .iter()
+        .map(|c| path::join(&[&c.dir, &format!("{}.md", c.file)]))
+        .chain(dirs.iter().map(|d| path::join(&[d, "index.md"])))
+        .collect();
+    let manifest = out.join(MANIFEST);
+    let old = read_object(&manifest).unwrap_or_default();
+    let before = match old.get("files") {
+        Some(Value::Array(a)) => a.as_slice(),
+        _ => &[],
+    };
+    let stale = before.iter().filter_map(|f| match f {
+        // Only a plain path to a page, so an edited manifest names nothing outside.
+        Value::String(s)
+            if s.ends_with(".md")
+                && Path::new(s)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+                && !planned.contains(s) =>
+        {
+            Some(out.join(s))
+        }
+        _ => None,
+    });
+    for file in stale {
+        let mut inside = file.ancestors().skip(1).take_while(|a| *a != out);
+        if inside.any(Path::is_symlink) {
+            continue;
+        }
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(path_err("remove", &file, &e));
+            }
+            _ => {}
+        }
+        for dir in file.ancestors().skip(1).take_while(|a| *a != out) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+    }
+    let files = planned.into_iter().map(Value::String).collect();
+    let doc = Value::Object(BTreeMap::from([("files".to_string(), Value::Array(files))]));
+    write_file(&manifest, &marshal(&doc).map_err(Error::Json)?)
 }
 
 /// `mkdir_all(dir)` for a directory of the bundle `out`, refused when `out` or a directory
@@ -134,7 +225,7 @@ fn relations_by_node<'a>(
         out.entry(from).or_default().push(Relation {
             rel: rel.to_string(),
             dir,
-            label: sanitize_label(&c.node.label),
+            label: label_of(c.node),
             link: c.link(),
         });
     };
@@ -179,7 +270,7 @@ fn concept_doc(c: &Concept, rels: &[Relation]) -> String {
     let mut b = String::new();
     b.push_str("---\n");
     let _ = writeln!(b, "type: {}", yaml_string(kind));
-    let _ = writeln!(b, "title: {}", yaml_string(&sanitize_label(&n.label)));
+    let _ = writeln!(b, "title: {}", yaml_string(&label_of(n)));
     let _ = writeln!(b, "description: {}", yaml_string(&desc));
     if !resource.is_empty() {
         let _ = writeln!(b, "resource: {}", yaml_string(&sanitize_label(&resource)));
@@ -190,7 +281,7 @@ fn concept_doc(c: &Concept, rels: &[Relation]) -> String {
     }
     b.push_str("---\n\n");
 
-    let _ = write!(b, "# {}\n\n", sanitize_label(&n.label));
+    let _ = write!(b, "# {}\n\n", label_of(n));
     if !resource.is_empty() {
         let _ = write!(b, "# Source\n\n{}\n\n", sanitize_label(&resource));
     }
@@ -251,7 +342,7 @@ fn write_indexes(
             let _ = writeln!(
                 b,
                 "- [{}]({}) - {}",
-                sanitize_label(&c.node.label),
+                label_of(c.node),
                 c.link(),
                 concept_description(c.node)
             );
@@ -262,6 +353,16 @@ fn write_indexes(
         write_file(&full, b.as_bytes())?;
     }
     Ok(())
+}
+
+/// The name a page shows for `n`: its label on one line, its id when that is empty.
+fn label_of(n: &JsonNode) -> String {
+    let label = sanitize_label(&n.label);
+    if label.is_empty() {
+        sanitize_label(&n.id)
+    } else {
+        label
+    }
 }
 
 /// Go `conceptDescription` (`okf.go:239`).

@@ -131,6 +131,8 @@ struct GraphCtx {
     communities: BTreeMap<i64, Vec<Text>>,
     /// The graph as a `model::Graph`, for `analyze`.
     god: model::Graph,
+    /// The networkx degree of each node, as upstream's MCP loads the graph (#911).
+    degrees: std::collections::HashMap<String, usize>,
 }
 
 impl GraphCtx {
@@ -138,11 +140,23 @@ impl GraphCtx {
     fn new(g: query::Graph) -> GraphCtx {
         let communities = communities_of(&g);
         let god = model_of(&g);
+        let ends = g
+            .links
+            .iter()
+            .map(|l| (l.source.as_str(), l.target.as_str()));
+        let degrees = analyze::link_degrees(ends);
         GraphCtx {
             g,
             communities,
             god,
+            degrees,
         }
+    }
+}
+
+impl GraphCtx {
+    fn degree(&self, id: &str) -> usize {
+        self.degrees.get(id).copied().unwrap_or(0)
     }
 }
 
@@ -617,7 +631,7 @@ impl McpServer {
             ),
             format!("  Type: {}", sanitize_label(&n.file_type)),
             format!("  Community: {}", sanitize_label(&comm)),
-            format!("  Degree: {}", self.ctx.god.degree(&n.id)),
+            format!("  Degree: {}", self.ctx.degree(&n.id)),
         ];
         lines.extend(attributes_line(n));
         lines.join("\n")
@@ -716,7 +730,8 @@ impl McpServer {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let nodes = analyze::god_nodes(&self.ctx.god, top_n, hubs);
+        let degree = |id: &str| self.ctx.degree(id);
+        let nodes = analyze::god_nodes_by(&self.ctx.god, &degree, top_n, hubs);
         let mut lines = vec!["God nodes (most connected):".to_string()];
         for (i, n) in nodes.iter().enumerate() {
             lines.push(format!(

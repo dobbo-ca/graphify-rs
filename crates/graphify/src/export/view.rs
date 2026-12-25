@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use gostd::json::Value;
+use gostd::json::{Value, marshal_indent};
 
 use super::cypher::{Row, py_str, read_graph, text};
-use super::export::Error;
+use super::export::{Error, write_file};
 use super::formats::read_object;
+use crate::model::Text;
 use crate::security::sanitize_label;
 
 pub(super) struct View {
@@ -177,4 +178,60 @@ impl View {
             .collect();
         pairs.len() as f64 / (n * (n - 1) / 2) as f64
     }
+}
+
+/// Upstream `watch.py` (`label_still_applies`, #2298): drops from the labels file each name
+/// whose community changed, so a new community does not take a deleted one's name (#911). A name
+/// stays when the members shared by the old and the new community of its id are a strict
+/// majority of both. Its signature in the `.sig` sidecar goes with it. Returns the ids dropped.
+pub fn prune_labels(
+    labels: &Path,
+    old: &BTreeMap<String, i64>,
+    new: &BTreeMap<i64, Vec<Text>>,
+) -> Result<usize, Error> {
+    // Without the old communities nothing says which names are stale.
+    if old.is_empty() || !labels.exists() {
+        return Ok(0);
+    }
+    let mut was: HashMap<i64, usize> = HashMap::new();
+    for &c in old.values() {
+        *was.entry(c).or_default() += 1;
+    }
+    let applies = |c: &i64| {
+        new.get(c).is_some_and(|now| {
+            let shared = now.iter().filter(|&id| old.get(id.as_str()) == Some(c));
+            let shared = shared.count();
+            shared * 2 > now.len() && shared * 2 > was.get(c).copied().unwrap_or(0)
+        })
+    };
+    let mut names = read_object(labels)?;
+    let stale: Vec<String> = names
+        .keys()
+        .filter(|k| k.parse().is_ok_and(|c| !applies(&c)))
+        .cloned()
+        .collect();
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let sig = labels.with_file_name(format!(
+        "{}.sig",
+        labels.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    // A `.sig` that does not parse is left: upstream reads it as none.
+    let mut sigs = read_object(&sig).unwrap_or_default();
+    for k in &stale {
+        names.remove(k);
+        sigs.remove(k);
+    }
+    let write = |path: &Path, m: BTreeMap<String, Value>| {
+        let mut data = marshal_indent(&Value::Object(m), "", "  ").map_err(Error::Json)?;
+        data.push(b'\n');
+        write_file(path, &data)
+    };
+    // Labels first, as upstream: a signature that trails reads as stale.
+    write(labels, names)?;
+    if sig.exists() && !sigs.is_empty() {
+        write(&sig, sigs)?;
+    }
+    Ok(stale.len())
 }

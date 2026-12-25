@@ -840,7 +840,8 @@ pub(crate) fn write_outputs(
     let force = force || env_force();
     let graph_path = join(&[&out_dir, "graph.json"]);
     // The graph.json on disk, for the shrink guard and for the ids `update` (`sem.keep`) keeps.
-    let mut old = (!force || sem.keep)
+    let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
+    let mut old = (!force || sem.keep || Path::new(&labels_path).exists())
         .then(|| export::read_shrink_guard(Path::new(&graph_path)))
         .flatten();
     // Upstream carries the hyperedges of files this run does not re-read semantically.
@@ -1021,6 +1022,9 @@ pub(crate) fn write_outputs(
             communities: communities.len() as i64,
             commit: commit.clone(),
         });
+    if let Some(old) = old.as_ref().filter(|_| !no_cluster) {
+        prune_labels(&labels_path, &old.communities(), &communities, stderr)?;
+    }
     // `update` and `watch`, still under the lock. No page shows a graph with no community. Before
     // the stat sidecar: a run stopped here is not current, so the next one renders again.
     if sem.keep {
@@ -1741,7 +1745,7 @@ gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
 
 impl StoredGraph {
     pub(crate) fn read(data: &[u8]) -> Result<Self, gostd::json::Error> {
-        let mut g: Self = gostd::json::unmarshal(data)?;
+        let mut g: Self = export::decode_graph(data)?;
         if g.links.is_none() {
             g.links = query::edges_list(&g.edges)?;
         }
@@ -1834,6 +1838,8 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
+    let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
+    prune_labels(&labels_path, &previous, &communities, stderr)?;
     super::pages::refresh(&out_dir, !no_viz, true, stderr)?;
     w!(
         stdout,
@@ -1842,6 +1848,26 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.num_edges(),
         communities.len()
     )
+}
+
+/// #911: drops the names of communities that changed from the default labels file.
+fn prune_labels(
+    labels: &str,
+    old: &BTreeMap<String, i64>,
+    new: &BTreeMap<i64, Vec<crate::model::Text>>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    match export::prune_labels(Path::new(labels), old, new) {
+        Ok(0) => Ok(()),
+        Ok(n) => w!(
+            stderr,
+            "[graphify] removed {n} name(s) of changed communities from {labels}\n"
+        ),
+        Err(e) => w!(
+            stderr,
+            "[graphify] WARNING: {labels} was not checked: {e}\n"
+        ),
+    }
 }
 
 /// Go `query.Load`.
@@ -2503,7 +2529,14 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Res
     }
     ensure_graph(&graph_path, &[], stderr)?;
     let g = load_graph_at(graph_path)?;
-    let gods = analyze::god_nodes(&model_of(&g), top, hubs);
+    // Upstream ranks by the degree of the graph loaded as directed (#911).
+    let ends = g
+        .links
+        .iter()
+        .map(|l| (l.source.as_str(), l.target.as_str()));
+    let degrees = analyze::link_degrees(ends);
+    let degree = |id: &str| degrees.get(id).copied().unwrap_or(0);
+    let gods = analyze::god_nodes_by(&model_of(&g), &degree, top, hubs);
     if as_json {
         return encode_indented(stdout, &gods);
     }
@@ -2742,7 +2775,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         }
         "wiki" => {
             let wiki = join(&[&out_dir, "wiki"]);
-            let gods = analyze::god_nodes(&model_of(&query_load(&json_path)?), 10, 0);
+            let gods = export::wiki_gods(jp, labels).map_err(msg)?;
             let (n, skipped) =
                 export::wiki_from_json(jp, labels, Path::new(&wiki), &gods).map_err(msg)?;
             if !skipped.is_empty() {

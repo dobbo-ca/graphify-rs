@@ -5,17 +5,18 @@ use std::io::Write;
 use std::path::Path;
 
 use gostd::csv::Writer;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gostd::json::{Value, marshal, unmarshal};
 use gostd::strconv::format_float;
 use gostd::xml::{HEADER, Node, marshal_indent};
 
-use super::cypher::read_graph;
+use super::cypher::{arc, py_str, read_graph, text};
 use super::export::{Error, JsonGraph, path_err, write_file};
+use super::lenient::decode_graph;
 use crate::fsutil::write_atomic;
 use crate::query::edges_list;
-use crate::security::check_graph_file_size;
+use crate::security::{check_graph_file_size, sanitize_label};
 
 // Additional export formats derived from a built graph.json. They read the canonical artifact
 // rather than rebuilding, so `graphify export <format>` reflects exactly what was committed.
@@ -24,7 +25,7 @@ use crate::security::check_graph_file_size;
 
 /// Go `readGraphJSON` (`formats.go:18`).
 pub(super) fn read_graph_json(path: &Path) -> Result<JsonGraph, Error> {
-    let mut g = unmarshal::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)?;
+    let mut g = decode_graph::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)?;
     if g.links.is_none() {
         g.links = edges_list(&g.edges).map_err(Error::Json)?;
     }
@@ -85,19 +86,16 @@ fn gml_data(key: &str, val: &str) -> Node {
     element("data", &[("key", key)], val, Vec::new())
 }
 
-/// The GraphML `attr.type` of key `k`: `boolean` or a number type when every value is one, else
-/// `string` (a non-scalar is written as JSON text).
+/// The GraphML `attr.type` of one value of key `k`: `boolean`, a number type, else `string`
+/// (null is empty text, a non-scalar JSON text).
 // ponytail: a decoded number has lost Python's int/float split, so only `community` is `int`;
 // read the raw number text if another integer attribute appears.
-fn gml_type(k: &str, vals: &[&Value]) -> &'static str {
-    if vals.iter().all(|v| matches!(v, Value::Bool(_))) {
-        "boolean"
-    } else if k == "community" && vals.iter().all(|v| matches!(v, Value::Number(_))) {
-        "int"
-    } else if vals.iter().all(|v| matches!(v, Value::Number(_))) {
-        "double"
-    } else {
-        "string"
+fn gml_type(k: &str, v: &Value) -> &'static str {
+    match v {
+        Value::Bool(_) => "boolean",
+        Value::Number(_) if k == "community" => "int",
+        Value::Number(_) => "double",
+        _ => "string",
     }
 }
 
@@ -124,17 +122,24 @@ fn gml_scope(
     prefix: &str,
     keys: &mut Vec<Node>,
 ) -> Vec<Vec<Node>> {
-    let mut vals: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    // As networkx, a key per name and type, so one null or text leaves the numbers numbers.
+    let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for o in objs {
         for (k, v) in o.iter() {
             if !k.starts_with('_') && !skip.contains(&k.as_str()) {
-                vals.entry(k).or_default().push(v);
+                types.entry(k).or_default().insert(gml_type(k, v));
             }
         }
     }
-    let types: BTreeMap<&str, &str> = vals.iter().map(|(k, v)| (*k, gml_type(k, v))).collect();
-    for (k, ty) in &types {
-        let id = format!("{prefix}{k}");
+    let id_of = |k: &str, ty: &str| match types[k].len() {
+        1 => format!("{prefix}{k}"),
+        _ => format!("{prefix}{k}_{ty}"),
+    };
+    for (k, ty) in types
+        .iter()
+        .flat_map(|(k, t)| t.iter().map(move |ty| (k, ty)))
+    {
+        let id = id_of(k, ty);
         let attrs = [
             ("id", id.as_str()),
             ("for", for_),
@@ -146,10 +151,11 @@ fn gml_scope(
     objs.iter()
         .map(|o| {
             types
-                .iter()
-                .filter_map(|(k, ty)| {
+                .keys()
+                .filter_map(|k| {
                     let v = o.get(*k)?;
-                    Some(gml_data(&format!("{prefix}{k}"), &gml_text(v, ty)))
+                    let ty = gml_type(k, v);
+                    Some(gml_data(&id_of(k, ty), &gml_text(v, ty)))
                 })
                 .collect()
         })
@@ -175,11 +181,6 @@ pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error>
     {
         graph_attrs.insert("hyperedges".to_string(), Value::Array(h.clone()));
     }
-    let str_of = |m: &BTreeMap<String, Value>, k: &str| match m.get(k) {
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => gml_text(v, "string"),
-        None => String::new(),
-    };
     let mut keys = Vec::new();
     let node_refs: Vec<_> = nodes.iter().collect();
     let node_data = gml_scope(&node_refs, &["id"], "node", "", &mut keys);
@@ -188,10 +189,11 @@ pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error>
     let mut graph_data = gml_scope(&[&graph_attrs], &[], "graph", "g_", &mut keys);
     let mut graph = graph_data.pop().unwrap_or_default();
     for (n, data) in nodes.iter().zip(node_data) {
-        graph.push(element("node", &[("id", &str_of(n, "id"))], "", data));
+        let id = n.get("id").map(py_str).unwrap_or_default();
+        graph.push(element("node", &[("id", &id)], "", data));
     }
     for (e, data) in links.iter().zip(link_data) {
-        let (src, tgt) = (str_of(e, "source"), str_of(e, "target"));
+        let (src, tgt) = arc(e);
         let attrs = [("source", src.as_str()), ("target", tgt.as_str())];
         graph.push(element("edge", &attrs, "", data));
     }
@@ -217,10 +219,15 @@ pub fn dot_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> {
     b.push_str("digraph graphify {\n");
     b.push_str("  node [shape=box];\n");
     for n in g.nodes.as_deref().unwrap_or_default() {
+        let label = if sanitize_label(&n.label).is_empty() {
+            &n.id
+        } else {
+            &n.label
+        };
         b.push_str(&format!(
             "  {} [label={}];\n",
             dot_quote(&n.id),
-            dot_quote(&n.label)
+            dot_quote(label)
         ));
     }
     for e in g.links.as_deref().unwrap_or_default() {
@@ -257,7 +264,8 @@ fn dot_quote(s: &str) -> String {
 
 /// Go `CSVFromJSON` (`formats.go:141`).
 pub fn csv_from_json(json_path: &Path, nodes_path: &Path, edges_path: &Path) -> Result<(), Error> {
-    let g = read_graph_json(json_path)?;
+    // Untyped, so a missing confidence_score is an empty cell, not 0 (#911).
+    let (_, nodes, links) = read_graph(json_path)?;
     write_csv(
         nodes_path,
         &[
@@ -269,15 +277,15 @@ pub fn csv_from_json(json_path: &Path, nodes_path: &Path, edges_path: &Path) -> 
             "community",
         ],
         |w| {
-            for n in g.nodes.as_deref().unwrap_or_default() {
-                let comm = n.community.map(|c| c.to_string()).unwrap_or_default();
+            for n in &nodes {
+                let cell = |k| text(n, k).unwrap_or_default();
                 w.write(&[
-                    &n.id,
-                    &n.label,
-                    &n.file_type,
-                    &n.source_file,
-                    &n.source_location,
-                    &comm,
+                    &cell("id"),
+                    &cell("label"),
+                    &cell("file_type"),
+                    &cell("source_file"),
+                    &cell("source_location"),
+                    &cell("community"),
                 ])?;
             }
             Ok(())
@@ -293,13 +301,18 @@ pub fn csv_from_json(json_path: &Path, nodes_path: &Path, edges_path: &Path) -> 
             "confidence_score",
         ],
         |w| {
-            for e in g.links.as_deref().unwrap_or_default() {
+            for e in &links {
+                let (source, target) = arc(e);
+                let cell = |k| text(e, k).unwrap_or_default();
                 w.write(&[
-                    &e.source,
-                    &e.target,
-                    &e.relation,
-                    &e.confidence,
-                    &format_float(e.confidence_score, b'g'),
+                    &source,
+                    &target,
+                    &cell("relation"),
+                    &cell("confidence"),
+                    &match e.get("confidence_score") {
+                        Some(Value::Number(n)) => format_float(*n, b'g'),
+                        _ => cell("confidence_score"),
+                    },
                 ])?;
             }
             Ok(())

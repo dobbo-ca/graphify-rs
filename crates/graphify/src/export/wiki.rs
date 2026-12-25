@@ -13,8 +13,9 @@ use gostd::xtext::norm::nfkc;
 use super::cypher::text;
 use super::export::{Error, path_err};
 use super::view::View;
-use crate::analyze::GodNode;
+use crate::analyze::{GodNode, god_nodes_by};
 use crate::fsutil::write_file_atomic;
+use crate::model::{Graph, Node};
 use crate::security::sanitize_label;
 
 const FOOTER: &str =
@@ -54,7 +55,7 @@ pub(super) fn fold(s: &str) -> String {
 }
 
 /// `base`, or `base_2`, `base_3`, ... for the first name not `used` in any case.
-fn unique(used: &mut HashSet<String>, base: String) -> String {
+pub(super) fn unique(used: &mut HashSet<String>, base: String) -> String {
     let (mut slug, mut n) = (base.clone(), 2);
     while !used.insert(fold(&slug)) {
         slug = format!("{base}_{n}");
@@ -296,6 +297,27 @@ fn generated(path: &Path) -> bool {
         })
 }
 
+/// The god nodes of `export wiki`, ranked and counted by the degree the pages state: upstream
+/// loads the graph with its own `directed` and `multigraph` flags (#911).
+pub fn wiki_gods(json_path: &Path, labels: &Path) -> Result<Vec<GodNode>, Error> {
+    let v = View::load(json_path, labels)?;
+    let mut g = Graph::new();
+    for (id, row) in v.ids.iter().zip(&v.nodes) {
+        let field = |k: &str| text(row, k).unwrap_or_default();
+        g.add_node(Node {
+            id: id.into(),
+            label: (&field("label")).into(),
+            file_type: (&field("file_type")).into(),
+            source_file: (&field("source_file")).into(),
+            source_location: (&field("source_location")).into(),
+            ..Default::default()
+        });
+    }
+    let index: HashMap<&str, usize> = v.ids.iter().map(String::as_str).zip(0..).collect();
+    let degree = |id: &str| index.get(id).map_or(0, |&i| v.degree(i));
+    Ok(god_nodes_by(&g, &degree, 10, 0))
+}
+
 /// `export wiki`: rewrites the pages of `dir`, which may hold the user's own: only a
 /// [`generated`] one is removed or rewritten. Returns the number of articles written,
 /// `index.md` not counted, and the page names left alone.
@@ -305,7 +327,9 @@ pub fn wiki_from_json(
     dir: &Path,
     gods: &[GodNode],
 ) -> Result<(usize, Vec<String>), Error> {
-    let v = View::load(json_path, labels)?;
+    let mut v = View::load(json_path, labels)?;
+    // Upstream `to_wiki`: a null or empty label names no community (#911).
+    v.labels.retain(|_, name| !name.is_empty());
     if v.communities.is_empty() {
         return Err(Error::Other(
             "graph.json has no communities — refusing to export wiki to prevent data loss. Run `graphify cluster-only .` first."

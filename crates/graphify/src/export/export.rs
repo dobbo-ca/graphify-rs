@@ -12,6 +12,7 @@ use gostd::strings::{bytes_trim_space, to_lower};
 use gostd::unicode::{self, MN};
 use gostd::xtext::norm::nfkd;
 
+use super::cypher::py_str;
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::detect;
@@ -330,8 +331,9 @@ pub fn write_communities(
         for n in nodes {
             let Value::Object(n) = n else { continue };
             let community = match n.get("id") {
-                Some(Value::String(id)) => nc.get(id.as_str()).copied(),
-                _ => None,
+                // a numeric id of a foreign graph.json keeps its community (#911)
+                Some(id) => nc.get(py_str(id).as_str()).copied(),
+                None => None,
             };
             n.remove("community_name");
             if let Some(c) = community {

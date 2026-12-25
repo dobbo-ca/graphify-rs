@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gostd::json::{
-    self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
+    DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
 };
 use gostd::regexp::Regexp;
 use gostd::strconv::quote;
@@ -108,7 +108,7 @@ pub(crate) fn edges_list<T: Unmarshal + Default + Send>(
     if edges.0.is_empty() {
         return Ok(None);
     }
-    json::unmarshal(&edges.0)
+    crate::export::decode_graph(&edges.0).map(Some)
 }
 
 /// Go `GraphAttrs`: graph.json's graph-level counters.
@@ -746,7 +746,7 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
     // Strip a UTF-8 BOM: some editors/Windows tooling prepend one and encoding/json rejects it
     // outright.
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    let mut g: Graph = json::unmarshal(data).map_err(|e| parsing(path, &e))?;
+    let mut g: Graph = crate::export::decode_graph(data).map_err(|e| parsing(path, &e))?;
     g.path = path.to_path_buf();
     g.reindex();
     Ok(g)
