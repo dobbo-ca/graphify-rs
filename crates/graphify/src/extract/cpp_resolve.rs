@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gostd::path;
 
@@ -234,17 +234,40 @@ fn anon(path: &str, file: &str) -> String {
 #[derive(Default)]
 struct Closure {
     number: HashMap<String, u32>,
-    /// The sorted numbers of the files each file reaches, by its number.
-    reach: Vec<Vec<u32>>,
+    /// The numbers of the files each file names itself, by its number.
+    direct: Vec<Vec<u32>>,
+    /// The sorted numbers of the files each file reaches: made when asked, as a corpus of many
+    /// headers has long ones and few are.
+    reach: Vec<OnceLock<Vec<u32>>>,
 }
 
 /// Files by their number in a [`Closure`].
 type Files = HashSet<u32>;
 
 impl Closure {
+    fn reach(&self, from: u32) -> &[u32] {
+        self.reach[from as usize].get_or_init(|| {
+            let mut seen = vec![false; self.direct.len()];
+            seen[from as usize] = true;
+            let mut all = vec![from];
+            let mut i = 0;
+            while i < all.len() {
+                for &n in &self.direct[all[i] as usize] {
+                    if !std::mem::replace(&mut seen[n as usize], true) {
+                        all.push(n);
+                    }
+                }
+                i += 1;
+            }
+            all.sort();
+            all.shrink_to_fit();
+            all
+        })
+    }
+
     /// Whether `from` is one of `to` or includes one.
     fn has_any(&self, from: &str, to: &Files) -> bool {
-        let Some(reach) = self.number.get(from).map(|&n| &self.reach[n as usize]) else {
+        let Some(reach) = self.number.get(from).map(|&n| self.reach(n)) else {
             return false;
         };
         if to.len() < reach.len() {
@@ -259,7 +282,7 @@ impl Closure {
         let (Some(&from), Some(to)) = (self.number.get(from), self.number.get(to)) else {
             return false;
         };
-        self.reach[from as usize].binary_search(to).is_ok()
+        self.reach(from).binary_search(to).is_ok()
     }
 }
 
@@ -313,28 +336,11 @@ fn include_closure(
             );
         }
     }
-    // The file whose walk saw a file last.
-    let mut seen = vec![u32::MAX; results.len()];
-    let reach = (0..results.len())
-        .map(|from| {
-            let mut all = vec![from as u32];
-            seen[from] = from as u32;
-            let mut i = 0;
-            while i < all.len() {
-                for &n in &direct[all[i] as usize] {
-                    if seen[n as usize] != from as u32 {
-                        seen[n as usize] = from as u32;
-                        all.push(n);
-                    }
-                }
-                i += 1;
-            }
-            all.sort();
-            all.shrink_to_fit();
-            all
-        })
-        .collect();
-    Closure { number, reach }
+    Closure {
+        number,
+        reach: direct.iter().map(|_| OnceLock::new()).collect(),
+        direct,
+    }
 }
 
 /// D-150 (upstream dd8a314, #5117): a forward declaration `class N;` of a namespace path folds

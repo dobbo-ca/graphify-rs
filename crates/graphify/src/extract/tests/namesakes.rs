@@ -38,6 +38,21 @@ fn edges(n: usize) -> BTreeSet<String> {
                 format!("namespace N{i} {{ class C {{ void Go() {{ Do(1); }} void Do(int a) {{ }} void Do() {{ }} }} }}\n"),
             ),
             (
+                format!("d{i}/J{i}.java"),
+                format!(
+                    "package d{i};\nimport static d{j}.H{j}.far;\nclass J{i} extends Outside {{\n\
+                     void go() {{ far(1); lost(); }}\n\
+                     void own() {{ new Maker().make().stop(); }}\n\
+                     static class Maker {{ Made make() {{ return null; }} }}\n\
+                     static class Made {{ void stop() {{ }} }}\n}}\n\
+                     class Other{i} {{ void lost() {{ }} }}\n"
+                ),
+            ),
+            (
+                format!("d{i}/H{i}.java"),
+                format!("package d{i};\nclass H{i} {{ static int far(int a) {{ return 1; }} }}\n"),
+            ),
+            (
                 format!("src/m{i}.rs"),
                 "pub struct S;\nimpl S { pub fn new() -> S { aid(); S } }\nfn aid() {}\nfn mk() { S::new(); }\n"
                     .to_string(),
@@ -59,6 +74,8 @@ fn many_namesakes_bind_as_few_do() {
         "d0/a.go:Use() calls d1/a.go:Conf.Run()",
         "d0/a.go:Use() references d1/a.go:Conf",
         "d0/b.php:go() calls d0/c.php:work()",
+        "d0/J0.java:J0.go() calls d1/H1.java:H1.far()",
+        "d0/J0.java:J0.own() calls d0/J0.java:Made.stop()",
         "src/m0.rs:mk() calls src/m0.rs:S.new()",
         "src/m0.rs:S.new() calls src/m0.rs:aid()",
     ] {
