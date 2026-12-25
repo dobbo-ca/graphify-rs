@@ -6602,3 +6602,20 @@ fn test_rust_long_grouped_use_head_stays_linear() {
         + r.imps.iter().map(|i| i.spec.len()).sum::<usize>();
     assert!(kept < 4 * src.len(), "{kept} bytes of facts");
 }
+
+/// #850: a comment that makes a short head long is not a long path.
+#[test]
+fn test_rust_long_comment_in_grouped_use_head_keeps_the_imports() {
+    let src = format!(
+        "use std::collections::\n    // see std::collections {}\n    {{BTreeMap, HashMap}};\n",
+        "x".repeat(300)
+    );
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let up: Vec<&str> = r
+        .imps
+        .iter()
+        .flat_map(|i| &i.up)
+        .map(|m| m.split('\t').next().unwrap_or_default())
+        .collect();
+    assert_eq!(up, ["BTreeMap", "HashMap"]);
+}

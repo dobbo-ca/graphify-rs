@@ -3583,9 +3583,8 @@ fn rust_use_module(argument: &str) -> String {
     trim_space(clean.rsplit("::").next().unwrap_or_default()).to_string()
 }
 
-/// Upstream `_rust_use_path_info(...)["written"]`: the text without comments, trimmed; `None`
-/// when it holds no path segment.
-fn rust_use_path_written(written: &str) -> Option<String> {
+/// `written` with each comment as a space.
+fn rs_uncomment(written: &str) -> Option<String> {
     let mut clean = String::new();
     let mut rest = written;
     while !rest.is_empty() {
@@ -3603,6 +3602,13 @@ fn rust_use_path_written(written: &str) -> Option<String> {
             rest = &rest[ch.len_utf8()..];
         }
     }
+    Some(clean)
+}
+
+/// Upstream `_rust_use_path_info(...)["written"]`: the text without comments, trimmed; `None`
+/// when it holds no path segment.
+fn rust_use_path_written(written: &str) -> Option<String> {
+    let clean = rs_uncomment(written)?;
     let clean = trim_space(&clean);
     let path = trim_space(clean.split(" as ").next().unwrap_or_default());
     let mut segments: Vec<&str> = path
@@ -3644,9 +3650,18 @@ fn rust_use_bindings(
         if let Some(group) = group {
             let between = &src[n.start_byte() as usize..group.start_byte() as usize];
             let mut lead = format!("{prefix}{}", go_text(between));
+            // Long by comments or space is not a long path: only the path is cut.
             if lead.len() > 256 {
-                let head = lead.rsplit_once("::").map_or("", |(h, _)| h).to_string();
-                lead = rs_head(head) + "::";
+                let code = rs_uncomment(&lead).unwrap_or_default();
+                let segments: Vec<&str> = code
+                    .split("::")
+                    .map(trim_space)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                lead = match segments.join("::") {
+                    path if path.is_empty() => path,
+                    path => rs_head(path) + "::",
+                };
             }
             let owner = path.map_or_else(String::new, |p| {
                 rs_head(format!("{prefix}{}", node_text(p, src)))
