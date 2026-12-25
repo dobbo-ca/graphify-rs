@@ -2523,16 +2523,19 @@ fn cpp_template_name(n: Option<Node<'_>>, src: &[u8]) -> Option<String> {
     Some(cpp_fold_spaces(&node_text(n, src)))
 }
 
+fn cpp_word(c: char) -> bool {
+    c == '_' || gostd::unicode::is_letter(c) || gostd::unicode::is_number(c)
+}
+
 /// The one spelling of a type name: a space only between two words and after a comma.
 pub(super) fn cpp_fold_spaces(name: &str) -> String {
-    let word = |c: char| c == '_' || c.is_alphanumeric();
     let (mut out, mut gap) = (String::new(), false);
     for c in name.chars() {
-        if c.is_whitespace() {
+        if gostd::unicode::is_space(c) {
             gap = true;
             continue;
         }
-        if out.ends_with(',') || gap && word(c) && out.ends_with(word) {
+        if out.ends_with(',') || gap && cpp_word(c) && out.ends_with(cpp_word) {
             out.push(' ');
         }
         out.push(c);
@@ -2543,7 +2546,7 @@ pub(super) fn cpp_fold_spaces(name: &str) -> String {
 
 /// The words of a type name (`n::K` is one) and each character between them.
 pub(super) fn cpp_words(name: &str) -> impl Iterator<Item = &str> {
-    let word = |c: char| c == '_' || c == ':' || c.is_alphanumeric();
+    let word = |c: char| c == ':' || cpp_word(c);
     name.split_inclusive(move |c| !word(c)).flat_map(move |s| {
         let end = s.trim_end_matches(|c| !word(c)).len();
         [&s[..end], &s[end..]].into_iter().filter(|s| !s.is_empty())

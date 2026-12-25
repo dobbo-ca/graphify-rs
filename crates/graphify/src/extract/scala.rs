@@ -57,13 +57,13 @@ fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     out
 }
 
+/// From a byte to a byte.
+type Span = (u32, u32);
+
 /// #931: the bytes in which each name bound in the function with the body `body` is a parameter, a
 /// local or a member of a local type, and the bytes of the local types that can inherit others.
-fn scala_locals(
-    body: Option<Node<'_>>,
-    src: &[u8],
-) -> (HashMap<String, Vec<(u32, u32)>>, Vec<(u32, u32)>) {
-    let mut out: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+fn scala_locals(body: Option<Node<'_>>, src: &[u8]) -> (HashMap<String, Vec<Span>>, Vec<Span>) {
+    let mut out: HashMap<String, Vec<Span>> = HashMap::new();
     let mut open = Vec::new();
     let Some(top) = body.and_then(|b| b.parent()) else {
         return (out, open);
@@ -469,7 +469,7 @@ impl Builder {
             match f.kind() {
                 "identifier" => {
                     let name = node_text(f, src);
-                    let at = |s: &(u32, u32)| s.0 <= f.start_byte() && f.start_byte() < s.1;
+                    let at = |s: &Span| s.0 <= f.start_byte() && f.start_byte() < s.1;
                     // #931: a local function or value of the name is no method.
                     if locals.get(&*name).is_some_and(|all| all.iter().any(at)) {
                         return true;

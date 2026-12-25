@@ -720,7 +720,8 @@ impl CppTypes {
             None => ("", ty),
         };
         let (qual, name) = cpp_split_qual(rest);
-        let (name, base) = (cpp_fold_spaces(name), cpp_base_name(name).trim_end());
+        let name = cpp_fold_spaces(name);
+        let base = cpp_base_name(&name);
         if self.classes.contains_key(&name) {
             return format!("{smart}{qual}{name}");
         }
