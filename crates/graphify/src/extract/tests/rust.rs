@@ -6804,3 +6804,52 @@ fn test_rust_shared_package_name_keeps_the_last_holder() {
         ])
     );
 }
+
+/// #889: a `mod` read the items before it, a call each `use`, `let` and `fn` around it: 40 s or more
+/// in a debug build.
+#[test]
+fn test_rust_wide_scopes_stay_fast() {
+    let lines = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let mods = lines(20_000, &|i| format!("mod m{i} {{}}\n"));
+    let calls = format!(
+        "mod a {{\nuse crate::x::{{{}}};\n{}}}\n",
+        lines(4000, &|i| format!("g{i},")),
+        lines(4000, &|i| format!("fn c{i}() {{ g{i}(); }}\n")),
+    );
+    let lets = format!(
+        "struct T;\nfn f() {{\n{}}}\n",
+        lines(1500, &|i| format!("let z{i}: T = mk(); g{i}();\n"))
+    );
+    crate::extract::kinds::register_kinds();
+    let start = std::time::Instant::now();
+    for src in [mods, calls, lets] {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+/// #889: what a scope says is read once, and still depends on where the call sits.
+#[test]
+fn test_rust_scope_facts_read_once_keep_their_place() {
+    let src = "#[path = \"x.rs\"]\n/// doc\nmod a;\nmod b;\nmod c {\n    #[path = \"y.rs\"]\n    mod d;\n    mod e;\n}\nfn f() { mod g; }\n";
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let mounts: Vec<&str> = (r.rs_mods.iter().map(String::as_str))
+        .filter(|m| !m.starts_with('.'))
+        .collect();
+    assert_eq!(
+        mounts,
+        ["!a", "=x.rs", "b", "!c", "c/d", "=y.rs", "c/e", "?g"]
+    );
+    crate::extract::kinds::register_kinds();
+    let src = "fn early() { go(); let go = 1; }\nfn late() { let go = mk(); go(); }\nfn inner() { go(); fn go() {} }\nmod m {\n    use crate::x::go;\n    fn used() { go(); }\n}\n";
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let recvs: Vec<String> = (r.calls.iter().map(|c| r.call(c)))
+        .filter(|c| c.callee == "go")
+        .map(|c| c.recv)
+        .collect();
+    let (bound, used) = (
+        crate::extract::rust::RS_SHADOWED_RECV,
+        crate::extract::rust::RS_LOCAL_RECV,
+    );
+    assert_eq!(recvs, ["", bound, bound, used]);
+}
