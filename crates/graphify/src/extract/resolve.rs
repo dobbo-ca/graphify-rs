@@ -5851,7 +5851,7 @@ impl<'a> Binder<'a, '_> {
                             && ids.len() == 1
                         {
                             here = Cow::Borrowed(&[]);
-                            all = Cow::Owned(ids.clone());
+                            all = Cow::Owned(vec![(&ids[0]).into()]);
                         }
                     }
                     // graphify-rs-0gc.26 (D-125): `crate::util::tool()`, `b::c::deep()`: the free
@@ -8007,7 +8007,7 @@ fn cs_first_decl(
 /// kind of type among `ids`, the ones of that name. `scopes` are those of the file of `t`.
 fn cs_sure_base(
     tgt: &str,
-    ids: &[String],
+    ids: &[Text],
     t: &TypeRef,
     scopes: &CsScopes<'_>,
     kinds: &CsKinds<'_>,
