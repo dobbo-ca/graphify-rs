@@ -1039,3 +1039,12 @@ fn skipped_file_losses_and_derived_nodes() {
         assert!(r.is_ok(), "{}: {r:?}", old.id);
     }
 }
+
+// #725: a graph.json with a BOM still gives its hyperedges.
+#[test]
+fn read_hyperedges_skips_a_bom() {
+    let dir = crate::testutil::TempDir::new();
+    let path = dir.path().join("graph.json");
+    std::fs::write(&path, "\u{feff}{\"hyperedges\":[{\"id\":\"h\"}]}").expect("write");
+    assert_eq!(crate::export::read_hyperedges(&path).len(), 1);
+}

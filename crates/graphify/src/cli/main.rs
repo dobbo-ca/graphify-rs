@@ -1664,6 +1664,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
+    g.set_hyperedges(export::read_hyperedges(Path::new(&graph)));
     let mut communities = cluster::cluster_with(&g, knobs);
     let previous: BTreeMap<String, i64> = old
         .nodes
@@ -2868,7 +2869,8 @@ pub fn cmd_merge_driver(
             "usage: graphify merge-driver <base> <current> <other>".to_string(),
         ));
     }
-    query::merge(Path::new(&args[1]), Path::new(&args[2])).map_err(msg)
+    let [base, current, other] = [0, 1, 2].map(|i| Path::new(&args[i]));
+    query::merge(base, current, other).map_err(msg)
 }
 
 /// Go `cmdValidate`: `validate`.

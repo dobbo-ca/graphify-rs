@@ -48,6 +48,8 @@ fn update_keeps_hyperedges_and_drops_dead_members() {
 
     let graph = run(&t, &["cluster-only", "."]);
     assert!(graph.contains(want), "{graph}");
+    let report = std::fs::read_to_string(t.join("graphify-out/GRAPH_REPORT.md")).expect("report");
+    assert!(report.contains("- **cached** — concept_flux"), "{report}");
 }
 
 // Two notes name one concept: `update` folds them, and a hyperedge of the folded id follows.
