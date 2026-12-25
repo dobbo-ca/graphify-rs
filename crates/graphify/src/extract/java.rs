@@ -1102,7 +1102,8 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                     .map(|name| (name, t.clone()))
                     .collect();
             }
-            // The name of a pattern is its last identifier.
+            // The name of a pattern is its last identifier. A `resource` without a name
+            // (`try (r)`) uses a variable and declares none.
             "enhanced_for_statement"
             | "resource"
             | "catch_formal_parameter"
@@ -1113,10 +1114,18 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                     (0..n.named_child_count())
                         .rev()
                         .filter_map(|i| n.named_child(i))
-                        .find(|c| c.kind() == "identifier" && !n.kind().ends_with("expression"))
+                        .find(|c| c.kind() == "identifier" && n.kind().contains("pattern"))
                 });
                 if let Some(name) = name {
-                    let t = n.child_by_field_name("type").or_else(|| n.named_child(0));
+                    let t = match n.kind() {
+                        "instanceof_expression" => n.child_by_field_name("right"),
+                        // `A | B e` has no one type.
+                        "catch_formal_parameter" => (0..n.named_child_count())
+                            .filter_map(|i| n.named_child(i))
+                            .find(|c| c.kind() == "catch_type" && c.named_child_count() == 1)
+                            .and_then(|c| c.named_child(0)),
+                        _ => n.child_by_field_name("type").or_else(|| n.named_child(0)),
+                    };
                     hiding.push((node_text(name, src).into_owned(), java_recv_type(t, src)));
                 }
             }
