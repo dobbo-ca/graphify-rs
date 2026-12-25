@@ -10765,7 +10765,6 @@ fn cs_alias_type<'a>(
         || decls.unsure.contains(t.file.as_str())
         // ponytail: any of the corpus, as in `cs_first_decl`.
         || decls.nested.contains(head)
-        || !(ids.iter()).all(|id| cs_names_other(id, t, scopes, decls, id_file))
     {
         return None;
     }
@@ -10779,7 +10778,9 @@ fn cs_alias_type<'a>(
         (qual.is_empty() || arity == args).then_some(id)
     });
     let one = hits.next()??;
-    hits.all(|h| h == Some(one)).then_some(one)
+    let mut rivals = ids.iter().filter(|id| *id != one);
+    let alone = rivals.all(|id| cs_names_other(id, t, scopes, decls, id_file));
+    (alone && hits.all(|h| h == Some(one))).then_some(one)
 }
 
 /// #674: the `using`s of a type, and the names tried for one reference, that are read at most:
