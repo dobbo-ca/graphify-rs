@@ -8793,6 +8793,8 @@ struct CsScope<'a> {
     /// #674: each `+using` and `&alias=type`, with the length of the name of the namespace whose
     /// declaration it is in (0 for the file): the longer, the nearer
     uses: Vec<(usize, &'a str)>,
+    /// #674: whether the namespace or the `using`s are past the caps of [`cs_names_other`]
+    long: bool,
 }
 
 impl<'a> CsScopes<'a> {
@@ -8821,6 +8823,8 @@ impl<'a> CsScopes<'a> {
                     s.aliases.insert(a);
                 }
             }
+            let bytes: usize = s.uses.iter().map(|(_, u)| u.len()).sum();
+            s.long = s.uses.len() > CS_USES || bytes > CS_BYTES || s.ns.len() > CS_PATH;
             let at = types.entry(id).or_default();
             if !at.contains(&s) {
                 at.push(s);
@@ -8968,6 +8972,10 @@ fn cs_names_other(
     } else if arity != args || qual.is_empty() {
         return arity != args;
     }
+    // Past the caps the name is in doubt, and the reference binds as if it were not read.
+    if ns.len() > CS_PATH || own.iter().any(|s| s.long) {
+        return false;
+    }
     let path = match qual {
         "" => cs_plain(name),
         q if q.ends_with("::") => cs_plain(&format!("{q}{name}")),
@@ -8975,14 +8983,6 @@ fn cs_names_other(
     };
     let full = cs_plain(&format!("{ns}.{name}"));
     let full = full.trim_start_matches('.');
-    // Past the caps the name is in doubt, and the reference binds as if it were not read.
-    let long = |s: &CsScope| {
-        let bytes: usize = s.uses.iter().map(|(_, u)| u.len()).sum();
-        s.uses.len() > CS_USES || bytes > CS_BYTES
-    };
-    if own.iter().any(long) {
-        return false;
-    }
     let mut steps = CS_STEPS;
     let mut scopes = own.iter();
     !scopes.any(|s| s.can_name(&path, full, usize::MAX, &mut steps))

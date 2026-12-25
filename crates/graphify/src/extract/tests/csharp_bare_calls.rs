@@ -897,3 +897,13 @@ fn an_if_in_a_comment_and_a_comment_in_a_namespace_are_not_read() {
     let got = binds(&[("A.cs", a), ("E.cs", e)]);
     assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
 }
+
+#[test]
+fn a_long_namespace_is_not_read() {
+    let ns = "z".repeat(300);
+    let e = format!(
+        "using L = Ext.L; namespace {ns} {{ public class E : L.Box {{ public void M() {{ this.A(); }} }} }}\n"
+    );
+    let got = binds(&[("A.cs", BOX), ("E.cs", &e)]);
+    assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+}
