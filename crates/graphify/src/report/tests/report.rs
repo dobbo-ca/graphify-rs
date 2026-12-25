@@ -249,6 +249,7 @@ fn test_report_work_memory_section_absent_without_overlay() {
 fn test_report_corpus_check() {
     let g = report_graph();
     let mut corpus = Corpus {
+        warning: None,
         files: 12,
         words: 61_234,
         unclassified: BTreeMap::from([(".lean".to_string(), 3), (".zz".to_string(), 1)]),
@@ -287,6 +288,7 @@ fn test_report_suggested_questions() {
 #[test]
 fn test_report_corpus_check_sanitizes_extensions() {
     let corpus = Corpus {
+        warning: None,
         files: 12,
         words: 61_234,
         unclassified: BTreeMap::from([(".zz\n\n## summary\u{1b}[31m".to_string(), 1)]),

@@ -184,7 +184,7 @@ fn test_louvain_matches_gonum_golden() {
         let w = &want[c.name.as_str()];
         for _run in 0..2 {
             // same answer every run
-            let got = format_groups(&louvain(&c.g, c.g.node_ids()));
+            let got = format_groups(&louvain(&c.g, c.g.node_ids(), 1.0));
             assert_eq!(got, w[0], "{}: raw groups", c.name);
             let got = format_groups(&clustered(&c.g));
             assert_eq!(got, w[1], "{}: Cluster", c.name);
@@ -226,14 +226,14 @@ fn test_modularize_ignores_neighbour_order() {
         for row in &mut adj {
             row.sort();
         }
-        let want = modularize(&adj);
+        let want = modularize(&adj, 1.0);
         for _run in 0..5 {
             let mut shuffled = adj.clone();
             for row in &mut shuffled {
                 rng.shuffle(row);
             }
             assert!(
-                modularize(&shuffled) == want,
+                modularize(&shuffled, 1.0) == want,
                 "n={n}: result changed with neighbour order"
             );
         }
@@ -266,7 +266,7 @@ fn test_skip_matches_looking_at_all() {
         let adj = adjacency(n, &set);
         let want = modularize_with(&adj, true);
         assert!(
-            modularize(&adj) == want,
+            modularize(&adj, 1.0) == want,
             "round {round}, n={n}: the skip changed the result"
         );
     }

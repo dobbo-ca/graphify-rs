@@ -30,6 +30,7 @@ use super::outfp::{
 use super::semantic::{SemanticOpts, enrich};
 use super::{Error, Out, msg, path_error};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
+use crate::cluster::Knobs;
 use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::extract::{self, Result as ExtractResult};
 use crate::model::Graph;
@@ -736,6 +737,7 @@ pub(crate) fn write_outputs(
     sem: &SemanticOpts,
     force: bool,
     no_cluster: bool,
+    knobs: Knobs,
     keep_cache: bool,
     flags: &str,
     workers: usize,
@@ -813,7 +815,7 @@ pub(crate) fn write_outputs(
     let communities = if no_cluster {
         BTreeMap::new()
     } else {
-        cluster::cluster(&g)
+        cluster::cluster_with(&g, knobs)
     };
     let commit = git_head(Path::new(root));
 
@@ -842,8 +844,16 @@ pub(crate) fn write_outputs(
                     words: new_stat.values().filter_map(|e| e.words).sum::<i64>() as usize,
                     unclassified: walk.unclassified.clone(),
                     unclassified_warning: walk.unclassified_warning(),
+                    ..Default::default()
                 };
-                report::generate(&g, &communities, root, &commit, &corpus)
+                report::generate_excluding(
+                    &g,
+                    &communities,
+                    root,
+                    &commit,
+                    &corpus,
+                    knobs.exclude_hubs,
+                )
             })
             .unwrap_or_else(|e| panic!("start the report thread: {e}"));
         let res = export::to_json(
@@ -978,7 +988,7 @@ fn no_files(root: &str) -> Error {
 }
 
 /// Go `cmdBuild`: `build [path] [--cargo] [--no-manifests] [--force] [--no-cluster]
-/// [--semantic --backend X]`.
+/// [--semantic --backend X] [--resolution X] [--exclude-hubs P]`.
 pub fn cmd_build(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     cmd_build_with(args, workers(), stdout, stderr)
 }
@@ -1017,7 +1027,13 @@ pub(crate) fn cmd_build_with(
         results = with_cargo(root, results)?;
     }
     let results = manifests.append(results)?;
-    let flags = out_flags(opts.no_manifests, opts.cargo, opts.no_cluster, &results);
+    let flags = out_flags(
+        opts.no_manifests,
+        opts.cargo,
+        opts.no_cluster,
+        opts.knobs,
+        &results,
+    );
     let (g, communities) = write_outputs(
         root,
         &rep,
@@ -1027,6 +1043,7 @@ pub(crate) fn cmd_build_with(
         &opts.semantic_opts(),
         opts.force,
         opts.no_cluster,
+        opts.knobs,
         false,
         &flags,
         workers,
@@ -1046,7 +1063,7 @@ pub(crate) fn cmd_build_with(
 }
 
 /// Go `buildOpts`: the parsed build/update arguments.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BuildOpts {
     pub root: String,
     /// An explicit path argument was given (vs the `.` default).
@@ -1057,6 +1074,42 @@ pub(crate) struct BuildOpts {
     pub backend: String,
     pub force: bool,
     pub no_cluster: bool,
+    pub knobs: Knobs,
+}
+
+/// The value of `--resolution` or `--exclude-hubs` (`flag`) into `knobs`.
+fn set_knob(knobs: &mut Knobs, flag: &str, v: &str) -> Result<(), &'static str> {
+    let n = v.parse::<f64>().unwrap_or(f64::NAN);
+    if flag == "--resolution" {
+        if !(n.is_finite() && n > 0.0) {
+            return Err("--resolution must be a number above 0");
+        }
+        knobs.resolution = Some(n);
+    } else {
+        // Upstream takes a float percentile; analyze::god_nodes takes Go's int (#410).
+        if !(n.fract() == 0.0 && (1.0..=100.0).contains(&n)) {
+            return Err("--exclude-hubs must be a whole percentile, 1-100");
+        }
+        knobs.exclude_hubs = n as i64;
+    }
+    Ok(())
+}
+
+/// `--resolution` or `--exclude-hubs` at `args[*i]`, as `--flag V` or `--flag=V`: the flag and
+/// its value (`""` when missing), `*i` moved past a separate value.
+fn knob_flag<'a>(args: &'a [String], i: &mut usize) -> Option<(&'a str, &'a str)> {
+    let (flag, v) = match args[*i].split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (args[*i].as_str(), None),
+    };
+    if !matches!(flag, "--resolution" | "--exclude-hubs") {
+        return None;
+    }
+    let v = v.unwrap_or_else(|| {
+        *i += 1;
+        args.get(*i).map_or("", String::as_str)
+    });
+    Some((flag, v))
 }
 
 impl BuildOpts {
@@ -1079,6 +1132,13 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if let Some((flag, v)) = knob_flag(&args, &mut i) {
+            if let Err(e) = set_knob(&mut opts.knobs, flag, v) {
+                return (opts, Some(Error::Msg(e.to_string())));
+            }
+            i += 1;
+            continue;
+        }
         match a {
             "--cargo" => opts.cargo = true,
             "--no-manifests" => opts.no_manifests = true,
@@ -1313,6 +1373,15 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if let Some((flag, v)) = knob_flag(&args, &mut i) {
+            // Checked here: `update` drops the errors of its option parse.
+            if let Err(e) = set_knob(&mut Knobs::default(), flag, v) {
+                w!(stderr, "error: {e}\n")?;
+                return Err(Error::Exit(2));
+            }
+            i += 1;
+            continue;
+        }
         match a {
             "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--semantic" => {}
             "--backend" => i += 1,
@@ -1358,7 +1427,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             && same_files(files, &prev_stat)
             // Fall through on a manifest error: the full path reports it.
             && let Ok(mres) = manifests.append(Vec::new())
-            && let flags = out_flags(no_manifests, cargo, no_cluster, &mres)
+            && let flags = out_flags(no_manifests, cargo, no_cluster, opts.knobs, &mres)
             && (outputs_current(&root, &rep, out, &flags)
                 // this one writes, so only under the lock
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
@@ -1422,7 +1491,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     // no other, so encoding it again would write the same.
     let keep_cache = prev.is_some() && stats.parsed == 0 && stats.dropped == 0;
     drop(prev);
-    let flags = out_flags(no_manifests, cargo, no_cluster, &results);
+    let flags = out_flags(no_manifests, cargo, no_cluster, opts.knobs, &results);
     let (g, communities) = write_outputs(
         &root,
         &rep,
@@ -1432,6 +1501,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         &SemanticOpts::default(),
         force,
         no_cluster,
+        opts.knobs,
         keep_cache,
         &flags,
         workers,
@@ -1450,6 +1520,109 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         g.num_edges(),
         communities.len(),
         out_dir_for(&root)
+    )
+}
+
+/// The nodes and links of a graph.json as the model has them, weights included.
+#[derive(Default)]
+struct StoredGraph {
+    nodes: Vec<crate::model::Node>,
+    links: Vec<crate::model::Edge>,
+}
+
+gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
+    nodes => "nodes",
+    links => "links",
+});
+
+/// Upstream `cluster-only` (cli.py, without its LLM labels):
+/// `cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]` clusters graph.json
+/// again and keeps the community ids it had (#1027).
+pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let args = strs(args);
+    let (mut root, mut graph, mut knobs) = (None, None, Knobs::default());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some((flag, v)) = knob_flag(&args, &mut i) {
+            set_knob(&mut knobs, flag, v).map_err(msg)?;
+        } else if let (Some(v), "--graph") = (args.get(i + 1), a) {
+            graph = Some(v.clone());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--graph=") {
+            graph = Some(v.to_string());
+        } else if matches!(a, "--no-label" | "--no-viz") {
+            // Upstream's switches for what this command never does.
+        } else if a.starts_with('-') || root.is_some() {
+            w!(
+                stderr,
+                "usage: graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]\n"
+            )?;
+            return Err(Error::Exit(2));
+        } else {
+            root = Some(a.to_string());
+        }
+        i += 1;
+    }
+    let root = root.unwrap_or_else(|| ".".to_string());
+    // Upstream: beside a `--graph` inside an out directory of the configured name (#1747), else
+    // under `path`.
+    let own = out_dir_for(&root);
+    let out_dir = match &graph {
+        Some(g) if Path::new(&dir(g)).file_name() == Path::new(&own).file_name() => dir(g),
+        _ => own,
+    };
+    let graph = graph.unwrap_or_else(|| join(&[&out_dir, "graph.json"]));
+    if fs::metadata(&graph).is_err() {
+        return Err(Error::Msg(format!(
+            "no graph found at {graph}; run graphify build first"
+        )));
+    }
+    fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
+    // The one-writer lock of `write_outputs`.
+    let _lock = lock_out(&out_dir, stderr)?;
+    let old = query_load(&graph)?;
+    let data = fs::read(&graph).map_err(|e| path_error("open", Path::new(&graph), &e))?;
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    let stored: StoredGraph = gostd::json::unmarshal(data).map_err(msg)?;
+    let doc: gostd::json::Value = gostd::json::unmarshal(data).map_err(msg)?;
+    let mut g = Graph::new();
+    for n in stored.nodes {
+        g.add_node(n);
+    }
+    for e in stored.links {
+        g.add_edge(e);
+    }
+    g.unclassified = old.attrs.unclassified_exts.clone();
+    let mut communities = cluster::cluster_with(&g, knobs);
+    let previous: BTreeMap<String, i64> = old
+        .nodes
+        .iter()
+        .filter_map(|n| Some((n.id.clone(), n.community?)))
+        .collect();
+    if !previous.is_empty() {
+        communities = cluster::remap_to_previous(&communities, &previous);
+    }
+    let commit = &old.built_at_commit;
+    // As upstream: cluster-only walks no file.
+    let corpus = report::Corpus {
+        warning: Some("cluster-only mode — file stats not available"),
+        ..Default::default()
+    };
+    let md =
+        report::generate_excluding(&g, &communities, &root, commit, &corpus, knobs.exclude_hubs);
+    let graph_path = join(&[&out_dir, "graph.json"]);
+    // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
+    export::write_communities(doc, &g, &communities, Path::new(&graph_path)).map_err(msg)?;
+    let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
+    let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
+    fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
+    w!(
+        stdout,
+        "re-clustered graph: {} nodes · {} edges · {} communities → {out_dir}\n",
+        g.num_nodes(),
+        g.num_edges(),
+        communities.len()
     )
 }
 

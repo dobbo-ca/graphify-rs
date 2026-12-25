@@ -192,6 +192,17 @@ fn test_remap_to_previous_no_previous_is_deterministic() {
 }
 
 #[test]
+fn test_remap_to_previous_many_communities_is_not_quadratic() {
+    // Comparing every old community with every new one takes minutes here in a test build.
+    let many: BTreeMap<i64, Vec<String>> =
+        (0..20_000).map(|i| (i, vec![format!("n{i}")])).collect();
+    let start = std::time::Instant::now();
+    let got = remap_to_previous(&many, &node_community_of(&many));
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    assert_eq!(got, many);
+}
+
+#[test]
 fn test_cluster_deterministic() {
     let a = cluster(&two_triangles());
     let b = cluster(&two_triangles());

@@ -14,6 +14,7 @@ use gostd::strconv::quote;
 use super::githead::git_head;
 use super::main::{ROOT_FILE_NAME, cache_stamp, out_dir_for};
 use crate::cache::{self, Output, StatIndex};
+use crate::cluster::Knobs;
 use crate::detect::{WalkReport, go_lossy};
 use crate::extract::Result as ExtractResult;
 use crate::fsutil::write_file_atomic;
@@ -53,15 +54,21 @@ pub(crate) fn out_flags(
     no_manifests: bool,
     cargo: bool,
     no_cluster: bool,
+    knobs: Knobs,
     results: &[ExtractResult],
 ) -> String {
-    out_flags_in(
+    let mut flags = out_flags_in(
         crate::export::pretty_json(),
         no_manifests,
         cargo,
         no_cluster,
         results,
-    )
+    );
+    // Added only when set, so the fingerprint of a run without them stays.
+    if knobs != Knobs::default() {
+        let _ = write!(flags, " {knobs:?}");
+    }
+    flags
 }
 
 /// [`out_flags`] with the JSON form (D-172) given: a toggle of `GRAPHIFY_PRETTY_JSON` must

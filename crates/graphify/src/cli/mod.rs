@@ -127,6 +127,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         // Go `startProf` around build and update: D-005 (`prof.rs`).
         b"build" => main::cmd_build(rest, stdout, stderr),
         b"update" => main::cmd_update(rest, stdout, stderr),
+        b"cluster-only" => main::cmd_cluster_only(rest, stdout, stderr),
         b"watch" => maintenance::cmd_watch(rest, stdout, stderr),
         b"hook" => maintenance::cmd_hook(rest, stdout, stderr),
         b"hook-guard" => hook_guard::cmd_hook_guard(rest, stdout),
@@ -198,6 +199,8 @@ fn usage(stdout: Out<'_>) -> Result<(), Error> {
 usage:
   graphify build [path] [--cargo] [--force] [--no-cluster]   build graph.json + report under <path>/graphify-out (--cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection)
   graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
+  (build and update take [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
+  graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]  cluster graph.json again, keeping the community ids
   graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)
   graphify hook <install|uninstall|status> [path]  manage git hooks that update the graph after commits
   graphify hook-guard search   Claude Code PreToolUse hook: reads the tool call on stdin and points a code search at the graph; always exits 0

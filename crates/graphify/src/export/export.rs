@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use gostd::json::{Error as JsonError, RawMessage, Value, marshal_indent, unmarshal};
+use gostd::json::{Error as JsonError, RawMessage, Value, marshal, marshal_indent, unmarshal};
 use gostd::strings::{bytes_trim_space, to_lower};
 use gostd::unicode::{self, MN};
 use gostd::xtext::norm::nfkd;
@@ -257,6 +257,44 @@ pub fn to_json(
     })
     // fsutil's errors already carry Go's text for their step (open/write/chmod/rename/createtemp).
     .map_err(|e| failed.take().unwrap_or_else(|| Error::Other(e.to_string())))
+}
+
+/// `cluster-only` (D-462): writes `doc`, the decoded graph.json it read, with only `community` and
+/// `community_name` of its nodes changed, so a field the model does not have is kept. Never over a
+/// graph.json with more nodes than `g`.
+pub fn write_communities(
+    mut doc: Value,
+    g: &Graph,
+    communities: &BTreeMap<i64, Vec<String>>,
+    path: &Path,
+) -> Result<(), Error> {
+    guard_no_shrink(path, g.num_nodes())?;
+    let nc = node_community(communities);
+    let names = label_communities_by_hub(g, communities);
+    if let Value::Object(doc) = &mut doc
+        && let Some(Value::Array(nodes)) = doc.get_mut("nodes")
+    {
+        for n in nodes {
+            let Value::Object(n) = n else { continue };
+            let community = match n.get("id") {
+                Some(Value::String(id)) => nc.get(id).copied(),
+                _ => None,
+            };
+            n.remove("community_name");
+            if let Some(c) = community {
+                n.insert("community_name".into(), Value::String(names[&c].clone()));
+            }
+            let community = community.map_or(Value::Null, |c| Value::Number(c as f64));
+            n.insert("community".into(), community);
+        }
+    }
+    let data = if pretty_json() {
+        marshal_indent(&doc, "", "  ")
+    } else {
+        marshal(&doc)
+    }
+    .map_err(Error::Json)?;
+    write_file_atomic(path, &data, 0o644).map_err(|e| Error::Other(e.to_string()))
 }
 
 /// D-172: graph.json is written compact (upstream 0.9.126, separators `,` and `:`); the Go

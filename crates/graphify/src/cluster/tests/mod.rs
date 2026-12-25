@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::model::{Edge, Graph, Node, Relation};
 
 mod cluster;
+mod exclude_hubs;
 pub(crate) mod gorand;
 mod hublabels;
 mod louvain;

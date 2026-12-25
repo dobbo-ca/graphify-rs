@@ -16,12 +16,31 @@ const MIN_SPLIT_SIZE: i64 = 10;
 /// Go `seed` (cluster.go:16).
 pub(super) const SEED: u64 = 42;
 
+/// The `--resolution` and `--exclude-hubs` settings of a run (#413).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Knobs {
+    /// Above 1.0 gives more, smaller communities; `None` is 1.0.
+    pub resolution: Option<f64>,
+    /// Nodes above this degree percentile (1-100) are hubs; 0 is off.
+    pub exclude_hubs: i64,
+}
+
 /// Go `Cluster` (cluster.go:20): partitions `g` into communities, `communityID -> sorted node IDs`.
 pub fn cluster(g: &Graph) -> BTreeMap<i64, Vec<String>> {
+    cluster_with(g, Knobs::default())
+}
+
+/// [`cluster`] with upstream's `resolution` and `exclude_hubs_percentile`.
+pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<String>> {
     if g.num_nodes() == 0 {
         return BTreeMap::new();
     }
-    let groups = louvain(g, g.node_ids());
+    let resolution = knobs.resolution.unwrap_or(1.0);
+    let groups = if knobs.exclude_hubs > 0 {
+        without_hubs(g, knobs.exclude_hubs, resolution)
+    } else {
+        louvain(g, g.node_ids(), resolution)
+    };
 
     // Split any community that dominates the graph.
     let mut max_size = MIN_SPLIT_SIZE;
@@ -42,7 +61,7 @@ pub fn cluster(g: &Graph) -> BTreeMap<i64, Vec<String>> {
 
 /// Go `louvain` (cluster.go:44): Louvain over the induced subgraph on `node_set`, as string-ID
 /// groups.
-pub(super) fn louvain(g: &Graph, node_set: &[String]) -> Vec<Vec<String>> {
+pub(super) fn louvain(g: &Graph, node_set: &[String], resolution: f64) -> Vec<Vec<String>> {
     // Position in node_set of each graph node, -1 outside it.
     let mut local = vec![-1i64; g.num_nodes()];
     for (i, id) in node_set.iter().enumerate() {
@@ -61,7 +80,7 @@ pub(super) fn louvain(g: &Graph, node_set: &[String]) -> Vec<Vec<String>> {
         }
     }
 
-    modularize(&adj)
+    modularize(&adj, resolution)
         .into_iter()
         .map(|comm| {
             comm.into_iter()
@@ -71,11 +90,64 @@ pub(super) fn louvain(g: &Graph, node_set: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Upstream `cluster()` with `exclude_hubs_percentile` (cluster.py, #919): hubs stay out of the
+/// partition and join the community most of their neighbours are in, as do the nodes whose only
+/// neighbours are hubs.
+fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<String>> {
+    let ids = g.node_ids();
+    let mut degrees: Vec<usize> = ids.iter().map(|id| g.degree(id)).collect();
+    degrees.sort();
+    // The formula of `analyze::god_nodes`.
+    let at = (degrees.len() * percentile.min(100) as usize / 100).saturating_sub(1);
+    let hub: Vec<bool> = ids.iter().map(|id| g.degree(id) > degrees[at]).collect();
+    // `neighbor_indexes` are positions in `ids`.
+    let stranded: Vec<bool> = (0..ids.len())
+        .map(|i| {
+            let mut nbs = g.neighbor_indexes(&ids[i]).iter().map(|&n| n as usize);
+            !hub[i] && nbs.clone().any(|n| n != i) && nbs.all(|n| n == i || hub[n])
+        })
+        .collect();
+    let kept: Vec<String> = (0..ids.len())
+        .filter(|&i| !hub[i] && !stranded[i])
+        .map(|i| ids[i].clone())
+        .collect();
+    let mut groups = louvain(g, &kept, resolution);
+
+    let mut community: Vec<Option<usize>> = vec![None; ids.len()];
+    for (c, nodes) in groups.iter().enumerate() {
+        for id in nodes {
+            community[g.index(id).expect("node of node_ids") as usize] = Some(c);
+        }
+    }
+    // Hubs first, so every neighbour of a stranded node is placed; each in id order.
+    for set in [&hub, &stranded] {
+        let mut order: Vec<usize> = (0..ids.len()).filter(|&i| set[i]).collect();
+        order.sort_by_key(|&i| &ids[i]);
+        for i in order {
+            let mut votes: BTreeMap<usize, usize> = BTreeMap::new();
+            for &n in g.neighbor_indexes(&ids[i]) {
+                if let Some(c) = community[n as usize].filter(|_| n as usize != i) {
+                    *votes.entry(c).or_default() += 1;
+                }
+            }
+            // Most votes, then the lowest community.
+            let best = votes.into_iter().min_by_key(|&(c, v)| (Reverse(v), c));
+            let c = best.map_or(groups.len(), |(c, _)| c);
+            if c == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[c].push(ids[i].clone());
+            community[i] = Some(c);
+        }
+    }
+    groups
+}
+
 /// Go `splitOversized` (cluster.go:79): a second Louvain pass on a community's subgraph. If it
 /// doesn't break apart (or has no internal edges), the community is returned unchanged so the
 /// caller doesn't lose nodes.
 fn split_oversized(g: &Graph, nodes: Vec<String>) -> Vec<Vec<String>> {
-    let sub = louvain(g, &nodes);
+    let sub = louvain(g, &nodes, 1.0);
     if sub.len() <= 1 {
         return vec![nodes];
     }
@@ -145,28 +217,25 @@ pub fn remap_to_previous(
         .iter()
         .map(|(cid, nodes)| (*cid, nodes.iter().map(String::as_str).collect()))
         .collect();
-    let mut old_sets: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
-    for (node, old_cid) in prev_node_community {
-        old_sets.entry(*old_cid).or_default().insert(node);
-    }
-
     struct Overlap {
         count: i64,
         old_cid: i64,
         new_cid: i64,
     }
     let mut overlaps: Vec<Overlap> = Vec::new();
-    for (&old_cid, old_nodes) in &old_sets {
-        for (&new_cid, new_nodes) in &new_sets {
-            let c = new_nodes.iter().filter(|n| old_nodes.contains(*n)).count() as i64;
-            if c > 0 {
-                overlaps.push(Overlap {
-                    count: c,
-                    old_cid,
-                    new_cid,
-                });
+    // Upstream: one pass over the members counts only the pairs that share a node.
+    for (&new_cid, new_nodes) in &new_sets {
+        let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+        for node in new_nodes {
+            if let Some(&old_cid) = prev_node_community.get(*node) {
+                *counts.entry(old_cid).or_default() += 1;
             }
         }
+        overlaps.extend(counts.into_iter().map(|(old_cid, count)| Overlap {
+            count,
+            old_cid,
+            new_cid,
+        }));
     }
     gostd::sort::slice(&mut overlaps, |a, b| {
         if a.count != b.count {
