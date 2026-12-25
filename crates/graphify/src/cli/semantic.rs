@@ -8,9 +8,9 @@ use gostd::json::Value;
 
 use super::main::{StoredGraph, out_dir_for};
 use super::{Error, Out, msg, path_error};
-use crate::detect::go_lossy;
+use crate::detect::{doc_node_ids, go_lossy};
 use crate::model::{Confidence, Edge, Extraction, File, Node};
-use crate::semantic::{self, Backend, BedrockBackend, Config, Note};
+use crate::semantic::{self, Backend, BedrockBackend, Config, MAX_NOTE_BYTES, Note};
 
 // Go marshals `semantic.Cache` by reflection; the semantic package gives `Entry` no JSON of its
 // own, and only this file persists it.
@@ -49,12 +49,13 @@ pub(crate) struct Hyper {
     pub failed: bool,
 }
 
-fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
+/// `notes` is the id and file of each note read.
+fn hyper(notes: &[(String, String)], used: &semantic::Cache) -> Hyper {
     let mut out = Hyper::default();
-    for n in notes {
-        if let Some(e) = used.get(&n.id) {
+    for (id, file) in notes {
+        if let Some(e) = used.get(id) {
             out.hyperedges.extend(e.hyperedges.iter().cloned());
-            out.sources.insert(n.file.clone());
+            out.sources.insert(file.clone());
         }
     }
     out
@@ -65,6 +66,12 @@ fn concept_graph(path: &str) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
     let mark = semantic::CONCEPT_TYPE.as_bytes();
     data.windows(mark.len()).any(|w| w == mark).then_some(data)
+}
+
+/// Whether `out_dir` has a semantic layer that `update` would [`keep`].
+pub(crate) fn has_layer(out_dir: &str) -> bool {
+    Path::new(&join(&[out_dir, SEMANTIC_CACHE_FILE])).is_file()
+        || concept_graph(&join(&[out_dir, "graph.json"])).is_some()
 }
 
 /// The semantic layer each of `notes` has in graph.json, as cache entries (#790). A note is found
@@ -139,7 +146,8 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
 pub(crate) fn keep(
     root: &str,
     raw: &HashMap<String, PathBuf>,
-    ext: Extraction,
+    docs: &[String],
+    mut ext: Extraction,
     graph_path: &str,
 ) -> (Extraction, Hyper) {
     let mut prev = load_semantic_cache(&join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]));
@@ -147,11 +155,40 @@ pub(crate) fn keep(
     if prev.is_empty() && graph.is_none() {
         return (ext, Hyper::default());
     }
-    let notes = collect_notes(root, raw, &ext);
-    let lookup = semantic::Lookup::new(&prev, &notes);
-    let missing: Vec<&Note> = notes.iter().filter(|n| lookup.get(n).is_none()).collect();
+    // A text document keeps its `document` node only if it has a layer to keep.
+    let own = ext.nodes.len();
+    add_doc_nodes(&mut ext, docs);
+    let added: HashSet<String> = ext.nodes[own..].iter().map(|n| n.id.to_string()).collect();
+    // Replay needs content only to know a renamed note, so one that outgrew the size limit
+    // keeps its layer (#444). Contents are read one at a time.
+    let mut files = prose_files(root, raw, &ext);
+    files.retain(|(_, _, path)| path.is_file());
+    let names: Vec<(String, String)> = files
+        .iter()
+        .map(|(id, file, _)| (id.clone(), file.clone()))
+        .collect();
+    let notes = || {
+        files.iter().map(|(id, file, path)| Note {
+            id: id.clone(),
+            file: file.clone(),
+            content: read_note(path).unwrap_or_default(),
+        })
+    };
+    let missing: Vec<Note> = match graph {
+        Some(_) => {
+            let lookup = semantic::Lookup::new(&prev, pairs(&names));
+            notes()
+                .filter(|n| lookup.get(n).is_none())
+                .map(|n| Note {
+                    content: String::new(),
+                    ..n
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
     let stored = match graph {
-        Some(data) if !missing.is_empty() => layer_of(&data, &missing),
+        Some(data) if !missing.is_empty() => layer_of(&data, &missing.iter().collect::<Vec<_>>()),
         _ => semantic::Cache::new(),
     };
     let from_graph: Vec<String> = stored.keys().cloned().collect();
@@ -162,13 +199,19 @@ pub(crate) fn keep(
         }
         prev.insert(id, entry);
     }
-    let (out, mut used) = semantic::replay(ext, &notes, &prev);
+    let lookup = semantic::Lookup::new(&prev, pairs(&names));
+    let bare: HashSet<String> = notes()
+        .filter(|n| added.contains(&n.id) && lookup.get(n).is_none())
+        .map(|n| n.id)
+        .collect();
+    ext.nodes.retain(|n| !bare.contains(n.id.as_str()));
+    let (out, mut used) = semantic::replay_each(ext, &names, notes(), &prev);
     let salted = semantic::salted_ids(&out, used.values());
     // A file whose layer came from graph.json keeps the hyperedges graph.json has for it.
     for id in from_graph {
         used.remove(&id);
     }
-    let mut hyper = hyper(&notes, &used);
+    let mut hyper = hyper(&names, &used);
     hyper.salted = salted;
     (out, hyper)
 }
@@ -181,14 +224,27 @@ const PROSE_TYPES: [&str; 5] = ["document", "note", "learning", "decision", "adr
 pub(crate) fn enrich(
     root: &str,
     raw: &HashMap<String, PathBuf>,
-    ext: Extraction,
+    docs: &[String],
+    mut ext: Extraction,
     opts: &SemanticOpts,
     stdout: Out<'_>,
     stderr: Out<'_>,
 ) -> Result<(Extraction, Hyper), Error> {
     let backend = new_semantic_backend(&opts.backend)?;
-    let notes = collect_notes(root, raw, &ext);
-    if notes.is_empty() {
+    add_doc_nodes(&mut ext, docs);
+    // Notes are read one at a time; only the id and file of each are kept.
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let files = prose_files(root, raw, &ext);
+    let names: Vec<(String, String)> = files
+        .iter()
+        .map(|(id, file, _)| (id.clone(), file.clone()))
+        .collect();
+    let mut notes = read_notes(files.clone())
+        .inspect(|n| seen.push((n.id.clone(), n.file.clone())))
+        .peekable();
+    if notes.peek().is_none() {
+        drop(notes);
+        report_skipped(docs, &seen, stderr)?;
         return Ok((ext, Hyper::default()));
     }
     let cache_path = join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]);
@@ -196,7 +252,8 @@ pub(crate) fn enrich(
     let cfg = Config {
         backend: Some(&*backend),
     };
-    let (out, new_cache) = semantic::enrich(&cfg, ext, &notes, prev).map_err(msg)?;
+    let (out, new_cache) = semantic::enrich_each(&cfg, ext, &names, notes, prev).map_err(msg)?;
+    report_skipped(docs, &seen, stderr)?;
     if let Err(e) = save_semantic_cache(&cache_path, &new_cache) {
         // A cache-write failure is non-fatal: the enrichment is already in the graph.
         w!(stderr, "  semantic: cache not saved ({e})\n")?;
@@ -205,11 +262,11 @@ pub(crate) fn enrich(
         stdout,
         "semantic enrichment ({}): {} notes considered\n",
         backend.name(),
-        notes.len()
+        seen.len()
     )?;
-    let mut hyper = hyper(&notes, &new_cache);
+    let mut hyper = hyper(&seen, &new_cache);
     hyper.salted = semantic::salted_ids(&out, new_cache.values());
-    hyper.failed = !semantic::complete(&backend.prompt(), &notes, &new_cache);
+    hyper.failed = !semantic::complete(&backend.prompt(), read_notes(files), &new_cache);
     Ok((out, hyper))
 }
 
@@ -224,9 +281,92 @@ fn new_semantic_backend(name: &str) -> Result<Box<dyn Backend>, Error> {
     }
 }
 
-/// Go `collectNotes`: a note per prose node with a readable source file. `raw` gives the on-disk
-/// path of a non-UTF-8 name (D-008).
-fn collect_notes(root: &str, raw: &HashMap<String, PathBuf>, ext: &Extraction) -> Vec<Note> {
+/// A `document` node for each text document no extractor reads (`.txt`, `.rst`, `.html`, ...),
+/// so it becomes a note (D-485).
+pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
+    let mut taken: HashSet<String> = ext.nodes.iter().map(|n| n.id.to_string()).collect();
+    for rel in docs {
+        let [stem, full, salted] = doc_node_ids(rel);
+        let id = [stem, full]
+            .into_iter()
+            .find(|id| !id.is_empty() && !taken.contains(id))
+            .unwrap_or(salted);
+        taken.insert(id.clone());
+        ext.nodes.push(Node {
+            id: id.into(),
+            label: gostd::filepath::base(rel).into(),
+            file_type: "document".into(),
+            source_file: rel.into(),
+            source_location: "L1".into(),
+            ..Node::default()
+        });
+    }
+}
+
+/// The on-disk path of `rel`; `raw` gives it for a non-UTF-8 name (D-008).
+fn note_path(root: &str, raw: &HashMap<String, PathBuf>, rel: &str) -> PathBuf {
+    match raw.get(rel) {
+        Some(r) => Path::new(root).join(r),
+        None => PathBuf::from(join(&[root, rel])),
+    }
+}
+
+/// Says which text documents made no note: the size limit holds for the decoded text too, which
+/// is longer than a legacy 8-bit file.
+fn report_skipped(
+    docs: &[String],
+    seen: &[(String, String)],
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let read: HashSet<&str> = seen.iter().map(|(_, f)| f.as_str()).collect();
+    for rel in docs.iter().filter(|d| !read.contains(d.as_str())) {
+        w!(
+            stderr,
+            "  semantic: skipped {rel} (unreadable or over 200 KB)\n"
+        )?;
+    }
+    Ok(())
+}
+
+/// The note's text, if it is readable and no larger than [`MAX_NOTE_BYTES`]. A file over the
+/// limit is never read.
+fn read_note(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_NOTE_BYTES as u64) {
+        return None;
+    }
+    let content = go_lossy(&std::fs::read(path).ok()?);
+    (content.len() <= MAX_NOTE_BYTES).then_some(content)
+}
+
+/// Each file is read when the iterator reaches it.
+fn read_notes(files: Vec<(String, String, PathBuf)>) -> impl Iterator<Item = Note> {
+    files.into_iter().filter_map(|(id, file, path)| {
+        let content = read_note(&path)?;
+        Some(Note { id, file, content })
+    })
+}
+
+/// Go `collectNotes`: a note per prose node with a readable source file.
+#[cfg(test)]
+pub(crate) fn collect_notes(
+    root: &str,
+    raw: &HashMap<String, PathBuf>,
+    ext: &Extraction,
+) -> impl Iterator<Item = Note> + use<> {
+    read_notes(prose_files(root, raw, ext))
+}
+
+/// `(id, file)` as [`semantic::Lookup`] takes them.
+fn pairs(names: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
+    names.iter().map(|(id, file)| (id.as_str(), file.as_str()))
+}
+
+/// The id, source file and on-disk path of each prose node that has a source file.
+fn prose_files(
+    root: &str,
+    raw: &HashMap<String, PathBuf>,
+    ext: &Extraction,
+) -> Vec<(String, String, PathBuf)> {
     ext.nodes
         .iter()
         .filter(|n| {
@@ -234,17 +374,9 @@ fn collect_notes(root: &str, raw: &HashMap<String, PathBuf>, ext: &Extraction) -
                 && !n.is_heading()
                 && PROSE_TYPES.contains(&n.file_type.as_str())
         })
-        .filter_map(|n| {
-            let body = match raw.get(n.source_file.as_str()) {
-                Some(r) => std::fs::read(Path::new(root).join(r)),
-                None => std::fs::read(join(&[root, &n.source_file])),
-            }
-            .ok()?;
-            Some(Note {
-                id: n.id.to_string(),
-                file: n.source_file.to_string(),
-                content: go_lossy(&body),
-            })
+        .map(|n| {
+            let path = note_path(root, raw, &n.source_file);
+            (n.id.to_string(), n.source_file.to_string(), path)
         })
         .collect()
 }

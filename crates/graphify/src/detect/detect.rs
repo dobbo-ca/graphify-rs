@@ -12,8 +12,9 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use gostd::filepath::{DirEntry, Walk, base_bytes, clean_bytes, eval_symlinks, join_bytes};
 use gostd::regexp::Regexp;
 
-use super::gitignore::{linked_worktree_main_root, new_ignorer};
+use super::gitignore::{Ignorer, linked_worktree_main_root, new_ignorer};
 use crate::goerr::path_error;
+use crate::idutil::{make_id, salt_id};
 
 /// The bytes of a path (Go holds a path as a byte string).
 pub(super) fn bytes(p: &Path) -> &[u8] {
@@ -755,6 +756,28 @@ fn admit_file(rel: &[u8], d: &DirEntry, real_root: &Path) -> bool {
     }
 }
 
+/// Whether the in-root symlink `rel` must not be read as a note because of what it points to:
+/// its own name says nothing about the target (D-485).
+fn link_target_refused(rel: &[u8], real_root: &Path, ign: &Ignorer) -> bool {
+    // Not `eval_symlinks`: it keeps the case written in the link, and on a case-insensitive
+    // filesystem `../PRIVATE/x` then slips past the rule for `private/`.
+    let (Ok(root), Ok(target)) = (
+        fs::canonicalize(real_root),
+        fs::canonicalize(join(&[bytes(real_root), rel])),
+    ) else {
+        return true;
+    };
+    let croot = clean_bytes(bytes(&root));
+    let target = go_lossy(rel_bytes(&root, &croot, &target));
+    is_sensitive(&target)
+        || target.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
+        || (!in_memory_dir(&target)
+            && (target
+                .match_indices('/')
+                .any(|(i, _)| ign.ignored(&target[..i], true))
+                || ign.ignored(&target, false)))
+}
+
 /// Go `skipFiles`: generated lock files.
 const SKIP_FILES: &[&str] = &[
     "package-lock.json",
@@ -1000,6 +1023,10 @@ pub fn is_document(name: &str) -> bool {
     DOCUMENT_EXTS.contains(&gostd::strings::to_lower(gostd::filepath::ext(name)).as_str())
 }
 
+/// The rest of upstream `DOC_EXTENSIONS`: prose no extractor reads. Only `--semantic` uses them
+/// (D-485).
+const TEXT_DOC_EXTS: &[&str] = &[".txt", ".rst", ".html", ".j2", ".jinja", ".jinja2", ".tpl"];
+
 /// Upstream `_GENERIC_KEYWORD_PATTERNS` without their lookarounds (D-222: Go has only the
 /// first).
 static GENERIC_KEYWORD_PATTERNS: LazyLock<[Regexp; 3]> = LazyLock::new(|| {
@@ -1072,6 +1099,17 @@ pub struct WalkReport {
     /// Corpus Check; the `skipped` note stays Go's.
     pub unclassified: BTreeMap<String, i64>,
     pub theme: std::collections::BTreeSet<(String, String)>,
+    /// The [`TEXT_DOC_EXTS`] files among `unclassified`, outside `graphify-out/`: the notes
+    /// `--semantic` adds to the graph.
+    pub docs: Vec<String>,
+}
+
+/// Upstream `Path(p).suffix or "(none)"`: a dotfile's name is no suffix.
+fn unclassified_suffix(name: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => gostd::strings::to_lower(&name[i..]),
+        _ => "(none)".to_string(),
+    }
 }
 
 /// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
@@ -1096,6 +1134,33 @@ impl WalkReport {
             "{unclassified} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase."
         ))
     }
+
+    /// Under `--semantic` the `docs` are read, so they stop counting as skipped or
+    /// unclassified (D-485).
+    pub(crate) fn count_docs_as_read(&mut self) {
+        for rel in &self.docs {
+            self.skipped -= 1;
+            let suffix = unclassified_suffix(&gostd::filepath::base(rel));
+            if let Some(n) = self.unclassified.get_mut(&suffix) {
+                *n -= 1;
+            }
+            let ext = gostd::strings::to_lower(gostd::filepath::ext(rel));
+            if let Some(n) = self.skipped_exts.get_mut(&ext) {
+                *n -= 1;
+            }
+        }
+        self.skipped_exts.retain(|_, n| *n > 0);
+        self.unclassified.retain(|_, n| *n > 0);
+    }
+}
+
+/// The ids the document node of text document `rel` may take, in order of preference: the
+/// markdown page's, the whole path's, the salted one (D-485).
+pub(crate) fn doc_node_ids(rel: &str) -> [String; 3] {
+    let stem = rel.strip_suffix(gostd::filepath::ext(rel)).unwrap_or(rel);
+    let full = make_id(&[rel]);
+    let salted = salt_id(&full, rel);
+    [make_id(&[stem]), full, salted]
 }
 
 /// Go `walkTree`'s callback: records into the report it is handed (one per directory) and returns
@@ -1190,6 +1255,14 @@ pub(super) fn collect_files_report_in(
             return Walk::Continue; // graph.json and friends are output, not source
         }
         let ext = gostd::strings::to_lower(gostd::filepath::ext(&go_lossy(name)));
+        if d.file_type.is_symlink()
+            && (DOCUMENT_EXTS.contains(&ext.as_str()) || TEXT_DOC_EXTS.contains(&ext.as_str()))
+            && link_target_refused(rel_b, &real_root, &ign)
+        {
+            // Pruned, so the shrink guard (D-122) lets its old nodes go.
+            rep.pruned.push(rel);
+            return Walk::Continue;
+        }
         if !SUPPORTED_EXTENSIONS.contains(&ext.as_str())
             && !MCP_CONFIG_FILES.iter().any(|s| s.as_bytes() == name)
         {
@@ -1197,6 +1270,8 @@ pub(super) fn collect_files_report_in(
             // naming an interpreter that has an extractor.
             if !ext.is_empty() || shebang_ext_of_file(&env.io(path)).is_empty() {
                 rep.skipped += 1;
+                let text_doc = TEXT_DOC_EXTS.contains(&ext.as_str())
+                    && !slash_rel.starts_with("graphify-out/");
                 let key = if ext.is_empty() {
                     "(no extension)".to_string()
                 } else {
@@ -1207,15 +1282,16 @@ pub(super) fn collect_files_report_in(
                 if !in_memory_dir(slash_rel) && ign.ignored(slash_rel, false) {
                     rep.ignored.push(rel);
                 } else if !is_sensitive(&rel) {
-                    // Upstream `Path(p).suffix or "(none)"`: a dotfile's name is no suffix.
-                    let name = go_lossy(name);
-                    let suffix = match name.rfind('.') {
-                        Some(i) if i > 0 && i + 1 < name.len() => {
-                            gostd::strings::to_lower(&name[i..])
+                    *rep.unclassified
+                        .entry(unclassified_suffix(&go_lossy(name)))
+                        .or_insert(0) += 1;
+                    if text_doc {
+                        if std::str::from_utf8(rel_b).is_err() {
+                            rep.raw
+                                .insert(rel.clone(), PathBuf::from(OsStr::from_bytes(rel_b)));
                         }
-                        _ => "(none)".to_string(),
-                    };
-                    *rep.unclassified.entry(suffix).or_insert(0) += 1;
+                        rep.docs.push(rel);
+                    }
                 }
                 return Walk::Continue;
             }
@@ -1265,6 +1341,7 @@ fn join_nodes(mut nodes: Vec<WalkNode>) -> WalkReport {
         out.walk_errors.extend(n.rep.walk_errors);
         out.raw.extend(n.rep.raw);
         out.skipped += n.rep.skipped;
+        out.docs.extend(n.rep.docs);
         out.ignored.extend(n.rep.ignored);
         out.pruned.extend(n.rep.pruned);
         for (k, v) in n.rep.skipped_exts {
