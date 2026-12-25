@@ -24,17 +24,19 @@ fn duplicate_base_binds_the_first_file() {
 }
 
 #[test]
-fn duplicate_base_of_another_arity_or_namespace_stays_unbound() {
+fn duplicate_base_of_another_arity_or_namespace_is_no_rival() {
     let none: [&str; 0] = [];
+    // #930: the one of the arity and the namespace that `E` sees.
+    let one = ["E.M()[E.cs] -> Box.A()[A.cs] EXTRACTED 1"];
     let generic = BOX.replace("class Box", "class Box<T>");
     assert_eq!(
         cs_call_edges(&[("A.cs", BOX), ("B.cs", &generic), ("E.cs", E)]),
-        none
+        one
     );
     let other = BOX.replace("namespace N ", "namespace P ");
     assert_eq!(
         cs_call_edges(&[("A.cs", BOX), ("B.cs", &other), ("E.cs", E)]),
-        none
+        one
     );
     // Both in one namespace the referrer does not open.
     let unseen = E.replace("namespace N ", "namespace Q ");
@@ -76,7 +78,7 @@ fn delegates_of_two_arities_are_not_one_type() {
     let user = "namespace N { public class U { public void M(H h) {} } }\n";
     assert_eq!(
         binds(&[("A.cs", plain), ("B.cs", generic), ("U.cs", user)]),
-        ["U.M() references H[]"]
+        ["U.M() references H[A.cs]"]
     );
     assert_eq!(
         binds(&[("A.cs", plain), ("B.cs", plain), ("U.cs", user)]),
@@ -466,7 +468,9 @@ fn a_candidate_of_the_directory_is_read_as_a_lone_one() {
     };
     assert_eq!(of("Box"), BOUND.map(|b| b.replace("A.cs", "p/A.cs")));
     assert_eq!(of("N.Box"), BOUND.map(|b| b.replace("A.cs", "p/A.cs")));
-    assert_eq!(of("global::P.Box"), STUBS);
+    // #921: the one written in full, of another directory.
+    let far = BOUND.map(|b| b.replace("A.cs", "q/B.cs"));
+    assert_eq!(of("global::P.Box"), far);
 }
 
 /// An alias of the project can be declared where no file read here has it: a `.props` file, a
@@ -799,14 +803,14 @@ fn a_base_only_its_name_ties_adds_no_edge() {
         edges(&home.replace("Ext", "Game")),
         ["Home.Go()[H.cs] -> Page.M()[P.cs] INFERRED 0.85"]
     );
-    // Two types the base can name: the one of the directory may be the wrong one.
+    // #930: of two types that the base can name, the one of its own namespace, not of the `using`.
     let two = cs_call_edges(&[
         ("g/P.cs", &decl),
-        ("w/P.cs", &decl.replace("Game", "Web")),
+        ("w/Q.cs", &decl.replace("Game", "Web")),
         ("g/H.cs", &home.replace("Ext", "Game")),
         ("g/X.cs", &x),
     ]);
-    assert_eq!(two, NONE);
+    assert_eq!(two, ["Home.Go()[H.cs] -> Page.M()[Q.cs] INFERRED 0.85"]);
 }
 
 #[test]

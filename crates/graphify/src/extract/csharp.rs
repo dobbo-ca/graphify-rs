@@ -546,7 +546,7 @@ impl Ex<'_> {
             self.decls[di].bases.push(cs_base_name(Some(bn), src));
         }
         cs_bases(&mut self.b, &type_id, n, src, ifaces, &skip);
-        if cs_unseen_base(n, src, ifaces, &skip, false) {
+        if cs_unseen_base(n, src, ifaces, &skip) {
             self.b.res.cs_nested.push(format!("O {type_id}"));
         }
         if n.kind() == "interface_declaration" {
@@ -654,7 +654,7 @@ impl Ex<'_> {
                     if !cs_static(m, src) {
                         self.cs_shape_code(di, '$', &cid, m.child_by_field_name("parameters"));
                     }
-                    if let Some(init) = kids(m).find(|k| k.kind() == "constructor_initializer") {
+                    if let Some(init) = cs_ctor_init(m) {
                         let which = if kids(init).any(|k| k.kind() == "base") {
                             "base"
                         } else {
@@ -693,16 +693,19 @@ impl Ex<'_> {
             self.decls[di].methods.push(mname.clone());
             self.cs_shape_code(di, '#', &mid, m.child_by_field_name("parameters"));
             // D-392: a method that a bare call in another type, or any bare call, cannot name.
-            if cs_explicit(m) || cs_private(m, n.kind(), src) {
+            let explicit = cs_explicit(m).is_some();
+            if explicit || cs_private(m, n.kind(), src) {
                 let entry = self.decls[di].entry;
-                let who = if cs_explicit(m) { "/x" } else { "/p" };
+                let who = if explicit { "/x" } else { "/p" };
                 self.b.res.cs_types[entry].push_str(who);
             }
-            let ret = cs_return_info(m, &tps, src);
-            self.b
-                .res
-                .cs_nested
-                .push(format!("R {type_id} {mname} {ret}"));
+            if !explicit {
+                let ret = cs_return_info(m, &tps, src);
+                self.b
+                    .res
+                    .cs_nested
+                    .push(format!("R {type_id} {mname} {ret}"));
+            }
             let mtps = cs_type_params(m, &tps, src);
             // D-102: `static R M(this X x, ...)` extends X; the `@id/X` code tells the resolver.
             if let Some(x) = cs_this_type(m, &mtps, src) {
@@ -767,7 +770,7 @@ impl Ex<'_> {
         tps: &HashSet<String>,
     ) {
         let bodies = cs_bodies(fn_node);
-        self.b.distrust_broken(bodies.first().copied(), caller_id);
+        self.b.distrust_broken(bodies.last().copied(), caller_id);
         let src = self.src;
         // #442: a bare call of the method's own name whose arguments its parameters cannot take
         // calls another function. Outside a type the overloads share one node.
@@ -1000,12 +1003,13 @@ impl Ex<'_> {
             self.cs_delegate_ctor(&type_id, &name, n);
             self.b.res.cs_nested.push(format!("D {type_id}"));
         }
+        let tps = cs_type_params(n, tps, src);
+        cs_bases(&mut self.b, &type_id, n, src, ifaces, &tps);
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
-        let tps = cs_type_params(n, tps, src);
-        // D-392: its bases, primary constructor and other halves are not read.
-        let mut unseen = cs_unseen_base(n, src, ifaces, &HashSet::new(), true)
+        // D-392: its primary constructor and other halves are not read.
+        let unseen = cs_unseen_base(n, src, ifaces, &tps)
             || kids(n).any(|k| k.kind() == "parameter_list")
             || cs_modifier(n, src, &["partial"]);
         let mut values: HashMap<String, String> = HashMap::new();
@@ -1015,7 +1019,7 @@ impl Ex<'_> {
                 self.cs_nested_calls(v, &type_id, &path);
                 self.cs_calls(v, &type_id, &HashMap::new(), &tps);
             }
-            unseen |= m.kind() == "method_declaration" && cs_explicit(m);
+            let explicit = cs_explicit(m).map(|e| node_text(e, src));
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
                     self.cs_nested(m, &type_id, &path, (&part, half), &tps, ifaces);
@@ -1031,7 +1035,9 @@ impl Ex<'_> {
                         field_text(m, "name", src)
                     };
                     if !pname.is_empty() {
-                        let pid = self.b.child_id(&type_id, &pname);
+                        let key = format!("{}{pname}", explicit.as_deref().unwrap_or(""));
+                        let pid = self.b.child_id(&type_id, &key);
+                        self.cs_explicit_of(&pid, m);
                         self.b.add_node(&pid, &pname, line(m));
                         self.cs_contains(&type_id, &pid, m, rel("defines"));
                         self.cs_nested_calls(m, &pid, &path);
@@ -1053,14 +1059,17 @@ impl Ex<'_> {
             if mname.is_empty() {
                 continue;
             }
-            let mid = self.b.child_id(&type_id, &mname);
+            let key = format!("{}{mname}", explicit.as_deref().unwrap_or(""));
+            let mid = self.b.child_id(&type_id, &key);
+            self.cs_explicit_of(&mid, m);
             let label = match field_text(m, "name", src) {
                 n if m.kind() == "constructor_declaration" && !n.is_empty() => n,
                 _ => mname.clone(),
             };
             self.b.add_node(&mid, &format!("{name}.{label}()"), line(m));
             self.cs_contains(&type_id, &mid, m, Relation::METHOD);
-            if m.kind() == "method_declaration" {
+            // #930: no call through the type names an explicit interface member.
+            if m.kind() == "method_declaration" && explicit.is_none() {
                 self.b.nested.add_method(&path, &mname, &mid);
                 self.b
                     .res
@@ -1071,7 +1080,7 @@ impl Ex<'_> {
                     .res
                     .cs_nested
                     .push(format!("R {type_id} {mname} {ret}"));
-                if half && !cs_explicit(m) {
+                if half {
                     let (low, arity, variadic) = cs_shape(m.child_by_field_name("parameters"), src);
                     let max = if variadic { usize::MAX } else { arity };
                     self.b
@@ -1100,7 +1109,7 @@ impl Ex<'_> {
     fn cs_event_names(&mut self, type_id: &str, m: Node<'_>, owner: &str) {
         let src = self.src;
         let mut names = Vec::new();
-        if m.kind() == "event_declaration" && !cs_explicit(m) {
+        if m.kind() == "event_declaration" && cs_explicit(m).is_none() {
             names.push(field_text(m, "name", src));
         } else if m.kind() == "event_field_declaration" {
             let vars = named(m).filter(|v| v.kind() == "variable_declaration");
@@ -1187,7 +1196,11 @@ impl Ex<'_> {
         if cs_static(m, self.src) {
             sig.insert_str(0, "static");
         }
-        let mid = self.cs_overload_id(tname, mname, sig);
+        // #930: `int IFoo.M()` is another member than `int M()`.
+        let explicit = cs_explicit(m).map(|e| node_text(e, self.src));
+        let key = format!("{}{mname}", explicit.as_deref().unwrap_or(""));
+        let mid = self.cs_overload_id(tname, &key, sig);
+        self.cs_explicit_of(&mid, m);
         // D-203: upstream labels a property or indexer by its bare name (`B`, `this[]`).
         let full = if relation != Relation::METHOD {
             label.to_string()
@@ -1206,6 +1219,14 @@ impl Ex<'_> {
         });
         mid
     }
+
+    /// #930: records the interface whose member the member `id` implements explicitly: `X id IFoo`.
+    fn cs_explicit_of(&mut self, id: &str, m: Node<'_>) {
+        if let Some(e) = cs_explicit(m) {
+            let of = cs_base_name(e.named_child(0), self.src);
+            self.b.res.cs_nested.push(format!("X {id} {of}"));
+        }
+    }
 }
 
 /// Whether the declaration `m` has one of the modifiers `any`.
@@ -1221,20 +1242,19 @@ fn cs_private(m: Node<'_>, owner: &str, src: &[u8]) -> bool {
     !cs_modifier(m, src, &["public", "protected", "internal"])
 }
 
-/// D-392: whether `m` implements an interface member explicitly (`void IFoo.M() {}`).
-fn cs_explicit(m: Node<'_>) -> bool {
-    kids(m).any(|k| k.kind() == "explicit_interface_specifier")
+/// D-392: the `IFoo.` of a member that implements an interface's explicitly (`void IFoo.M() {}`).
+fn cs_explicit(m: Node<'_>) -> Option<Node<'_>> {
+    kids(m).find(|k| k.kind() == "explicit_interface_specifier")
 }
 
 /// D-392: whether the type `n` has a base (of a class, its base class) that no `inherits` edge
 /// tells: the base of a record's primary constructor, a name in `skip`, a class with the name of an
-/// interface (`IOBase`; `I`, upper, lower is an interface), any base of a `nested` type.
+/// interface (`IOBase`; `I`, upper, lower is an interface).
 fn cs_unseen_base(
     n: Node<'_>,
     src: &[u8],
     ifaces: &HashSet<String>,
     skip: &HashSet<String>,
-    nested: bool,
 ) -> bool {
     let mut bases = kids(n)
         .filter(|l| l.kind() == "base_list")
@@ -1243,7 +1263,7 @@ fn cs_unseen_base(
     match n.kind() {
         "class_declaration" | "record_declaration" => {}
         "interface_declaration" => {
-            return bases.any(|c| nested || skip.contains(&cs_base_name(Some(c), src)));
+            return bases.any(|c| skip.contains(&cs_base_name(Some(c), src)));
         }
         _ => return false,
     }
@@ -1253,9 +1273,7 @@ fn cs_unseen_base(
         let by_name = cs_is_interface_name(&base, ifaces);
         let sure =
             ifaces.contains(&base) || by_name && base.chars().nth(2).is_some_and(|c| !is_upper(c));
-        c.kind() == "primary_constructor_base_type"
-            || skip.contains(&base)
-            || !sure && (nested || by_name)
+        c.kind() == "primary_constructor_base_type" || skip.contains(&base) || !sure && by_name
     })
 }
 
@@ -1480,7 +1498,11 @@ fn cs_recv(
         }
         "object_creation_expression" => {
             // Upstream skips the Pascal-case check here.
-            let t = cs_type_tail(recv.child_by_field_name("type"), src);
+            let typ = recv.child_by_field_name("type");
+            let t = match cs_local_type(typ, src) {
+                t if t.is_empty() => cs_type_tail(typ, src),
+                t => t,
+            };
             if !t.is_empty() {
                 return format!("?{t}");
             }
@@ -1702,15 +1724,21 @@ fn cs_scope_of<'f>(
     let params = (!value)
         .then(|| fn_node.child_by_field_name("parameters"))
         .flatten();
-    bind_params(&mut s, params, body);
-    for p in params.into_iter().flat_map(named) {
-        s.declare(field_text(p, "name", src), body);
+    let init = (!value).then(|| cs_ctor_init(fn_node)).flatten();
+    for scope in std::iter::once(body).chain(init) {
+        bind_params(&mut s, params, scope);
+        for p in params.into_iter().flat_map(named) {
+            s.declare(field_text(p, "name", src), scope);
+        }
     }
     // (node, scope, D-392: scope of the locals), popped in preorder.
     let mut stack: Vec<_> = if value {
         vec![(body, body, body)]
     } else {
-        kids(body).map(|c| (c, body, body)).collect()
+        let init = init.map(|i| (i, i, i));
+        init.into_iter()
+            .chain(kids(body).map(|c| (c, body, body)))
+            .collect()
     };
     stack.reverse();
     while let Some((n, mut scope, mut names)) = stack.pop() {
@@ -3253,6 +3281,10 @@ mod csharp_bare_calls_tests;
 mod csharp_initializers_tests;
 
 #[cfg(test)]
+#[path = "tests/csharp_names.rs"]
+mod csharp_names_tests;
+
+#[cfg(test)]
 #[path = "tests/csharp_overloads.rs"]
 mod csharp_overloads_tests;
 
@@ -3260,14 +3292,22 @@ mod csharp_overloads_tests;
 #[path = "tests/csharp_qualified_recv.rs"]
 mod csharp_qualified_recv_tests;
 
+/// The `: this(..)` or `: base(..)` of the constructor `m`.
+fn cs_ctor_init(m: Node<'_>) -> Option<Node<'_>> {
+    kids(m).find(|k| k.kind() == "constructor_initializer")
+}
+
 /// The nodes holding the calls of a method, property or indexer: its `body`, or else its accessor
 /// lists and expression bodies.
-fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
+fn cs_bodies<'t>(fn_node: Node<'t>) -> Vec<Node<'t>> {
     if cs_is_value(fn_node) {
         return vec![fn_node];
     }
+    // #930: the arguments of `: this(..)` and `: base(..)`.
+    let init = cs_ctor_init(fn_node).into_iter().flat_map(kids);
+    let init = init.filter(|k| k.kind() == "argument_list");
     match fn_node.child_by_field_name("body") {
-        Some(body) => vec![body],
+        Some(body) => init.chain([body]).collect(),
         None => kids(fn_node)
             .filter(|k| matches!(k.kind(), "accessor_list" | "arrow_expression_clause"))
             .collect(),

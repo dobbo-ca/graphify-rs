@@ -2074,9 +2074,34 @@ fn resolve_all(
                     tgt = cs_first_decl(&all, t, scopes, decls, &id_file);
                 }
             }
+            // #930, #921: the type that C# finds for the name as written.
+            let (mut cs_found, mut cs_unsure, mut cs_other) = (false, false, false);
+            if has_ext(&t.file, ".cs") {
+                let decls = cs_decls.get_or_init(|| cs_decls_of(results));
+                let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
+                match cs_nested_type(t, scopes, decls) {
+                    CsNested::Is(id) => (tgt, cs_found) = (id.to_string(), true),
+                    CsNested::Unsure => {
+                        tgt.clear();
+                        (cs_unsure, cs_other) = (true, true);
+                    }
+                    CsNested::No if ids(&global, &name).len() > 1 => {
+                        if let Some((id, arity, _)) = cs_seen_type(t, scopes, decls) {
+                            cs_found = true;
+                            // Of several declarations of it, the one that the name alone gave.
+                            let ns = decls.kinds.get(id).copied().flatten();
+                            if ns.is_none_or(|(ns, _)| {
+                                decls.kinds.get(tgt.as_str()) != Some(&Some((ns, arity)))
+                            }) {
+                                tgt = id.to_string();
+                            }
+                        }
+                    }
+                    CsNested::No => {}
+                }
+            }
             // #674: the name as written is another type's.
-            let mut cs_other = false;
-            if !tgt.is_empty() && tgt != t.from_id && has_ext(&t.file, ".cs") {
+            if !cs_found && !tgt.is_empty() && tgt != t.from_id && has_ext(&t.file, ".cs") {
                 let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                 let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                 cs_other = cs_names_other(&tgt, t, scopes, decls, &id_file);
@@ -2086,7 +2111,7 @@ fn resolve_all(
             }
             // #871: the type its `using` alias stands for.
             let mut cs_alias = false;
-            if tgt.is_empty() && has_ext(&t.file, ".cs") {
+            if tgt.is_empty() && !cs_unsure && has_ext(&t.file, ".cs") {
                 let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                 let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                 if let Some(id) = cs_alias_type(t, ids(&global, &name), scopes, decls, &id_file) {
@@ -2231,7 +2256,7 @@ fn resolve_all(
                 // D-394: a nested Kotlin type has the default methods of its interfaces.
                 if t.relation == "inherits" || kt_base {
                     // D-392: no C# name lookup from here finds that type.
-                    if has_ext(&t.file, ".cs") && !cs_alias {
+                    if has_ext(&t.file, ".cs") && !cs_alias && !cs_found {
                         let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                         let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                         if !cs_sure_base(&tgt, ids(&global, &name), t, scopes, &decls.kinds) {
@@ -3102,7 +3127,7 @@ fn resolve_all(
 
     // C# interface dispatch: join a single-implementer interface's method to the implementing
     // method so directed walks do not stop at the interface.
-    let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
+    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
     dispatch.extend(resolve_jvm_dispatch(
@@ -8667,7 +8692,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if relation == Relation::CALLS
                     && !macro_arg
                     && !shadowed_name
-                    && text(id_file, &tgt) == r.file
+                    && (text(id_file, &tgt) == r.file || self.cs.nested_here(&tgt, &r.file))
                 {
                     let lexical_call = if c.recv.is_empty() {
                         !has_ext(&r.file, ".rs") || text(owner, &tgt).is_empty()
@@ -10888,8 +10913,10 @@ impl<'a> CsNamed<'a> {
 /// What the C# files of the corpus declare.
 struct CsDecls<'a> {
     kinds: CsKinds<'a>,
-    /// the names of the nested types
-    nested: HashSet<&'a str>,
+    /// the names of the nested types, and how many there are of each
+    nested: HashMap<&'a str, usize>,
+    /// #930: type id, name -> the id and arity of each type of that name nested in it
+    inner: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
     /// #871: namespace, name -> the top-level types of the `.cs` files
@@ -10926,6 +10953,21 @@ impl<'a> CsDecls<'a> {
                 .get(&full.rsplit_once('.').unwrap_or(("", full)))?;
             Some(of.nearest(file).map(|(id, arity, _)| (id, arity)))
         })?
+    }
+
+    /// #930: the type `name` of the arity `args` in the namespace `ns`, nearest to `file` (D-393):
+    /// `Some(None)` when several are.
+    fn top(&self, ns: &str, name: &str, args: &str, file: &str) -> Option<Option<CsDecl<'a>>> {
+        let of = self.types.get(&(ns, name))?;
+        if let Some(d) = of.nearest(file) {
+            return (d.1 == args).then_some(Some(d));
+        }
+        if of.decls.len() > CS_RIVALS {
+            return Some(None);
+        }
+        let mut hits = of.decls.iter().filter(|d| d.1 == args);
+        let one = hits.next()?;
+        Some(hits.next().is_none().then_some(*one))
     }
 
     /// #871: the node that a `using` directive of `file` names, `up` being its `Imp::up`: a
@@ -10990,9 +11032,25 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
             *at = None;
         }
     }
-    let nested = (results.iter().flat_map(|r| &r.cs_nested))
-        .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(1))
-        .collect();
+    let (mut nested, mut inner) = (HashMap::new(), HashMap::<_, Vec<_>>::new());
+    // The entry of its arity comes next.
+    let mut last = None;
+    for e in results.iter().flat_map(|r| &r.cs_nested) {
+        match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
+            ["T", of, name, _] => {
+                *nested.entry(name).or_default() += 1;
+                last = Some((of, name));
+            }
+            ["A" | "N", id, _, path] => {
+                if let Some(at) = last.take() {
+                    let arity = path.rsplit_once('`').map_or("", |(_, n)| n);
+                    let arity = if arity == "0" { "" } else { arity };
+                    inner.entry(at).or_default().push((id, arity));
+                }
+            }
+            _ => {}
+        }
+    }
     let unsure = (results.iter())
         .filter(|r| r.cs_nested.iter().any(|e| e == "E"))
         .map(|r| r.file.as_str())
@@ -11000,6 +11058,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     CsDecls {
         kinds,
         nested,
+        inner,
         unsure,
         types,
         spaces,
@@ -11012,6 +11071,10 @@ struct CsScopes<'a> {
     types: HashMap<&'a str, Vec<CsScope<'a>>>,
     /// member or nested type id -> the type that holds it
     up: HashMap<&'a str, &'a str>,
+    /// #930: the types with a base that can have nested types
+    based: HashSet<&'a str>,
+    /// #930: the nested types
+    nested: HashSet<&'a str>,
 }
 
 /// The namespace of a C# type declaration, its `using`s and the names of its aliases.
@@ -11066,7 +11129,17 @@ impl<'a> CsScopes<'a> {
                 up.entry(e.target.as_str()).or_insert(e.source.as_str());
             }
         }
-        CsScopes { types, up }
+        let bases = r.type_refs.iter().filter(|t| t.relation == "inherits");
+        let based = bases.map(|t| t.from_id.as_str()).collect();
+        let nested = (r.cs_nested.iter())
+            .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(2))
+            .collect();
+        CsScopes {
+            types,
+            up,
+            based,
+            nested,
+        }
     }
 
     /// The scopes of the top-level type that is or holds `id`; empty for none. The climb stops
@@ -11096,7 +11169,7 @@ fn cs_first_decl(
     };
     // ponytail: a nested type of the name anywhere may be the one meant (of an enclosing type or
     // of a base); walk those types if the lost edges matter.
-    if decls.nested.contains(t.name.as_str())
+    if decls.nested.contains_key(t.name.as_str())
         || ids.iter().any(|id| kind(id) != Some(of))
         || !cs_sees(t, scopes, of)
     {
@@ -11119,6 +11192,129 @@ fn cs_first_decl(
     best.filter(|b| !ids.iter().any(|id| rival(b, id)))
         .map(Text::to_string)
         .unwrap_or_default()
+}
+
+/// #930: what [`cs_nested_type`] finds.
+enum CsNested<'a> {
+    Is(&'a str),
+    /// It may name a nested type of a base.
+    Unsure,
+    No,
+}
+
+/// #930: the nested type that `t` names, a base, or a type argument of one, that a type declares:
+/// as C#, one nested in the nearest type around it, or the path `N.Outer.Inner`.
+// ponytail: one that a type around it inherits is `Unsure`; walk the bases if the lost edges matter.
+fn cs_nested_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -> CsNested<'a> {
+    let from = t.from_id.as_str();
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    let base = matches!(t.relation.as_str(), "inherits" | "implements");
+    if !(base || scopes.nested.contains(from))
+        || !decls.nested.contains_key(t.name.as_str())
+        || qual.contains([':', '<'])
+    {
+        return CsNested::No;
+    }
+    let mut path: Vec<&str> = qual.split('.').filter(|q| !q.is_empty()).collect();
+    path.push(&t.name);
+    // The type that `path[i..]` names in the type `at`.
+    let walk = |at: &str, i: usize| {
+        let mut hit: Option<&'a str> = None;
+        for (i, name) in path.iter().enumerate().skip(i) {
+            let args = if i + 1 == path.len() { args } else { "" };
+            let of = decls.inner.get(&(hit.unwrap_or(at), *name))?;
+            hit = Some(of.iter().find(|h| h.1 == args)?.0);
+        }
+        hit
+    };
+    let rivals = decls.nested.get(path[0]).copied().unwrap_or(0);
+    let up = |at: &&str| scopes.up.get(*at).copied();
+    let mut inherits = false;
+    for at in std::iter::successors(up(&from), up).take(64) {
+        if let Some(id) = walk(at, 0) {
+            return match inherits && rivals > 1 {
+                true => CsNested::Unsure,
+                false => CsNested::Is(id),
+            };
+        }
+        inherits |= scopes.based.contains(at);
+    }
+    if inherits && rivals > 0 {
+        return CsNested::Unsure;
+    }
+    // The first type of the path holds the rest.
+    let top = (1..path.len()).find_map(|i| {
+        let (id, ..) = cs_seen_path(&path[..i].join("."), "", t, scopes, decls)?;
+        Some((id, i))
+    });
+    top.and_then(|(id, i)| walk(id, i))
+        .map_or(CsNested::No, CsNested::Is)
+}
+
+/// #930, #921: the top-level type that `t` names, as C# finds it: see [`cs_seen_path`].
+fn cs_seen_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -> Option<CsDecl<'a>> {
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    let path = match qual {
+        "" => t.name.to_string(),
+        q => format!("{q}.{}", t.name),
+    };
+    cs_seen_path(&path, args, t, scopes, decls)
+}
+
+/// #930, #921: the top-level type that the name `path` with `args` type arguments is in the scope
+/// of `t`. One name: that of the nearest namespace around `t`, or of the one `using` beside it that
+/// brings the name in. A path: relative to those namespaces, then in full. `None` when in doubt: a
+/// `using` alias (see [`cs_alias_type`]) or a nested type has the first name.
+fn cs_seen_path<'a>(
+    path: &str,
+    args: &str,
+    t: &TypeRef,
+    scopes: &CsScopes<'_>,
+    decls: &CsDecls<'a>,
+) -> Option<CsDecl<'a>> {
+    let own = scopes.of(&t.from_id);
+    let path = cs_plain(path);
+    let full = path.strip_prefix("global::");
+    let head = path.split('.').next()?;
+    if full.unwrap_or(&path).contains([':', '<', '/'])
+        || full.is_none() && decls.nested.contains_key(head)
+        || decls.unsure.contains(t.file.as_str())
+        || own.iter().any(|s| s.long || s.aliases.contains(head))
+    {
+        return None;
+    }
+    let mut hits = own.iter().map(|s| {
+        if path.contains(['.', ':']) {
+            return CsDecls::seen_from(&path, s.ns, |full| {
+                let (ns, name) = full.rsplit_once('.').unwrap_or(("", full));
+                decls.top(ns, name, args, &t.file)
+            })?;
+        }
+        let mut ns = s.ns;
+        loop {
+            if let Some(hit) = decls.top(ns, &path, args, &t.file) {
+                return hit;
+            }
+            let at = cs_plain(ns).len();
+            let used = s.uses.iter().filter(|(lv, _)| *lv == at);
+            let mut found: Vec<Option<CsDecl>> = Vec::new();
+            for u in used.filter_map(|(_, u)| u.strip_prefix('+')) {
+                let of = CsDecls::seen_from(&cs_plain(u), ns, |p| {
+                    let known = decls.spaces.contains_key(p);
+                    known.then(|| decls.top(p, &path, args, &t.file))
+                });
+                found.extend(of.flatten().filter(|hit| !found.contains(hit)));
+            }
+            match found[..] {
+                [] if !ns.is_empty() => ns = ns.rfind('.').map_or("", |i| &ns[..i]),
+                [hit] => return hit,
+                _ => return None,
+            }
+        }
+    });
+    let one = hits.next()??;
+    let sure = !decls.unsure.contains(one.2) && hits.all(|h| h == Some(one));
+    sure.then_some(one)
 }
 
 /// D-392: whether the base `t` of a type names the type `tgt`: `t` sees it, and sees no other
@@ -11239,7 +11435,7 @@ fn cs_alias_type<'a>(
         || qual.is_empty() && !args.is_empty()
         || decls.unsure.contains(t.file.as_str())
         // ponytail: any of the corpus, as in `cs_first_decl`.
-        || decls.nested.contains(head)
+        || decls.nested.contains_key(head)
     {
         return None;
     }

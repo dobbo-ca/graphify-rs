@@ -10,7 +10,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::kotlin_calls::{KtSig, kt_overrides};
-use super::resolve::contains;
+use super::resolve::{contains, keep};
 use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, loc_of, rel};
 
 /// Go `resolveCSharpDispatch` (`dispatch.go:27`): links a C# interface's method to the
@@ -32,9 +32,34 @@ use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, lo
 /// method name.
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
-pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    let none = HashSet::new();
-    resolve_dispatch(nodes, edges, &[".cs"], &none, &HashSet::new(), None)
+///
+/// #930: a nested type implements an interface only when no other type does, as in D-394. An
+/// explicit member (`int IFoo.M()`) implements that of `IFoo` alone, before a public `M()`.
+pub(crate) fn resolve_c_sharp_dispatch(
+    results: &[Cow<'_, Result>],
+    nodes: &[Vec<Node>],
+    edges: &[Vec<Edge>],
+) -> Vec<Edge> {
+    let (mut nested, mut explicit) = (HashSet::new(), HashMap::new());
+    for e in results.iter().flat_map(|r| &r.cs_nested) {
+        match e.split(' ').collect::<Vec<_>>()[..] {
+            ["T", _, _, id] => _ = nested.insert(id.into()),
+            ["X", id, iface] => _ = explicit.insert(id, iface),
+            _ => {}
+        }
+    }
+    let of = Members::Explicit(&explicit);
+    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new(), &nested, of)
+}
+
+/// How the members of an interface pair with those of the type that implements it.
+#[derive(Clone, Copy)]
+enum Members<'a> {
+    /// one with one, by name
+    One,
+    /// the same, but for the C# ones in the map: each is of that interface alone
+    Explicit(&'a HashMap<&'a str, &'a str>),
+    Kotlin(&'a HashMap<String, KtSig>),
 }
 
 /// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
@@ -50,14 +75,14 @@ pub(crate) fn resolve_jvm_dispatch(
     nested: &HashSet<Text>,
     sigs: &HashMap<String, KtSig>,
 ) -> Vec<Edge> {
-    let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested, None);
+    let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested, Members::One);
     made.extend(resolve_dispatch(
         nodes,
         edges,
         &[".kt", ".kts"],
         &HashSet::new(),
         nested,
-        Some(sigs),
+        Members::Kotlin(sigs),
     ));
     made
 }
@@ -66,7 +91,14 @@ pub(crate) fn resolve_jvm_dispatch(
 /// `.swift` file.
 pub(crate) fn resolve_swift_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
     let none = HashSet::new();
-    resolve_dispatch(nodes, edges, &[".swift"], &none, &HashSet::new(), None)
+    resolve_dispatch(
+        nodes,
+        edges,
+        &[".swift"],
+        &none,
+        &HashSet::new(),
+        Members::One,
+    )
 }
 
 fn resolve_dispatch(
@@ -75,7 +107,7 @@ fn resolve_dispatch(
     sfx: &[&str],
     later: &HashSet<String>,
     nested: &HashSet<Text>,
-    sigs: Option<&HashMap<String, KtSig>>,
+    of: Members<'_>,
 ) -> Vec<Edge> {
     let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
     // Both ends of every edge made here are nodes of one language.
@@ -151,9 +183,18 @@ fn resolve_dispatch(
                 .get(impl_id)
                 .and_then(|m| m.get(name))
                 .map_or(&[], Vec::as_slice);
-            let pairs = match (&declared[..], candidates, sigs) {
-                (_, _, Some(sigs)) => kt_overrides(declared, candidates, sigs),
-                ([d], [c], None) => vec![(d, c)],
+            let own;
+            let candidates = if let Members::Explicit(x) = of {
+                let iface = node[*iface_id].label.as_str();
+                let by = |of: Option<&str>| keep(candidates, |c| x.get(c).copied() == of);
+                own = Some(by(Some(iface))).filter(|own| !own.is_empty());
+                &own.unwrap_or_else(|| by(None))
+            } else {
+                candidates
+            };
+            let pairs = match (&declared[..], candidates, of) {
+                (_, _, Members::Kotlin(sigs)) => kt_overrides(declared, candidates, sigs),
+                ([d], [c], _) => vec![(d, c)],
                 _ => Vec::new(),
             };
             for (d, c) in pairs.into_iter().filter(|(d, c)| d != c) {
