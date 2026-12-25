@@ -20,22 +20,28 @@ use super::pascal_forms::{PyRe, mask, py_regex};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
-/// `_PAS_TOKEN_RE`: a string, a `{}` or `(* *)` comment, a `//` comment.
-static TOKEN: LazyLock<PyRe> =
-    LazyLock::new(|| py_regex(r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"));
+/// `_PAS_TOKEN_RE`: a string (first the Delphi 12 multiline one), a `{}` or `(* *)` comment, a `//`
+/// comment.
+static TOKEN: LazyLock<PyRe> = LazyLock::new(|| {
+    py_regex(r"(?s)'''[^\S\n]*\n.*?\n[^\S\n]*'''|'(?:''|[^'\n])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*")
+});
 static MODULE: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
 static USES: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
-static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
-    py_regex(
-        r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s*\(\s*([^)]*)\s*\))?",
-    )
-});
-static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)\bend\s*;"));
-static METHOD_DECL: LazyLock<PyRe> = LazyLock::new(|| {
-    py_regex(
-        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
-    )
+/// `_PAS_TYPE_HEADER_RE`: the name (1), the kind (2) and the bases (3).
+const TYPE_HEADER_PAT: &str = r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*([^)]*)\s*\))?";
+static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| py_regex(TYPE_HEADER_PAT));
+/// `_PAS_NO_TYPE_BODY_RE`: a forward or one-line declaration, or `class of T` (1).
+static NO_TYPE_BODY: LazyLock<PyRe> =
+    LazyLock::new(|| py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;"));
+static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?i)^end\s*;"));
+/// `_PAS_TYPE_BODY_RE`: a type header (1-3), another opener, an `end` (4) or a method (5). RE2 has
+/// no lookbehind, so [`type_body`] tests the `&` of an escaped `&record` or `&end`.
+static TYPE_BODY: LazyLock<PyRe> = LazyLock::new(|| {
+    py_regex(&format!(
+        "{TYPE_HEADER_PAT}{}",
+        r"|\brecord\b|[:=]\s*(?:packed\s+)?object\b|\b(end)\b|\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
+    ))
 });
 static IMPL_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
@@ -135,17 +141,22 @@ const KEYWORDS: &[&str] = &[
     "destroy",
 ];
 
-/// `_pascal_strip_comments`: comments blanked, newlines and strings kept.
+/// `_pascal_strip_comments`: comments and string contents blanked; newlines and the quotes kept.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (s, e) in TOKEN.find_all_string_index(text, -1) {
         out.push_str(&text[last..s]);
         let tok = &text[s..e];
+        let blank = |t: &str, out: &mut String| {
+            out.extend(t.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+        };
         if tok.starts_with('\'') {
-            out.push_str(tok);
+            out.push('\'');
+            blank(&tok[1..tok.len() - 1], &mut out);
+            out.push('\'');
         } else {
-            out.extend(tok.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+            blank(tok, &mut out);
         }
         last = e;
     }
@@ -230,6 +241,38 @@ fn split_bases(s: &str) -> Vec<String> {
     push(&buf);
     out.retain(|n| IDENT.match_string(n));
     out
+}
+
+/// `_pascal_type_body`: the end of the type body that starts at `start` of the masked `text`, and
+/// the offset and the name's range of each method it declares, not those of a type nested in it. A body with
+/// no `end;` runs to the end of the text and has no methods.
+fn type_body(text: &str, start: usize) -> (usize, Vec<(usize, std::ops::Range<usize>)>) {
+    let mut depth = 1;
+    let mut methods = Vec::new();
+    let mut pos = start;
+    while let Some(m) = TYPE_BODY.raw().find_submatch_index(text[pos..].as_bytes()) {
+        let at = pos;
+        let s = at + m[0].unwrap().0;
+        pos = at + m[0].unwrap().1;
+        if let Some((n, e)) = m[5] {
+            if depth == 1 {
+                methods.push((s, at + n..at + e));
+            }
+        } else if m[1].is_none() && text[..s].ends_with('&') {
+            // An escaped identifier.
+        } else if m[4].is_some() {
+            depth -= 1;
+            if depth == 0 {
+                return match END_SEMI.raw().find_string_index(&text[s..]) {
+                    Some((_, e)) => (s + e, methods),
+                    None => (text.len(), Vec::new()),
+                };
+            }
+        } else if !NO_TYPE_BODY.raw().match_string(&text[pos..]) {
+            depth += 1;
+        }
+    }
+    (text.len(), Vec::new())
 }
 
 /// `_pascal_find_body`: the balanced `begin ... end` after `start`, `(0, 0)` without a `begin`.
@@ -458,25 +501,26 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
         }
     }
 
-    // Types, from the interface section (the whole file when it has none).
-    let (search, search_off) = if iface.is_empty() {
-        (stripped.as_str(), 0)
-    } else {
-        (iface, iface_off)
-    };
-    let search_masked = mask(search);
+    // Types, from both sections. `impl_types` holds the spans of those in the implementation text:
+    // a method declared there is no routine header.
+    let masked = mask(&stripped);
+    let mut impl_types: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    while pos < search.len() {
-        let Some(m) = TYPE_HEADER
-            .raw()
-            .find_submatch_index(search_masked[pos..].as_bytes())
-        else {
-            break;
-        };
-        let at = |g: usize| grp(&search[pos..], &m, g);
+    while let Some(m) = TYPE_HEADER
+        .raw()
+        .find_submatch_index(masked[pos..].as_bytes())
+    {
+        let at = |g: usize| grp(&stripped[pos..], &m, g);
         let (hs, he) = (pos + m[0].unwrap().0, pos + m[0].unwrap().1);
+        let suffix = NO_TYPE_BODY
+            .raw()
+            .find_submatch_index(masked[he..].as_bytes());
+        if let Some(s) = suffix.as_ref().filter(|s| s[1].is_some()) {
+            pos = he + s[0].unwrap().1;
+            continue;
+        }
         let type_name = at(1);
-        let n = lineno(search_off + hs);
+        let n = lineno(hs);
         let cls_id = make_id(&[rel, type_name]);
         add_node(&mut res, &cls_id, type_name, n);
         add_edge(&mut res, &module_id, &cls_id, Relation::CONTAINS, n);
@@ -488,19 +532,22 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
                 res.pas.push(format!("b\t{cls_id}\t{n}\t{base}"));
             }
         }
-        let end = END_SEMI
-            .raw()
-            .find_string_index(&search_masked[he..])
-            .map(|(s, e)| (he + s, he + e));
-        let body = end.map_or("", |(s, _)| &search[he..s]);
-        for m in METHOD_DECL.find_all_submatch_index(body, -1) {
-            let name = grp(body, &m, 1);
-            let mline = lineno(search_off + he + m[0].unwrap().0);
+        if let Some(s) = suffix {
+            pos = he + s[0].unwrap().1;
+            continue;
+        }
+        let (end, methods) = type_body(&masked, he);
+        if hs >= imp_off {
+            impl_types.push((hs - imp_off, end - imp_off));
+        }
+        for (s, name) in methods {
+            let name = &stripped[name];
+            let mline = lineno(s);
             let method_id = make_id(&[&cls_id, name]);
             add_node(&mut res, &method_id, &format!("{name}()"), mline);
             add_edge(&mut res, &cls_id, &method_id, Relation::METHOD, mline);
         }
-        pos = end.map_or(search.len(), |(_, e)| e);
+        pos = end;
     }
 
     // Implementation headers.
@@ -508,6 +555,9 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let mut recs: Vec<Rec> = Vec::new();
     for m in IMPL_HEADER.find_all_submatch_index(imp, -1) {
         let (s, e) = m[0].unwrap();
+        if impl_types.iter().any(|&(a, b)| a <= s && s < b) {
+            continue;
+        }
         let qual = grp(imp, &m, 1);
         let n = lineno(imp_off + s);
         let (container, rel_kind, label, name) = match qual.split_once('.') {

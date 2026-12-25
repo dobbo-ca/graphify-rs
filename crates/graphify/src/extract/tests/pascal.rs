@@ -856,7 +856,6 @@ end
             "E contains Derived@app/Derived.pas -> TD2@app/Derived.pas",
             "E contains Derived@app/Derived.pas -> TD3@app/Derived.pas",
             "E contains Derived@app/Derived.pas -> TDerived@app/Derived.pas",
-            "E contains Derived@app/Derived.pas -> TRef@app/Derived.pas",
             "E contains Inc1@app/inc1.inc -> TInc@app/inc1.inc",
             "E contains Pp1.pp@app/Pp1.pp -> pp1@app/Pp1.pp",
             "E contains inc1.inc@app/inc1.inc -> Inc1@app/inc1.inc",
@@ -921,7 +920,6 @@ end
             "N TObject@lib/Common.pas",
             "N TObject@other/Common2.pas",
             "N TPp@app/Pp1.pp",
-            "N TRef@app/Derived.pas",
             "N app_derived@",
             "N classes@",
             "N inc1.inc@app/inc1.inc",
@@ -1344,4 +1342,149 @@ fn test_word_boundary_is_unicode() {
     let r = file_from_bytes("a/Ub.pas", src.as_bytes());
     let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
     assert_eq!(labels, ["Ub.pas", "Ub"], "{labels:?}");
+}
+
+/// `(source label, target label, line)` of the edges of a relation in one file.
+fn edges_of(r: &crate::extract::extract::Result, rel: &str) -> Vec<(String, String, String)> {
+    let label = |id: &str| {
+        let n = r.nodes.iter().find(|n| n.id.as_str() == id);
+        n.map_or_else(String::new, |n| n.label.to_string())
+    };
+    r.edges
+        .iter()
+        .filter(|e| e.relation.to_string() == rel)
+        .map(|e| {
+            (
+                label(e.source.as_str()),
+                label(e.target.as_str()),
+                e.source_location.to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(r: &crate::extract::extract::Result, rel: &str) -> BTreeSet<String> {
+    edges_of(r, rel)
+        .iter()
+        .map(|(s, t, _)| format!("{s}->{t}"))
+        .collect()
+}
+
+fn set(want: &[&str]) -> BTreeSet<String> {
+    want.iter().map(ToString::to_string).collect()
+}
+
+fn pas(src: &str) -> crate::extract::extract::Result {
+    kinds::register_kinds();
+    file_from_bytes("a/x.pas", src.as_bytes())
+}
+
+/// Upstream 0.9.133 `test_pascal_oneline_and_forward_class_do_not_swallow_next_class` (#873).
+#[test]
+fn test_oneline_and_forward_class() {
+    let r = pas(
+        "unit OneLine;\ninterface\nuses SysUtils;\ntype\n  TForward = class;\n  EWidgetError = class(Exception);\n  TWidget = class\n  public\n    procedure Paint;\n    function Size: Integer;\n  end;\n  TForward = class\n  public\n    procedure Go;\n  end;\nimplementation\nprocedure TWidget.Paint;\nbegin\nend;\nfunction TWidget.Size: Integer;\nbegin\n  Result := 0;\nend;\nprocedure TForward.Go;\nbegin\nend;\nend.\n",
+    );
+    assert_eq!(
+        pairs(&r, "method"),
+        set(&["TWidget->Paint()", "TWidget->Size()", "TForward->Go()"])
+    );
+    assert_eq!(
+        pairs(&r, "contains"),
+        set(&[
+            "x.pas->OneLine",
+            "OneLine->TForward",
+            "OneLine->EWidgetError",
+            "OneLine->TWidget"
+        ])
+    );
+}
+
+/// Upstream 0.9.133 `test_pascal_class_of_and_implementation_section_classes` (#873).
+#[test]
+fn test_class_of_and_implementation_classes() {
+    let r = pas(
+        "unit ClassOf;\ninterface\ntype\n  TBase = class\n  public\n    function Kind: Integer; virtual; abstract;\n  end;\n  TBaseClass = class of TBase;\n  TDerived = class(TBase)\n  public\n    function Kind: Integer; override;\n  end;\nimplementation\nfunction TDerived.Kind: Integer;\nbegin\n  Result := 1;\nend;\nend.\n",
+    );
+    assert_eq!(pairs(&r, "inherits"), set(&["TDerived->TBase"]));
+    assert_eq!(
+        pairs(&r, "method"),
+        set(&["TBase->Kind()", "TDerived->Kind()"])
+    );
+    let r = pas(
+        "unit ImplClass;\ninterface\nprocedure Run;\nimplementation\ntype\n  THelper = class\n  public\n    procedure Work;\n  end;\nprocedure THelper.Work;\nbegin\nend;\nprocedure Run;\nvar\n  H: THelper;\nbegin\n  H := THelper.Create;\n  H.Work;\n  H.Free;\nend;\nend.\n",
+    );
+    assert_eq!(pairs(&r, "method"), set(&["THelper->Work()"]));
+    assert_eq!(
+        pairs(&r, "contains"),
+        set(&["x.pas->ImplClass", "ImplClass->THelper", "ImplClass->Run()"])
+    );
+}
+
+/// Upstream 0.9.133 `test_pascal_regex_methods_after_nested_types` and
+/// `test_pascal_regex_variant_record_does_not_end_outer_class`, and the `class sealed` and
+/// `class abstract` of #873.
+#[test]
+fn test_methods_after_nested_types() {
+    for (a, b) in [("", "implementation\n"), ("implementation\n", "")] {
+        let r = pas(&format!(
+            "unit Nested;\ninterface\n{a}type TOuter = class\n  type\n    TInner = record\n      Data: record X: Integer; end;\n    end;\n    TForward = class;\n    TRef = class of TForward;\n    THelper = class\n      procedure Hidden;\n    end;\n  const EndText = 'end;';\n  public\n    procedure Foo;\n  end;\n{b}end.\n"
+        ));
+        assert_eq!(pairs(&r, "method"), set(&["TOuter->Foo()"]));
+        assert!(!r.nodes.iter().any(|n| n.label == "Hidden()"));
+    }
+    let r = pas(
+        "unit Variant;\ninterface\ntype\n  TOuter = class\n  type\n    TInner = record X: Integer; end;\n    TCase = packed record\n      case B: Boolean of\n        True: (X: Integer);\n        False: (R: record Y: Byte; end);\n    end;\n  procedure Foo;\n  end;\nimplementation\nend.\n",
+    );
+    assert_eq!(pairs(&r, "method"), set(&["TOuter->Foo()"]));
+    let r = pas(
+        "unit S;\ninterface\ntype\n  TOuter = class sealed\n    &end: Integer;\n    procedure Q;\n  end;\n  TAbs = class abstract(TOuter)\n  end;\nimplementation\nend.\n",
+    );
+    assert_eq!(pairs(&r, "method"), set(&["TOuter->Q()"]));
+    assert_eq!(pairs(&r, "inherits"), set(&["TAbs->TOuter"]));
+}
+
+/// Upstream 0.9.133 `test_pascal_regex_ignores_declarations_in_strings` and
+/// `test_pascal_regex_stray_apostrophe_keeps_following_class` (#873).
+#[test]
+fn test_string_contents_are_blank() {
+    for lit in [
+        "'TFake = class'",
+        "'it''s TFake = class'",
+        "'{ TFake = class'",
+        "'procedure TFake;'",
+        "'end; TFake(1)'",
+        "'\'\'\n  TFake = class\n  it's\n  '\'\'",
+    ] {
+        let src = format!(
+            "unit Strings;\ninterface\nuses Helper in 'Helper.pas', SysUtils;\nimplementation\nprocedure Run;\nbegin\n  WriteLn({lit});\n  Later;\nend;\nprocedure Later;\nbegin\nend;\nend.\n"
+        );
+        let r = pas(&src);
+        let labels: Vec<_> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["x.pas", "Strings", "Run()", "Later()"], "{lit}");
+        assert_eq!(pairs(&r, "calls"), set(&["Run()->Later()"]), "{lit}");
+        assert_eq!(r.pas.len(), 2, "{lit} {:?}", r.pas);
+        let at = src[..src.find("procedure Later").unwrap()]
+            .matches('\n')
+            .count()
+            + 1;
+        let later = edges_of(&r, "contains").pop().unwrap();
+        assert_eq!((later.1.as_str(), later.2), ("Later()", format!("L{at}")));
+    }
+    for prefix in [
+        "// don't break\n",
+        "{ don't break }\n",
+        "(* don't break *)\n",
+        "{$MESSAGE 'don''t'}\n",
+        "procedure Q; asm cmp al, \"'\" end;\n",
+    ] {
+        let r = pas(&format!(
+            "unit Apostrophe;\ninterface\nimplementation\n{prefix}type\n  TReal = class\n    procedure Foo;\n  end;\nconst S = 'x';\nend.\n"
+        ));
+        assert_eq!(
+            edges_of(&r, "method"),
+            [("TReal".into(), "Foo()".into(), "L7".into())],
+            "{prefix}"
+        );
+    }
 }
