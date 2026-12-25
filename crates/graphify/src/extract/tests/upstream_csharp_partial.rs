@@ -417,3 +417,30 @@ fn a_receiver_with_a_generic_twin_takes_no_other_half() {
     let ext = run(&[("B.cs", &b), ("C.cs", &c), ("U.cs", user)]);
     assert_eq!(called(&ext, "User.Go()"), ["Pool.Rent() B.cs"]);
 }
+
+/// #764 copies only the files a pass changes: the nested halves still fold when a salted file and
+/// a merged top-level type give the later passes some files as copies and some as they are.
+#[test]
+fn nested_halves_fold_beside_salted_and_merged_files() {
+    let (a, b) = (
+        nest(&["O", "Cfg"], "public void A() { B(); }"),
+        nest(&["O", "Cfg"], "public void B() {}"),
+    );
+    let ext = run(&[
+        ("a.cs", &a),
+        ("b.cs", &b),
+        ("z/a-b.h", "int f(void);\n"),
+        ("z/a_b.h", "int g(void);\n"),
+    ]);
+    // The two headers' paths fold to one id: both are salted.
+    let headers: Vec<_> = (ext.nodes.iter())
+        .filter(|n| n.source_file.ends_with(".h"))
+        .map(|n| &n.id)
+        .collect();
+    let unique: std::collections::HashSet<_> = headers.iter().collect();
+    assert_eq!(unique.len(), headers.len(), "{headers:?}");
+    let cfg = ids(&ext, "Cfg");
+    assert_eq!((ids(&ext, "O").len(), cfg.len()), (1, 1), "{cfg:?}");
+    assert_eq!(methods_of(&ext, &cfg[0]), ["Cfg.A()", "Cfg.B()"]);
+    assert_eq!(called(&ext, "Cfg.A()"), ["Cfg.B() b.cs"]);
+}
