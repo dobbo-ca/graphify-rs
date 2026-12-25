@@ -439,7 +439,8 @@ pub struct Result {
     pub exports: Vec<String>,
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
-    /// D-394: `p name` is a `package` clause of a Scala file.
+    /// D-394: `p name` is a `package` clause of a Scala file. D-564: a Kotlin file also has, split
+    /// by tabs, `t id` of each class and the lines of `KtSig::line` and `call_line`.
     pub java_ovl: Vec<String>,
     // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
     // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).

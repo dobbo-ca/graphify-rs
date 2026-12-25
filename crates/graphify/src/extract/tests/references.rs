@@ -1357,7 +1357,7 @@ val topProp: Tp3 = x
         &[
             ["a.kt:Foo", "inherits", ":MissingBase"],
             ["a.kt:Foo", "implements", ":IMiss"],
-            ["a.kt:Foo", "implements", "a.kt:Early"],
+            ["a.kt:Foo", "inherits", "a.kt:Early"],
             ["a.kt:Foo", "implements", ":Other"],
             ["a.kt:Foo", "references", ":Gx"],
             ["a.kt:Foo", "references", "a.kt:Early"],
@@ -1390,7 +1390,7 @@ val topProp: Tp3 = x
             ["a.kt:O", "references", ":Ob1"],
             ["a.kt:Ex", "inherits", ":Exception"],
             ["a.kt:E1", "references", ":En1"],
-            ["a.kt:E1", "implements", "a.kt:Early"],
+            ["a.kt:E1", "inherits", "a.kt:Early"],
             ["a.kt:A.a()", "references", ":En2"],
             ["a.kt:top()", "references", ":Tp1"],
             ["a.kt:top()", "references", "a.kt:Early"],
