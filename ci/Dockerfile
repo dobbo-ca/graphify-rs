@@ -220,7 +220,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # graphify is built with the `dist` profile, as release.yml builds what we ship. The parity stages
 # keep the faster --release build of `graphify-rs-bin`.
 FROM toolchain AS bench
-RUN apt-get update && apt-get install -y --no-install-recommends time jq && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends time jq python3 && rm -rf /var/lib/apt/lists/*
 COPY . .
 COPY --from=go-oracle /out/oracle /usr/local/bin/oracle
 COPY --from=bench-data /inputs /inputs
