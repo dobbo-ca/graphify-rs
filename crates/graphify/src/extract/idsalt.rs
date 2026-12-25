@@ -314,14 +314,14 @@ pub(crate) fn fold_cs_nested(
         return;
     }
     for part in nodes {
-        part.retain(|n| to.get(&n.id).is_none_or(|c| *c == n.id));
+        part.retain(|n| to.get(n.id.as_str()).is_none_or(|c| *c == n.id));
     }
     for e in edges {
         e.retain_mut(|e| {
             let own = e.source == e.target;
             for end in [&mut e.source, &mut e.target] {
-                if let Some(c) = to.get(end) {
-                    end.clone_from(c);
+                if let Some(c) = to.get(end.as_str()) {
+                    *end = c.into();
                 }
             }
             own || e.source != e.target

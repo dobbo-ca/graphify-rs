@@ -6552,8 +6552,8 @@ impl<'a> Binder<'a, '_> {
                         (self.cs).other_half(&r.file, &c.caller_id, &c.callee, &c.recv, argc);
                     if !target.is_empty() && target != c.caller_id {
                         late.push(Edge {
-                            source: c.caller_id,
-                            target,
+                            source: c.caller_id.into(),
+                            target: target.into(),
                             relation: Relation::CALLS,
                             confidence,
                             source_file: rf,
