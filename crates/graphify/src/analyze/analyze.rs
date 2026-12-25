@@ -81,7 +81,7 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
         out.insert(
             at,
             GodNode {
-                id: id.clone(),
+                id: id.to_string(),
                 label: node_of(g, id).label.to_string(),
                 degree: d,
             },
@@ -150,7 +150,7 @@ pub struct Surprise {
 /// Go `Surprising` (`analyze.go:115`): up to `top_n` cross-file edges between real entities,
 /// ranked by how non-obvious they are. A node with no community is community 0
 /// (`analyze.go:147`).
-pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<Surprise> {
+pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<Text>>, top_n: i64) -> Vec<Surprise> {
     // Go `cluster.NodeCommunity`. Go ranges a map, so a node listed in two communities gets a
     // random one; here the largest community id wins (ascending order, last write).
     let mut nc: BTreeMap<&str, i64> = BTreeMap::new();

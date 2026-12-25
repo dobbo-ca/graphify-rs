@@ -19,7 +19,7 @@ use super::githead::git_head;
 use super::{Error, Out, msg, path_error, querylog};
 use crate::detect::{git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::security::sanitize_label;
-use crate::{analyze, model, query};
+use crate::{analyze, model, model::Text, query};
 
 /// Go `mcpProtocolVersion`: the MCP revision this server speaks.
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -83,7 +83,7 @@ fn parse_graph_flag(args: Vec<String>) -> (Vec<String>, String) {
 struct GraphCtx {
     g: query::Graph,
     /// Community id to node ids, from the persisted node fields.
-    communities: BTreeMap<i64, Vec<String>>,
+    communities: BTreeMap<i64, Vec<Text>>,
     /// The graph as a `model::Graph`, for `analyze`.
     god: model::Graph,
 }
@@ -629,11 +629,11 @@ impl McpServer {
 }
 
 /// Go `communitiesOf`: community id to node ids, from each node's persisted community.
-fn communities_of(g: &query::Graph) -> BTreeMap<i64, Vec<String>> {
-    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+fn communities_of(g: &query::Graph) -> BTreeMap<i64, Vec<Text>> {
+    let mut out: BTreeMap<i64, Vec<Text>> = BTreeMap::new();
     for n in &g.nodes {
         if let Some(c) = n.community {
-            out.entry(c).or_default().push(n.id.clone());
+            out.entry(c).or_default().push((&n.id).into());
         }
     }
     out

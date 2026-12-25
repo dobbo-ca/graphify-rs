@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::idutil::normalize_id;
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Extraction, Graph, NO_NODE, Node, Relation};
+use crate::model::{Confidence, Edge, Extraction, Graph, NO_NODE, Node, Relation, Text};
 
 /// Go `graph.Build`.
 pub fn build(ext: Extraction) -> Graph {
@@ -98,13 +98,13 @@ pub(crate) fn is_file_node_label(label: &str, source_file: &str) -> bool {
 /// basename is shared by two or more distinct source files take the shortest trailing path
 /// suffix no other file of that basename group shares. Labels only; ids never change.
 fn disambiguate_file_labels(g: &mut Graph) {
-    let mut groups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut groups: HashMap<String, Vec<(Text, String)>> = HashMap::new();
     for id in g.node_ids() {
         let Some(n) = g.node(id) else { continue };
         if is_file_node_label(&n.label, &n.source_file) {
             let sf = n.source_file.replace('\\', "/");
             let base = sf.rsplit('/').next().unwrap_or_default().to_string();
-            groups.entry(base).or_default().push((id.clone(), sf));
+            groups.entry(base).or_default().push((*id, sf));
         }
     }
     for members in groups.into_values() {

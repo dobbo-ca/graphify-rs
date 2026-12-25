@@ -7,7 +7,7 @@ use crate::analyze::{god_nodes, import_cycles, isolated_nodes, suggest_questions
 use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
 use crate::export::md;
-use crate::model::{Confidence, Edge, Graph};
+use crate::model::{Confidence, Edge, Graph, Text};
 use crate::security::sanitize_label;
 use gostd::json::Value;
 
@@ -37,7 +37,7 @@ pub struct Corpus {
 /// the graph, so here they run in turn.
 pub fn generate(
     g: &Graph,
-    c: &BTreeMap<i64, Vec<String>>,
+    c: &BTreeMap<i64, Vec<Text>>,
     root: &str,
     built_at_commit: &str,
     corpus: &Corpus,
@@ -49,7 +49,7 @@ pub fn generate(
 /// all).
 pub fn generate_excluding(
     g: &Graph,
-    c: &BTreeMap<i64, Vec<String>>,
+    c: &BTreeMap<i64, Vec<Text>>,
     root: &str,
     built_at_commit: &str,
     corpus: &Corpus,
@@ -443,7 +443,7 @@ fn confidence_breakdown(g: &Graph) -> String {
 
 /// Go `realLabels` (report.go:204): the labels of nodes that are real entities (not file hubs
 /// or method stubs), for display in a community listing.
-fn real_labels(g: &Graph, nodes: &[String]) -> Vec<String> {
+fn real_labels(g: &Graph, nodes: &[Text]) -> Vec<String> {
     let mut out = Vec::new();
     for id in nodes {
         let n = g.node(id).unwrap();
@@ -456,7 +456,7 @@ fn real_labels(g: &Graph, nodes: &[String]) -> Vec<String> {
 }
 
 /// Go `sortedKeys` (report.go:216). The map is already ordered by key.
-fn sorted_keys(m: &BTreeMap<i64, Vec<String>>) -> Vec<i64> {
+fn sorted_keys(m: &BTreeMap<i64, Vec<Text>>) -> Vec<i64> {
     m.keys().copied().collect()
 }
 

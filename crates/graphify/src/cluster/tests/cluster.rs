@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{calls, communities, equal_members, members, node_community_of, strs, two_triangles};
 use crate::cluster::{cluster, cohesion, node_community, remap_to_previous, scores};
-use crate::model::{Confidence, Edge, Graph, Node};
+use crate::model::{Confidence, Edge, Graph, Node, Text};
 
 #[test]
 fn test_cluster_empty() {
@@ -194,8 +194,9 @@ fn test_remap_to_previous_no_previous_is_deterministic() {
 #[test]
 fn test_remap_to_previous_many_communities_is_not_quadratic() {
     // Comparing every old community with every new one takes minutes here in a test build.
-    let many: BTreeMap<i64, Vec<String>> =
-        (0..20_000).map(|i| (i, vec![format!("n{i}")])).collect();
+    let many: BTreeMap<i64, Vec<Text>> = (0..20_000)
+        .map(|i| (i, vec![format!("n{i}").into()]))
+        .collect();
     let start = std::time::Instant::now();
     let got = remap_to_previous(&many, &node_community_of(&many));
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
@@ -375,8 +376,12 @@ fn weighted_edge(s: &str, t: &str, confidence: Confidence) -> Edge {
 
 fn cover_all(g: &Graph) {
     let communities = cluster(g);
-    let all_nodes: BTreeSet<&str> = communities.values().flatten().map(String::as_str).collect();
-    let want: BTreeSet<&str> = g.node_ids().iter().map(String::as_str).collect();
+    let all_nodes: BTreeSet<&str> = communities
+        .values()
+        .flatten()
+        .map(|id| id.as_str())
+        .collect();
+    let want: BTreeSet<&str> = g.node_ids().iter().map(|id| id.as_str()).collect();
     assert_eq!(all_nodes, want);
     assert_eq!(
         communities.values().map(Vec::len).sum::<usize>(),

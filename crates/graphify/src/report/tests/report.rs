@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{edge, node, report_graph};
 use crate::cluster::cluster;
-use crate::model::{Confidence, Graph, Relation, file_of, rel};
+use crate::model::{Confidence, Graph, Relation, Text, file_of, rel};
 use crate::report::{Corpus, generate};
 
 #[test]
@@ -39,7 +39,7 @@ fn test_generate_sections() {
 #[test]
 fn test_generate_community_hubs() {
     let g = report_graph();
-    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let ids = |v: &[&str]| v.iter().map(|s| (*s).into()).collect::<Vec<Text>>();
     let c = BTreeMap::from([
         (0, ids(&["a1", "a2", "a3"])),
         (1, ids(&["b1"])),
@@ -209,9 +209,9 @@ fn test_report_shows_raw_cohesion_scores() {
     // Python passes `min_community_size=1`; Go's minimum is 3, so each community here holds three
     // real nodes (the file hub is not one).
     let g = report_graph();
-    let communities: BTreeMap<i64, Vec<String>> = BTreeMap::from([
-        (0, ["fa", "a1", "a2", "a3"].map(String::from).to_vec()),
-        (1, ["fb", "b1", "b2", "b3"].map(String::from).to_vec()),
+    let communities: BTreeMap<i64, Vec<Text>> = BTreeMap::from([
+        (0, ["fa", "a1", "a2", "a3"].map(Text::from).to_vec()),
+        (1, ["fb", "b1", "b2", "b3"].map(Text::from).to_vec()),
     ]);
     let report = generate(&g, &communities, "./project", "", &Corpus::default());
     assert!(report.contains("Cohesion:"));

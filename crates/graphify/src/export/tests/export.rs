@@ -11,7 +11,7 @@ use super::to_json_at;
 use crate::export::export::{JsonGraph, norm_label, to_json_link};
 use crate::export::{Error, check_shrink};
 use crate::idutil::salt_id;
-use crate::model::{Confidence, Edge, Graph, Node, Relation, line, rel};
+use crate::model::{Confidence, Edge, Graph, Node, Relation, Text, line, rel};
 use crate::testutil::TempDir;
 
 /// A `code` node in `source_file`, label = id.
@@ -349,7 +349,7 @@ fn test_to_json() {
         confidence: Confidence::INFERRED,
         ..Edge::default()
     });
-    let communities = BTreeMap::from([(0, vec!["a1".to_string(), "fa".to_string()])]);
+    let communities = BTreeMap::from([(0, vec!["a1".into(), "fa".into()])]);
 
     let dir = TempDir::new();
     let path = dir.join("graph.json");
@@ -502,7 +502,7 @@ fn test_to_json_computed_name() {
         computed_name: "eg-prod-app".into(),
         ..Node::default()
     });
-    let communities = BTreeMap::from([(0, vec!["m1".to_string()])]);
+    let communities = BTreeMap::from([(0, vec!["m1".into()])]);
 
     let dir = TempDir::new();
     let path = dir.join("graph.json");
@@ -556,7 +556,7 @@ fn test_to_json_sanitizes_computed_name() {
 // communities: cluster is its own bead, and the assertions do not depend on the partition.
 
 /// Three nodes in two files and two edges, in communities 0 and 1.
-fn upstream_graph() -> (Graph, BTreeMap<i64, Vec<String>>) {
+fn upstream_graph() -> (Graph, BTreeMap<i64, Vec<Text>>) {
     let mut g = Graph::new();
     g.add_node(node("n_transformer", "model.py"));
     g.add_node(node("n_attention", "model.py"));
@@ -576,11 +576,8 @@ fn upstream_graph() -> (Graph, BTreeMap<i64, Vec<String>>) {
         ..Edge::default()
     });
     let communities = BTreeMap::from([
-        (
-            0,
-            vec!["n_transformer".to_string(), "n_attention".to_string()],
-        ),
-        (1, vec!["n_loss".to_string()]),
+        (0, vec!["n_transformer".into(), "n_attention".into()]),
+        (1, vec!["n_loss".into()]),
     ]);
     (g, communities)
 }

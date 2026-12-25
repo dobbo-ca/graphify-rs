@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::analyze::{is_concept_node, is_file_node};
 use crate::cluster::{cohesion, node_community};
-use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Relation};
+use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Relation, Text};
 
 /// Upstream samples the betweenness sources above this many nodes, and takes this many.
 const SAMPLE_ABOVE: usize = 1000;
@@ -24,7 +24,7 @@ pub struct Question {
 /// `names` holds the community labels.
 pub fn suggest_questions(
     g: &Graph,
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
     names: &BTreeMap<i64, String>,
     top_n: usize,
 ) -> Vec<Question> {
@@ -71,7 +71,7 @@ pub fn suggest_questions(
 
     if g.num_edges() > 0 {
         let scores = betweenness(g);
-        let mut bridges: Vec<(&String, f64)> =
+        let mut bridges: Vec<(&Text, f64)> =
             ids.iter().zip(scores).filter(|(_, s)| *s > 0.0).collect();
         bridges.sort_by(|a, b| b.1.total_cmp(&a.1));
         let bridges = bridges
@@ -108,7 +108,7 @@ pub fn suggest_questions(
         }
     }
 
-    let mut top: Vec<&String> = ids.iter().collect();
+    let mut top: Vec<&Text> = ids.iter().collect();
     top.sort_by_cached_key(|id| Reverse(g.degree(id)));
     for id in top.into_iter().filter(|id| !is_file_node(g, id)).take(5) {
         // The neighbours an INFERRED edge reaches, each once, in edge order.
@@ -210,7 +210,7 @@ pub fn suggest_questions(
 /// Upstream's weakly connected nodes, for this question and the report's Knowledge Gaps: at
 /// most one connection, and not a file, concept, rationale or value node, nor a declaration
 /// whose only edge is its file's `contains`.
-pub fn isolated_nodes(g: &Graph) -> Vec<&String> {
+pub fn isolated_nodes(g: &Graph) -> Vec<&Text> {
     let mut not_contained: HashSet<&str> = HashSet::new();
     for e in g.edges() {
         if e.relation != Relation::CONTAINS {

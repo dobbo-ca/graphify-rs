@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::cluster::{Knobs, cluster, cluster_with, node_community};
-use crate::model::{Edge, Graph, Node};
+use crate::model::{Edge, Graph, Node, Text};
 
 /// Two 4-cliques, a hub H joined to all of A and to b1, and three leaves joined to H only.
 /// Degrees: H=8, A=4, b1=4, B=3, leaves=1, so percentile 90 excludes exactly H.
@@ -34,7 +34,7 @@ fn graph(extra_nodes: &[&str], extra_edges: &[(&str, &str)]) -> Graph {
     g
 }
 
-fn at(g: &Graph, exclude_hubs: i64) -> BTreeMap<i64, Vec<String>> {
+fn at(g: &Graph, exclude_hubs: i64) -> BTreeMap<i64, Vec<Text>> {
     cluster_with(
         g,
         Knobs {

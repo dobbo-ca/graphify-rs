@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Edge, Graph, Node, Relation};
+use crate::model::{Edge, Graph, Node, Relation, Text};
 
 mod cluster;
 mod exclude_hubs;
@@ -10,8 +10,8 @@ pub(crate) mod gorand;
 mod hublabels;
 mod louvain;
 
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| (*s).to_string()).collect()
+fn strs(v: &[&str]) -> Vec<Text> {
+    v.iter().map(|s| (*s).into()).collect()
 }
 
 /// Go `model.Edge{Source: s, Target: t, Relation: model.RelCalls}`.
@@ -25,7 +25,7 @@ fn calls(s: &str, t: &str) -> Edge {
 }
 
 /// `communityID -> members` from literals.
-fn communities(entries: &[(i64, &[&str])]) -> BTreeMap<i64, Vec<String>> {
+fn communities(entries: &[(i64, &[&str])]) -> BTreeMap<i64, Vec<Text>> {
     entries
         .iter()
         .map(|(cid, nodes)| (*cid, strs(nodes)))
@@ -33,7 +33,7 @@ fn communities(entries: &[(i64, &[&str])]) -> BTreeMap<i64, Vec<String>> {
 }
 
 /// The members of community `cid`, empty when absent (Go: a nil slice).
-fn members(m: &BTreeMap<i64, Vec<String>>, cid: i64) -> &[String] {
+fn members(m: &BTreeMap<i64, Vec<Text>>, cid: i64) -> &[Text] {
     m.get(&cid).map(Vec::as_slice).unwrap_or_default()
 }
 
@@ -60,18 +60,18 @@ fn two_triangles() -> Graph {
 }
 
 /// Go `nodeCommunityOf`: inverts a communities map into node -> community ID.
-fn node_community_of(communities: &BTreeMap<i64, Vec<String>>) -> BTreeMap<String, i64> {
+fn node_community_of(communities: &BTreeMap<i64, Vec<Text>>) -> BTreeMap<String, i64> {
     let mut m = BTreeMap::new();
     for (cid, nodes) in communities {
         for n in nodes {
-            m.insert(n.clone(), *cid);
+            m.insert(n.to_string(), *cid);
         }
     }
     m
 }
 
 /// Go `equalMembers`: whether two node slices contain the same members, ignoring order.
-fn equal_members(a: &[String], b: &[&str]) -> bool {
+fn equal_members(a: &[Text], b: &[&str]) -> bool {
     if a.len() != b.len() {
         return false;
     }

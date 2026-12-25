@@ -1,12 +1,12 @@
 //! Port of `cluster.go`: Louvain, oversized-community split, and stable community ids.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gostd::strings::trim_space;
 
 use super::louvain::modularize;
-use crate::model::Graph;
+use crate::model::{Graph, Text};
 
 /// Go `maxCommunityFraction` (cluster.go:14): communities larger than this share of the graph are
 /// split.
@@ -26,12 +26,12 @@ pub struct Knobs {
 }
 
 /// Go `Cluster` (cluster.go:20): partitions `g` into communities, `communityID -> sorted node IDs`.
-pub fn cluster(g: &Graph) -> BTreeMap<i64, Vec<String>> {
+pub fn cluster(g: &Graph) -> BTreeMap<i64, Vec<Text>> {
     cluster_with(g, Knobs::default())
 }
 
 /// [`cluster`] with upstream's `resolution` and `exclude_hubs_percentile`.
-pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<String>> {
+pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
     if g.num_nodes() == 0 {
         return BTreeMap::new();
     }
@@ -61,7 +61,7 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<String>> {
 
 /// Go `louvain` (cluster.go:44): Louvain over the induced subgraph on `node_set`, as string-ID
 /// groups.
-pub(super) fn louvain(g: &Graph, node_set: &[String], resolution: f64) -> Vec<Vec<String>> {
+pub(super) fn louvain(g: &Graph, node_set: &[Text], resolution: f64) -> Vec<Vec<Text>> {
     // Position in node_set of each graph node, -1 outside it.
     let mut local = vec![-1i64; g.num_nodes()];
     for (i, id) in node_set.iter().enumerate() {
@@ -82,18 +82,14 @@ pub(super) fn louvain(g: &Graph, node_set: &[String], resolution: f64) -> Vec<Ve
 
     modularize(&adj, resolution)
         .into_iter()
-        .map(|comm| {
-            comm.into_iter()
-                .map(|n| node_set[n as usize].clone())
-                .collect()
-        })
+        .map(|comm| comm.into_iter().map(|n| node_set[n as usize]).collect())
         .collect()
 }
 
 /// Upstream `cluster()` with `exclude_hubs_percentile` (cluster.py, #919): hubs stay out of the
 /// partition and join the community most of their neighbours are in, as do the nodes whose only
 /// neighbours are hubs.
-fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<String>> {
+fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<Text>> {
     let ids = g.node_ids();
     let mut degrees: Vec<usize> = ids.iter().map(|id| g.degree(id)).collect();
     degrees.sort();
@@ -107,9 +103,9 @@ fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<String>>
             !hub[i] && nbs.clone().any(|n| n != i) && nbs.all(|n| n == i || hub[n])
         })
         .collect();
-    let kept: Vec<String> = (0..ids.len())
+    let kept: Vec<Text> = (0..ids.len())
         .filter(|&i| !hub[i] && !stranded[i])
-        .map(|i| ids[i].clone())
+        .map(|i| ids[i])
         .collect();
     let mut groups = louvain(g, &kept, resolution);
 
@@ -136,7 +132,7 @@ fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<String>>
             if c == groups.len() {
                 groups.push(Vec::new());
             }
-            groups[c].push(ids[i].clone());
+            groups[c].push(ids[i]);
             community[i] = Some(c);
         }
     }
@@ -146,7 +142,7 @@ fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<String>>
 /// Go `splitOversized` (cluster.go:79): a second Louvain pass on a community's subgraph. If it
 /// doesn't break apart (or has no internal edges), the community is returned unchanged so the
 /// caller doesn't lose nodes.
-fn split_oversized(g: &Graph, nodes: Vec<String>) -> Vec<Vec<String>> {
+fn split_oversized(g: &Graph, nodes: Vec<Text>) -> Vec<Vec<Text>> {
     let sub = louvain(g, &nodes, 1.0);
     if sub.len() <= 1 {
         return vec![nodes];
@@ -156,7 +152,7 @@ fn split_oversized(g: &Graph, nodes: Vec<String>) -> Vec<Vec<String>> {
 
 /// Go `reindexBySize` (cluster.go:89): sorts communities by descending size (lexical tie-break on
 /// sorted member IDs) and assigns sequential IDs, making the mapping reproducible.
-fn reindex_by_size(mut groups: Vec<Vec<String>>) -> BTreeMap<i64, Vec<String>> {
+fn reindex_by_size(mut groups: Vec<Vec<Text>>) -> BTreeMap<i64, Vec<Text>> {
     for g in &mut groups {
         g.sort();
     }
@@ -174,7 +170,7 @@ fn reindex_by_size(mut groups: Vec<Vec<String>>) -> BTreeMap<i64, Vec<String>> {
 /// highest-degree member (ties: lowest id), a trailing `()` removed; `Community N` if nameless.
 pub fn label_communities_by_hub(
     g: &Graph,
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
 ) -> BTreeMap<i64, String> {
     communities
         .iter()
@@ -197,7 +193,7 @@ pub fn label_communities_by_hub(
 }
 
 /// Go `less` (cluster.go:106): lexicographic order on string slices.
-fn less(a: &[String], b: &[String]) -> bool {
+fn less(a: &[Text], b: &[Text]) -> bool {
     a < b
 }
 
@@ -206,16 +202,16 @@ fn less(a: &[String], b: &[String]) -> bool {
 /// community to the previous one that overlaps it most (one-to-one), then gives fresh ids to the
 /// unmatched ones in size-desc, lexical order.
 pub fn remap_to_previous(
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
     prev_node_community: &BTreeMap<String, i64>,
-) -> BTreeMap<i64, Vec<String>> {
+) -> BTreeMap<i64, Vec<Text>> {
     if communities.is_empty() {
         return BTreeMap::new();
     }
 
     let new_sets: BTreeMap<i64, BTreeSet<&str>> = communities
         .iter()
-        .map(|(cid, nodes)| (*cid, nodes.iter().map(String::as_str).collect()))
+        .map(|(cid, nodes)| (*cid, nodes.iter().map(|n| n.as_str()).collect()))
         .collect();
     struct Overlap {
         count: i64,
@@ -291,7 +287,7 @@ pub fn remap_to_previous(
 }
 
 /// Go `sortedCopy` (cluster.go:211): a lexically sorted copy of `nodes`, leaving the input intact.
-fn sorted_copy(nodes: &[String]) -> Vec<String> {
+fn sorted_copy(nodes: &[Text]) -> Vec<Text> {
     let mut out = nodes.to_vec();
     out.sort();
     out
@@ -299,7 +295,7 @@ fn sorted_copy(nodes: &[String]) -> Vec<String> {
 
 /// Go `Cohesion` (cluster.go:219): the ratio of actual intra-community edges to the maximum
 /// possible.
-pub fn cohesion(g: &Graph, nodes: &[String]) -> f64 {
+pub fn cohesion(g: &Graph, nodes: &[Text]) -> f64 {
     let n = nodes.len();
     if n <= 1 {
         return 1.0;
@@ -320,18 +316,18 @@ pub fn cohesion(g: &Graph, nodes: &[String]) -> f64 {
 /// Go `NodeCommunity` (cluster.go:243): inverts communities into node ID -> community ID. Go
 /// ranges the map in random order, so a node listed in two communities gets either id; here the
 /// highest community id wins (BTreeMap order). `cluster` never produces such a node.
-pub fn node_community(c: &BTreeMap<i64, Vec<String>>) -> BTreeMap<String, i64> {
-    let mut m = BTreeMap::new();
+pub fn node_community(c: &BTreeMap<i64, Vec<Text>>) -> HashMap<Text, i64> {
+    let mut m = HashMap::new();
     for (cid, nodes) in c {
         for n in nodes {
-            m.insert(n.clone(), *cid);
+            m.insert(*n, *cid);
         }
     }
     m
 }
 
 /// Go `Scores` (cluster.go:254): each community's cohesion.
-pub fn scores(g: &Graph, c: &BTreeMap<i64, Vec<String>>) -> BTreeMap<i64, f64> {
+pub fn scores(g: &Graph, c: &BTreeMap<i64, Vec<Text>>) -> BTreeMap<i64, f64> {
     c.iter()
         .map(|(cid, nodes)| (*cid, cohesion(g, nodes)))
         .collect()
