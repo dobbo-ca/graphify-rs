@@ -603,7 +603,7 @@ impl G<'_> {
         let mut seen = HashSet::new();
         for (a, l) in anns {
             if seen.insert(a.clone()) {
-                stub(b, &id, a, "references", line(*l));
+                stub(b, &id, a, "references", "attribute", line(*l));
             }
         }
         let o = Owner {
@@ -686,7 +686,7 @@ impl G<'_> {
         if java_builtin().contains(name.as_str()) {
             b.type_ref(id, &name, rel, loc);
         } else {
-            stub(b, id, &name, rel, loc);
+            stub(b, id, &name, rel, "", loc);
         }
         if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
             for arg in split_top(&t[a + 1..z]) {
@@ -705,7 +705,7 @@ impl G<'_> {
         );
         let name = base_type_name(t);
         if !name.is_empty() && !skip.contains(&name) && !java_builtin().contains(name.as_str()) {
-            stub(b, id, &name, "references", loc);
+            stub(b, id, &name, "references", "generic_arg", loc);
         }
         if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
             for arg in split_top(&t[a + 1..z]) {
@@ -808,11 +808,12 @@ fn method_edge(b: &mut Builder, owner: &str, id: &str, label: &str, loc: Loc) {
 
 /// A reference whose stub, as upstream's, has the bare name's id, so an `import` of the same name
 /// is that node.
-fn stub(b: &mut Builder, from: &str, name: &str, relation: &str, loc: Loc) {
+fn stub(b: &mut Builder, from: &str, name: &str, relation: &str, context: &'static str, loc: Loc) {
     let n = b.res.type_refs.len();
     b.ref_(from, name, relation, false, loc);
     if let Some(t) = b.res.type_refs.get_mut(n) {
         t.bare = true;
+        t.context = context.into();
     }
 }
 

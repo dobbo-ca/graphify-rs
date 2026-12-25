@@ -25,6 +25,8 @@ const CLOSURE: usize = 2;
 
 thread_local! {
     static NAMES: RefCell<Names> = RefCell::default();
+    /// The context of a name by the line of a declaration that starts before the name's line.
+    static LATER: RefCell<HashMap<(Loc, String), &'static str>> = RefCell::default();
 }
 
 /// What `note` asks of the name of a node kind, one bit for each question.
@@ -60,6 +62,8 @@ mod is {
     /// The declaration of a function: a source of its own.
     pub const DECLARED_FUNCTION: u32 = 1 << 24;
     pub const ANONYMOUS_FUNCTION: u32 = 1 << 25;
+    /// A declaration that [`super::note_later`] reads.
+    pub const LATER: u32 = 1 << 26;
 }
 
 fn classify(kind: &str) -> u32 {
@@ -179,6 +183,23 @@ fn classify(kind: &str) -> u32 {
         (is::FUNCTION, has("function") || has("method")),
         (is::CONSTRUCTOR, has("constructor")),
         (is::FUNCTION_DECLARATION, kind == "function_declaration"),
+        (
+            is::LATER,
+            matches!(
+                kind,
+                "public_field_definition"
+                    | "property_signature"
+                    | "property_declaration"
+                    | "protocol_property_declaration"
+                    | "enum_entry"
+                    | "init_declaration"
+                    | "class_declaration"
+                    | "protocol_declaration"
+                    | "field_declaration"
+                    | "class_specifier"
+                    | "struct_specifier"
+            ),
+        ),
         // PHP spells a type name `name`
         (is::NAME, kind.ends_with("identifier") || kind == "name"),
     ]
@@ -205,6 +226,102 @@ struct Open {
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
 const COMPONENTS: &str = "components";
 
+/// Notes the names of a TypeScript field, a Swift member or base and a C++ field or base that are
+/// on a later line than their declaration, which is the line their references carry. Only the
+/// type is read: no attribute, value or initializer.
+fn note_later(n: Node<'_>, src: &[u8]) {
+    let at = line(n);
+    let named = |n| {
+        let n: Node<'_> = n;
+        (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+    };
+    let typed = |c: &Node<'_>| c.kind().ends_with("_type");
+    let note = |t, ctx| note_type(t, ctx, at, src);
+    match n.kind() {
+        "public_field_definition" | "property_signature" => {
+            n.child_by_field_name("type")
+                .into_iter()
+                .for_each(|t| note(t, "field"));
+        }
+        "property_declaration" | "protocol_property_declaration" => named(n)
+            .filter(|c| c.kind() == "type_annotation")
+            .for_each(|t| note(t, "field")),
+        "enum_entry" => named(n)
+            .filter(|c| c.kind() == "enum_type_parameters")
+            .flat_map(named)
+            .filter(typed)
+            .for_each(|t| note(t, "type")),
+        "init_declaration" => named(n)
+            .filter(|c| c.kind() == "parameter")
+            .filter_map(|p| p.child_by_field_name("type"))
+            .for_each(|t| note(t, "parameter_type")),
+        // a base is no reference: only its type arguments are
+        "class_declaration" | "protocol_declaration" => named(n)
+            .filter(|c| c.kind() == "inheritance_specifier")
+            .for_each(|t| note(t, "")),
+        "class_specifier" | "struct_specifier" => named(n)
+            .filter(|c| c.kind() == "base_class_clause")
+            .for_each(|t| note(t, "")),
+        // not a method: its `type` is a return type
+        "field_declaration" => {
+            let mut declarator = n.child_by_field_name("declarator");
+            while let Some(d) = declarator {
+                if d.kind() == "function_declarator" {
+                    return;
+                }
+                declarator = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| named(d).find(|c| c.kind().ends_with("declarator")));
+            }
+            n.child_by_field_name("type")
+                .into_iter()
+                .for_each(|t| note(t, "field"));
+        }
+        _ => {}
+    }
+}
+
+/// The names of the type `t` in the position `ctx`, for [`note_later`] of a declaration on `at`.
+fn note_type(t: Node<'_>, ctx: &'static str, at: Loc, src: &[u8]) {
+    let kind = t.kind();
+    if kind == "type_identifier" {
+        if !ctx.is_empty() && line(t) != at {
+            let name = node_text(t, src).into_owned();
+            LATER.with_borrow_mut(|m| m.insert((at, name), ctx));
+        }
+        return;
+    }
+    // signatures, member lists and expressions are left out
+    if kind.contains("function")
+        || kind.ends_with("_expression")
+        || kind.ends_with("declaration_list")
+        || matches!(kind, "object_type" | "type_query" | "decltype")
+    {
+        return;
+    }
+    // a qualifier is no reference
+    if matches!(kind, "nested_type_identifier" | "qualified_identifier") {
+        if let Some(name) = t.child_by_field_name("name") {
+            note_type(name, ctx, at, src);
+        }
+        return;
+    }
+    let ctx = if matches!(kind, "type_arguments" | "template_argument_list") {
+        "generic_arg"
+    } else {
+        ctx
+    };
+    // upstream reads the first name of Swift's `A.B`
+    let mut named = false;
+    for c in (0..t.named_child_count()).filter_map(|i| t.named_child(i)) {
+        let name = c.kind() == "type_identifier";
+        if !(kind == "user_type" && name && named) {
+            note_type(c, ctx, at, src);
+        }
+        named |= name;
+    }
+}
+
 /// Notes the typed names of one tree. A later name of a line wins, as upstream keeps the last
 /// context of an edge, but not one inside a body or a value: upstream reads only the type.
 pub(super) fn note(root: Node<'_>, src: &[u8]) {
@@ -228,6 +345,9 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
+        if kind & is::LATER != 0 {
+            note_later(n, src);
+        }
         let (mut ctx, parent, mut frozen, mut func, mut depth, mut source, mut closure) = stack
             .last()
             .map_or(("", 0, false, None, 0, TYPE, false), |o| {
@@ -359,6 +479,7 @@ pub(super) fn context_at(loc: Loc, name: &str) -> &'static str {
 /// names noted so far.
 pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
     let names = NAMES.take();
+    let later = LATER.take();
     // Where to look first for the names of a source, by the shape of its label.
     let order: HashMap<&str, &[usize]> = nodes
         .iter()
@@ -394,6 +515,30 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
             t.context = *ctx;
         }
     }
+    // Last, and only for a reference that still has no context, so no context changes: the name
+    // is on a later line than its declaration.
+    let mut fallback: HashMap<(Text, Text), &str> = HashMap::new();
+    for t in refs.iter().filter(|t| {
+        t.relation == "references"
+            && t.context.is_empty()
+            && matches!(
+                t.file.rsplit('.').next().unwrap_or(""),
+                "ts" | "tsx" | "mts" | "cts" | "swift" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "h"
+            )
+    }) {
+        let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
+        if let Some(ctx) = later.get(&(t.loc, last.to_string())) {
+            fallback.insert((t.from_id, t.name), ctx);
+        }
+    }
+    for t in refs.iter_mut() {
+        if t.relation == "references"
+            && t.context.is_empty()
+            && let Some(ctx) = fallback.get(&(t.from_id, t.name))
+        {
+            t.context = (*ctx).into();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -414,7 +559,7 @@ mod tests {
             ),
             ("type_parameters", is::NO_VALUE_AFTER_EQUALS),
             ("formal_parameters", is::PARAMETER_LIST | is::PARAMETER),
-            ("public_field_definition", is::FIELD),
+            ("public_field_definition", is::FIELD | is::LATER),
             ("function_type", is::FUNCTION_TYPE | is::FUNCTION),
             (
                 "function_declaration",
