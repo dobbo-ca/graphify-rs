@@ -64,22 +64,22 @@ edges per relation (only in upstream / only in rs):
   imports: 59 / 95
   method: 3 / 0
   references: 4898 / 4900
-== upstream: upstream 1874 nodes 2388 edges, rs 1819 nodes 2314 edges
-nodes only in upstream: 90, only in rs: 35
+== upstream: upstream 1908 nodes 2423 edges, rs 1882 nodes 2385 edges
+nodes only in upstream: 62, only in rs: 36
 labels differ: 165
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
-  calls: 10 / 7
-  contains: 28 / 24
+  calls: 8 / 7
+  contains: 22 / 24
   defines: 13 / 14
   implements: 2 / 0
   imports: 11 / 5
-  imports_from: 13 / 3
+  imports_from: 0 / 3
   indirect_call: 1 / 0
-  inherits: 3 / 0
+  inherits: 2 / 0
   listened_by: 3 / 0
-  method: 20 / 1
-  references: 94 / 72
+  method: 15 / 1
+  references: 85 / 72
   references_constant: 0 / 5
   uses: 1 / 0
   uses_config: 2 / 0
