@@ -2737,7 +2737,8 @@ fn test_rust_macro_call_does_not_bind_to_a_free_function() {
             "src/lib.rs",
             "macro_rules! row { () => {} }\n\
              pub fn testdata() -> String { env!(\"CARGO_MANIFEST_DIR\").to_string() }\n\
-             pub fn table() { row!(); }\n",
+             pub fn table() { row!(); }\n\
+             fn info() {}\nfn row() {}\nfn run() { log::info!(\"a\"); row!(); }\n",
         ),
         ("src/a.rs", "fn env() -> u8 { 0 }\nfn row() -> u8 { 0 }\n"),
         (
@@ -2747,6 +2748,8 @@ fn test_rust_macro_call_does_not_bind_to_a_free_function() {
     ]);
     assert_eq!(out_calls(&ext, "testdata()"), 0);
     assert_eq!(out_calls(&ext, "table()"), 0);
+    // #750: also not to one of its own file.
+    assert_eq!(out_calls(&ext, "run()"), 0);
 }
 
 #[test]

@@ -3095,9 +3095,6 @@ impl Ex<'_> {
                         }
                     }
                     let name = node_text(m, src);
-                    // A macro is no free function: the resolver skips the preference.
-                    self.b
-                        .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(c));
                     if macro_args_are_exprs(&name) {
                         let at = self.b.res.calls.len();
                         for i in 0..c.child_count() {

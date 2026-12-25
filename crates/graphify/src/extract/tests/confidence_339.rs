@@ -68,12 +68,15 @@ fn test_go_receiver_call_and_rust_macro_argument_stay_inferred() {
 }
 
 #[test]
-fn test_rust_macro_names_and_shadowed_calls_stay_inferred() {
+fn test_rust_shadowed_calls_stay_inferred_and_macro_names_bind_nothing() {
     let e = edges(
         "a.rs",
         "fn info() {}\nfn parse() {}\nfn helper() -> u8 { 1 }\nfn direct() {}\n\nfn run() {\n    log::info!(\"a\");\n    let parse = |s: u8| s;\n    parse(1);\n}\n\nmod tests {\n    use super::{direct, helper};\n    fn t() {\n        assert_eq!(helper(), 1);\n        direct();\n    }\n}\n",
     );
-    has(&e, "run() calls info() INFERRED");
+    assert!(
+        !e.iter().any(|e| e.starts_with("run() calls info()")),
+        "{e:?}"
+    );
     has(&e, "run() calls parse() INFERRED");
     has(&e, "t() calls helper() INFERRED");
     has(&e, "t() calls direct() EXTRACTED");
