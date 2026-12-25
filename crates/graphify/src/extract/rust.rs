@@ -1612,7 +1612,10 @@ fn rs_probe_kind(m: Node<'_>, src: &[u8]) -> char {
             .filter_map(|p| p.child_by_field_name("type"))
             .any(|t| {
                 let t = node_text(t, src);
-                t.trim_start_matches('&').split_whitespace().last() != Some("Self")
+                gostd::strings::fields(t.trim_start_matches('&'))
+                    .last()
+                    .copied()
+                    != Some("Self")
             })
     });
     match odd {
@@ -1631,17 +1634,17 @@ fn rs_ref_key(written: &str, key: &str) -> String {
     else {
         return key.to_string();
     };
-    let mut t = t.trim_start();
+    let mut t = gostd::strings::trim_space(t);
     if t.starts_with('\'') {
         t = t
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, r)| r.trim_start());
+            .split_once(gostd::unicode::is_space)
+            .map_or("", |(_, r)| gostd::strings::trim_space(r));
     }
     match t
         .strip_prefix("mut")
-        .filter(|r| r.starts_with(char::is_whitespace))
+        .filter(|r| r.starts_with(gostd::unicode::is_space))
     {
-        Some(r) if r.trim_start().starts_with('&') => key.to_string(),
+        Some(r) if gostd::strings::trim_space(r).starts_with('&') => key.to_string(),
         Some(_) => format!("\x08{key}"),
         None => format!("\x10{key}"),
     }

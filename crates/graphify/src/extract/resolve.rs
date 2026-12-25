@@ -3458,6 +3458,8 @@ struct RsCrates {
     /// A method name to the blanket [`RsCrates::trait_impls`] that give it, written or by a
     /// default, with its `self`. No more than [`RS_BLANKETS`] and one.
     blankets: HashMap<String, Vec<(usize, char)>>,
+    /// A caller's file and a method name to what [`RsCrates::blanket_first`] reads there once.
+    blanket_scopes: Mutex<HashMap<(String, String), Arc<RsScope>>>,
     /// A trait name to the [`RsCrates::trait_impls`] of it on a wrapper or on every type.
     of_trait: HashMap<String, Vec<usize>>,
     /// A type and a trait that an `impl` of that type gives it.
@@ -3555,6 +3557,10 @@ struct RsTraitImpl {
     /// name it by.
     names: Vec<String>,
 }
+
+/// The names of the traits of the [`RsCrates::blankets`] of a method, and whether the items of a
+/// file can name the trait of each.
+type RsScope = (HashSet<String>, Vec<bool>);
 
 /// How many blanket `impl`s of one method name, or of one trait of a bound, are read.
 const RS_BLANKETS: usize = 64;
@@ -3769,6 +3775,7 @@ impl RsCrates {
                         .get(b.as_str())
                         .into_iter()
                         .flatten()
+                        .take(16)
                         .find(|of| self.type_files.contains_key(**of))
                 {
                     *b = (*of).to_string();
@@ -3916,34 +3923,65 @@ impl RsCrates {
         if list.len() > RS_BLANKETS {
             return true;
         }
+        let scope = self.blanket_scope(caller, m, list, corpus);
+        let (names, seen) = &*scope;
+        // One pass over the `use`s around the call for all the `impl`s.
+        let near: Vec<(&str, &str)> = near
+            .iter()
+            .filter(|(_, n)| *n == "*" || names.contains(*n))
+            .take(RS_BLANKETS + 1)
+            .copied()
+            .collect();
         let mut memo = HashMap::new();
-        list.iter().any(|(at, on)| {
+        list.iter().zip(seen).any(|((at, on), seen)| {
             let (file, i) = &self.trait_impls[*at];
             order
                 .find(*on)
                 .is_some_and(|rank| rank < last || reference && i.bounds.is_empty())
                 && self.meets(true, false, 0, ty, &i.bounds, &mut memo)
-                && self.blanket_seen(caller, file, i, near, corpus)
+                && (*seen
+                    || near.len() > RS_BLANKETS
+                    || near.iter().any(|(_, n)| i.names.iter().any(|t| t == n))
+                    || self.near_scope(caller, file, &i.of, &near, corpus))
         })
     }
 
-    /// Whether `caller` can name the trait of the blanket `impl` `i` of the file `from`. A glob
-    /// out of the crate or a macro does not count, unlike [`RsCrates::may_name`].
-    fn blanket_seen(
+    /// For each `impl` of `list`, the [`RsCrates::blankets`] of `m`, whether the items of `caller`
+    /// can name its trait. A glob out of the crate or a macro does not count, unlike
+    /// [`RsCrates::may_name`].
+    fn blanket_scope(
         &self,
         caller: &str,
-        from: &str,
-        i: &RsTraitImpl,
-        near: &[(&str, &str)],
+        m: &str,
+        list: &[(usize, char)],
         corpus: &Corpus,
-    ) -> bool {
-        i.names.iter().any(|t| {
-            let key = (caller.to_string(), t.clone());
-            self.types.contains(&key) || self.named.contains_key(&key)
-        }) || near.iter().any(|(_, n)| i.names.iter().any(|t| t == n))
-            || caller == from
-            || self.in_scope(caller, from, &i.of, &i.names, corpus)
-            || self.near_scope(caller, from, &i.of, near, corpus)
+    ) -> Arc<RsScope> {
+        let key = (caller.to_string(), m.to_string());
+        let lock = || {
+            self.blanket_scopes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(known) = lock().get(&key) {
+            return Arc::clone(known);
+        }
+        let mut names = HashSet::new();
+        let seen = list
+            .iter()
+            .map(|(at, _)| {
+                let (from, i) = &self.trait_impls[*at];
+                names.extend(i.names.iter().cloned());
+                caller == from
+                    || i.names.iter().any(|t| {
+                        let key = (caller.to_string(), t.clone());
+                        self.types.contains(&key) || self.named.contains_key(&key)
+                    })
+                    || self.in_scope(caller, from, &i.of, &i.names, corpus)
+            })
+            .collect();
+        let scope = Arc::new((names, seen));
+        lock().insert(key, Arc::clone(&scope));
+        scope
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
