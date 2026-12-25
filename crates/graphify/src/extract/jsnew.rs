@@ -1197,6 +1197,13 @@ impl JsNews {
             .is_some_and(|s| s.contains(name))
     }
 
+    /// Whether the innermost function or block that binds `name` at `call` gives it a value
+    /// that comes from no module.
+    pub(super) fn own_value(&self, call: Node<'_>, name: &str, src: &[u8]) -> bool {
+        self.shadows(call, name)
+            && self.local_recv(call, name, src).as_deref() == Some(TS_RETURNED_RECV)
+    }
+
     /// Whether a function or block around `call` binds `name` itself (a parameter, a local, a
     /// catch or loop variable): then `name` is not the module-level one.
     pub(super) fn shadows(&self, call: Node<'_>, name: &str) -> bool {

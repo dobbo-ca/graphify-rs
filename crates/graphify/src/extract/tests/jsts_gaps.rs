@@ -723,3 +723,47 @@ fn a_kept_instance_is_its_class_only_when_nothing_else_is_stored() {
         assert!(calls(src).is_empty(), "{src}: {:?}", calls(src));
     }
 }
+
+#[test]
+fn a_call_of_a_local_value_is_not_the_import_of_that_name() {
+    let (_, calls) = graph(&[
+        (
+            "u.ts",
+            "export function helper() {} export function load() {}",
+        ),
+        (
+            "a.ts",
+            "import { helper } from './u';\n\
+             export function p(helper) { helper(); }\n\
+             export function q() { const helper = () => 1; helper(); }\n\
+             export function r() { let helper; helper = 1; helper(); }\n\
+             export function s(o) { const { helper } = o; helper(); }\n\
+             export function t({ a: helper }) { helper(); }\n\
+             export function u() { try {} catch (helper) { helper(); } }\n\
+             export function v(xs) { for (const helper of xs) helper(); }\n\
+             export async function ok() { const { load } = await import('./u'); load(); }\n\
+             export function ok2() { const { load } = require('./u'); load(); }\n\
+             export function ok4() { [1].map(() => helper()); }",
+        ),
+    ]);
+    let want = [
+        call("ok()", "u.ts:load()"),
+        call("ok2()", "u.ts:load()"),
+        call("ok4()", "u.ts:helper()"),
+    ];
+    assert_eq!(calls, want.into(), "{calls:?}");
+}
+
+#[test]
+fn a_namespace_re_export_contains_edge_says_so() {
+    crate::extract::kinds::register_kinds();
+    let f = file_from_bytes("a.ts", b"export * as re from './u';");
+    let ext = resolve(&[f], &["a.ts".to_string()], 1);
+    let contains: Vec<_> = ext
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "contains")
+        .map(|e| e.context.to_string())
+        .collect();
+    assert_eq!(contains, ["namespace_export"]);
+}
