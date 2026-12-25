@@ -1564,7 +1564,14 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
-                w!(stderr, "error: unknown {cmd} option: {a}\n")?;
+                // D-328: upstream's scope flags, with what does the same here.
+                let hint = match a.split('=').next().unwrap_or_default() {
+                    "--exclude" => " (add the pattern to .graphifyignore)",
+                    "--no-gitignore" => " (negate the path in .graphifyignore, e.g. `!gen/`)",
+                    "--out" => " (set GRAPHIFY_OUT to the output directory)",
+                    _ => "",
+                };
+                w!(stderr, "error: unknown {cmd} option: {a}{hint}\n")?;
                 return Err(Error::Exit(2));
             }
             _ => paths += 1,
