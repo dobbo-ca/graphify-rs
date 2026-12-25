@@ -9,7 +9,7 @@ use std::path::Path;
 
 use super::introspect_manifests;
 use crate::extract::Result;
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Node, Relation};
 use crate::testutil::TempDir;
 
@@ -404,4 +404,58 @@ fn apm_numeric_version() {
     write_manifest_file(&root, "apm.yml", "name: m\nversion: 1.0\n");
     let res = introspect(root.path(), &["apm.yml"]);
     assert_eq!(res.nodes[0].attributes["version"], "1.0");
+}
+
+/// D-522: two manifests of one package name both keep their node and dependencies. A dependency
+/// on the name binds to its one holder of the same ecosystem, else to nothing.
+#[test]
+fn shared_package_name_keeps_every_manifest() {
+    let root = TempDir::new();
+    for (rel, content) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\n[dependencies]\nserde = \"1\"\n",
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\ndependencies = [\"numpy\"]\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\ndemo = \"1\"\n",
+        ),
+        ("apm.yml", "name: tool\ndependencies: [demo]\n"),
+    ] {
+        write_manifest_file(&root, rel, content);
+    }
+    let res = introspect(
+        root.path(),
+        &["Cargo.toml", "pyproject.toml", "app/Cargo.toml", "apm.yml"],
+    );
+
+    let cargo = salt_id("pkg_demo", "Cargo.toml");
+    let python = salt_id("pkg_demo", "pyproject.toml");
+    let ids: BTreeSet<&str> = res.nodes.iter().map(|n| n.id.as_str()).collect();
+    let want = [
+        &cargo,
+        &python,
+        "pkg_app",
+        "pkg_tool",
+        "pkg_serde",
+        "pkg_numpy",
+    ];
+    assert_eq!(ids, BTreeSet::from(want));
+    let edges: BTreeSet<(&str, &str)> = res
+        .edges
+        .iter()
+        .map(|e| (e.source.as_str(), e.target.as_str()))
+        .collect();
+    assert_eq!(
+        edges,
+        BTreeSet::from([
+            (cargo.as_str(), "pkg_serde"),
+            (python.as_str(), "pkg_numpy"),
+            ("pkg_app", cargo.as_str()),
+        ])
+    );
 }
