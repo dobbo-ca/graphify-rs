@@ -1,4 +1,4 @@
-//! Port of the label passes of upstream `dedup.deduplicate_entities` (0.9.126), run over the
+//! Port of the label passes (exact here, `fuzzy` second) of upstream `dedup.deduplicate_entities` (0.9.126), run over the
 //! semantic stage's entities only (D-471). Ids are already one node each there; this folds
 //! distinct ids that name one entity.
 
@@ -9,15 +9,16 @@ use gostd::unicode::{category, is, is_letter, is_number};
 use gostd::xtext::cases::fold;
 use gostd::xtext::norm::nfkc;
 
+use super::fuzzy::fuzzy_pass;
 use crate::model::{Edge, Node};
 use crate::semantic::CONCEPT_TYPE;
 
 /// Upstream `_ENTROPY_THRESHOLD`: bits per char under which a label is too generic to join.
-const ENTROPY_THRESHOLD: f64 = 2.5;
+pub(super) const ENTROPY_THRESHOLD: f64 = 2.5;
 
 /// Upstream `_norm`: NFKC, casefold, then every run of non-word chars is one space. Combining
 /// marks are part of the word.
-fn norm(label: &str) -> String {
+pub(super) fn norm(label: &str) -> String {
     let marks = category("M");
     let mut out = String::new();
     let mut gap = false;
@@ -36,7 +37,7 @@ fn norm(label: &str) -> String {
 }
 
 /// Upstream `_entropy`: Shannon entropy of the normalised label.
-fn entropy(label: &str) -> f64 {
+pub(super) fn entropy(label: &str) -> f64 {
     let mut freq: std::collections::BTreeMap<char, u32> = Default::default();
     for c in norm(label).chars() {
         *freq.entry(c).or_default() += 1;
@@ -49,14 +50,14 @@ fn entropy(label: &str) -> f64 {
 }
 
 /// Union-find over node positions.
-struct Union(Vec<usize>);
+pub(super) struct Union(Vec<usize>);
 
 impl Union {
-    fn new(n: usize) -> Union {
+    pub(super) fn new(n: usize) -> Union {
         Union((0..n).collect())
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
+    pub(super) fn find(&mut self, mut x: usize) -> usize {
         while self.0[x] != x {
             self.0[x] = self.0[self.0[x]];
             x = self.0[x];
@@ -64,7 +65,7 @@ impl Union {
         x
     }
 
-    fn union(&mut self, x: usize, y: usize) {
+    pub(super) fn union(&mut self, x: usize, y: usize) {
         let (x, y) = (self.find(x), self.find(y));
         self.0[y] = x;
     }
@@ -121,6 +122,7 @@ pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> HashMap<String
 
     let mut uf = Union::new(entities.len());
     exact_pass(&entities, &mut uf);
+    fuzzy_pass(&entities, &mut uf);
 
     let mut groups: HashMap<usize, Vec<&Node>> = HashMap::new();
     for (i, n) in entities.iter().enumerate() {

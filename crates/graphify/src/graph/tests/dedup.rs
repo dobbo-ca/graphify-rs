@@ -66,4 +66,74 @@ fn test_extractor_nodes_are_never_folded() {
         ];
         assert_eq!(left(&nodes).len(), 2, "{ft} {a}");
     }
+    // Nor near-duplicate headings of one file: they never reach the fuzzy pass.
+    let headings = [
+        node("x_one", "Semantic Extraction Pipeline", "heading", "a.md"),
+        node("y_two", "Semantic Extracton Pipeline", "heading", "a.md"),
+    ];
+    assert_eq!(left(&headings).len(), 2);
+}
+
+#[test]
+fn test_near_duplicate_labels_merge_and_siblings_stay_apart() {
+    let pair = |a: &str, b: &str| left(&[entity("x_one", a), entity("y_two", b)]).len();
+    for (a, b) in [
+        ("GraphExtractor", "Graph Extractor"),
+        (
+            "Semantic Extraction Pipeline",
+            "Semantic Extracton Pipeline",
+        ),
+    ] {
+        assert_eq!(pair(a, b), 1, "{a} / {b}");
+    }
+    for (a, b) in [
+        ("getActiveSession", "getActiveSessions"),
+        ("ADR 0011 storage decision", "ADR 0013 storage decision"),
+        ("Asset Contribution Flow", "Asset Consumption Flow"),
+        ("cortex a55", "cortex a57"),
+        ("Extractor", "Extractors"),
+        ("synchronous writer", "asynchronous writer"),
+    ] {
+        assert_eq!(pair(a, b), 2, "{a} / {b}");
+    }
+}
+
+/// Upstream merges these: a stopword is exempt, one letter is a typo, and an added word is not
+/// seen.
+#[test]
+fn test_opposite_and_one_word_longer_labels_stay_apart() {
+    for (a, b) in [
+        ("CURLINFO_HEADER_OUT", "CURLINFO_HEADER_IN"),
+        ("CURL_RTSPREQ_SET_PARAMETER", "CURL_RTSPREQ_GET_PARAMETER"),
+        ("Copy buffer to cache", "Copy buffer from cache"),
+        ("CURLOPT_SSL_VERIFYPEER", "CURLOPT_DOH_SSL_VERIFYPEER"),
+        ("SessionGetCookie", "SessionSetCookie"),
+        ("AutoScalingScaleInCooldown", "AutoScalingScaleOutCooldown"),
+        (
+            "ApplicationLoadBalancerInboundRule",
+            "ApplicationLoadBalancerOutboundRule",
+        ),
+        (
+            "PostgresConnectionPoolMinSize",
+            "PostgresConnectionPoolMaxSize",
+        ),
+        ("HTTPGetRequestHandler", "HTTPSetRequestHandler"),
+        (
+            "Employee onboarding checklist process",
+            "Employer onboarding checklist process",
+        ),
+    ] {
+        let nodes = [entity("x_one", a), entity("y_two", b)];
+        assert_eq!(left(&nodes).len(), 2, "{a} / {b}");
+    }
+}
+
+#[test]
+fn test_an_overlong_label_is_not_compared() {
+    let title = "alpha beta gamma delta ".repeat(14);
+    let nodes = [
+        entity("x_one", &format!("{title}extraction")),
+        entity("y_two", &format!("{title}extracton")),
+    ];
+    assert_eq!(left(&nodes).len(), 2);
 }
