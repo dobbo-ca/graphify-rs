@@ -6321,6 +6321,31 @@ fn test_rust_wrapper_namesake_of_many_impls_is_looked_up_once() {
     assert!(took.as_secs() < 30, "{took:?}");
 }
 
+// #900: each `impl` of the method's name reads the `use`s around the call as one set.
+#[test]
+fn test_rust_wrapper_call_among_many_blanket_impls_and_uses_is_not_cubic() {
+    let n = 1500;
+    let ext: String = (0..n)
+        .map(|i| format!("pub trait G{i} {{ fn flush(self); }}\nimpl<T> G{i} for T {{ fn flush(self) {{}} }}\n"))
+        .collect();
+    let uses = "use crate::zz::N;\n".repeat(n);
+    let calls = "g.flush();\n".repeat(n);
+    let app = format!("use crate::db::Pg;\nfn go(g: Box<Pg>) {{\n{uses}{calls}}}\n");
+    let files = [
+        ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n"),
+        (
+            "src/db.rs",
+            "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+        ),
+        ("src/ext.rs", ext.as_str()),
+        ("src/app.rs", app.as_str()),
+    ];
+    let start = std::time::Instant::now();
+    run(&files);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
 // D-412 (#751): `&mut self` takes a `&mut T` receiver as it is, before a `&self` default.
 #[test]
 fn test_rust_mut_receiver_takes_the_method_that_needs_no_new_borrow() {

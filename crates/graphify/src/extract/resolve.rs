@@ -3883,6 +3883,8 @@ impl RsCrates {
                 impls.filter(move |at| *on == 'v' || self.trait_impls[**at].1.blanket != 2)
             });
         let mut memo = HashMap::new();
+        // Read once, not once per `impl`: many `use`s and many `impl`s are both cheap to write.
+        let near: HashSet<&str> = near.iter().map(|(_, n)| *n).collect();
         written.chain(defaults).any(|at| {
             let (file, i) = &self.trait_impls[*at];
             i.kinds & kinds != 0
@@ -3894,20 +3896,19 @@ impl RsCrates {
                         || self.default_ids.get(&key).is_some_and(|d| d.iter().any(|d| d.0 == tgt))
                 })
                 // A blanket one only of a trait that the caller can name.
-                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, near))
+                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, &near))
                 && self.meets(i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
         })
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
     /// nothing of it can bring the name: no declaration, `use`, glob or item macro.
-    fn may_name(&self, caller: &str, from: &str, traits: &[String], near: &[(&str, &str)]) -> bool {
+    fn may_name(&self, caller: &str, from: &str, traits: &[String], near: &HashSet<&str>) -> bool {
         caller == from
             || self.globs.contains_key(caller)
             || self.macros.contains(caller)
-            || near
-                .iter()
-                .any(|(_, n)| *n == "*" || traits.iter().any(|t| t == n))
+            || near.contains("*")
+            || traits.iter().any(|t| near.contains(t.as_str()))
             || traits.iter().any(|t| {
                 let key = (caller.to_string(), t.clone());
                 self.types.contains(&key) || self.named.contains_key(&key)
