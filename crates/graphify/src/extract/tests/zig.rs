@@ -179,3 +179,29 @@ fn test_zig_bare_call_skips_methods_d098() {
     let sib = "const S = struct {\n    fn helper() void {}\n    pub fn run(self: S) void { _ = self; helper(); }\n};\n";
     assert_eq!(run(sib), ["S.run()->S.helper()"]);
 }
+
+#[test]
+fn test_zig_import_of_a_corpus_file_ends_on_the_file_932() {
+    let (nodes, edges) = super::super::tests::util::resolve_src(&[
+        (
+            "a.zig",
+            "const b = @import(\"b.zig\");\nconst u = @import(\"util/u.zig\");\nconst me = @import(\"a.zig\");\nconst std = @import(\"std\");\npub fn go() void { b.free(); }\n",
+        ),
+        ("b.zig", "pub fn free() void {}\n"),
+        ("util/u.zig", "const b = @import(\"../b.zig\");\n"),
+    ]);
+    let imports: Vec<String> = (edges.iter())
+        .filter(|e| e[1] == "imports_from")
+        .map(|e| format!("{} {}", e[0], e[2]))
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            "a.zig:a.zig :std",
+            "a.zig:a.zig b.zig:b.zig",
+            "a.zig:a.zig util/u.zig:u.zig",
+            "util/u.zig:u.zig b.zig:b.zig",
+        ]
+    );
+    assert!(!nodes.contains(&[String::new(), "a".to_string()]));
+}

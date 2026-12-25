@@ -1145,8 +1145,59 @@ fn resolve_all(
             }
         }
     }
+    // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
+    // declaration, as upstream. A name declared twice there stays unresolved.
+    let mut rs_syms: Vec<Edge> = Vec::new();
+    // #932: the names among them of a module that is no file in the path (`crate`, `super`), by
+    // file and path: no import of them ends on a stub.
+    let mut rs_root_names: HashSet<[String; 3]> = HashSet::new();
+    for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for im in &r.imps {
+            let spec = rs_spec(&r.file, &im.spec, &corpus);
+            for name in &im.names {
+                let mut f = resolve_rust_path(&r.file, &format!("{spec}::{name}"), &corpus);
+                let mut leaf = name.rsplit("::").next().unwrap_or(name).to_string();
+                let at_root = f.is_empty() && rs_root_path(&spec);
+                if at_root && let Some(at) = rs_crates.root_item(&r.file, &spec, name, &corpus) {
+                    (f, leaf) = at;
+                }
+                if f.is_empty() || f == r.file {
+                    continue;
+                }
+                let decl = keep(ids2(&local, &f, &leaf), |id| {
+                    let o = text(&owner, id);
+                    (o.is_empty() || o == fids.of(&f))
+                        && !nested.contains(id)
+                        && !rs_crates.mods.contains_key(id)
+                });
+                if decl.len() == 1 && at_root {
+                    rs_root_names.insert([r.file.clone(), im.spec.clone(), name.clone()]);
+                }
+                if decl.len() != 1 || !seen.insert(decl[0].to_string()) {
+                    continue;
+                }
+                rs_syms.push(Edge {
+                    source: fids.of(&r.file).into(),
+                    target: decl[0],
+                    relation: Relation::IMPORTS_FROM,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&r.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus, &cs_decls);
+    let (imp_nodes, imp_edges) = import_edges(
+        results,
+        &targets,
+        &jvm_hit,
+        &rs_root_names,
+        &corpus,
+        &cs_decls,
+    );
     drop(targets);
 
     let md_edges = resolve_markdown(
@@ -2530,41 +2581,6 @@ fn resolve_all(
         }
     }
 
-    // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
-    // declaration, as upstream. A name declared twice there stays unresolved.
-    let mut rs_syms: Vec<Edge> = Vec::new();
-    for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
-        let mut seen: HashSet<String> = HashSet::new();
-        for im in &r.imps {
-            let spec = rs_spec(&r.file, &im.spec, &corpus);
-            for name in &im.names {
-                let f = resolve_rust_path(&r.file, &format!("{spec}::{name}"), &corpus);
-                if f.is_empty() || f == r.file {
-                    continue;
-                }
-                let leaf = name.rsplit("::").next().unwrap_or(name);
-                let decl = keep(ids2(&local, &f, leaf), |id| {
-                    let o = text(&owner, id);
-                    (o.is_empty() || o == fids.of(&f))
-                        && !nested.contains(id)
-                        && !rs_crates.mods.contains_key(id)
-                });
-                if decl.len() != 1 || !seen.insert(decl[0].to_string()) {
-                    continue;
-                }
-                rs_syms.push(Edge {
-                    source: fids.of(&r.file).into(),
-                    target: decl[0],
-                    relation: Relation::IMPORTS_FROM,
-                    confidence: Confidence::EXTRACTED,
-                    source_file: file_of(&r.file),
-                    source_location: im.loc,
-                    ..Edge::default()
-                });
-            }
-        }
-    }
-
     // Go `refd`: the signature already links these.
     let mut refd: HashSet<Key2> = HashSet::new();
     for e in &inherit {
@@ -3248,6 +3264,7 @@ fn import_edges<'r>(
     results: &'r [Cow<'_, Result>],
     targets: &[Vec<Vec<String>>],
     jvm_hit: &HashSet<Key2>,
+    rs_root_names: &HashSet<[String; 3]>,
     corpus: &Corpus,
     cs_decls: &OnceLock<CsDecls<'r>>,
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
@@ -3467,6 +3484,16 @@ fn import_edges<'r>(
                 // A Rust `use` group binding carries its own line after a tab. By id, read once:
                 // a group of n names else reads all n for each.
                 let mut lines: HashMap<String, Loc> = HashMap::new();
+                // #932: a declaration of the corpus has its own edge.
+                let bound: HashSet<String> = (im.up.iter())
+                    .map(|u| u.split('\t').next().unwrap_or_default())
+                    .filter(|_| !rs_root_names.is_empty())
+                    .filter(|m| {
+                        let key = [&im.file, &im.spec, *m].map(str::to_string);
+                        rs_root_names.contains(&key)
+                    })
+                    .map(|m| make_id(&[m]))
+                    .collect();
                 for u in &im.up {
                     if let Some((m, at)) = u.split_once('\t')
                         && let Ok(at) = at.parse()
@@ -3483,7 +3510,9 @@ fn import_edges<'r>(
                 for (dep, relation) in ups {
                     let known = cs.is_some();
                     let dep = cs.clone().unwrap_or(dep);
-                    if !up_seen.insert((im.file_id.clone(), dep.clone(), relation)) {
+                    if bound.contains(&dep)
+                        || !up_seen.insert((im.file_id.clone(), dep.clone(), relation))
+                    {
                         continue;
                     }
                     if !known && ext_seen.insert(dep.clone()) {
@@ -3679,6 +3708,8 @@ fn upstream_imports(
         }
         // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
         ".cs" | ".lua" | ".luau" | ".toc" | ".swift" => one(Relation::IMPORTS, &im.spec),
+        // #932: a file that imports itself.
+        ".zig" if path::join(&[&path::dir(&im.file), &im.spec]) == im.file => Vec::new(),
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -5123,6 +5154,35 @@ impl RsCrates {
         found.sort();
         found.dedup();
         (found.len() == 1).then(|| found.remove(0))
+    }
+
+    /// #932: the file and the name of what the file-level `use path::name` of `from` binds, for a
+    /// `path` of `crate`, `self` and `super`: the one type, also through a `pub use`, else the item
+    /// `name` of the file of the module. `None` when that is not certain.
+    fn root_item(
+        &self,
+        from: &str,
+        path: &str,
+        name: &str,
+        corpus: &Corpus,
+    ) -> Option<(String, String)> {
+        // A `use` of an inline module reads `super` from there, and is not in `uses`.
+        let [u] = self
+            .uses
+            .get(&(from.to_string(), name.to_string()))?
+            .as_slice()
+        else {
+            return None;
+        };
+        if u.cfg || u.path != path || u.orig != name {
+            return None;
+        }
+        let found = self.find_type(from, path, name, corpus).unwrap_or_default();
+        if found.len() == 1 {
+            return found.into_iter().next();
+        }
+        let at = (self.root_file(from, path, corpus)?, name.to_string());
+        (!self.rebound.contains(&at)).then_some(at)
     }
 
     /// The files whose module `path` names, seen from `from` (D-301). The `mod` declarations of
@@ -11877,6 +11937,13 @@ pub(crate) fn import_targets(
                     .is_some_and(|u| *u == im.spec || im.spec.contains('$')) =>
         {
             add(&mut out, resolve_beside_script(from, &im.spec, corpus));
+        }
+        // #932: `@import("x.zig")` is the file beside this one; `@import("std")` is a module.
+        ".zig" => {
+            let file = path::join(&[&path::dir(from), &im.spec]);
+            if corpus.contains(&file) {
+                add(&mut out, file);
+            }
         }
         ".lua" | ".luau" | ".toc" => {
             // The name upstream reads; empty for a `require` it does not see.
