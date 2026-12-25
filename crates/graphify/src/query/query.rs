@@ -15,6 +15,7 @@ use gostd::strings::{equal_fold, to_lower};
 
 use super::affected::normalize_seed;
 use super::ask::{fold, search_tokens};
+use crate::extract::is_schema_id;
 use crate::security::{check_graph_file_size, sanitize_label};
 
 /// Go `ErrNoDirectedPath`: a directed search found no route ([`Error::NoDirectedPath`] starts
@@ -715,6 +716,10 @@ impl Graph {
             }
             // BTreeSet: already in sort.Strings order.
             for nb in self.adj().get(cur).into_iter().flatten() {
+                // D-972: a schema holds unrelated objects, so it is an end of a path, not a step.
+                if is_schema_id(nb) && nb != b_id {
+                    continue;
+                }
                 if !undirected && self.edge_of(cur, nb).is_none() {
                     // contains is walkable upward so symbols reach their file (D-167: not method,
                     // as upstream)

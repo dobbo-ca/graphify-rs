@@ -6,8 +6,10 @@ use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
 use gostd::strings::{fields, to_lower, trim_space};
+use gostd::unicode::{is_letter, is_number};
 
 use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
+use crate::extract::is_schema_id;
 use crate::security::sanitize_label;
 
 /// Go `map[string]map[string]bool` adjacency: node id to its neighbour ids.
@@ -40,7 +42,7 @@ pub fn ask(
             true,
         )
     };
-    if let Some(named) = without_values(g, relations) {
+    if let Some(named) = without_values(g, question, relations) {
         let out = run(&named);
         if out != NO_MATCH {
             return out;
@@ -54,10 +56,19 @@ const NO_MATCH: &str = "No matching nodes found.";
 /// D-265, D-266: `g` without the Python values and the Ruby constants and `attr_*` names, `None`
 /// when it has none. `ask` reads this graph first, so a value takes no seed, score or budget from
 /// another node and makes no hub of its class; it reads `g` when nothing matches, and `None` is
-/// also the answer when only `g` has a link the filter `relations` keeps.
-fn without_values(g: &Graph, relations: &[String]) -> Option<Graph> {
+/// also the answer when only `g` has a link the filter `relations` keeps. Also without the SQL
+/// schemas that `question` does not name as a word: `sales.users` names a table (D-972).
+fn without_values(g: &Graph, question: &str, relations: &[String]) -> Option<Graph> {
     let ruby = g.ruby_members();
-    let value = |n: &Node| n.is_value() || ruby.contains(n.id.as_str());
+    let words: HashSet<String> = fields(question)
+        .iter()
+        .map(|w| fold(w.trim_matches(|c| !(is_letter(c) || is_number(c) || c == '_'))))
+        .collect();
+    let value = |n: &Node| {
+        n.is_value()
+            || ruby.contains(n.id.as_str())
+            || is_schema_id(&n.id) && !words.contains(&fold(&n.label))
+    };
     let named = g.nodes.iter().any(value).then(|| g.without_nodes(value))?;
     let lost = relation_set(relations).is_some_and(|w| {
         !named.links.iter().any(|l| keeps(&w, l)) && g.links.iter().any(|l| keeps(&w, l))
@@ -103,7 +114,7 @@ pub fn ask_cli(
                 demote_docs,
             ))
         };
-        if let Some(named) = without_values(g, relations) {
+        if let Some(named) = without_values(g, question, relations) {
             let out = run(&named);
             if !matches!(&out, Ok(s) if s == NO_MATCH) {
                 return out;
@@ -124,8 +135,8 @@ pub fn ask_cli(
         return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
     }
     // a seed that is a value needs the whole graph
-    let named =
-        without_values(g, relations).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
+    let named = without_values(g, question, relations)
+        .filter(|named| ids.iter().all(|id| named.node(id).is_some()));
     Ok(ask_inner(
         named.as_ref().unwrap_or(g),
         g,

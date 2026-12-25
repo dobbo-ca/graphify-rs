@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use super::{graph_json, link_json, load_json, load_str, node_json};
 use crate::query::ask::{ScoredNode, pick_seeds, query_terms, score_query};
-use crate::query::{Graph, Node, ask};
+use crate::query::{Graph, Node, ask, path_edges};
 
 /// Go `askGraph`: a rare identifier (authValidate) one hop from a common helper, plus an
 /// unrelated noise node, so TF-IDF scoring and seed selection are exercised.
@@ -1003,4 +1003,39 @@ fn test_ask_seeds_named_classes_beside_the_fused_identifier() {
         start.contains("'User',") && start.contains("'Service'"),
         "want both named classes seeded: {out}"
     );
+}
+
+/// D-972: a schema is no step of a path between its objects, and takes no seed from an object
+/// that the question names with it.
+#[test]
+fn test_schema_is_no_step_and_no_seed_of_a_qualified_name() {
+    let nodes = [
+        node_json("sql:schema:dbo", "dbo", "s.sql", "L1"),
+        node_json("t", "dbo.t", "t.sql", "L1"),
+        node_json("v", "dbo.v", "v.sql", "L1"),
+        node_json("w", "dbo.w", "w.sql", "L1"),
+    ];
+    let link = |from, to, relation| link_json(from, to, relation, "EXTRACTED", "s.sql", "L1", "");
+    let links = [
+        link("w", "v", "reads_from"),
+        link("v", "t", "reads_from"),
+        link("sql:schema:dbo", "t", "contains"),
+        link("sql:schema:dbo", "v", "contains"),
+        link("sql:schema:dbo", "w", "contains"),
+    ];
+    let g = load_str(&graph_json(&nodes, &links));
+    let route = |from: &str, to: &str| -> Vec<String> {
+        let r = path_edges(&g, from, to, 0, false).unwrap_or_default();
+        r.nodes.into_iter().map(|n| n.label).collect()
+    };
+    assert_eq!(route("dbo.w", "dbo.t"), ["dbo.w", "dbo.v", "dbo.t"]);
+    assert_eq!(route("dbo.t", "dbo.w"), [""; 0]);
+    assert_eq!(route("dbo", "dbo.t"), ["dbo", "dbo.t"]);
+
+    let start = |q: &str| {
+        let out = ask(&g, q, false, 2, 2000, &[]);
+        out.lines().next().unwrap_or("").to_string()
+    };
+    assert!(!start("what reads dbo.t").contains("'dbo'"));
+    assert!(start("tables of the dbo schema").contains("'dbo'"));
 }

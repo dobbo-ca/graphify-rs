@@ -332,6 +332,101 @@ fn test_no_schema_without_a_qualified_name() {
     assert_eq!(schemas(&ext), []);
 }
 
+/// D-972: quoted names, and what looks like a schema and is none.
+#[test]
+fn test_schema_of_a_written_name() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE SCHEMA `my-shop`;\n\
+         CREATE TABLE `my-shop`.users (id int);\n\
+         CREATE VIEW a AS SELECT * FROM \"x.y\".t JOIN \"p..q\".t ON 1 = 1 JOIN \"m@n\".t ON 1 = 1;\n\
+         CREATE VIEW b AS SELECT * FROM srv.db.hr.t6;\n\
+         CREATE VIEW c AS SELECT * FROM orders o, o.items i;\n\
+         CREATE VIEW d AS SELECT * FROM ops.emp ops JOIN ops.dept d ON 1 = 1;\n\
+         CREATE VIEW e AS SELECT * FROM `proj.data-set.tbl`;\n",
+    )]);
+    let made: Vec<_> = schemas(&ext).into_iter().map(|s| s.1).collect();
+    assert_eq!(made, ["hr", "m@n", "my-shop", "ops", "p..q", "x.y"]);
+
+    // The same in a file that the grammar cannot parse.
+    let ext = run(&[(
+        "a.sql",
+        "CREATE PROCEDURE dbo.p AS\nBEGIN\n\
+         SELECT * FROM [x.y].[t] JOIN srv.db.hr.t6 ON 1 = 1;\n\
+         SELECT 1 FROM orders o, o.items;\nEND\nGO\n\
+         CREATE TABLE tempdb.dbo.#t (id int);\n\
+         CREATE FUNCTION f() RETURNS trigger AS $$ BEGIN\n\
+         SELECT 1 INTO NEW.total FROM ops.a; END $$ LANGUAGE plpgsql;\nCREATE TABLE z (((;\n",
+    )]);
+    let made: Vec<_> = schemas(&ext).into_iter().map(|s| s.1).collect();
+    assert_eq!(made, ["dbo", "hr", "ops", "x.y"]);
+}
+
+/// T-SQL runs `CREATE SCHEMA` from a string; a permission or a template names no schema.
+#[test]
+fn test_create_schema_in_exec_and_no_name() {
+    let ext = run(&[(
+        "a.sql",
+        "IF SCHEMA_ID('a') IS NULL EXEC('CREATE SCHEMA [a] AUTHORIZATION dbo');\nGO\n\
+         EXECUTE sys.sp_executesql N'CREATE SCHEMA b';\nGO\n\
+         CREATE EXTERNAL SCHEMA IF NOT EXISTS c FROM DATA CATALOG;\n\
+         -- EXEC('CREATE SCHEMA no1')\n\
+         EXEC('CREATE SCHEMA no2_' + @x);\n\
+         GRANT CREATE SCHEMA TO joe;\nGRANT CREATE SCHEMA ON DATABASE d TO ROLE r;\n\
+         SHOW CREATE SCHEMA no3;\n\
+         CREATE SCHEMA IF NOT EXISTS {{ target.schema }};\n\
+         CREATE SCHEMA AUTHORIZATION :who;\n",
+    )]);
+    let made: Vec<_> = schemas(&ext).into_iter().map(|s| s.1).collect();
+    assert_eq!(made, ["a", "b", "c"]);
+}
+
+/// A schema over many files changes no community, no path between its objects and no answer.
+#[test]
+fn test_schema_shapes_no_analysis() {
+    let build = |schema: &str| {
+        let mut files = vec![("init.sql".to_string(), format!("CREATE SCHEMA {schema}x;"))];
+        for m in ["order", "staff", "stock", "audit"] {
+            for i in 0..12 {
+                let fks: String = [(i + 1) % 12, (i + 3) % 12, 0]
+                    .iter()
+                    .filter(|&&j| j != i)
+                    .map(|j| format!(", c{j} int REFERENCES {schema}{m}{j}(id)"))
+                    .collect();
+                files.push((
+                    format!("{m}{i}.sql"),
+                    format!("CREATE TABLE {schema}{m}{i} (id int{fks});"),
+                ));
+            }
+        }
+        let files: Vec<_> = files
+            .iter()
+            .map(|(f, s)| (f.as_str(), s.as_str()))
+            .collect();
+        crate::graph::build(run(&files))
+    };
+    let g = build("dbo.");
+    assert!(g.node_ids().iter().any(|id| *id == "sql:schema:dbo"));
+    for exclude_hubs in [0, 90] {
+        let knobs = crate::cluster::Knobs {
+            exclude_hubs,
+            ..Default::default()
+        };
+        let groups = crate::cluster::cluster_with(&g, knobs);
+        for m in ["order", "staff", "stock", "audit"] {
+            let of = |c: &&Vec<crate::model::Text>| c.iter().any(|id| id.starts_with(m));
+            assert_eq!(groups.values().filter(of).count(), 1, "{m} {exclude_hubs}");
+        }
+        let names = crate::cluster::label_communities_by_hub(&g, &groups);
+        assert!(!names.values().any(|n| n == "dbo"), "{names:?}");
+    }
+    let groups = crate::cluster::cluster(&g);
+    let names = crate::cluster::label_communities_by_hub(&g, &groups);
+    for q in crate::analyze::suggest_questions(&g, &groups, &names, 20) {
+        assert_ne!(q.kind, "bridge_node", "{}", q.question);
+    }
+}
+
 /// A stub that binds to a definition takes no schema of its own spelling.
 #[test]
 fn test_bound_stub_leaves_no_schema() {
@@ -373,6 +468,8 @@ fn test_schema_captures_nothing() {
     let g = crate::graph::build(ext);
     let gods = crate::analyze::god_nodes(&g, 10, 0);
     assert!(gods.iter().all(|n| n.id != "sql:schema:sales"), "{gods:?}");
+    // Nothing calls `Sales.f()`, and its schema does not make it an entity.
+    assert!(gods.iter().all(|n| n.id != "s_sql_sales_f"), "{gods:?}");
     assert!(
         crate::analyze::method_ids(&g)
             .iter()

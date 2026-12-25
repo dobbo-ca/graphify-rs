@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gostd::strings::trim_space;
 
 use super::louvain::{modularize, modularize_weighted};
+use crate::extract::is_schema_id;
 use crate::model::{Confidence, Graph, Text};
 
 /// Go `maxCommunityFraction` (cluster.go:14): communities larger than this share of the graph are
@@ -41,15 +42,20 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
     }
     let resolution = knobs.resolution.unwrap_or(1.0);
     let weak = weak_pairs(g);
-    let groups = if knobs.exclude_hubs > 0 {
-        without_hubs(g, &weak, knobs.exclude_hubs, resolution)
+    // A SQL schema holds objects of unrelated files: it joins a community, but shapes none (D-972).
+    let ids: Vec<Text> = (g.node_ids().iter())
+        .filter(|id| !is_schema_id(id))
+        .copied()
+        .collect();
+    let groups = if knobs.exclude_hubs > 0 && !ids.is_empty() {
+        without_hubs(g, &weak, &ids, knobs.exclude_hubs, resolution)
     } else {
-        louvain(g, &weak, g.node_ids(), resolution)
+        louvain(g, &weak, &ids, resolution)
     };
 
     // Split any community that dominates the graph.
     let mut max_size = MIN_SPLIT_SIZE;
-    let frac = (g.num_nodes() as f64 * MAX_COMMUNITY_FRACTION) as i64;
+    let frac = (ids.len() as f64 * MAX_COMMUNITY_FRACTION) as i64;
     if frac > max_size {
         max_size = frac;
     }
@@ -70,6 +76,10 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
         } else {
             split.push(nodes);
         }
+    }
+    if ids.len() < g.num_nodes() {
+        let schemas: Vec<bool> = g.node_ids().iter().map(|id| is_schema_id(id)).collect();
+        join_neighbours(g, &mut split, &[&schemas]);
     }
     reindex_by_size(split)
 }
@@ -157,36 +167,52 @@ pub(super) fn louvain(
 fn without_hubs(
     g: &Graph,
     weak: &HashSet<(u32, u32)>,
+    nodes: &[Text],
     percentile: i64,
     resolution: f64,
 ) -> Vec<Vec<Text>> {
     let ids = g.node_ids();
-    let mut degrees: Vec<usize> = ids.iter().map(|id| g.degree(id)).collect();
+    let degree = |id: &Text| {
+        let nbs = g.neighbor_indexes(id).iter();
+        g.degree(id) - nbs.filter(|&&n| is_schema_id(&ids[n as usize])).count()
+    };
+    let mut degrees: Vec<usize> = nodes.iter().map(degree).collect();
     degrees.sort();
     // The formula of `analyze::god_nodes`.
     let at = (degrees.len() * percentile.min(100) as usize / 100).saturating_sub(1);
-    let hub: Vec<bool> = ids.iter().map(|id| g.degree(id) > degrees[at]).collect();
+    let hub: Vec<bool> = (ids.iter())
+        .map(|id| degree(id) > degrees[at] && !is_schema_id(id))
+        .collect();
     // `neighbor_indexes` are positions in `ids`.
     let stranded: Vec<bool> = (0..ids.len())
         .map(|i| {
-            let mut nbs = g.neighbor_indexes(&ids[i]).iter().map(|&n| n as usize);
-            !hub[i] && nbs.clone().any(|n| n != i) && nbs.all(|n| n == i || hub[n])
+            let mut nbs = (g.neighbor_indexes(&ids[i]).iter())
+                .map(|&n| n as usize)
+                .filter(|&n| n != i && !is_schema_id(&ids[n]));
+            !hub[i] && !is_schema_id(&ids[i]) && nbs.clone().next().is_some() && nbs.all(|n| hub[n])
         })
         .collect();
     let kept: Vec<Text> = (0..ids.len())
-        .filter(|&i| !hub[i] && !stranded[i])
+        .filter(|&i| !hub[i] && !stranded[i] && !is_schema_id(&ids[i]))
         .map(|i| ids[i])
         .collect();
     let mut groups = louvain(g, weak, &kept, resolution);
+    // Hubs first, so every neighbour of a stranded node is placed.
+    join_neighbours(g, &mut groups, &[&hub, &stranded]);
+    groups
+}
 
+/// Puts the nodes of each set, by position and in id order, in the group that most of their
+/// neighbours are in, or in one of their own.
+fn join_neighbours(g: &Graph, groups: &mut Vec<Vec<Text>>, sets: &[&Vec<bool>]) {
+    let ids = g.node_ids();
     let mut community: Vec<Option<usize>> = vec![None; ids.len()];
     for (c, nodes) in groups.iter().enumerate() {
         for id in nodes {
             community[g.index(id).expect("node of node_ids") as usize] = Some(c);
         }
     }
-    // Hubs first, so every neighbour of a stranded node is placed; each in id order.
-    for set in [&hub, &stranded] {
+    for set in sets {
         let mut order: Vec<usize> = (0..ids.len()).filter(|&i| set[i]).collect();
         order.sort_by_key(|&i| &ids[i]);
         for i in order {
@@ -206,7 +232,6 @@ fn without_hubs(
             community[i] = Some(c);
         }
     }
-    groups
 }
 
 /// Go `splitOversized` (cluster.go:79): a second Louvain pass on a community's subgraph. If it
@@ -237,7 +262,7 @@ fn reindex_by_size(mut groups: Vec<Vec<Text>>) -> BTreeMap<i64, Vec<Text>> {
 }
 
 /// Upstream `label_communities_by_hub` (cluster.py:458, #353): each community is named after its
-/// highest-degree member (ties: lowest id), a trailing `()` removed; `Community N` if nameless.
+/// highest-degree member that is no SQL schema (ties: lowest id), a trailing `()` removed; `Community N` if nameless.
 pub fn label_communities_by_hub(
     g: &Graph,
     communities: &BTreeMap<i64, Vec<Text>>,
@@ -248,7 +273,7 @@ pub fn label_communities_by_hub(
             let hub = nodes
                 .iter()
                 .filter_map(|id| g.node(id))
-                .min_by_key(|n| (Reverse(g.degree(&n.id)), &n.id));
+                .min_by_key(|n| (is_schema_id(&n.id), Reverse(g.degree(&n.id)), &n.id));
             let label = hub.map_or("", |n| {
                 let l = if n.label.is_empty() { &n.id } else { &n.label };
                 trim_space(l)

@@ -1,10 +1,12 @@
 //! Port of upstream 0.9.126 `analyze.py` `suggest_questions` (#373); graphify-go has none.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::analyze::{is_concept_node, is_file_node, method_ids};
 use crate::cluster::{cohesion, node_community};
+use crate::extract::is_schema_id;
 use crate::model::{Confidence, Graph, Relation, Text, is_value};
 
 /// Upstream samples the betweenness sources above this many nodes, and takes this many.
@@ -83,6 +85,7 @@ pub fn suggest_questions(
             let others: BTreeSet<i64> = g
                 .neighbor_indexes(id)
                 .iter()
+                .filter(|&&n| !is_schema_id(&ids[n as usize]))
                 .filter_map(|&n| community.get(&ids[n as usize]).copied())
                 .filter(|&c| Some(c) != cid)
                 .collect();
@@ -254,7 +257,19 @@ const MAX_SEARCHES: usize = 8;
 fn betweenness(g: &Graph) -> Vec<f64> {
     let ids = g.node_ids();
     let n = ids.len();
-    let adj: Vec<&[u32]> = ids.iter().map(|id| g.neighbor_indexes(id)).collect();
+    // No path goes through a SQL schema: it would be a way around each real bridge (D-972).
+    let schema: Vec<bool> = ids.iter().map(|id| is_schema_id(id)).collect();
+    let adj: Vec<Cow<'_, [u32]>> = (ids.iter().zip(&schema))
+        .map(|(id, &own)| {
+            let nbs = g.neighbor_indexes(id);
+            if own || nbs.iter().any(|&w| schema[w as usize]) {
+                let keep = |w: &&u32| !own && !schema[**w as usize];
+                Cow::Owned(nbs.iter().filter(keep).copied().collect())
+            } else {
+                Cow::Borrowed(nbs)
+            }
+        })
+        .collect();
     let k = if n > SAMPLE_ABOVE { SAMPLES } else { n };
     // Each search has its own state; the scores are added in the order of the sources, so the sums
     // do not depend on the threads. A small graph is not worth a thread.
@@ -327,7 +342,7 @@ impl Search {
         }
     }
 
-    fn run(&mut self, source: usize, adj: &[&[u32]]) {
+    fn run(&mut self, source: usize, adj: &[Cow<'_, [u32]>]) {
         let Search { at, queue } = self;
         (at[source].dist, at[source].paths) = (1, 1.0);
         queue.push(source);
@@ -336,7 +351,7 @@ impl Search {
             let v = queue[head];
             head += 1;
             let (next, paths) = (at[v].dist + 1, at[v].paths);
-            for &w in adj[v] {
+            for &w in adj[v].iter() {
                 let to = &mut at[w as usize];
                 if to.dist == 0 {
                     to.dist = next;
@@ -351,7 +366,7 @@ impl Search {
         for &v in queue.iter().rev() {
             let (next, paths) = (at[v].dist + 1, at[v].paths);
             let mut delta = 0.0;
-            for &w in adj[v] {
+            for &w in adj[v].iter() {
                 let from = &at[w as usize];
                 if from.dist == next {
                     delta += paths / from.paths * (1.0 + from.delta);

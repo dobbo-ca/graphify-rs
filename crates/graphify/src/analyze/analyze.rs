@@ -611,7 +611,12 @@ fn is_file_node_by(
     if n.label.strip_suffix("()").is_some_and(method) {
         return true;
     }
-    if n.label.ends_with("()") && degree(id) <= 1 {
+    // The edge of its schema makes no function a real entity.
+    let in_schema = || {
+        let ids = g.node_ids();
+        (g.neighbor_indexes(id).iter()).any(|&w| is_schema_id(&ids[w as usize]))
+    };
+    if n.label.ends_with("()") && (degree(id) <= 1 || degree(id) == 2 && in_schema()) {
         return true;
     }
     false
