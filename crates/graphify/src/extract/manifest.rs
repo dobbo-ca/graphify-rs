@@ -57,16 +57,17 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
             continue;
         };
         let (name, deps, version) = parse_manifest(eco, &root.join(rel));
-        if name.is_empty() {
-            continue;
-        }
-        let id = make_id(&["pkg", &name]);
+        // Before the name: a virtual workspace root has none, and `[workspace.dependencies]`.
         if eco == "cargo"
             && let Ok(src) = std::fs::read(root.join(rel))
             && let Ok(data) = toml::decode(&src)
         {
             libs.extend(cargo_layout(&data, rel));
         }
+        if name.is_empty() {
+            continue;
+        }
+        let id = make_id(&["pkg", &name]);
         if eco == "go" {
             go_mods.insert(gostd::filepath::dir(rel), name.clone());
         }
@@ -294,7 +295,8 @@ fn parse_cargo(data: &Table) -> Parsed {
 /// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
 /// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
 /// under another name than its package (`kernel = { package = "my-core" }`), with no package when
-/// its tables give the name two of them (`[target.*]`).
+/// its tables give the name two of them (`[target.*]`); `.X`, each dependency name; `.W`, each
+/// name that `[workspace.dependencies]` gives to another package.
 fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lib = as_table(data.get("lib"));
@@ -327,6 +329,18 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     }
     let renamed = deps.iter().filter(|(name, package)| name != package);
     out.extend(renamed.map(|(n, p)| format!(".R\t{n}\t{p}\t{rel}")));
+    out.extend(deps.keys().map(|n| format!(".X\t{n}\t{rel}")));
+    let workspace = as_table(data.get("workspace"));
+    for (name, dep) in as_table(workspace.and_then(|w| w.get("dependencies")))
+        .into_iter()
+        .flatten()
+    {
+        let name = name.replace('-', "_");
+        let package = as_str(as_table(Some(dep)).and_then(|d| d.get("package")));
+        if !package.is_empty() && package.replace('-', "_") != name {
+            out.push(format!(".W\t{name}"));
+        }
+    }
     out
 }
 

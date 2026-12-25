@@ -3401,6 +3401,12 @@ struct RsCrates {
     macro_given: HashMap<String, HashSet<String>>,
     /// D-412: the method ids that only a trait's `impl` of an outside type gives.
     extensions: HashSet<String>,
+    /// (manifest directory, name) of each dependency (`.X`).
+    deps: HashSet<(String, String)>,
+    /// The names that a `[workspace.dependencies]` table gives to another package (`.W`).
+    workspace_renames: HashSet<String>,
+    /// The names of the types that an `extern` block declares (`.F`).
+    foreign_types: HashSet<String>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
     /// A type name to the files that declare it.
@@ -3568,6 +3574,12 @@ impl RsCrates {
                         me.libs.insert(dir, lib);
                     }
                 }
+                [".X", name, manifest] => {
+                    me.deps.insert((path::dir(manifest), (*name).to_string()));
+                }
+                [".W", name] => {
+                    me.workspace_renames.insert((*name).to_string());
+                }
                 _ => {}
             }
         }
@@ -3623,17 +3635,7 @@ impl RsCrates {
             }
         }
         me.wrapper_methods(corpus);
-        me.extensions = me
-            .methods
-            .iter()
-            .filter(|(_, (file, label, impls))| {
-                let ty = label.split('.').next().unwrap_or("");
-                impls
-                    .iter()
-                    .all(|i| !i.of.is_empty() && me.outside_type(file, ty, &i.away))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        me.extensions = me.outside_extensions();
         me
     }
 
@@ -3817,48 +3819,138 @@ impl RsCrates {
                 .is_some_and(|f| !f.is_empty() && f.is_disjoint(&self.aliases))
     }
 
+    /// D-412: [`Self::extensions`](RsCrates).
+    fn outside_extensions(&self) -> HashSet<String> {
+        // The other names that a `use .. as` or a `type` gives a type of the corpus.
+        let mut named_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, of) in &self.renames {
+            named_by.entry(of).or_default().push(name);
+        }
+        let own = self.type_files.keys().chain(self.macro_given.keys());
+        let todo = own
+            .chain(&self.foreign_types)
+            .flat_map(|t| named_by.get(t.as_str()).into_iter().flatten())
+            .map(|n| (*n, 1))
+            .collect();
+        let renamed = rs_spread(todo, &named_by);
+        // The files with a glob that can bring a name from outside.
+        let open: HashSet<&str> = self
+            .globs
+            .iter()
+            .filter(|(file, globs)| {
+                globs
+                    .iter()
+                    .any(|g| g.path.is_empty() && !self.in_corpus(file, &g.root))
+            })
+            .map(|(file, _)| file.as_str())
+            .collect();
+        // Whether every `use` of a name in a file takes it from outside: asked once, however
+        // many methods ask.
+        let mut taken: HashMap<(&str, &str, bool), bool> = HashMap::new();
+        let mut verdicts: HashMap<(&str, &str, &str), bool> = HashMap::new();
+        let mut outside = |file, ty, away| {
+            if let Some(v) = verdicts.get(&(file, ty, away)) {
+                return *v;
+            }
+            let declared = self.type_files.contains_key(ty)
+                || self.foreign_types.contains(ty)
+                || renamed.contains_key(ty);
+            let mut takes = |name| {
+                *taken.entry((file, name, declared)).or_insert_with(|| {
+                    let uses = self.uses.get(&(file.to_string(), name.to_string()));
+                    uses.is_some_and(|u| {
+                        u.iter().all(|u| {
+                            u.path.is_empty()
+                                && !u.root.is_empty()
+                                && self.leads_out(file, &u.root, declared)
+                        })
+                    })
+                })
+            };
+            let v = self.outside_type(file, ty, away, declared, open.contains(file), &mut takes);
+            verdicts.insert((file, ty, away), v);
+            v
+        };
+        self.methods
+            .iter()
+            .filter(|(_, (file, label, impls))| {
+                let ty = label.split('.').next().unwrap_or("");
+                impls
+                    .iter()
+                    .all(|i| !i.of.is_empty() && outside(file.as_str(), ty, i.away.as_str()))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// D-412: whether the path `path` of `from` leaves the corpus. Beside a corpus type of the
+    /// name (`declared`) that takes proof, `std` or a dependency that the corpus does not hold:
+    /// a module can come by a glob, a macro or an edition 2015 path, and a manifest may be
+    /// missing. For any other name, it is enough that the path names no package of the corpus.
+    fn leads_out(&self, from: &str, path: &str, declared: bool) -> bool {
+        if !declared {
+            return !self.in_corpus(from, path);
+        }
+        let head = path
+            .trim_start_matches(':')
+            .split("::")
+            .next()
+            .unwrap_or("");
+        matches!(head, "std" | "core" | "alloc" | "proc_macro")
+            || !self.workspace_renames.contains(head)
+                && self.deps.contains(&(self.of(from), head.to_string()))
+                && self.dirs_of(from, head).is_none()
+    }
+
     /// D-412: whether the type `ty` of a trait's `impl` in `file`, written as `away` says, is
     /// one out of the corpus: a `std` type, a primitive, or a type of another crate. A type that
-    /// a file declares is not, unless the path or a `use` takes it from outside. Nor is one whose
-    /// name a macro of `file` is given or writes, which may declare it; a macro of another file
-    /// counts when no glob of `file` can bring the name from outside.
-    fn outside_type(&self, file: &str, ty: &str, away: &str) -> bool {
+    /// the corpus declares is not, unless the path, or every `use` of the name (`takes`), takes
+    /// it from outside. Nor is one whose name a macro of `file` is given or writes, which may
+    /// declare it; a macro of another file counts when no glob of `file` can bring the name from
+    /// outside (`open`).
+    fn outside_type<'a>(
+        &self,
+        file: &str,
+        ty: &'a str,
+        away: &'a str,
+        declared: bool,
+        open: bool,
+        takes: &mut dyn FnMut(&'a str) -> bool,
+    ) -> bool {
         match away {
             "=" => return false,
             "[" => return true,
             _ => {}
         }
-        let out =
-            |u: &RsUse| u.path.is_empty() && !u.root.is_empty() && !self.in_corpus(file, &u.root);
-        let used = |name: &str| self.uses.get(&(file.to_string(), name.to_string()));
+        let used = |name: &str| {
+            self.uses
+                .contains_key(&(file.to_string(), name.to_string()))
+        };
         let away_path = match away {
             "" | "crate" | "self" | "super" => false,
-            "std" | "core" | "alloc" => true,
-            head => match used(head) {
-                Some(u) => u.iter().any(out),
-                None => !self.in_corpus(file, head),
-            },
+            head if used(head) => takes(head),
+            head => self.leads_out(file, head, declared),
         };
         away_path
-            || used(ty).is_some_and(|u| u.iter().any(out))
-            || !self.type_files.contains_key(ty)
+            || takes(ty)
+            || !declared
                 && (rust_builtin(ty)
-                    || !self.macro_given.get(ty).is_some_and(|files| {
-                        files.contains(file)
-                            || used(ty).is_some()
-                            || !self
-                                .globs
-                                .get(file)
-                                .into_iter()
-                                .flatten()
-                                .any(|g| g.path.is_empty() && !self.in_corpus(file, &g.root))
-                    }))
+                    || !self
+                        .macro_given
+                        .get(ty)
+                        .is_some_and(|files| files.contains(file) || used(ty) || !open))
     }
 
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
         let mut delegating: HashSet<&str> = HashSet::new();
+        // The `mod` facts of the file, by name.
+        let children: HashSet<&str> = r
+            .rs_mods
+            .iter()
+            .map(|m| m.trim_start_matches(['!', '?', '~']))
+            .collect();
         for m in &r.rs_mods {
             let mut p = m.split('\t');
             match (p.next(), p.next()) {
@@ -3934,9 +4026,8 @@ impl RsCrates {
                 // The `.e` of a method follows its `.m`. A path through a child `mod` stays here.
                 (Some(".e"), Some(label)) => {
                     let away = p.next().unwrap_or("");
-                    let child = |m: &String| m.trim_start_matches(['!', '?']) == away;
                     if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut())
-                        && !r.rs_mods.iter().any(child)
+                        && !children.contains(away.trim_start_matches("r#"))
                     {
                         i.away = away.to_string();
                     }
@@ -3965,6 +4056,9 @@ impl RsCrates {
                 }
                 (Some(".c"), Some(m)) => {
                     self.cfg_mods.insert((r.file.clone(), m.to_string()));
+                }
+                (Some(".F"), Some(name)) => {
+                    self.foreign_types.insert(name.to_string());
                 }
                 (Some(".M"), Some(name)) => {
                     let files = self.macro_given.entry(name.to_string()).or_default();

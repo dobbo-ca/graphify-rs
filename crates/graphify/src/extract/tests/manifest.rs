@@ -202,6 +202,10 @@ name = "app"
 kernel = { package = "my-core", version = "1" }
 log = "1"
 
+[workspace.dependencies]
+pb = { package = "proto", version = "1" }
+serde = "1"
+
 [dev-dependencies]
 kernel = { package = "my-core", version = "1" }
 
@@ -220,6 +224,11 @@ os = { package = "win-os", version = "1" }
         ".R\tkernel\tmy_core\tCargo.toml",
         ".R\tos\t\tCargo.toml",
         ".R\tsys\t\tCargo.toml",
+        ".W\tpb",
+        ".X\tkernel\tCargo.toml",
+        ".X\tlog\tCargo.toml",
+        ".X\tos\tCargo.toml",
+        ".X\tsys\tCargo.toml",
     ];
     assert_eq!(got, want);
 }

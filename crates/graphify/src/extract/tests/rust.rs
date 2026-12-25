@@ -5608,7 +5608,6 @@ fn test_rust_extension_of_an_outside_type_makes_no_edge() {
          impl Look for Value { fn at(&self) {} }\n\
          impl Look for SystemTime { fn now(&self) {} }\n\
          impl Look for File { fn sync_all(&self) {} }\n\
-         impl Look for reqwest::Client { fn send(&self) {} }\n\
          impl Look for [Row] { fn sliced(&self) {} }\n\
          impl Look for Wrapping<u8> { fn add(&self) {} fn both(&self) { self.add(); } }\n\
          impl<T> Own for T { fn mine(&self) {} }\n\
@@ -5619,7 +5618,6 @@ fn test_rust_extension_of_an_outside_type_makes_no_edge() {
         "use toml::Value;\nfn go() { Value::at(); }\n",
         "use std::time::SystemTime;\nfn go() { SystemTime::now(); }\n",
         "use std::fs::File;\nfn go(f: &File) { File::sync_all(f); }\n",
-        "fn go() { Client::send(); }\n",
         "fn go() { Row::sliced(); }\n",
         "fn go() { add(); }\n",
     ] {
@@ -5691,6 +5689,144 @@ fn test_rust_path_call_on_a_type_a_block_macro_declares() {
     assert!(call_files(&files, "d()").is_empty());
     for caller in ["u()", "g()"] {
         assert_eq!(call_files(&files, caller), ["src/lib.rs"], "{caller}");
+    }
+}
+
+// D-412: an `impl` of `Look` that calls `self.at()`, for the type `ty`.
+fn rs_look(head: &str, ty: &str) -> String {
+    format!(
+        "{head}\npub trait Look {{ fn at(&self); fn two(&self); }}\n\
+         impl Look for {ty} {{ fn at(&self) {{}} fn two(&self) {{ self.at(); }} }}\n"
+    )
+}
+
+// D-412: a corpus type is not outside for a path or a `use` that the resolver cannot follow.
+#[test]
+fn test_rust_corpus_type_reached_another_way_keeps_its_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\n");
+    let db = ("src/db.rs", "pub struct Row;\n");
+    for (head, ty) in [
+        ("use crate::db::Row as DbRow;", "DbRow"),
+        ("use super::*;", "db::Row"),
+        ("use crate::prelude::*;", "db::Row"),
+        ("use crate::core;", "core::Row"),
+        ("use crate::{core as alloc};", "alloc::Row"),
+        ("", "r#type::Row"),
+        ("", "b::Row"),
+        ("use db::Row;", "Row"),
+        ("use ::app::db::Row;", "Row"),
+        ("extern crate proto as pb;", "pb::Row"),
+        // Another binding of the name keeps the corpus's: a `cfg` pair, a derive macro.
+        (
+            "#[cfg(loom)]\nuse loom::Row;\n#[cfg(not(loom))]\nuse crate::db::Row;",
+            "Row",
+        ),
+        ("use serde::Row;\nuse crate::db::Row;", "Row"),
+    ] {
+        let ext = rs_look(head, ty);
+        let files = [lib, db, ("src/ext.rs", ext.as_str())];
+        let label = format!("{}.two()", ty.rsplit("::").next().unwrap_or(ty));
+        assert_eq!(call_files(&files, &label), ["src/ext.rs"], "{head} {ty}");
+    }
+    let lib = (
+        "src/lib.rs",
+        "pub mod ext;\npub use db::Row as PubRow;\ncfg_if! { if #[cfg(unix)] { mod db; } }\n",
+    );
+    for (head, ty) in [("use crate::PubRow;", "PubRow"), ("", "db::Row")] {
+        let ext = rs_look(head, ty);
+        let files = [lib, db, ("src/ext.rs", ext.as_str())];
+        let label = format!("{}.two()", ty.rsplit("::").next().unwrap_or(ty));
+        assert_eq!(call_files(&files, &label), ["src/ext.rs"], "{head} {ty}");
+    }
+    // A type of an `extern` block is declared.
+    let sys = "extern \"C\" { pub type Instant; }\n\
+               pub trait Look { fn at(&self); fn two(&self); }\n\
+               impl Look for Instant { fn at(&self) {} fn two(&self) { self.at(); } }\n";
+    assert_eq!(
+        call_files(&[("src/lib.rs", sys)], "Instant.two()"),
+        ["src/lib.rs"]
+    );
+}
+
+// D-412: the `mod` of the `impl` declares the type: a `use` at the top of the file is another's.
+#[test]
+fn test_rust_type_its_own_mod_declares_is_not_outside() {
+    let trait_ = "pub trait Look { fn at(&self); fn two(&self); }\n";
+    let body = "impl Look for Row { fn at(&self) {} fn two(&self) { self.at(); } }";
+    for top in [
+        "use reqwest::Row;",
+        "#[cfg(not(loom))]\nuse std::sync::Row;",
+    ] {
+        let src =
+            format!("{top}\n{trait_}mod fake {{ use super::Look; pub struct Row; {body} }}\n");
+        let files = [("src/lib.rs", src.as_str())];
+        assert_eq!(call_files(&files, "Row.two()"), ["src/lib.rs"], "{top}");
+    }
+}
+
+// D-412: with the manifests read, a path into a corpus namesake is outside only when it starts in
+// a dependency that the corpus does not hold.
+#[test]
+fn test_rust_dependency_namesake_is_outside() {
+    let pkgs: [(&str, &str, &[&str]); 2] = [
+        ("app", "app", &["proto", "reqwest"]),
+        ("proto", "proto", &[]),
+    ];
+    let layout = [
+        ".X\tproto\tapp/Cargo.toml",
+        ".X\treqwest\tapp/Cargo.toml",
+        ".X\tpb\tapp/Cargo.toml",
+        ".W\tpb",
+    ];
+    for (head, ty, want) in [
+        ("use reqwest::Row;", "Row", false),
+        ("use ::reqwest::Row;", "Row", false),
+        ("", "reqwest::Row", false),
+        ("", "std::fs::Row", false),
+        ("use proto::Row;", "Row", true),
+        ("use ::proto::Row;", "Row", true),
+        ("", "pb::Row", true),
+    ] {
+        let ext = rs_look(head, ty);
+        let files = [
+            ("proto/src/lib.rs", "pub struct Row;\n"),
+            ("app/src/lib.rs", ext.as_str()),
+        ];
+        let got = run_crates_with(&files, &pkgs, &layout);
+        let names = id2label(&got);
+        let edge = got.edges.iter().any(|e| {
+            e.relation == Relation::CALLS && names.get(e.source.as_str()) == Some(&"Row.two()")
+        });
+        assert_eq!(edge, want, "{head} {ty}");
+    }
+}
+
+// D-412: an associated `type` still stands for the type where the file declares none of its name,
+// and a `quote!` declares nothing.
+#[test]
+fn test_rust_associated_type_and_quote_keep_path_calls() {
+    let device = "pub struct Device;\nimpl Device { pub fn description(&self) {} }\n";
+    let asio = "mod device;\npub use device::Device;\npub struct Host;\n\
+                impl HostTrait for Host { type Device = Device; }\n\
+                impl DeviceTrait for Device { fn description(&self) { Device::description(self) } }\n";
+    let files = [
+        ("src/lib.rs", "mod asio;\n"),
+        ("src/asio/mod.rs", asio),
+        ("src/asio/device.rs", device),
+    ];
+    assert_eq!(
+        call_files(&files, "Device.description()"),
+        ["src/asio/device.rs"]
+    );
+    let lib = "pub struct Ctx;\nimpl Ctx { pub fn new() {} }\n\
+               pub fn go() { Ctx::new(); quote! { pub struct Ctx; } }\n\
+               pub fn sp() { Ctx::new(); quote_spanned! { s=> type Ctx = u8; } }\n";
+    for caller in ["go()", "sp()"] {
+        assert_eq!(
+            call_files(&[("src/lib.rs", lib)], caller),
+            ["src/lib.rs"],
+            "{caller}"
+        );
     }
 }
 
