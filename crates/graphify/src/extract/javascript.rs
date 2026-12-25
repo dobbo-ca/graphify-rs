@@ -568,6 +568,14 @@ pub(crate) fn extract_js_file(rel: &str, src: &[u8], lang: &'static Language) ->
     Some(res)
 }
 
+/// Whether `block` is the body of a namespace or module.
+fn js_in_namespace(block: Option<Node<'_>>) -> bool {
+    block
+        .filter(|b| b.kind() == "statement_block")
+        .and_then(|b| b.parent())
+        .is_some_and(|g| g.kind() == "internal_module" || g.kind() == "module")
+}
+
 /// Go `degenerateName`: whether a symbol name carries no identifier signal; it normalizes to
 /// an empty ID (a minified `$`, a JSONC `//` comment key). MakeID would collapse such a name to
 /// the bare file stem, producing a label-only noise node that can also collide with an
@@ -623,6 +631,10 @@ impl Js {
                         && (v.kind() == "identifier" || v.kind() == "type_identifier")
                 });
                 if !alias && nm.kind() != "identifier" {
+                    continue;
+                }
+                // `js_var_funcs` made this one, under its namespace's name (#563).
+                if nm.kind() == "identifier" && js_in_namespace(ev.parent()) {
                     continue;
                 }
                 let name = node_text(nm, src).into_owned();
@@ -1891,14 +1903,7 @@ impl Js {
         }
         let top = p.is_some_and(|x| x.kind() == "program");
         // An exported variable of a namespace body is an orphan node.
-        let mut in_ns = false;
-        if exported
-            && let Some(pp) = p
-            && pp.kind() == "statement_block"
-            && let Some(g) = pp.parent()
-        {
-            in_ns = g.kind() == "internal_module" || g.kind() == "module";
-        }
+        let in_ns = exported && js_in_namespace(p);
         for i in 0..n.child_count() {
             let Some(d) = n.child(i) else { continue };
             if d.kind() != "variable_declarator" {

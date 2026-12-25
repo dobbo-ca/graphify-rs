@@ -1436,3 +1436,33 @@ export function f(form, ls) {
     got.sort();
     assert_eq!(got, ["lib.ts:add()", "lib.ts:deep()", "lib.ts:good()"]);
 }
+
+/// #563: an exported const of a namespace is one node, under the namespace's name.
+#[test]
+fn an_exported_namespace_const_is_one_node() {
+    let src = "export namespace NS {\n  export const Q = 1\n  export var R = 2\n}\n";
+    let res = file_from_bytes("ns.ts", src.as_bytes());
+    for name in ["Q", "R"] {
+        let ids: Vec<&str> = res
+            .nodes
+            .iter()
+            .filter(|n| n.label == name)
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 1, "{name}: {ids:?}");
+    }
+}
+
+/// A C type name that only a TypeScript file declares keeps its stub and its edge.
+#[test]
+fn a_c_type_named_like_a_ts_const_keeps_its_stub() {
+    for ts in [
+        "export const V = 1\n",
+        // a namespace member has no definition record
+        "namespace M {\n  export var V = 0;\n}\n",
+    ] {
+        let (_, edges) = resolve_src(&[("a.c", "void f(V *v) {}\n"), ("b.ts", ts)]);
+        let e = ("a.c:f()", "references", ":V");
+        assert!(has_edge(&edges, &e), "{ts}: {edges:?}");
+    }
+}
