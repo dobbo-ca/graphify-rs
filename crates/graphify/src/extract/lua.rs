@@ -39,6 +39,8 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
             false
         });
         let file_id = b.file_id.clone();
+        // The `local` declarations around the walk: end, and the first `require`, once read.
+        let mut decls: Vec<(Node<'_>, Option<String>)> = Vec::new();
         walk(Some(root), |n| match n.kind() {
             "function_declaration" => {
                 lua_func(&mut b, n, src, &labels);
@@ -46,7 +48,31 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
             }
             // `local x = require "m"` and other file-level calls belong to the file node.
             "function_call" => {
-                lua_call(&mut b, n, &file_id, None, &HashSet::new(), src);
+                while decls
+                    .last()
+                    .is_some_and(|d| d.0.end_byte() <= n.start_byte())
+                {
+                    decls.pop();
+                }
+                lua_call(
+                    &mut b,
+                    n,
+                    &file_id,
+                    None,
+                    &HashSet::new(),
+                    decls.last_mut(),
+                    src,
+                );
+                true
+            }
+            "variable_declaration" => {
+                while decls
+                    .last()
+                    .is_some_and(|d| d.0.end_byte() <= n.start_byte())
+                {
+                    decls.pop();
+                }
+                decls.push((n, None));
                 true
             }
             _ => true,
@@ -100,18 +126,19 @@ fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) 
 /// walker does not enter a function declaration, so a `require` in one makes no edge (empty
 /// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
 /// declaration, which takes the first `require` of it. `None`: the call's own string.
-fn lua_upstream(b: &Builder, c: Node<'_>, caller_id: &str, src: &[u8]) -> Option<String> {
+fn lua_upstream(
+    b: &Builder,
+    caller_id: &str,
+    decl: Option<&mut (Node<'_>, Option<String>)>,
+    src: &[u8],
+) -> Option<String> {
     if caller_id != b.file_id {
         return Some(String::new());
     }
-    let mut p = c.parent();
-    while let Some(n) = p {
-        if n.kind() == "variable_declaration" {
-            return Some(lua_first_require(&node_text(n, src)).unwrap_or_default());
-        }
-        p = n.parent();
-    }
-    None
+    let (n, first) = decl?;
+    let first =
+        first.get_or_insert_with(|| lua_first_require(&node_text(*n, src)).unwrap_or_default());
+    Some(first.clone())
 }
 
 /// Upstream's `require\s*[\('"]\s*['"]?([^'")\s]+)`: the first module name it finds in `text`.
@@ -162,7 +189,7 @@ fn lua_calls(
         .get()
         .expect("kinds::register_kinds was not called");
     walk_kinds(body, mask, |cv| {
-        lua_call(b, cv, caller_id, table, labels, src);
+        lua_call(b, cv, caller_id, table, labels, None, src);
         true
     });
 }
@@ -177,17 +204,19 @@ fn lua_call(
     caller_id: &str,
     table: Option<&str>,
     labels: &HashSet<String>,
+    decl: Option<&mut (Node<'_>, Option<String>)>,
     src: &[u8],
 ) {
     let Some(name) = c.child_by_field_name("name") else {
         return;
     };
     let mut callee = lua_callee_name(name, src);
-    if callee == "require" {
+    // Upstream `_lua_is_require_call`: the bare name only, never `x.require` or `x:require`.
+    if callee == "require" && matches!(name.kind(), "identifier" | "variable") {
         let spec = lua_require_spec(c, src);
         if !spec.is_empty() {
             b.imp(&spec, line(c));
-            if let Some(up) = lua_upstream(b, c, caller_id, src)
+            if let Some(up) = lua_upstream(b, caller_id, decl, src)
                 && let Some(imp) = b.res.imps.last_mut()
             {
                 imp.up = vec![up];
