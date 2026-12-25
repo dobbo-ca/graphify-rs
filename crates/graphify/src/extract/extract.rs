@@ -43,8 +43,10 @@ pub struct Def {
     /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
     pub inner: bool,
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
-    /// reached without an instance.
+    /// reached without an instance. Or a `static` member of a JS or TS class (#862).
     pub is_static: bool,
+    /// #862: an instance member of a JS or TS class. One node can be a static member too.
+    pub is_instance: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
 }
@@ -77,6 +79,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     returns => "Returns" omitempty,
     inner => "Inner" omitempty,
     is_static => "Static" omitempty,
+    is_instance => "Instance" omitempty,
     extension => "Extension" omitempty,
 });
 
@@ -118,7 +121,17 @@ pub struct ImportAlias {
     pub spec: String,
     pub loc: Loc,
     pub in_func: bool,
+    /// Python (D-366): how the module leaves the name: 0, bound to this import, or one of
+    /// [`PY_REBOUND`], [`PY_TYPE_ONLY`] and [`PY_FALLBACK`].
+    pub lost: u32,
 }
+
+/// D-366: a later statement of the module binds the name again.
+pub(crate) const PY_REBOUND: u32 = 1;
+/// D-366: the import is under `if TYPE_CHECKING:` and never runs.
+pub(crate) const PY_TYPE_ONLY: u32 = 2;
+/// D-366: an `except` clause imports what the `try` body could not.
+pub(crate) const PY_FALLBACK: u32 = 3;
 
 gostd::json_fields!(decode ImportAlias, "extract.ImportAlias", {
     local => "Local",
@@ -127,6 +140,7 @@ gostd::json_fields!(decode ImportAlias, "extract.ImportAlias", {
     spec => "Spec",
     loc => "Loc",
     in_func => "InFunc" omitempty,
+    lost => "Lost" omitempty,
 });
 
 /// Go `extract.TypeRef`.
@@ -394,6 +408,8 @@ pub struct MdRef {
     pub cite_only: bool,
     /// A reference definition line: an edge, no evidence.
     pub definition: bool,
+    /// #872: the `predicate` of `predicate:: [[target]]`.
+    pub predicate: String,
 }
 
 gostd::json_fields!(decode MdRef, "extract.MDRef", {
@@ -404,6 +420,7 @@ gostd::json_fields!(decode MdRef, "extract.MDRef", {
     wiki => "Wiki" omitempty,
     cite_only => "CiteOnly" omitempty,
     definition => "Definition" omitempty,
+    predicate => "Predicate" omitempty,
 });
 
 /// Go `extract.Result`: one file's extraction plus the facts the resolver binds.
@@ -436,7 +453,8 @@ pub struct Result {
     pub exports: Vec<String>,
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
-    /// D-394: `p name` is a `package` clause of a Scala file.
+    /// D-394: `p name` is a `package` clause of a Scala file. D-564: a Kotlin file also has, split
+    /// by tabs, `t id` of each class and the lines of `KtSig::line` and `call_line`.
     pub java_ovl: Vec<String>,
     // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
     // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).

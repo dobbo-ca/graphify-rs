@@ -167,6 +167,9 @@ pub fn cmd_cycles(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     while i < positionals.len() {
         let a = positionals[i].as_str();
         let next = positionals.get(i + 1);
+        if next.is_none() && matches!(a, "--max-length" | "--top" | "--graph") {
+            return Err(Error::Msg(format!("{a} requires a value")));
+        }
         if a == "--json" {
             as_json = true;
         } else if let (Some(v), "--max-length") = (next, a) {

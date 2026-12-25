@@ -500,3 +500,37 @@ fn test_markdown_atx_headings_and_fences() {
         ]
     );
 }
+
+// #872: upstream 0.9.132 `tests/test_markdown_html_comment_headings.py`.
+#[test]
+fn test_html_comment_block_holds_no_heading_or_fence_872() {
+    let doc = "# Guide\n\n## Install\n\nRun the installer.\n\n<!--\n## Old manual steps\n\
+               These are obsolete, see [o](other.md).\n```\n-->\n\nMore install notes.\n\n\
+               ## Usage\n\nUse it.\n";
+    for (text, want) in [
+        (doc, vec!["L1 Guide", "L3 Install", "L15 Usage"]),
+        ("<!-- one-line comment -->\n## Real\n", vec!["L2 Real"]),
+        ("<!-->\n## Real\n", vec!["L2 Real"]),
+        ("<!--->\n## Real\n", vec!["L2 Real"]),
+        ("<!-- open\n## Hidden -->\n## Real\n", vec!["L3 Real"]),
+        ("    <!--\n## Real\n", vec!["L2 Real"]),
+        ("Text with <!-- inline\n## Real\n-->\n", vec!["L2 Real"]),
+        ("```\n<!--\n```\n## Real\n", vec!["L4 Real"]),
+    ] {
+        let r = extract_markdown("guide.md", text.as_bytes());
+        let nodes: Vec<String> = r.nodes[1..]
+            .iter()
+            .map(|n| format!("{} {}", n.source_location, n.label))
+            .collect();
+        assert_eq!(nodes, want, "{text:?}");
+        // the `section` command reads the same headings
+        let read: Vec<String> = super::headings(text)
+            .iter()
+            .map(|(l, _, t)| format!("L{l} {t}"))
+            .collect();
+        assert_eq!(read, want, "{text:?}");
+    }
+    // A link in a comment is still a reference.
+    let r = extract_markdown("guide.md", doc.as_bytes());
+    assert!(r.md_refs.iter().any(|m| m.target == "other.md"));
+}

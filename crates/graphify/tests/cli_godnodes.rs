@@ -271,12 +271,14 @@ fn test_god_nodes_cli_exclude_hubs_and_alias() {
             "{flag:?}: {g:?}"
         );
     }
-    let bad = god(&dir, &["--exclude-hubs", "lots"]);
-    assert_eq!(bad.code, Some(1));
-    assert_eq!(
-        bad.stderr,
-        "graphify: --exclude-hubs must be a number (percentile 0-100)\n"
-    );
+    for v in ["lots", "200", "-5", "nan"] {
+        let bad = god(&dir, &["--exclude-hubs", v]);
+        assert_eq!(bad.code, Some(1), "{v}");
+        assert_eq!(
+            bad.stderr, "graphify: --exclude-hubs must be a number (percentile 0-100)\n",
+            "{v}"
+        );
+    }
     let alias = run_in(dir.path(), &["god_nodes", "--top", "1"], &[]);
     assert_eq!(alias.code, Some(0), "{}", alias.stderr);
     assert_eq!(

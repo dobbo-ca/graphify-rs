@@ -42,6 +42,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("julia", include_str!("../julia.rs")),
     ("kinds", include_str!("../kinds.rs")),
     ("kotlin", include_str!("../kotlin.rs")),
+    ("kotlin_calls", include_str!("../kotlin_calls.rs")),
     ("lua", include_str!("../lua.rs")),
     ("manifest", include_str!("../manifest.rs")),
     ("markdown", include_str!("../markdown.rs")),

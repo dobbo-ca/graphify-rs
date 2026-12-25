@@ -673,6 +673,22 @@ fn test_tool_god_nodes_exclude_hubs_percentile() {
         !out.contains("checkToken() - 2 edges"),
         "p50 should suppress the top hub:\n{out}"
     );
+    // Upstream 0.9.131 #6037, #6102.
+    let st = |v: &str| Value::String(v.to_string());
+    for (v, want) in [
+        (n(200.0), "between 0 and 100"),
+        (n(-5.0), "between 0 and 100"),
+        (st("150"), "between 0 and 100"),
+        (st("x"), "a number"),
+        (Value::Bool(true), "a number"),
+        (st("nan"), "a finite number"),
+        (n(50.5), "a whole number"),
+    ] {
+        assert_eq!(
+            new_server().tool_god_nodes(&args(&[("exclude_hubs_percentile", v)])),
+            format!("error: exclude_hubs_percentile must be {want}")
+        );
+    }
 }
 
 /// Go's test `git` helper: `git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t

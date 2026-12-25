@@ -464,15 +464,15 @@ impl McpServer {
 
     /// Go `toolGodNodes`.
     fn tool_god_nodes(&self, args: &Args) -> String {
+        let hubs = match hubs_arg(args) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let top_n = match safe_int_arg(args, "top_n", 10) {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let nodes = analyze::god_nodes(
-            &self.ctx.god,
-            top_n,
-            arg_int(args, "exclude_hubs_percentile", 0),
-        );
+        let nodes = analyze::god_nodes(&self.ctx.god, top_n, hubs);
         let mut lines = vec!["God nodes (most connected):".to_string()];
         for (i, n) in nodes.iter().enumerate() {
             lines.push(format!(
@@ -907,6 +907,32 @@ fn safe_int_arg(args: &Args, key: &str, def: i64) -> Result<i64, String> {
             .map_err(|_| format!("error: {key} must be an integer")),
         Some(_) => Err(format!("error: {key} must be an integer")),
     }
+}
+
+/// `exclude_hubs_percentile` of `god_nodes`, checked as upstream does (D-155): a whole number from
+/// 0 to 100, 0 when absent.
+fn hubs_arg(args: &Args) -> Result<i64, String> {
+    let err = |what: &str| Err(format!("error: exclude_hubs_percentile must be {what}"));
+    let p = match args.get("exclude_hubs_percentile") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(Value::Number(v)) => *v,
+        Some(Value::String(v)) => match v.parse::<f64>() {
+            Ok(p) => p,
+            Err(_) => return err("a number"),
+        },
+        Some(_) => return err("a number"),
+    };
+    if !p.is_finite() {
+        return err("a finite number");
+    }
+    if !(0.0..=100.0).contains(&p) {
+        return err("between 0 and 100");
+    }
+    // `analyze::god_nodes` takes Go's int, as `--exclude-hubs` does (D-206).
+    if p.fract() != 0.0 {
+        return err("a whole number");
+    }
+    Ok(p as i64)
 }
 
 /// Go `int(f)` on amd64 (`CVTTSD2SQ`): toward zero, and `i64::MIN` for NaN or out of range,

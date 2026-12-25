@@ -356,12 +356,21 @@ fn test_rust_use_group_binding_has_its_own_line() {
 }
 
 #[test]
-fn test_js_require_outside_a_declarator_makes_no_edge() {
-    // upstream engine.py:6603-6700: only `const x = require('m')` and `require('m').y`.
+fn test_js_require_outside_a_declarator_is_an_import() {
+    // upstream 0.9.133 `_js_free_require_call` (#5731, #862).
     check(
         "a.js",
         "require('bare');\nmodule.exports = require('reexp');\nfoo(require('arg'));\nw = require('assigned');\nrequire('or1') || require('or2');\nconst k = require('kept');\nconst y = require('chain').y;\n",
-        &["a_js imports_from ref_chain", "a_js imports_from ref_kept"],
+        &[
+            "a_js imports_from ref_arg",
+            "a_js imports_from ref_assigned",
+            "a_js imports_from ref_bare",
+            "a_js imports_from ref_chain",
+            "a_js imports_from ref_kept",
+            "a_js imports_from ref_or1",
+            "a_js imports_from ref_or2",
+            "a_js imports_from ref_reexp",
+        ],
     );
 }
 

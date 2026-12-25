@@ -1342,3 +1342,120 @@ fn test_kotlin_nested_types_take_no_namesake_edge() {
     let lost: Vec<_> = without.difference(&with).collect();
     assert!(lost.is_empty(), "{lost:?}");
 }
+
+/// `relation source -> file:line` of the target ("-" for a stub) of each edge that names a type,
+/// sorted.
+fn java_type_edges(srcs: &[(&str, &str)]) -> Vec<String> {
+    let (nodes, edges) = run(srcs);
+    let node = |id: &str| nodes.iter().find(|n| n.id == id).expect("node");
+    let mut out: Vec<String> = edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.relation.as_str(),
+                "references" | "inherits" | "implements" | "dispatches_to" | "calls"
+            )
+        })
+        .map(|e| {
+            let t = node(&e.target);
+            let at = if t.source_file.is_empty() {
+                "-".to_string()
+            } else {
+                format!("{}:{}", t.source_file, t.source_location)
+            };
+            format!("{} {} -> {at}", e.relation, node(&e.source).label)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// #865: a type written `Outer.Nested` as a supertype, a return, field or parameter type is the
+/// nested one, in the file, by import, by package and by its full name.
+#[test]
+fn test_java_qualified_nested_type_reference_binds() {
+    let host = "package a;\npublic class Host {\n  public static class Base { public void up() {} }\n  public interface L {\n    void onClick();\n  }\n}\n";
+    let got = java_type_edges(&[
+        ("a/Host.java", host),
+        (
+            "b/Host.java",
+            "package b;\npublic class Host {\n  static class Base<T> {}\n}\n",
+        ),
+        (
+            "c/U.java",
+            "package c;\nimport a.Host;\nclass U extends Host.Base implements Host.L {\n  Host.Base fld;\n  public void onClick() {}\n  void in(Host.Base p) {}\n  b.Host.Base full() { return null; }\n}\n",
+        ),
+        (
+            "c/W.java",
+            "package c;\nimport b.*;\nclass W { Host.Base<String> w() { return null; } }\n",
+        ),
+        (
+            "b/S.java",
+            "package b;\nclass S { Host.Base s() { return null; } }\n",
+        ),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "dispatches_to L.onClick() -> c/U.java:L5",
+            "implements U -> a/Host.java:L4",
+            "inherits U -> a/Host.java:L3",
+            "references S.s() -> b/Host.java:L3",
+            "references U -> a/Host.java:L3",
+            "references U.full() -> b/Host.java:L3",
+            "references U.in() -> a/Host.java:L3",
+            "references W.w() -> b/Host.java:L3",
+        ]
+    );
+}
+
+/// A name in scope hides a top-level one, before or after its use.
+#[test]
+fn test_java_qualified_nested_type_starts_in_scope() {
+    let got = java_type_edges(&[(
+        "Out.java",
+        "class Out {\n  Mid.Leaf y() { return null; }\n  static class Two extends Mid.Leaf {\n    Mid.Leaf z() { return null; }\n  }\n  static class Mid {\n    static class Leaf {}\n  }\n}\nclass Mid {\n  static class Leaf {}\n}\nclass Far { Mid.Leaf f() { return null; } }\n",
+    )]);
+    assert_eq!(
+        got,
+        [
+            "inherits Two -> Out.java:L7",
+            "references Far.f() -> Out.java:L11",
+            "references Out.y() -> Out.java:L7",
+            "references Two.z() -> Out.java:L7",
+        ]
+    );
+}
+
+/// `View.Listener` of a `View` outside the corpus, or of one that has no such member, is no other
+/// `Listener`, and an inherited call through a nested base stays unbound.
+#[test]
+fn test_java_unproven_qualified_nested_type_stays_a_stub() {
+    let got = java_type_edges(&[
+        (
+            "z/Listener.java",
+            "package z;\npublic interface Listener { void onClick(); }\n",
+        ),
+        ("d/Known.java", "package d;\nclass Known {}\n"),
+        (
+            "d/Client.java",
+            "package d;\nimport other.View;\nclass Client implements View.Listener {\n  public void onClick() {}\n  Known.Listener k() { return null; }\n}\n",
+        ),
+        (
+            "d/Kid.java",
+            "package d;\nclass Kid extends Holder.Base { void go() { onClick(); } }\n",
+        ),
+        (
+            "d/Holder.java",
+            "package d;\nclass Holder { static class Base { void onClick() {} } }\n",
+        ),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "implements Client -> -",
+            "inherits Kid -> d/Holder.java:L2",
+            "references Client.k() -> -",
+        ]
+    );
+}

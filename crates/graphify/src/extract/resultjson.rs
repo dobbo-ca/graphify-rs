@@ -45,6 +45,9 @@ impl Result {
             if d.is_static {
                 boolean(b, r#","Static":"#, true);
             }
+            if d.is_instance {
+                boolean(b, r#","Instance":"#, true);
+            }
             if d.extension {
                 boolean(b, r#","Extension":"#, true);
             }
@@ -161,6 +164,9 @@ impl Result {
             if a.in_func {
                 b.extend_from_slice(br#","InFunc":true"#);
             }
+            if a.lost != 0 {
+                b.extend_from_slice(format!(r#","Lost":{}"#, a.lost).as_bytes());
+            }
             b.push(b'}');
             Ok(())
         })?;
@@ -184,6 +190,9 @@ impl Result {
             }
             if m.definition {
                 b.extend_from_slice(br#","Definition":true"#);
+            }
+            if !m.predicate.is_empty() {
+                fields(b, &[(r#","Predicate":"#, &m.predicate)]);
             }
             b.push(b'}');
             Ok(())

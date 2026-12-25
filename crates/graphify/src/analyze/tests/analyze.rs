@@ -572,6 +572,22 @@ fn test_the_percentile_suppresses_the_hub() {
     assert!(gods.iter().all(|g| g.degree < 40), "gods = {gods:?}");
 }
 
+/// Upstream 0.9.132 #6184: a Markdown heading with many links is no core abstraction.
+#[test]
+fn god_nodes_skip_prose_and_media() {
+    let mut g = hub_graph();
+    for t in ["document", "paper", "image", "heading"] {
+        g.add_node(node_ft(t, "Changelog", "docs/x.md", t));
+        for i in 0..5 {
+            let leaf = format!("leaf{i}");
+            g.add_edge(edge(t, &leaf, Relation::CALLS, Confidence::EXTRACTED));
+        }
+    }
+    let gods = god_nodes(&g, 100, 0);
+    assert!(gods.iter().all(|n| n.label != "Changelog"), "{gods:?}");
+    assert_eq!(gods[0].label, "Registry");
+}
+
 #[test]
 fn qualified_file_label_is_a_file_node() {
     // D-179: a colliding basename gives the file node a `dir/name` label.

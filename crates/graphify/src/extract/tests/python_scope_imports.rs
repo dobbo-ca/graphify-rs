@@ -40,11 +40,8 @@ fn test_py_param_shadow_stays_in_its_scope() {
     );
     let got = calls(src);
     let want = [
-        ("getcwd", "\0pl:os", ""),
         ("listdir", "os", "os"),
-        ("walk", "\0pl:os", ""),
         ("stat", "os", "os"),
-        ("chdir", "\0pl:os", ""),
         ("mkdir", "os", "os"),
     ];
     assert_eq!(got.len(), want.len(), "calls = {got:?}\nwant {want:?}");
@@ -65,8 +62,7 @@ fn test_py_local_binding_reaches_nested_def() {
         "    os = object()\n"
     );
     let got = calls(src);
-    let walk = got.iter().find(|c| c.0 == "walk").expect("walk call");
-    assert_eq!(walk.2, "", "calls = {got:?}");
+    assert!(got.iter().all(|c| c.0 != "walk"), "calls = {got:?}");
 }
 
 /// The "caller -> file:callee" lines of the calls edges of the resolved sources.

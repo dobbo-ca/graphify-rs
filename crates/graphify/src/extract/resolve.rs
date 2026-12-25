@@ -8,7 +8,7 @@
 //! set).
 
 use std::borrow::{Borrow, Cow};
-use std::cell::{OnceCell, Ref, RefCell};
+use std::cell::{LazyCell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -24,11 +24,12 @@ use super::dispatch::{
     resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
 };
 use super::extract::{
-    DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef, is_kotlin,
+    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
+    PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
-    java_without_later, resolve_java_chains,
+    java_type_path, java_without_later, resolve_java_chains,
 };
 use super::javascript::{
     JS_FACTORY_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV,
@@ -37,6 +38,7 @@ use super::javascript::{
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
 use super::kotlin::kt_upper;
+use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_own, kt_pick, kt_sigs};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
@@ -615,6 +617,7 @@ fn resolve_all(
     // D-394: see `Def::inner`, `Def::is_static` and `Def::extension`.
     let mut kt_inner: HashSet<&str> = HashSet::new();
     let mut kt_static: HashSet<&str> = HashSet::new();
+    let mut js_instance: HashSet<&str> = HashSet::new();
     let mut kt_ext: HashSet<&str> = HashSet::new();
     let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
@@ -637,6 +640,9 @@ fn resolve_all(
                 }
                 if d.is_static {
                     kt_static.insert(&d.id);
+                }
+                if d.is_instance {
+                    js_instance.insert(&d.id);
                 }
                 if d.extension {
                     kt_ext.insert(&d.id);
@@ -689,7 +695,8 @@ fn resolve_all(
 
     // D-394: the types nested in a Java type, which have no def, by owner and name.
     let mut java_types = NamesIn::new();
-    if results.iter().any(|r| is_kotlin(&r.file)) {
+    {
+        let anon = anon_ids(results);
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             let label: HashMap<&str, &str> = (r.nodes.iter())
                 .map(|n| (n.id.as_str(), n.label.as_str()))
@@ -697,6 +704,7 @@ fn resolve_all(
             for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
                 if let Some(l) = label.get(e.target.as_str()).filter(|l| !l.ends_with(')'))
                     && !id_file.contains_key(e.target.as_str())
+                    && !anon.contains(e.target.as_str())
                 {
                     let v = java_types.entry(e.source).or_default();
                     v.entry((*l).into()).or_default().push(e.target);
@@ -881,6 +889,9 @@ fn resolve_all(
                 }
                 let name = im.spec.rsplit('.').next().unwrap_or_default();
                 jvm_imp.insert(k2(&r.file, name), id.clone());
+                for alias in &im.binds {
+                    jvm_imp.insert(k2(&r.file, alias), id.clone());
+                }
                 jvm_hit.insert(k2(&r.file, &im.spec));
                 let mut edge = |target: String| {
                     jvm_edges.push(Edge {
@@ -981,12 +992,15 @@ fn resolve_all(
 
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::new();
+    let mut in_body: HashSet<Key2> = HashSet::new();
     let mut py_imps: HashMap<&str, &[Imp]> = HashMap::new();
     let mut classes: HashSet<&str> = HashSet::new();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
                 reexports.entry(k2(&r.file, &a.local)).or_default().push(a);
+            } else {
+                in_body.insert(k2(&r.file, &a.local));
             }
         }
         if r.file.ends_with(".py") {
@@ -1033,11 +1047,14 @@ fn resolve_all(
         local: &local,
         owner: &owner,
         reexports: &reexports,
+        in_body: &in_body,
         methods: &typed_methods,
         nested: &nested,
         classes: &classes,
         imps: &py_imps,
         objects: &py_objects,
+        root_names: &OnceLock::new(),
+        followed: &Mutex::default(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -1152,8 +1169,12 @@ fn resolve_all(
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    // D-394: the superclass of each Kotlin and Java type, as its name is written there.
-    let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    let kt_class = kt_classes(results.iter().map(|r| &**r));
+    // D-394: the superclass of each Kotlin and Java type, as its name is written there; and D-162:
+    // by Java file and place, what each type reference written with a qualifier names, "" outside
+    // the corpus.
+    type JavaPaths<'a> = HashMap<&'a str, HashMap<usize, String>>;
+    let kt_bases: OnceLock<(HashMap<String, Vec<String>>, JavaPaths<'_>)> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
         let (none, open) = (HashSet::new(), HashSet::new());
@@ -1189,11 +1210,19 @@ fn resolve_all(
             }
         }
         let near = ImportedSet::new(&imp_targets);
+        // The type or method around each Java one; one nested in a type has no def.
+        let java_owner: HashMap<Text, Text> = (results.iter())
+            .filter(|r| r.file.ends_with(".java"))
+            .flat_map(|r| &r.edges)
+            .filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
+            .map(|e| (e.target, e.source))
+            .collect();
         // The superclasses of each type, and those with the interfaces of the Java types, where a
         // type inherits the member types of its bases in `up`.
         let round = |up: &HashMap<String, Vec<String>>| {
             let mut m: HashMap<String, Vec<String>> = HashMap::new();
             let mut all: HashMap<String, Vec<String>> = HashMap::new();
+            let mut written = JavaPaths::new();
             let on = |k: &str, n: &str| kt_on(up, k, n);
             for r in results.iter().filter(|r| is_jvm(&r.file)) {
                 let java = !is_kotlin(&r.file);
@@ -1237,22 +1266,25 @@ fn resolve_all(
                 };
                 for (i, t) in r.type_refs.iter().enumerate() {
                     let base = t.relation == "inherits";
-                    if !base && !(java && t.relation == "implements") {
+                    let parent = base || java && t.relation == "implements";
+                    if !parent && !(java && (!t.qual.is_empty() || t.name.contains('.'))) {
                         continue;
                     }
                     let path = match paths.get(i.to_string().as_str()) {
                         Some(p) => (*p).to_string(),
+                        None if java => java_type_path(&[t.qual.as_str(), &t.name].join(".")),
                         None => [t.qual.as_str(), &t.name].join("."),
                     };
                     let path = path.trim_start_matches('.');
                     let root = path.split('.').next().unwrap_or_default();
                     // The members of a Java type are in scope in its body only.
-                    let from = if java {
-                        text(&owner, &t.from_id)
+                    let around = if java { &java_owner } else { &owner };
+                    let from = if java && parent {
+                        text(around, &t.from_id)
                     } else {
                         &t.from_id
                     };
-                    let mut id = kt_path(path, from, &owner, on, top);
+                    let mut id = kt_path(path, from, around, on, top);
                     if !id.is_empty() {
                     } else if java {
                         // `pkg.Type`
@@ -1264,7 +1296,17 @@ fn resolve_all(
                         let ids = keep(ids(&global, path), is_type);
                         id = disambiguate(&ids, &r.file, &id_file, &near);
                     }
-                    if !id.is_empty() {
+                    // A path that starts at a type binds no namesake of its last name. The types
+                    // nested in a Groovy or Scala one are known by name only.
+                    if java && path.contains('.') && (!id.is_empty() || kt_upper(root)) {
+                        let outer = kt_path(root, from, around, on, top);
+                        let file = text(&id_file, &outer);
+                        if !id.is_empty() || file.is_empty() || is_jvm(file) {
+                            let at = written.entry(r.file.as_str()).or_default();
+                            at.insert(i, id.clone());
+                        }
+                    }
+                    if parent && !id.is_empty() {
                         if base {
                             m.entry(t.from_id.to_string()).or_default().push(id.clone());
                         }
@@ -1272,18 +1314,19 @@ fn resolve_all(
                     }
                 }
             }
-            (m, all)
+            (m, all, written)
         };
         // A base can itself be a type that a type around inherits: again until none changes.
         let mut got = round(&HashMap::new());
         for _ in 0..16 {
             let next = round(&got.1);
-            if next.1 == got.1 {
+            let done = next.1 == got.1;
+            got = next;
+            if done {
                 break;
             }
-            got = next;
         }
-        got.0
+        (got.0, got.2)
     };
     let base_names: HashSet<&str> = results
         .iter()
@@ -1341,7 +1384,15 @@ fn resolve_all(
                 }
             }
         }
-        for t in &r.type_refs {
+        // D-162: what the Java references written with a qualifier name.
+        let written = (r.file.ends_with(".java")
+            && (r.java_ovl.iter().any(|s| s.starts_with("q "))
+                || r.type_refs
+                    .iter()
+                    .any(|t| !t.qual.is_empty() || t.name.contains('.'))))
+        .then(|| kt_bases.get_or_init(kt_bases_of).1.get(r.file.as_str()))
+        .flatten();
+        for (at, t) in r.type_refs.iter().enumerate() {
             // D-231: a Ruby mixin binds by its constant path only (upstream ruby_resolution).
             if t.relation == "mixes_in" && langfamily::of(&t.file) == "ruby" {
                 let rb = rb_consts.get_or_init(|| RbConsts::new(results));
@@ -1468,7 +1519,7 @@ fn resolve_all(
             // leaves a bare name to the binding by name.
             let kt_base = kt_in && !is_ref;
             let kt_type = if kt_in {
-                let bases = kt_bases.get_or_init(kt_bases_of);
+                let bases = &kt_bases.get_or_init(kt_bases_of).0;
                 // The member types of a type, inherited ones too.
                 let on = |k: &str, n: &str| kt_on(bases, k, n);
                 let top = |n: &str| {
@@ -1505,6 +1556,9 @@ fn resolve_all(
             if let Some(id) = kt_type {
                 stub_only = id.is_empty();
                 tgt = id;
+            } else if let Some(id) = written.and_then(|w| w.get(&at)) {
+                stub_only = id.is_empty();
+                tgt.clone_from(id);
             } else if let Some(id) = jvm_id {
                 tgt.clone_from(id);
             } else if let Some(id) = py_type {
@@ -1577,6 +1631,17 @@ fn resolve_all(
                 } else if !type_defs(own, &name, &id_file).is_empty() && !c_fam {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
+                    // D-366: `from ext import N`, then `def N()`: the annotation reads the def.
+                    if is_ref
+                        && !t.deco
+                        && t.qual.is_empty()
+                        && !t.scoped
+                        && let [id] = type_defs(own, &name, &id_file).as_slice()
+                        && let Some(as_) = alias.get(name.as_str())
+                        && as_.iter().any(|a| a.lost == PY_REBOUND)
+                    {
+                        tgt = id.to_string();
+                    }
                 } else if t.qual.is_empty() && !t.scoped && py_alias.contains(&k2(&t.file, &name)) {
                     // D-366 (#391): a type alias of this file is no class of another.
                     stub_only = true;
@@ -1790,6 +1855,15 @@ fn resolve_all(
                 }) {
                     tgt.clear();
                 }
+                // D-366: an annotation names what the import does, also outside the corpus.
+                if !tgt.is_empty()
+                    && is_ref
+                    && !t.deco
+                    && t.file.ends_with(".py")
+                    && py.outside(r, t, &alias)
+                {
+                    tgt.clear();
+                }
                 // D-393: several declarations of one C# type.
                 if tgt.is_empty() && all.len() > 1 && t.file.ends_with(".cs") {
                     let decls = cs_decls.get_or_init(|| cs_decls_of(results));
@@ -1815,6 +1889,20 @@ fn resolve_all(
             {
                 tgt.clear();
             }
+            // D-564: a class with only secondary constructors names its superclass without `()`.
+            let superclass;
+            let t = if t.relation == "implements"
+                && kt_class.contains(tgt.as_str())
+                && kt_class.contains(t.from_id.as_str())
+            {
+                superclass = TypeRef {
+                    relation: "inherits".into(),
+                    ..t.clone()
+                };
+                &superclass
+            } else {
+                t
+            };
             let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
@@ -1932,7 +2020,13 @@ fn resolve_all(
                             out.cs_unsure.insert(t.from_id.to_string());
                         }
                     }
-                    out.supers.push((t.from_id.to_string(), tgt.clone(), true));
+                    // One nested in a Java type has no def, so no call sees its methods.
+                    if ext == ".java" && !id_file.contains_key(tgt.as_str()) {
+                        out.open_super.insert(t.from_id.to_string());
+                        out.edged_super.insert(t.from_id.to_string());
+                    } else {
+                        out.supers.push((t.from_id.to_string(), tgt.clone(), true));
+                    }
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     out.php_traits.push((t.from_id.to_string(), tgt.clone()));
                 }
@@ -2036,7 +2130,7 @@ fn resolve_all(
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
     if (results.iter()).any(|r| is_kotlin(&r.file) && r.defs.iter().any(|d| d.nested)) {
-        let bases = kt_bases.get_or_init(kt_bases_of);
+        let bases = &kt_bases.get_or_init(kt_bases_of).0;
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
                 if let Some(b) = bases.get(t.from_id.as_str()) {
@@ -2293,6 +2387,7 @@ fn resolve_all(
     } else {
         java_arities(results)
     };
+    let kt_sigs = kt_sigs(results.iter().map(|r| &**r));
     let no_recursion: HashSet<&str> = results
         .iter()
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
@@ -2335,6 +2430,7 @@ fn resolve_all(
         nested: &nested,
         kt_inner: &kt_inner,
         kt_static: &kt_static,
+        js_instance: &js_instance,
         kt_ext: &kt_ext,
         stubs: &py_stubs,
         inner: &inner,
@@ -2364,6 +2460,7 @@ fn resolve_all(
         fqn: &fqn,
         java_types: &java_types,
         jovl: &jovl,
+        kt_sigs: &kt_sigs,
         no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
@@ -2715,7 +2812,9 @@ fn resolve_all(
     let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
-    dispatch.extend(resolve_jvm_dispatch(&nodes, &edges, &jlater, &nested));
+    dispatch.extend(resolve_jvm_dispatch(
+        &nodes, &edges, &jlater, &nested, &kt_sigs,
+    ));
     // D-204: and Swift protocols (`swift_dispatch.py`).
     dispatch.extend(resolve_swift_dispatch(&nodes, &edges));
     // D-136: Go interfaces are implemented implicitly, by method set.
@@ -5176,6 +5275,8 @@ struct Binder<'a, 'j> {
     kt_inner: &'a HashSet<&'a str>,
     /// D-394: the Kotlin `object`s, the functions of the companions, and the `static` methods.
     kt_static: &'a HashSet<&'a str>,
+    /// #862: the instance members of the JS/TS classes.
+    js_instance: &'a HashSet<&'a str>,
     /// D-394: the Kotlin extension functions that a type declares.
     kt_ext: &'a HashSet<&'a str>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
@@ -5214,6 +5315,8 @@ struct Binder<'a, 'j> {
     java_types: &'a NamesIn,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
+    /// D-564: the parameters of each Kotlin method.
+    kt_sigs: &'a HashMap<String, KtSig>,
     /// #442: see `Result::no_recursion`.
     no_recursion: &'a HashSet<&'a str>,
     /// Rust, Python and Kotlin `Def`s whose node is not a function: a type that took the id of a
@@ -5320,6 +5423,16 @@ impl<'a> Binder<'a, '_> {
         find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
     }
 
+    /// D-564: whether a call with `args` fits the Kotlin method `id` or an overload of it. What is
+    /// not known fits.
+    fn kt_fits(&self, id: &str, args: Option<&KtCall>) -> bool {
+        let fits = |id: &str| {
+            args.zip(self.kt_sigs.get(id))
+                .is_none_or(|(args, sig)| sig.fits(args))
+        };
+        fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
+    }
+
     /// D-394: a Kotlin call that a nested type makes or that names one: a bare name is a member of
     /// the type around the caller, else of the next one out, a base's before that, else what the
     /// file imports by that name; a receiver is a type found the same way. `Some("")`, no edge, when
@@ -5327,11 +5440,11 @@ impl<'a> Binder<'a, '_> {
     fn kt_call(
         &self,
         r: &Result,
-        caller: &str,
-        recv: &str,
-        name: &str,
+        c: &CallText,
+        args: Option<&KtCall>,
         imported: &ImportedSet<'_>,
     ) -> Option<String> {
+        let (caller, recv, name) = (c.caller_id.as_str(), c.recv.as_str(), c.callee.as_str());
         if self.nested.is_empty() || !is_kotlin(&r.file) {
             return None;
         }
@@ -5356,11 +5469,17 @@ impl<'a> Binder<'a, '_> {
             // none; the rest sees the types, the companion and an `object`.
             let is_static = |id: &str| self.kt_static.contains(id);
             let mut reach = !is_static(caller);
+            // D-564: an anonymous object, which a function owns. Its base outside the corpus does
+            // not hide the type around it, as in Java (D-242).
+            let anon = |k: &str| {
+                let o = text(self.owner, k);
+                is_type(k) && self.kt_inner.contains(k) && !o.is_empty() && !is_type(o)
+            };
             for k in kt_scopes(caller, self.owner) {
                 let all = reach || is_static(k);
                 let seen = std::cell::Cell::new(false);
                 let tgt = on(k, name, false, &|id| {
-                    let ok = all || is_type(id) || is_static(id);
+                    let ok = (all || is_type(id) || is_static(id)) && self.kt_fits(id, args);
                     seen.set(seen.get() || ok);
                     ok
                 });
@@ -5368,10 +5487,14 @@ impl<'a> Binder<'a, '_> {
                 if !tgt.is_empty() || seen.get() {
                     return (nested || self.nested.contains(tgt.as_str())).then_some(tgt);
                 }
-                if open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
+                if !anon(k) && open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
                     break;
                 }
-                reach &= !is_type(k) || self.kt_inner.contains(k);
+                reach &= if is_type(k) {
+                    self.kt_inner.contains(k)
+                } else {
+                    !is_static(k)
+                };
             }
             return kt_import(name, r, self.fqn, false, declared)
                 .filter(|id| nested || self.nested.contains(id.as_str()));
@@ -5587,12 +5710,12 @@ impl<'a> Binder<'a, '_> {
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
-                java_argc(r, "c")
+                java_argc(r)
             };
-            let uncommented = if self.arities.is_empty() {
-                HashMap::new()
+            let kt_calls = if is_kotlin(&r.file) {
+                kt_file_calls(r)
             } else {
-                java_argc(r, "k")
+                HashMap::new()
             };
             let typed_recv: HashMap<usize, (&str, bool)> = r
                 .go_typed
@@ -5639,7 +5762,7 @@ impl<'a> Binder<'a, '_> {
                 if local_recv {
                     c.recv.drain(..PY_LOCAL_RECV.len());
                 }
-                // D-236: a parameter a fixture may fill; a local to everything else here.
+                // D-236: a parameter a fixture may fill.
                 let mut fixture = String::new();
                 if c.recv.starts_with(PY_FIXTURE_RECV) {
                     c.recv.drain(..PY_FIXTURE_RECV.len());
@@ -5654,6 +5777,10 @@ impl<'a> Binder<'a, '_> {
                         self.open_super,
                         [self.nested, self.stubs],
                     );
+                    // D-364: a parameter is no module or class of its name.
+                    if fixture.is_empty() {
+                        continue;
+                    }
                 }
                 // D-235: a receiver typed by a class nested in the caller's.
                 let scoped = c.recv.strip_prefix(PY_NESTED_RECV).map(str::to_string);
@@ -5860,7 +5987,7 @@ impl<'a> Binder<'a, '_> {
                         tgt = self.py.symbol(&r.file, spec, name, &mut py_mod);
                     } else if c.recv.is_empty() {
                     } else if !from {
-                        tgt = self.py.symbol(&r.file, spec, &c.callee, &mut py_mod);
+                        tgt = self.py.symbol_at_run(&r.file, spec, &c.callee, &mut py_mod);
                         // D-101 (#5253): `import b [as h]` of a module off the import path (a
                         // `sys.path.insert` directory) binds `h.f()` to the one `f` of the one
                         // `b.py`, as the receiver `b` did by its stem. A stdlib name never does.
@@ -5878,6 +6005,16 @@ impl<'a> Binder<'a, '_> {
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == spec)
                             });
+                        }
+                        // D-364: so does `import a.b` of the one `a/b.py` off the import path (a
+                        // `src/` root).
+                        if tgt.is_empty()
+                            && spec.contains('.')
+                            && resolve_py_module(&r.file, spec, corpus).is_empty()
+                            && let Some(f) = py_module_off_path(spec, corpus)
+                        {
+                            let mut at = HashMap::from([(k2(&r.file, spec), f)]);
+                            tgt = self.py.symbol_at_run(&r.file, spec, &c.callee, &mut at);
                         }
                     } else if let def = self.py.symbol(&r.file, spec, name, &mut py_mod)
                         && !def.is_empty()
@@ -5913,13 +6050,32 @@ impl<'a> Binder<'a, '_> {
                             resolve_py_module(&pkg, &m, corpus)
                                 == resolve_py_module(&r.file, &sub, corpus)
                         }) {
-                            tgt = self.py.symbol(&r.file, &sub, &c.callee, &mut py_mod);
+                            tgt = self.py.symbol_at_run(&r.file, &sub, &c.callee, &mut py_mod);
                         }
                         // D-368: the package holds an object of that name, not the submodule.
                         // By name alone the submodule's function would win again.
                         if !tgt.is_empty() && self.py.objects.contains(&k2(&pkg, name)) {
                             continue;
                         }
+                    }
+                    // D-364: the receiver is the module at `spec`: a file of its name is another.
+                    if tgt.is_empty()
+                        && !from
+                        && !ind
+                        && typed.is_empty()
+                        && !c.recv.is_empty()
+                        && spec.rsplit('.').next() != Some(&c.recv)
+                        && !self.external.contains_key(&k2(&r.file, cm))
+                    {
+                        continue;
+                    }
+                    let called = if from { name } else { c.callee.as_str() };
+                    if tgt.is_empty()
+                        && from == c.recv.is_empty()
+                        && typed.is_empty()
+                        && self.py.bound_elsewhere(&r.file, spec, called)
+                    {
+                        continue;
                     }
                     if !tgt.is_empty() {
                         // #679: a typed receiver is inferred, as by name.
@@ -6209,20 +6365,25 @@ impl<'a> Binder<'a, '_> {
                 // no definition of the corpus.
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
-                let anon_argc = uncommented.get(&i).or_else(|| jargc.get(&i)).copied();
+                let java_argc = jargc.get(&i).copied();
                 let lexical = if c.recv.is_empty() {
-                    self.anon_call(&c.caller_id, &c.callee, anon_argc)
+                    self.anon_call(&c.caller_id, &c.callee, java_argc)
                 } else {
                     None
                 };
-                let in_anon = lexical.is_some();
-                let lexical = lexical
-                    .or_else(|| self.kt_call(r, &c.caller_id, &c.recv, &c.callee, &imported));
+                let lexical = lexical.or_else(|| self.kt_call(r, &c, kt_calls.get(&i), &imported));
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
                 } else if let Some(id) = lexical {
                     tgt = id;
+                } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())
+                    && let [id] = ids2(self.methods, text(owner, &c.caller_id), &c.callee)
+                    && let Some(group) = self.jovl.get(id.as_str())
+                    && kt_own(group.iter().filter_map(|o| self.kt_sigs.get(&o.0)), args)
+                {
+                    // D-564: an overload of the caller's own type, whatever another type declares.
+                    tgt = id.to_string();
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -6277,7 +6438,20 @@ impl<'a> Binder<'a, '_> {
                     tgt = id.clone();
                     conf = Confidence::EXTRACTED;
                 } else if is_self {
-                    tgt = self_target(
+                    // #862: an inherited JS/TS member of `this` is static when the caller is.
+                    // A static and an instance member of one name share a node, which fits both.
+                    let kinds =
+                        |id: &str| [self.kt_static, self.js_instance].map(|s| s.contains(id));
+                    let from = kinds(&c.caller_id);
+                    let fits = |id: &str| {
+                        sup || langfamily::of(&r.file) != "jsts"
+                            || text(owner, id) == self_class()
+                            || !matches!(
+                                (from, kinds(id)),
+                                ([true, false], [false, true]) | ([false, true], [true, false])
+                            )
+                    };
+                    tgt = self_target_where(
                         self_class(),
                         &c.callee,
                         sup,
@@ -6285,6 +6459,7 @@ impl<'a> Binder<'a, '_> {
                         self.supers,
                         self.open_super,
                         [self.nested, self.stubs],
+                        &fits,
                     );
                     if !ind && self.py_named_chain(self_class(), &tgt) {
                         conf = Confidence::EXTRACTED;
@@ -7047,12 +7222,19 @@ impl<'a> Binder<'a, '_> {
                     continue;
                 }
                 if !tgt.is_empty() {
-                    let argc = if in_anon {
-                        anon_argc
-                    } else {
-                        jargc.get(&i).copied()
-                    };
-                    tgt = java_pick(self.jovl, &tgt, argc);
+                    tgt = java_pick(self.jovl, &tgt, java_argc);
+                }
+                // D-564: the arguments pick the Kotlin overload.
+                let mut kt_unsure = false;
+                if let (Some(args), Some(group)) = (kt_calls.get(&i), self.jovl.get(&tgt)) {
+                    let group: Vec<_> = (group.iter())
+                        .filter_map(|(id, _, _)| Some((id.as_str(), self.kt_sigs.get(id)?)))
+                        .collect();
+                    let pick = kt_pick(&group, args);
+                    kt_unsure = pick.is_none_or(|(_, sure)| !sure);
+                    if let Some((id, _)) = pick {
+                        tgt = id.to_string();
+                    }
                 }
                 if tgt.is_empty()
                     && let Some(t) = var_recv.get(&i)
@@ -7116,6 +7298,7 @@ impl<'a> Binder<'a, '_> {
                 // #442: a function that calls itself keeps the edge, where upstream does.
                 // An overload that calls its name calls another signature.
                 let recursion = tgt == c.caller_id
+                    && !kt_unsure
                     && !prop
                     && !ind
                     && {
@@ -7271,6 +7454,13 @@ const MD_EXTS: [&str; 4] = [".md", ".mdx", ".qmd", ".markdown"];
 static MD_CODE_SYMBOL: LazyLock<Regexp> = LazyLock::new(|| {
     Regexp::must_compile(
         r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.|\\)[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?$",
+    )
+});
+
+/// Upstream `_MD_PATH_MENTION_RE` (#872): `src/mod.py::Widget::render`, a file and a chain of names.
+static MD_PATH_MENTION: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(
+        r"^([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+)::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)(?:\(\))?$",
     )
 });
 
@@ -7469,6 +7659,93 @@ fn match_cited_file(
     hits.next().is_none().then(|| (*one).to_string())
 }
 
+/// The code nodes and owners a [`MD_PATH_MENTION`] is looked up in.
+#[derive(Default)]
+struct PathSymbols<'a> {
+    /// (file, name) -> ids, those without a def too: they make a name a tie. A value makes none.
+    ids: HashMap<(&'a str, &'a str), HashSet<&'a str>>,
+    /// contained id -> the ids containing it
+    parents: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+impl<'a> PathSymbols<'a> {
+    fn new(results: &'a [Cow<'_, Result>], value: &HashSet<Text>) -> Self {
+        let mut s = Self::default();
+        let mut labels: HashMap<&str, &str> = HashMap::new();
+        for r in results {
+            labels.extend(r.nodes.iter().map(|n| (n.id.as_str(), n.label.as_str())));
+            for e in &r.edges {
+                if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
+                    s.parents.entry(&e.target).or_default().insert(&e.source);
+                }
+            }
+        }
+        for r in results {
+            // A node upstream has no kind for (a Rust field) is no rival of a definition.
+            let rust_only: HashSet<&str> = r.rust_only.iter().map(String::as_str).collect();
+            for n in &r.nodes {
+                if n.file_type != "code"
+                    || value.contains(n.id.as_str())
+                    || rust_only.contains(n.id.as_str())
+                    || crate::model::is_value(&n.attributes)
+                    || path::base(&n.source_file) == n.label
+                {
+                    continue;
+                }
+                let label = n.label.trim_end_matches("()");
+                // The owner is dropped from a function (`Owner.name()`, not the route
+                // `GET /a.xml()`) and from a type its owner contains (`Mod::Type`). A field
+                // `Type.name` and a namespace `A.B` keep the whole label, which no name matches.
+                let owned = |owner: &str| {
+                    let mut up = s.parents.get(n.id.as_str()).into_iter().flatten();
+                    up.any(|p| labels.get(p) == Some(&owner))
+                };
+                let name = match label.rfind(['.', ':']) {
+                    Some(at)
+                        if (label.len() < n.label.len() && !label.contains(['/', ' ']))
+                            || owned(label[..at].trim_end_matches(':')) =>
+                    {
+                        &label[at + 1..]
+                    }
+                    _ => label,
+                };
+                let ids = s.ids.entry((&n.source_file, name)).or_default();
+                ids.insert(&n.id);
+            }
+        }
+        s
+    }
+
+    fn owners(&self, ids: &HashSet<&'a str>) -> HashSet<&'a str> {
+        ids.iter()
+            .filter_map(|id| self.parents.get(id))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Upstream `_resolve_chain`: the one node of `file` that `Outer::name` names, each
+    /// written owner being the direct owner, or "". A class wins over its own constructor.
+    fn resolve(&self, file: &str, chain: &str) -> &'a str {
+        let named = |n: &str| self.ids.get(&(file, n)).cloned().unwrap_or_default();
+        let mut names = chain.rsplit("::");
+        let mut ids = named(names.next().unwrap_or(""));
+        for (depth, owner) in names.enumerate() {
+            let wanted = named(owner);
+            ids.retain(|id| {
+                let up = (0..=depth).fold(HashSet::from([*id]), |at, _| self.owners(&at));
+                !up.is_disjoint(&wanted)
+            });
+        }
+        let all = ids.clone();
+        ids.retain(|id| self.owners(&HashSet::from([*id])).is_disjoint(&all));
+        match ids.len() {
+            1 => ids.into_iter().next().unwrap_or(""),
+            _ => "",
+        }
+    }
+}
+
 /// Whether the section chain of a span names evidence for a bare function or method span: a method needs its
 /// owner cited; a function needs a distinct identifier, or its file or a sibling definition of
 /// its file cited.
@@ -7520,6 +7797,8 @@ fn resolve_markdown(
 ) -> Vec<Edge> {
     let mut out = Vec::new();
     let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
+    let mut declared: HashMap<usize, Vec<String>> = HashMap::new(); // the predicates of `out[i]`
+    let mut linked: HashMap<(Text, Text), usize> = HashMap::new(); // a link's place in `out`
     let any = results.iter().any(|r| !r.md_refs.is_empty());
     let defs: HashMap<&str, &Def> = results
         .iter()
@@ -7563,6 +7842,7 @@ fn resolve_markdown(
             by_base.entry(path::base(f)).or_default().push(f);
         }
     }
+    let symbols = LazyCell::new(|| PathSymbols::new(results, value));
     for r in results.iter().filter(|r| !r.md_refs.is_empty()) {
         // First pass (upstream `cited_targets`): what each section names without needing
         // evidence: the files it links or quotes, and the definitions a qualified span, a
@@ -7594,6 +7874,27 @@ fn resolve_markdown(
                     cited_files.entry(sec).or_default().insert(tgt.clone());
                 }
                 hits.push((tgt, String::new(), false));
+                continue;
+            }
+            // #872: `file::Name` names its file and binds only there, with no more evidence.
+            // `com.acme.Widget::render` names no file: a type is capitalised, an extension not.
+            let path_span = MD_PATH_MENTION.find_string_submatch(&m.target).map(|c| {
+                let cited = c[1].unwrap_or("");
+                let file = match_cited_file(&m.file, cited, corpus, &by_base);
+                (cited, file, c[2].unwrap_or(""))
+            });
+            if let Some((_, file, names)) = path_span.filter(|(cited, file, _)| {
+                file.is_some() || !path::ext(cited)[1..].starts_with(gostd::unicode::is_upper)
+            }) {
+                let mut id = "";
+                if let Some(f) = file {
+                    id = symbols.resolve(&f, names);
+                    cited_files.entry(sec).or_default().insert(f);
+                }
+                if !id.is_empty() {
+                    cited_ids.entry(sec).or_default().insert(id.to_string());
+                }
+                hits.push((tgt, id.to_string(), false));
                 continue;
             }
             // Not a markdown link: a span quoting a corpus file is evidence, not an edge. A
@@ -7644,22 +7945,36 @@ fn resolve_markdown(
                 continue;
             }
             if !tgt.is_empty() {
+                let source: Text = (&m.from_id).into();
+                // D-158: a source file's node id keeps its extension.
+                let target: Text = page_ids
+                    .get(tgt.as_str())
+                    .map_or_else(
+                        || {
+                            make_id(&[if is_markdown(&tgt) {
+                                no_ext(&tgt)
+                            } else {
+                                &tgt
+                            }])
+                        },
+                        |id| (*id).to_string(),
+                    )
+                    .into();
+                // One edge per linked page, at its first link, with each predicate declared for
+                // it (#872).
+                let at = *linked.entry((source, target)).or_insert(out.len());
+                if !m.predicate.is_empty() && is_markdown(&tgt) {
+                    declared
+                        .entry(at)
+                        .or_default()
+                        .push(format!("{} {}", m.predicate, m.loc));
+                }
+                if at < out.len() {
+                    continue;
+                }
                 out.push(Edge {
-                    source: (&m.from_id).into(),
-                    // D-158: a source file's node id keeps its extension.
-                    target: page_ids
-                        .get(tgt.as_str())
-                        .map_or_else(
-                            || {
-                                make_id(&[if is_markdown(&tgt) {
-                                    no_ext(&tgt)
-                                } else {
-                                    &tgt
-                                }])
-                            },
-                            |id| (*id).to_string(),
-                        )
-                        .into(),
+                    source,
+                    target,
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
@@ -7696,6 +8011,10 @@ fn resolve_markdown(
                 ..Edge::default()
             });
         }
+    }
+
+    for (at, p) in declared {
+        out[at].predicates = p.join(" ").into();
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.
@@ -8349,6 +8668,8 @@ struct Py<'a> {
     owner: &'a HashMap<Text, Text>,
     /// file, name -> the module-level from-imports of the name, in order
     reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
+    /// D-366: file, name -> a function or class body of the file has a from-import of the name.
+    in_body: &'a HashSet<Key2>,
     methods: &'a NamesIn,
     nested: &'a HashSet<Text>,
     /// D-235: the classes, by id.
@@ -8357,6 +8678,10 @@ struct Py<'a> {
     imps: &'a HashMap<&'a str, &'a [Imp]>,
     /// D-368: (file, name) of each Python module-level name bound once, to an object.
     objects: &'a HashSet<Key2>,
+    /// D-366: see [`Py::root_names`].
+    root_names: &'a OnceLock<HashSet<String>>,
+    /// D-366: file, name, whether for a type -> what [`Py::left_bound`] found.
+    followed: &'a Mutex<HashMap<(Key2, bool), String>>,
 }
 
 impl Py<'_> {
@@ -8370,45 +8695,135 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
+        self.follow(from, spec, name, true, mods, &mut HashSet::new())
+    }
+
+    /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
+    fn symbol_at_run(
+        &self,
+        from: &str,
+        spec: &str,
+        name: &str,
+        mods: &mut HashMap<Key2, String>,
+    ) -> String {
+        self.follow(from, spec, name, false, mods, &mut HashSet::new())
+    }
+
+    fn follow(
+        &self,
+        from: &str,
+        spec: &str,
+        name: &str,
+        types: bool,
+        mods: &mut HashMap<Key2, String>,
+        seen: &mut HashSet<Key2>,
+    ) -> String {
+        let key = k2(from, spec);
+        let f = match mods.get(&key) {
+            Some(f) => f.clone(),
+            None => {
+                let f = resolve_py_module(from, spec, self.corpus);
+                mods.insert(key, f.clone());
+                f
+            }
+        };
+        if f.is_empty() {
+            return String::new();
+        }
+        let key = k2(&f, name);
+        if !seen.is_empty() || !self.reexports.contains_key(&key) {
+            return self.left_bound(&f, name, types, mods, seen);
+        }
+        // Many calls of a name that many branches import follow the imports once.
+        let memo = || (self.followed.lock()).unwrap_or_else(PoisonError::into_inner);
+        let key = (key, types);
+        let known = memo().get(&key).cloned();
+        known.unwrap_or_else(|| {
+            let id = self.left_bound(&f, name, types, mods, seen);
+            memo().insert(key, id.clone());
+            id
+        })
+    }
+
+    /// D-366: what the file `f` leaves `name` bound to, for [`Self::follow`].
+    fn left_bound(
+        &self,
+        f: &str,
+        name: &str,
+        types: bool,
+        mods: &mut HashMap<Key2, String>,
+        seen: &mut HashSet<Key2>,
+    ) -> String {
+        let key = k2(f, name);
+        let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+        // A cycle of re-exports names nothing.
+        let aliases = if seen.insert(key) { aliases } else { &[] };
+        // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
+        let mut bound = |lost: u32| -> Option<String> {
+            let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
+                .map(|a| self.follow(f, &a.spec, &a.imported, types, mods, seen))
+                .filter(|id| !id.is_empty())
+                .collect();
+            hits.sort_by(Ord::cmp);
+            hits.dedup();
+            (hits.len() < 2).then(|| hits.pop().unwrap_or_default())
+        };
+        // An import that the module leaves bound comes before a definition of its own.
+        match bound(0) {
+            Some(id) if id.is_empty() => {}
+            hit => return hit.unwrap_or_default(),
+        }
+        // A method or a nested type of that name is not what the import binds.
+        let (mut hit, mut n) = ("", 0);
+        for id in ids2(self.local, f, name) {
+            if text(self.owner, id).is_empty() {
+                (hit, n) = (id, n + 1);
+            }
+        }
+        if n > 0 {
+            return if n > 1 {
+                String::new()
+            } else {
+                hit.to_string()
+            };
+        }
+        let mut id = bound(PY_FALLBACK).unwrap_or_default();
+        if id.is_empty() && types {
+            id = bound(PY_TYPE_ONLY).unwrap_or_default();
+        }
+        id
+    }
+
+    /// D-366: whether the module `spec`, which has no one definition for `name`, binds the name
+    /// to something else, to one of several, or only in a function: no namesake is meant.
+    fn bound_elsewhere(&self, from: &str, spec: &str, name: &str) -> bool {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
         let mut seen: HashSet<Key2> = HashSet::new();
-        loop {
-            let key = k2(&from, &spec);
-            let f = match mods.get(&key) {
-                Some(f) => f.clone(),
-                None => {
-                    let f = resolve_py_module(&from, &spec, self.corpus);
-                    mods.insert(key, f.clone());
-                    f
-                }
-            };
-            if f.is_empty() {
-                return String::new();
-            }
-            // A method or a nested type of that name is not what the import binds.
-            let (mut hit, mut n) = ("", 0);
-            for id in ids2(self.local, &f, &name) {
-                if text(self.owner, id).is_empty() {
-                    (hit, n) = (id, n + 1);
-                }
-            }
-            if n > 0 {
-                return if n > 1 {
-                    String::new()
-                } else {
-                    hit.to_string()
-                };
-            }
+        while let Some(f) = self.module(&from, &spec) {
             let key = k2(&f, &name);
-            let Some(a) = self.reexports.get(&key).and_then(|a| a.last()) else {
-                return String::new();
+            let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+            let mut live = all.iter().filter(|a| matches!(a.lost, 0 | PY_FALLBACK));
+            let Some(a) = live.next() else {
+                return !all.is_empty() || self.in_body.contains(&key);
             };
-            // A cycle of re-exports names nothing.
-            if !seen.insert(key) {
-                return String::new();
+            let sub = format!(
+                "{}.{}",
+                a.spec.strip_suffix('.').unwrap_or(&a.spec),
+                a.imported
+            );
+            // The name is a module, unless a star import of the package can hide it.
+            let star = |p: &String| {
+                let mut imps = self.imps.get(p.as_str()).into_iter().copied().flatten();
+                imps.any(|im| im.from_import && im.names.is_empty())
+            };
+            let module = self.module(&f, &sub).is_some()
+                && !self.module(&f, &a.spec).is_some_and(|p| star(&p));
+            if live.next().is_some() || module || !seen.insert(key) {
+                return true;
             }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
         }
+        false
     }
 
     /// D-235: the file of the module `spec` that the file `from` imports.
@@ -8434,7 +8849,15 @@ impl Py<'_> {
         if def.is_some() || self.reexports.contains_key(&key) {
             // A definition and an import of one name (`except ImportError: class conn`) must agree.
             let as_ = self.reexports.get(&key).into_iter().flatten();
-            let from = as_.map(|a| self.imported(file, a, seen));
+            // D-366: a name bound again is not what the import names, but still no namesake of a
+            // name from outside the corpus.
+            let own = def.is_some();
+            let from = as_.map(|a| match self.imported(file, a, seen) {
+                PyName::Def(_) | PyName::Module(_) if !own && a.lost == PY_REBOUND => {
+                    PyName::Unknown
+                }
+                n => n,
+            });
             let plain = self.plain(file, &[name]).into_iter().map(|(n, _)| n);
             return agreed(def.into_iter().chain(from).chain(plain).collect());
         }
@@ -8571,6 +8994,111 @@ impl Py<'_> {
             hit if new && (!bare || hit == PyName::External) => Some(String::new()),
             _ => None,
         }
+    }
+
+    /// D-366: the file of the module `rel` (`a/b`, "" for the package itself) at the scan root.
+    fn at_root(&self, rel: &str) -> Option<String> {
+        let base = if rel.is_empty() { "" } else { "/" };
+        [format!("{rel}{base}__init__.py"), format!("{rel}.py")]
+            .into_iter()
+            .find(|f| self.corpus.contains(f))
+    }
+
+    /// D-366: the dotted names that the corpus imports the scan root itself by (`myapp`, where the
+    /// scan is of the directory `myapp`). The path of the scan does not reach the resolver, so the
+    /// imports decide: most modules imported under the name are files at the scan root, two of
+    /// them for a name of several parts.
+    fn root_names(&self) -> &HashSet<String> {
+        self.root_names.get_or_init(|| {
+            let specs: HashSet<&str> = (self.imps.values().copied().flatten())
+                .map(|im| im.spec.as_str())
+                .filter(|m| !PY_STDLIB.contains(&m.split('.').next().unwrap_or("")))
+                .collect();
+            let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+            for m in specs {
+                // ponytail: a scan root more than four packages deep is not found.
+                for (i, _) in m.match_indices('.').take(4).filter(|(i, _)| *i > 0) {
+                    let hit = self.at_root(&m[i + 1..].replace('.', "/")).is_some();
+                    let (hits, misses) = seen.entry(&m[..i]).or_default();
+                    *(if hit { hits } else { misses }) += 1;
+                }
+            }
+            (seen.into_iter())
+                .filter(|(name, (hits, misses))| {
+                    hits > misses && *hits >= if name.contains('.') { 2 } else { 1 }
+                })
+                .map(|(name, _)| name.to_string())
+                .collect()
+        })
+    }
+
+    /// D-366: whether the module `m` is a file of the package that the scan root is, and that file
+    /// binds `name`.
+    fn in_root_package(&self, m: &str, name: &str) -> bool {
+        let ends = m.match_indices('.').map(|(i, _)| i).chain([m.len()]);
+        ends.take(5).any(|i| {
+            self.root_names().contains(&m[..i])
+                && (self.at_root(&m.get(i + 1..).unwrap_or("").replace('.', "/"))).is_some_and(
+                    |f| {
+                        let imps = self.imps.get(f.as_str()).copied().unwrap_or_default();
+                        !ids2(self.local, &f, name).is_empty()
+                            || self.reexports.contains_key(&k2(&f, name))
+                            // `import *`
+                            || imps.iter().any(|im| im.from_import && im.names.is_empty())
+                    },
+                )
+        })
+    }
+
+    /// D-366 (upstream #6176): whether the imports of `r` that bind the first name of the type
+    /// reference `t` all name modules that no file of the corpus is, under any root. `alias` has
+    /// the module-level from-imports of `r` by name.
+    fn outside(&self, r: &Result, t: &TypeRef, alias: &HashMap<&str, Vec<&ImportAlias>>) -> bool {
+        let (first, rest) = t.qual.split_once('.').unwrap_or((&t.qual, ""));
+        let first = if first.is_empty() {
+            t.name.as_str()
+        } else {
+            first
+        };
+        // The module of each import, the name it takes of it, and the dotted path that `qual` is
+        // by it.
+        let body = (r.import_aliases.iter()).filter(|a| t.scoped && a.in_func && a.local == first);
+        let top = (alias.get(first).filter(|_| !t.scoped).into_iter()).flatten();
+        let from = body.chain(top.copied()).map(|a| {
+            let path = format!("{}.{}.{rest}", a.spec, a.imported);
+            (a.spec.clone(), a.imported.as_str(), path)
+        });
+        let plain = (r.imps.iter())
+            .filter(|im| !im.from_import && !t.scoped)
+            .filter_map(|im| match im.binds.as_slice() {
+                // `import a.b` binds a, `import a.b as m` binds a.b.
+                [] => (im.spec.split('.').next() == Some(first))
+                    .then(|| (im.spec.clone(), &*t.name, t.qual.to_string())),
+                b => contains(b, first)
+                    .then(|| (im.spec.clone(), &*t.name, format!("{}.{rest}", im.spec))),
+            });
+        let in_corpus = |m: &str| {
+            let rel = m.replace('.', "/");
+            let loose = self.corpus.named(&format!("{}.py", path::base(&rel)));
+            self.corpus.py_modules().contains_key(&rel)
+                || loose.iter().any(|f| py_file_is_module(f, m))
+        };
+        let mut mods = from.chain(plain).peekable();
+        mods.peek().is_some()
+            && mods.all(|(module, name, path)| {
+                !module.starts_with('.')
+                    && [
+                        (module.as_str(), name),
+                        (path.trim_end_matches('.'), &t.name),
+                    ]
+                    .iter()
+                    .all(|(m, name)| {
+                        m.is_empty()
+                            || self.module(&r.file, m).is_none()
+                                && !in_corpus(m)
+                                && !self.in_root_package(m, name)
+                    })
+            })
     }
 
     /// D-235: whether the receiver `recv` of `r` is a name from outside the corpus, unless a
@@ -8737,6 +9265,28 @@ fn py_file_is_module(file: &str, spec: &str) -> bool {
     let m = m.strip_suffix("/__init__").unwrap_or(m);
     let sp = spec.replace('.', "/");
     m == sp || m.ends_with(&format!("/{sp}"))
+}
+
+/// D-364: the one file that is the dotted module `spec` below a directory that is no package. The
+/// packages and `src/` roots of [`Corpus::py_modules`] win over a loose directory.
+fn py_module_off_path(spec: &str, corpus: &Corpus) -> Option<String> {
+    let rel = spec.replace('.', "/");
+    if PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")) {
+        return None;
+    }
+    if let Some(fs) = corpus.py_modules().get(&rel) {
+        return match fs.as_slice() {
+            [(f, _)] => Some(f.clone()),
+            _ => None,
+        };
+    }
+    let file = format!("{rel}.py");
+    let mut fs = corpus.named(&path::base(&file)).iter().filter(|f| {
+        py_file_is_module(f, spec)
+            && !corpus.contains(&format!("{}__init__.py", &f[..f.len() - file.len()]))
+    });
+    let f = fs.next()?;
+    fs.next().is_none().then(|| f.clone())
 }
 
 /// Go `isLocalSource`: a Terraform module source that is a local path.

@@ -418,6 +418,34 @@ fn chain_no_path() {
     assert!(r.stdout.contains("no call path"), "{}", r.stdout);
 }
 
+/// Upstream `_recursive_graph` (0.9.129 #5948): fact calls itself, f and g call each other, h
+/// calls f.
+#[test]
+fn chain_back_to_a_recursive_start() {
+    let d = TempDir::new();
+    let n = |id: &str, loc: &str| node(id, &format!("{id}()"), "m.py", loc, "code");
+    write_graph(
+        &d,
+        &[n("fact", "L1"), n("f", "L5"), n("g", "L9"), n("h", "L13")],
+        &[
+            link("fact", "fact", "calls", "m.py", "L2"),
+            link("f", "g", "calls", "m.py", "L6"),
+            link("g", "f", "calls", "m.py", "L10"),
+            link("h", "f", "calls", "m.py", "L14"),
+        ],
+    );
+    for (from, to, want) in [
+        ("fact", "fact", "m.py:2  fact() -> fact()\n"),
+        ("f", "f", "m.py:6  f() -> g()\nm.py:10  g() -> f()\n"),
+        ("g", "g", "m.py:10  g() -> f()\nm.py:6  f() -> g()\n"),
+        ("h", "g", "m.py:14  h() -> f()\nm.py:6  f() -> g()\n"),
+        ("h", "h", "no call path from 'h' to 'h'\n"),
+    ] {
+        let r = go(&d, &["chain", from, to]);
+        assert_eq!((r.code, r.stdout.as_str()), (Some(0), want), "{from} {to}");
+    }
+}
+
 // ---------------------------------------------------------- importers
 
 #[test]
@@ -462,6 +490,130 @@ fn tests_none() {
     let r = go(&fixture(), &["tests", "app.py:alpha"]);
     assert_eq!(r.code, Some(0));
     assert!(r.stdout.contains("no tests found"), "{}", r.stdout);
+}
+
+/// Upstream `test_tests_ambiguous_fails_closed` (0.9.129 #5943).
+#[test]
+fn tests_ambiguous_fails_closed() {
+    let r = go(&fixture(), &["tests", "alpha"]);
+    assert_eq!((r.code, r.stdout.as_str()), (Some(3), ""));
+    assert!(
+        r.stderr.contains("ambiguous")
+            && r.stderr.contains("app.py:5")
+            && r.stderr.contains("other.py:3"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// Upstream `test_tests_command_members.py` (0.9.132 #6183): calls to a type's members count, also
+/// those of a nested type; a production caller does not, and a file is not expanded.
+#[test]
+fn tests_count_calls_to_members() {
+    let d = TempDir::new();
+    let nodes = [
+        node("file", "Report.kt", "src/Report.kt", "L1", "code"),
+        node("sr", "Report", "src/Report.kt", "L51", "code"),
+        node("sr_inner", "Report.Winner", "src/Report.kt", "L55", "code"),
+        node("sr_mark", ".mark()", "src/Report.kt", "L58", "code"),
+        node("sr_render", ".render()", "src/Report.kt", "L63", "code"),
+        node("idle", "Idle", "src/Report.kt", "L70", "code"),
+        node("ns", "pkg", "src/pkg.kt", "L1", "code"),
+        node("t1", "test_mark()", "tests/ReportTest.kt", "L40", "code"),
+        node("t2", "test_render()", "tests/ReportTest.kt", "L50", "code"),
+        node("vm", "build()", "app/Vm.kt", "L539", "code"),
+    ];
+    let links = [
+        link("ns", "file", "contains", "src/pkg.kt", "L1"),
+        link("file", "sr", "contains", "src/Report.kt", "L51"),
+        link("file", "idle", "contains", "src/Report.kt", "L70"),
+        link("sr", "sr_inner", "contains", "src/Report.kt", "L55"),
+        link("sr_inner", "sr_mark", "method", "src/Report.kt", "L58"),
+        link("sr", "sr_render", "method", "src/Report.kt", "L63"),
+        link("t1", "sr_mark", "calls", "tests/ReportTest.kt", "L44"),
+        link("t2", "sr_render", "calls", "tests/ReportTest.kt", "L54"),
+        link("vm", "sr_render", "calls", "app/Vm.kt", "L539"),
+    ];
+    write_graph(&d, &nodes, &links);
+    let r = go(&d, &["tests", "Report"]);
+    assert_eq!(
+        (r.code, r.stdout.as_str()),
+        (
+            Some(0),
+            "tests/ReportTest.kt:44  test_mark()\ntests/ReportTest.kt:54  test_render()\n"
+        ),
+        "{}",
+        r.stderr
+    );
+    for name in ["Idle", "pkg"] {
+        let r = go(&d, &["tests", name]);
+        assert!(r.stdout.contains("no tests found"), "{name}: {}", r.stdout);
+    }
+}
+
+/// A getter beside the field it reads (D-023): nothing calls a field, so it makes no tie.
+#[test]
+fn tests_getter_beside_its_field() {
+    let d = TempDir::new();
+    d.write("Cargo.toml", "[package]\nname = \"r\"\n");
+    d.write("src/lib.rs", "pub mod ring;\n");
+    d.write(
+        "src/ring.rs",
+        "pub struct Ring { len: usize }\nimpl Ring {\n    pub fn len(&self) -> usize { self.len }\n}\n",
+    );
+    d.write(
+        "tests/ring_test.rs",
+        "use r::ring::Ring;\nfn t_param(r: &Ring) { let _n = r.len(); }\nfn t_ufcs(r: &Ring) { Ring::len(r); }\n",
+    );
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    for name in ["Ring.len", "len", "len()", "ring.rs:len"] {
+        let r = go(&d, &["tests", name]);
+        assert_eq!(
+            (r.code, r.stdout.as_str()),
+            (
+                Some(0),
+                "tests/ring_test.rs:2  t_param()\ntests/ring_test.rs:3  t_ufcs()\n"
+            ),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+}
+
+/// A C++ class and its in-class constructor declaration (D-051) are one name; a second class of
+/// that name is still a tie.
+#[test]
+fn tests_class_beside_its_constructor() {
+    let d = TempDir::new();
+    d.write(
+        "src/node.h",
+        "class Node {\n public:\n  Node();\n  Node(int d);\n  int depth();\n};\n",
+    );
+    d.write(
+        "src/node.cpp",
+        "#include \"node.h\"\nint Node::depth() { return 1; }\n",
+    );
+    d.write(
+        "tests/node_test.cpp",
+        "#include \"../src/node.h\"\nvoid testDepth() { Node n; n.depth(); }\n",
+    );
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    for name in ["Node", "node.h:Node"] {
+        let r = go(&d, &["tests", name]);
+        assert_eq!(
+            (r.code, r.stdout.as_str()),
+            (Some(0), "tests/node_test.cpp:2  testDepth()\n"),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+    d.write("src/other.h", "class Node {\n  int x();\n};\n");
+    let b = run_in(d.path(), &["build", "."], &[]);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    let r = go(&d, &["tests", "Node"]);
+    assert_eq!((r.code, r.stdout.as_str()), (Some(3), ""), "{}", r.stderr);
 }
 
 // ------------------------------------------------------------ outline

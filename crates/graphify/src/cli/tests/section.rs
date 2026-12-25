@@ -357,6 +357,10 @@ fn test_cycles_cli_rejects_invalid_bounds() {
     assert!(run(&["--top", "-1"]).contains("--top must be >= 0"));
     assert!(run(&["--max-length", "0"]).contains("--max-length must be >= 1"));
     assert!(run(&["--max-length=x"]).contains("--max-length must be an integer"));
+    // Upstream 0.9.131 #6050.
+    for f in ["--top", "--max-length", "--graph"] {
+        assert_eq!(run(&[f]), format!("{f} requires a value"));
+    }
 }
 
 #[test]

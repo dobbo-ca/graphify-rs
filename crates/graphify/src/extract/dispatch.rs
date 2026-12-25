@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gostd::path;
 
 use super::extract::Result;
+use super::kotlin_calls::{KtSig, kt_overrides};
 use super::resolve::contains;
 use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, loc_of, rel};
 
@@ -32,27 +33,31 @@ use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, lo
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 pub(crate) fn resolve_c_sharp_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new(), &HashSet::new())
+    let none = HashSet::new();
+    resolve_dispatch(nodes, edges, &[".cs"], &none, &HashSet::new(), None)
 }
 
 /// graphify-rs-0gc.91 (D-105): the same pass for Java (`.java`) and Kotlin (`.kt`, `.kts`),
 /// each language on its own: an `implements` edge is resolved by name, so a Java type and a
 /// Kotlin namesake are a collision.
-/// `later` holds the ids of the later Java overloads (D-128), which are no candidates. D-394: the
+/// `later` holds the ids of the later Java overloads (D-128), which are no candidates; `sigs` pairs
+/// the Kotlin ones (D-564). D-394: the
 /// Kotlin types in `nested` implement an interface only when no other type does.
 pub(crate) fn resolve_jvm_dispatch(
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
     later: &HashSet<String>,
     nested: &HashSet<Text>,
+    sigs: &HashMap<String, KtSig>,
 ) -> Vec<Edge> {
-    let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested);
+    let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested, None);
     made.extend(resolve_dispatch(
         nodes,
         edges,
         &[".kt", ".kts"],
-        later,
+        &HashSet::new(),
         nested,
+        Some(sigs),
     ));
     made
 }
@@ -60,7 +65,8 @@ pub(crate) fn resolve_jvm_dispatch(
 /// D-204: the same pass for Swift protocols (upstream `swift_dispatch.py`), both ends in a
 /// `.swift` file.
 pub(crate) fn resolve_swift_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    resolve_dispatch(nodes, edges, &[".swift"], &HashSet::new(), &HashSet::new())
+    let none = HashSet::new();
+    resolve_dispatch(nodes, edges, &[".swift"], &none, &HashSet::new(), None)
 }
 
 fn resolve_dispatch(
@@ -69,6 +75,7 @@ fn resolve_dispatch(
     sfx: &[&str],
     later: &HashSet<String>,
     nested: &HashSet<Text>,
+    sigs: Option<&HashMap<String, KtSig>>,
 ) -> Vec<Edge> {
     let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
     // Both ends of every edge made here are nodes of one language.
@@ -144,19 +151,23 @@ fn resolve_dispatch(
                 .get(impl_id)
                 .and_then(|m| m.get(name))
                 .map_or(&[], Vec::as_slice);
-            if declared.len() != 1 || candidates.len() != 1 || declared[0] == candidates[0] {
-                continue;
+            let pairs = match (&declared[..], candidates, sigs) {
+                (_, _, Some(sigs)) => kt_overrides(declared, candidates, sigs),
+                ([d], [c], None) => vec![(d, c)],
+                _ => Vec::new(),
+            };
+            for (d, c) in pairs.into_iter().filter(|(d, c)| d != c) {
+                let imp = node[c.as_str()];
+                made.push(Edge {
+                    source: d.into(),
+                    target: c.into(),
+                    relation: Relation::DISPATCHES_TO,
+                    confidence: Confidence::INFERRED,
+                    source_file: file_of(&imp.source_file),
+                    source_location: loc_of(&imp.source_location),
+                    ..Edge::default()
+                });
             }
-            let imp = node[candidates[0].as_str()];
-            made.push(Edge {
-                source: (&declared[0]).into(),
-                target: (&candidates[0]).into(),
-                relation: Relation::DISPATCHES_TO,
-                confidence: Confidence::INFERRED,
-                source_file: file_of(&imp.source_file),
-                source_location: loc_of(&imp.source_location),
-                ..Edge::default()
-            });
         }
     }
     made
