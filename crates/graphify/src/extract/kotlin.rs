@@ -12,7 +12,7 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
-use super::kotlin_calls::{KtNames, KtSig, call_line};
+use super::kotlin_calls::{KtFile, KtNames, KtSig, call_line, lambda_call};
 use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Relation};
@@ -29,7 +29,9 @@ struct KtScope<'a> {
     /// The declared types of its properties, see [`kt_props`].
     props: HashMap<String, String>,
     /// #864: in an anonymous object, the names that the function around it binds.
-    names: Option<&'a KtNames<'a>>,
+    names: Option<&'a KtNames>,
+    /// #864: the name of the type, in the companion object of it.
+    companion: Option<&'a str>,
 }
 
 /// D-394: the depth from which a nested type is no node of its own (see `kt_deep_init`): each id
@@ -56,6 +58,7 @@ pub(super) fn register_kinds() {
 pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
+        b.kt_file = KtFile::new(root, src);
         b.kt_top(root, false, src);
         b.res
     })
@@ -145,7 +148,7 @@ impl Builder {
                 .any(|c| node_text(c, src) == "inner")
         });
         // D-564: the bare superclass of a class with secondary constructors is known by its kind.
-        if kt_children(n).any(|c| c.kind() == "class") {
+        if kt_children(n).iter().any(|c| c.kind() == "class") {
             self.res.java_ovl.push(format!("t\t{type_id}"));
         }
         // The names of the outermost type hold those nested at any depth.
@@ -164,6 +167,7 @@ impl Builder {
             skip: list_type_params(n, "type_parameters", &nested, src),
             props: kt_props(n, src),
             names: outer.and_then(|o| o.names),
+            companion: None,
         };
         let skip = &*scope.skip;
         self.kt_supertypes(&type_id, n, skip, src);
@@ -218,6 +222,15 @@ impl Builder {
                     "enum_entry" => self.kt_enum_entry(type_id, m, scope, src),
                     "companion_object" => {
                         // Its members belong to the enclosing type.
+                        let scope = &KtScope {
+                            outer: scope.outer,
+                            depth: scope.depth,
+                            id: type_id,
+                            skip: Cow::Borrowed(skip),
+                            props: scope.props.clone(),
+                            names: scope.names,
+                            companion: Some(name),
+                        };
                         for k in 0..m.named_child_count() {
                             let Some(cb) = m.named_child(k) else { continue };
                             if cb.kind() != "class_body" {
@@ -326,7 +339,12 @@ impl Builder {
         if mname.is_empty() {
             return;
         }
-        let mid = self.kt_overload_id(self.child_id(owner_id, &mname), owner_id, &mname, m, src);
+        let mid = self.kt_overload_id(
+            self.child_id(owner_id, &mname),
+            owner_id,
+            &mname,
+            KtSig::of(m, scope.companion.is_some(), src),
+        );
         self.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
             source: owner_id.into(),
@@ -348,26 +366,17 @@ impl Builder {
         self.kt_calls(m, &mid, Some(scope), src);
     }
 
-    /// D-564: the id of the method `m` of a name whose plain id is `mid`. The first overload keeps
+    /// D-564: the id of the method `sig` of a name whose plain id is `mid`. The first overload keeps
     /// that, a later one is keyed by its signature; `java_ovl` lists the group as Java's (D-128),
     /// and the signature of each.
-    fn kt_overload_id(
-        &mut self,
-        mid: String,
-        owner_id: &str,
-        name: &str,
-        m: Node<'_>,
-        src: &[u8],
-    ) -> String {
-        let sig = KtSig::of(m, kt_companion(m).is_some(), src);
+    fn kt_overload_id(&mut self, mid: String, owner_id: &str, name: &str, sig: KtSig) -> String {
         // ponytail: a scan of the file's methods per overload; an index if a file has thousands
+        let head = format!("s\t{mid}\t");
         let first = (self.seen.contains(&mid))
-            .then(|| {
-                let mut all = self.res.java_ovl.iter().filter_map(|s| KtSig::parse(s));
-                all.find(|(id, _)| *id == mid).map(|(_, sig)| sig)
-            })
-            .flatten();
-        let Some(first) = first else {
+            .then(|| self.res.java_ovl.iter().find(|s| s.starts_with(&head)))
+            .flatten()
+            .and_then(|s| KtSig::parse(s));
+        let Some((_, first)) = first else {
             self.res.java_ovl.push(sig.line(&mid));
             return mid;
         };
@@ -541,14 +550,20 @@ impl Builder {
         caller_id: &str,
         bare: bool,
         scope: Option<&KtScope<'_>>,
-        (names, anon): (&KtNames<'_>, &[Node<'_>]),
+        (names, anon): (&KtNames, &[Node<'_>]),
         src: &[u8],
     ) {
         let mask = *KT_CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_kotlin");
         // D-202: a companion `fun` has no call of its type.
-        let owner = kt_companion(fun).map(|t| field_text(t, "name", src));
+        let owner = (scope.and_then(|s| s.companion)).filter(|_| fun.kind().starts_with("fun"));
+        // Only the functions of a companion are in scope inside it.
+        let in_companion = scope.is_some_and(|s| s.companion.is_some());
+        let none = HashSet::new();
+        let outer = scope.map_or(&none, |s| &*s.skip);
+        // The trailing lambdas around a call that is still to come, by its bytes.
+        let mut wrapped: HashMap<(u32, u32), usize> = HashMap::new();
         let skip: Vec<_> = (anon.iter())
             .filter_map(|n| kt_first(*n, "class_body"))
             .map(|b| b.start_byte()..b.end_byte())
@@ -557,6 +572,11 @@ impl Builder {
             let i = skip.partition_point(|r| r.end <= c.start_byte());
             if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
                 return true;
+            }
+            let lambdas = wrapped.remove(&(c.start_byte(), c.end_byte()));
+            let lambdas = lambdas.unwrap_or(0);
+            if let Some(call) = lambda_call(c) {
+                wrapped.insert((call.start_byte(), call.end_byte()), lambdas + 1);
             }
             let Some(mut callee) = c.child(0) else {
                 return true;
@@ -570,21 +590,22 @@ impl Builder {
                 callee = a;
             }
             let calls = self.res.calls.len();
-            // Only the functions of a companion are in scope inside it.
-            let mut companion = kt_in_companion(c);
+            let mut companion = in_companion;
             match callee.kind() {
                 "identifier" if !bare => {}
                 // Upstream binds no bare call to a builtin global's name (`set(x)`).
                 "identifier" if MD_BUILTIN_GLOBALS.contains(&&*node_text(callee, src)) => {}
                 "identifier" => {
                     let name = node_text(callee, src);
-                    if owner.as_deref() != Some(&*name) && !names.hides(&name, c, fun, src) {
+                    if owner != Some(&*name)
+                        && !names.hides(&name, (c, lambdas), fun, &self.kt_file, outer, src)
+                    {
                         self.call(caller_id, &name, line(c));
                     }
                 }
                 "navigation_expression" => {
                     if let Some(nm) = kt_nav_name(callee)
-                        && owner.as_deref() != Some(&*node_text(nm, src))
+                        && owner != Some(&*node_text(nm, src))
                     {
                         let mut recv = recv_text(Some(callee), Some(nm), src);
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
@@ -596,10 +617,14 @@ impl Builder {
                             }
                             Some(_) => None,
                             None => {
-                                let end = recv.find(|c: char| !c.is_alphanumeric() && c != '_');
+                                let end = recv.find(|c: char| {
+                                    !(gostd::unicode::is_letter(c)
+                                        || gostd::unicode::is_number(c)
+                                        || c == '_')
+                                });
                                 let head = &recv[..end.unwrap_or(recv.len())];
-                                let t = match names.var(head, c) {
-                                    Some(t) => Some(kt_receiver_type(t, src)),
+                                let t = match names.receiver(head, c) {
+                                    Some(t) => Some(t.to_string()),
                                     None => scope.and_then(|s| s.declared(head)).cloned(),
                                 };
                                 // A value hides the object or class of its name.
@@ -623,7 +648,7 @@ impl Builder {
                 _ => {}
             }
             if self.res.calls.len() > calls {
-                let call = call_line(calls, c, companion, src);
+                let call = call_line(calls, (c, lambdas), companion, src);
                 self.res.java_ovl.push(call);
             }
             true
@@ -641,7 +666,7 @@ impl Builder {
         fun_id: &str,
         depth: usize,
         outer: Option<&KtScope<'_>>,
-        names: &KtNames<'_>,
+        names: &KtNames,
         src: &[u8],
     ) {
         let loc = line(n);
@@ -685,6 +710,7 @@ impl Builder {
             skip: list_type_params(fun, "type_parameters", around, src),
             props: kt_props(n, src),
             names: Some(names),
+            companion: None,
         };
         let refs = self.res.type_refs.len();
         self.kt_supertypes(&id, n, &scope.skip, src);
@@ -1006,32 +1032,12 @@ fn kt_props(t: Node<'_>, src: &[u8]) -> HashMap<String, String> {
 
 /// graphify-rs-0gc.91 (D-105): the type `t` that a parameter or local declares, or "" when that is
 /// none that a call can bind to.
-fn kt_receiver_type(t: Option<Node<'_>>, src: &[u8]) -> String {
+pub(super) fn kt_receiver_type(t: Option<Node<'_>>, src: &[u8]) -> String {
     let ty = t.map(|t| kt_type_name(t, src)).unwrap_or_default();
     if KT_BUILTIN.contains(kt_split(&ty).1) {
         return String::new();
     }
     ty
-}
-
-/// The type whose companion object declares the function `fun`.
-fn kt_companion(fun: Node<'_>) -> Option<Node<'_>> {
-    let companion = fun.parent()?.parent()?;
-    (companion.kind() == "companion_object")
-        .then(|| companion.parent()?.parent())
-        .flatten()
-}
-
-/// Whether `n` is in a companion object rather than in its class.
-fn kt_in_companion(n: Node<'_>) -> bool {
-    std::iter::successors(n.parent(), |n| n.parent())
-        .find(|n| {
-            matches!(
-                n.kind(),
-                "companion_object" | "class_declaration" | "object_declaration" | "object_literal"
-            )
-        })
-        .is_some_and(|n| n.kind() == "companion_object")
 }
 
 /// The outermost anonymous objects of the function body `body`, in source order. Upstream stops
@@ -1043,7 +1049,7 @@ fn kt_literals(body: Node<'_>) -> Vec<Node<'_>> {
         match n.kind() {
             "function_declaration" => {}
             "object_literal" => out.push(n),
-            _ => stack.extend((0..n.child_count()).rev().filter_map(|i| n.child(i))),
+            _ => stack.extend(kt_children(n).into_iter().rev()),
         }
     }
     out
@@ -1230,8 +1236,10 @@ fn kt_type_of(n: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The children of `n`.
-pub(super) fn kt_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
+pub(super) fn kt_children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    n.children(&mut out);
+    out
 }
 
 /// Go `ktFirst`: the first named child of `n` of the given kind.

@@ -60,6 +60,8 @@ pub(crate) struct Builder {
     pub(crate) stub_ids: RefCell<(usize, HashSet<String>)>,
     /// D-168: the nested types and method calls of a C# or Scala file.
     pub(crate) nested: super::nested_calls::Nested,
+    /// #864: the types and aliases of a Kotlin file.
+    pub(super) kt_file: super::kotlin_calls::KtFile,
     /// D-390: the fields to make nodes of: (owner id, owner name, name, kind, location).
     fields: Vec<(String, String, String, &'static str, Loc)>,
 }
@@ -89,6 +91,7 @@ impl Builder {
             raws: RefCell::default(),
             stub_ids: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
+            kt_file: super::kotlin_calls::KtFile::default(),
             fields: Vec::new(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
