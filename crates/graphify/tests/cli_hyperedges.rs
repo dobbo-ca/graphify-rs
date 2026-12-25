@@ -165,10 +165,9 @@ fn update_moves_a_shared_concept_off_a_new_pages_id() {
     write(&t.join("concept/flux.md"), "# Page\n");
     let graph = run(&t, &["update", "."]);
     assert!(!graph.contains(r#""target":"concept_flux","#), "{graph}");
-    assert_eq!(
-        graph.matches(r#""target":"concept_flux_"#).count(),
-        2,
-        "{graph}"
-    );
+    // The page's own heading is `concept_flux_page`.
+    let targets = |prefix: &str| graph.matches(&format!(r#""target":"{prefix}"#)).count();
+    let salted = targets("concept_flux_") - targets("concept_flux_page");
+    assert_eq!(salted, 2, "{graph}");
     assert!(graph.contains(r#""nodes":["concept_flux_"#), "{graph}");
 }
