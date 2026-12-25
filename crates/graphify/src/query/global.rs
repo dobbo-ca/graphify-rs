@@ -150,7 +150,8 @@ fn load(path: &Path) -> Result<Simple, Error> {
         g.add_node(&id, attrs);
     }
     // `--no-cluster` graphs of other writers say `edges`.
-    let links = array(doc.get("links").or_else(|| doc.get("edges")));
+    let links = doc.get("links").filter(|v| !matches!(v, Value::Null));
+    let links = array(links.or_else(|| doc.get("edges")));
     g.multi = matches!(doc.get("multigraph"), Some(Value::Bool(true)));
     for l in links {
         let mut attrs = object(Some(l));

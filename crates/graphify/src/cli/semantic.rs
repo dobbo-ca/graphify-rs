@@ -73,7 +73,7 @@ fn concept_graph(path: &str) -> Option<Vec<u8>> {
 pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
     let mut out = semantic::Cache::new();
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
-    let Ok(stored) = gostd::json::unmarshal::<StoredGraph>(data) else {
+    let Ok(stored) = StoredGraph::read(data) else {
         return out;
     };
     let files: HashMap<&str, &str> = stored
@@ -96,13 +96,7 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
         owners.entry(n.file.as_str()).or_default().push(n);
     }
     let mut links: HashMap<&str, Vec<&Edge>> = HashMap::new();
-    for e in stored
-        .links
-        .as_ref()
-        .or(stored.edges.as_ref())
-        .into_iter()
-        .flatten()
-    {
+    for e in stored.links.iter().flatten() {
         // A concept whose id a real node has was never added: the note's edge names that node,
         // and like every semantic edge it has no file.
         let semantic = layer.contains_key(e.target.as_str())

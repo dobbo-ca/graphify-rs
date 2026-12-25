@@ -6,7 +6,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gostd::json::{self, DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value};
+use gostd::json::{
+    self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
+};
 use gostd::regexp::Regexp;
 use gostd::strconv::quote;
 use gostd::strings::{equal_fold, to_lower};
@@ -75,14 +77,14 @@ impl Unmarshal for Graph {
     const GO_TYPE: &'static str = "query.Graph";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
-        // As upstream, a file with `edges` and no `links` has its links there.
-        let (mut has_links, mut edges) = (false, Vec::new());
+        // A file with `edges` and no `links` (or `"links": null`) has its links there.
+        let (mut has_links, mut edges) = (false, RawMessage::default());
         d.read_struct(
             &["nodes", "links", "edges", "graph", "built_at_commit", "-"],
             |d, key| match key {
                 "nodes" => d.value(&mut self.nodes),
                 "links" => {
-                    has_links = true;
+                    has_links = !d.peek_null();
                     d.value(&mut self.links)
                 }
                 "edges" => d.value(&mut edges),
@@ -90,11 +92,22 @@ impl Unmarshal for Graph {
                 _ => d.value(&mut self.built_at_commit),
             },
         )?;
-        if !has_links {
-            self.links = edges;
+        if !has_links && let Some(links) = edges_list(&edges)? {
+            self.links = links;
         }
         Ok(())
     }
+}
+
+/// The `edges` key of a graph.json, the older name of `links`. Callers parse it only when
+/// `links` is absent or `null`: beside a `links` list it may hold anything.
+pub(crate) fn edges_list<T: Unmarshal + Default + Send>(
+    edges: &RawMessage,
+) -> Result<Option<T>, JsonError> {
+    if edges.0.is_empty() {
+        return Ok(None);
+    }
+    json::unmarshal(&edges.0)
 }
 
 /// Go `GraphAttrs`: graph.json's graph-level counters.

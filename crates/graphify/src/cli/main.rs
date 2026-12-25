@@ -1622,8 +1622,8 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
 pub(crate) struct StoredGraph {
     pub(crate) nodes: Vec<crate::model::Node>,
     pub(crate) links: Option<Vec<crate::model::Edge>>,
-    /// The older name of `links`.
-    pub(crate) edges: Option<Vec<crate::model::Edge>>,
+    /// The older name of `links`; [`StoredGraph::read`] parses it into an absent `links`.
+    edges: gostd::json::RawMessage,
 }
 
 gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
@@ -1631,6 +1631,16 @@ gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
     links => "links",
     edges => "edges" omitempty,
 });
+
+impl StoredGraph {
+    pub(crate) fn read(data: &[u8]) -> Result<Self, gostd::json::Error> {
+        let mut g: Self = gostd::json::unmarshal(data)?;
+        if g.links.is_none() {
+            g.links = query::edges_list(&g.edges)?;
+        }
+        Ok(g)
+    }
+}
 
 /// Upstream `cluster-only` (cli.py, without its LLM labels):
 /// `cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]` clusters graph.json
@@ -1681,13 +1691,13 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let old = query_load(&graph)?;
     let data = fs::read(&graph).map_err(|e| path_error("open", Path::new(&graph), &e))?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    let stored: StoredGraph = gostd::json::unmarshal(data).map_err(msg)?;
+    let stored = StoredGraph::read(data).map_err(msg)?;
     let doc: gostd::json::Value = gostd::json::unmarshal(data).map_err(msg)?;
     let mut g = Graph::new();
     for n in stored.nodes {
         g.add_node(n);
     }
-    for e in stored.links.or(stored.edges).unwrap_or_default() {
+    for e in stored.links.unwrap_or_default() {
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();

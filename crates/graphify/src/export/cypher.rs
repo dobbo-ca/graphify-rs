@@ -81,10 +81,10 @@ fn provenance(var: &str, row: &Row, fields: &[&str]) -> Vec<String> {
 pub(super) fn read_graph(path: &Path) -> Result<(Row, Vec<Row>, Vec<Row>), Error> {
     let top = read_object(path)?;
     let nodes = rows(&top, "nodes");
-    let key = if top.contains_key("links") {
-        "links"
-    } else {
+    let key = if matches!(top.get("links"), None | Some(Value::Null)) {
         "edges"
+    } else {
+        "links"
     };
     let links = rows(&top, key);
     Ok((top, nodes, links))

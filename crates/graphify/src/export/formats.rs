@@ -14,6 +14,7 @@ use gostd::xml::{HEADER, Node, marshal_indent};
 use super::cypher::read_graph;
 use super::export::{Error, JsonGraph, path_err, write_file};
 use crate::fsutil::write_atomic;
+use crate::query::edges_list;
 use crate::security::check_graph_file_size;
 
 // Additional export formats derived from a built graph.json. They read the canonical artifact
@@ -24,7 +25,9 @@ use crate::security::check_graph_file_size;
 /// Go `readGraphJSON` (`formats.go:18`).
 pub(super) fn read_graph_json(path: &Path) -> Result<JsonGraph, Error> {
     let mut g = unmarshal::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)?;
-    g.links = g.links.take().or_else(|| g.edges.take());
+    if g.links.is_none() {
+        g.links = edges_list(&g.edges).map_err(Error::Json)?;
+    }
     Ok(g)
 }
 

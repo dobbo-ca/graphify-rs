@@ -189,8 +189,8 @@ pub(super) struct JsonGraph {
     pub(super) graph: GraphAttrs,
     pub(super) nodes: Option<Vec<JsonNode>>,
     pub(super) links: Option<Vec<JsonLink>>,
-    /// The older name of `links`; `read_graph_json` moves it there.
-    pub(super) edges: Option<Vec<JsonLink>>,
+    /// The older name of `links`; `read_graph_json` parses it into an absent `links`.
+    pub(super) edges: RawMessage,
     pub(super) hyperedges: Option<Vec<Value>>,
     pub(super) built_at_commit: String,
 }
