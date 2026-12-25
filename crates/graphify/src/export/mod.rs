@@ -1,5 +1,6 @@
 //! Port of graphify-go `internal/export`. Filled by graphify-rs-ihc.12 (plan Task 11).
 
+mod callflow;
 mod cypher;
 #[allow(clippy::module_inception)]
 mod export;
@@ -13,6 +14,7 @@ mod svg;
 mod view;
 mod wiki;
 
+pub use callflow::{CallflowOptions, callflow_from_json};
 pub use cypher::cypher_from_json;
 pub use export::{
     ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, hyperedge_source,

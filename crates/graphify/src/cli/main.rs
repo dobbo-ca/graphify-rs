@@ -2396,8 +2396,12 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (mut push, mut user, mut password) = (None, None, None);
     let (mut labels, mut vault) = (None, None);
     let (mut limit, mut no_viz) = (export::MAX_NODES_FOR_VIZ, false);
+    let mut flow = export::CallflowOptions::default();
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
+        if format == "callflow-html" && callflow_flag(&mut flow, a, &mut rest)? {
+            continue;
+        }
         if a == "--node-limit" {
             let v = rest.next().and_then(|v| v.parse().ok());
             limit = v.ok_or_else(|| Error::Msg("--node-limit must be an integer".to_string()))?;
@@ -2432,6 +2436,15 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             root = a;
         }
     }
+    // As upstream, `callflow-html` also takes graph.json or its folder by position.
+    if format == "callflow-html" && graph.is_none() && root != "." {
+        let inside = join(&[root, "graph.json"]);
+        if root.ends_with(".json") {
+            graph = Some(root.to_string());
+        } else if Path::new(&inside).exists() {
+            graph = Some(inside);
+        }
+    }
     let (out_dir, json_path) = match graph {
         Some(g) => {
             let dir = Path::new(&g).parent().map_or(String::new(), path_str);
@@ -2453,6 +2466,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     | "obsidian"
                     | "html"
                     | "svg"
+                    | "callflow-html"
             ) && fs::metadata(&json_path).is_err()
                 && let Some(d) = worktree_to_build(root)
             {
@@ -2587,16 +2601,64 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 "graph.svg written - embeds in Obsidian, Notion, GitHub READMEs\n"
             )
         }
+        "callflow-html" => {
+            let done =
+                export::callflow_from_json(jp, labels, Path::new(&out_dir), &flow).map_err(msg)?;
+            let out = done.path.display();
+            w!(
+                stdout,
+                "Loaded: {} nodes, {} edges, {} sections\nGraph: {json_path}\nCall-flow HTML written: {out}\n  Sections: {}  |  Mermaid diagrams: {}  |  Call tables: {}\n  Diagrams use Mermaid init directives plus interactive zoom/pan controls.\ncallflow HTML written - open in any browser: {out}\n",
+                done.nodes,
+                done.edges,
+                done.sections,
+                done.headings,
+                done.diagrams,
+                done.tables
+            )
+        }
         "okf" => {
             let bundle = join(&[&out_dir, "okf"]);
             export::okf_from_json(jp, Path::new(&bundle)).map_err(msg)?;
             w!(stdout, "wrote OKF bundle to {bundle}\n")
         }
         _ => Err(Error::Msg(format!(
-            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian, html, svg)",
+            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian, html, svg, callflow-html)",
             quote(format.as_bytes())
         ))),
     }
+}
+
+/// The `export callflow-html` flag `a` and its value; `false` when `a` is not one.
+fn callflow_flag<'a>(
+    o: &mut export::CallflowOptions,
+    a: &str,
+    rest: &mut impl Iterator<Item = &'a String>,
+) -> Result<bool, Error> {
+    let number = |v: String| {
+        v.parse::<usize>()
+            .map_err(|_| Error::Msg(format!("{a} must be a whole number")))
+    };
+    let mut value = || {
+        rest.next()
+            .cloned()
+            .ok_or_else(|| Error::Msg(format!("{a} needs a value")))
+    };
+    match a {
+        "--report" => o.report = Some(value()?),
+        "--sections" => o.sections = Some(value()?),
+        "--output" => o.output = Some(value()?),
+        "--lang" => o.lang = value()?,
+        "--max-sections" => o.max_sections = number(value()?)?,
+        "--max-diagram-nodes" => o.max_diagram_nodes = number(value()?)?,
+        "--max-diagram-edges" => o.max_diagram_edges = number(value()?)?,
+        "--diagram-scale" => {
+            o.diagram_scale = value()?
+                .parse()
+                .map_err(|_| Error::Msg(format!("{a} must be a number")))?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`).

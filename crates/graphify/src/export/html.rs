@@ -70,7 +70,7 @@ fn script_json(v: Vec<Value>) -> Result<String, Error> {
     String::from_utf8(b).map_err(|e| Error::Other(e.to_string()))
 }
 
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
