@@ -231,7 +231,7 @@ impl Unmarshal for Node {
                             let text = match v {
                                 Value::Null => continue,
                                 Value::String(s) => s.clone(),
-                                v => String::from_utf8_lossy(&json::marshal(v)?).into_owned(),
+                                v => crate::detect::go_lossy(&json::marshal(v)?),
                             };
                             self.attributes.insert(k.clone(), text);
                         }
