@@ -6,8 +6,8 @@ mod semantic;
 
 pub use bedrock::BedrockBackend;
 pub use semantic::{
-    Backend, CONCEPT_TYPE, Cache, Config, Entry, Error, MAX_NOTE_BYTES, Note, RATIONALE_TYPE,
-    enrich,
+    Backend, CONCEPT_TYPE, Cache, Config, Entry, Error, Fragments, MAX_NOTE_BYTES, Note,
+    RATIONALE_TYPE, enrich, replay,
 };
 
 #[cfg(test)]

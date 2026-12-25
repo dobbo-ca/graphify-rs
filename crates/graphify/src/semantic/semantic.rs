@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
 
+use gostd::json::Value;
+
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
 use crate::model::{Confidence, Edge, Extraction, File, Loc, Node};
@@ -53,13 +55,26 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// What a backend infers from one note. Hyperedges are upstream's JSON objects (D-465).
+#[derive(Debug, Default)]
+pub struct Fragments {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub hyperedges: Vec<Value>,
+}
+
 /// Go `Backend` interface: an LLM concept-extraction provider.
 pub trait Backend {
     /// Go `Name`: identifies the backend (e.g. "bedrock"), for diagnostics.
     fn name(&self) -> &str;
-    /// Go `Extract`: nodes and edges inferred from one note. An `Err` is a per-note failure:
+    /// What the backend asks besides the note. It is part of the cache key (upstream
+    /// `prompt_fingerprint`, #1939).
+    fn prompt(&self) -> String {
+        String::new()
+    }
+    /// Go `Extract`: nodes, edges and hyperedges inferred from one note. An `Err` is a per-note failure:
     /// that note contributes nothing, but the run continues.
-    fn extract(&self, n: &Note) -> Result<(Vec<Node>, Vec<Edge>), Error>;
+    fn extract(&self, n: &Note) -> Result<Fragments, Error>;
 }
 
 /// Go `Config`. `backend: None` is Go's nil interface.
@@ -71,12 +86,14 @@ pub struct Config<'a> {
 /// Go `Cache`: note id to its content hash and last extracted fragments.
 pub type Cache = BTreeMap<String, Entry>;
 
-/// Go `Entry` (JSON keys `hash`, `nodes`, `edges`).
+/// Go `Entry` (JSON keys `hash`, `nodes`, `edges`), plus upstream's `hyperedges`. `hash` covers
+/// the backend's prompt and the note.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub hash: String,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    pub hyperedges: Vec<Value>,
 }
 
 /// Go `Enrich` (semantic.go:98): runs the semantic stage over `notes` and merges the result
@@ -107,6 +124,7 @@ pub fn enrich(
     // Concept-node IDs emitted this run, so edges to them resolve and a concept is not appended
     // twice.
     let mut emitted: HashSet<String> = HashSet::new();
+    let prompt = backend.prompt();
 
     for note in notes {
         if is_sensitive(&note.file) {
@@ -116,45 +134,46 @@ pub fn enrich(
             continue;
         }
 
-        let hash = hash_bytes(note.content.as_bytes());
+        let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
 
-        if let Some(e) = prev.get(&note.id)
-            && e.hash == hash
-        {
-            new_cache.insert(note.id.clone(), e.clone());
-            collect(
-                &mut add_nodes,
-                &mut add_edges,
-                &mut emitted,
-                &known,
-                &e.nodes,
-                &e.edges,
-            );
-            continue;
-        }
-
-        let (ns, es) = match backend.extract(note) {
-            Ok(r) => r,
-            Err(err) => {
-                // Go ignores the write error of Fprintf(os.Stderr, ...).
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "  semantic: skipped {} ({err})",
-                    note.file
-                );
-                continue;
-            }
+        let last = prev.get(&note.id);
+        let entry = match last {
+            Some(e) if e.hash == hash => e.clone(),
+            _ => match backend.extract(note) {
+                Ok(f) => {
+                    let (nodes, edges) = sanitize(note, f.nodes, f.edges);
+                    Entry {
+                        hash,
+                        nodes,
+                        edges,
+                        hyperedges: sanitize_hyperedges(note, f.hyperedges),
+                    }
+                }
+                Err(err) => {
+                    // Go ignores the write error of Fprintf(os.Stderr, ...).
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "  semantic: skipped {} ({err})",
+                        note.file
+                    );
+                    // D-465: the last extraction stands, under its old hash, so that the note
+                    // is tried again.
+                    let Some(e) = last else {
+                        continue;
+                    };
+                    checked(note, e)
+                }
+            },
         };
-        let (nodes, edges) = sanitize(note, ns, es);
         collect(
             &mut add_nodes,
             &mut add_edges,
             &mut emitted,
             &known,
-            &nodes,
-            &edges,
+            &entry.nodes,
+            &entry.edges,
         );
-        new_cache.insert(note.id.clone(), Entry { hash, nodes, edges });
+        new_cache.insert(note.id.clone(), entry);
     }
 
     // Go copies base into fresh slices; moving it is the same result (base is owned here).
@@ -169,6 +188,98 @@ pub fn enrich(
         },
         new_cache,
     ))
+}
+
+/// Upstream keeps the semantic layer on an AST-only update (#444): the cached fragments of every
+/// note that is still there, changed or not, with no backend. Returns the enriched extraction and
+/// the entries used.
+pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction, Cache) {
+    let known: HashSet<&str> = base.nodes.iter().map(|n| n.id.as_str()).collect();
+    let (mut add_nodes, mut add_edges) = (Vec::new(), Vec::new());
+    let mut emitted = HashSet::new();
+    let mut used = Cache::new();
+    for note in notes {
+        let Some(e) = prev.get(&note.id) else {
+            continue;
+        };
+        if is_sensitive(&note.file) {
+            continue;
+        }
+        let entry = checked(note, e);
+        collect(
+            &mut add_nodes,
+            &mut add_edges,
+            &mut emitted,
+            &known,
+            &entry.nodes,
+            &entry.edges,
+        );
+        used.insert(note.id.clone(), entry);
+    }
+    base.nodes.extend(add_nodes);
+    base.edges.extend(add_edges);
+    (base, used)
+}
+
+/// A cache entry whose hash was not checked: the cache file is in the tree, so it is sanitized
+/// again.
+fn checked(note: &Note, e: &Entry) -> Entry {
+    let (nodes, edges) = sanitize(note, e.nodes.clone(), e.edges.clone());
+    Entry {
+        hash: e.hash.clone(),
+        nodes,
+        edges,
+        hyperedges: sanitize_hyperedges(note, e.hyperedges.clone()),
+    }
+}
+
+/// Upstream `_normalize_hyperedge_members` and `_fold_confidence` (`build.py`): each object's
+/// member list under `nodes` as distinct ids, INFERRED or AMBIGUOUS, sourced from the note. One
+/// with no member is dropped. Members that are not nodes are dropped when the graph is built
+/// ([`crate::model::Graph::set_hyperedges`]).
+fn sanitize_hyperedges(note: &Note, hyperedges: Vec<Value>) -> Vec<Value> {
+    hyperedges
+        .into_iter()
+        .filter_map(|mut h| {
+            let Value::Object(m) = &mut h else {
+                return None;
+            };
+            let list = ["nodes", "members", "node_ids"]
+                .iter()
+                .find_map(|k| match m.get(*k) {
+                    Some(Value::Array(a)) => Some(a),
+                    _ => None,
+                })?;
+            let mut seen = HashSet::new();
+            let members: Vec<Value> = list
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s),
+                    Value::Object(o) => match o.get("id") {
+                        Some(Value::String(s)) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty() && seen.insert((*s).clone()))
+                .map(|s| Value::String(s.clone()))
+                .collect();
+            if members.is_empty() {
+                return None;
+            }
+            m.remove("members");
+            m.remove("node_ids");
+            let confidence = match m.get("confidence") {
+                Some(Value::String(c)) if c == "AMBIGUOUS" => "AMBIGUOUS",
+                _ => "INFERRED",
+            };
+            for (k, v) in [("confidence", confidence), ("source_file", &note.file)] {
+                m.insert(k.to_string(), Value::String(v.to_string()));
+            }
+            m.insert("nodes".to_string(), Value::Array(members));
+            Some(h)
+        })
+        .collect()
 }
 
 /// Go `sanitize` (semantic.go:163): coerces a backend's raw output into safe semantic fragments.

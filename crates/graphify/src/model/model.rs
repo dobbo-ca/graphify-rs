@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, write_field};
+use gostd::json::{
+    DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value, write_field,
+};
 
 use super::code::{Confidence, File, LOC_DEFERRED, LOC_FLAGS, LOC_TYPE_ONLY, Loc, Relation};
 
@@ -238,6 +240,8 @@ pub struct Graph {
     pub unclassified: BTreeMap<String, i64>,
     /// Go `Graph.OverBudget`: files whose parse the budget stopped.
     pub over_budget: i64,
+    /// Upstream `G.graph["hyperedges"]`: objects whose `nodes` are node ids (#444).
+    pub hyperedges: Vec<Value>,
 }
 
 /// Go `pairKey`.
@@ -250,6 +254,30 @@ impl Graph {
     /// Go `model.New`.
     pub fn new() -> Graph {
         Graph::default()
+    }
+
+    /// Upstream's member check (`build.py`): a member that is no node is dropped, and so is a
+    /// hyperedge left with none. Sorted, as `export.py` writes them.
+    pub fn set_hyperedges(&mut self, hyperedges: Vec<Value>) {
+        let mut kept: Vec<(Vec<u8>, Value)> = hyperedges
+            .into_iter()
+            .filter_map(|mut h| {
+                let Value::Object(m) = &mut h else {
+                    return None;
+                };
+                if let Some(Value::Array(members)) = m.get_mut("nodes") {
+                    members.retain(
+                        |v| matches!(v, Value::String(id) if self.nodes.contains_key(id.as_str())),
+                    );
+                    if members.is_empty() {
+                        return None;
+                    }
+                }
+                Some((gostd::json::marshal(&h).ok()?, h))
+            })
+            .collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        self.hyperedges = kept.into_iter().map(|(_, h)| h).collect();
     }
 
     /// Go `Graph.Reserve`: room for `n` nodes (fresh node tables, as Go's `make`).

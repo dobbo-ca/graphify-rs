@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use crate::model::{Confidence, Edge, Extraction, Node, Relation};
-use crate::semantic::{Backend, Error, Note};
+use crate::semantic::{Backend, Error, Fragments, Note};
 
 mod bedrock;
 mod semantic;
@@ -19,6 +19,7 @@ struct FakeBackend {
     calls: RefCell<Vec<String>>,
     result: Option<ResultFn>,
     fail_on: BTreeSet<String>,
+    prompt: &'static str,
 }
 
 impl FakeBackend {
@@ -39,15 +40,24 @@ impl Backend for FakeBackend {
         "fake"
     }
 
-    fn extract(&self, n: &Note) -> Result<(Vec<Node>, Vec<Edge>), Error> {
+    fn prompt(&self) -> String {
+        self.prompt.to_string()
+    }
+
+    fn extract(&self, n: &Note) -> Result<Fragments, Error> {
         self.calls.borrow_mut().push(n.id.clone());
         if self.fail_on.contains(&n.id) {
             return Err(Error::Msg("boom".to_string()));
         }
         if let Some(f) = &self.result {
-            return Ok(f(n));
+            let (nodes, edges) = f(n);
+            return Ok(Fragments {
+                nodes,
+                edges,
+                ..Fragments::default()
+            });
         }
-        Ok((Vec::new(), Vec::new()))
+        Ok(Fragments::default())
     }
 }
 

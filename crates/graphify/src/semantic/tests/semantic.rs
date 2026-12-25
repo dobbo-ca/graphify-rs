@@ -120,6 +120,18 @@ fn test_enrich_cache_skips_unchanged_notes() {
     );
 }
 
+/// A changed prompt is a cache miss (upstream #1939).
+#[test]
+fn test_enrich_cache_repays_changed_prompt() {
+    let mut be = FakeBackend::default();
+    let cfg = Config { backend: Some(&be) };
+    let (_, c1) = enrich(&cfg, base_extraction(), &notes(), Cache::new()).expect("first Enrich");
+    be.prompt = "another prompt";
+    let cfg = Config { backend: Some(&be) };
+    enrich(&cfg, base_extraction(), &notes(), c1).expect("second Enrich");
+    assert_eq!(be.call_cnt(), 2);
+}
+
 #[test]
 fn test_enrich_cache_repays_changed_note() {
     let base = base_extraction();
@@ -335,6 +347,27 @@ fn test_enrich_failed_note_is_retried_not_cached() {
     )
     .expect("Enrich");
     assert_eq!(*ok.calls.borrow(), ["f1"]);
+}
+
+/// D-465: a failed extraction must not delete the last good one.
+#[test]
+fn test_enrich_failed_note_keeps_the_last_extraction() {
+    let be = FakeBackend::with(|_n: &Note| (vec![node("concept_x", "X", "concept")], Vec::new()));
+    let cfg = Config { backend: Some(&be) };
+    let (_, c1) = enrich(&cfg, base_extraction(), &notes(), Cache::new()).expect("Enrich");
+
+    let fail = FakeBackend {
+        fail_on: BTreeSet::from(["notes_appconfig_bake".to_string()]),
+        prompt: "another prompt",
+        ..FakeBackend::default()
+    };
+    let cfg = Config {
+        backend: Some(&fail),
+    };
+    let (out, c2) = enrich(&cfg, base_extraction(), &notes(), c1.clone()).expect("Enrich");
+    assert_eq!(fail.call_cnt(), 1);
+    assert_eq!(c2, c1);
+    assert!(out.nodes.iter().any(|n| n.id == "concept_x"));
 }
 
 /// Added (R6): Go `Enrich` with a nil backend returns `semantic: no backend configured`

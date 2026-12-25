@@ -1,9 +1,10 @@
 //! Port of `cmd/graphify/semantic.go`: the opt-in `--semantic` stage of `build`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use gostd::filepath::join;
+use gostd::json::Value;
 
 use super::main::out_dir_for;
 use super::{Error, Out, msg, path_error};
@@ -17,6 +18,7 @@ gostd::json_fields!(decode semantic::Entry, "semantic.Entry", {
     hash => "hash",
     nodes => "nodes",
     edges => "edges",
+    hyperedges => "hyperedges" omitempty,
 });
 
 /// Go `semanticCacheFile`: the content-hash cache of the semantic stage, written beside
@@ -28,6 +30,42 @@ const SEMANTIC_CACHE_FILE: &str = ".graphify_semantic.json";
 pub(crate) struct SemanticOpts {
     pub enabled: bool,
     pub backend: String,
+    /// `update`: keep what the last `--semantic` run cached (#444).
+    pub keep: bool,
+}
+
+/// The hyperedges of this run's semantic layer, and the files whose layer it holds.
+#[derive(Default)]
+pub(crate) struct Hyper {
+    pub hyperedges: Vec<Value>,
+    pub sources: BTreeSet<String>,
+}
+
+fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
+    let mut out = Hyper::default();
+    for n in notes {
+        if let Some(e) = used.get(&n.id) {
+            out.hyperedges.extend(e.hyperedges.iter().cloned());
+            out.sources.insert(n.file.clone());
+        }
+    }
+    out
+}
+
+/// The semantic layer of the cache beside graph.json, with no backend. No cache, no change.
+pub(crate) fn keep(
+    root: &str,
+    raw: &HashMap<String, PathBuf>,
+    ext: Extraction,
+) -> (Extraction, Hyper) {
+    let prev = load_semantic_cache(&join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]));
+    if prev.is_empty() {
+        return (ext, Hyper::default());
+    }
+    let notes = collect_notes(root, raw, &ext);
+    let (out, used) = semantic::replay(ext, &notes, &prev);
+    let hyper = hyper(&notes, &used);
+    (out, hyper)
 }
 
 /// Go `proseTypes`: the markdown node file_types whose source documents go to the backend.
@@ -42,11 +80,11 @@ pub(crate) fn enrich(
     opts: &SemanticOpts,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<Extraction, Error> {
+) -> Result<(Extraction, Hyper), Error> {
     let backend = new_semantic_backend(&opts.backend)?;
     let notes = collect_notes(root, raw, &ext);
     if notes.is_empty() {
-        return Ok(ext);
+        return Ok((ext, Hyper::default()));
     }
     let cache_path = join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]);
     let prev = load_semantic_cache(&cache_path);
@@ -64,7 +102,7 @@ pub(crate) fn enrich(
         backend.name(),
         notes.len()
     )?;
-    Ok(out)
+    Ok((out, hyper(&notes, &new_cache)))
 }
 
 /// Go `newSemanticBackend`: only `bedrock` is implemented.

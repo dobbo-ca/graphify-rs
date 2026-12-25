@@ -2,7 +2,7 @@
 //! output into graph fragments. `parse_concepts` is the pure core of that translation and is
 //! tested here without any network call.
 
-use crate::semantic::{CONCEPT_TYPE, Note};
+use crate::semantic::{CONCEPT_TYPE, Fragments, Note};
 
 use crate::semantic::bedrock::parse_concepts;
 
@@ -19,7 +19,7 @@ fn test_parse_concepts_builds_nodes_and_edges() {
         file: "learnings/appconfig-bake.md".to_string(),
         ..Note::default()
     };
-    let (nodes, edges) =
+    let Fragments { nodes, edges, .. } =
         parse_concepts(&note, raw.as_bytes()).unwrap_or_else(|e| panic!("parseConcepts: {e}"));
     assert_eq!(nodes.len(), 2, "want 2 concept nodes, got {}", nodes.len());
     assert_eq!(edges.len(), 2, "want 2 edges, got {}", edges.len());
@@ -54,7 +54,7 @@ fn test_parse_concepts_drops_unknown_relations() {
         id: "n".to_string(),
         ..Note::default()
     };
-    let (_, edges) =
+    let Fragments { edges, .. } =
         parse_concepts(&note, raw.as_bytes()).unwrap_or_else(|e| panic!("parseConcepts: {e}"));
     assert!(
         edges.is_empty(),
@@ -83,10 +83,25 @@ fn test_parse_concepts_marks_low_score_ambiguous() {
         id: "n".to_string(),
         ..Note::default()
     };
-    let (_, edges) =
+    let Fragments { edges, .. } =
         parse_concepts(&note, raw.as_bytes()).unwrap_or_else(|e| panic!("parseConcepts: {e}"));
     assert!(
         edges.len() == 1 && edges[0].confidence.to_string() == "AMBIGUOUS",
         "low-score edge should be AMBIGUOUS, got {edges:?}"
+    );
+}
+
+#[test]
+fn test_parse_concepts_builds_hyperedges_over_concept_ids() {
+    let raw = r#"{"concepts": [], "hyperedges": [
+		{"label": "Deploy Flow", "nodes": ["AppConfig", "Flux", 3], "relation": "form", "score": 0.2},
+		"junk"
+	]}"#;
+    let Fragments { hyperedges, .. } = parse_concepts(&Note::default(), raw.as_bytes())
+        .unwrap_or_else(|e| panic!("parseConcepts: {e}"));
+    let got = gostd::json::marshal(&hyperedges).expect("marshal");
+    assert_eq!(
+        String::from_utf8(got).expect("UTF-8"),
+        r#"[{"confidence":"AMBIGUOUS","confidence_score":0.2,"id":"deploy_flow","label":"Deploy Flow","nodes":["concept_appconfig","concept_flux"],"relation":"form"}]"#
     );
 }

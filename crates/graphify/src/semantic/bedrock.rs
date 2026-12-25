@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 
-use super::semantic::{Backend, CONCEPT_TYPE, Error, Note, VALID_RELATIONS};
+use gostd::json::Value;
+
+use super::semantic::{Backend, CONCEPT_TYPE, Error, Fragments, Note, VALID_RELATIONS};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, rel};
 
@@ -32,10 +34,13 @@ gostd::json_fields!(decode Concept, "semantic.concept", {
 #[derive(Default)]
 struct ConceptsPayload {
     concepts: Vec<Concept>,
+    /// Read by hand: a bad shape drops the hyperedge, not the note.
+    hyperedges: Value,
 }
 
 gostd::json_fields!(decode ConceptsPayload, "semantic.conceptsPayload", {
     concepts => "concepts",
+    hyperedges => "hyperedges",
 });
 
 /// Go `BedrockBackend` (bedrock.go:78): Anthropic Claude on Amazon Bedrock, over
@@ -66,14 +71,19 @@ impl Backend for BedrockBackend {
         "bedrock"
     }
 
+    /// The request for an empty note: the model, the system prompt and the tool schema.
+    fn prompt(&self) -> String {
+        ::bedrock::request_body("", b"")
+    }
+
     /// Go `Extract` (bedrock.go:102): asks Claude to record the concepts the note is about and
     /// turns the tool call into concept nodes and edges. A note with no usable tool call yields
     /// nothing rather than an error. Go checks `ctx` only inside the SDK call; it is dropped.
-    fn extract(&self, n: &Note) -> Result<(Vec<Node>, Vec<Edge>), Error> {
+    fn extract(&self, n: &Note) -> Result<Fragments, Error> {
         match self.client.record_concepts(&n.file, &n.content) {
             Err(e) => Err(Error::Msg(format!("bedrock invoke: {e}"))),
             Ok(Some(raw)) => parse_concepts(n, raw.as_bytes()),
-            Ok(None) => Ok((Vec::new(), Vec::new())),
+            Ok(None) => Ok(Fragments::default()),
         }
     }
 }
@@ -83,7 +93,7 @@ impl Backend for BedrockBackend {
 /// notes naming the same concept converge on one node) and an edge from the note carrying the
 /// relation and score. Unknown relations are dropped; low-score edges are AMBIGUOUS. Malformed
 /// JSON is `bedrock: bad tool output: <err>` so the caller skips the note.
-pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<(Vec<Node>, Vec<Edge>), Error> {
+pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<Fragments, Error> {
     let p: ConceptsPayload = gostd::json::unmarshal(raw)
         .map_err(|e| Error::Msg(format!("bedrock: bad tool output: {e}")))?;
     let mut nodes = Vec::new();
@@ -119,5 +129,52 @@ pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<(Vec<Node>, Vec<Edg
             ..Edge::default()
         });
     }
-    Ok((nodes, edges))
+    let hyperedges = match &p.hyperedges {
+        Value::Array(a) => a.iter().filter_map(hyperedge).collect(),
+        _ => Vec::new(),
+    };
+    Ok(Fragments {
+        nodes,
+        edges,
+        hyperedges,
+    })
+}
+
+/// One `hyperedges` item of the tool input in upstream's shape (`llm.py`): an id from the label,
+/// and the concept ids of the member names.
+fn hyperedge(h: &Value) -> Option<Value> {
+    let Value::Object(h) = h else { return None };
+    let text = |k: &str| match h.get(k) {
+        Some(Value::String(s)) => s.as_str(),
+        _ => "",
+    };
+    let (label, relation) = (text("label"), text("relation"));
+    let Some(Value::Array(names)) = h.get("nodes") else {
+        return None;
+    };
+    let members = names.iter().filter_map(|m| match m {
+        Value::String(name) => Some(Value::String(make_id(&["concept", name]))),
+        _ => None,
+    });
+    let score = match h.get("score") {
+        Some(Value::Number(s)) => *s,
+        _ => 0.0,
+    };
+    let confidence = if score < AMBIGUOUS_SCORE {
+        "AMBIGUOUS"
+    } else {
+        "INFERRED"
+    };
+    let s = |v: &str| Value::String(v.to_string());
+    let fields = [
+        ("id", s(&make_id(&[label]))),
+        ("label", s(label)),
+        ("nodes", Value::Array(members.collect())),
+        ("relation", s(relation)),
+        ("confidence", s(confidence)),
+        ("confidence_score", Value::Number(score)),
+    ];
+    Some(Value::Object(
+        fields.map(|(k, v)| (k.to_string(), v)).into(),
+    ))
 }

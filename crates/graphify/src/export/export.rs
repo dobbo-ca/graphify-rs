@@ -202,6 +202,52 @@ gostd::json_fields!(decode JsonGraph, "export.jsonGraph", {
     built_at_commit => "built_at_commit" omitempty,
 });
 
+#[derive(Default)]
+struct StoredHyper {
+    hyperedges: Value,
+    graph: Value,
+}
+
+gostd::json_fields!(decode StoredHyper, "export.storedHyper", {
+    hyperedges => "hyperedges",
+    graph => "graph",
+});
+
+/// Upstream `build._load_existing_graph`: the hyperedges of the graph.json at `path`, at the top
+/// level or under `graph`. None for a file that is absent or does not parse.
+pub fn read_hyperedges(path: &Path) -> Vec<Value> {
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
+    // An empty set, the usual case, needs no parse. The top-level key is near the end.
+    let empty = |w: &[u8]| data.windows(w.len()).rev().any(|x| x == w);
+    if empty(br#""hyperedges":[]"#) || empty(br#""hyperedges": []"#) {
+        return Vec::new();
+    }
+    let Ok(stored) = unmarshal::<StoredHyper>(&data) else {
+        return Vec::new();
+    };
+    let nested = match &stored.graph {
+        Value::Object(g) => g.get("hyperedges"),
+        _ => None,
+    };
+    match (&stored.hyperedges, nested) {
+        (Value::Array(h), _) | (_, Some(Value::Array(h))) => h.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// A hyperedge's `source_file`, empty when it has none.
+pub fn hyperedge_source(h: &Value) -> &str {
+    match h {
+        Value::Object(m) => match m.get("source_file") {
+            Some(Value::String(s)) => s,
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
 /// Go `confidenceScore` (`export.go:29`): a map, so an unknown confidence is 0.
 fn confidence_score(confidence: &str) -> f64 {
     match confidence {
@@ -369,7 +415,7 @@ pub(super) fn write_json(
     let nc = node_community(communities);
     let names = label_communities_by_hub(g, communities);
     let mut out = JsonGraph {
-        hyperedges: Some(Vec::new()),
+        hyperedges: Some(g.hyperedges.clone()),
         built_at_commit: built_at_commit.to_string(),
         ..JsonGraph::default()
     };
@@ -702,10 +748,9 @@ impl ShrinkGuard {
             // source, so a still-present directory must not block the shrink: mirrors upstream
             // skipping nodes with no file extractor.
             let on_disk = gostd::filepath::join(&[root, n.source_file.as_str()]);
-            let walk_excluded = excluded.iter().flat_map(|l| l.iter()).any(|e| {
-                *e == n.source_file || (e.ends_with('/') && n.source_file.starts_with(e.as_str()))
-            });
-            if !walk_excluded && fs::metadata(on_disk).is_ok_and(|m| m.is_file()) {
+            if !walk_excluded(excluded, &n.source_file)
+                && fs::metadata(on_disk).is_ok_and(|m| m.is_file())
+            {
                 // Source still on disk but absent from the corpus: excluded by a new ignore
                 // rule, not deleted. Fail closed so its nodes are not evicted.
                 return Err(Error::GraphShrink(format!(
@@ -718,6 +763,14 @@ impl ShrinkGuard {
         }
         Ok(())
     }
+}
+
+/// Whether the walk pruned or ignored `source`. `excluded` is as in [`ShrinkGuard::check`].
+pub fn walk_excluded(excluded: &[&[String]], source: &str) -> bool {
+    excluded
+        .iter()
+        .flat_map(|l| l.iter())
+        .any(|e| e == source || (e.ends_with('/') && source.starts_with(e.as_str())))
 }
 
 /// Whether a lost node is no content of its `source_file`: the node a `.sln` or a project file

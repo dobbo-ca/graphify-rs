@@ -1,0 +1,51 @@
+//! graph.json carries hyperedges and the cached semantic layer through `update` (#444, D-465,
+//! D-466). No backend: the test writes the semantic cache as `build --semantic` leaves it.
+
+mod common;
+
+use common::{TempDir, graphify, write};
+
+fn run(t: &TempDir, args: &[&str]) -> String {
+    let out = graphify(args)
+        .current_dir(t.join("."))
+        .output()
+        .expect("run graphify");
+    assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+    std::fs::read_to_string(t.join("graphify-out/graph.json")).expect("graph.json")
+}
+
+#[test]
+fn update_keeps_hyperedges_and_drops_dead_members() {
+    let t = TempDir::new();
+    write(&t.join("doc.md"), "# Doc\n\ntext\n");
+    write(&t.join("a.py"), "def a():\n    pass\n");
+    // On disk, but out of the corpus: its hyperedge must go.
+    write(&t.join(".graphifyignore"), "private.md\nsecret.md\n");
+    write(&t.join("private.md"), "# Private\n");
+    write(&t.join("secret.md"), "# Secret\n");
+    let graph = run(&t, &["build", "."]);
+    assert!(graph.contains(r#""id":"doc""#), "{graph}");
+
+    write(
+        &t.join("graphify-out/.graphify_semantic.json"),
+        r#"{"doc":{"hash":"old","nodes":[{"id":"concept_flux","label":"Flux"}],
+"edges":[{"source":"doc","target":"concept_flux","relation":"cites"}],
+"hyperedges":[{"id":"cached","nodes":["concept_flux","gone"]}]}}"#,
+    );
+    // A hyperedge of another file, as upstream writes one, and one whose file is gone.
+    let empty = r#""hyperedges":[]"#;
+    assert!(graph.contains(empty), "{graph}");
+    let prior = r#""hyperedges":[{"id":"prior","nodes":["a_py","gone"],"source_file":"a.py"},{"id":"deleted","nodes":["a_py"],"source_file":"x.py"},{"id":"ignored","nodes":["a_py"],"source_file":"private.md"},{"id":"sensitive","nodes":["a_py"],"source_file":"secret.md"}]"#;
+    write(
+        &t.join("graphify-out/graph.json"),
+        &graph.replace(empty, prior),
+    );
+
+    write(&t.join("b.py"), "def b():\n    pass\n");
+    let graph = run(&t, &["update", "."]);
+    let want = r#""hyperedges":[{"confidence":"INFERRED","id":"cached","nodes":["concept_flux"],"source_file":"doc.md"},{"id":"prior","nodes":["a_py"],"source_file":"a.py"}]"#;
+    assert!(graph.contains(want), "{graph}");
+
+    let graph = run(&t, &["cluster-only", "."]);
+    assert!(graph.contains(want), "{graph}");
+}
