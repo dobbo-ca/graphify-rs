@@ -692,7 +692,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".lua" | ".luau" => super::lua::extract_lua(rel, src),
         ".zig" => super::zig::extract_zig(rel, src),
         ".swift" => super::swift::extract_swift(rel, src),
-        ".md" | ".mdx" | ".markdown" | ".skill" => {
+        ".md" | ".mdx" | ".qmd" | ".markdown" | ".skill" => {
             Some(super::markdown::extract_markdown(rel, src))
         }
         ".sln" => super::xmlproj::extract_sln(rel, src),

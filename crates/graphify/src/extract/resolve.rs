@@ -6075,7 +6075,7 @@ impl<'a> Binder<'a, '_> {
 pub(crate) const IMP_PART: usize = 4096;
 
 /// Go `mdExts`: the markdown suffixes a link target may resolve to in the corpus.
-const MD_EXTS: [&str; 3] = [".md", ".mdx", ".markdown"];
+const MD_EXTS: [&str; 4] = [".md", ".mdx", ".qmd", ".markdown"];
 
 /// Go `mdCodeSymbol`: the identifier shape a backtick span must have to name a definition. D-158:
 /// `\` also separates (no leading one) and one trailing `()` is allowed.
