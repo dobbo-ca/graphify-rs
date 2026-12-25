@@ -41,8 +41,8 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV, RS_POINTER_METHODS,
-    RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path, rust_builtin,
+    RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
+    RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -3336,10 +3336,13 @@ struct RsCrates {
     rebound: HashSet<(String, String)>,
     /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
     twice: HashSet<String>,
-    /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
+    /// The method names that an `impl` of the corpus gives `Arc`, `Rc`, `Box` or another `std`
+    /// type that derefs ([`RS_DEREF_TYPES`]).
     pointer_methods: HashSet<String>,
     /// D-410: a method id to its file, `T.m` and each `impl` that gives it.
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
+    /// The methods of a trait's `impl` that call the type's own method of their name.
+    delegates: HashSet<String>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
     /// A type name to the files that declare it.
@@ -3460,12 +3463,6 @@ impl RsCrates {
             }
             me.mount(r, corpus);
             me.impls(r);
-            me.pointer_methods.extend(r.nodes.iter().filter_map(|n| {
-                let m = ["Arc.", "Rc.", "Box."]
-                    .iter()
-                    .find_map(|p| n.label.strip_prefix(p))?;
-                Some(m.strip_suffix("()")?.to_string())
-            }));
             let mut seen = HashSet::new();
             for d in &r.defs {
                 if !seen.insert(&d.id) {
@@ -3502,12 +3499,24 @@ impl RsCrates {
                 }
             }
         }
+        // A corpus type named `Ref` is not the `std` one.
+        me.pointer_methods = me
+            .by_label
+            .keys()
+            .filter_map(|l| l.split_once('.'))
+            .filter(|(ty, _)| {
+                RS_DEREF_TYPES.contains(ty)
+                    && (matches!(*ty, "Arc" | "Rc" | "Box") || !me.type_files.contains_key(*ty))
+            })
+            .map(|(_, m)| m.to_string())
+            .collect();
         me
     }
 
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
+        let mut delegating: HashSet<&str> = HashSet::new();
         for m in &r.rs_mods {
             let mut p = m.split('\t');
             match (p.next(), p.next()) {
@@ -3546,6 +3555,9 @@ impl RsCrates {
                     if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut()) {
                         i.owner = Some(key.to_string());
                     }
+                }
+                (Some(".r"), Some(label)) => {
+                    delegating.insert(label);
                 }
                 (Some(".P"), Some(name)) => {
                     self.procs.insert((r.file.clone(), name.to_string()));
@@ -3614,6 +3626,9 @@ impl RsCrates {
                 let ids = self.by_label.entry(label.to_string()).or_default();
                 if !contains(ids, &n.id) {
                     ids.push(n.id.to_string());
+                }
+                if delegating.contains(label) {
+                    self.delegates.insert(n.id.to_string());
                 }
                 self.methods.insert(
                     n.id.to_string(),
@@ -3905,6 +3920,7 @@ impl RsCrates {
                 }
         };
         if !same
+            || self.delegates.contains(id)
             || !impls.iter().any(|i| {
                 i.on != 'n'
                     && (i.of.is_empty() || self.trait_seen(caller, file, &i.of, near, corpus))

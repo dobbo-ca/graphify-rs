@@ -482,6 +482,44 @@ fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
     }
 }
 
+/// Each name that a `use` of the scope `n` binds to a path of this crate, with that path: `db` to
+/// `crate::db` for `use crate::db;`. Empty for a name bound to two paths.
+fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<String, String> {
+    let mut leaves = Vec::new();
+    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+        if c.kind() == "use_declaration"
+            && let Some(a) = c.child_by_field_name("argument")
+        {
+            use_leaves(a, "", src, &mut leaves);
+        }
+    }
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (name, path, orig) in leaves {
+        // A child `mod` of the name is what a path means.
+        if let Some(path) = rs_rooted(&path, mods)
+            && name != "*"
+            && !mods.contains(&name)
+        {
+            let full = format!("{path}::{orig}");
+            let at = out.entry(name).or_insert_with(|| full.clone());
+            if *at != full {
+                at.clear();
+            }
+        }
+    }
+    out
+}
+
+/// The `use` path `path` with its first segment read through `heads` ([`rs_use_heads`]): `db::sub`
+/// beside `use crate::db;` is `crate::db::sub`, not a crate out of the corpus.
+fn rs_through(path: String, heads: &HashMap<String, String>) -> String {
+    let (head, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
+    match heads.get(head).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}{rest}"),
+        None => path,
+    }
+}
+
 /// Whether the `use` or type path `path` starts in `std`.
 fn rs_std_path(path: &str) -> bool {
     let head = path.trim_start_matches(':').split("::").next();
@@ -538,6 +576,7 @@ fn rs_names_cfg(a: Node<'_>, src: &[u8]) -> bool {
 /// The `.T`, `.u` and `.g` facts of [`Result::rs_mods`] of the file `root`.
 fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let mods = rs_child_mods(root, src);
+    let heads = rs_use_heads(root, src, &mods);
     let mut cfg = false;
     let mut proc = false;
     for c in (0..root.child_count()).filter_map(|i| root.child(i)) {
@@ -612,6 +651,7 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                             use_leaves(a, "", src, &mut leaves);
                         }
                         for (mut name, path, orig) in leaves {
+                            let path = rs_through(path, &heads);
                             let written = path.clone();
                             // Two `as _` of one file are two traits, not one name.
                             if name == "_" {
@@ -726,6 +766,52 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
         }
     }
     out
+}
+
+/// Whether a block of `ups` may give a name of the type `t` another meaning than the file does: a
+/// `use` there binds it (`use crate::fake as db;` for `db::Pg`), or a statement macro is given it
+/// (`mk! { struct Row; }`).
+fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
+    let mut names = HashSet::new();
+    walk(Some(t), |x| {
+        if matches!(x.kind(), "identifier" | "type_identifier") {
+            names.insert(node_text(x, src).into_owned());
+        }
+        true
+    });
+    ups.iter().filter(|a| a.kind() == "block").any(|a| {
+        let mut items = Vec::new();
+        a.children(&mut items);
+        items.into_iter().any(|s| {
+            if s.kind() == "use_declaration" {
+                let mut leaves = Vec::new();
+                if let Some(arg) = s.child_by_field_name("argument") {
+                    use_leaves(arg, "", src, &mut leaves);
+                }
+                return leaves.iter().any(|(name, ..)| names.contains(name));
+            }
+            let m = match s.kind() {
+                "expression_statement" => s.named_child(0),
+                _ => Some(s),
+            };
+            let Some(m) = m.filter(|m| m.kind() == "macro_invocation") else {
+                return false;
+            };
+            let name = field_text(m, "macro", src);
+            let name = name.rsplit("::").next().unwrap_or("");
+            if macro_args_are_exprs(name) || macro_binds_nothing(name) {
+                return false;
+            }
+            let mut given = false;
+            walk(Some(m), |x| {
+                given |= x.kind() == "identifier"
+                    && x.parent().is_some_and(|p| p.kind() == "token_tree")
+                    && names.contains(&*node_text(x, src));
+                !given
+            });
+            given
+        })
+    })
 }
 
 /// Whether every segment of the path is `crate`, `self` or `super`.
@@ -1293,7 +1379,7 @@ const RS_GUARD_METHODS: [&str; 9] = [
 ];
 
 /// The `std` types that deref to their argument: a method call goes through them.
-const RS_DEREF_TYPES: [&str; 10] = [
+pub(crate) const RS_DEREF_TYPES: [&str; 10] = [
     "Arc",
     "Rc",
     "Box",
@@ -1448,6 +1534,43 @@ fn rs_wrapped(mut t: Node<'_>, src: &[u8]) -> bool {
             .rsplit("::")
             .next()
             .is_some_and(|n| RS_DEREF_TYPES.contains(&n))
+}
+
+/// Whether the method `m` of an `impl Tr for ty` calls `name` of `self` again: `self.name()`,
+/// `ty::name(self)`. Unless it is a recursion, `ty` then has a method of that name of its own,
+/// which `rustc` takes before the trait's.
+fn rs_delegates(m: Node<'_>, ty: &str, name: &str, src: &[u8]) -> bool {
+    let is_self = |x: Node<'_>| {
+        node_text(x, src)
+            .trim_start_matches(['(', '&', '*'])
+            .trim_end_matches(')')
+            == "self"
+    };
+    let mut hit = false;
+    walk(m.child_by_field_name("body"), |c| {
+        if c.kind() == "call_expression"
+            && let Some(f) = c.child_by_field_name("function")
+        {
+            hit |= match f.kind() {
+                "field_expression" => {
+                    field_text(f, "field", src) == name
+                        && f.child_by_field_name("value").is_some_and(is_self)
+                }
+                "scoped_identifier" => {
+                    let path = field_text(f, "path", src);
+                    let last = path.split('<').next().unwrap_or("").rsplit("::").next();
+                    field_text(f, "name", src) == name
+                        && (last == Some(ty) || path == "Self")
+                        && c.child_by_field_name("arguments")
+                            .and_then(|a| a.named_child(0))
+                            .is_some_and(is_self)
+                }
+                _ => false,
+            };
+        }
+        !hit
+    });
+    hit
 }
 
 /// Whether a node with the [`climb`] `ups` sits inside an `impl` or a trait declared within
@@ -1879,6 +2002,7 @@ impl Ex<'_> {
         let mut twice = Vec::new();
         let (mut cfg, mut glob, mut chosen) = (false, false, Vec::new());
         let mods = rs_child_mods(n, self.src);
+        let heads = rs_use_heads(n, self.src, &mods);
         // An item-level macro can declare what a glob would otherwise bring.
         let (mut globs, mut unsure) = (Vec::new(), false);
         for i in 0..n.child_count() {
@@ -1911,6 +2035,7 @@ impl Ex<'_> {
                 let mut leaves = Vec::new();
                 use_leaves(arg, "", self.src, &mut leaves);
                 for (name, path, orig) in leaves {
+                    let path = rs_through(path, &heads);
                     let path = match rs_rooted(&path, &mods) {
                         // Under an inline `mod`, `self` and `super` start at that module.
                         Some(p) => match rs_from_file(&p, self.mod_depth as usize) {
@@ -2097,10 +2222,20 @@ impl Ex<'_> {
         let (layers, inner) = self.layered.get(&at)?;
         ops.reverse();
         // `\x04`: the type inside or nothing.
-        let guard = !layers.ends_with('o')
-            && f.child_by_field_name("field")
-                .is_some_and(|m| RS_GUARD_METHODS.contains(&&*node_text(m, self.src)));
-        rs_opens(layers, &ops).then(|| format!("\x04{}", if guard { "" } else { inner }))
+        let guard = !layers.ends_with('o');
+        let method = field_text(f, "field", self.src);
+        let inner = match guard && RS_GUARD_METHODS.contains(&&*method) {
+            true => "",
+            false => inner,
+        };
+        // `\x02`: the guard is the receiver, so a trait's method on it comes first, as on a
+        // pointer. A `clone` and the like the guard passes on.
+        let held = guard
+            && !inner.is_empty()
+            && !inner.starts_with('\x02')
+            && !RS_POINTER_METHODS.contains(&&*method);
+        let held = if held { "\x02" } else { "" };
+        rs_opens(layers, &ops).then(|| format!("\x04{held}{inner}"))
     }
 
     /// The type that the one bound of `bounds` naming a trait of the corpus gives, as a key;
@@ -2370,7 +2505,8 @@ impl Ex<'_> {
                             // The body may bind the type name, or the type parameter, itself.
                             let ups = climb_in(f, &outer, n);
                             if n.kind() == "let_declaration"
-                                && (use_in_scope(&ups, bare, src)
+                                && (!ty.starts_with('\x07') && rs_block_hides(&ups, t, src)
+                                    || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)
                                     || bounds.contains_key(&written)
                                         && self.type_decls.contains_key(&written)
@@ -2797,6 +2933,9 @@ impl Ex<'_> {
                 }
                 if scoped {
                     mods.push(format!(".s\t{type_name}.{name}"));
+                }
+                if trait_.is_some() && rs_delegates(m, type_name, &name, self.src) {
+                    mods.push(format!(".r\t{type_name}.{name}"));
                 }
             }
         }

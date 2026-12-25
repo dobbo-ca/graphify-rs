@@ -5810,3 +5810,120 @@ fn test_rust_pub_crate_method_stops_at_its_package() {
     assert!(has_edge(&got, "inner()", "calls", "T.t()"));
     assert!(!has_edge(&got, "out()", "calls", "Pg.own()"));
 }
+
+// D-412 (#751): a corpus trait on a guard comes before the method of the type inside.
+#[test]
+fn test_rust_trait_on_a_guard_comes_before_the_inner_method() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} pub fn get(&self) {} }\n",
+    );
+    let ext = (
+        "src/ext.rs",
+        "use std::sync::MutexGuard;\npub trait G { fn flush(&mut self); }\nimpl<T> G for MutexGuard<'_, T> { fn flush(&mut self) {} }\n",
+    );
+    let head = "use std::sync::{Mutex, MutexGuard};\nuse crate::db::Pg;\nuse crate::ext::G;\n";
+    let chain = "pub struct S { db: Mutex<Pg> }\nimpl S { pub fn go(&self) { self.db.lock().unwrap().METHOD(); } }\n";
+    for (app, want) in [
+        (chain.replace("METHOD", "flush"), vec![]),
+        (chain.replace("METHOD", "get"), vec!["src/db.rs"]),
+        (
+            "fn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n".to_string(),
+            vec![],
+        ),
+    ] {
+        let app = format!("{head}{app}");
+        let files = [lib, db, ext, ("src/app.rs", app.as_str())];
+        let mut got = call_files(&files, "S.go()");
+        got.extend(call_files(&files, "go()"));
+        assert_eq!(got, want, "{app}");
+    }
+}
+
+// D-412 (#751): a trait method that calls `self.m()` shows that the outside type has its own `m`.
+#[test]
+fn test_rust_delegating_impl_of_an_outside_type_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod http;\npub mod app;\n");
+    let app = (
+        "src/app.rs",
+        "use reqwest::Client;\nuse crate::http::Http;\npub fn go(client: Client) { client.get(); }\n",
+    );
+    for (body, want) in [
+        ("self.get();", vec![]),
+        ("Client::get(self);", vec![]),
+        ("reqwest::Client::get(&self);", vec![]),
+        ("Self::get(self);", vec![]),
+        ("Http::get(self);", vec!["src/http.rs"]),
+        ("self.inner.get();", vec!["src/http.rs"]),
+        ("self.send();", vec!["src/http.rs"]),
+    ] {
+        let http = format!(
+            "use reqwest::Client;\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
+        );
+        let files = [lib, ("src/http.rs", http.as_str()), app];
+        assert_eq!(call_files(&files, "go()"), want, "{body}");
+    }
+}
+
+// D-413 (#751): a `use` through a name that another `use` binds, and one in a block.
+#[test]
+fn test_rust_use_through_a_used_name_or_in_a_block() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod fake;\npub mod other;\npub mod app;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\npub trait Repo { fn flush(&self); }\nimpl Repo for Pg { fn flush(&self) {} }\n",
+    );
+    let fake = ("src/fake.rs", "pub struct Pg;\n");
+    // The inherent method of another file, which `rustc` takes before the trait's.
+    let other = (
+        "src/other.rs",
+        "use crate::db;\nuse db::Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for (app, want) in [
+        (
+            "use crate::db::{Pg, Repo};\nfn go(p: Pg) { p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+        (
+            "use crate::db;\nuse db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+        (
+            "use crate::db;\nfn go() { use crate::fake as db; let p: db::Pg = make(); p.flush(); }\n",
+            vec![],
+        ),
+        (
+            "use crate::db;\nfn go() { let p: db::Pg = make(); p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+    ] {
+        let files = [lib, db, fake, other, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), want, "{app}");
+    }
+}
+
+// D-412 (#751): a type that a macro in a function body declares hides the one outside.
+#[test]
+fn test_rust_type_declared_by_a_macro_in_a_body_hides_the_outer_one() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Row;\nimpl Row { pub fn save(&self) {} }\n",
+    );
+    for (body, want) in [
+        ("mk! { struct Row; }", vec![]),
+        ("mk!(Row);", vec![]),
+        ("if a { mk! { struct Row(u8); } }", vec!["src/db.rs"]),
+        ("println!(\"{}\", Row);", vec!["src/db.rs"]),
+        ("trace!(n = 1);", vec!["src/db.rs"]),
+    ] {
+        let app =
+            format!("use crate::db::Row;\nfn go() {{ {body} let r: Row = make(); r.save(); }}\n");
+        let files = [lib, db, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, "go()"), want, "{body}");
+    }
+}
