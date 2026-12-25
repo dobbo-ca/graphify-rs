@@ -1,6 +1,6 @@
 //! Port of `maintenance.go`: `hook` and `watch`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -440,6 +440,9 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         let first = vec![OsString::from(&root)];
         (root, first)
     };
+    // Before the first update, so that a document edited during it is flagged.
+    let mut docs = HashMap::new();
+    watch_tick(Path::new(&root), &mut docs)?;
     cmd_update(&first, stdout, stderr)?;
     w!(stdout, "watching for changes (Ctrl-C to stop)…\n")?;
     // D-003: no signal handler (it needs FFI to libc), so SIGINT and SIGTERM end the process with
@@ -447,7 +450,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     // an update runs; sleeping after each pass is the same poll.
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let non_code = match watch_tick(Path::new(&root)) {
+        let non_code = match watch_tick(Path::new(&root), &mut docs) {
             Ok(Some(non_code)) => non_code,
             Ok(None) => continue,
             Err(e) => {
@@ -929,8 +932,13 @@ fn merge_driver_status(root: &Path) -> String {
     .to_string()
 }
 
-/// Go `watchTick`: whether any collected file differs from the cache on disk.
-fn watch_tick(root: &Path) -> Result<Option<bool>, Error> {
+/// Go `watchTick`: `Some` when a collected file differs from the cache on disk, or a document
+/// from `docs`; the value says whether a document did. `docs` holds the document hashes of the
+/// last tick: any other `update` rewrites the cache, which would hide the change.
+fn watch_tick(
+    root: &Path,
+    docs: &mut HashMap<String, Option<String>>,
+) -> Result<Option<bool>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let rep = detect::collect_files_report(root, workers).map_err(msg)?;
     let files = &rep.files;
@@ -947,6 +955,7 @@ fn watch_tick(root: &Path) -> Result<Option<bool>, Error> {
     let none = cache::StatEntry::default();
     let mut seen = HashSet::new();
     let (mut changed, mut non_code) = (false, false);
+    let mut now = HashMap::new();
     for f in files {
         // filepath.ToSlash is the identity on unix.
         seen.insert(f.as_str());
@@ -954,17 +963,21 @@ fn watch_tick(root: &Path) -> Result<Option<bool>, Error> {
         // The lossy name is only the cache key (D-008); I/O takes the raw path.
         let raw = rep.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
         // An unreadable file that was collected counts as a change.
-        if cache::hash_file(&root.join(raw), ps.unwrap_or(&none), ps.is_some())
-            .is_none_or(|(h, _, _)| prev.get(f).is_none_or(|e| e.hash != h))
-        {
-            changed = true;
-            // A saved query result under graphify-out is not the user's edit.
-            non_code |= detect::is_document(f) && !f.starts_with("graphify-out/");
+        let hash =
+            cache::hash_file(&root.join(raw), ps.unwrap_or(&none), ps.is_some()).map(|(h, _, _)| h);
+        changed |= hash
+            .as_ref()
+            .is_none_or(|h| prev.get(f).is_none_or(|e| e.hash != *h));
+        // A saved query result under graphify-out is not the user's edit.
+        if detect::is_document(f) && !f.starts_with("graphify-out/") {
+            non_code |= docs.get(f) != Some(&hash);
+            now.insert(f.clone(), hash);
         }
     }
+    *docs = now;
     // A previously-graphed file was removed: no flag, the rebuild drops its nodes.
     changed |= prev.keys().any(|f| !seen.contains(f.as_str()));
-    Ok(changed.then_some(non_code))
+    Ok((changed || non_code).then_some(non_code))
 }
 
 #[cfg(test)]
