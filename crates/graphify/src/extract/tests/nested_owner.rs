@@ -1428,7 +1428,7 @@ fn test_java_qualified_nested_type_starts_in_scope() {
 }
 
 /// `View.Listener` of a `View` outside the corpus, or of one that has no such member, is no other
-/// `Listener`, and an inherited call through a nested base stays unbound.
+/// `Listener`. #931: a call finds the method that a nested base declares.
 #[test]
 fn test_java_unproven_qualified_nested_type_stays_a_stub() {
     let got = java_type_edges(&[
@@ -1453,6 +1453,7 @@ fn test_java_unproven_qualified_nested_type_stays_a_stub() {
     assert_eq!(
         got,
         [
+            "calls Kid.go() -> d/Holder.java:L2",
             "implements Client -> -",
             "inherits Kid -> d/Holder.java:L2",
             "references Client.k() -> -",

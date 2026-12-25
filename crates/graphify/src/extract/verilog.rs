@@ -28,6 +28,10 @@ pub(crate) fn extract_verilog(rel: &str, src: &[u8]) -> Option<Result> {
         b.verilog_instances(root, src);
         // D-200: classes are read from the text, as upstream does.
         b.sv_classes(&crate::detect::go_lossy(src));
+        // #933: the calls of an out-of-class body whose class is not in the file have no caller.
+        let ids: HashSet<&str> = b.res.nodes.iter().map(|n| n.id.as_str()).collect();
+        let text = &b.res.call_text;
+        (b.res.calls).retain(|c| ids.contains(text[c.caller_id as usize].as_str()));
         b.res
     })
 }
@@ -49,6 +53,14 @@ impl Builder {
                 // Top-level functions/tasks/classes are wrapped in this node.
                 "package_or_generate_item_declaration" | "package_export_declaration" => {
                     self.verilog_items(c, src)
+                }
+                // #933: a module the grammar cannot parse is an ERROR node with its items in it. Its
+                // tasks and functions are the file's, as upstream's, but no call from another file
+                // names them.
+                "ERROR" => self.verilog_items(c, src),
+                "module_or_generate_item" => {
+                    let file_id = self.file_id.clone();
+                    self.verilog_module_subs(c, &file_id, "", src);
                 }
                 _ => {}
             }
@@ -99,6 +111,11 @@ impl Builder {
                         module = self.id(&[&name]);
                     }
                 }
+                // #933: `do_it();` in a statement, a call that the grammar reads as an instance
+                // without a name.
+                "checker_instantiation"
+                    if child_of_kind(n, "name_of_instance")
+                        .is_some_and(|i| trim_space(&node_text(i, src)).is_empty()) => {}
                 "module_instantiation" | "checker_instantiation" if !module.is_empty() => {
                     let ty = match n.child_by_field_name("module_type") {
                         Some(t) => trim_space(&node_text(t, src)).to_string(),
@@ -166,6 +183,9 @@ impl Builder {
             _ => true,
         });
         for c in subs {
+            if method_body(c, src).is_some() {
+                continue;
+            }
             let name = subroutine_name(c, src);
             if name.is_empty() {
                 continue;
@@ -200,6 +220,14 @@ impl Builder {
     /// Go `verilogSubroutine` records a top-level function/task as a definition and its
     /// internal call sites.
     fn verilog_subroutine(&mut self, n: Node<'_>, src: &[u8]) {
+        // #933: the class pass makes the node of the method.
+        if let Some((class, method)) = method_body(n, src) {
+            if !method.is_empty() {
+                let id = self.id(&[&self.id(&[&class]), &method]);
+                self.verilog_calls(Some(n), &id, src);
+            }
+            return;
+        }
         let name = subroutine_name(n, src);
         if name.is_empty() {
             return;
@@ -299,6 +327,29 @@ fn subroutine_name(n: Node<'_>, src: &[u8]) -> String {
         true
     });
     name
+}
+
+/// #933: the class and the method of an out-of-class body, `function int Base::size();`. The
+/// grammar takes the class for the name and leaves `::size` in an ERROR node.
+fn method_body(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
+    let body = (0..n.child_count())
+        .filter_map(|i| n.child(i))
+        .find(|c| c.kind().ends_with("_body_declaration"))?;
+    let kids: Vec<_> = (0..body.child_count())
+        .filter_map(|i| body.child(i))
+        .collect();
+    let at = kids
+        .iter()
+        .position(|c| matches!(c.kind(), "function_identifier" | "task_identifier"))?;
+    let rest = kids.get(at + 1).filter(|c| c.kind() == "ERROR")?;
+    let sep = child_of_kind(*rest, "::")?;
+    let mut method = String::new();
+    for c in (0..rest.child_count()).filter_map(|i| rest.child(i)) {
+        if c.start_byte() > sep.start_byte() && method.is_empty() {
+            method = first_simple_ident(Some(c), src);
+        }
+    }
+    Some((first_simple_ident(Some(kids[at]), src), method))
 }
 
 /// Go `firstIdentIn` returns the simple_identifier text of the first descendant of n

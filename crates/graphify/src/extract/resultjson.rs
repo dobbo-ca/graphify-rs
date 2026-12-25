@@ -51,6 +51,9 @@ impl Result {
             if d.extension {
                 boolean(b, r#","Extension":"#, true);
             }
+            if d.private {
+                boolean(b, r#","Private":"#, true);
+            }
             b.push(b'}');
             Ok(())
         })?;
@@ -234,6 +237,7 @@ impl Result {
             (r#","RazorInjects":"#, &self.razor_injects),
             (r#","JlBase":"#, &self.jl_base),
             (r#","PathRefs":"#, &self.path_refs),
+            (r#","JsonRefs":"#, &self.json_refs),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

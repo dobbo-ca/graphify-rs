@@ -30,6 +30,7 @@ mod javascript;
 mod jsmodules;
 mod jsnew;
 mod json;
+mod json_resolve;
 mod jsworkspace;
 mod julia;
 pub mod kinds;

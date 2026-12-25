@@ -2346,3 +2346,156 @@ fn an_arduino_sketch_is_cpp() {
     assert!(has(&edges, "sketch.ino", "imports", "blink.h"), "{edges:?}");
     assert!(has(&edges, "setup()", "calls", "blink()"), "{edges:?}");
 }
+
+#[test]
+fn test_a_class_template_specialization_is_a_type_of_its_own_932() {
+    let (nodes, edges) = crate::extract::tests::util::resolve_src(&[(
+        "a.cpp",
+        "class Dep {};\ntemplate <class T> class Box { public: void put(T t) {} };\ntemplate <> class Box< int > : public Dep { public: Box() {} void put(int t) { only(); } void only() {} int size_; void later(); };\ntemplate <class T> class Box<T*> { public: void ptr() {} };\nvoid Box<int>::later() { only(); }\nclass User { Box<int> f_; void go() { f_.only(); } };\n",
+    )]);
+    for label in ["Box", "Box<int>", "Box<T*>"] {
+        assert!(
+            nodes.contains(&["a.cpp".to_string(), label.to_string()]),
+            "{label}: {nodes:?}"
+        );
+    }
+    let has = |s: &str, r: &str, t: &str| {
+        edges.contains(&[format!("a.cpp:{s}"), r.to_string(), format!("a.cpp:{t}")])
+    };
+    for [s, r, t] in [
+        ["Box", "method", "Box.put()"],
+        ["Box<int>", "inherits", "Dep"],
+        ["Box<int>", "contains", "Box<int>.Box()"],
+        ["Box<int>", "method", "Box<int>.put()"],
+        ["Box<int>", "method", "Box<int>.only()"],
+        ["Box<int>", "method", "Box<int>.later()"],
+        ["Box<int>", "defines", "size_"],
+        ["Box<T*>", "method", "Box<T*>.ptr()"],
+        ["Box<int>.put()", "calls", "Box<int>.only()"],
+        ["Box<int>.later()", "calls", "Box<int>.only()"],
+        ["User.go()", "calls", "Box<int>.only()"],
+    ] {
+        assert!(has(s, r, t), "{s} {r} {t}; got {edges:#?}");
+    }
+    let of_box = edges.iter().filter(|e| e[0] == "a.cpp:Box");
+    assert_eq!(of_box.count(), 1, "{edges:#?}");
+}
+
+#[test]
+fn test_an_out_of_line_member_of_a_specialization_in_a_header_932() {
+    let methods = |header: &str, head: &str| -> Vec<String> {
+        let def = format!("#include \"box.h\"\n{head}void Box<int>::put(int t) {{}}\n");
+        let (_, edges) =
+            crate::extract::tests::util::resolve_src(&[("box.h", header), ("box.cpp", &def)]);
+        (edges.iter())
+            .filter(|e| e[1] == "method")
+            .map(|e| format!("{} {}", e[0], e[2]))
+            .collect()
+    };
+    let primary = "template <class T> class Box { public: void put(T t); };\n";
+    assert_eq!(
+        methods(
+            &format!("{primary}template <> class Box<int> {{ public: void put(int t); }};\n"),
+            ""
+        ),
+        [
+            "box.h:Box box.h:Box.put()",
+            "box.h:Box<int> box.h:Box<int>.put()"
+        ]
+    );
+    // A member specialization of the primary.
+    assert_eq!(
+        methods(primary, "template <> "),
+        ["box.h:Box box.cpp:Box.put()", "box.h:Box box.h:Box.put()"]
+    );
+}
+
+/// The `calls` and `inherits` edges of `files`, without the paths.
+fn calls_of(files: &[(&str, &str)]) -> Vec<String> {
+    let (_, edges) = crate::extract::tests::util::resolve_src(files);
+    let name = |s: &str| s.split_once(':').map_or(s, |p| p.1).to_string();
+    let edges = edges
+        .iter()
+        .filter(|e| e[1] == "calls" || e[1] == "inherits");
+    let mut out: Vec<String> = edges
+        .map(|e| format!("{} {} {}", name(&e[0]), e[1], name(&e[2])))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn test_a_member_specialization_keeps_its_callers_932() {
+    assert_eq!(
+        calls_of(&[
+            (
+                "m.h",
+                "template <class T> class Matrix { public:\n void fill(T v);\n T sum() const;\n};\n"
+            ),
+            (
+                "m.cpp",
+                "#include \"m.h\"\ntemplate <> void Matrix<float>::fill(float v) { }\ntemplate <> float Matrix<float>::sum() const { return 1; }\ntemplate <> void Matrix<double>::fill(double v) { }\n"
+            ),
+            (
+                "use.cpp",
+                "#include \"m.h\"\nfloat run() { Matrix<float> m; m.fill(1.f); return m.sum(); }\nstruct H { Matrix<double> m_; void go() { m_.fill(2.0); } };\n"
+            ),
+        ]),
+        [
+            "H.go() calls Matrix.fill()",
+            "run() calls Matrix.fill()",
+            "run() calls Matrix.sum()"
+        ]
+    );
+}
+
+#[test]
+fn test_a_receiver_typed_as_a_specialization_of_a_header_932() {
+    let head = "namespace n { struct K {}; }\ntemplate <class T> struct Enc { void mem() {} };\ntemplate <> struct Enc<int> { void mem() {} void aux() {} };\ntemplate <> struct Enc<n::K> { void mem() {} void ns() {} };\ntemplate <class T> struct Enc<T*> { void mem() {} };\ntemplate <> struct Enc<long> { void out(); };\n";
+    let body = "void b(Enc< int >& e) { e.mem(); e.aux(); }\nstruct Hold { Enc<n::K> e_; void go() { e_.mem(); e_.ns(); } };\nusing namespace n;\nvoid c() { Enc<K> e; e.mem(); }\nvoid d(Enc<char> e) { e.mem(); }\nvoid p(Enc<char*> e) { e.mem(); }\nusing EI = Enc<int>;\nvoid a() { EI e; e.aux(); }\nvoid o(Enc<long>* e) { e->out(); }\nvoid s() { Enc<n::K>::ns(); }\nstruct Der : Enc<n::K> { void z() { mem(); ns(); } };\n";
+    let want = [
+        "Der inherits Enc<n::K>",
+        "Der.z() calls Enc<n::K>.mem()",
+        "Der.z() calls Enc<n::K>.ns()",
+        "Hold.go() calls Enc<n::K>.mem()",
+        "Hold.go() calls Enc<n::K>.ns()",
+        "a() calls Enc<int>.aux()",
+        "b() calls Enc<int>.aux()",
+        "b() calls Enc<int>.mem()",
+        "c() calls Enc<n::K>.mem()",
+        "d() calls Enc.mem()",
+        "o() calls Enc<long>.out()",
+        "s() calls Enc<n::K>.ns()",
+    ];
+    let include = |s: &str| format!("#include \"enc.h\"\n{s}");
+    let out = include("void Enc<long>::out() {}\n");
+    let two = [
+        ("enc.h", head),
+        ("enc.cpp", &out),
+        ("use.cpp", &include(body)),
+    ];
+    assert_eq!(calls_of(&two), want);
+    assert_eq!(calls_of(&[("a.cpp", &format!("{head}{body}"))]), want);
+}
+
+#[test]
+fn test_an_out_of_line_constructor_of_a_specialization_932() {
+    let (_, edges) = crate::extract::tests::util::resolve_src(&[
+        (
+            "b.h",
+            "template <class T> class Box {};\ntemplate <> class Box<int> { public: Box(); ~Box(); };\n",
+        ),
+        (
+            "b.cpp",
+            "#include \"b.h\"\nBox<int>::Box() {}\nBox<int>::~Box() {}\n",
+        ),
+    ]);
+    for name in ["Box", "~Box"] {
+        let to = format!("b.cpp:Box<int>::{name}()");
+        let of: Vec<_> = (edges.iter())
+            .filter(|e| e[0] == "b.h:Box<int>" && e[2] == to)
+            .map(|e| e[1].as_str())
+            .collect();
+        assert_eq!(of, ["contains"], "{name}: {edges:?}");
+    }
+}

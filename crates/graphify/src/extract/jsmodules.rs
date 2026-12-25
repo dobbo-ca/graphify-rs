@@ -51,6 +51,8 @@ pub(crate) struct JsMods<'a> {
     default_objs: HashMap<String, HashMap<String, String>>,
     /// File -> its re-exports.
     reex: HashMap<String, Vec<JsRe>>,
+    /// #925: file -> the `Y` of each `export { X as Y }` of its own X -> X.
+    renamed: HashMap<String, HashMap<String, String>>,
     /// File -> index in `results`, made by `is_fn`.
     by_file: Option<HashMap<String, usize>>,
     /// #863: the id of `ns` in `export * as ns from './m'` -> the file of `./m`, and whether only
@@ -79,6 +81,7 @@ impl<'a> JsMods<'a> {
             defaults: HashMap::new(),
             default_objs: HashMap::new(),
             reex: HashMap::new(),
+            renamed: HashMap::new(),
             spaces: HashMap::new(),
             by_file: None,
             exp: HashMap::new(),
@@ -195,6 +198,10 @@ impl<'a> JsMods<'a> {
             }
             // A name of the file itself hides `export *` too.
             if !imported {
+                if local != as_ && !self.local_of(&r.file, local).is_empty() {
+                    let of = self.renamed.entry(r.file.clone()).or_default();
+                    of.entry(as_.to_string()).or_insert(local.to_string());
+                }
                 self.reex.entry(r.file.clone()).or_default().push(JsRe {
                     as_: as_.to_string(),
                     ..JsRe::default()
@@ -239,7 +246,8 @@ impl<'a> JsMods<'a> {
         let own = if name == "default" {
             self.defaults.get(file).cloned().unwrap_or_default()
         } else {
-            name.to_string()
+            let renamed = self.renamed.get(file).and_then(|m| m.get(name));
+            renamed.map_or(name, String::as_str).to_string()
         };
         let ids = type_defs(self.local_of(file, &own), &own, self.id_file);
         if !own.is_empty() && !ids.is_empty() {
@@ -452,6 +460,17 @@ impl<'a> JsMods<'a> {
     pub(crate) fn required(&self, r: &Result, spec: &str) -> Option<String> {
         let im = r.imps.iter().find(|im| !im.export && im.spec == spec)?;
         self.target(im).filter(|(_, ws)| !ws).map(|(f, _)| f)
+    }
+
+    /// #925: the file of the module `spec` that `r` takes a value from.
+    pub(crate) fn file_of(&self, r: &Result, spec: &str) -> Option<String> {
+        let im = Imp {
+            file: r.file.clone(),
+            spec: spec.to_string(),
+            rel: spec.starts_with('.'),
+            ..Imp::default()
+        };
+        self.target(&im).map(|(f, _)| f)
     }
 
     /// graphify-rs-0gc.2: whether `id` is a value def (a const) of a JS/TS file.

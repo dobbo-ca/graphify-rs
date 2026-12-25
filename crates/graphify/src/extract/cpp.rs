@@ -35,6 +35,8 @@ struct Cpp {
     stub_ids: HashSet<String>,
     /// #848: the id of each specialization, by its name with the arguments.
     spec_ids: HashMap<String, String>,
+    /// #932: the names of the class template specializations defined so far (`Box<int>`).
+    spec_types: HashSet<String>,
     /// The enumerators seen so far, emitted once the whole file is read.
     late_enums: Vec<LateEnum>,
     /// The variables seen so far, emitted once the whole file is read.
@@ -189,6 +191,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             out_of_line: HashSet::new(),
             stub_ids: HashSet::new(),
             spec_ids: HashMap::new(),
+            spec_types: HashSet::new(),
             late_enums: Vec::new(),
             late_globals: Vec::new(),
             ns: Vec::new(),
@@ -652,26 +655,39 @@ impl Cpp {
     /// `Server::start`). Out-of-line definitions whose declarator names a scope are scoped under
     /// that type so they share the type's method node.
     fn cpp_func(&mut self, n: Node<'_>, src: &[u8]) {
-        let (scope, mut name) = cpp_declarator_name(n.child_by_field_name("declarator"), src);
+        let (mut scope, mut name) = cpp_declarator_name(n.child_by_field_name("declarator"), src);
         let spec = cpp_specialization(n, src);
+        // #932: `void Box<int>::f() {..}` is a member of the specialization `Box<int>`.
+        let spec_scope = self.cpp_spec_scope(n, src);
+        if let Some(s) = &spec_scope {
+            scope.clone_from(s);
+        }
         if name.is_empty() && spec.is_none() {
             return;
         }
         if !scope.is_empty() {
             let scope_name = scope.clone();
-            let class = scope.rsplit("::").next().unwrap_or(&scope);
+            let class = match &spec_scope {
+                Some(s) => s,
+                None => scope.rsplit("::").next().unwrap_or(&scope),
+            };
             self.out_of_line.insert((class.to_string(), name.clone()));
             let mid = self.b.id(&[&scope, &name]);
             // D-203: upstream labels the out-of-line definition of a constructor or destructor
             // `Scope::name()` (the class body makes no method of them). An ordinary method
             // keeps `Scope.name()` (D-180).
-            let ctor = name.starts_with('~') || scope.rsplit("::").next() == Some(&name);
+            let ctor = name.starts_with('~') || cpp_base_name(class) == name;
             let sep = if ctor { "::" } else { "." };
             self.b
                 .add_node(&mid, &format!("{scope}{sep}{name}()"), line(n));
             // The full qualifier (`net::io` for `net::io::f`): the function lies there if it is a
             // namespace.
             self.qual = cpp_scope_chain(n.child_by_field_name("declarator"), src);
+            if let Some(s) = &spec_scope {
+                self.qual
+                    .truncate(self.qual.rfind("::").map_or(0, |i| i + 2));
+                self.qual.push_str(s);
+            }
             // B12: a definition of a member a header declares may fold into the declaration
             // (`Y` facts, see `cpp_resolve`). Every one counts, also where the file declares
             // the class: the resolver drops those of a file that defines it.
@@ -757,6 +773,33 @@ impl Cpp {
         }
         self.cpp_calls(n, &id, src);
         self.qual.clear();
+    }
+
+    /// #932: the name of the specialization that the out-of-line member definition `n` is of
+    /// (`Box<int>` for `void Box<int>::f() {..}`), when the file defines it. With no `template`
+    /// before it, it can also be one of another file; the resolver takes the primary when none is.
+    /// `template <> void Box<int>::f() {..}` is a member of the primary.
+    fn cpp_spec_scope(&self, n: Node<'_>, src: &[u8]) -> Option<String> {
+        let mut d = n.child_by_field_name("declarator")?;
+        while d.kind() != "qualified_identifier" {
+            d = d
+                .child_by_field_name("declarator")
+                .or_else(|| first_named(d))?;
+        }
+        while let Some(x) = d.child_by_field_name("name")
+            && x.kind() == "qualified_identifier"
+        {
+            d = x;
+        }
+        let full = cpp_template_name(d.child_by_field_name("scope"), src)?;
+        if self.spec_types.contains(&full) {
+            return Some(full);
+        }
+        let primary = cpp_base_name(&full);
+        (n.parent()
+            .is_none_or(|p| p.kind() != "template_declaration")
+            && !self.b.seen.contains(&self.b.plain_id(&[primary])))
+        .then_some(full)
     }
 
     /// Go `cppSignature`: records a references edge from the function id to the types its
@@ -914,9 +957,23 @@ impl Cpp {
     /// scoped to that type, takes the first free one, and only the type contains it. Returns the
     /// id of the type node.
     fn cpp_type_in(&mut self, n: Node<'_>, src: &[u8], outer: Option<&str>) -> Option<String> {
-        let name = cpp_name_text(n.child_by_field_name("name"), src);
+        let mut name = cpp_name_text(n.child_by_field_name("name"), src);
         if name.is_empty() {
             return None;
+        }
+        // #932: `template <> class Box<int> {..}` is a type of its own, named with its arguments.
+        if n.child_by_field_name("body").is_some()
+            && let Some(full) = cpp_template_name(n.child_by_field_name("name"), src)
+        {
+            // A partial one: with its parameters as `\x01`, for `CppTypes::spec`.
+            let glob = cpp_words(&full)
+                .map(|w| if self.t_params.contains(w) { "\x01" } else { w })
+                .collect::<String>();
+            if glob != full {
+                self.b.res.cpp_types.push(format!("E\t{glob}"));
+            }
+            self.spec_types.insert(full.clone());
+            name = full;
         }
         let type_id = match outer {
             None => {
@@ -972,13 +1029,15 @@ impl Cpp {
                 let bname = cpp_name_text(Some(base), src);
                 // A qualified base (`ext::Base`) is not the corpus class `Base`.
                 let written = if base.kind() == "qualified_identifier" {
-                    node_text(base, src).into_owned()
+                    cpp_fold_spaces(&node_text(base, src))
                 } else {
-                    bname.clone()
+                    cpp_template_name(Some(base), src).unwrap_or_else(|| bname.clone())
                 };
                 self.b.res.cpp_types.push(format!("B\t{name}\t{written}"));
                 if !self.t_params.contains(&bname) {
-                    self.b.ref_(&type_id, &bname, "inherits", false, line(n));
+                    // The arguments: the base can be a specialization.
+                    let args = if written.ends_with('>') { &written } else { "" };
+                    self.b.ref_q(&type_id, &bname, "inherits", args, line(n));
                 }
                 if base.kind() == "qualified_identifier" {
                     match base.child_by_field_name("name") {
@@ -1098,7 +1157,7 @@ impl Cpp {
         }
         let mid = self.b.id(&[&self.scope, &mname]);
         self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
-        let ctor = mname.starts_with('~') || mname == name;
+        let ctor = mname.starts_with('~') || mname == cpp_base_name(name);
         self.b.res.edges.push(Edge {
             source: type_id.into(),
             target: (&mid).into(),
@@ -1167,7 +1226,12 @@ impl Cpp {
                         format!("~{inner}")
                     };
                 }
-                n
+                if self.t_params.contains(&n) {
+                    return String::new();
+                }
+                // #932: the arguments stay; the resolver drops them unless they name a
+                // specialization.
+                cpp_template_name(Some(t), src).unwrap_or(n)
             }
             _ => String::new(),
         };
@@ -1483,7 +1547,7 @@ impl Cpp {
                 done.insert(key, mid);
                 continue;
             }
-            let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
+            let ctor_or_dtor = d.name.starts_with('~') || d.name == cpp_base_name(&d.owner);
             let mid = self.cpp_free_id(
                 &[&d.key, &d.name],
                 if ctor_or_dtor { "dtor" } else { "decl" },
@@ -2451,6 +2515,61 @@ fn cpp_specialization(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
     let name = node_text(f.child_by_field_name("name")?, src).into_owned();
     let args = node_text(f.child_by_field_name("arguments")?, src);
     Some((name, gostd::strings::fields(&args).join(" ")))
+}
+
+/// The template type `n` with its arguments, in one spelling; `None` for any other name.
+fn cpp_template_name(n: Option<Node<'_>>, src: &[u8]) -> Option<String> {
+    let n = n.filter(|n| n.kind() == "template_type" && !n.has_error())?;
+    Some(cpp_fold_spaces(&node_text(n, src)))
+}
+
+fn cpp_word(c: char) -> bool {
+    c == '_' || gostd::unicode::is_letter(c) || gostd::unicode::is_number(c)
+}
+
+/// The one spelling of a type name: a space only between two words and after a comma.
+pub(super) fn cpp_fold_spaces(name: &str) -> String {
+    let (mut out, mut gap) = (String::new(), false);
+    for c in name.chars() {
+        if gostd::unicode::is_space(c) {
+            gap = true;
+            continue;
+        }
+        if out.ends_with(',') || gap && cpp_word(c) && out.ends_with(cpp_word) {
+            out.push(' ');
+        }
+        out.push(c);
+        gap = false;
+    }
+    out
+}
+
+/// The words of a type name (`n::K` is one) and each character between them.
+pub(super) fn cpp_words(name: &str) -> impl Iterator<Item = &str> {
+    let word = |c: char| c == ':' || cpp_word(c);
+    name.split_inclusive(move |c| !word(c)).flat_map(move |s| {
+        let end = s.trim_end_matches(|c| !word(c)).len();
+        [&s[..end], &s[end..]].into_iter().filter(|s| !s.is_empty())
+    })
+}
+
+/// The name of a type without its template arguments.
+pub(super) fn cpp_base_name(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name)
+}
+
+/// The type `name` split after its qualifier: `n::` and `Box<n::K>`.
+pub(super) fn cpp_split_qual(name: &str) -> (&str, &str) {
+    let (mut depth, mut at) = (0, 0);
+    for (i, c) in name.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ':' if depth == 0 => at = i + 1,
+            _ => {}
+        }
+    }
+    name.split_at(at)
 }
 
 /// The whole qualifier of an out-of-line definition (`net::io` for `net::io::f`).

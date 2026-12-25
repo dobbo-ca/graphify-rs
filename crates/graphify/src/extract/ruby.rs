@@ -15,6 +15,7 @@ use arborist_grammars::ruby;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
+use super::javascript::TS_RETURNED_RECV;
 use super::lua::first_named;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Relation, file_of, rel};
@@ -77,6 +78,7 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
             members,
             ns: Vec::new(),
             singleton: false,
+            module_fn: false,
             types: HashMap::new(),
         };
         rb.walk(root, None, false, src);
@@ -99,6 +101,8 @@ struct Rb {
     ns: Vec<String>,
     /// Inside `class << self`: its methods are class methods.
     singleton: bool,
+    /// Inside a module with `module_function` or `extend self`: its methods are called on it.
+    module_fn: bool,
     /// The start byte of each class and module -> its node id and qualified name.
     types: HashMap<usize, (String, String)>,
 }
@@ -230,6 +234,7 @@ impl Rb {
             self.ruby_calls(ruby_body(n), &id, false, false, src);
             return;
         };
+        let class_method = self.singleton || n.kind() == "singleton_method";
         let mid = self.b.id(&[type_name, &name]);
         self.b
             .add_node(&mid, &format!("{type_name}.{name}()"), line(n));
@@ -246,9 +251,9 @@ impl Rb {
             id: (&mid).into(),
             name: name.into(),
             file: (&self.b.file).into(),
+            is_static: class_method || self.module_fn,
             ..Def::default()
         });
-        let class_method = self.singleton || n.kind() == "singleton_method";
         self.ruby_calls(ruby_body(n), &mid, true, class_method, src);
     }
 
@@ -337,11 +342,27 @@ impl Rb {
         }
         let depth = self.ns.len();
         self.ns.extend(segments);
+        let module_fn = n.kind() == "module"
+            && (0..body.child_count())
+                .filter_map(|i| body.child(i))
+                .any(|c| match c.kind() {
+                    "identifier" => node_text(c, src) == "module_function",
+                    "call" => match &*field_text(c, "method", src) {
+                        "module_function" => true,
+                        "extend" => {
+                            field_text(c, "arguments", src).trim_matches(['(', ')']) == "self"
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                });
+        let outer_fn = std::mem::replace(&mut self.module_fn, module_fn);
         for i in 0..body.child_count() {
             if let Some(m) = body.child(i) {
                 self.walk(m, Some((&type_id, &name)), true, src);
             }
         }
+        self.module_fn = outer_fn;
         self.ns.truncate(depth);
     }
 
@@ -616,7 +637,10 @@ fn ruby_require(
         }
         return;
     }
-    if !caller_id.is_empty() {
+    // #928: `include Mod` in a class body is `Module#include` (D-231), no method of the corpus.
+    let mixin = matches!(&*name, "include" | "extend" | "prepend")
+        && n.child_by_field_name("receiver").is_none();
+    if !caller_id.is_empty() && !mixin {
         ruby_record_call(b, n, caller_id, ruby_methods, src);
     }
 }
@@ -716,8 +740,11 @@ impl RbConsts {
 /// D-266: `Repo.new` in a method or function is a call of the class `Repo` (upstream
 /// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
 /// one (`::Repo` is it). None or several bind nothing, nor does one in a namespace that does not
-/// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`.
-pub(crate) fn ruby_new_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
+/// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`. In
+/// `class Rack::Request` only that class encloses it, not `Rack` (`Module.nesting`, #928).
+/// #928: `App::Utils.clean` is likewise a call of the class or module method `clean` of the one
+/// path found; a method that only an instance has gives no edge.
+pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
     let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
     // last segment -> (path, id) of each class
     let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
@@ -735,43 +762,80 @@ pub(crate) fn ruby_new_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             }
         }
     }
+    // (class or module, name) -> the method it is called on for
+    let mut methods: HashMap<(&str, &str), &str> = HashMap::new();
+    for r in ruby() {
+        let fns: HashMap<&str, &str> = (r.defs.iter().filter(|d| d.is_static))
+            .map(|d| (d.id.as_str(), d.name.as_str()))
+            .collect();
+        for e in r.edges.iter().filter(|e| e.relation == Relation::METHOD) {
+            if let Some(name) = fns.get(e.target.as_str()) {
+                methods.insert((&e.source, name), &e.target);
+            }
+        }
+    }
     let mut out = Vec::new();
     for r in ruby() {
-        let Some(new) = r.call_text.iter().position(|t| t == "new") else {
-            continue;
-        };
         let labels: HashMap<&str, &str> = r
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.label.as_str()))
             .collect();
-        for c in r.calls.iter().filter(|c| c.callee as usize == new) {
+        // class or module, method -> the one around it; "" when bodies of it are in two.
+        let mut outer: HashMap<&str, &str> = HashMap::new();
+        for e in
+            (r.edges.iter()).filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
+        {
+            let at = outer.entry(&e.target).or_insert(&e.source);
+            if *at != e.source.as_str() {
+                *at = "";
+            }
+        }
+        for c in &r.calls {
             let c = r.call(c);
             let name = c.recv.strip_prefix("::").unwrap_or(&c.recv);
             // A call in a class body has no function to come from.
-            let Some(caller) = labels
+            let in_def = labels
                 .get(c.caller_id.as_str())
-                .and_then(|l| l.strip_suffix("()"))
-                .filter(|_| is_const(name))
-            else {
+                .is_some_and(|l| l.ends_with("()"));
+            if !in_def || !is_const(name) {
                 continue;
-            };
+            }
             let last = name.rsplit("::").next().unwrap_or_default();
-            let mut hits = classes.get(last).into_iter().flatten().filter(|(p, _)| {
+            let hits = classes.get(last).into_iter().flatten().filter(|(p, _)| {
                 p.strip_suffix(name)
                     .is_some_and(|ns| ns.is_empty() || name == c.recv && ns.ends_with("::"))
             });
-            let (Some((path, id)), None) = (hits.next(), hits.next()) else {
+            let hits: Vec<_> = hits.collect();
+            let Some((path, _)) = hits.first() else {
                 continue;
             };
+            // A type reopened in another file is a node there too.
+            let targets: Vec<&str> = if c.callee == "new" {
+                hits.iter().map(|(_, id)| *id).collect()
+            } else if hits.iter().all(|(p, _)| p == path) {
+                (hits.iter())
+                    .filter_map(|(_, id)| methods.get(&(*id, c.callee.as_str())).copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let [target] = targets[..] else {
+                continue;
+            };
+            if target == c.caller_id {
+                continue;
+            }
             let ns = path.strip_suffix(name).unwrap_or_default();
-            let scope = caller.rsplit_once('.').map_or("", |(s, _)| s);
-            if !format!("{scope}::").starts_with(ns) {
+            let mut nesting = std::iter::successors(outer.get(c.caller_id.as_str()), |t| {
+                outer.get(**t).filter(|o| *o != *t)
+            });
+            if !ns.is_empty() && !nesting.any(|t| labels.get(t).copied() == ns.strip_suffix("::")) {
                 continue;
             }
             out.push(Edge {
                 source: c.caller_id.into(),
-                target: (*id).into(),
+                target: target.into(),
                 relation: Relation::CALLS,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&r.file),
@@ -853,7 +917,8 @@ fn ruby_record_call(
                 _ => true,
             }
         {
-            b.call(caller_id, &name, line(c));
+            // #928: of the file only, also when it has several.
+            b.call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
         } else {
             b.call_recv(caller_id, &name, &recv, line(c));
         }

@@ -12,6 +12,7 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
+use super::lua::child_by_kind;
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `scalaCallKinds`, set by `register_kinds`.
@@ -54,6 +55,70 @@ fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
         }
     }
     out
+}
+
+/// From a byte to a byte.
+type Span = (u32, u32);
+
+/// #931: the bytes in which each name bound in the function with the body `body` is a parameter, a
+/// local or a member of a local type, and the bytes of the local types that can inherit others.
+fn scala_locals(body: Option<Node<'_>>, src: &[u8]) -> (HashMap<String, Vec<Span>>, Vec<Span>) {
+    let mut out: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut open = Vec::new();
+    let Some(top) = body.and_then(|b| b.parent()) else {
+        return (out, open);
+    };
+    let mut stack = vec![(top, (top.start_byte(), top.end_byte()))];
+    while let Some((n, around)) = stack.pop() {
+        let own = (n.start_byte(), n.end_byte());
+        let (mut inside, mut at) = (around, around);
+        let name = |f: &str| n.child_by_field_name(f);
+        let names = match n.kind() {
+            "function_definition" | "function_declaration" => {
+                inside = own;
+                name("name").filter(|_| n != top)
+            }
+            "class_definition" | "object_definition" => {
+                inside = own;
+                let body = name("body").filter(|_| name("extend").is_some());
+                open.extend(body.map(|b| (b.start_byte(), b.end_byte())));
+                name("name")
+            }
+            "instance_expression" => {
+                let body = child_by_kind(n, "template_body");
+                open.extend(body.map(|b| (b.start_byte(), b.end_byte())));
+                None
+            }
+            "block" | "template_body" | "for_expression" => {
+                inside = own;
+                None
+            }
+            "lambda_expression" => {
+                (inside, at) = (own, own);
+                name("parameters")
+            }
+            "case_clause" => {
+                (inside, at) = (own, own);
+                name("pattern")
+            }
+            "val_definition" | "var_definition" => name("pattern"),
+            "parameter" | "class_parameter" => name("name"),
+            "enumerator" => n.named_child(0),
+            _ => None,
+        };
+        // A type in a pattern (`Some`) is no `identifier`.
+        let mut bound: Vec<Node<'_>> = names.into_iter().collect();
+        while let Some(x) = bound.pop() {
+            if x.kind() == "identifier" {
+                let all = out.entry(node_text(x, src).into_owned()).or_default();
+                all.push(at);
+            }
+            bound.extend((0..x.named_child_count()).filter_map(|i| x.named_child(i)));
+        }
+        let children = (0..n.child_count()).filter_map(|i| n.child(i));
+        stack.extend(children.map(|c| (c, inside)));
+    }
+    (out, open)
 }
 
 /// The type a Scala 3 `extension` extends: the type of the single parameter of the first
@@ -388,6 +453,7 @@ impl Builder {
             return;
         }
         let scope = self.nested.scope.clone();
+        let (locals, open) = scala_locals(body, src);
         let table = scala_receiver_table(body.and_then(|b| b.parent()), body, src);
         let mask = *SCALA_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
@@ -403,9 +469,18 @@ impl Builder {
             match f.kind() {
                 "identifier" => {
                     let name = node_text(f, src);
+                    let at = |s: &Span| s.0 <= f.start_byte() && f.start_byte() < s.1;
+                    // #931: a local function or value of the name is no method.
+                    if locals.get(&*name).is_some_and(|all| all.iter().any(at)) {
+                        return true;
+                    }
                     self.nested
                         .call(caller_id, &scope, Vec::new(), &name, line(c));
                     if record {
+                        if open.iter().any(at) {
+                            let n = self.res.calls.len();
+                            self.res.java_ovl.push(format!("l {n}"));
+                        }
                         self.call(caller_id, &name, line(c));
                     }
                 }

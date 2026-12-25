@@ -242,6 +242,74 @@ fn test_verilog_field_of_super_type_adds_no_reference_d200() {
     assert_eq!(rels, ["inherits"]);
 }
 
+/// The edges of `files` as `source label relation target label`.
+fn edges_of(files: &[(&str, &str)]) -> Vec<String> {
+    crate::extract::tests::util::extract_all(files)
+        .into_iter()
+        .map(|(s, r, t)| format!("{s} {r} {t}"))
+        .collect()
+}
+
+/// #933: the body of an `extern` method is the method's: the class keeps its name, and the calls of
+/// the body are the method's.
+#[test]
+fn test_out_of_class_body_is_the_method() {
+    kinds::register_kinds();
+    let got = edges_of(&[(
+        "pkg.sv",
+        "package p;\nclass Base;\n  extern function int size();\n  extern task t(int n);\nendclass\nfunction int Base::size(); return helper(1); endfunction\ntask Base::t(int n); n = 1; endtask\nfunction void Gone::f(); helper(2); endfunction\nfunction int helper(int v); return v; endfunction\nendpackage\n",
+    )]);
+    assert_eq!(
+        got,
+        [
+            "pkg.sv contains p",
+            "pkg.sv contains helper()",
+            "pkg.sv defines Base",
+            "Base method size",
+            "Base method t",
+            "size calls helper()",
+        ]
+    );
+}
+
+/// #933: a module the grammar cannot parse still gives its tasks and functions, to the file; the
+/// methods of a class there are not the file's.
+#[test]
+fn test_items_of_an_unparsed_module() {
+    kinds::register_kinds();
+    let got = edges_of(&[
+        (
+            "tb.sv",
+            "module tb;\n  task drive(input int v); endtask\n  function int inc(int v); return v + 1; endfunction\n  initial begin\n    drive(3);\n  end\nendmodule\nclass K;\n  function void meth(int x); endfunction\nendclass\n",
+        ),
+        ("d.sv", "function int f(); return inc(1); endfunction\n"),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "tb.sv contains drive",
+            "tb.sv contains inc()",
+            "tb.sv defines K",
+            "K method meth",
+            "d.sv contains f()"
+        ]
+    );
+}
+
+/// #933: `do_it();` in a block is a call, no instance.
+#[test]
+fn test_task_call_is_no_instance() {
+    kinds::register_kinds();
+    let got = edges_of(&[(
+        "f.sv",
+        "module f(input logic clk);\n  sub u0(clk);\n  always_ff @(posedge clk) begin\n    if (clk) x <= 1;\n    else do_it();\n  end\n  task do_it; endtask\nendmodule\n",
+    )]);
+    assert_eq!(
+        got,
+        ["f.sv defines f", "f contains do_it", "f instantiates sub"]
+    );
+}
+
 /// #357 (D-227): `import pkg::*;` gives `imports_from` from the enclosing module, or from the file
 /// at file scope, to the package (upstream `extractors/verilog.py` `package_import_declaration`).
 /// A package of the corpus is the target; another name is a stub.

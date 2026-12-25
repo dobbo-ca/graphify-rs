@@ -999,8 +999,7 @@ fn ends(ext: &Extraction, relation: &str, src: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-// pins Go v0.12.0 (Holder references a sourceless stub WeaponData: two definitions in one
-// directory); upstream 0.9.107 emits Holder -> Game.Core.WeaponData, no stub -> P3
+// #930: as upstream.
 #[test]
 fn test_csharp_collision_disambiguated_by_using() {
     let ext = run(&[
@@ -1017,10 +1016,9 @@ fn test_csharp_collision_disambiguated_by_using() {
             "using Game.Core;\nnamespace Game.Combat { public class Holder { public WeaponData data; } }\n",
         ),
     ]);
-    assert_eq!(
-        ends(&ext, "references", "Holder"),
-        [("WeaponData".to_string(), false)]
-    );
+    let to = targets_from(&ext, "references", "Holder");
+    assert_eq!(to.len(), 1);
+    assert_eq!(to[0].source_file, "core.cs");
 }
 
 // pins Go v0.12.0 (Use inherits the definition T of namespace C: Go binds by name); upstream
@@ -1095,8 +1093,7 @@ fn test_csharp_namespace_scoped_using_isolated_to_sibling_block() {
     assert_eq!(ends(&ext, "inherits", "Bad"), [("T".to_string(), true)]);
 }
 
-// pins Go v0.12.0 (Consumer references a sourceless stub Widget: two definitions in one
-// directory); upstream 0.9.107 emits Consumer -> Demo.Inner.Widget -> P3
+// #930: as upstream.
 #[test]
 fn test_csharp_enclosing_namespace_multilevel_shadowing() {
     let ext = run(&[
@@ -1113,10 +1110,9 @@ fn test_csharp_enclosing_namespace_multilevel_shadowing() {
             "namespace Demo.Inner.Deep {\n    public class Consumer {\n        public Widget Item;\n    }\n}\n",
         ),
     ]);
-    assert_eq!(
-        ends(&ext, "references", "Consumer"),
-        [("Widget".to_string(), false)]
-    );
+    let to = targets_from(&ext, "references", "Consumer");
+    assert_eq!(to.len(), 1);
+    assert_eq!(to[0].source_file, "inner.cs");
 }
 
 // pins Go v0.12.0 (Service references Other.Record, the one top-level Record: the nested Record

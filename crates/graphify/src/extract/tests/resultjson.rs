@@ -64,6 +64,7 @@ fn full() -> Result {
                 is_static: true,
                 is_instance: true,
                 extension: true,
+                private: true,
             },
             Def {
                 id: s(5).into(),
@@ -242,6 +243,7 @@ fn full() -> Result {
         py_rebound: vec!["m_c".to_string()],
         jl_base: vec!["length".to_string()],
         path_refs: vec!["a.sh".to_string()],
+        json_refs: vec!["b\tsrc".into()],
         razor_injects: vec!["1 Svc App.Data".to_string()],
         pas: vec![s(25)],
         go_fields: vec![

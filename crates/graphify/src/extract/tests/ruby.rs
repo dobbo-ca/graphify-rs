@@ -1120,3 +1120,91 @@ fn test_reopened_class_calls_own_method() {
     assert!(has_edge(&ext, "A.g()", "calls", "A.f()"));
     assert!(!has_edge(&ext, "A.g()", "calls", "B.f()"));
 }
+
+// #928: `include`/`extend` in a class body is `Module#include`, never a method of that name.
+#[test]
+fn test_a_mixin_is_no_call_928() {
+    let ext = run(&[
+        (
+            "a.rb",
+            "class Recursive\n  def include(env, path); end\n  def extend(x); end\nend\n",
+        ),
+        (
+            "b.rb",
+            "module Helpers; end\nclass Page\n  include Helpers\n  extend Helpers\n  include Comparable\nend\n",
+        ),
+    ]);
+    assert!(has_edge(&ext, "Page", "mixes_in", "Helpers"));
+    assert!(!calls_from(&ext, "Page"), "{:?}", pairs(&ext, "calls"));
+}
+
+// #928: an untyped receiver binds a method of its own file or none, also when that file has the
+// name more than once.
+#[test]
+fn test_an_untyped_receiver_leaves_its_file_never_928() {
+    let ext = run(&[
+        (
+            "lib/a.rb",
+            "require_relative 'mw/logger'\nclass Request\n  def run(cb); cb.each { |c| c.call }; end\n  def shut; @f.call(1); end\nend\nclass X\n  def call(e); end\nend\nclass Y\n  def call(e); end\nend\n",
+        ),
+        (
+            "lib/mw/logger.rb",
+            "module Mw\n  class Logger\n    def call(env); end\n  end\nend\n",
+        ),
+    ]);
+    assert!(
+        pairs(&ext, "calls").is_empty(),
+        "{:?}",
+        pairs(&ext, "calls")
+    );
+}
+
+// #928: a class or module method called on a constant in a namespace.
+#[test]
+fn test_a_namespaced_constant_call_binds_its_method_928() {
+    let ext = run(&[
+        (
+            "repo.rb",
+            "module App\n  class Mime\n    def self.type(x); end\n    def name; end\n  end\n  module Utils\n    module_function\n    def clean(s); s; end\n  end\n  module Mixin\n    def go; end\n  end\nend\n",
+        ),
+        (
+            "user.rb",
+            "class Page\n  def b; App::Mime.type(1); end\n  def c; App::Utils.clean(1); end\n  def none; Mime.type(1); Other::Utils.clean(1); App::Mime.name; App::Mixin.go; end\nend\nmodule App\n  class Sub\n    def d; Mime.type(1); Utils.clean(2); end\n  end\nend\n",
+        ),
+    ]);
+    let want: BTreeSet<(String, String)> = [
+        ("App::Sub.d()", "App::Mime.type()"),
+        ("App::Sub.d()", "App::Utils.clean()"),
+        ("Page.b()", "App::Mime.type()"),
+        ("Page.c()", "App::Utils.clean()"),
+    ]
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .into();
+    assert_eq!(pairs(&ext, "calls"), want);
+    assert!(
+        ext.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "calls")
+            .all(|e| e.confidence == Confidence::EXTRACTED)
+    );
+}
+
+// #928: `class Shop::Cart` is not inside `Shop`: a bare constant there is no `Shop::X`.
+#[test]
+fn test_a_compact_class_is_not_in_its_namespace_928() {
+    let lib = (
+        "json.rb",
+        "module Shop\n  module JSON\n    def self.parse(s); s; end\n  end\n  class File\n    def self.read(p); p; end\n  end\nend\n",
+    );
+    let body = "def load(s); JSON.parse(s); end\n  def body(p); File.read(p); File.new(p); end\n";
+    let ext = run(&[
+        lib,
+        ("user.rb", &format!("class Shop::Cart\n  {body}end\n")),
+    ]);
+    let calls = pairs(&ext, "calls");
+    assert!(calls.is_empty(), "{calls:?}");
+    let nested = format!("module Shop\n  class Cart\n  {body}  end\nend\n");
+    let ext = run(&[lib, ("user.rb", &nested)]);
+    let calls = pairs(&ext, "calls");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+}

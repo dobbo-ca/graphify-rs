@@ -8,13 +8,13 @@
 //! a name assigned anywhere after its declaration.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use arborist::Node;
 
 use super::builder::{bind_type, node_text};
 use super::golang::{field_text, unquote};
-use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
+use super::javascript::{JS_GIVEN_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV};
 use super::lua::child_by_kind;
 
 /// Marks a name a function binds to a relative module: `REQUIRE\0spec@end`.
@@ -29,6 +29,9 @@ const THIS_FIELD: &str = "\x00th:";
 
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
+
+/// No scope: that of the names an import binds.
+const NO_SPAN: Span = (u32::MAX, 0);
 
 /// A function, a block or the file: a node that can hold bindings.
 struct ScopeNode {
@@ -63,7 +66,12 @@ pub(super) struct JsNews {
     modules: HashSet<String>,
     /// What each variable and property (`.x`) of the file holds, made by [`JsNews::held`].
     held: OnceCell<HashMap<String, Held>>,
+    /// #925: per scope, the names that hold what a module gives, made by [`JsNews::given`].
+    given: OnceCell<HashMap<Span, HashMap<String, Specs>>>,
 }
+
+/// The specifiers of the modules a value can come from, "" for one that is no literal.
+type Specs = BTreeSet<String>;
 
 /// The one class a name holds besides `null` and `undefined` ("" for none), `None` when it can
 /// hold anything else.
@@ -285,6 +293,14 @@ fn returns<'t>(n: Node<'t>, out: &mut Vec<Option<Node<'t>>>) {
         {
             returns(c, out);
         }
+    }
+}
+
+/// The text of the string `n`, "" for any other expression.
+fn literal(n: Node<'_>, src: &[u8]) -> String {
+    match n.kind() {
+        "string" => unquote(&node_text(n, src)).to_string(),
+        _ => String::new(),
     }
 }
 
@@ -716,6 +732,204 @@ impl JsNews {
                             .take_while(|p| span(*p) == o.span)
                             .any(|p| p.kind() == o.kind))
             })
+    }
+
+    /// #925: the receiver code of a bare call of a variable `name`: [`TS_RETURNED_RECV`] when a
+    /// function or block around `call` binds it, [`JS_GIVEN_RECV`] when the file does and it holds
+    /// what a module gives; then the specifiers of the modules it can come from.
+    pub(super) fn local_recv(&self, call: Node<'_>, name: &str, src: &[u8]) -> Option<String> {
+        let scope = self.binder(call, name)?;
+        let of_file = scope == self.root;
+        if of_file && self.scopes[&scope][name] == "!fn" {
+            return None;
+        }
+        let given = self.given.get_or_init(|| {
+            let root = std::iter::successors(call.parent(), |p| p.parent()).last();
+            self.given(root.unwrap_or(call), src)
+        });
+        let specs = given.get(&scope).and_then(|g| g.get(name));
+        let specs = specs.map(|s| s.iter().map(String::as_str).collect::<Vec<_>>());
+        if of_file && specs.is_none() {
+            return None;
+        }
+        let code = if of_file {
+            JS_GIVEN_RECV
+        } else {
+            TS_RETURNED_RECV
+        };
+        Some(format!(
+            "{code}{}",
+            specs.map_or(String::new(), |s| format!("\0{}", s.join("\0")))
+        ))
+    }
+
+    /// The innermost scope around `n` that binds `name`.
+    fn binder(&self, n: Node<'_>, name: &str) -> Option<Span> {
+        self.around(n)
+            .map(|o| o.span)
+            .find(|s| self.scopes.get(s).is_some_and(|m| m.contains_key(name)))
+    }
+
+    /// Reads every declaration, assignment and `.then(({ f }) => ..)` of the file `root` that
+    /// takes a value out of a module.
+    // ponytail: a variable that holds another value too counts as well.
+    fn given(&self, root: Node<'_>, src: &[u8]) -> HashMap<Span, HashMap<String, Specs>> {
+        let mut out: HashMap<Span, HashMap<String, Specs>> = HashMap::new();
+        // The file binds an import, but not in `scopes`: no span is its scope.
+        let mut found = Vec::new();
+        root.preorder(|n| {
+            match n.kind() {
+                "import_statement" => {
+                    let from = n.child_by_field_name("source");
+                    let spec = from.map(|f| unquote(&node_text(f, src)).to_string());
+                    let clause = child_by_kind(n, "import_clause");
+                    if let Some((spec, clause)) = spec.zip(clause) {
+                        clause.preorder(|c| {
+                            let name = c.child_by_field_name("alias");
+                            let name = name.or_else(|| c.child_by_field_name("name"));
+                            let name = match c.kind() {
+                                "import_specifier" => name,
+                                "identifier" => Some(c),
+                                _ => return true,
+                            };
+                            let names = out.entry(NO_SPAN).or_default();
+                            if let Some(name) = name {
+                                let name = node_text(name, src).into_owned();
+                                names.entry(name).or_default().insert(spec.clone());
+                            }
+                            false
+                        });
+                    }
+                    return false;
+                }
+                "variable_declarator"
+                | "assignment_expression"
+                | "call_expression"
+                | "function_declaration" => found.push(n),
+                _ => {}
+            }
+            true
+        });
+        // Twice: a function can stand after its call.
+        for _ in 0..2 {
+            for n in &found {
+                self.give(*n, src, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Files what `n` takes out of a module under each name it binds.
+    fn give(&self, n: Node<'_>, src: &[u8], out: &mut HashMap<Span, HashMap<String, Specs>>) {
+        let field = |f| n.child_by_field_name(f);
+        let mut names = Vec::new();
+        let (to, specs, at) = match n.kind() {
+            "variable_declarator" => {
+                let v = field("value").map(unparen);
+                let f = v.filter(|v| is_function(v.kind()));
+                let specs = f.map(|f| self.returned_specs(f, src, out));
+                let specs = specs.or_else(|| v.map(|v| self.specs(v, src, out)));
+                (field("name"), specs, None)
+            }
+            "assignment_expression" => {
+                let v = field("right").map(|v| self.specs(v, src, out));
+                (field("left"), v, None)
+            }
+            "function_declaration" => (field("name"), Some(self.returned_specs(n, src, out)), None),
+            _ => {
+                let then = field("function").filter(|f| field_text(*f, "property", src) == "then");
+                let of = then.and_then(|f| f.child_by_field_name("object"));
+                let f = field("arguments").and_then(|a| a.named_child(0));
+                let Some((of, f)) = of.zip(f.filter(|f| is_function(f.kind()))) else {
+                    return;
+                };
+                let p = f.child_by_field_name("parameters");
+                let p = p.and_then(|p| p.named_child(0));
+                let p = p.or_else(|| f.child_by_field_name("parameter"));
+                (p, Some(self.specs(of, src, out)), Some(span(f)))
+            }
+        };
+        let Some((to, specs)) = to.zip(specs.filter(|s| !s.is_empty())) else {
+            return;
+        };
+        pattern_names(to, src, &mut names);
+        for x in names {
+            if let Some(at) = at.or_else(|| self.binder(n, &x)) {
+                let names = out.entry(at).or_default();
+                names.entry(x).or_default().extend(specs.iter().cloned());
+            }
+        }
+    }
+
+    /// The modules that the value `v` comes from.
+    fn specs(
+        &self,
+        v: Node<'_>,
+        src: &[u8],
+        given: &HashMap<Span, HashMap<String, Specs>>,
+    ) -> Specs {
+        let of = |f| v.child_by_field_name(f);
+        let first = |n: Option<Node<'_>>| n.map(|n| self.specs(n, src, given));
+        let found = match v.kind() {
+            "identifier" => {
+                let name = node_text(v, src);
+                let at = self.binder(v, &name).unwrap_or(NO_SPAN);
+                given.get(&at).and_then(|g| g.get(name.as_ref())).cloned()
+            }
+            "member_expression" | "subscript_expression" => first(of("object")),
+            "await_expression"
+            | "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => first(v.named_child(0)),
+            "call_expression" => {
+                let arg = of("arguments").and_then(|a| a.named_child(0));
+                let f = of("function").map(|f| (f, node_text(f, src)));
+                match f {
+                    Some((f, name)) if f.kind() != "member_expression" => {
+                        if matches!(name.as_ref(), "require" | "import") {
+                            arg.map(|a| Specs::from([literal(a, src)]))
+                        } else {
+                            first(Some(f))
+                        }
+                    }
+                    Some((f, name)) => {
+                        match (field_text(f, "property", src).as_str(), arg) {
+                            ("requireActual" | "importActual", Some(a)) => {
+                                Some(Specs::from([literal(a, src)]))
+                            }
+                            // `import('./m').then((m) => m.f)`
+                            ("then", _) => first(f.child_by_field_name("object")),
+                            ("all", Some(a)) if name == "Promise.all" && a.kind() == "array" => {
+                                let of =
+                                    (0..a.named_child_count()).filter_map(|i| a.named_child(i));
+                                Some(of.flat_map(|x| self.specs(x, src, given)).collect())
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        found.unwrap_or_default()
+    }
+
+    /// The modules that what the function `f` returns comes from.
+    fn returned_specs(
+        &self,
+        f: Node<'_>,
+        src: &[u8],
+        given: &HashMap<Span, HashMap<String, Specs>>,
+    ) -> Specs {
+        let mut values = Vec::new();
+        match f.child_by_field_name("body") {
+            Some(b) if b.kind() == "statement_block" => returns(b, &mut values),
+            b => values.push(b),
+        }
+        let values = values.into_iter().flatten();
+        values.flat_map(|v| self.specs(v, src, given)).collect()
     }
 
     /// What `name` holds at `call`: the innermost scope that binds it decides; `None` when that

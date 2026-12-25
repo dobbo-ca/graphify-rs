@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extract::Result;
-use crate::extract::tests::util::extract_bytes;
+use crate::extract::tests::util::{extract_all, extract_bytes, resolve_src};
 use crate::graph;
 use crate::idutil::make_id;
 use crate::model::{Extraction, rel};
@@ -109,7 +109,7 @@ fn test_extract_json_package_manifest() {
 #[test]
 fn test_extract_json_tsconfig_extends_and_ref() {
     let src = r#"{
-  "extends": "./base.json",
+  "extends": "@acme/base.json",
   "compilerOptions": {
     "strict": true
   }
@@ -123,9 +123,9 @@ fn test_extract_json_tsconfig_extends_and_ref() {
             &id2label,
             "tsconfig.json",
             "extends",
-            &make_id(&["ref", "./base.json"])
+            &make_id(&["ref", "@acme/base.json"])
         ),
-        "expected tsconfig.json --extends--> ./base.json ref"
+        "expected tsconfig.json --extends--> @acme/base.json ref"
     );
     assert!(
         json_has_edge(
@@ -147,17 +147,17 @@ fn test_extract_json_extends_target_survives_build() {
     let res = extract_bytes(
         "tsconfig.json",
         br#"{
-  "extends": "./base.json"
+  "extends": "@acme/base.json"
 }"#,
     );
 
-    let ref_id = make_id(&["ref", "./base.json"]);
+    let ref_id = make_id(&["ref", "@acme/base.json"]);
     let concept = res
         .nodes
         .iter()
         .find(|n| n.id == ref_id)
         .unwrap_or_else(|| {
-            panic!("expected concept target node for extends ./base.json (id {ref_id:?})")
+            panic!("expected concept target node for extends @acme/base.json (id {ref_id:?})")
         });
     assert_eq!(
         concept.file_type, "concept",
@@ -165,8 +165,8 @@ fn test_extract_json_extends_target_survives_build() {
         concept.file_type
     );
     assert_eq!(
-        concept.label, "./base.json",
-        "extends target label = {:?}, want \"./base.json\"",
+        concept.label, "@acme/base.json",
+        "extends target label = {:?}, want \"@acme/base.json\"",
         concept.label
     );
 
@@ -181,7 +181,7 @@ fn test_extract_json_extends_target_survives_build() {
         .any(|e| e.relation == rel("extends") && e.source == file_id && e.target == ref_id);
     assert!(
         survived,
-        "expected tsconfig.json --extends--> ./base.json edge to survive graph.Build"
+        "expected tsconfig.json --extends--> @acme/base.json edge to survive graph.Build"
     );
 }
 
@@ -366,4 +366,153 @@ fn test_package_json_declares_relabel() {
                 && e.target == "ref_react"
                 && e.relation.as_str() == "declares")
     );
+}
+
+/// #924: only an array under the key `extends` names bases.
+#[test]
+fn test_string_arrays_extend_nothing() {
+    let src =
+        r#"{"extends": ["pkg"], "compilerOptions": {"types": ["vitest"]}, "exclude": ["dist"]}"#;
+    let res = extract_bytes("tsconfig.json", src.as_bytes());
+    let (labels, _) = json_nodes(&res);
+    assert!(labels.contains("exclude") && !labels.contains("dist") && !labels.contains("vitest"));
+    let extends = res.edges.iter().filter(|e| e.relation == rel("extends"));
+    assert_eq!(
+        extends.map(|e| e.target.as_str()).collect::<Vec<_>>(),
+        ["ref_pkg"]
+    );
+}
+
+/// #924: a relative `extends` is an edge to the file it names, `.json` appended if need be, and no
+/// concept; one that names no file of the corpus gives nothing.
+#[test]
+fn test_local_extends_binds_the_file() {
+    let (nodes, edges) = resolve_src(&[
+        ("tsconfig.base.json", r#"{"compilerOptions": {}}"#),
+        ("tsconfig.json", r#"{"extends": "./tsconfig.base"}"#),
+        (
+            "web/tsconfig.json",
+            r#"{"extends": ["../tsconfig.base.json", "./gone.json", "pkg/tsconfig.json"]}"#,
+        ),
+    ]);
+    let got: Vec<_> = edges.iter().filter(|e| e[1] == "extends").collect();
+    let base = "tsconfig.base.json:tsconfig.base.json";
+    assert_eq!(
+        got,
+        [
+            &["tsconfig.json:tsconfig.json", "extends", base].map(String::from),
+            &["web/tsconfig.json:extends", "extends", base].map(String::from),
+            &[
+                "web/tsconfig.json:extends",
+                "extends",
+                "web/tsconfig.json:pkg/tsconfig.json"
+            ]
+            .map(String::from),
+        ],
+        "{nodes:?}"
+    );
+    assert!(!nodes.iter().any(|n| n[1].starts_with('.')), "{nodes:?}");
+}
+
+/// #924: a root `$ref` makes a schema, no config.
+#[test]
+fn test_root_ref_is_no_config() {
+    let src = r##"{"$ref": "#/definitions/A", "definitions": {"A": {"type": "object"}}}"##;
+    assert!(
+        extract_bytes("a.schema.json", src.as_bytes())
+            .nodes
+            .is_empty()
+    );
+}
+
+/// #924: an exact `paths` alias references the first of its targets that is a file, relative to the
+/// `baseUrl` in effect; a wildcard, a `paths` elsewhere and an unknown base give no edge.
+#[test]
+fn test_paths_alias_references_its_module() {
+    let edges = |srcs: &[(&str, &str)]| -> Vec<String> {
+        extract_all(srcs)
+            .into_iter()
+            .filter(|(_, r, _)| r == "references")
+            .map(|(s, _, t)| format!("{s} -> {t}"))
+            .collect()
+    };
+    let api = ("src/api.ts", "export const a = 1;\n");
+    let own = r#"{"compilerOptions": {"baseUrl": "src", "paths": {"@api": ["./gone", "./api"], "@l/*": ["./*"]}},
+        "x": {"paths": {"@b": ["./src/api.ts"]}}}"#;
+    assert_eq!(
+        edges(&[api, ("tsconfig.json", own)]),
+        ["tsconfig.json -> api.ts"]
+    );
+    let base = (
+        "cfg/base.json",
+        r#"{"compilerOptions": {"baseUrl": "../src"}}"#,
+    );
+    let child =
+        r#"{"extends": "./cfg/base.json", "compilerOptions": {"paths": {"@api": ["api.ts"]}}}"#;
+    assert_eq!(
+        edges(&[api, base, ("tsconfig.json", child)]),
+        ["tsconfig.json -> api.ts"]
+    );
+    let results =
+        [("tsconfig.json", child), base, api].map(|(f, s)| extract_bytes(f, s.as_bytes()));
+    let files = ["tsconfig.json", base.0, api.0].map(String::from);
+    let ext = crate::extract::resolve(&results, &files, 1);
+    let to_file = ext.edges.iter().find(|e| e.target == "cfg_base_json");
+    assert_eq!(
+        to_file.map(|e| e.source_location.to_string()).as_deref(),
+        Some("L1")
+    );
+    let package = r#"{"extends": "pkg", "compilerOptions": {"paths": {"@api": ["./src/api.ts"]}}}"#;
+    assert!(edges(&[api, ("tsconfig.json", package)]).is_empty());
+}
+
+/// #924: the `baseUrl` of an `extends` array is that of the last entry that has one, itself or by
+/// its own `extends`; an entry that is not known, or a cycle, before it gives no edge.
+#[test]
+fn test_paths_base_of_an_extends_array() {
+    let targets = |extends: &str| -> Vec<String> {
+        let app = format!(
+            r#"{{"extends": {extends}, "compilerOptions": {{"paths": {{"@api": ["./api.ts"]}}}}}}"#
+        );
+        let srcs = [
+            ("app/tsconfig.json", app.as_str()),
+            ("app/api.ts", "export const a = 1;\n"),
+            ("src/api.ts", "export const a = 1;\n"),
+            (
+                "cfg/base.json",
+                r#"{"compilerOptions": {"baseUrl": "../src"}}"#,
+            ),
+            ("cfg/mid.json", r#"{"extends": "./base.json"}"#),
+            (
+                "cfg/strict.json",
+                r#"{"compilerOptions": {"strict": true}}"#,
+            ),
+            ("cfg/loop.json", r#"{"extends": "./loop.json"}"#),
+        ];
+        let results = srcs.map(|(f, s)| extract_bytes(f, s.as_bytes()));
+        let files = srcs.map(|(f, _)| f.to_string());
+        crate::extract::resolve(&results, &files, 1)
+            .edges
+            .iter()
+            .filter(|e| e.relation == rel("references"))
+            .map(|e| e.target.to_string())
+            .collect()
+    };
+    for (extends, want) in [
+        (
+            r#"["../cfg/base.json", "../cfg/strict.json"]"#,
+            &["src_api_ts"][..],
+        ),
+        (
+            r#"["../cfg/mid.json", "../cfg/strict.json", "../cfg/strict.json"]"#,
+            &["src_api_ts"],
+        ),
+        (r#"["pkg", "../cfg/base.json"]"#, &["src_api_ts"]),
+        (r#"["../cfg/strict.json"]"#, &["app_api_ts"]),
+        (r#"["pkg", "../cfg/strict.json"]"#, &[]),
+        (r#"["../cfg/base.json", "pkg"]"#, &[]),
+        (r#""../cfg/loop.json""#, &[]),
+    ] {
+        assert_eq!(targets(extends), want, "{extends}");
+    }
 }

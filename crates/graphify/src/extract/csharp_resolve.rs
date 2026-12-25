@@ -68,6 +68,8 @@ pub(crate) struct CsIndex<'a> {
     nested_id: HashMap<String, String>,
     /// #493: the ids of the nested types
     nested_ids: HashSet<String>,
+    /// #930: the method of a nested type -> its file
+    nested_method: HashMap<&'a str, &'a str>,
     /// name -> files with a nested type of it
     nested_in: HashMap<String, Vec<String>>,
     /// generic type ids an in-file stub hides
@@ -179,6 +181,7 @@ pub(crate) fn new_cs_index<'a>(
         nested: HashSet::new(),
         nested_id: HashMap::new(),
         nested_ids: HashSet::new(),
+        nested_method: HashMap::new(),
         nested_in: HashMap::new(),
         shadow: HashSet::new(),
         stubs: HashSet::new(),
@@ -429,6 +432,7 @@ pub(crate) fn new_cs_index<'a>(
                     ));
                 }
                 ["M", t, n, id] => {
+                    x.nested_method.insert(id, &r.file);
                     let ids = x.mkey.entry(format!("{t}\0{}", cs_key(n))).or_default();
                     if !contains(ids, id) {
                         ids.push(id.to_string());
@@ -459,6 +463,10 @@ pub(crate) fn new_cs_index<'a>(
             if !o.is_empty() {
                 let key = cs_key(&d.name);
                 x.mname.insert(d.id.to_string(), key.clone());
+                // #930: only a receiver of the interface type reaches such a method.
+                if x.explicit(&d.id) {
+                    continue;
+                }
                 let ids = x.mkey.entry(format!("{o}\0{key}")).or_default();
                 if !contains(ids, &d.id) {
                     ids.push(d.id.to_string());
@@ -480,7 +488,8 @@ pub(crate) fn new_cs_index<'a>(
             }
         }
         for t in &r.type_refs {
-            if !t.arg {
+            // #930: a base of a nested type does not hide what `new X()` elsewhere names.
+            if !t.arg && !x.nested_ids.contains(t.from_id.as_str()) {
                 x.stubs.insert([r.file.clone(), t.name.to_string()]);
             }
         }
@@ -787,12 +796,11 @@ impl CsIndex<'_> {
             }
         } else if let Some(r) = recv.strip_prefix('!') {
             let (u, typ) = r.split_once(' ').unwrap_or(("", r));
-            // #493: a qualified declared type keeps the type name it had before here.
-            let u = u
-                .strip_prefix("@^")
-                .map_or(u, |p| p.split_once('|').map_or("", |x| x.1));
             untyped = u.is_empty();
-            t = self.resolve_type(u, enc, file);
+            t = match u.strip_prefix("@^") {
+                Some(p) => self.qualified(p, enc, file),
+                None => self.resolve_type(u, enc, file),
+            };
             if t.is_empty() {
                 t = self.resolve_type(typ, enc, file);
             }
@@ -810,17 +818,7 @@ impl CsIndex<'_> {
                 None => (r, "", false),
             };
             if let Some(p) = u.strip_prefix("@^") {
-                // #493: a declared qualified type: by its path only to a nested type, as upstream;
-                // else as the type name it had before.
-                let (p, old) = p.split_once('|').unwrap_or((p, ""));
-                t = self.path(p, enc, file).0;
-                if !self.nested_ids.contains(&t) {
-                    t = if old.is_empty() {
-                        String::new()
-                    } else {
-                        self.resolve(old, enc, true)
-                    };
-                }
+                t = self.qualified(p, enc, file);
             } else if let Some(p) = u.strip_prefix('@') {
                 // D-142: a local typed by a path; #493: its declared type is inferred, as
                 // upstream.
@@ -840,6 +838,17 @@ impl CsIndex<'_> {
             }
         }
         (t, conf, tw, untyped)
+    }
+
+    /// #493, #921: the type of the declared qualified name `p` (`A.B|B`): by its path, else by its
+    /// last name alone.
+    fn qualified(&self, p: &str, enc: &str, file: &str) -> String {
+        let (p, last) = p.split_once('|').unwrap_or((p, ""));
+        let t = self.path(p, enc, file).0;
+        if !t.is_empty() || last.is_empty() {
+            return t;
+        }
+        self.resolve(last, enc, true)
     }
 
     /// #349: the target of a C# call that nothing else bound: the one method `callee` that the
@@ -1276,6 +1285,11 @@ impl CsIndex<'_> {
             enc = text(self.owner, enc);
         }
         None
+    }
+
+    /// #930: whether `id` is a method of a nested type of `file`.
+    pub(crate) fn nested_here(&self, id: &str, file: &str) -> bool {
+        self.nested_method.get(id) == Some(&file)
     }
 
     /// D-392: whether the method `id` only implements an interface member explicitly.

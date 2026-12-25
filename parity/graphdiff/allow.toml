@@ -343,3 +343,23 @@ op = "change"
 kind = "node"
 source_file = "*.md"
 corpus = "nonutf8"
+
+# D-924: `"include": ["src"]` of a tsconfig extends nothing, as upstream; Go wrote an `extends` edge
+# from the key to a concept `src`.
+
+[[rule]]
+id = "D-924"
+op = "remove"
+kind = "node"
+source_file = "tests/fixtures/sample_tsconfig.json"
+node_id = "ref_src"
+corpus = "upstream"
+
+[[rule]]
+id = "D-924"
+op = "remove"
+kind = "edge"
+relation = "extends"
+source_file = "tests/fixtures/sample_tsconfig.json"
+node_id = "ref_src"
+corpus = "upstream"

@@ -99,6 +99,10 @@ pub(crate) const TS_DESTRUCTURED_RECV: &str = "\x00td:";
 /// the file declares or imports by name, or not at all.
 pub(crate) const TS_RETURNED_RECV: &str = "\x00rt:";
 
+/// The receiver of a bare call of a file's variable that holds what a module gives (#925): `\0`
+/// and a specifier for each module follow. After [`TS_RETURNED_RECV`] they do for a local.
+pub(crate) const JS_GIVEN_RECV: &str = "\x00gv:";
+
 /// Prefix of a call receiver `this.field` that the class does not type: `\0tb:` + `s` (static)
 /// or `i` + the field name + `\0` + the receiver text. The resolver looks the field up in the
 /// classes the class inherits from (#491).
@@ -448,6 +452,7 @@ fn extract_js_typed(
             }
         }
         js.js_export_orphans(root, src, export);
+        js.js_private(root, src);
         // An owner node never takes the id of a declaration.
         for o in std::mem::take(&mut js.js_owners) {
             if !js.b.seen.contains(&o.id) {
@@ -608,7 +613,65 @@ fn push_rel(b: &mut Builder, relation: Relation, source: &str, target: &str, loc
     });
 }
 
+/// The names in the expression `n` that its value can be or hold: not a function it calls, nor
+/// what a function in it reads.
+fn js_wrapped(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match n.kind() {
+        "identifier" | "shorthand_property_identifier" => {
+            out.insert(node_text(n, src).into_owned());
+        }
+        "arrow_function"
+        | "function_expression"
+        | "generator_function"
+        | "class"
+        | "member_expression" => {}
+        kind => {
+            for c in (0..n.named_child_count()).filter_map(|i| n.named_child(i)) {
+                let callee = matches!(kind, "call_expression" | "new_expression")
+                    && c.kind() == "identifier";
+                if !callee {
+                    js_wrapped(c, src, out);
+                }
+            }
+        }
+    }
+}
+
 impl Js {
+    /// #925: marks the definitions that an ES module (a file with a top-level `import` or
+    /// `export`) does not export. What an `export default` wraps or casts (`observer(Obs)`) is
+    /// exported.
+    // ponytail: a function a module hangs on `window` or `globalThis` counts as not exported.
+    fn js_private(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut module = false;
+        let mut names: HashSet<String> = HashSet::from([self.b.res.default.clone()]);
+        for st in (0..root.named_child_count()).filter_map(|i| root.named_child(i)) {
+            module |= matches!(st.kind(), "import_statement" | "export_statement");
+            if st.kind() != "export_statement" {
+                continue;
+            }
+            if let Some(v) = st.child_by_field_name("value") {
+                js_wrapped(v, src, &mut names);
+            }
+            let Some(d) = st.child_by_field_name("declaration") else {
+                // `export = f`
+                names.extend(child_by_kind(st, "identifier").map(|n| node_text(n, src).into()));
+                continue;
+            };
+            names.insert(field_text(d, "name", src));
+            let decls = (0..d.named_child_count()).filter_map(|i| d.named_child(i));
+            names.extend(decls.map(|v| field_text(v, "name", src)));
+        }
+        if !module {
+            return;
+        }
+        let clause = self.b.res.exports.iter();
+        names.extend(clause.map(|e| e.split(" as ").next().unwrap_or(e).to_string()));
+        for d in &mut self.b.res.defs {
+            d.private = d.owner.is_empty() && !d.export && !names.contains(d.name.as_str());
+        }
+    }
+
     /// Go `jsExportOrphans`: gives every exported declarator that has no node yet a node with no
     /// edge, as upstream's export facts do. Any export statement counts, nested or under a parse
     /// error. A const or let with an identifier value also names its whole pattern.
@@ -2722,6 +2785,10 @@ impl Js {
             }
             return;
         }
+        if let Some(recv) = self.js_news.local_recv(c, &name, src) {
+            self.b.call_recv(&body.caller_id, &name, &recv, line(c));
+            return;
+        }
         self.b.call(&body.caller_id, &name, line(c));
     }
 
@@ -2813,6 +2880,10 @@ impl Js {
                 if body.returned {
                     self.b
                         .call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
+                    return;
+                }
+                if let Some(recv) = self.js_news.local_recv(c, &name, src) {
+                    self.b.call_recv(caller_id, &name, &recv, line(c));
                     return;
                 }
                 self.b.call(caller_id, &name, line(c));

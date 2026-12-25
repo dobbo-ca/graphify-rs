@@ -46,8 +46,9 @@ const CONFIG_JSON_NAMES: [&str; 22] = [
     "babel.config.json",
 ];
 
-/// Go `configJSONKeys`: top-level keys that prove an object is a config or manifest.
-const CONFIG_JSON_KEYS: [&str; 10] = [
+/// Go `configJSONKeys`: top-level keys that prove an object is a config or manifest. A `$ref` there
+/// (Go: a config) is a schema construct (#924, upstream #2255).
+const CONFIG_JSON_KEYS: [&str; 9] = [
     "dependencies",
     "devDependencies",
     "peerDependencies",
@@ -55,7 +56,6 @@ const CONFIG_JSON_KEYS: [&str; 10] = [
     "bundleDependencies",
     "bundledDependencies",
     "extends",
-    "$ref",
     "$schema",
     "compilerOptions",
 ];
@@ -123,6 +123,23 @@ impl Out {
         });
     }
 
+    /// An `extends` of `ref_` by the node `nodes[from]`. The resolver binds a relative one to its
+    /// file (#924); any other names a package, whose id is namespaced with "ref" so that it cannot
+    /// collide with a code or file node.
+    fn extends(&mut self, from: usize, r: &str, loc: Loc) {
+        if r.starts_with("./") || r.starts_with("../") {
+            let fact = format!("e\t{from}\t{}\t{r}", loc.0);
+            self.res.json_refs.push(fact);
+            return;
+        }
+        let ref_id = make_id(&["ref", r]);
+        if !r.is_empty() && !ref_id.is_empty() {
+            self.add_node(&ref_id, r, loc, "concept");
+            let from = self.res.nodes[from].id;
+            self.add_edge(&from, &ref_id, "extends", loc);
+        }
+    }
+
     /// Go `walkObject` (depth-bounded at 6, so the recursion stays shallow).
     fn walk_object(
         &mut self,
@@ -168,22 +185,12 @@ impl Out {
             };
             match val.kind() {
                 "object" => self.walk_object(val, src, &key_id, &key, depth + 1),
-                "array" => {
-                    // `extends` arrays (tsconfig, eslint): each string element is a ref, its id
-                    // namespaced with "ref" so it cannot collide with a code or file node.
-                    for j in 0..val.child_count() {
-                        let Some(item) = val.child(j) else { continue };
-                        if item.kind() != "string" {
-                            continue;
-                        }
-                        let r = json_string_content(item, src);
-                        if r.is_empty() {
-                            continue;
-                        }
-                        let ref_id = make_id(&["ref", &r]);
-                        if !ref_id.is_empty() {
-                            self.add_node(&ref_id, &r, loc, "concept");
-                            self.add_edge(&key_id, &ref_id, "extends", loc);
+                // tsconfig, eslint: each string element is a base. Another array has no edge but
+                // the `contains` of its key (#924).
+                "array" if key == "extends" => {
+                    if let Some(at) = self.res.nodes.iter().position(|n| n.id == key_id) {
+                        for r in json_strings(val, src) {
+                            self.extends(at, &r, loc);
                         }
                     }
                 }
@@ -193,11 +200,7 @@ impl Out {
                         continue;
                     }
                     if key == "extends" {
-                        let ref_id = make_id(&["ref", &v]);
-                        if !ref_id.is_empty() {
-                            self.add_node(&ref_id, &v, loc, "concept");
-                            self.add_edge(&file_id, &ref_id, "extends", loc);
-                        }
+                        self.extends(0, &v, loc);
                     } else if key == "$ref" {
                         let ref_id = make_id(&["ref", &v]);
                         if !ref_id.is_empty() {
@@ -271,8 +274,49 @@ pub(crate) fn extract_json(rel: &str, src: &[u8]) -> Option<Result> {
             ..crate::model::Node::default()
         });
         out.walk_object(doc, src, &file_id, "", 0);
+        tsconfig_facts(doc, src, &mut out.res.json_refs);
         out.res
     })
+}
+
+/// #924: what the resolver needs to bind the exact `compilerOptions.paths` of a tsconfig, in the
+/// form of [`Result::json_refs`].
+fn tsconfig_facts(doc: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    fn value_of<'t>(obj: Node<'t>, key: &str, src: &[u8]) -> Option<Node<'t>> {
+        (0..obj.child_count())
+            .filter_map(|i| obj.child(i))
+            .filter(|c| c.kind() == "pair" && json_key_text(*c, src) == key)
+            .find_map(|c| c.child_by_field_name("value"))
+    }
+    match value_of(doc, "extends", src) {
+        Some(v) if v.kind() == "string" => {
+            out.push(format!("x\t{}", json_string_content(v, src)));
+        }
+        Some(v) if v.kind() == "array" => {
+            out.extend(json_strings(v, src).iter().map(|name| format!("x\t{name}")));
+        }
+        _ => {}
+    }
+    let Some(opts) = value_of(doc, "compilerOptions", src) else {
+        return;
+    };
+    if let Some(base) = value_of(opts, "baseUrl", src).filter(|v| v.kind() == "string") {
+        out.push(format!("b\t{}", json_string_content(base, src)));
+    }
+    let Some(paths) = value_of(opts, "paths", src) else {
+        return;
+    };
+    for pair in (0..paths.child_count()).filter_map(|i| paths.child(i)) {
+        let targets = pair
+            .child_by_field_name("value")
+            .filter(|v| pair.kind() == "pair" && v.kind() == "array");
+        if let Some(v) = targets
+            && !json_key_text(pair, src).contains('*')
+        {
+            let targets = json_strings(v, src).join("\t");
+            out.push(format!("p\t{}\t{targets}", line(pair).0));
+        }
+    }
 }
 
 /// Go `isConfigJSON`: a config basename (or suffix), or a root object with a config key; a
@@ -314,6 +358,16 @@ fn json_key_text(pair: Node<'_>, src: &[u8]) -> String {
         Some(k) if k.kind() == "string" => json_string_content(k, src),
         Some(k) => node_text(k, src).into_owned(),
     }
+}
+
+/// The non-empty strings of an array.
+fn json_strings(array: Node<'_>, src: &[u8]) -> Vec<String> {
+    (0..array.child_count())
+        .filter_map(|i| array.child(i))
+        .filter(|c| c.kind() == "string")
+        .map(|c| json_string_content(c, src))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Go `jsonStringContent`, now upstream's: the raw source text with the surrounding quotes

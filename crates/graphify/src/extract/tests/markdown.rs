@@ -534,3 +534,94 @@ fn test_html_comment_block_holds_no_heading_or_fence_872() {
     let r = extract_markdown("guide.md", doc.as_bytes());
     assert!(r.md_refs.iter().any(|m| m.target == "other.md"));
 }
+
+/// The `references` edges of `files`, as `source target line` of ids.
+fn references_of(files: &[(&str, &str)]) -> Vec<String> {
+    let results: Vec<_> = files
+        .iter()
+        .map(|(f, s)| crate::extract::file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
+    crate::extract::resolve(&results, &names, 1)
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "references")
+        .map(|e| format!("{} {} {}", e.source, e.target, e.source_location))
+        .collect()
+}
+
+/// #934: the wikilinks and links in the frontmatter are references of the page.
+#[test]
+fn test_frontmatter_links() {
+    let got = references_of(&[
+        ("plan.md", "# Plan\n"),
+        ("ana.md", "# Ana\n"),
+        (
+            "a.md",
+            "---\nrelated:\n  - \"[[plan]]\"\nowner: \"[Ana](ana.md)\"\n---\n# A\n[[plan]]\n",
+        ),
+    ]);
+    assert_eq!(got, ["a plan L3", "a ana L4"]);
+}
+
+/// #934: `...` closes the frontmatter too, so a YAML comment in it is no heading.
+#[test]
+fn test_frontmatter_closed_by_dots() {
+    let src = "---\ntype: note\n# a comment\n...\n# Real\n";
+    let (fm, body) = split_frontmatter(src);
+    assert_eq!(fm.get("type").map(String::as_str), Some("note"));
+    assert_eq!(body, "# Real\n");
+    let labels: Vec<_> = extract_markdown("dots.md", src.as_bytes())
+        .nodes
+        .iter()
+        .map(|n| n.label.to_string())
+        .collect();
+    assert_eq!(labels, ["dots.md", "Real"]);
+}
+
+/// #934: the definition of a link to a source file is no reference, its use is; that of a link to
+/// a document stays one.
+#[test]
+fn test_reference_definition_of_a_source_file() {
+    let files = |def: &'static str| {
+        [
+            ("def.md", def),
+            ("x.py", "def x(): pass\n"),
+            ("o.md", "# O\n"),
+        ]
+    };
+    let unused = "[src]: x.py\n[o]: o.md\n# T\nnothing\n";
+    assert_eq!(references_of(&files(unused)), ["def o L2"]);
+    let used = "[src]: x.py\n# T\nsee [it][src]\n";
+    assert_eq!(references_of(&files(used)), ["def x_py L3"]);
+}
+
+/// #934: a shortcut `[label]` and a link broken over two lines use the definition too; code, an
+/// image, the text of another link and a definition in a code block do not.
+#[test]
+fn test_shortcut_reference_to_a_source_file() {
+    let page = |doc: &str| {
+        references_of(&[
+            ("def.md", doc),
+            ("x.py", "def x(): pass\n"),
+            ("y.py", "def y(): pass\n"),
+            ("z.py", "def z(): pass\n"),
+        ])
+    };
+    let defs = "\n[x.py]: x.py\n[`y`]: y.py\n[the z]: z.py\n";
+    let used = format!("# T\nSee [x.py].\nand [`y`] too\n{defs}");
+    assert_eq!(page(&used), ["def x_py L2", "def y_py L3", "def y_py_y L3"]);
+    let broken = format!("see [it\nhere][x.py], [the\n  z] and [x.py]\n{defs}");
+    assert_eq!(page(&broken), ["def x_py L2", "def z_py L2"]);
+    for unused in [
+        "`a[x.py]`",
+        "![x.py]",
+        "![alt][x.py]",
+        "[x.py](https://e.org)",
+        "[x.py][gone]",
+        "\\[x.py]",
+    ] {
+        assert_eq!(page(&format!("{unused}\n{defs}")), [""; 0], "{unused}");
+    }
+    assert_eq!(page("[x]\n```\n[x]: x.py\n```\n"), [""; 0]);
+}

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::REDACTED_VALUE;
 use crate::extract::tests::util::extract_bytes;
 use crate::extract::{file, file_from_bytes, kinds, resolve};
-use crate::model::{Attributes, Edge, Node};
+use crate::model::{Attributes, Edge, Node, Relation};
 use crate::testutil::testdata;
 
 /// Go `Resolve` of `results` with `files` (GOMAXPROCS workers).
@@ -1152,4 +1152,93 @@ fn test_terraform_keyword_free_secrets_and_benign_references() {
     assert_eq!(get(got, "count"), "var.enable_auth ? 1 : 0");
     assert_eq!(get(got, "sg"), r#"aws_security_group.auth["x"].id"#);
     assert_eq!(get(got, "ami"), "ami-123");
+}
+
+/// #933: a provider block and a variable validation reference what they interpolate; `context` is a
+/// label context only in a module call, and the name of a local is no meta-argument.
+#[test]
+fn test_block_references_933() {
+    let src = br#"
+variable "region" {}
+variable "ctx" {}
+variable "bad" {
+  validation { condition = var.bad != var.region }
+}
+module "eks" { source = "./mod" }
+module "vpc" {
+  source  = "./vpc"
+  context = module.eks.context
+}
+module "img" {
+  source  = "./img"
+  context = var.ctx
+}
+provider "aws" { region = var.region }
+provider "kubernetes" { host = module.eks.endpoint }
+resource "docker_image" "app" {
+  build { context = var.ctx }
+}
+locals {
+  depends_on = var.region
+}
+"#;
+    let res = extract_bytes("main.tf", src);
+    let label = |id: &str| {
+        res.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or("", |n| &n.label)
+    };
+    let got: Vec<String> = (res.edges.iter())
+        .filter(|e| e.relation != Relation::CONTAINS)
+        .map(|e| {
+            let (s, t) = (label(&e.source), label(&e.target));
+            format!("{s} {} {t}", e.relation.as_str())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "var.bad references var.region",
+            "module.vpc inherits_context module.eks",
+            "module.img references var.ctx",
+            "provider.aws references var.region",
+            "provider.kubernetes references module.eks",
+            "docker_image.app references var.ctx",
+            "local.depends_on references var.region",
+        ]
+    );
+}
+
+/// #933: a `.context` passed through a function, parentheses or a splat is a label context; the
+/// other addresses in the call are not.
+#[test]
+fn test_context_in_a_call_933() {
+    for (value, want) in [
+        (
+            "one(module.l[*].context)",
+            &["inherits_context module_l"][..],
+        ),
+        ("one(module.l[*]).context", &["inherits_context module_l"]),
+        ("(module.l[0].context)", &["inherits_context module_l"]),
+        (
+            "merge(module.l.context, { a = var.a })",
+            &["inherits_context module_l", "references var_a"],
+        ),
+        (
+            "{ dir = module.l.context_dir, id = module.l.context.id }",
+            &["references module_l", "references module_l"],
+        ),
+    ] {
+        let src = format!("module \"s3\" {{\n  source  = \"a/b/c\"\n  context = {value}\n}}\n");
+        let res = extract_bytes("main.tf", src.as_bytes());
+        let got: Vec<String> = (res.edges.iter())
+            .filter(|e| e.source == "tf_module_s3" && e.relation.as_str() != "contains")
+            .map(|e| {
+                let to = e.target.trim_start_matches("tf_");
+                format!("{} {to}", e.relation.as_str())
+            })
+            .collect();
+        assert_eq!(got, want, "{value}");
+    }
 }

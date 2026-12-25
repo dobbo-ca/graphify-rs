@@ -79,48 +79,68 @@ impl Tf<'_> {
         self.def_node(addr, label, loc, "")
     }
 
-    /// Go `refsFrom`: an edge from `src_id` to every address interpolated within `node`.
-    fn refs_from(&mut self, src_id: &str, node: Option<Node<'_>>, in_block: bool) {
+    /// Go `refsFrom`: an edge from `src_id` to every address interpolated within the body `node`
+    /// of a `btype` block.
+    fn refs_from(&mut self, src_id: &str, node: Option<Node<'_>>, btype: &str) {
         let src = self.src;
-        let scope = &self.scope;
-        let rel_f = self.rel_f;
-        let edges = &mut self.res.edges;
-        let var_kinds = mask(&TF_VAR_KINDS);
+        let in_block = matches!(btype, "resource" | "data" | "module");
+        let null_label = btype == "module" && is_null_label(&tf_attr_string(node, "source", src));
         walk_kinds(node, mask(&TF_ATTR_KINDS), |c| {
             let key = tf_child(c, "identifier", src);
             // D-043: `provider = aws.west` in a resource/data/module block names a provider node.
             let is_provider = in_block && key == "provider";
-            let rel2 = match &*key {
+            // #933: a label context is what a null-label module takes, or the `context` of
+            // another module or variable that a wrapper of one passes on.
+            let context = btype == "module" && key == "context";
+            let all_context =
+                context && (null_label || trim_space(&node_text(c, src)).ends_with(".context"));
+            let relation = |v: Node<'_>| match &*key {
                 "depends_on" => Relation::DEPENDS_ON,
-                "context" => model::rel("inherits_context"),
+                _ if all_context || context && takes_context(v, src) => {
+                    model::rel("inherits_context")
+                }
                 _ => Relation::REFERENCES,
             };
-            walk_kinds(Some(c), var_kinds, |v| {
-                let mut addr = tf_ref_address(v, src);
-                if is_provider {
-                    if addr.is_empty() {
-                        addr = first_ident(v, src).into_owned();
-                    }
-                    if !addr.is_empty() {
-                        addr = format!("provider.{addr}");
-                    }
+            self.expr_refs(src_id, Some(c), relation, is_provider, line(c));
+            true
+        });
+    }
+
+    /// An edge from `src_id` to every address within the expression `node`; in the value of a
+    /// `provider` attribute, to the provider it names.
+    fn expr_refs(
+        &mut self,
+        src_id: &str,
+        node: Option<Node<'_>>,
+        relation: impl Fn(Node<'_>) -> Relation,
+        is_provider: bool,
+        loc: Loc,
+    ) {
+        let src = self.src;
+        walk_kinds(node, mask(&TF_VAR_KINDS), |v| {
+            let mut addr = tf_ref_address(v, src);
+            if is_provider {
+                if addr.is_empty() {
+                    addr = first_ident(v, src).into_owned();
                 }
                 if !addr.is_empty() {
-                    let tgt = make_id(&[scope, &addr]);
-                    if tgt != src_id {
-                        edges.push(Edge {
-                            source: src_id.into(),
-                            target: tgt.into(),
-                            relation: rel2,
-                            confidence: Confidence::EXTRACTED,
-                            source_file: rel_f,
-                            source_location: line(c),
-                            ..Edge::default()
-                        });
-                    }
+                    addr = format!("provider.{addr}");
                 }
-                true
-            });
+            }
+            if !addr.is_empty() {
+                let tgt = make_id(&[&self.scope, &addr]);
+                if tgt != src_id {
+                    self.res.edges.push(Edge {
+                        source: src_id.into(),
+                        target: tgt.into(),
+                        relation: relation(v),
+                        confidence: Confidence::EXTRACTED,
+                        source_file: self.rel_f,
+                        source_location: loc,
+                        ..Edge::default()
+                    });
+                }
+            }
             true
         });
     }
@@ -173,12 +193,12 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 "resource" if labels.len() >= 2 => {
                     let a = format!("{}.{}", labels[0], labels[1]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody, true);
+                    t.refs_from(&owner, bbody, &btype);
                 }
                 "data" if labels.len() >= 2 => {
                     let a = format!("data.{}.{}", labels[0], labels[1]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody, true);
+                    t.refs_from(&owner, bbody, &btype);
                 }
                 "module" if !labels.is_empty() => {
                     let addr = format!("module.{}", labels[0]);
@@ -193,7 +213,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     }
                     let id = t.def_node(&addr, &label, loc, &computed);
                     owner = id.clone();
-                    t.refs_from(&id, bbody, true);
+                    t.refs_from(&id, bbody, &btype);
                     // D-244: only a plain quoted literal is a source, and the edge is at
                     // the `source` attribute's line.
                     let source_attr = bbody.and_then(|bb| {
@@ -231,11 +251,12 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 "variable" if !labels.is_empty() => {
                     let a = format!("var.{}", labels[0]);
                     owner = t.def(&a, &a, loc);
+                    t.refs_from(&owner, bbody, &btype);
                 }
                 "output" if !labels.is_empty() => {
                     let a = format!("output.{}", labels[0]);
                     owner = t.def(&a, &a, loc);
-                    t.refs_from(&owner, bbody, false);
+                    t.refs_from(&owner, bbody, &btype);
                 }
                 "provider" if !labels.is_empty() => {
                     // D-043: an aliased provider is its own node, `provider.<name>.<alias>`.
@@ -246,6 +267,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         format!("provider.{}.{alias}", labels[0])
                     };
                     owner = t.def(&a, &a, loc);
+                    t.refs_from(&owner, bbody, &btype);
                 }
                 "locals" => {
                     let Some(bb) = bbody else {
@@ -264,7 +286,8 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         }
                         let k = format!("local.{key}");
                         let id = t.def(&k, &k, line(a));
-                        t.refs_from(&id, Some(a), false);
+                        // The name of a local (`depends_on`, `context`) is no meta-argument.
+                        t.expr_refs(&id, Some(a), |_| Relation::REFERENCES, false, line(a));
                     }
                 }
                 _ => {}
@@ -615,6 +638,20 @@ pub(super) fn tf_ref_address(var_expr: Node<'_>, src: &[u8]) -> String {
         _ if parts.len() >= 2 => format!("{}.{}", parts[0], parts[1]),
         _ => String::new(),
     }
+}
+
+/// Whether the reference `var_expr` ends in `.context`: `module.x.context`, `module.x[*].context`.
+fn takes_context(var_expr: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = var_expr.parent() else {
+        return false;
+    };
+    (0..parent.child_count())
+        .filter_map(|i| parent.child(i))
+        .skip_while(|c| !c.equals(var_expr))
+        .skip(1)
+        .take_while(|c| matches!(c.kind(), "get_attr" | "index" | "splat"))
+        .last()
+        .is_some_and(|c| node_text(c, src).ends_with(".context"))
 }
 
 /// Go `firstIdent`.

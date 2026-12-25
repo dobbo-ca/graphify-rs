@@ -35,22 +35,26 @@ pub struct Def {
     /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
-    /// A PHP type (#869): its namespace.
+    /// A PHP type (#869) or function (#927): its namespace.
     pub mods: Text,
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
-    /// still needs evidence to bind it.
+    /// still needs evidence to bind it. Or a PHP function, whose node a type can share (#927).
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
     pub returns: Text,
     /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
+    /// Or a PHP function or type declared under a condition or in a function (#927).
     pub inner: bool,
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
     /// reached without an instance. Or a `static` member of a JS or TS class (#862).
+    /// Or a Ruby method called on its class or module (#928).
     pub is_static: bool,
     /// #862: an instance member of a JS or TS class. One node can be a static member too.
     pub is_instance: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
+    /// #925: a JS/TS definition that its module does not export. #926: a Lua `local function`.
+    pub private: bool,
 }
 
 impl Def {
@@ -83,6 +87,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     is_static => "Static" omitempty,
     is_instance => "Instance" omitempty,
     extension => "Extension" omitempty,
+    private => "Private" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value
@@ -406,9 +411,10 @@ pub struct MdRef {
     pub loc: Loc,
     /// D-158: the reference is a `[[wikilink]]`, which also resolves anywhere in the vault.
     pub wiki: bool,
-    /// #567: the use of a reference definition: evidence for its section, no edge.
+    /// #567: the use of a reference definition: evidence for its section, and an edge only to a
+    /// file that is no document (#934).
     pub cite_only: bool,
-    /// A reference definition line: an edge, no evidence.
+    /// A reference definition line: an edge to a document, no evidence.
     pub definition: bool,
     /// #872: the `predicate` of `predicate:: [[target]]`.
     pub predicate: String,
@@ -559,6 +565,10 @@ pub struct Result {
     pub jl_base: Vec<String>,
     /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
     pub path_refs: Vec<String>,
+    /// #924: what a JSON config names by path, split by tabs: `e node loc path` for a relative
+    /// `extends` of `nodes[node]`, `p loc target..` for an exact alias of `compilerOptions.paths`,
+    /// `b path` for its `baseUrl` and `x name` for each `extends`.
+    pub json_refs: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -610,6 +620,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     razor_injects => "RazorInjects" omitempty,
     jl_base => "JlBase" omitempty,
     path_refs => "PathRefs" omitempty,
+    json_refs => "JsonRefs" omitempty,
 });
 
 impl Result {

@@ -22,7 +22,8 @@ use super::builder::base_type_name;
 use super::cpp_resolve::{CIncludes, CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
-    resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
+    UNSURE, resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch,
+    resolve_swift_dispatch,
 };
 use super::extract::{
     CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
@@ -32,11 +33,11 @@ use super::golang::{GO_CALLED, GO_STORED_RECV};
 use super::idsalt::FileIds;
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
-    java_type_path, java_without_later, resolve_java_chains,
+    java_type_path, java_without_later, jvm_local_calls, resolve_java_chains,
 };
 use super::javascript::{
-    JS_FACTORY_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV,
-    TS_RETURNED_RECV, TS_TYPED_RECV,
+    JS_FACTORY_RECV, JS_GIVEN_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV,
+    TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV,
 };
 use super::jsmodules::{JsMods, WsNames, js_like};
 use super::jsworkspace::Workspaces;
@@ -46,7 +47,7 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{
     PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem,
 };
-use super::ruby::{RbConsts, ruby_new_calls};
+use super::ruby::{RbConsts, ruby_const_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_FREE, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV,
     RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV,
@@ -67,6 +68,8 @@ pub(crate) struct Corpus {
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
     named: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    /// The shell scripts by the name of their directory.
+    scripts: OnceLock<HashMap<String, Vec<String>>>,
     dirs: std::sync::OnceLock<HashSet<String>>,
     pub(super) workspaces: Workspaces,
 }
@@ -178,6 +181,43 @@ impl Corpus {
             idx
         });
         named.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// #926: the shell scripts that the path `pat` matches, where `*` and `$` in a name stand for any
+    /// text: from the root for `./lib/*.sh`, else below the one directory that has such files.
+    fn scripts(&self, pat: &str) -> Vec<String> {
+        let exact = pat.strip_prefix("./");
+        let segs: Vec<&str> = exact.unwrap_or(pat).split('/').collect();
+        let dirs = self.scripts.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            for f in self.files.iter().filter(|f| langfamily::of(f) == "shell") {
+                let dir = f.rsplit('/').nth(1).unwrap_or("");
+                idx.entry(dir.to_string()).or_default().push(f.clone());
+            }
+            idx
+        });
+        let dir = segs.iter().rev().nth(1).copied().unwrap_or("");
+        let any = dir.contains(['*', '$']);
+        let one = dirs.get(dir).filter(|_| !any);
+        let all = dirs.values().filter(|_| any).flatten();
+        let mut below = None;
+        let mut out = Vec::new();
+        for f in one.into_iter().flatten().chain(all) {
+            let parts: Vec<&str> = f.split('/').collect();
+            let Some(at) = parts.len().checked_sub(segs.len()) else {
+                continue;
+            };
+            if exact.is_some() && at > 0 || !segs.iter().zip(&parts[at..]).all(|(p, s)| glob(p, s))
+            {
+                continue;
+            }
+            if *below.get_or_insert_with(|| parts[..at].join("/")) != parts[..at].join("/") {
+                return Vec::new();
+            }
+            out.push(f.clone());
+        }
+        out.sort();
+        out
     }
 
     /// The Python files named `stem` in any directory.
@@ -456,6 +496,8 @@ struct TypeRefs {
     edged_super: HashSet<String>,
     /// D-392: the C# types with a base no C# name lookup from there finds.
     cs_unsure: HashSet<String>,
+    /// #930: C# type, `TypeRef::qual` and name of a base -> what it binds to, "" for none
+    cs_bases: HashMap<[Text; 3], Text>,
     /// 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
     php_traits: Vec<(String, String)>,
     /// D-361: (class, base) where the source itself names the base.
@@ -487,6 +529,7 @@ impl TypeRefs {
             all.open_super.extend(p.open_super);
             all.edged_super.extend(p.edged_super);
             all.cs_unsure.extend(p.cs_unsure);
+            all.cs_bases.extend(p.cs_bases);
             all.php_traits.extend(p.php_traits);
             all.py_bases.extend(p.py_bases);
             for n in p.stubs {
@@ -558,6 +601,9 @@ fn resolve_all(
     if let Some(fixed) = java_without_later(results, &jlater) {
         return resolve_all(&fixed, files, workers);
     }
+    if let Some(fixed) = php_without_stubs(results) {
+        return resolve_all(&fixed, files, workers);
+    }
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
@@ -618,6 +664,14 @@ fn resolve_all(
                 if !contains(ms, &e.target) && !jlater.contains(e.target.as_str()) {
                     ms.push(e.target);
                 }
+                // #927: a class that `php_without_stubs` left without defs keeps its `$this->m()`.
+                if langfamily::of(&r.file) == "php" {
+                    let ms = methods.entry(e.source).or_default();
+                    let ms = ms.entry(name.into()).or_default();
+                    if !contains(ms, &e.target) {
+                        ms.push(e.target);
+                    }
+                }
             }
         }
     }
@@ -673,6 +727,7 @@ fn resolve_all(
     let mut kt_static: HashSet<&str> = HashSet::new();
     let mut js_instance: HashSet<&str> = HashSet::new();
     let mut kt_ext: HashSet<&str> = HashSet::new();
+    let mut private: HashSet<&str> = HashSet::new();
     let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
     // out: a name alone reaches none, and one there would tie with the top-level definition meant.
@@ -700,6 +755,9 @@ fn resolve_all(
                 }
                 if d.extension {
                     kt_ext.insert(&d.id);
+                }
+                if d.private {
+                    private.insert(&d.id);
                 }
                 // D-242: nor does one reach the members of a Java anonymous class; D-394: nor a
                 // nested Kotlin type or its members.
@@ -970,6 +1028,9 @@ fn resolve_all(
     // are external.
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
+    let mut sh_sources: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut sh_maybe: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut sh_found: HashMap<&str, Vec<String>> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
     let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
@@ -988,6 +1049,36 @@ fn resolve_all(
                 t.clone()
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
+            if langfamily::of(&r.file) == "shell" {
+                let pat = im.spec.strip_prefix("$/").unwrap_or("");
+                // A `$` in it: one of these files, and which is not known.
+                let of = if pat.contains('$') {
+                    &mut sh_maybe
+                } else {
+                    &mut sh_sources
+                };
+                let of = of.entry(r.file.as_str()).or_default();
+                of.extend(t.iter().cloned());
+                if let Some(path) = pat.strip_prefix("./").filter(|p| !p.contains(['*', '$'])) {
+                    of.extend(Some(path.to_string()).filter(|p| corpus.contains(p)));
+                } else if pat.contains(['*', '$']) {
+                    let found = sh_found.entry(pat);
+                    of.extend(found.or_insert_with(|| corpus.scripts(pat)).iter().cloned());
+                } else if t.is_empty() {
+                    // `. "$ROOT/lib/api.sh"`: the one script of that name, or of that path.
+                    let named = corpus.named(&path::base(&im.spec)).iter();
+                    let mut named: Vec<_> =
+                        named.filter(|f| langfamily::of(f) == "shell").collect();
+                    if let (2.., Some((_, tail))) = (named.len(), im.spec.split_once('/')) {
+                        named.retain(|f| {
+                            (f.strip_suffix(tail)).is_some_and(|d| d.is_empty() || d.ends_with('/'))
+                        });
+                    }
+                    if let [f] = named[..] {
+                        of.push(f.clone());
+                    }
+                }
+            }
             if has_ext(&im.file, ".go") && im.binds == ["."] {
                 go_dots
                     .entry(r.file.as_str())
@@ -1031,8 +1122,82 @@ fn resolve_all(
         targets.push(per);
     }
     drop(node_ids);
+    // #927: `use A\B\C;` imports the class of that full name.
+    let php_types = php_types(results);
+    let mut php_imps: Vec<Edge> = Vec::new();
+    for r in results.iter().filter(|r| langfamily::of(&r.file) == "php") {
+        let mut seen: HashSet<Text> = HashSet::new();
+        for im in r.imps.iter().filter(|im| im.binds.is_empty()) {
+            let [id] = php_class(&php_types, &im.spec, &r.file)[..] else {
+                continue;
+            };
+            jvm_hit.insert(k2(&r.file, &im.spec));
+            if text(&id_file, &id) != r.file && seen.insert(id) {
+                php_imps.push(Edge {
+                    source: (&im.file_id).into(),
+                    target: id,
+                    relation: Relation::IMPORTS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&im.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+    // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
+    // declaration, as upstream. A name declared twice there stays unresolved.
+    let mut rs_syms: Vec<Edge> = Vec::new();
+    // #932: the names among them of a module that is no file in the path (`crate`, `super`), by
+    // file and path: no import of them ends on a stub.
+    let mut rs_root_names: HashSet<[String; 3]> = HashSet::new();
+    for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for im in &r.imps {
+            let spec = rs_spec(&r.file, &im.spec, &corpus);
+            for name in &im.names {
+                let mut f = resolve_rust_path(&r.file, &format!("{spec}::{name}"), &corpus);
+                let mut leaf = name.rsplit("::").next().unwrap_or(name).to_string();
+                let at_root = f.is_empty() && rs_root_path(&spec);
+                if at_root && let Some(at) = rs_crates.root_item(&r.file, &spec, name, &corpus) {
+                    (f, leaf) = at;
+                }
+                if f.is_empty() || f == r.file {
+                    continue;
+                }
+                let decl = keep(ids2(&local, &f, &leaf), |id| {
+                    let o = text(&owner, id);
+                    (o.is_empty() || o == fids.of(&f))
+                        && !nested.contains(id)
+                        && !rs_crates.mods.contains_key(id)
+                });
+                if decl.len() == 1 && at_root {
+                    rs_root_names.insert([r.file.clone(), im.spec.clone(), name.clone()]);
+                }
+                if decl.len() != 1 || !seen.insert(decl[0].to_string()) {
+                    continue;
+                }
+                rs_syms.push(Edge {
+                    source: fids.of(&r.file).into(),
+                    target: decl[0],
+                    relation: Relation::IMPORTS_FROM,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&r.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus, &cs_decls);
+    let (imp_nodes, imp_edges) = import_edges(
+        results,
+        &targets,
+        &jvm_hit,
+        &rs_root_names,
+        &corpus,
+        &cs_decls,
+    );
     drop(targets);
 
     let md_edges = resolve_markdown(
@@ -1241,6 +1406,11 @@ fn resolve_all(
     // by Java file and place, what each type reference written with a qualifier names, "" outside
     // the corpus.
     type JavaPaths<'a> = HashMap<&'a str, HashMap<usize, String>>;
+    let java_nested: HashSet<Text> = java_types
+        .values()
+        .flat_map(HashMap::keys)
+        .copied()
+        .collect();
     let kt_bases: OnceLock<(HashMap<String, Vec<String>>, JavaPaths<'_>)> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
@@ -1372,6 +1542,10 @@ fn resolve_all(
                             let at = written.entry(r.file.as_str()).or_default();
                             at.insert(i, id.clone());
                         }
+                    } else if java && !id.is_empty() && !id_file.contains_key(id.as_str()) {
+                        // #931: a base named without a qualifier: a member type in scope.
+                        let at = written.entry(r.file.as_str()).or_default();
+                        at.insert(i, id.clone());
                     }
                     if parent && !id.is_empty() {
                         if base {
@@ -1452,12 +1626,16 @@ fn resolve_all(
                 }
             }
         }
-        // D-162: what the Java references written with a qualifier name.
+        // D-162: what the Java references written with a qualifier, and the bases that a nested type
+        // may be (#931), name.
         let written = (has_ext(&r.file, ".java")
             && (r.java_ovl.iter().any(|s| s.starts_with("q "))
-                || r.type_refs
-                    .iter()
-                    .any(|t| !t.qual.is_empty() || t.name.contains('.'))))
+                || r.type_refs.iter().any(|t| {
+                    !t.qual.is_empty()
+                        || t.name.contains('.')
+                        || matches!(t.relation.as_str(), "inherits" | "implements")
+                            && java_nested.contains(&t.name)
+                })))
         .then(|| kt_bases.get_or_init(kt_bases_of).1.get(r.file.as_str()))
         .flatten();
         for (at, t) in r.type_refs.iter().enumerate() {
@@ -1505,18 +1683,31 @@ fn resolve_all(
             }
             // D-237: a Go embedded type is a type position too, and so is a PHP `new Foo` (#869).
             let is_ref = matches!(t.relation.as_str(), "references" | "embeds" | "calls");
-            let name = t.name;
             let ext = to_lower(lang_ext(&t.file));
-            let qual_files = ext == ".java" || ext == ".php";
+            let qual_files = ext == ".java";
             let php_new = t.relation == "calls";
+            let php = !php_new && langfamily::of(&t.file) == "php";
+            // #927: the class of the full name, or `None` for a plain name that its namespace
+            // lacks, which binds by name.
+            let php_id = (php && !t.qual.is_empty())
+                .then(|| php_class(&php_types, &t.qual, &t.file))
+                .filter(|ids| t.qual.starts_with('\\') || !ids.is_empty())
+                .map(|ids| disambiguate(&ids, &t.file, &id_file, &imported));
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
+            // #932: a C++ base with the arguments of a specialization is that.
+            let spec = if c_fam && t.qual.ends_with('>') {
+                cpp.base_spec(&t.qual)
+            } else {
+                None
+            };
+            let name = spec.map_or(t.name, |s| s.as_str().into());
             // A supertype or a type position names a type; a decorator can name a function.
             let cands = |ids: &[Text], name: &str| -> Vec<Text> {
                 let mut ids = type_defs(ids, name, &id_file);
                 if is_ref && !t.deco {
                     ids = keep(&ids, is_type);
                 }
-                // `org.x.Bar`, `\\Ext\\Lib\\Base`: only a type whose file or directory has the
+                // `org.x.Bar`: only a type whose file or directory has the
                 // name of the last qualifier is meant.
                 if php_new {
                     // #869: `new Foo` names the one full name PHP gives it.
@@ -1530,7 +1721,7 @@ fn resolve_all(
                         equal_fold(ns.get(id).copied().unwrap_or_default(), &t.qual)
                     });
                 } else if qual_files && !t.qual.is_empty() {
-                    let q = to_lower(&t.qual[t.qual.rfind(['.', '\\']).map_or(0, |i| i + 1)..]);
+                    let q = to_lower(&t.qual[t.qual.rfind('.').map_or(0, |i| i + 1)..]);
                     ids = keep(&ids, |id| {
                         let f = text(&id_file, id);
                         to_lower(&stem_name(f)) == q || to_lower(&path::base(&path::dir(f))) == q
@@ -1641,7 +1832,7 @@ fn resolve_all(
                 tgt.clone_from(id);
             } else if let Some(id) = jvm_id {
                 tgt.clone_from(id);
-            } else if let Some(id) = py_type {
+            } else if let Some(id) = py_type.or(php_id) {
                 tgt = id;
                 stub_only = true;
             } else if js && is_ref && !t.deco {
@@ -1957,9 +2148,34 @@ fn resolve_all(
                     tgt = cs_first_decl(&all, t, scopes, decls, &id_file);
                 }
             }
+            // #930, #921: the type that C# finds for the name as written.
+            let (mut cs_found, mut cs_unsure, mut cs_other) = (false, false, false);
+            if has_ext(&t.file, ".cs") {
+                let decls = cs_decls.get_or_init(|| cs_decls_of(results));
+                let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
+                match cs_nested_type(t, scopes, decls) {
+                    CsNested::Is(id) => (tgt, cs_found) = (id.to_string(), true),
+                    CsNested::Unsure => {
+                        tgt.clear();
+                        (cs_unsure, cs_other) = (true, true);
+                    }
+                    CsNested::No if ids(&global, &name).len() > 1 => {
+                        if let Some((id, arity, _)) = cs_seen_type(t, scopes, decls) {
+                            cs_found = true;
+                            // Of several declarations of it, the one that the name alone gave.
+                            let ns = decls.kinds.get(id).copied().flatten();
+                            if ns.is_none_or(|(ns, _)| {
+                                decls.kinds.get(tgt.as_str()) != Some(&Some((ns, arity)))
+                            }) {
+                                tgt = id.to_string();
+                            }
+                        }
+                    }
+                    CsNested::No => {}
+                }
+            }
             // #674: the name as written is another type's.
-            let mut cs_other = false;
-            if !tgt.is_empty() && tgt != t.from_id && has_ext(&t.file, ".cs") {
+            if !cs_found && !tgt.is_empty() && tgt != t.from_id && has_ext(&t.file, ".cs") {
                 let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                 let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                 cs_other = cs_names_other(&tgt, t, scopes, decls, &id_file);
@@ -1969,7 +2185,7 @@ fn resolve_all(
             }
             // #871: the type its `using` alias stands for.
             let mut cs_alias = false;
-            if tgt.is_empty() && has_ext(&t.file, ".cs") {
+            if tgt.is_empty() && !cs_unsure && has_ext(&t.file, ".cs") {
                 let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                 let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                 if let Some(id) = cs_alias_type(t, ids(&global, &name), scopes, decls, &id_file) {
@@ -1999,6 +2215,10 @@ fn resolve_all(
             } else {
                 t
             };
+            if has_ext(&t.file, ".cs") && matches!(t.relation.as_str(), "inherits" | "implements") {
+                let written = [t.from_id, t.qual, t.name];
+                out.cs_bases.insert(written, tgt.as_str().into());
+            }
             let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
@@ -2111,23 +2331,21 @@ fn resolve_all(
                 continue;
             } else {
                 bound = true;
-                // D-394: a nested Kotlin type has the default methods of its interfaces.
-                if t.relation == "inherits" || kt_base {
+                // D-394: a nested Kotlin type has the default methods of its interfaces; #931: a
+                // Scala type those of its traits.
+                if t.relation == "inherits"
+                    || kt_base
+                    || t.relation == "mixes_in" && ext == ".scala"
+                {
                     // D-392: no C# name lookup from here finds that type.
-                    if has_ext(&t.file, ".cs") && !cs_alias {
+                    if has_ext(&t.file, ".cs") && !cs_alias && !cs_found {
                         let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                         let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                         if !cs_sure_base(&tgt, ids(&global, &name), t, scopes, &decls.kinds) {
                             out.cs_unsure.insert(t.from_id.to_string());
                         }
                     }
-                    // One nested in a Java type has no def, so no call sees its methods.
-                    if ext == ".java" && !id_file.contains_key(tgt.as_str()) {
-                        out.open_super.insert(t.from_id.to_string());
-                        out.edged_super.insert(t.from_id.to_string());
-                    } else {
-                        out.supers.push((t.from_id.to_string(), tgt.clone(), true));
-                    }
+                    out.supers.push((t.from_id.to_string(), tgt.clone(), true));
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     out.php_traits.push((t.from_id.to_string(), tgt.clone()));
                 }
@@ -2202,6 +2420,7 @@ fn resolve_all(
         open_super,
         edged_super,
         cs_unsure,
+        cs_bases,
         php_traits: trait_list,
         py_bases,
         stubs,
@@ -2219,6 +2438,8 @@ fn resolve_all(
         out
     }));
     drop(tops);
+    let explicit = cs_explicit(results, &cs_bases, &cs_decls, &global, &id_file);
+    drop(cs_bases);
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     for (from, base, once) in super_list {
         // D-233: two halves of a partial type can name one base.
@@ -2370,41 +2591,6 @@ fn resolve_all(
         }
     }
 
-    // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
-    // declaration, as upstream. A name declared twice there stays unresolved.
-    let mut rs_syms: Vec<Edge> = Vec::new();
-    for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
-        let mut seen: HashSet<String> = HashSet::new();
-        for im in &r.imps {
-            let spec = rs_spec(&r.file, &im.spec, &corpus);
-            for name in &im.names {
-                let f = resolve_rust_path(&r.file, &format!("{spec}::{name}"), &corpus);
-                if f.is_empty() || f == r.file {
-                    continue;
-                }
-                let leaf = name.rsplit("::").next().unwrap_or(name);
-                let decl = keep(ids2(&local, &f, leaf), |id| {
-                    let o = text(&owner, id);
-                    (o.is_empty() || o == fids.of(&f))
-                        && !nested.contains(id)
-                        && !rs_crates.mods.contains_key(id)
-                });
-                if decl.len() != 1 || !seen.insert(decl[0].to_string()) {
-                    continue;
-                }
-                rs_syms.push(Edge {
-                    source: fids.of(&r.file).into(),
-                    target: decl[0],
-                    relation: Relation::IMPORTS_FROM,
-                    confidence: Confidence::EXTRACTED,
-                    source_file: file_of(&r.file),
-                    source_location: im.loc,
-                    ..Edge::default()
-                });
-            }
-        }
-    }
-
     // Go `refd`: the signature already links these.
     let mut refd: HashSet<Key2> = HashSet::new();
     for e in &inherit {
@@ -2545,11 +2731,7 @@ fn resolve_all(
         }
     }
     let anon = anon_ids(results);
-    let arities = if anon.is_empty() {
-        HashMap::new()
-    } else {
-        java_arities(results)
-    };
+    let arities = java_arities(results);
     let kt_sigs = kt_sigs(results.iter().map(|r| &**r));
     let kt_types = KtTypes::new(results, &inherit, &id_file);
     let no_recursion: HashSet<&str> = results
@@ -2595,6 +2777,11 @@ fn resolve_all(
         kt_static: &kt_static,
         js_instance: &js_instance,
         kt_ext: &kt_ext,
+        private: &private,
+        sh_sources: &sh_sources,
+        sh_maybe: &sh_maybe,
+        sh_sourcers: OnceLock::new(),
+        sh_reach: Mutex::default(),
         stubs: &py_stubs,
         inner: &inner,
         owner: &owner,
@@ -2620,6 +2807,7 @@ fn resolve_all(
         new_pos: &new_pos,
         refd: &refd,
         jvm_imp: &jvm_imp,
+        php_types: &php_types,
         fqn: &fqn,
         java_types: &java_types,
         jovl: &jovl,
@@ -2731,6 +2919,7 @@ fn resolve_all(
         }
     }
     edges.push(jvm_edges);
+    edges.push(php_imps);
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
     edges.push(rs_syms);
@@ -2742,8 +2931,8 @@ fn resolve_all(
         py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
         edges.push(py_uses);
     }
-    // D-266: `Repo.new` calls the class; upstream adds it only to a pair that has no edge.
-    let mut rb_new = ruby_new_calls(results);
+    // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
+    let mut rb_new = ruby_const_calls(results);
     if !rb_new.is_empty() {
         let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
             .map(|e| (e.source.as_str(), e.target.as_str()))
@@ -2762,8 +2951,13 @@ fn resolve_all(
         for d in &r.defs {
             let o = text(&owner, &d.id);
             if !d.owner.is_empty() && !o.contains('\x00') {
-                let ctor =
-                    d.name.starts_with('~') || d.owner.rsplit("::").next() == Some(d.name.as_str());
+                let class = super::cpp::cpp_split_qual(&d.owner).1;
+                let class = if c_fam {
+                    super::cpp::cpp_base_name(class)
+                } else {
+                    class
+                };
+                let ctor = d.name.starts_with('~') || class == d.name;
                 in_sibling.insert(&d.id, (o, c_fam && !ctor));
             }
         }
@@ -2955,6 +3149,7 @@ fn resolve_all(
     nodes.push(out_nodes);
     edges.push(out_edges);
     edges.push(md_edges);
+    edges.push(super::json_resolve::config_edges(results, &corpus, &fids));
 
     // Stage C: complete partial null-label ids; it writes to the nodes, so it gets a joined copy.
     if results.iter().any(|r| !r.null_labels.is_empty()) {
@@ -2977,7 +3172,7 @@ fn resolve_all(
 
     // C# interface dispatch: join a single-implementer interface's method to the implementing
     // method so directed walks do not stop at the interface.
-    let mut dispatch = resolve_c_sharp_dispatch(&nodes, &edges);
+    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
     dispatch.extend(resolve_jvm_dispatch(
@@ -3084,6 +3279,7 @@ fn import_edges<'r>(
     results: &'r [Cow<'_, Result>],
     targets: &[Vec<Vec<String>>],
     jvm_hit: &HashSet<Key2>,
+    rs_root_names: &HashSet<[String; 3]>,
     corpus: &Corpus,
     cs_decls: &OnceLock<CsDecls<'r>>,
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
@@ -3303,6 +3499,16 @@ fn import_edges<'r>(
                 // A Rust `use` group binding carries its own line after a tab. By id, read once:
                 // a group of n names else reads all n for each.
                 let mut lines: HashMap<String, Loc> = HashMap::new();
+                // #932: a declaration of the corpus has its own edge.
+                let bound: HashSet<String> = (im.up.iter())
+                    .map(|u| u.split('\t').next().unwrap_or_default())
+                    .filter(|_| !rs_root_names.is_empty())
+                    .filter(|m| {
+                        let key = [&im.file, &im.spec, *m].map(str::to_string);
+                        rs_root_names.contains(&key)
+                    })
+                    .map(|m| make_id(&[m]))
+                    .collect();
                 for u in &im.up {
                     if let Some((m, at)) = u.split_once('\t')
                         && let Ok(at) = at.parse()
@@ -3319,7 +3525,9 @@ fn import_edges<'r>(
                 for (dep, relation) in ups {
                     let known = cs.is_some();
                     let dep = cs.clone().unwrap_or(dep);
-                    if !up_seen.insert((im.file_id.clone(), dep.clone(), relation)) {
+                    if bound.contains(&dep)
+                        || !up_seen.insert((im.file_id.clone(), dep.clone(), relation))
+                    {
                         continue;
                     }
                     if !known && ext_seen.insert(dep.clone()) {
@@ -3515,6 +3723,8 @@ fn upstream_imports(
         }
         // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
         ".cs" | ".lua" | ".luau" | ".toc" | ".swift" => one(Relation::IMPORTS, &im.spec),
+        // #932: a file that imports itself.
+        ".zig" if path::join(&[&path::dir(&im.file), &im.spec]) == im.file => Vec::new(),
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -4961,6 +5171,35 @@ impl RsCrates {
         (found.len() == 1).then(|| found.remove(0))
     }
 
+    /// #932: the file and the name of what the file-level `use path::name` of `from` binds, for a
+    /// `path` of `crate`, `self` and `super`: the one type, also through a `pub use`, else the item
+    /// `name` of the file of the module. `None` when that is not certain.
+    fn root_item(
+        &self,
+        from: &str,
+        path: &str,
+        name: &str,
+        corpus: &Corpus,
+    ) -> Option<(String, String)> {
+        // A `use` of an inline module reads `super` from there, and is not in `uses`.
+        let [u] = self
+            .uses
+            .get(&(from.to_string(), name.to_string()))?
+            .as_slice()
+        else {
+            return None;
+        };
+        if u.cfg || u.path != path || u.orig != name {
+            return None;
+        }
+        let found = self.find_type(from, path, name, corpus).unwrap_or_default();
+        if found.len() == 1 {
+            return found.into_iter().next();
+        }
+        let at = (self.root_file(from, path, corpus)?, name.to_string());
+        (!self.rebound.contains(&at)).then_some(at)
+    }
+
     /// The files whose module `path` names, seen from `from` (D-301). The `mod` declarations of
     /// one crate root must lead to `from` and to the file. `None` when `from` has two crate roots
     /// and the path does not name one file under both: then no guess by name either.
@@ -5734,6 +5973,9 @@ impl<'a> KtTypes<'a> {
     }
 }
 
+/// The shell scripts whose functions a script can call.
+type ShReach<'a> = Arc<HashSet<&'a str>>;
+
 struct Binder<'a, 'j> {
     fids: &'a FileIds<'a>,
     /// The [`Namesakes`] of the names of `global_c` and `global` with many definitions.
@@ -5744,7 +5986,7 @@ struct Binder<'a, 'j> {
     py_bases: &'a HashSet<Key2>,
     /// D-242: the Java anonymous classes.
     anon: &'a HashSet<&'a str>,
-    /// D-242: see [`java_arities`]; empty without an anonymous class.
+    /// D-242: see [`java_arities`].
     arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<Text, Text>,
     go_fields: &'a HashMap<String, String>,
@@ -5774,6 +6016,17 @@ struct Binder<'a, 'j> {
     js_instance: &'a HashSet<&'a str>,
     /// D-394: the Kotlin extension functions that a type declares.
     kt_ext: &'a HashSet<&'a str>,
+    /// See `Def::private`.
+    private: &'a HashSet<&'a str>,
+    /// #926: a shell script to the files it sources.
+    sh_sources: &'a HashMap<&'a str, Vec<String>>,
+    /// A shell script to the files of which it sources some.
+    sh_maybe: &'a HashMap<&'a str, Vec<String>>,
+    /// The reverse of `sh_sources` and `sh_maybe`.
+    sh_sourcers: OnceLock<HashMap<&'a str, Vec<&'a str>>>,
+    /// The files that scripts source, directly or not, and with `true` those that a script that
+    /// sources one of them, directly or not, does.
+    sh_reach: Mutex<HashMap<(bool, Vec<&'a str>), ShReach<'a>>>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -5804,6 +6057,8 @@ struct Binder<'a, 'j> {
     refd: &'a HashSet<Key2>,
     /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
     jvm_imp: &'a HashMap<Key2, String>,
+    /// #927: see [`php_types`].
+    php_types: &'a PhpTypes,
     /// The top-level types of the Java and Kotlin files by `pkg.Type`.
     fqn: &'a HashMap<String, Vec<String>>,
     /// D-394: the types nested in a Java type, by owner and name.
@@ -5829,6 +6084,57 @@ struct Binder<'a, 'j> {
 }
 
 impl<'a, 'j> Binder<'a, 'j> {
+    /// #926: the files whose functions the shell script `file` can call: those it sources,
+    /// those they source in turn, and those of a script that sources `file`. The nearest of the
+    /// three that has the function decides.
+    fn sh_scopes(&self, file: &str) -> [ShReach<'a>; 3] {
+        fn closure<'s>(
+            from: Vec<&'s str>,
+            next: impl Fn(&str) -> Vec<&'s str>,
+        ) -> HashSet<&'s str> {
+            let (mut seen, mut todo) = (HashSet::new(), from);
+            while let Some(f) = todo.pop() {
+                if seen.insert(f) {
+                    todo.extend(next(f));
+                }
+            }
+            seen
+        }
+        let sources = |f: &str| -> Vec<&'a str> {
+            let of = self.sh_sources.get(f).into_iter().flatten();
+            of.map(String::as_str).collect()
+        };
+        let by = self.sh_sourcers.get_or_init(|| {
+            let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+            for (f, of) in self.sh_sources.iter().chain(self.sh_maybe) {
+                for t in of {
+                    by.entry(t).or_default().push(f);
+                }
+            }
+            by.values_mut().for_each(|of| of.sort());
+            by
+        });
+        let sourcers = |f: &str| by.get(f).cloned().unwrap_or_default();
+        // Many files have the same sources or the same sourcers.
+        let mut memo = (self.sh_reach.lock()).unwrap_or_else(PoisonError::into_inner);
+        let mut reach = |up: bool, from: Vec<&'a str>| -> ShReach<'a> {
+            let set = memo.entry((up, from)).or_insert_with_key(|(up, from)| {
+                let from = if *up {
+                    closure(from.clone(), sourcers).into_iter().collect()
+                } else {
+                    from.clone()
+                };
+                closure(from, sources).into()
+            });
+            set.clone()
+        };
+        [
+            Arc::new(sources(file).into_iter().collect()),
+            reach(false, sources(file)),
+            reach(true, sourcers(file)),
+        ]
+    }
+
     /// The index of `all`, when that is every definition of `name` and they are many.
     fn namesakes(&self, name: &str, all: &[Text]) -> Option<&Namesakes<'a>> {
         let i = [self.global_c, self.global]
@@ -5939,13 +6245,68 @@ impl<'a, 'j> Binder<'a, 'j> {
                 })
                 .find(|t| !t.is_empty())
         };
-        // A method with no recorded arity (of another language) fits.
+        find(&|id| self.java_fits(id, argc)).or_else(|| find(&|_| true).map(|_| String::new()))
+    }
+
+    /// #931: a bare Java, Kotlin or Scala call names a method of the caller's own type or of a base
+    /// of it before any other type's, an override in a subclass included. `None` leaves the call to
+    /// its name: no such method takes the arguments, or Kotlin can mean another (in a lambda or an
+    /// extension function, the receiver's; `kt_call` decides for a nested type). The caller leaves out
+    /// the calls in a local type that can inherit the method.
+    fn jvm_own_call(
+        &self,
+        c: &CallText,
+        argc: Option<usize>,
+        args: Option<&KtCall>,
+        file: &str,
+    ) -> Option<String> {
+        let kotlin = is_kotlin(file);
+        if !c.recv.is_empty()
+            || !(is_jvm(file) || has_ext(file, ".scala"))
+            || kotlin
+                && (args.is_none_or(KtCall::in_lambda)
+                    || self.kt_ext.contains(c.caller_id.as_str())
+                    || self.nested.contains(c.caller_id.as_str()))
+        {
+            return None;
+        }
         let fits = |id: &str| {
-            argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
-                (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
-            })
+            if kotlin {
+                let is_static = |id: &str| self.kt_static.contains(id);
+                return !self.rs_not_fn.contains(id)
+                    && (is_static(id) || !is_static(&c.caller_id))
+                    && self.kt_fits(id, args);
+            }
+            self.java_fits(id, argc)
         };
-        find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
+        let (supers, open) = if kotlin {
+            (self.kt_supers, self.kt_open)
+        } else {
+            (self.supers, self.open_super)
+        };
+        let own = text(self.owner, &c.caller_id);
+        let sets = [self.nested, self.stubs];
+        let id = self_target_where(
+            own,
+            &c.callee,
+            false,
+            self.methods,
+            supers,
+            open,
+            sets,
+            &fits,
+        );
+        // An overload of the caller's own Kotlin type is for `kt_own`, which none here passed.
+        let overload = kotlin && self.jovl.contains_key(&id) && text(self.owner, &id) == own;
+        Some(id).filter(|id| !id.is_empty() && !overload)
+    }
+
+    /// Whether the Java method `id`, or an overload of it, takes `argc` arguments. What is not known
+    /// fits.
+    fn java_fits(&self, id: &str, argc: Option<usize>) -> bool {
+        argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
+            (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
+        })
     }
 
     /// D-564: whether a call with `args` fits the Kotlin method `id` or an overload of it. What is
@@ -6577,6 +6938,7 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<Text>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_php: HashMap<String, Vec<Text>> = HashMap::new();
         let mut bare_go: HashMap<String, Vec<Text>> = HashMap::new();
         let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
@@ -6596,6 +6958,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
+            let sh_scopes: OnceCell<[ShReach<'_>; 3]> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -6607,6 +6970,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::new();
             let mut here_kept: HashMap<String, Vec<Text>> = HashMap::new();
             let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::new();
+            // The candidates of a name that the Java file imports.
+            let mut bare_java: HashMap<String, Option<Vec<Text>>> = HashMap::new();
             // Rust: a module path and its callee to what it can name, apart for a caller whose id two
             // functions share; a list of candidates to the nearest of them.
             let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
@@ -6638,6 +7003,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             } else {
                 java_argc(r)
             };
+            let jvm_local = jvm_local_calls(r);
             let kt_calls = if is_kotlin(&r.file) {
                 kt_file_calls(r)
             } else {
@@ -6654,10 +7020,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .collect();
             // D-261: after the other edges, so that one the file had keeps its line.
             let mut late: Vec<Edge> = Vec::new();
-            // #867: the calls of a Go file with a method value: a call of a method comes before its
+            // #867: the calls of a Go or Python file with a method value: a call of a method comes before its
             // value (upstream `test_a_direct_call_takes_priority_over_a_method_value`).
-            let has_values =
-                has_ext(&r.file, ".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
+            let has_values = matches!(lang_ext(&r.file), ".go" | ".py")
+                && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
             let mut called: HashSet<(Text, Text)> = HashSet::new();
             // The pairs of the calls of a Kotlin file.
             let mut kt_called: HashSet<Key2> = HashSet::new();
@@ -6808,8 +7174,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                 let mut conf = Confidence::INFERRED;
                 // `this.field.m()` with a declared field type: bind to that type's `m` below.
                 let mut typed = String::new();
-                let returned = c.recv == TS_RETURNED_RECV;
-                if returned {
+                let returned = c.recv.starts_with(TS_RETURNED_RECV);
+                // #925: the modules a variable takes its value from.
+                let mut given = None;
+                if returned || c.recv.starts_with(JS_GIVEN_RECV) {
+                    given = c.recv.split_once(":\0").map(|(_, s)| s.to_string());
                     c.recv.clear();
                 }
                 // #569: the receiver is a function's own `require`.
@@ -7191,6 +7560,24 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<Text> = ids2(self.local, typed_file, typed).to_vec();
+                    // #927: PHP gives the full name ([`php_class`]). A plain one that its
+                    // namespace lacks is the last segment, below; `Foo::m()` then binds by name.
+                    let php = langfamily::of(&r.file) == "php";
+                    let php_static =
+                        php && !c.recv.starts_with('$') && self_recv(&c.recv).is_none();
+                    let php_cls = if php {
+                        php_class(self.php_types, typed, &r.file)
+                    } else {
+                        Vec::new()
+                    };
+                    let php_sure = php && (typed.starts_with('\\') || !php_cls.is_empty());
+                    let typed = if php { php_last(typed) } else { typed };
+                    if php {
+                        cls = match php_sure || php_static {
+                            true => php_cls,
+                            false => ids2(self.local, &r.file, typed).to_vec(),
+                        };
+                    }
                     // #863: the import of the name says which class it is.
                     let by_import = (cls.is_empty()
                         && typed_file == r.file
@@ -7215,7 +7602,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // #347, D-234: PHP has no import of a class; its one class of the corpus
                     // by that name, as upstream.
                     // ponytail: the name matches by case, upstream folds it.
-                    if cls.is_empty() && langfamily::of(&r.file) == "php" {
+                    if cls.is_empty() && php && !php_sure && !php_static {
                         cls = keep(ids(self.global, typed), |id| {
                             langfamily::of(text(id_file, id)) == "php"
                         });
@@ -7243,8 +7630,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                                 k,
                                 &c.callee,
                                 // `parent::m()` in a PHP closure (#869).
-                                sup && langfamily::of(&r.file) == "php",
-                                self.typed_methods,
+                                sup && php,
+                                // D-144: with those of the traits.
+                                if php {
+                                    self.methods
+                                } else {
+                                    self.typed_methods
+                                },
                                 self.supers,
                                 self.open_super,
                                 [self.nested, self.stubs],
@@ -7273,6 +7665,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                             continue;
                         }
                         tgt.clone_from(&hits[0]);
+                        if php_static {
+                            conf = Confidence::EXTRACTED;
+                        }
+                    }
+                    // The class is known and has no such method: the name alone is no evidence.
+                    if php_sure && cls.len() < 2 && tgt.is_empty() {
+                        continue;
                     }
                     if rust && rs_typed && cls.len() == 1 && hits.is_empty() {
                         let rs = &self.rs_crates;
@@ -7376,6 +7775,16 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
+                } else if let Some(path) = c.recv.strip_prefix(super::golang::GO_PKG_RECV) {
+                    // #932: `ut.Slug()` with `import ut "a/util"`: the function of that package.
+                    let files = ids(self.go_pkgs, path);
+                    tgt = unique(ids(self.global, &c.callee), |id| {
+                        let file = text(id_file, id);
+                        text(owner, id).is_empty()
+                            && contains(files, file)
+                            && imported.has(&r.file, file)
+                    });
+                    conf = Confidence::EXTRACTED;
                 } else if let Some(id) = lexical {
                     tgt = id;
                 } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())
@@ -7385,6 +7794,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     // D-564: an overload of the caller's own type, whatever another type declares.
                     tgt = id.to_string();
+                } else if !jvm_local.contains(&i)
+                    && let Some(id) = self.jvm_own_call(&c, java_argc, kt_calls.get(&i), &r.file)
+                {
+                    tgt = id;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -7521,6 +7934,17 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                         rs_bare = bare_rs.get(&c.callee);
                     }
+                    if c.recv.is_empty() && fam == "php" {
+                        // #927: `f()` and `\f()` name no method.
+                        let free = |id: &str| text(owner, id).is_empty();
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Borrowed(
+                            bare_php
+                                .entry(c.callee.clone())
+                                .or_insert_with(|| keep(&all, free))
+                                .as_slice(),
+                        );
+                    }
                     if c.recv.is_empty() && langfamily::of(&r.file) == "jsts" {
                         // A bare JS/TS call names no class method; a member of an exported
                         // object is a module export.
@@ -7619,7 +8043,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                     } else if c.recv.is_empty()
                         && langfamily::of(&r.file) == "native"
-                        && self.cpp.owns_member(&c.caller_id, &c.callee)
+                        && let Some(class) = self.cpp.member_class(&c.caller_id, &c.callee)
                         && self
                             .cpp
                             .fn_kind(&c.caller_id, text(owner, &c.caller_id), &r.file)
@@ -7629,7 +8053,6 @@ impl<'a, 'j> Binder<'a, 'j> {
                         // of the method's own class when the class has one of that name: a free
                         // function of that name is not a candidate. A definition is preferred to
                         // a declaration. Otherwise the set stands.
-                        let class = self.cpp.class_of(&c.caller_id);
                         let own = |id: &str| self.cpp.class_of(id) == class;
                         let pick = |concrete: &[Text], full: &[Text]| -> Vec<Text> {
                             let m = keep(concrete, own);
@@ -7640,6 +8063,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                         here = Cow::Owned(h);
                         all = Cow::Owned(a);
                     }
+                    if fam == "shell" && here.is_empty() && !all.is_empty() {
+                        // #926: any other command is a program or a builtin.
+                        let near = (sh_scopes.get_or_init(|| self.sh_scopes(&r.file)).iter())
+                            .map(|s| keep(&all, |id| s.contains(text(id_file, id))))
+                            .find(|ids| !ids.is_empty())
+                            .filter(|ids| ids.len() == 1);
+                        all = Cow::Owned(near.unwrap_or_default());
+                    }
                     if c.recv.is_empty() && has_ext(&r.file, ".zig") {
                         // A bare Zig call names a free function or a method of its own container.
                         let from = text(owner, &c.caller_id);
@@ -7649,6 +8080,28 @@ impl<'a, 'j> Binder<'a, 'j> {
                         };
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Owned(keep(&all, free));
+                    }
+                    if c.recv.is_empty() && has_ext(&r.file, ".java") {
+                        // #931: a name that `import static ext.Rest.given` binds is a member of a
+                        // type of that path, or of a type of this file.
+                        let kept = bare_java.entry(c.callee.clone());
+                        let kept = kept.or_insert_with(|| {
+                            let specs =
+                                r.imps.iter().filter_map(|i| i.spec.strip_suffix(&c.callee));
+                            let types: Vec<&str> =
+                                specs.filter_map(|s| s.strip_suffix('.')).collect();
+                            (!types.is_empty()).then(|| {
+                                keep(&all, |id| {
+                                    let f = text(id_file, id);
+                                    let stem = stem_name(f);
+                                    f == r.file
+                                        || types.iter().any(|t| t.split('.').any(|s| s == stem))
+                                })
+                            })
+                        });
+                        if let Some(kept) = kept {
+                            all = Cow::Borrowed(kept.as_slice());
+                        }
                     }
                     if c.recv.is_empty()
                         && matches!(lang_ext(&r.file), ".java" | ".kt" | ".kts")
@@ -7734,7 +8187,16 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                     }
                     if !c.recv.is_empty() && !module_path {
-                        let q = recv_tail(&c.recv);
+                        // #932: a C++ specialization (`Box<int>`) is named with its arguments.
+                        let spec = if fam == "native" && c.recv.ends_with('>') {
+                            self.cpp.spec(&c.recv)
+                        } else {
+                            String::new()
+                        };
+                        let q = match super::cpp::cpp_split_qual(&spec).1 {
+                            q if q.contains('<') => q,
+                            _ => recv_tail(&c.recv),
+                        };
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped
                         // `store` is no `Store.Put`. A qualified type (`p.Store`) names an
@@ -8181,7 +8643,48 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     tgt.clear();
                 }
-                if returned && text(id_file, &tgt) != r.file && !sym_bound(&tgt) {
+                // #926: a Lua call reaches a `local function` of another file, or a function that has
+                // the name of a builtin, only through a `require` of that file, and none that is both.
+                if langfamily::of(&r.file) == "lua" && c.recv.is_empty() && !tgt.is_empty() {
+                    let file = text(id_file, &tgt);
+                    let required = || {
+                        let of = self.imp_targets.get(&r.file).into_iter().flatten();
+                        of.flatten().any(|f| f == file)
+                    };
+                    let local = self.private.contains(tgt.as_str());
+                    let builtin = LUA_BUILTINS.contains(&c.callee.as_str());
+                    if file != r.file && (local || builtin) && (local && builtin || !required()) {
+                        tgt.clear();
+                    }
+                }
+                // #925: a variable that holds what a module gives calls a function of its file, or
+                // one that the module exports or, as CommonJS can, takes from an import.
+                let private = self.private.contains(tgt.as_str());
+                let gives = |spec: &str| {
+                    if spec.is_empty() {
+                        return !private;
+                    }
+                    let Some(f) = self.jm().file_of(r, spec) else {
+                        return false;
+                    };
+                    let file = text(id_file, &tgt);
+                    let imports = || {
+                        let of = self.imp_targets.get(&f).into_iter().flatten();
+                        of.flatten().any(|t| t == file)
+                    };
+                    file == f
+                        || ["default", &c.callee]
+                            .iter()
+                            .any(|n| self.jm().def(&f, n, true) == tgt)
+                        || !private && imports()
+                };
+                // A Ruby call can be `returned` too (#928).
+                if (returned || private && langfamily::of(&r.file) == "jsts")
+                    && c.recv.is_empty()
+                    && text(id_file, &tgt) != r.file
+                    && !sym_bound(&tgt)
+                    && !given.is_some_and(|specs| specs.split('\0').any(gives))
+                {
                     tgt.clear();
                 }
                 // new needs import evidence
@@ -8351,6 +8854,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
+                    // #929: nor does a bare name as an argument name a method
+                    || (ind
+                        && c.recv.is_empty()
+                        && has_ext(&r.file, ".py")
+                        && !text(owner, &tgt).is_empty())
                 {
                     continue;
                 }
@@ -8375,7 +8883,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if relation == Relation::CALLS
                     && !macro_arg
                     && !shadowed_name
-                    && text(id_file, &tgt) == r.file
+                    && (text(id_file, &tgt) == r.file || self.cs.nested_here(&tgt, &r.file))
                 {
                     let lexical_call = if c.recv.is_empty() {
                         !has_ext(&r.file, ".rs") || text(owner, &tgt).is_empty()
@@ -8392,6 +8900,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                 }
                 let score = if macro_arg
+                    || ind && has_ext(&r.file, ".py")
                     || conf == Confidence::INFERRED && equal_fold(lang_ext(&r.file), ".cs")
                 {
                     0.85
@@ -8453,6 +8962,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                         "property_read"
                     } else if ind && has_ext(&r.file, ".go") {
                         go_context
+                    } else if ind && c.recv.is_empty() {
+                        "argument"
                     } else if ind {
                         "collection"
                     } else if macro_arg {
@@ -8669,6 +9180,39 @@ pub(crate) const MD_BUILTIN_GLOBALS: &[&str] = &[
     "View",
     "Color",
     "Font",
+];
+
+/// #926: the global functions of Lua 5.1 to 5.4 and LuaJIT.
+const LUA_BUILTINS: &[&str] = &[
+    "assert",
+    "collectgarbage",
+    "dofile",
+    "error",
+    "getfenv",
+    "getmetatable",
+    "ipairs",
+    "load",
+    "loadfile",
+    "loadstring",
+    "module",
+    "next",
+    "pairs",
+    "pcall",
+    "print",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "require",
+    "select",
+    "setfenv",
+    "setmetatable",
+    "tonumber",
+    "tostring",
+    "type",
+    "unpack",
+    "warn",
+    "xpcall",
 ];
 
 /// A name a prose word cannot be: snake_case, camelCase, or (in Go, which exports by case)
@@ -8995,7 +9539,10 @@ fn resolve_markdown(
             hits.push((tgt, id, gated));
         }
         for ((m, (tgt, id, gated)), &sec) in r.md_refs.iter().zip(hits).zip(&sections) {
-            if m.cite_only {
+            // #934 (upstream #4804): a definition links a document; a source file is linked where
+            // the definition is used.
+            let document = tgt.is_empty() || is_markdown(&tgt);
+            if m.cite_only && document || m.definition && !document {
                 continue;
             }
             if !tgt.is_empty() {
@@ -9280,6 +9827,10 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
         for d in &r.defs {
             if !d.owner.is_empty() {
                 sibling.insert(k2(no_ext(&d.file), &d.owner), Vec::new());
+                if is_c_family(&d.file) {
+                    let primary = super::cpp::cpp_base_name(&d.owner);
+                    sibling.insert(k2(no_ext(&d.file), primary), Vec::new());
+                }
             }
         }
     }
@@ -9322,10 +9873,16 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
                 );
                 let fam = langfamily::of(&d.file);
                 let mut found: Vec<Text> = Vec::new();
-                for s in sibling
-                    .get(&k2(no_ext(&d.file), &d.owner))
-                    .map_or(&[][..], Vec::as_slice)
-                {
+                let of = |name: &str| {
+                    let all = sibling.get(&k2(no_ext(&d.file), name));
+                    all.map_or(&[][..], Vec::as_slice)
+                };
+                let mut types = of(&d.owner);
+                // #932: `void Box<int>::f()` with no specialization `Box<int>` is of `Box`.
+                if types.is_empty() && is_c_family(&d.file) {
+                    types = of(super::cpp::cpp_base_name(&d.owner));
+                }
+                for s in types {
                     // a forward declaration repeats the id
                     if s.file != d.file
                         && !fam.is_empty()
@@ -9348,6 +9905,96 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
         }
     }
     owner
+}
+
+/// #927: the PHP types by lower-case full name: the id and the file of each.
+type PhpTypes = HashMap<String, Vec<(Text, Text)>>;
+
+fn php_types(results: &[Cow<'_, Result>]) -> PhpTypes {
+    let mut out = PhpTypes::new();
+    for r in (results.iter()).filter(|r| langfamily::of(&r.file) == "php") {
+        // The label of a method is `T.m()`. A function declared above a type of its name gives
+        // the node of both its label, `f()`.
+        let types: HashSet<(&str, &str)> = (r.nodes.iter())
+            .map(|n| (n.id.as_str(), n.label.trim_end_matches("()")))
+            .collect();
+        let is_type = |d: &&Def| !d.func && types.contains(&(d.id.as_str(), d.name.as_str()));
+        for d in r.defs.iter().filter(is_type) {
+            let at = out.entry(php_full_name(d)).or_default();
+            if !at.contains(&(d.id, d.file)) {
+                at.push((d.id, d.file));
+            }
+        }
+    }
+    out
+}
+
+/// The lower-case full name of a PHP type or function.
+fn php_full_name(d: &Def) -> String {
+    let full = to_lower(&format!("{}\\{}", d.mods, d.name));
+    full.trim_start_matches('\\').to_string()
+}
+
+/// #927: `results` without the defs of each PHP type (its methods too) and function that is
+/// declared only under a condition (`if (!class_exists('A')) { class A {} }`) while another file
+/// declares one of that full name outright: that one is meant. `None` when there is none.
+fn php_without_stubs<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<Cow<'a, Result>>> {
+    let php = || results.iter().filter(|r| langfamily::of(&r.file) == "php");
+    if !php().any(|r| r.defs.iter().any(|d| d.inner)) {
+        return None;
+    }
+    // A method has no namespace: `T.m()` is no type or function `m`.
+    let (mut real, mut real_ids) = (HashSet::new(), HashSet::new());
+    for r in php() {
+        let members: HashSet<Text> = (r.edges.iter())
+            .filter(|e| e.relation == Relation::METHOD)
+            .map(|e| e.target)
+            .collect();
+        for d in (r.defs.iter()).filter(|d| !d.inner && !members.contains(&d.id)) {
+            real.insert((d.func, php_full_name(d)));
+            real_ids.insert(d.id);
+        }
+    }
+    let mut stubs: HashSet<Text> = php()
+        .flat_map(|r| &r.defs)
+        .filter(|d| d.inner && !real_ids.contains(&d.id))
+        .filter(|d| real.contains(&(d.func, php_full_name(d))))
+        .map(|d| d.id)
+        .collect();
+    if stubs.is_empty() {
+        return None;
+    }
+    let methods: Vec<Text> = php()
+        .flat_map(|r| &r.edges)
+        .filter(|e| e.relation == Relation::METHOD && stubs.contains(&e.source))
+        .map(|e| e.target)
+        .collect();
+    stubs.extend(methods);
+    let mut out = results.to_vec();
+    for r in &mut out {
+        if r.defs.iter().any(|d| stubs.contains(&d.id)) {
+            r.to_mut().defs.retain(|d| !stubs.contains(&d.id));
+        }
+    }
+    Some(out)
+}
+
+/// #927: the types of the full name `name`, a leading `\\` aside; those of `file` when it has one.
+fn php_class(types: &PhpTypes, name: &str, file: &str) -> Vec<Text> {
+    let all = types
+        .get(&to_lower(name.trim_start_matches('\\')))
+        .map_or(&[][..], Vec::as_slice);
+    let own = |own: bool| {
+        let ids = all.iter().filter(|(_, f)| !own || f == file);
+        ids.map(|(id, _)| *id).collect::<Vec<_>>()
+    };
+    let here = own(true);
+    if here.is_empty() { own(false) } else { here }
+}
+
+/// The last segment of a PHP name.
+fn php_last(name: &str) -> &str {
+    name.rsplit('\\').next().unwrap_or(name)
 }
 
 /// 0gc.95 (D-144): a PHP type has the methods of the traits it uses (nearest `use` first,
@@ -10467,8 +11114,10 @@ impl<'a> CsNamed<'a> {
 /// What the C# files of the corpus declare.
 struct CsDecls<'a> {
     kinds: CsKinds<'a>,
-    /// the names of the nested types
-    nested: HashSet<&'a str>,
+    /// the names of the nested types, and how many there are of each
+    nested: HashMap<&'a str, usize>,
+    /// #930: type id, name -> the id and arity of each type of that name nested in it
+    inner: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
     /// #871: namespace, name -> the top-level types of the `.cs` files
@@ -10505,6 +11154,21 @@ impl<'a> CsDecls<'a> {
                 .get(&full.rsplit_once('.').unwrap_or(("", full)))?;
             Some(of.nearest(file).map(|(id, arity, _)| (id, arity)))
         })?
+    }
+
+    /// #930: the type `name` of the arity `args` in the namespace `ns`, nearest to `file` (D-393):
+    /// `Some(None)` when several are.
+    fn top(&self, ns: &str, name: &str, args: &str, file: &str) -> Option<Option<CsDecl<'a>>> {
+        let of = self.types.get(&(ns, name))?;
+        if let Some(d) = of.nearest(file) {
+            return (d.1 == args).then_some(Some(d));
+        }
+        if of.decls.len() > CS_RIVALS {
+            return Some(None);
+        }
+        let mut hits = of.decls.iter().filter(|d| d.1 == args);
+        let one = hits.next()?;
+        Some(hits.next().is_none().then_some(*one))
     }
 
     /// #871: the node that a `using` directive of `file` names, `up` being its `Imp::up`: a
@@ -10569,9 +11233,25 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
             *at = None;
         }
     }
-    let nested = (results.iter().flat_map(|r| &r.cs_nested))
-        .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(1))
-        .collect();
+    let (mut nested, mut inner) = (HashMap::new(), HashMap::<_, Vec<_>>::new());
+    // The entry of its arity comes next.
+    let mut last = None;
+    for e in results.iter().flat_map(|r| &r.cs_nested) {
+        match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
+            ["T", of, name, _] => {
+                *nested.entry(name).or_default() += 1;
+                last = Some((of, name));
+            }
+            ["A" | "N", id, _, path] => {
+                if let Some(at) = last.take() {
+                    let arity = path.rsplit_once('`').map_or("", |(_, n)| n);
+                    let arity = if arity == "0" { "" } else { arity };
+                    inner.entry(at).or_default().push((id, arity));
+                }
+            }
+            _ => {}
+        }
+    }
     let unsure = (results.iter())
         .filter(|r| r.cs_nested.iter().any(|e| e == "E"))
         .map(|r| r.file.as_str())
@@ -10579,6 +11259,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     CsDecls {
         kinds,
         nested,
+        inner,
         unsure,
         types,
         spaces,
@@ -10591,6 +11272,10 @@ struct CsScopes<'a> {
     types: HashMap<&'a str, Vec<CsScope<'a>>>,
     /// member or nested type id -> the type that holds it
     up: HashMap<&'a str, &'a str>,
+    /// #930: the types with a base that can have nested types
+    based: HashSet<&'a str>,
+    /// #930: the nested types
+    nested: HashSet<&'a str>,
 }
 
 /// The namespace of a C# type declaration, its `using`s and the names of its aliases.
@@ -10645,7 +11330,17 @@ impl<'a> CsScopes<'a> {
                 up.entry(e.target.as_str()).or_insert(e.source.as_str());
             }
         }
-        CsScopes { types, up }
+        let bases = r.type_refs.iter().filter(|t| t.relation == "inherits");
+        let based = bases.map(|t| t.from_id.as_str()).collect();
+        let nested = (r.cs_nested.iter())
+            .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(2))
+            .collect();
+        CsScopes {
+            types,
+            up,
+            based,
+            nested,
+        }
     }
 
     /// The scopes of the top-level type that is or holds `id`; empty for none. The climb stops
@@ -10675,7 +11370,7 @@ fn cs_first_decl(
     };
     // ponytail: a nested type of the name anywhere may be the one meant (of an enclosing type or
     // of a base); walk those types if the lost edges matter.
-    if decls.nested.contains(t.name.as_str())
+    if decls.nested.contains_key(t.name.as_str())
         || ids.iter().any(|id| kind(id) != Some(of))
         || !cs_sees(t, scopes, of)
     {
@@ -10698,6 +11393,197 @@ fn cs_first_decl(
     best.filter(|b| !ids.iter().any(|id| rival(b, id)))
         .map(Text::to_string)
         .unwrap_or_default()
+}
+
+/// #930: what [`cs_nested_type`] finds.
+enum CsNested<'a> {
+    Is(&'a str),
+    /// It may name a nested type of a base.
+    Unsure,
+    No,
+}
+
+/// #930: the nested type that `t` names, a base, or a type argument of one, that a type declares:
+/// as C#, one nested in the nearest type around it, or the path `N.Outer.Inner`.
+// ponytail: one that a type around it inherits is `Unsure`; walk the bases if the lost edges matter.
+fn cs_nested_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -> CsNested<'a> {
+    let from = t.from_id.as_str();
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    let base = matches!(t.relation.as_str(), "inherits" | "implements");
+    if !(base || scopes.nested.contains(from))
+        || !decls.nested.contains_key(t.name.as_str())
+        || qual.contains([':', '<'])
+    {
+        return CsNested::No;
+    }
+    // Each prefix of the path is read.
+    if qual.len() > CS_PATH {
+        return CsNested::Unsure;
+    }
+    let mut path: Vec<&str> = qual.split('.').filter(|q| !q.is_empty()).collect();
+    path.push(&t.name);
+    // The type that `path[i..]` names in the type `at`.
+    let walk = |at: &str, i: usize| {
+        let mut hit: Option<&'a str> = None;
+        for (i, name) in path.iter().enumerate().skip(i) {
+            let args = if i + 1 == path.len() { args } else { "" };
+            let of = decls.inner.get(&(hit.unwrap_or(at), *name))?;
+            hit = Some(of.iter().find(|h| h.1 == args)?.0);
+        }
+        hit
+    };
+    let rivals = decls.nested.get(path[0]).copied().unwrap_or(0);
+    let up = |at: &&str| scopes.up.get(*at).copied();
+    let mut inherits = false;
+    for at in std::iter::successors(up(&from), up).take(64) {
+        if let Some(id) = walk(at, 0) {
+            return match inherits && rivals > 1 {
+                true => CsNested::Unsure,
+                false => CsNested::Is(id),
+            };
+        }
+        inherits |= scopes.based.contains(at);
+    }
+    if inherits && rivals > 0 {
+        return CsNested::Unsure;
+    }
+    // The first type of the path holds the rest.
+    let top = (1..path.len()).find_map(|i| {
+        let (id, ..) = cs_seen_path(&path[..i].join("."), "", t, scopes, decls)?;
+        Some((id, i))
+    });
+    top.and_then(|(id, i)| walk(id, i))
+        .map_or(CsNested::No, CsNested::Is)
+}
+
+/// #930, #921: the top-level type that `t` names, as C# finds it: see [`cs_seen_path`].
+fn cs_seen_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -> Option<CsDecl<'a>> {
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    // `[Route]` is `RouteAttribute` too, and never a type that is no attribute.
+    if t.context == "attribute" && !t.name.ends_with("Attribute") {
+        return None;
+    }
+    let path = match qual {
+        "" => t.name.to_string(),
+        q => format!("{q}.{}", t.name),
+    };
+    cs_seen_path(&path, args, t, scopes, decls)
+}
+
+/// #930: the C# member that implements an interface member explicitly -> the id of that interface:
+/// the base of its type written the same, else the one that C# finds for the name. "" for one that
+/// is no base of the type, [`UNSURE`] when in doubt.
+fn cs_explicit<'a>(
+    results: &'a [Cow<'_, Result>],
+    bases: &HashMap<[Text; 3], Text>,
+    decls: &OnceLock<CsDecls<'a>>,
+    global: &HashMap<Text, Vec<Text>>,
+    id_file: &HashMap<Text, Text>,
+) -> HashMap<&'a str, Text> {
+    let arity = |qual: &str| qual.rsplit_once('`').map(|(_, n)| Text::from(n));
+    // The bases of a type by id, and by name and arity.
+    let sets: OnceCell<(HashSet<_>, HashSet<_>)> = OnceCell::new();
+    let mut out = HashMap::new();
+    for r in results {
+        let mut scopes = None;
+        for e in &r.cs_nested {
+            let ["X", id, name, qual] = e.splitn(4, ' ').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            let scopes = scopes.get_or_insert_with(|| CsScopes::new(r));
+            let owner: Text = scopes.up.get(id).copied().unwrap_or("").into();
+            let written = [owner, qual.into(), name.into()];
+            if let Some(iface) = bases.get(&written) {
+                out.insert(id, *iface);
+                continue;
+            }
+            let t = TypeRef {
+                from_id: owner,
+                name: name.into(),
+                file: r.file.as_str().into(),
+                qual: qual.into(),
+                ..TypeRef::default()
+            };
+            let decls = decls.get_or_init(|| cs_decls_of(results));
+            let (by_id, by_name) = sets.get_or_init(|| {
+                let by_name = bases.keys().map(|[of, q, name]| (*of, *name, arity(q)));
+                (
+                    bases.iter().map(|(k, id)| (k[0], *id)).collect(),
+                    by_name.collect(),
+                )
+            });
+            let seen = cs_seen_type(&t, scopes, decls)
+                .map(|d| d.0)
+                .or_else(|| cs_alias_type(&t, ids(global, name), scopes, decls, id_file));
+            let head = qual.split(['.', ':', '`']).next().filter(|h| !h.is_empty());
+            let head = head.unwrap_or(name);
+            let iface = match seen.map(Text::from) {
+                Some(iface) if by_id.contains(&(owner, iface)) => iface,
+                _ if by_name.contains(&(owner, t.name, arity(qual))) => UNSURE.into(),
+                None if scopes.of(&owner).iter().any(|s| s.aliases.contains(head)) => UNSURE.into(),
+                _ => Text::default(),
+            };
+            out.insert(id, iface);
+        }
+    }
+    out
+}
+
+/// #930, #921: the top-level type that the name `path` with `args` type arguments is in the scope
+/// of `t`. One name: that of the nearest namespace around `t`, or of the one `using` beside it that
+/// brings the name in. A path: relative to those namespaces, then in full. `None` when in doubt: a
+/// `using` alias (see [`cs_alias_type`]) or a nested type has the first name.
+fn cs_seen_path<'a>(
+    path: &str,
+    args: &str,
+    t: &TypeRef,
+    scopes: &CsScopes<'_>,
+    decls: &CsDecls<'a>,
+) -> Option<CsDecl<'a>> {
+    let own = scopes.of(&t.from_id);
+    let path = cs_plain(path);
+    let full = path.strip_prefix("global::");
+    let head = path.split('.').next()?;
+    if path.len() > CS_PATH
+        || full.unwrap_or(&path).contains([':', '<', '/'])
+        || full.is_none() && decls.nested.contains_key(head)
+        || decls.unsure.contains(t.file.as_str())
+        || own.iter().any(|s| s.long || s.aliases.contains(head))
+    {
+        return None;
+    }
+    let mut hits = own.iter().map(|s| {
+        if path.contains(['.', ':']) {
+            return CsDecls::seen_from(&path, s.ns, |full| {
+                let (ns, name) = full.rsplit_once('.').unwrap_or(("", full));
+                decls.top(ns, name, args, &t.file)
+            })?;
+        }
+        let mut ns = s.ns;
+        loop {
+            if let Some(hit) = decls.top(ns, &path, args, &t.file) {
+                return hit;
+            }
+            let at = cs_plain(ns).len();
+            let used = s.uses.iter().filter(|(lv, _)| *lv == at);
+            let mut found: Vec<Option<CsDecl>> = Vec::new();
+            for u in used.filter_map(|(_, u)| u.strip_prefix('+')) {
+                let of = CsDecls::seen_from(&cs_plain(u), ns, |p| {
+                    let known = decls.spaces.contains_key(p);
+                    known.then(|| decls.top(p, &path, args, &t.file))
+                });
+                found.extend(of.flatten().filter(|hit| !found.contains(hit)));
+            }
+            match found[..] {
+                [] if !ns.is_empty() => ns = ns.rfind('.').map_or("", |i| &ns[..i]),
+                [hit] => return hit,
+                _ => return None,
+            }
+        }
+    });
+    let one = hits.next()??;
+    let sure = !decls.unsure.contains(one.2) && hits.all(|h| h == Some(one));
+    sure.then_some(one)
 }
 
 /// D-392: whether the base `t` of a type names the type `tgt`: `t` sees it, and sees no other
@@ -10818,7 +11704,7 @@ fn cs_alias_type<'a>(
         || qual.is_empty() && !args.is_empty()
         || decls.unsure.contains(t.file.as_str())
         // ponytail: any of the corpus, as in `cs_first_decl`.
-        || decls.nested.contains(head)
+        || decls.nested.contains_key(head)
     {
         return None;
     }
@@ -11128,6 +12014,13 @@ pub(crate) fn import_targets(
         {
             add(&mut out, resolve_beside_script(from, &im.spec, corpus));
         }
+        // #932: `@import("x.zig")` is the file beside this one; `@import("std")` is a module.
+        ".zig" => {
+            let file = path::join(&[&path::dir(from), &im.spec]);
+            if corpus.contains(&file) {
+                add(&mut out, file);
+            }
+        }
         ".lua" | ".luau" | ".toc" => {
             // The name upstream reads; empty for a `require` it does not see.
             let module = im.up.first().unwrap_or(&im.spec);
@@ -11219,6 +12112,31 @@ pub(crate) fn workspace_target(im: &Imp, corpus: &Corpus) -> String {
     let spec = js_spec_path(&im.file, &im.spec);
     let t = corpus.workspaces.resolve(&im.file, spec, corpus);
     if t == im.file { String::new() } else { t }
+}
+
+/// Whether `name` is `pat`, where a `*` or `$` stands for any text. As in a shell, neither gives a
+/// hidden file.
+fn glob(pat: &str, name: &str) -> bool {
+    let (first, last) = match (pat.split_once(['*', '$']), pat.rsplit_once(['*', '$'])) {
+        (Some((a, _)), Some((_, z))) => (a, z),
+        _ => return pat == name,
+    };
+    if first.is_empty() && name.starts_with('.') {
+        return false;
+    }
+    let Some(mut rest) = name.strip_prefix(first).and_then(|r| r.strip_suffix(last)) else {
+        return false;
+    };
+    let mid = pat
+        .get(first.len() + 1..pat.len() - last.len() - 1)
+        .unwrap_or("");
+    mid.split(['*', '$']).all(|p| match rest.split_once(p) {
+        Some((_, r)) => {
+            rest = r;
+            true
+        }
+        None => p.is_empty(),
+    })
 }
 
 /// The directories whose angle includes are the system's.

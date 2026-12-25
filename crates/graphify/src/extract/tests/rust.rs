@@ -7151,3 +7151,53 @@ fn test_rust_wide_bodies_stay_fast() {
     }
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+#[test]
+fn test_use_of_a_root_or_parent_item_imports_from_its_declaration_932() {
+    let ext = run(&[
+        (
+            "src/lib.rs",
+            "pub mod db;\npub mod a;\npub mod err;\npub use err::Fail;\npub struct Error;\npub fn free() {}\n",
+        ),
+        ("src/err.rs", "pub struct Fail;\n"),
+        (
+            "src/db.rs",
+            "use crate::{Error, free};\nuse crate::Fail;\nuse crate::Gone;\nmod tests {\n    use super::Error;\n}\n",
+        ),
+        ("src/a/mod.rs", "pub mod b;\npub struct InA;\n"),
+        ("src/a/b.rs", "use super::InA;\nuse super::super::Error;\n"),
+    ]);
+    for (from, name, at) in [
+        ("db.rs", "Error", "src/lib.rs"),
+        ("db.rs", "free()", "src/lib.rs"),
+        ("db.rs", "Fail", "src/err.rs"),
+        ("b.rs", "InA", "src/a/mod.rs"),
+        ("b.rs", "Error", "src/lib.rs"),
+    ] {
+        assert_eq!(
+            reached_files(&ext, from, "imports_from", name),
+            files(&[at]),
+            "{from} {name}"
+        );
+    }
+    let labels = label_set(&ext);
+    for stub in ["free", "fail", "ina"] {
+        assert!(!labels.contains(stub), "{stub}");
+    }
+    // What the crate root does not declare stays a stub.
+    assert!(labels.contains("gone"));
+}
+
+#[test]
+fn test_use_in_an_inline_module_names_no_item_of_the_parent_file_932() {
+    // `super` is `db`, which declares the `Error` meant.
+    let ext = run(&[
+        ("src/lib.rs", "pub mod db;\npub struct Error;\n"),
+        (
+            "src/db.rs",
+            "pub struct Error;\nmod tests {\n    use super::Error;\n}\n",
+        ),
+    ]);
+    let got = reached_files(&ext, "db.rs", "imports_from", "Error");
+    assert!(!got.contains("src/lib.rs"), "{got:?}");
+}

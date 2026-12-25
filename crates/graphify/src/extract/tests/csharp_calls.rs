@@ -1582,6 +1582,9 @@ namespace A /*x y*/ . B {
             "Host.M2()[Host.cs] -> Gen.Run()[Lib.cs] EXTRACTED 1",
             "Host.M3()[Host.cs] -> Arr.Run()[Lib.cs] INFERRED 0.85",
             "Host.M4()[Host.cs] -> Pr.Run()[Lib.cs] EXTRACTED 1",
+            // #921: upstream reads no path with a space in it.
+            "Host.M6()[Host.cs] -> Svc.Run()[Lib.cs] INFERRED 0.85",
+            "Host.M8()[Host.cs] -> Nl.Run()[Lib.cs] INFERRED 0.85",
             "Host.M9()[Host.cs] -> Cst.Run()[Lib.cs] EXTRACTED 1",
             "Pcl.M()[Host.cs] -> Pc.Run()[Lib.cs] INFERRED 0.85",
             "U.M()[Use.cs] -> Ch.Run()[Lib.cs] INFERRED 0.85",
