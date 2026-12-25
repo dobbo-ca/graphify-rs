@@ -1,4 +1,4 @@
-//! A graph.json as upstream's `export wiki|obsidian|html` sees it: the `nx.Graph` (or `DiGraph`)
+//! A graph.json as upstream's `export wiki|obsidian|html|svg` sees it: the `nx.Graph` (or `DiGraph`)
 //! with its communities and their names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -91,7 +91,7 @@ fn bad_arguments_build_nothing() {
         &["explain", "--graph"],
         &["explain", "--bogus"],
         &["path", "a", "--bogus"],
-        &["export", "svg"],
+        &["export", "bogus"],
         &["export", "dot", "nowhere"],
         &["serve", "a", "b"],
         &["update", "--bogus"],
