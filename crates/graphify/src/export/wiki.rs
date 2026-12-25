@@ -80,8 +80,13 @@ pub(super) fn code(s: &str) -> String {
     s.replace('`', "'")
 }
 
+/// A label as Markdown text; an empty one by the name its page falls back to (upstream #6149).
+fn shown(label: &str) -> String {
+    md(if label.is_empty() { "unnamed" } else { label })
+}
+
 fn link(label: &str, slug: Option<&String>) -> String {
-    let text = md(label);
+    let text = shown(label);
     match slug {
         Some(s) => format!("[{text}]({s}.md)"),
         None => text,
@@ -124,7 +129,7 @@ fn community_article(
 
     let mut out = format!(
         "# {}\n\n> {} nodes · cohesion {:.2}\n\n## Key Concepts\n\n",
-        md(&v.community_name(cid)),
+        shown(&v.community_name(cid)),
         nodes.len(),
         v.cohesion(nodes)
     );
@@ -137,7 +142,7 @@ fn community_article(
         };
         out.push_str(&format!(
             "- **{}** ({} connections){src}\n",
-            md(&v.label(n)),
+            shown(&v.label(n)),
             v.degree(n)
         ));
     }
@@ -189,7 +194,7 @@ fn god_article(
 ) -> String {
     let mut out = format!(
         "# {}\n\n> God node · {} connections · `{}`\n\n",
-        md(&v.label(node)),
+        shown(&v.label(node)),
         v.degree(node),
         attr(&v.nodes[node], "source_file")
     );

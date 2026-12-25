@@ -79,3 +79,26 @@ fn wiki_labels_are_text_and_page_names_differ_in_any_normal_form() {
     let a = fs::read_to_string(p("wiki/Caf\u{e9}.md")).expect("read");
     assert!(a.contains(r"- **\<img src=x> \\\[d\](u)**"), "{a}");
 }
+
+/// Upstream #6149: a node with a `null` label has a link that can be seen.
+#[test]
+fn wiki_names_a_node_without_a_label() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    fs::write(
+        p("graph.json"),
+        r#"{"nodes":[{"id":"c","label":null,"community":0}],"links":[]}"#,
+    )
+    .expect("write graph.json");
+    let gods = [GodNode {
+        id: "c".to_string(),
+        label: String::new(),
+        degree: 1,
+    }];
+    wiki_from_json(&p("graph.json"), &p("none"), &p("wiki"), &gods).expect("wiki");
+    let index = fs::read_to_string(p("wiki/index.md")).expect("read");
+    assert!(
+        index.contains("- [unnamed](unnamed.md) — 1 connections"),
+        "{index}"
+    );
+}
