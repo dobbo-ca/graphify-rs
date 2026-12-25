@@ -230,7 +230,8 @@ pub const NO_NODE: u32 = u32::MAX;
 /// [`Graph::node_ids`].
 #[derive(Debug, Default)]
 pub struct Graph {
-    pub(super) nodes: HashMap<String, Node>,
+    /// By position, as `order`.
+    pub(super) nodes: Vec<Node>,
     pub(super) edges: Vec<Edge>,
     /// Undirected neighbours by node position, no repeats.
     pub(super) adj: Vec<Vec<u32>>,
@@ -275,7 +276,7 @@ impl Graph {
                 };
                 if let Some(Value::Array(members)) = m.get_mut("nodes") {
                     members.retain(
-                        |v| matches!(v, Value::String(id) if self.nodes.contains_key(id.as_str())),
+                        |v| matches!(v, Value::String(id) if self.index.contains_key(id.as_str())),
                     );
                     if members.is_empty() {
                         return None;
@@ -290,7 +291,7 @@ impl Graph {
 
     /// Go `Graph.Reserve`: room for `n` nodes (fresh node tables, as Go's `make`).
     pub fn reserve(&mut self, n: usize) {
-        self.nodes = HashMap::with_capacity(n);
+        self.nodes = Vec::with_capacity(n);
         self.index = HashMap::with_capacity(n);
         self.order = Vec::with_capacity(n);
         self.adj = Vec::with_capacity(n);
@@ -298,12 +299,14 @@ impl Graph {
 
     /// Go `Graph.AddNode`: insert or overwrite (last write wins, as `nx.add_node`).
     pub fn add_node(&mut self, n: Node) {
-        if !self.nodes.contains_key(n.id.as_str()) {
-            self.index.insert(n.id.to_string(), self.order.len() as u32);
-            self.order.push(n.id.to_string());
-            self.adj.push(Vec::new());
+        if let Some(&i) = self.index.get(n.id.as_str()) {
+            self.nodes[i as usize] = n;
+            return;
         }
-        self.nodes.insert(n.id.to_string(), n);
+        self.index.insert(n.id.to_string(), self.order.len() as u32);
+        self.order.push(n.id.to_string());
+        self.adj.push(Vec::new());
+        self.nodes.push(n);
     }
 
     /// Go `Graph.AddEdge`: a directed edge between existing nodes; exact (source, target,
@@ -449,12 +452,17 @@ impl Graph {
 
     /// Go `g.Nodes[id]`.
     pub fn node(&self, id: &str) -> Option<&Node> {
-        self.nodes.get(id)
+        self.index(id).map(|i| self.node_at(i))
+    }
+
+    /// The node at a position of [`Graph::index`].
+    pub fn node_at(&self, i: u32) -> &Node {
+        &self.nodes[i as usize]
     }
 
     /// Go `g.Nodes[id]`, for writing.
     pub fn node_mut(&mut self, id: &str) -> Option<&mut Node> {
-        self.nodes.get_mut(id)
+        self.index(id).map(|i| &mut self.nodes[i as usize])
     }
 
     /// Go `Graph.NumNodes`.

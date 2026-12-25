@@ -110,3 +110,23 @@ fn test_add_edges_at_matches_add_edge() {
         }
     }
 }
+
+/// A node added again replaces the first one at the same position.
+#[test]
+fn a_node_added_again_keeps_its_position() {
+    let node = |id: &str, label: &str| Node {
+        id: id.into(),
+        label: label.into(),
+        ..Node::default()
+    };
+    let mut g = Graph::new();
+    for (id, label) in [("a", "one"), ("b", "two"), ("a", "three")] {
+        g.add_node(node(id, label));
+    }
+    assert_eq!(
+        (g.num_nodes(), g.index("a"), g.index("b")),
+        (2, Some(0), Some(1))
+    );
+    assert_eq!(g.node_at(0).label, "three");
+    assert_eq!(g.node_at(1).label, "two");
+}
