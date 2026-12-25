@@ -671,8 +671,8 @@ fn resolve_all(
         }
     }
 
-    // D-394: the types nested in a Java type, which have no def, by owner\0name.
-    let mut java_types: HashMap<String, Vec<String>> = HashMap::new();
+    // D-394: the types nested in a Java type, which have no def, by owner and name.
+    let mut java_types = NamesIn::new();
     if results.iter().any(|r| is_kotlin(&r.file)) {
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             let label: HashMap<&str, &str> = (r.nodes.iter())
@@ -682,8 +682,8 @@ fn resolve_all(
                 if let Some(l) = label.get(e.target.as_str()).filter(|l| !l.ends_with(')'))
                     && !id_file.contains_key(e.target.as_str())
                 {
-                    let v = java_types.entry(format!("{}\0{l}", e.source)).or_default();
-                    v.push(e.target.to_string());
+                    let v = java_types.entry(e.source).or_default();
+                    v.entry((*l).into()).or_default().push(e.target);
                 }
             }
         }
@@ -1140,13 +1140,13 @@ fn resolve_all(
     let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
-        let none = HashSet::new();
+        let (none, open) = (HashSet::new(), HashSet::new());
         let sets = [&nested, &none];
-        let id = self_target_where(k, n, false, &methods, bases, &none, sets, &is_type);
+        let id = self_target_where(k, n, false, &methods, bases, &open, sets, &is_type);
         if !id.is_empty() || java_types.is_empty() {
             return id;
         }
-        self_target(k, n, false, &java_types, bases, &none, sets)
+        self_target(k, n, false, &java_types, bases, &open, sets)
     };
     let kt_bases_of = || {
         // The top-level types that `fqn` leaves out: Groovy and Scala ones.
@@ -1195,7 +1195,8 @@ fn resolve_all(
                     tagged("q ").filter_map(|s| s.split_once(' ')).collect();
                 // The type of a full name; of several the one the `inherits` edge takes.
                 let named = |full: &str| {
-                    let ids = [ids(&fqn, full), ids(&other, full)].concat();
+                    let ids = ids(&fqn, full).iter().chain(ids(&other, full));
+                    let ids: Vec<Text> = ids.map(Text::from).collect();
                     (!ids.is_empty()).then(|| disambiguate(&ids, &r.file, &id_file, &near))
                 };
                 let top = |n: &str| {
@@ -1470,7 +1471,7 @@ fn resolve_all(
                 };
                 // One nested in a Java type has no def, so no reference binds to it.
                 id.map(|id| {
-                    if id_file.contains_key(&id) {
+                    if id_file.contains_key(id.as_str()) {
                         id
                     } else {
                         String::new()
@@ -4702,8 +4703,8 @@ struct Binder<'a, 'j> {
     jvm_imp: &'a HashMap<Key2, String>,
     /// The top-level types of the Java and Kotlin files by `pkg.Type`.
     fqn: &'a HashMap<String, Vec<String>>,
-    /// D-394: the types nested in a Java type, by owner\0name.
-    java_types: &'a HashMap<String, Vec<String>>,
+    /// D-394: the types nested in a Java type, by owner and name.
+    java_types: &'a NamesIn,
     /// D-128: the Java overload groups, by the id of the first overload.
     jovl: &'a Overloads,
     /// #442: see `Result::no_recursion`.
@@ -4858,7 +4859,7 @@ impl<'a> Binder<'a, '_> {
                 });
                 // Seen and not found: a tie of two bases.
                 if !tgt.is_empty() || seen.get() {
-                    return (nested || self.nested.contains(&tgt)).then_some(tgt);
+                    return (nested || self.nested.contains(tgt.as_str())).then_some(tgt);
                 }
                 if open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
                     break;
@@ -4866,7 +4867,7 @@ impl<'a> Binder<'a, '_> {
                 reach &= !is_type(k) || self.kt_inner.contains(k);
             }
             return kt_import(name, r, self.fqn, false, declared)
-                .filter(|id| nested || self.nested.contains(id));
+                .filter(|id| nested || self.nested.contains(id.as_str()));
         }
         let member = |k: &str, n: &str| on(k, n, false, &|_| true);
         // A type nested in a Java type has no def.
@@ -4884,15 +4885,12 @@ impl<'a> Binder<'a, '_> {
         let mut tgt = member(&ty, name);
         let q = recv_tail(recv);
         // Only a nested caller's call through a nested Java type is decided here.
-        let in_java = || {
-            let key = format!("{}\0{q}", text(self.owner, &ty));
-            contains(ids(self.java_types, &key), &ty)
-        };
-        let known = self.nested.contains(&ty) && is_type(&ty) || nested && in_java();
+        let in_java = || contains(ids2(self.java_types, text(self.owner, &ty), q), &ty);
+        let known = self.nested.contains(ty.as_str()) && is_type(&ty) || nested && in_java();
         let by_name = |ok: &dyn Fn(&str) -> bool| {
             let here = keep(ids2(self.local, &r.file, name), ok);
             if let [one] = &here[..] {
-                return one.clone();
+                return one.to_string();
             }
             let all = keep(ids(self.global, name), ok);
             disambiguate(&all, &r.file, self.id_file, imported)
@@ -4923,7 +4921,7 @@ impl<'a> Binder<'a, '_> {
             tgt = by_name(&|id| recv.split('.').all(|s| own(id, s)));
         }
         // `Box.Item()` names a nested type of a top-level one.
-        (known || outside || self.nested.contains(&tgt)).then_some(tgt)
+        (known || outside || self.nested.contains(tgt.as_str())).then_some(tgt)
     }
 
     /// D-236: the class of the fixture `name` that `caller`, a test or fixture of `r`, is given,
@@ -5946,7 +5944,7 @@ impl<'a> Binder<'a, '_> {
                         && matches!(path::ext(&r.file), ".java" | ".kt" | ".kts")
                         // D-394: `kt_call` has looked in the types around a nested Kotlin caller.
                         && let Some(chain) =
-                            if is_kotlin(&r.file) && self.nested.contains(&c.caller_id) {
+                            if is_kotlin(&r.file) && self.nested.contains(c.caller_id.as_str()) {
                                 Some(HashSet::new())
                             } else {
                                 open_jvm_chain(
@@ -8781,10 +8779,7 @@ fn resolve_beside_script(from: &str, spec: &str, corpus: &Corpus) -> String {
 }
 
 /// D-394: the id `from` and the types around it, inside out.
-fn kt_scopes<'a>(
-    from: &'a str,
-    owner: &'a HashMap<String, String>,
-) -> impl Iterator<Item = &'a str> {
+fn kt_scopes<'a>(from: &'a str, owner: &'a HashMap<Text, Text>) -> impl Iterator<Item = &'a str> {
     // Bounded so ids that own each other can't hang.
     std::iter::successors(Some(from), |k| {
         Some(text(owner, k)).filter(|o| !o.is_empty())
@@ -8797,7 +8792,7 @@ fn kt_scopes<'a>(
 fn kt_path(
     path: &str,
     from: &str,
-    owner: &HashMap<String, String>,
+    owner: &HashMap<Text, Text>,
     on: impl Fn(&str, &str) -> String,
     top: impl Fn(&str) -> String,
 ) -> String {
@@ -8819,7 +8814,7 @@ fn kt_top_type(
     name: &str,
     r: &Result,
     fqn: &HashMap<String, Vec<String>>,
-    id_file: &HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
     on: impl Fn(&str, &str) -> String,
 ) -> String {
     let all = ids(fqn, &jvm_fqn(r, name));

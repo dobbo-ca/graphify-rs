@@ -10,7 +10,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::resolve::contains;
-use crate::model::{Confidence, Edge, Node, Relation, file_of, is_value, loc_of, rel};
+use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, loc_of, rel};
 
 /// Go `resolveCSharpDispatch` (`dispatch.go:27`): links a C# interface's method to the
 /// implementing method when the interface has exactly one implementer owning exactly one
@@ -44,7 +44,7 @@ pub(crate) fn resolve_jvm_dispatch(
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
     later: &HashSet<String>,
-    nested: &HashSet<String>,
+    nested: &HashSet<Text>,
 ) -> Vec<Edge> {
     let mut made = resolve_dispatch(nodes, edges, &[".java"], later, nested);
     made.extend(resolve_dispatch(
@@ -68,7 +68,7 @@ fn resolve_dispatch(
     edges: &[Vec<Edge>],
     sfx: &[&str],
     later: &HashSet<String>,
-    nested: &HashSet<String>,
+    nested: &HashSet<Text>,
 ) -> Vec<Edge> {
     let in_lang = |n: Option<&Node>| is_lang_node(n, sfx);
     // Both ends of every edge made here are nodes of one language.
