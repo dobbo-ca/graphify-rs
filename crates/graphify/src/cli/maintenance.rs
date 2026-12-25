@@ -1,6 +1,6 @@
 //! Port of `maintenance.go`: `hook` and `watch`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -362,6 +362,60 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     }
 }
 
+/// The flag of a pending semantic re-extraction: `watch` writes it, a `--semantic` run removes it
+/// (D-493). A relative `GRAPHIFY_OUT` is under `root`, where upstream writes the flag, not under
+/// the current directory as in `out_dir_for`. An absolute one replaces `root` in `join`.
+pub(super) fn needs_update_path(root: &Path) -> PathBuf {
+    let out = std::env::var_os("GRAPHIFY_OUT").filter(|v| !v.is_empty());
+    let out = out.as_deref().unwrap_or(OsStr::new("graphify-out"));
+    root.join(out).join("needs_update")
+}
+
+/// Upstream `watch.py` `_notify_only`.
+fn notify_only(root: &str, stdout: Out<'_>) -> Result<(), Error> {
+    let flag = needs_update_path(Path::new(root));
+    if let Some(dir) = flag.parent() {
+        std::fs::create_dir_all(dir).map_err(msg)?;
+    }
+    // Atomic: a link committed as the flag is replaced, not written through.
+    write_file_atomic(&flag, b"1", 0o644).map_err(msg)?;
+    w!(
+        stdout,
+        "\n[graphify watch] New or changed files detected in {root}\n\
+         [graphify watch] Non-code files changed - semantic re-extraction requires LLM.\n\
+         [graphify watch] Run `graphify build --semantic --backend bedrock` there to update the graph.\n\
+         [graphify watch] Flag written to {}\n",
+        go_lossy(flag.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// Upstream `check-update` (`watch.py` `check_update`): reports the `needs_update` flag of
+/// `<path>`'s out directory. Cron-safe: a pending update is not a failure.
+pub(super) fn cmd_check_update(
+    args: &[OsString],
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let Some(arg) = args.first() else {
+        w!(stderr, "Usage: graphify check-update <path>\n")?;
+        return Err(Error::Exit(1));
+    };
+    // Python `Path("")` is `.`.
+    let arg = if arg.is_empty() { OsStr::new(".") } else { arg };
+    let path = std::fs::canonicalize(arg)
+        .or_else(|_| std::path::absolute(arg))
+        .map_err(msg)?;
+    if needs_update_path(&path).exists() {
+        let root = go_lossy(path.as_os_str().as_encoded_bytes());
+        w!(
+            stdout,
+            "[graphify check-update] Pending non-code changes in {root}.\n\
+             [graphify check-update] Run `graphify build --semantic --backend bedrock` there to apply semantic re-extraction.\n"
+        )?;
+    }
+    Ok(())
+}
+
 /// Go `cmdWatch`: `watch [path]` (`args[0]`, default `.`).
 pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     // #570, D-323: `watch` takes no option; Go watches a path named like one, or drops it.
@@ -386,6 +440,9 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         let first = vec![OsString::from(&root)];
         (root, first)
     };
+    // Before the first update, so that a document edited during it is flagged.
+    let mut docs = HashMap::new();
+    watch_tick(Path::new(&root), &mut docs)?;
     cmd_update(&first, stdout, stderr)?;
     w!(stdout, "watching for changes (Ctrl-C to stop)…\n")?;
     // D-003: no signal handler (it needs FFI to libc), so SIGINT and SIGTERM end the process with
@@ -393,15 +450,22 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     // an update runs; sleeping after each pass is the same poll.
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let changed = match watch_tick(Path::new(&root)) {
-            Ok(c) => c,
+        let non_code = match watch_tick(Path::new(&root), &mut docs) {
+            Ok(Some(non_code)) => non_code,
+            Ok(None) => continue,
             Err(e) => {
                 w!(stderr, "graphify: {e}\n")?;
                 continue;
             }
         };
-        if changed {
-            match cmd_update(&[OsString::from(&root)], stdout, stderr) {
+        match cmd_update(&[OsString::from(&root)], stdout, stderr) {
+            Ok(()) => {}
+            Err(Error::BrokenPipe) => return Err(Error::BrokenPipe),
+            Err(e) => w!(stderr, "graphify: {e}\n")?,
+        }
+        // As upstream: after the rebuild, even a failed one.
+        if non_code {
+            match notify_only(&root, stdout) {
                 Ok(()) => {}
                 Err(Error::BrokenPipe) => return Err(Error::BrokenPipe),
                 Err(e) => w!(stderr, "graphify: {e}\n")?,
@@ -868,8 +932,13 @@ fn merge_driver_status(root: &Path) -> String {
     .to_string()
 }
 
-/// Go `watchTick`: whether any collected file differs from the cache on disk.
-fn watch_tick(root: &Path) -> Result<bool, Error> {
+/// Go `watchTick`: `Some` when a collected file differs from the cache on disk, or a document
+/// from `docs`; the value says whether a document did. `docs` holds the document hashes of the
+/// last tick: any other `update` rewrites the cache, which would hide the change.
+fn watch_tick(
+    root: &Path,
+    docs: &mut HashMap<String, Option<String>>,
+) -> Result<Option<bool>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let rep = detect::collect_files_report(root, workers).map_err(msg)?;
     let files = &rep.files;
@@ -885,22 +954,30 @@ fn watch_tick(root: &Path) -> Result<bool, Error> {
     );
     let none = cache::StatEntry::default();
     let mut seen = HashSet::new();
+    let (mut changed, mut non_code) = (false, false);
+    let mut now = HashMap::new();
     for f in files {
         // filepath.ToSlash is the identity on unix.
         seen.insert(f.as_str());
         let ps = prev_stat.get(f);
         // The lossy name is only the cache key (D-008); I/O takes the raw path.
         let raw = rep.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
-        let Some((h, _, _)) = cache::hash_file(&root.join(raw), ps.unwrap_or(&none), ps.is_some())
-        else {
-            return Ok(true); // unreadable now but collected — treat as a change
-        };
-        if prev.get(f).is_none_or(|e| e.hash != h) {
-            return Ok(true);
+        // An unreadable file that was collected counts as a change.
+        let hash =
+            cache::hash_file(&root.join(raw), ps.unwrap_or(&none), ps.is_some()).map(|(h, _, _)| h);
+        changed |= hash
+            .as_ref()
+            .is_none_or(|h| prev.get(f).is_none_or(|e| e.hash != *h));
+        // A saved query result under graphify-out is not the user's edit.
+        if detect::is_document(f) && !f.starts_with("graphify-out/") {
+            non_code |= docs.get(f) != Some(&hash);
+            now.insert(f.clone(), hash);
         }
     }
-    // A previously-graphed file was removed.
-    Ok(prev.keys().any(|f| !seen.contains(f.as_str())))
+    *docs = now;
+    // A previously-graphed file was removed: no flag, the rebuild drops its nodes.
+    changed |= prev.keys().any(|f| !seen.contains(f.as_str()));
+    Ok((changed || non_code).then_some(non_code))
 }
 
 #[cfg(test)]

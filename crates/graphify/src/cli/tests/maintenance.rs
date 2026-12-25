@@ -160,24 +160,30 @@ fn test_watch_tick() {
     };
     let root_arg = [root.path().as_os_str().to_owned()];
     let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    let mut docs = std::collections::HashMap::new();
+    let mut tick = || must("watch_tick", watch_tick(root.path(), &mut docs));
     write("a.go", "package p\n\nfunc A() {}\n");
     must("build", cmd_build(&root_arg, &mut out, &mut err));
 
-    let changed = must("watch_tick", watch_tick(root.path()));
-    assert!(!changed, "no edit: changed=true, want false");
+    let changed = tick();
+    assert_eq!(changed, None, "no edit");
 
     write("a.go", "package p\n\nfunc A() {}\n\nfunc B() {}\n");
-    assert!(
-        watch_tick(root.path()).unwrap_or(false),
-        "edited file: want changed=true"
-    );
+    let code = tick();
+    assert_eq!(code, Some(false), "edited file: a change, all code");
 
     must("update", cmd_update(&root_arg, &mut out, &mut err));
     write("c.go", "package p\n\nfunc C() {}\n");
-    assert!(
-        watch_tick(root.path()).unwrap_or(false),
-        "added file: want changed=true"
-    );
+    let code = tick();
+    assert_eq!(code, Some(false), "added file");
+    write("n.md", "# N\n");
+    assert_eq!(tick(), Some(true), "added document");
+    must("update", cmd_update(&root_arg, &mut out, &mut err));
+    assert_eq!(tick(), None, "no edit since the last tick");
+    write("n.md", "# N\n\n## More\n");
+    // As a commit hook does: the cache has the new document before the tick.
+    must("update", cmd_update(&root_arg, &mut out, &mut err));
+    assert_eq!(tick(), Some(true), "edited document, then update");
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::{FakeBackend, base_extraction, edge, node, notes};
 use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line, rel};
-use crate::semantic::{Cache, Config, MAX_NOTE_BYTES, Note, enrich, replay};
+use crate::semantic::{Backend, Cache, Config, MAX_NOTE_BYTES, Note, complete, enrich, replay};
 
 #[test]
 fn test_enrich_is_additive() {
@@ -438,6 +438,8 @@ fn test_enrich_rejects_a_fragment_with_a_crafted_id() {
         let (out, cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
         assert_eq!(out.nodes, base.nodes);
         assert!(cache.is_empty());
+        // D-493: a refused fragment is a note not read, so `needs_update` stays.
+        assert!(!complete(&be.prompt(), &notes(), &cache));
     }
 }
 
@@ -448,6 +450,7 @@ fn test_enrich_sanitizes_a_cached_fragment() {
     let cfg = Config { backend: Some(&be) };
     let base = base_extraction();
     let (_, mut cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
+    assert!(complete(&be.prompt(), &notes(), &cache));
     let core = base.nodes[0].id;
     let mut forged = node("forged", "Forged", "code");
     forged.source_file = "src/main.rs".into();

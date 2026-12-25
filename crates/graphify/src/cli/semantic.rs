@@ -45,6 +45,8 @@ pub(crate) struct Hyper {
     pub sources: BTreeSet<String>,
     /// Concept ids that took a salted id this run (#824).
     pub salted: HashMap<String, String>,
+    /// A note was refused, so the layer is not complete.
+    pub failed: bool,
 }
 
 fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
@@ -207,6 +209,7 @@ pub(crate) fn enrich(
     )?;
     let mut hyper = hyper(&notes, &new_cache);
     hyper.salted = semantic::salted_ids(&out, new_cache.values());
+    hyper.failed = !semantic::complete(&backend.prompt(), &notes, &new_cache);
     Ok((out, hyper))
 }
 
