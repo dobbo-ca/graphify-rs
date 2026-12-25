@@ -14,6 +14,8 @@ use common::{TempDir, graphify, s, write};
 /// PR 1 has an escape sequence and a newline in its title; PR 2 targets another base, PR 4 fails
 /// CI, PR 5 is old and PR 6 is pending. Each call is logged with its directory and git settings.
 const GH: &str = r#"#!/bin/sh
+# As gh does when colour is forced: the reply is no longer JSON.
+[ -z "$CLICOLOR_FORCE$GH_FORCE_TTY" ] || printf '\033[1;37m'
 echo "gh pwd=$(pwd -P) lazy=$GIT_NO_LAZY_FETCH allow=${GIT_ALLOW_PROTOCOL-unset} n=$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1=$GIT_CONFIG_VALUE_1 dir=${GIT_DIR-unset} args=$*" >> "$HOME/calls.log"
 case "$1 $2" in
 "repo view") echo '{"defaultBranchRef":{"name":"main"}}' ;;
@@ -101,6 +103,8 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
             .env("HOME", root)
             .env("PATH", &path)
             .env_remove("GRAPHIFY_OUT")
+            .env("CLICOLOR_FORCE", "1")
+            .env("GH_FORCE_TTY", "1")
             .env("GIT_DIR", root.join("elsewhere"))
             .env("AWS_BEARER_TOKEN_BEDROCK", "x")
             .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", &url)

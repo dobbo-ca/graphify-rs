@@ -148,7 +148,9 @@ fn gh(cwd: Option<&Path>, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new("gh");
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
-        .env_remove("GH_FORCE_TTY");
+        // Either one colours piped output, `--json` too.
+        .env_remove("GH_FORCE_TTY")
+        .env_remove("CLICOLOR_FORCE");
     if let Some(d) = cwd {
         cmd.current_dir(d);
         for k in GIT_ENV {
