@@ -5,7 +5,7 @@
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -951,21 +951,16 @@ pub(crate) fn rs_root_path(path: &str) -> bool {
 struct ModAt {
     /// The scope is the file.
     top: bool,
-    /// The `mod`s around it, outermost first.
-    above: Rc<[String]>,
+    /// The `mod`s around it, outermost first; one cell for the scope. Only a `mod x;` fills it: a
+    /// climb for each scope is cubic in the depth of nested `mod`s (#889).
+    above: Rc<OnceCell<Vec<String>>>,
     /// The `path = ".."` of the attributes right above it, `cfg_attr` ones included.
     paths: Vec<String>,
 }
 
 /// Reads the [`ModAt`] of each `mod` of the scope `parent`, by its start.
 fn rust_mods_at(parent: Node<'_>, src: &[u8], out: &mut HashMap<u32, ModAt>) {
-    let mut above: Vec<String> = std::iter::once(parent)
-        .chain(climb(parent))
-        .filter(|p| p.kind() == "mod_item")
-        .map(|p| field_text(p, "name", src).into_owned())
-        .collect();
-    above.reverse();
-    let above: Rc<[String]> = above.into();
+    let above = Rc::new(OnceCell::new());
     let top = parent.kind() == "source_file";
     let mut paths = Vec::new();
     let mut items = Vec::new();
@@ -1000,6 +995,17 @@ fn rust_mods_at(parent: Node<'_>, src: &[u8], out: &mut HashMap<u32, ModAt>) {
     }
 }
 
+/// The names of the `mod`s around `n`, outermost first.
+fn rust_mods_above(n: Node<'_>, src: &[u8]) -> Vec<String> {
+    let mut above: Vec<String> = climb(n)
+        .into_iter()
+        .filter(|p| p.kind() == "mod_item")
+        .map(|p| field_text(p, "name", src).into_owned())
+        .collect();
+    above.reverse();
+    above
+}
+
 /// Records what the `mod` item `n` mounts, as [`Result::rs_mods`]. `seen` keeps what a scope says
 /// of its `mod`s: each scope is read once.
 fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &mut Vec<String>) {
@@ -1025,6 +1031,7 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &
     } else if top {
         out.push(name.to_string());
     } else if !body {
+        let above = above.get_or_init(|| rust_mods_above(n, src));
         out.push(match above.is_empty() {
             true => format!("?{name}"),
             false => format!("{}/{name}", above.join("/")),
@@ -1193,32 +1200,40 @@ fn rust_pat_binds(n: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
 }
 
 /// Whether `f` holds for a name that the pattern `n` binds; it is not asked after the first.
+/// The stack is a `Vec`: a deep pattern must not overflow the one of the thread (#889).
 fn rust_pat_any(n: Option<Node<'_>>, src: &[u8], f: &mut dyn FnMut(&str) -> bool) -> bool {
-    let Some(n) = n else { return false };
-    match n.kind() {
-        "identifier" | "shorthand_field_identifier" => {
-            f(node_text(n, src).trim_start_matches("r#"))
-        }
-        "scoped_identifier"
-        | "scoped_type_identifier"
-        | "generic_type"
-        | "type_identifier"
-        | "primitive_type"
-        | "attribute_item"
-        | "lifetime"
-        | "self_parameter" => false,
-        _ => {
-            // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
-            let skip = [
-                n.child_by_field_name("type"),
-                n.child_by_field_name("condition"),
-            ];
-            (0..n.child_count())
-                .filter_map(|i| n.child(i))
-                .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c)))
-                .any(|c| rust_pat_any(Some(c), src, f))
+    let mut todo: Vec<Node<'_>> = n.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        match n.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                if f(node_text(n, src).trim_start_matches("r#")) {
+                    return true;
+                }
+            }
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "generic_type"
+            | "type_identifier"
+            | "primitive_type"
+            | "attribute_item"
+            | "lifetime"
+            | "self_parameter" => {}
+            _ => {
+                // The type of a `Some(x)` pattern and the guard of a `match` arm bind nothing.
+                let skip = [
+                    n.child_by_field_name("type"),
+                    n.child_by_field_name("condition"),
+                ];
+                todo.extend(
+                    (0..n.child_count())
+                        .rev()
+                        .filter_map(|i| n.child(i))
+                        .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c))),
+                );
+            }
         }
     }
+    false
 }
 
 /// Whether a parameter list binds `name`: the pattern of each parameter, never its type.

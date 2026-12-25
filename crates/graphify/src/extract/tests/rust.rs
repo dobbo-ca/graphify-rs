@@ -6940,3 +6940,37 @@ fn test_rust_shared_caller_id_does_not_hide_the_path_from_others() {
     assert_eq!(call_files(&files, "b()"), ["src/lib.rs"]);
     assert!(call_files(&files, "a()").is_empty());
 }
+
+/// #889: each of the nested `mod`s climbed to the file: over 100 s in a debug build.
+#[test]
+fn test_rust_deep_mods_stay_fast() {
+    let n = 1000;
+    let src = "mod a {".repeat(n) + "mod x; fn go() {} fn f() { go(); }" + &"}".repeat(n);
+    crate::extract::kinds::register_kinds();
+    let start = std::time::Instant::now();
+    let r = crate::testutil::on_worker_stack(|| {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses")
+    });
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert!(r.rs_mods.contains(&("a/".repeat(n) + "x")));
+}
+
+/// #889: the names of a deep `let` pattern after a call were read by recursion: a stack overflow.
+#[test]
+fn test_rust_deep_let_pattern_after_a_call() {
+    let n = 250_000;
+    let src = format!(
+        "fn go() {{}}\nfn f() {{ go(); let {}go{} = 1; go(); }}\n",
+        "(".repeat(n),
+        ",)".repeat(n)
+    );
+    crate::extract::kinds::register_kinds();
+    let r = crate::testutil::on_worker_stack(|| {
+        crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses")
+    });
+    let recvs: Vec<String> = (r.calls.iter().map(|c| r.call(c)))
+        .filter(|c| c.callee == "go")
+        .map(|c| c.recv)
+        .collect();
+    assert_eq!(recvs, ["", crate::extract::rust::RS_SHADOWED_RECV]);
+}
