@@ -27,10 +27,21 @@ const THIS_FIELD: &str = "\x00th:";
 /// Scope key: the byte span of the function, block or file.
 type Span = (u32, u32);
 
+/// A function, a block or the file: a node that can hold bindings.
+struct ScopeNode {
+    span: Span,
+    kind: &'static str,
+    /// The scope node around this one, by its place in [`JsNews::order`].
+    up: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct JsNews {
     /// The span of the file's own scope.
     root: Span,
+    /// Every scope node in document order, so a lookup does not climb the tree: a
+    /// `Node::parent` walks down from the root each time (#371).
+    order: Vec<ScopeNode>,
     scopes: HashMap<Span, HashMap<String, String>>,
     /// Names assigned after their declaration (`x = ...`, `x++`, `for (x of ...)`).
     assigned: HashSet<String>,
@@ -140,7 +151,7 @@ impl JsNews {
             root: span(root),
             ..JsNews::default()
         };
-        t.visit(root, span(root), span(root), src);
+        t.visit(root, span(root), span(root), None, src);
         t
     }
 
@@ -186,8 +197,24 @@ impl JsNews {
     }
 
     /// `scope` takes `let`/`const`, `func` takes `var`, parameters and function names.
-    fn visit(&mut self, n: Node<'_>, mut scope: Span, mut func: Span, src: &[u8]) {
+    /// `up` is the scope node around `n`, by its place in `order`.
+    fn visit(
+        &mut self,
+        n: Node<'_>,
+        mut scope: Span,
+        mut func: Span,
+        mut up: Option<usize>,
+        src: &[u8],
+    ) {
         let kind = n.kind();
+        if is_function(kind) || is_block(kind) {
+            self.order.push(ScopeNode {
+                span: span(n),
+                kind,
+                up,
+            });
+            up = Some(self.order.len() - 1);
+        }
         let outer = scope;
         let outer_func = func;
         if is_function(kind) && kind != "program" {
@@ -332,7 +359,7 @@ impl JsNews {
         }
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i) {
-                self.visit(c, scope, func, src);
+                self.visit(c, scope, func, up, src);
             }
         }
     }
@@ -449,22 +476,32 @@ impl JsNews {
         out
     }
 
+    /// The scope nodes around `call`, the innermost first.
+    fn around(&self, call: Node<'_>) -> impl Iterator<Item = &ScopeNode> {
+        let (start, end) = span(call);
+        let last = self.order.partition_point(|o| o.span.0 <= start);
+        std::iter::successors(last.checked_sub(1), |&i| self.order[i].up)
+            .map(|i| &self.order[i])
+            .filter(move |o| {
+                o.span.1 >= end
+                    // A node of the same span is `call` itself, or above or below it.
+                    && (o.span != (start, end)
+                        || std::iter::successors(call.parent(), |p| p.parent())
+                            .take_while(|p| span(*p) == o.span)
+                            .any(|p| p.kind() == o.kind))
+            })
+    }
+
     /// What `name` holds at `call`: the innermost scope that binds it decides; `None` when that
     /// binding is not one value.
     fn lookup(&self, call: Node<'_>, name: &str) -> Option<&str> {
         if self.assigned.contains(name) {
             return None;
         }
-        let mut p = call.parent();
-        while let Some(x) = p {
-            if (is_function(x.kind()) || is_block(x.kind()))
-                && let Some(t) = self.scopes.get(&span(x)).and_then(|m| m.get(name))
-            {
-                return Some(t.as_str()).filter(|t| !t.is_empty());
-            }
-            p = x.parent();
-        }
-        None
+        self.around(call)
+            .find_map(|o| self.scopes.get(&o.span)?.get(name))
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
     }
 
     /// The class `name` holds at `call`, or `None` when the innermost scope that binds it does
@@ -577,19 +614,15 @@ impl JsNews {
     fn nested_declares(&self, call: Node<'_>, name: &str) -> bool {
         // The outermost function around the call: any declaration of `name` inside it, at any
         // depth (block, arrow, function expression, method), makes `name` ambiguous.
-        let mut outer = None;
-        let mut p = call.parent();
-        while let Some(x) = p {
-            if is_function(x.kind()) && x.kind() != "program" {
-                outer = Some(x);
-            }
-            p = x.parent();
-        }
-        if let Some(f) = outer {
+        let outer = self
+            .around(call)
+            .filter(|o| is_function(o.kind) && o.kind != "program")
+            .last();
+        if let Some(ScopeNode { span: (lo, hi), .. }) = outer {
             return self
                 .fn_decls
                 .get(name)
-                .is_some_and(|v| v.iter().any(|&s| s > f.start_byte() && s < f.end_byte()));
+                .is_some_and(|v| v.iter().any(|s| s > lo && s < hi));
         }
         self.nested_fns
             .get(&self.root)
@@ -599,19 +632,43 @@ impl JsNews {
     /// Whether a function or block around `call` binds `name` itself (a parameter, a local, a
     /// catch or loop variable): then `name` is not the module-level one.
     pub(super) fn shadows(&self, call: Node<'_>, name: &str) -> bool {
-        let mut p = call.parent();
-        while let Some(x) = p {
-            if x.kind() != "program"
-                && (is_function(x.kind()) || is_block(x.kind()))
-                && self
-                    .scopes
-                    .get(&span(x))
-                    .is_some_and(|m| m.contains_key(name))
-            {
-                return true;
-            }
-            p = x.parent();
+        self.around(call).filter(|o| o.kind != "program").any(|o| {
+            self.scopes
+                .get(&o.span)
+                .is_some_and(|m| m.contains_key(name))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #371: `around` gives the scope nodes a climb by `Node::parent` gives, at every node.
+    #[test]
+    fn around_is_the_climb_to_the_root() {
+        // The second file is one function: its span is that of the `program`.
+        for src in [
+            "import x from 'x';\nclass A { static { var s = 1; } m(p) { for (const i of p) { i(); } } }\n\
+             const f = (a) => a.map(function g(b) { return b ? class {} : () => () => b; });\n\
+             switch (f) { case 1: { try { x(); } catch (e) { e(); } } }\n",
+            "function f() { return () => f }",
+            "() => {}",
+        ] {
+            let lang = arborist_grammars::javascript::language();
+            crate::ts::parse(src.as_bytes(), lang, |root| {
+                let news = JsNews::build(root, src.as_bytes());
+                root.preorder(|n| {
+                    let climb: Vec<_> = std::iter::successors(n.parent(), |p| p.parent())
+                        .filter(|p| is_function(p.kind()) || is_block(p.kind()))
+                        .map(|p| (span(p), p.kind()))
+                        .collect();
+                    let got: Vec<_> = news.around(n).map(|o| (o.span, o.kind)).collect();
+                    assert_eq!(got, climb, "{} {:?} in {src}", n.kind(), span(n));
+                    true
+                });
+            })
+            .expect("parses");
         }
-        false
     }
 }
