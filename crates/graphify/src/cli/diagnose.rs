@@ -209,8 +209,8 @@ fn post_build(nodes: &[Value], edges: &[Value]) -> (usize, usize) {
             continue;
         }
         ext.nodes.push(Node {
-            id: text(n.get("id")),
-            source_file: text(n.get("source_file")),
+            id: text(n.get("id")).into(),
+            source_file: text(n.get("source_file")).into(),
             ..Node::default()
         });
     }
@@ -221,8 +221,8 @@ fn post_build(nodes: &[Value], edges: &[Value]) -> (usize, usize) {
             relation: rel(&e.relation),
             confidence: conf(&e.confidence),
             source_file: file_of(&e.source_file),
-            source: e.source,
-            target: e.target,
+            source: e.source.into(),
+            target: e.target.into(),
             ..Edge::default()
         });
     }
