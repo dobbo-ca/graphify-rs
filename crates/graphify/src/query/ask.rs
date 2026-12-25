@@ -27,24 +27,42 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
-    if let Some(named) = without_values(g) {
-        let out = ask(&named, question, dfs, depth, token_budget, relations);
+    let run = |from: &Graph| {
+        ask_inner(
+            from,
+            g,
+            question,
+            dfs,
+            depth,
+            token_budget,
+            relations,
+            None,
+            true,
+        )
+    };
+    if let Some(named) = without_values(g, relations) {
+        let out = run(&named);
         if out != NO_MATCH {
             return out;
         }
     }
-    ask_inner(g, question, dfs, depth, token_budget, relations, None, true)
+    run(g)
 }
 
 const NO_MATCH: &str = "No matching nodes found.";
 
 /// D-265, D-266: `g` without the Python values and the Ruby constants and `attr_*` names, `None`
 /// when it has none. `ask` reads this graph first, so a value takes no seed, score or budget from
-/// another node and makes no hub of its class; it reads `g` when nothing matches.
-fn without_values(g: &Graph) -> Option<Graph> {
+/// another node and makes no hub of its class; it reads `g` when nothing matches, and `None` is
+/// also the answer when only `g` has a link the filter `relations` keeps.
+fn without_values(g: &Graph, relations: &[String]) -> Option<Graph> {
     let ruby = g.ruby_members();
     let value = |n: &Node| n.is_value() || ruby.contains(n.id.as_str());
-    g.nodes.iter().any(value).then(|| g.without_nodes(value))
+    let named = g.nodes.iter().any(value).then(|| g.without_nodes(value))?;
+    let lost = relation_set(relations).is_some_and(|w| {
+        !named.links.iter().any(|l| keeps(&w, l)) && g.links.iter().any(|l| keeps(&w, l))
+    });
+    (!lost).then_some(named)
 }
 
 /// The "No unique node match" line `ask_cli` returns when no `--seed` resolves.
@@ -69,34 +87,29 @@ pub fn ask_cli(
     demote_docs: bool,
 ) -> Result<String, Error> {
     if seeds.is_empty() {
-        if let Some(named) = without_values(g) {
-            let out = ask_cli(
-                &named,
+        let run = |from: &Graph| {
+            if let Some(e) = name_refusal(from, question) {
+                return Err(Error::Ambiguous(e));
+            }
+            Ok(ask_inner(
+                from,
+                g,
                 question,
                 dfs,
                 depth,
                 token_budget,
                 relations,
-                seeds,
+                Some(None),
                 demote_docs,
-            );
+            ))
+        };
+        if let Some(named) = without_values(g, relations) {
+            let out = run(&named);
             if !matches!(&out, Ok(s) if s == NO_MATCH) {
                 return out;
             }
         }
-        if let Some(e) = name_refusal(g, question) {
-            return Err(Error::Ambiguous(e));
-        }
-        return Ok(ask_inner(
-            g,
-            question,
-            dfs,
-            depth,
-            token_budget,
-            relations,
-            Some(None),
-            demote_docs,
-        ));
+        return run(g);
     }
     let (mut ids, mut unresolved) = (Vec::<String>::new(), Vec::<String>::new());
     for s in seeds {
@@ -111,9 +124,11 @@ pub fn ask_cli(
         return Ok(format!("{NO_SEED_MATCH}{}", seeds.join(", ")));
     }
     // a seed that is a value needs the whole graph
-    let named = without_values(g).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
+    let named =
+        without_values(g, relations).filter(|named| ids.iter().all(|id| named.node(id).is_some()));
     Ok(ask_inner(
         named.as_ref().unwrap_or(g),
+        g,
         question,
         dfs,
         depth,
@@ -153,6 +168,8 @@ type Explicit = Option<Option<(Vec<String>, Vec<String>)>>;
 #[allow(clippy::too_many_arguments)]
 fn ask_inner(
     g: &Graph,
+    // `g` with the values that `g` may lack
+    all: &Graph,
     question: &str,
     dfs: bool,
     depth: i64,
@@ -166,8 +183,14 @@ fn ask_inner(
     let (seeds, unresolved) = match explicit.flatten() {
         Some(x) => x,
         None => {
-            let terms = query_terms(question);
-            let qs = score_query(g, &terms, Some((question, demote_docs)));
+            let terms = split_words(all, &query_terms(question));
+            let mut qs = score_query(g, &terms, Some((question, demote_docs)));
+            // D-120: a relation word seeds no node of its own beside other words, so
+            // `who calls Record` does not start at `calls_total()`
+            let relational = |t: &str| CONTEXT_HINTS.iter().any(|(_, h)| h.contains(&t));
+            if terms.iter().any(|t| !relational(t)) {
+                qs.per_term.retain(|(t, _)| !relational(t));
+            }
             let seeds = pick_seeds_per_term(g, &qs.ranked, &qs.per_term);
             scores = Some(
                 qs.ranked
@@ -588,24 +611,41 @@ fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
     1.0
 }
 
-/// Upstream `_score_query`. `query` is `Some((question, demote_docs))` for `ask`: tests and docs
-/// are demoted, a question that is a qualified name (`A.nonce()`) outranks its tail twins, and
-/// the best node of each term is recorded; `None` scores as Go does.
-pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
-    // Folded as the labels are (upstream `_score_query`). A word with `_` that no label holds is
-    // split into its parts, so `parse_config` finds `parseConfig`; upstream splits every one.
-    // The stopword and length filters of `query_terms` run before, on the words as typed.
-    let mut seen = HashSet::new();
-    let terms: Vec<String> = terms
+/// D-120: `terms`, folded, a word with `_` split into its parts when no node has it in a scored
+/// field (label, source file, attributes) or as its id, so `parse_config` finds `parseConfig`;
+/// upstream splits every one. The stopword and length filters of `query_terms` run before, on
+/// the words as typed.
+fn split_words(g: &Graph, terms: &[String]) -> Vec<String> {
+    let held = |t: &str| {
+        g.nodes.iter().any(|n| {
+            norm_label(n).contains(t)
+                || fold(&n.source_file).contains(t)
+                || attributes_text(n).contains(t)
+                || fold(&n.id) == t
+        })
+    };
+    terms
         .iter()
         .map(|t| fold(t))
         .flat_map(|t| {
-            if t.contains('_') && !g.nodes.iter().any(|n| norm_label(n).contains(&t)) {
+            if t.contains('_') && !held(&t) {
                 search_tokens(&t)
             } else {
                 vec![t]
             }
         })
+        .collect()
+}
+
+/// Upstream `_score_query`. `query` is `Some((question, demote_docs))` for `ask`: tests and docs
+/// are demoted, a question that is a qualified name (`A.nonce()`) outranks its tail twins, and
+/// the best node of each term is recorded; `None` scores as Go does.
+pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
+    // Folded as the labels are (upstream `_score_query`).
+    let mut seen = HashSet::new();
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|t| fold(t))
         .filter(|t| seen.insert(t.clone()))
         .collect();
     let terms = terms.as_slice();
@@ -858,21 +898,23 @@ fn keeps(want: &BTreeSet<String>, l: &Link) -> bool {
         || l.matches(|r| want.contains(r) || (r == "calls" && want.contains("call")))
 }
 
+/// The relation words of a question, by the context they name.
+const CONTEXT_HINTS: [(&str, &[&str]); 2] = [
+    (
+        "call",
+        &[
+            "call", "calls", "called", "caller", "callers", "invoke", "invokes", "invoked",
+        ],
+    ),
+    ("import", &["import", "imports", "imported"]),
+];
+
 /// The context filters a question asks for: upstream `_infer_context_filters` with the call and
 /// import words only.
 fn infer_context(question: &str) -> Vec<&'static str> {
     let low = to_lower(&question.replace(['?', ','], " "));
     let words = fields(&low);
-    let hints: [(&str, &[&str]); 2] = [
-        (
-            "call",
-            &[
-                "call", "calls", "called", "caller", "callers", "invoke", "invokes", "invoked",
-            ],
-        ),
-        ("import", &["import", "imports", "imported"]),
-    ];
-    hints
+    CONTEXT_HINTS
         .iter()
         .filter(|(_, h)| h.iter().any(|w| words.contains(w)))
         .map(|(name, _)| *name)

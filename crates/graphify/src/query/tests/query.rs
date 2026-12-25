@@ -507,3 +507,55 @@ fn test_resolve_scoped_method_words_and_ids() {
         "{msg}"
     );
 }
+
+/// #909: the word tier gives way to a value or a Ruby constant of the very name, and a
+/// `file::NAME` takes the exact spelling.
+#[test]
+fn test_resolve_values_and_constants_before_words() {
+    let value = |id: &str, file: &str| {
+        format!(
+            r#"{{"id":"{id}","label":"MAX_SIZE","file_type":"code","source_file":"{file}","source_location":"L1","attributes":{{"py_value":"var"}}}}"#
+        )
+    };
+    let g = load_json(&graph_json(
+        &[
+            value("v1", "src/config.py"),
+            value("v2", "src/other.py"),
+            node_json("top", "Limits.TOP_COUNT", "src/limits.rb", "L3"),
+            node_json("con", "Limits.LIMIT", "src/limits.rb", "L2"),
+            node_json("met", "Limits.limit()", "src/limits.rb", "L4"),
+            node_json("h1", "Max Size", "docs/g.md", "L3"),
+            node_json("h2", "Top Count", "docs/g.md", "L7"),
+        ],
+        &[
+            link_json(
+                "x",
+                "top",
+                "defines",
+                "EXTRACTED",
+                "src/limits.rb",
+                "L3",
+                "",
+            ),
+            link_json(
+                "x",
+                "con",
+                "defines",
+                "EXTRACTED",
+                "src/limits.rb",
+                "L2",
+                "",
+            ),
+        ],
+    ));
+    assert!(matches!(g.resolve("MAX_SIZE"), Err(Error::Ambiguous(_))));
+    for (q, id) in [
+        ("TOP_COUNT", "top"),
+        ("src/limits.rb::LIMIT", "con"),
+        ("src/limits.rb::limit", "met"),
+        ("max size", "h1"),
+    ] {
+        let got = g.resolve(q).expect(q).map(|n| n.id.as_str());
+        assert_eq!(got, Some(id), "{q}");
+    }
+}

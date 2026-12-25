@@ -410,8 +410,17 @@ impl Graph {
             let (path, sym) = (&s[..i], &s[i + 2..]);
             let mut hits = in_file(nodes(), path, sym, false);
             if hits.is_empty() {
-                // a bare method name, `a.py::run` of `A.run()`; only here (D-380)
-                hits = in_file(nodes().filter(|n| !is_file_label(n)), path, sym, true);
+                // a bare method name, `a.py::run` of `A.run()`; only here (D-380). A skipped
+                // Ruby member counts when it alone is spelled so: `LIMIT` is no `limit()`.
+                let all = self.nodes.iter().filter(|n| !is_file_label(n));
+                hits = in_file(all, path, sym, true);
+                let kept = |n: &&Node| !skip.contains(n.id.as_str());
+                let exact = hits
+                    .iter()
+                    .any(|n| member_tail(member_name(&n.label)) == member_name(sym));
+                if !exact || hits.iter().any(kept) {
+                    hits.retain(kept);
+                }
             }
             if let Some(r) = one_of(s, hits)? {
                 return Ok(Some(r));
@@ -517,11 +526,16 @@ impl Graph {
         }
         // Then the label's words, folded as `norm_label` is: `write out` is `write_out()`,
         // `cafe setup` is `Café Setup`, and a file also answers without its extension. A dotted
-        // or `::` query names only a file this way: `App.start` is no `app_start()`.
+        // or `::` query names only a file this way: `App.start` is no `app_start()`. A value or
+        // a skipped Ruby member of this very name is asked first: `MAX_SIZE` is no `Max Size`.
+        let held = self.nodes.iter().any(|n| {
+            (n.is_value() || skip.contains(n.id.as_str()))
+                && (to_lower(&n.label) == low || (sym(&n) && is_member(&n)))
+        });
         let want = search_tokens(&fold(s));
         let file_only = s.contains('.') || s.contains("::");
         for stem in [false, true] {
-            if want.is_empty() || (stem && (file_only || want.len() < 2)) {
+            if held || want.is_empty() || (stem && (file_only || want.len() < 2)) {
                 break;
             }
             let hits = named.iter().copied().filter(|n| {

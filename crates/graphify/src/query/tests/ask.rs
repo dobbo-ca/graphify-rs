@@ -943,3 +943,41 @@ fn test_ask_context_filters() {
         "{fallback}"
     );
 }
+
+/// #909: a `_` word that is a node id, a directory or a value's name stays whole, a relation
+/// word seeds nothing beside other words, and a filter only values pass reads them.
+#[test]
+fn test_ask_underscore_words_and_relation_words() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("src_a_run", "A.run()", "src/a.py", "L2"),
+            node_json("run_a", "run_a()", "src/b.py", "L1"),
+            node_json("core", "core()", "src/b.py", "L5"),
+            node_json("pay", "charge()", "billing_core/pay.py", "L1"),
+            node_json("rec", "Record", "model.py", "L1"),
+            node_json("total", "calls_total()", "util.py", "L1"),
+            node_json("conf", "Conf", "conf.py", "L1"),
+            node_json("head", "Max Size", "g.md", "L1"),
+            r#"{"id":"max","label":"MAX_SIZE","source_file":"conf.py","attributes":{"py_value":"var"}}"#
+                .to_string(),
+        ],
+        &[link_json(
+            "conf", "max", "defines", "EXTRACTED", "conf.py", "L2", "",
+        )],
+    ));
+    let run = |q: &str, r: &[&str]| ask(&g, q, false, 1, 2000, &rels(r));
+    for (q, start) in [
+        ("src_a_run", "Start: ['A.run()']"),
+        ("billing_core", "Start: ['charge()']"),
+        ("who calls Record", "Start: ['Record']"),
+        ("MAX_SIZE", "Start: ['MAX_SIZE']"),
+    ] {
+        let out = run(q, &[]);
+        assert!(out.contains(start), "{q}: {out}");
+    }
+    let out = run("Conf", &["defines"]);
+    assert!(
+        out.contains("Context: defines (explicit) | 2 nodes"),
+        "{out}"
+    );
+}
