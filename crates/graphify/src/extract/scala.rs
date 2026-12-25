@@ -492,7 +492,11 @@ impl Builder {
                             d = last;
                         }
                         if d.kind() == "type_identifier" {
+                            let before = self.res.type_refs.len();
                             self.ref_(type_id, &node_text(d, src), "references", false, line(d));
+                            for r in &mut self.res.type_refs[before..] {
+                                r.context = "derives".into();
+                            }
                         }
                     }
                 }
@@ -538,7 +542,11 @@ impl Builder {
             match c.kind() {
                 "type_parameters" => push_named_rev(&mut stack, c),
                 "context_bound" => {
+                    let before = self.res.type_refs.len();
                     self.scala_type_refs(id, c.child_by_field_name("type"), skip, src);
+                    for r in &mut self.res.type_refs[before..] {
+                        r.context = "type_bound".into();
+                    }
                 }
                 _ => {}
             }

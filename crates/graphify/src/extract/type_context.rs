@@ -238,8 +238,10 @@ pub(super) fn apply(refs: &mut [TypeRef]) {
     let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
-        if t.context.is_empty()
-            && let Some(ctx) = names.get(&(t.loc, last.to_string()))
+        // an extractor's `variable_type` or `type_bound` gives way to the syntax's `generic_arg`
+        let weak = t.context == "variable_type" || t.context == "type_bound";
+        if let Some(ctx) = names.get(&(t.loc, last.to_string()))
+            && (t.context.is_empty() || weak && *ctx == "generic_arg")
         {
             t.context = (*ctx).into();
         }

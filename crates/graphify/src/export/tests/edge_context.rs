@@ -185,3 +185,79 @@ fn test_link_context_of_each_position() {
         &[("Window", "references", "Title", "binding_path")],
     );
 }
+
+#[test]
+fn test_link_context_per_language() {
+    // a macro argument is `call` when the target is in another file
+    check(
+        &[
+            (
+                "lib.rs",
+                "mod model;\nuse crate::model::far;\nfn near() {}\nfn show() { assert!(far()); println!(\"{}\", near()); }\n",
+            ),
+            ("model.rs", "pub fn far() -> bool { true }\n"),
+        ],
+        &[
+            ("show()", "calls", "far()", "call"),
+            ("show()", "calls", "near()", "macro_argument_call"),
+        ],
+    );
+    check(
+        &[
+            (
+                "PAY.CBL",
+                "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PAY.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           PERFORM STEP-A THRU STEP-C.\n           PERFORM CB-PARA.\n           GO TO END-PARA.\n           CALL \"INNER\".\n       STEP-A.\n       STEP-B.\n       STEP-C.\n       END-PARA.\n           COPY CBOOK.\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. INNER.\n       END PROGRAM INNER.\n       END PROGRAM PAY.\n",
+            ),
+            ("CBOOK.cpy", "       CB-PARA.\n           DISPLAY \"CB\".\n"),
+        ],
+        &[
+            ("MAIN-PARA", "calls", "STEP-A", ""),
+            ("MAIN-PARA", "calls", "STEP-B", "perform_range"),
+            ("MAIN-PARA", "calls", "CB-PARA", "copybook_perform"),
+            ("MAIN-PARA", "calls", "END-PARA", "go_to"),
+            ("MAIN-PARA", "calls", "INNER", "call"),
+            ("PAY", "imports_from", "CBOOK.cpy", ""),
+        ],
+    );
+    check(
+        &[(
+            "App.csproj",
+            "<Project>\n  <ItemGroup>\n    <PackageReference Include=\"Serilog\" Version=\"1.0\" />\n  </ItemGroup>\n</Project>\n",
+        )],
+        &[("App.csproj", "imports", "Serilog (1.0)", "")],
+    );
+    check(
+        &[(
+            "a.scala",
+            "trait Show[T]\ntrait Ord[T]\nclass A[T: Show] {\n  def m[B: Ord](b: B): Unit = ()\n}\nenum C derives Show { case R }\n",
+        )],
+        &[
+            ("A", "references", "Show", "type_bound"),
+            ("A.m()", "references", "Ord", "type_bound"),
+            ("C", "references", "Show", "derives"),
+        ],
+    );
+    check(
+        &[(
+            "a.go",
+            "package a\n\ntype L[T any] struct{}\ntype I struct{}\ntype C struct{}\n\nvar l L[I]\nvar c = &C{}\n",
+        )],
+        &[
+            ("a.go", "references", "L", "variable_type"),
+            ("a.go", "references", "I", "generic_arg"),
+            ("a.go", "references", "C", "variable_type"),
+        ],
+    );
+    check(
+        &[
+            ("pkg/__init__.py", "from .mod import K\n"),
+            ("pkg/mod.py", "class K: pass\n"),
+            ("pkg/sub.py", "def f(): pass\n"),
+            ("main.py", "from pkg import sub\n"),
+        ],
+        &[
+            ("main.py", "imports_from", "sub.py", "submodule_import"),
+            ("__init__.py", "re_exports", "mod.py", "export"),
+        ],
+    );
+}

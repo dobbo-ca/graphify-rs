@@ -594,6 +594,7 @@ impl Builder {
     ) {
         let file_id = self.file_id.clone();
         self.go_calls(n, &file_id, "", src, rets);
+        let before = self.res.type_refs.len();
         let no_skip = HashSet::new();
         walk(Some(n), |c| {
             match c.kind() {
@@ -621,6 +622,9 @@ impl Builder {
             }
             true
         });
+        for r in &mut self.res.type_refs[before..] {
+            r.context = "variable_type".into();
+        }
     }
 
     /// The field nodes of each struct type declared under the `type_declaration` n.

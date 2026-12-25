@@ -647,13 +647,22 @@ pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
 /// The `context` upstream writes on an edge, where the relation and the language of the source
 /// file give it (#487). Any other comes from extraction.
 fn link_context(relation: &str, file: &str) -> &'static str {
-    let ext = file.rsplit('.').next().unwrap_or_default();
+    let ext = &file
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()[..];
+    let cobol = crate::extract::cobol::is_cobol(file);
     match relation {
-        // upstream's zig and razor extractors write none, nor its zig and verilog imports
-        "calls" if matches!(ext, "zig" | "razor" | "cshtml") => "",
-        "imports_from" if matches!(ext, "zig" | "v" | "sv" | "vh" | "svh") => "",
+        // upstream's zig and razor extractors write none, nor its zig and verilog imports, a
+        // COBOL `PERFORM` or `COPY`, or a .NET project file's references
+        "calls" if cobol || matches!(ext, "zig" | "razor" | "cshtml") => "",
+        "imports_from" if cobol || matches!(ext, "zig" | "v" | "sv" | "vh" | "svh") => "",
+        "imports" if matches!(ext, "csproj" | "fsproj" | "vbproj" | "sln" | "slnx") => "",
         "calls" | "dispatches_to" => "call",
         "imports" | "imports_from" => "import",
+        // a Python package re-exports modules, which are files
+        "re_exports" if ext == "py" => "export",
         "re_exports" => "re-export",
         "crate_depends_on" => "cargo_dependency",
         "mixes_in" if matches!(ext, "rb" | "rake") => "mixin",
