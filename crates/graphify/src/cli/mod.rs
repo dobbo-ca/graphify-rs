@@ -272,7 +272,7 @@ usage:
   graphify validate [graph.json]  check graph.json for structural problems [--graph path]
   graphify diagnose multigraph report same-endpoint edge collapse risk [--graph path --json --max-examples N --directed|--undirected --extract-path path]
   graphify benchmark [graph.json]  token reduction of graph queries against reading the whole corpus
-  graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries
+  graphify serve [graph.json]  MCP stdio server over graph.json, read again when it changes
   graphify prs [number]        open PRs with CI, review, worktree and graph impact (needs gh) [--triage --worktrees --conflicts --wrong-base --base B --repo R --graph path]
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, Cypher (neo4j, falkordb) a Markdown wiki, an Obsidian vault, graph.html, graph.svg or a call-flow page (callflow-html: [--report f] [--sections f] [--output f] [--lang l] [--max-sections n] [--diagram-scale x] [--max-diagram-nodes n] [--max-diagram-edges n]) [--graph path] [--labels path] [--dir path] [--node-limit n] [--no-viz] [--no-hulls] [--push uri --user u --password p, loopback only]

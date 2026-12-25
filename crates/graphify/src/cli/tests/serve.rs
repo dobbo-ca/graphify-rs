@@ -1,11 +1,10 @@
 //! Port of `serve_test.go` (34 tests), plus the serve tests moved from cli-core:
 //! `explain_error_test.go` (2) and `TestToolGraphStatsReportsUnclassified` of
 //! `unclassified_test.go`. Go's `map[string]any` arguments are [`Args`] built with `args`.
-//! `TestCmdServeLoadError` names a missing graph.json instead of `t.Chdir` into an empty
-//! directory (`set_current_dir` is process-global).
+//! `TestCmdServeLoadError` is gone: a server starts without a graph (D-310), which
+//! `test_launch_graph_is_read_again` covers.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
@@ -13,8 +12,8 @@ use gostd::json::{RawMessage, Value, marshal, unmarshal};
 use gostd::strings::trim_space;
 
 use super::{
-    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, cmd_serve,
-    commit_line, explain_error, tool_defs,
+    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, commit_line,
+    explain_error, tool_defs,
 };
 use crate::query;
 use crate::testutil::TempDir;
@@ -476,16 +475,50 @@ fn test_serve_tool_call_bad_arguments() {
     }
 }
 
-#[test]
-fn test_cmd_serve_load_error() {
-    // A missing graph.json must surface a load error, not panic.
-    let dir = TempDir::new();
-    let missing = OsString::from(dir.join("graphify-out/graph.json"));
-    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
-    assert!(
-        cmd_serve(&[missing], &mut out, &mut err).is_err(),
-        "cmd_serve with no graph.json = Ok, want load error"
+/// The text of each `graph_stats` answer; `arguments` is one call's JSON object.
+fn stats(srv: &mut McpServer, arguments: &str) -> String {
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"graph_stats","arguments":{arguments}}}}}"#
     );
+    format!("{:?}", drive(srv, &[&call])[0].result)
+}
+
+// #910: a server starts with no graph (Go and `TestCmdServeLoadError` fail), reads it once it is
+// built, reads it again when it changes, and answers an error while it is corrupt or gone.
+#[test]
+fn test_launch_graph_is_read_again() {
+    let dir = TempDir::new();
+    let path = dir.join("graph.json");
+    let mut srv = McpServer::open(Path::new(&path));
+    assert!(stats(&mut srv, "{}").contains("no graph at"));
+    dir.write("graph.json", SERVE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, "{}").contains("Nodes: 3"));
+    dir.write("graph.json", SURPRISE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, "{}").contains("Nodes: 4"));
+    dir.write("graph.json", b"{");
+    assert!(stats(&mut srv, "{}").contains("Error: parsing"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(stats(&mut srv, "{}").contains("no graph at"));
+}
+
+#[test]
+fn test_project_graph_is_read_again() {
+    let mut srv = new_server();
+    let project = TempDir::new();
+    let p = project.path().to_str().expect("UTF-8 temp path");
+    let arguments = format!(r#"{{"project_path":"{p}"}}"#);
+    project.write("graphify-out/graph.json", SERVE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, &arguments).contains("Nodes: 3"));
+    project.write("graphify-out/graph.json", SURPRISE_GRAPH.as_bytes());
+    assert!(stats(&mut srv, &arguments).contains("Nodes: 4"));
+}
+
+#[test]
+fn test_project_graph_honours_relative_graphify_out() {
+    let graph = |out: &str| super::project_graph(Path::new("/p"), Some(out.as_ref()));
+    assert_eq!(graph("gout"), Path::new("/p/gout/graph.json"));
+    assert_eq!(graph("/abs/out"), Path::new("/p/graphify-out/graph.json"));
+    assert_eq!(graph(""), Path::new("/p/graphify-out/graph.json"));
 }
 
 /// Go `bigServer`: a hub node with `n` neighbours, all in community 0.

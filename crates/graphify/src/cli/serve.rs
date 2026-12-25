@@ -5,11 +5,11 @@
 //! (graphify-rs-ihc.20) for `path` and `god-nodes`; the copies here leave that file alone.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
@@ -47,16 +47,21 @@ pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     }
     match positionals.into_iter().next() {
         Some(p) => graph_path = p,
-        None => super::main::ensure_graph(&graph_path, &[], stderr)?,
+        // A server with no graph still answers `project_path`, and reads the graph once built.
+        None => {
+            if let Err(e) = super::main::ensure_graph(&graph_path, &[], stderr) {
+                // Best effort: a closed stderr must not stop the server.
+                let _ = writeln!(stderr, "graphify: {e}");
+            }
+        }
     }
     serve(Path::new(&graph_path), io::stdin().lock(), stdout)
 }
 
-/// Go `cmdServe` after its argument parsing: loads `graph`, then answers the requests on
-/// `stdin` until it ends.
+/// Go `cmdServe` after its argument parsing: answers the requests on `stdin` about `graph`
+/// until it ends. A graph that does not load is the answer of each call that needs it.
 pub fn serve(graph: &Path, stdin: impl BufRead, stdout: Out<'_>) -> Result<(), Error> {
-    let g = query::load(graph).map_err(msg)?;
-    McpServer::new(g).run(stdin, stdout)
+    McpServer::open(graph).run(stdin, stdout)
 }
 
 /// Go `parseGraphFlag` (as `main.rs` ports it): the positionals and the `--graph` value,
@@ -101,12 +106,43 @@ impl GraphCtx {
     }
 }
 
+/// A loaded graph with the modification time and size of the file it came from.
+type Cached = ((SystemTime, u64), Rc<GraphCtx>);
+
+/// `cached` while the file at `graph` is unchanged, else what it holds now (upstream
+/// `_GraphContextCache.load`).
+fn fresh(graph: &Path, cached: Option<&Cached>) -> Result<Cached, Error> {
+    let stat = std::fs::metadata(graph).and_then(|m| Ok((m.modified()?, m.len())));
+    let stamp = stat.map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            super::main::no_graph(&go_lossy(graph.as_os_str().as_encoded_bytes()))
+        }
+        _ => path_error("stat", graph, &e),
+    })?;
+    if let Some(c) = cached.filter(|c| c.0 == stamp) {
+        return Ok(c.clone());
+    }
+    let g = query::load(graph).map_err(msg)?;
+    Ok((stamp, Rc::new(GraphCtx::new(g))))
+}
+
+/// `<project>/<GRAPHIFY_OUT>/graph.json` (upstream `_resolve_graph_path`). An absolute
+/// GRAPHIFY_OUT would answer every project from one graph, so only a relative one applies.
+fn project_graph(project: &Path, out: Option<&OsStr>) -> PathBuf {
+    let out = out.filter(|o| !o.is_empty() && Path::new(o).is_relative());
+    project
+        .join(out.unwrap_or(OsStr::new("graphify-out")))
+        .join("graph.json")
+}
+
 /// Go `mcpServer`. `ctx` is the graph in scope for the current call (Go's embedded `graphCtx`);
 /// it is shared by `Rc` as Go shares the pointers inside the struct it copies.
 struct McpServer {
     ctx: Rc<GraphCtx>,
+    /// The launch graph's path and, once loaded, what `ctx` holds; `None` for a graph in memory.
+    launch: Option<(PathBuf, Option<Cached>)>,
     /// Absolute project directory to its loaded graph.
-    contexts: BTreeMap<PathBuf, Rc<GraphCtx>>,
+    contexts: BTreeMap<PathBuf, Cached>,
 }
 
 /// Go `rpcRequest`: `id` is kept raw so it round-trips unchanged.
@@ -194,36 +230,51 @@ impl McpServer {
     fn new(g: query::Graph) -> McpServer {
         McpServer {
             ctx: Rc::new(GraphCtx::new(g)),
+            launch: None,
             contexts: BTreeMap::new(),
         }
     }
 
+    /// A server over the graph.json at `graph`, loaded now when it can be.
+    fn open(graph: &Path) -> McpServer {
+        let mut server = McpServer::new(query::Graph::default());
+        server.launch = Some((graph.to_path_buf(), None));
+        // Each call tries again and reports the error.
+        let _ = server.refresh();
+        server
+    }
+
+    /// Puts the launch graph, as its file is now, in `ctx`.
+    fn refresh(&mut self) -> Result<(), Error> {
+        if let Some((graph, cached)) = &mut self.launch {
+            let c = fresh(graph, cached.as_ref())?;
+            self.ctx = Rc::clone(&c.1);
+            *cached = Some(c);
+        }
+        Ok(())
+    }
+
     /// Go `contextFor`: loads (and caches) the graph of another project directory. The fixed
-    /// `graphify-out/graph.json` suffix keeps a `project_path` from reaching any other JSON.
+    /// `graph.json` in the output directory keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
         let key = abs(Path::new(project)).map_err(msg)?;
-        if let Some(c) = self.contexts.get(&key) {
-            return Ok(Rc::clone(c));
-        }
-        let graph = key.join("graphify-out").join("graph.json");
+        let graph = project_graph(&key, std::env::var_os("GRAPHIFY_OUT").as_deref());
         if !graph.is_file() {
             // D-310: a graphless worktree passed as `project_path` is built as a read there is.
+            // Never with GRAPHIFY_OUT set.
             let root = go_lossy(key.as_os_str().as_encoded_bytes());
-            let Some(d) = super::main::worktree_to_build(&root) else {
-                return Err(super::main::no_graph(&go_lossy(
-                    graph.as_os_str().as_encoded_bytes(),
-                )));
-            };
-            super::main::build_worktree(&d, &mut std::io::stderr())?;
+            if let Some(d) = super::main::worktree_to_build(&root) {
+                super::main::build_worktree(&d, &mut std::io::stderr())?;
+            }
         }
-        let g = query::load(&graph).map_err(msg)?;
-        if self.contexts.len() >= MAX_CONTEXTS {
+        let c = fresh(&graph, self.contexts.get(&key))?;
+        if self.contexts.len() >= MAX_CONTEXTS && !self.contexts.contains_key(&key) {
             // Go's own shortcut: flush all instead of LRU eviction.
             self.contexts.clear();
         }
-        let c = Rc::new(GraphCtx::new(g));
-        self.contexts.insert(key, Rc::clone(&c));
-        Ok(c)
+        let ctx = Rc::clone(&c.1);
+        self.contexts.insert(key, c);
+        Ok(ctx)
     }
 
     /// Go `run`: reads newline-delimited requests from `r` and writes each response to `out`
@@ -307,6 +358,9 @@ impl McpServer {
         }
         let project = arg_string(&args, "project_path").to_string();
         let prev = if project.is_empty() {
+            if let Err(e) = self.refresh() {
+                return text_result(req, format!("Error: {e}"));
+            }
             None
         } else {
             match self.context_for(&project) {
