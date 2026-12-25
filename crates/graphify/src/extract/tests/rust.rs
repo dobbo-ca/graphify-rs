@@ -5716,3 +5716,23 @@ fn test_rust_default_method_is_of_the_trait_the_impl_names() {
     let files = [lib, io, ("src/db.rs", db), app];
     assert!(call_files(&files, "go()").is_empty());
 }
+
+// #371: the crate roots are found once for each file: a file under two roots reads a receiver
+// name under both, and a file under one root after it does not.
+#[test]
+fn test_rust_roots_are_those_of_each_file_371() {
+    let db = (
+        "src/db.rs",
+        "pub struct Db;\nimpl Db { pub fn own(&self) {} }\n",
+    );
+    let call = "pub fn f() { let db = make(); db.own(); }\n";
+    let ext = run(&[
+        ("src/lib.rs", "mod db;\nmod both;\nmod one;\n"),
+        ("src/main.rs", "mod both;\n"),
+        db,
+        ("src/both.rs", call),
+        ("src/one.rs", call),
+    ]);
+    assert!(calls_from(&ext, "src/both.rs", "f()").is_empty());
+    assert_eq!(calls_from(&ext, "src/one.rs", "f()"), ["Db.own()"]);
+}

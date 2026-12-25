@@ -4386,6 +4386,8 @@ impl<'a> Binder<'a, '_> {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
+            // The crate roots that lead to the file; the same for each call in it (#371).
+            let rs_roots: OnceCell<HashSet<String>> = OnceCell::new();
             // graphify-rs-0gc.41: `import m from './obj'; m.foo()` with `export default { foo() {} }`.
             let default_objs: OnceCell<HashMap<String, HashMap<String, String>>> = OnceCell::new();
             // graphify-rs-0gc.2: `ns.f()` through `import * as ns` or `const ns = require('./m')`.
@@ -5583,7 +5585,7 @@ impl<'a> Binder<'a, '_> {
                     // D-410: a file that two crate roots mount reads a qualifier or a receiver
                     // name under both: only what both mount answers.
                     if !c.recv.is_empty() && langfamily::of(&r.file) == "rust" {
-                        let mine = self.rs_crates.roots(&r.file, corpus);
+                        let mine = rs_roots.get_or_init(|| self.rs_crates.roots(&r.file, corpus));
                         if mine.len() > 1 {
                             let package = self.rs_crates.of(&r.file);
                             // Another package's item is the same under either root.
