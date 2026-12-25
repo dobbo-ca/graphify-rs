@@ -85,6 +85,9 @@ impl Result {
             if t.scoped {
                 b.extend_from_slice(br#","Scoped":true"#);
             }
+            if !t.context.is_empty() {
+                fields(b, &[(r#","Context":"#, &t.context)]);
+            }
             b.push(b'}');
             Ok(())
         })?;

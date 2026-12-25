@@ -174,6 +174,8 @@ pub struct Link {
     pub type_only: bool,
     /// An `import()` edge: no static cycle.
     pub deferred: bool,
+    /// Upstream's `context`, so that an update keeps it.
+    pub context: String,
 }
 
 gostd::json_fields!(decode Link, "query.Link", {
@@ -186,6 +188,7 @@ gostd::json_fields!(decode Link, "query.Link", {
     source_location => "source_location",
     type_only => "type_only",
     deferred => "deferred",
+    context => "context",
 });
 
 impl Graph {

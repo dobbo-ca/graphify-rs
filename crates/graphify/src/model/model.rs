@@ -71,6 +71,16 @@ pub struct Edge {
     pub source_location: Loc,
     pub weight: f64,
     pub confidence_score: f64,
+    /// D-424: upstream's `context` of a `references` edge; see [`context_of`].
+    pub context: &'static str,
+}
+
+/// The `context` values [`Edge`] holds; any other text is no context.
+pub fn context_of(s: &str) -> &'static str {
+    ["field", "generic_arg", "parameter_type", "return_type"]
+        .into_iter()
+        .find(|c| *c == s)
+        .unwrap_or("")
 }
 
 impl Edge {
@@ -146,7 +156,7 @@ impl Unmarshal for Edge {
     const GO_TYPE: &'static str = "model.Edge";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
-        const KEYS: [&str; 10] = [
+        const KEYS: [&str; 11] = [
             "source",
             "target",
             "relation",
@@ -157,6 +167,7 @@ impl Unmarshal for Edge {
             "source_location",
             "weight",
             "confidence_score",
+            "context",
         ];
         d.read_struct(&KEYS, |d, key| match key {
             "source" => d.value(&mut self.source),
@@ -178,6 +189,12 @@ impl Unmarshal for Edge {
             "source_file" => d.value(&mut self.source_file),
             "source_location" => d.value(&mut self.source_location),
             "weight" => d.value(&mut self.weight),
+            "context" => {
+                let mut c = self.context.to_string();
+                d.value(&mut c)?;
+                self.context = context_of(&c);
+                Ok(())
+            }
             _ => d.value(&mut self.confidence_score),
         })
     }

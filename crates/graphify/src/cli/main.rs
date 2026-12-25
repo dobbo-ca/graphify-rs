@@ -1968,6 +1968,7 @@ pub(super) fn model_of(g: &query::Graph) -> Graph {
         };
         e.set_type_only(l.type_only);
         e.set_deferred(l.deferred);
+        e.context = crate::model::context_of(&l.context);
         m.add_edge(e);
     }
     m

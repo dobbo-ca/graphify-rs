@@ -452,7 +452,10 @@ pub(crate) fn parse_root<R>(
     lang: &'static Language,
     f: impl FnOnce(Node<'_>) -> R,
 ) -> Option<R> {
-    crate::ts::parse(src, lang, f)
+    crate::ts::parse(src, lang, |root| {
+        super::type_context::note(root, src);
+        f(root)
+    })
 }
 
 /// Go `n.Utf8Text(src)` as text. arborist-rs returns the bytes; `src` went through `to_utf8`
