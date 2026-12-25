@@ -473,10 +473,17 @@ fn test_link_context_of_an_assignment_operator() {
     );
 }
 
+/// A file, its source, and the context of `Foo` for each source.
+type Case = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
 /// A one-line type has a header and members: each source takes its own context.
 #[test]
 fn test_link_context_of_a_type_and_its_members_on_one_line() {
-    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+    let cases: &[Case] = &[
         (
             "a.rs",
             "struct Foo;\nstruct W;\nimpl From<Foo> for W { fn from(f: Foo) -> Self { W } }\n",
