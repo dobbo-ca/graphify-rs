@@ -200,7 +200,7 @@ fn test_merge_unions_hyperedges() {
     ));
     merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
-    let compact: String = data.split_whitespace().collect();
+    let compact = data.replace([' ', '\n'], "");
     let union = format!(r#""hyperedges":[{mine},{new}]"#);
     assert_eq!(compact.matches(&union).count(), 2, "{data}");
 }
