@@ -3317,7 +3317,8 @@ fn test_rust_typed_field_call_from_a_bin_target_binds_nothing_through_crate() {
 }
 
 #[test]
-fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_nothing() {
+fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_the_module_it_names()
+{
     // hI4: inside `mod tests` of a/mod.rs, `super::b` is `crate::a::b`, not `src/b.rs`.
     let ext = run(&[
         ("src/lib.rs", "mod a;\nmod b;\n"),
@@ -3329,7 +3330,7 @@ fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_no
              impl Fx {\n        fn run(&self) { self.f.go(); }\n    }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "Fx.run()");
+    assert_foo_go_of(&ext, "Fx.run()", "src/a/b.rs");
     // hI2: the same in an inline module of a plain file, with a decoy `src/b.rs`.
     let ext = run(&[
         ("src/lib.rs", "mod b;\nmod h1;\n"),
@@ -3341,7 +3342,7 @@ fn test_rust_typed_field_call_through_self_or_super_in_an_inline_module_binds_no
              impl H {\n        pub fn run(&self) { self.f.go(); }\n    }\n}\n",
         ),
     ]);
-    assert_no_foo_go(&ext, "H.run()");
+    assert_foo_go_of(&ext, "H.run()", "src/h1/b.rs");
 }
 
 #[test]
@@ -5382,4 +5383,336 @@ fn test_rust_higher_ranked_marker_keeps_the_trait() {
         call_files(&[lib, repo, ("src/app.rs", app)], "go()"),
         ["src/repo.rs"]
     );
+}
+
+// D-412 (#663): a receiver of a written type takes no method by name.
+#[test]
+fn test_rust_receiver_of_a_written_type_takes_no_method_by_name() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod cache;\npub mod errs;\npub mod app;\n",
+    );
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let lru = (
+        "src/cache.rs",
+        "pub struct Lru;\nimpl Lru { pub fn get(&self) {} pub fn clone(&self) {} }\n",
+    );
+    let errs = ("src/errs.rs", "pub trait Repo { fn code(&self) {} }\n");
+    for app in [
+        "use std::collections::HashMap;\npub struct S { cache: HashMap<u8, u8> }\nimpl S { pub fn go(&self) { self.cache.get(); } }\npub fn go() {}\n",
+        "fn go(cache: sqlx::PgPool) { cache.get(); }\n",
+        "fn go() { let cache: Option<u8> = None; cache.get(); }\n",
+        "fn go(cache: &[u8]) { cache.get(); }\n",
+        "use crate::db::Pg;\nfn go(cache: &Pg) { cache.clone(); }\n",
+        "use crate::errs::Repo;\nfn go<R: Repo>(cache: &R) { cache.get(); }\n",
+        "type Store = sqlx::PgPool;\nfn go(cache: &Store) { cache.get(); }\n",
+    ] {
+        let files = [lib, db, lru, errs, ("src/app.rs", app)];
+        for caller in ["go()", "S.go()"] {
+            let got = call_files(&files, caller);
+            assert!(!got.contains(&"src/cache.rs".to_string()), "{app}: {got:?}");
+        }
+    }
+    // No written type: the name still binds.
+    let app = "fn go() { let cache = make(); cache.get(); }\n";
+    let files = [lib, db, lru, errs, ("src/app.rs", app)];
+    assert_eq!(call_files(&files, "go()"), ["src/cache.rs"]);
+}
+
+// D-412 (#663): a default method of a trait of the type comes before a `&mut self` one.
+#[test]
+fn test_rust_trait_default_that_comes_first_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn m(&mut self) {} }\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nuse crate::b::Tr;\nfn go(p: &Pg) { p.m(); }\n",
+    );
+    let b = "use crate::db::Pg;\npub trait Tr { fn m(&self) {} }\nimpl Tr for Pg {}\n";
+    assert!(call_files(&[lib, db, ("src/b.rs", b), app], "go()").is_empty());
+    // The caller has no `Tr` in scope: `rustc` takes the inherent method.
+    let unseen = (
+        "src/app.rs",
+        "use crate::db::Pg;\nfn go(p: &Pg) { p.m(); }\n",
+    );
+    assert_eq!(
+        call_files(&[lib, db, ("src/b.rs", b), unseen], "go()"),
+        ["src/db.rs"]
+    );
+    let b = "use crate::db::Pg;\npub trait Tr { fn m(&mut self) {} }\nimpl Tr for Pg {}\n";
+    assert_eq!(
+        call_files(&[lib, db, ("src/b.rs", b), app], "go()"),
+        ["src/db.rs"]
+    );
+}
+
+// D-413 (#719): the layouts of a bound, a type argument and a default.
+#[test]
+fn test_rust_bound_or_type_written_another_way_binds() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod errs;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n",
+    );
+    let errs = ("src/errs.rs", "pub trait Repo { fn code(&self) {} }\n");
+    for (app, to) in [
+        (
+            "use crate::errs::Repo;\nmod t { use super::*; fn go<R: Repo>(e: &R) { e.code(); } }\n",
+            "src/errs.rs",
+        ),
+        (
+            "use crate::errs::Repo;\nmod t { use super::Repo; fn go<R: Repo>(e: &R) { e.code(); } }\n",
+            "src/errs.rs",
+        ),
+        (
+            "fn go<R: crate::errs::Repo>(e: &R) { e.code(); }\n",
+            "src/errs.rs",
+        ),
+        (
+            "fn go(e: &dyn crate::errs::Repo) { e.code(); }\n",
+            "src/errs.rs",
+        ),
+        (
+            "use crate::errs::Repo;\npub struct S<R> { e: R }\nimpl<R> S<R> { pub fn go(&self) where R: Repo { self.e.code(); } }\n",
+            "src/errs.rs",
+        ),
+        (
+            "use crate::db;\npub struct S<R> { db: R }\nimpl S<db::Pg> { pub fn go(&self) { self.db.get(); } }\n",
+            "src/db.rs",
+        ),
+        (
+            "use crate::db::Pg;\npub struct S<R = Pg> { db: R }\nimpl S { pub fn go(&self) { self.db.get(); } }\n",
+            "src/db.rs",
+        ),
+    ] {
+        let files = [lib, db, errs, ("src/app.rs", app)];
+        let caller = if app.contains("impl") {
+            "S.go()"
+        } else {
+            "go()"
+        };
+        assert_eq!(call_files(&files, caller), [to], "{app}");
+    }
+    let main = "use my_lib::errs::Repo;\nuse my_lib::db::Pg;\nfn go<R: Repo>(e: &R) { e.code(); }\nfn run(db: &Pg) { db.get(); }\nfn main() {}\n";
+    let files = [lib, db, errs, ("src/app.rs", ""), ("src/main.rs", main)];
+    let ext = run_crates(&files, &[("", "my-lib", &[])]);
+    assert!(has_edge(&ext, "go()", "calls", "Repo.code()"));
+    assert!(has_edge(&ext, "run()", "calls", "Pg.get()"));
+}
+
+// D-413 (#719): a trait that a block or an inline `mod` brings, and a namesake type.
+#[test]
+fn test_rust_outside_impl_with_a_near_use_or_a_namesake_binds() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod b;\npub mod app;\n");
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let b = (
+        "src/b.rs",
+        "use crate::db::Pg;\nuse ext::H;\npub trait T { fn handle(&self); }\nimpl T for Pg { fn handle(&self) {} }\nimpl H for Pg { fn hear(&self) {} }\n",
+    );
+    for app in [
+        "use crate::db::Pg;\nfn go(p: &Pg) { use crate::b::T; p.handle(); }\n",
+        "use crate::db::Pg;\nfn go(p: &Pg) { use crate::b::*; p.handle(); }\n",
+        "mod t { use crate::db::Pg; use crate::b::T; fn go(p: &Pg) { p.handle(); } }\n",
+        "use crate::db::Pg;\nfn go(p: &Pg) { use ext::H; p.hear(); }\n",
+    ] {
+        let files = [lib, db, b, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), ["src/b.rs"], "{app}");
+    }
+    let db = (
+        "src/db.rs",
+        "use ext::V;\npub struct Pg;\nimpl V for Pg { fn check(&self) {} }\n",
+    );
+    let b = (
+        "src/b.rs",
+        "use ext::V;\nuse ext::Pg;\nimpl V for Pg { fn check(&self) {} }\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nuse ext::V;\nfn go(p: &Pg) { p.check(); }\n",
+    );
+    assert_eq!(call_files(&[lib, db, b, app], "go()"), ["src/db.rs"]);
+}
+
+// D-413 (#719): an inner `#![cfg]` above the module, and `cfg_if!`.
+#[test]
+fn test_rust_impl_in_a_conditional_module_makes_no_edge() {
+    let db = ("src/db.rs", "pub struct Pg;\n");
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+    );
+    let get = "use crate::db::Pg;\nimpl Pg { pub fn get(&self) {} }\n";
+    let files = [
+        ("src/lib.rs", "pub mod db;\npub mod app;\npub mod a;\n"),
+        db,
+        ("src/a.rs", "#![cfg(unix)]\npub mod c;\n"),
+        ("src/a/c.rs", get),
+        app,
+    ];
+    assert!(call_files(&files, "go()").is_empty());
+    let lib = "pub mod db;\npub mod app;\ncfg_if::cfg_if! { if #[cfg(unix)] { pub mod b; } }\n";
+    let files = [("src/lib.rs", lib), db, ("src/b.rs", get), app];
+    assert!(call_files(&files, "go()").is_empty());
+}
+
+// D-412: a method that only the trait's default gives the type, `&Self`, and a `std` guard.
+#[test]
+fn test_rust_default_method_self_and_guard_bind() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {}\n fn both(&self, other: &Self) { other.get(); } }\n\
+         pub trait Tr { fn all(&self) {} }\nimpl Tr for Pg {}\n",
+    );
+    for app in [
+        "use crate::db::{Pg, Tr};\nfn go(p: &Pg) { p.all(); }\n",
+        "use crate::db::Pg;\nuse std::sync::MutexGuard;\nfn go(p: MutexGuard<'_, Pg>) { p.get(); }\n",
+    ] {
+        let files = [lib, db, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), ["src/db.rs"], "{app}");
+        assert_eq!(call_files(&files, "Pg.both()"), ["src/db.rs"], "{app}");
+    }
+}
+
+// D-412: an `impl` for another crate's type binds only with its trait in scope, for that crate.
+#[test]
+fn test_rust_impl_for_an_outside_type_needs_its_trait_and_crate() {
+    let lib = ("src/lib.rs", "pub mod ext;\npub mod app;\n");
+    let ext = (
+        "src/ext.rs",
+        "use toml::Value;\npub trait Look { fn get(&self) {} fn at(&self); }\n\
+         impl Look for Value { fn at(&self) {} }\n",
+    );
+    let go = |app| call_files(&[lib, ext, ("src/app.rs", app)], "go()");
+    let app = "use toml::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n";
+    assert_eq!(go(app), ["src/ext.rs"]);
+    for app in [
+        "use toml::Value;\nfn go(v: &Value) { v.at(); }\n",
+        "use serde_json::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n",
+    ] {
+        assert!(go(app).is_empty(), "{app}");
+    }
+}
+
+// D-413: a package by its name, and a re-export of another crate.
+#[test]
+fn test_rust_type_binds_through_a_package_name_and_a_reexport() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n",
+    );
+    let core = ("core/src/lib.rs", "pub mod db;\npub use db::Pg;\n");
+    let facade = ("facade/src/lib.rs", "pub use my_core::db::Pg;\n");
+    let app_lib = ("app/src/lib.rs", "mod run;\n");
+    for app in [
+        "use my_core::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+        "use facade::Pg;\nfn go(p: &Pg) { p.get(); }\n",
+    ] {
+        let files = [core, db, facade, app_lib, ("app/src/run.rs", app)];
+        let manifests = [
+            ("core", "my-core", &[][..]),
+            ("facade", "facade", &[]),
+            ("app", "app", &[]),
+        ];
+        let got = run_crates(&files, &manifests);
+        assert!(
+            has_edge(&got, "go()", "calls", ".get()")
+                || has_edge(&got, "go()", "calls", "Pg.get()"),
+            "{app}: {:?}",
+            pairs(&got, "calls")
+        );
+    }
+}
+
+// D-413: nothing is guessed through an inline `mod`: a macro can fill it, rename in it, or
+// the name can be a `std` or outside type.
+#[test]
+fn test_rust_inline_module_gives_no_type_by_guess() {
+    let models = (
+        "src/models.rs",
+        "pub struct User;\nimpl User { pub fn status(&self) {} }\n",
+    );
+    let pg = ("src/pg.rs", "pub struct PgPool;\n");
+    let svc = (
+        "src/svc.rs",
+        "use crate::pb::User;\nfn go(u: &User) { u.status(); }\n",
+    );
+    for pb in [
+        "tonic::include_proto!(\"users.v1\");",
+        "pub use crate::pg::PgPool as User;",
+        "pub use sqlx::User;",
+    ] {
+        let lib = format!("pub mod pb {{ {pb} }}\npub mod models;\npub mod pg;\npub mod svc;\n");
+        let files = [("src/lib.rs", lib.as_str()), models, pg, svc];
+        assert!(call_files(&files, "go()").is_empty(), "{pb}");
+    }
+}
+
+// D-413: `use super::*` in an inline `mod` gives the file's own type, also behind a pointer,
+// and never past a type the function body declares.
+#[test]
+fn test_rust_super_glob_gives_the_types_of_the_file_top() {
+    let store = "use std::sync::Arc;\npub struct Store;\nimpl Store { pub fn fetch(&self) {} }\n\
+                 mod tests {\n use super::*;\n fn check(s: &Store) { s.fetch(); }\n\
+                 fn made() { let s: Store = make(); s.fetch(); }\n\
+                 fn arc() { let s: Arc<Store> = make(); s.fetch(); } }\n";
+    let files = [("src/lib.rs", "mod store;\n"), ("src/store.rs", store)];
+    for caller in ["check()", "made()", "arc()"] {
+        assert_eq!(call_files(&files, caller), ["src/store.rs"], "{caller}");
+    }
+    let models = (
+        "src/models.rs",
+        "pub struct Row;\nimpl Row { pub fn load(&self) {} }\n",
+    );
+    let run = "use crate::models::*;\nfn run() { struct Row;\n impl Row { fn load(&self) {} }\n\
+               let r: Row = Row; r.load(); }\n";
+    let lib = ("src/lib.rs", "mod models;\nmod run;\n");
+    let files = [lib, models, ("src/run.rs", run)];
+    assert!(!call_files(&files, "run()").contains(&"src/models.rs".to_string()));
+}
+
+// D-412: an outside type takes no `impl` of a file that does not name its crate.
+#[test]
+fn test_rust_outside_type_takes_no_macro_declared_namesake() {
+    let interval = (
+        "src/interval.rs",
+        "pin_project! { pub struct Interval; }\nimpl Interval { pub fn reset(&self) {} }\n",
+    );
+    let lib = ("src/lib.rs", "mod interval;\nmod run;\n");
+    let run = "use tokio::time::Interval;\nfn run(t: &Interval) { t.reset(); }\n";
+    let files = [lib, interval, ("src/run.rs", run)];
+    assert!(call_files(&files, "run()").is_empty());
+    let prelude = ("src/prelude.rs", "pub use tokio::time::Interval;\n");
+    let lib = ("src/lib.rs", "mod interval;\nmod prelude;\nmod run;\n");
+    for run in [
+        "use crate::prelude::Interval;\nfn run(t: &Interval) { t.reset(); }\n",
+        "use tokio::time::Interval;\nmod t { use super::*; fn run(t: &Interval) { t.reset(); } }\n",
+        "use tokio::time::*;\nthread_local! {}\nfn run(t: &Interval) { t.reset(); }\n",
+    ] {
+        let files = [lib, interval, prelude, ("src/run.rs", run)];
+        assert!(call_files(&files, "run()").is_empty(), "{run}");
+    }
+    let run = "use crate::interval::Interval;\nfn run(t: &Interval) { t.reset(); }\n";
+    let files = [lib, interval, prelude, ("src/run.rs", run)];
+    assert_eq!(call_files(&files, "run()"), ["src/interval.rs"]);
+}
+
+// D-412: a default method of the trait the `impl` file names.
+#[test]
+fn test_rust_default_method_is_of_the_trait_the_impl_names() {
+    let lib = ("src/lib.rs", "pub mod io;\npub mod db;\npub mod app;\n");
+    let io = ("src/io.rs", "pub trait Write { fn all(&self) {} }\n");
+    let app = (
+        "src/app.rs",
+        "use crate::db::Pg;\nuse crate::io::Write;\nfn go(p: &Pg) { p.all(); }\n",
+    );
+    let db = "use crate::io::Write;\npub struct Pg;\nimpl Write for Pg {}\n";
+    let files = [lib, io, ("src/db.rs", db), app];
+    assert_eq!(call_files(&files, "go()"), ["src/io.rs"]);
+    let db = "use std::io::Write;\npub struct Pg;\nimpl Write for Pg {}\n";
+    let files = [lib, io, ("src/db.rs", db), app];
+    assert!(call_files(&files, "go()").is_empty());
 }
