@@ -32,6 +32,24 @@ const MODELS: &str = concat!(
     "    pass\n",
 );
 
+// D-248: a specific relation on the pair wins over `uses`.
+#[test]
+fn a_called_name_has_no_uses_edge() {
+    let got = uses(&[
+        ("models.py", MODELS),
+        (
+            "auth.py",
+            concat!(
+                "from models import ApiError, Response\n",
+                "def check(r):\n",
+                "    Response()\n",
+                "    return isinstance(r, (Response, ApiError))\n",
+            ),
+        ),
+    ]);
+    assert_eq!(got, set(&["auth.py:check() models.py:ApiError"]));
+}
+
 // Upstream tests/test_extract.py `test_inferred_uses_edge_*`: a class and its method mention.
 #[test]
 fn class_and_function_uses() {

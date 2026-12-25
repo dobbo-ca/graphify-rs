@@ -731,7 +731,8 @@ pub(crate) fn assemble_with(
         }
     });
 
-    let mut results = Vec::with_capacity(files.len());
+    // Room for the Cargo and manifest results: a growing vector holds its old block too (#764).
+    let mut results = Vec::with_capacity(files.len() + 2);
     let mut new_cache = Hashes::new();
     let mut new_stat = StatIndex::new();
     let mut stats = AssembleStats::default();
@@ -876,6 +877,24 @@ pub(crate) fn lock_current(
 /// The graph and communities [`write_outputs`] wrote.
 type Written = (Graph, BTreeMap<i64, Vec<Text>>);
 
+/// Gives the free pages of the heap back to the kernel. The worker threads allocate the results
+/// in their own glibc arenas, which the later stages do not reuse: without this call the peak RSS
+/// of a build of a large corpus is up to 23% higher (#764).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: the declaration is that of glibc's `int malloc_trim(size_t)`, and this cfg is glibc
+    // only. It takes no pointer, is thread-safe, and only releases memory that is already free.
+    unsafe { malloc_trim(0) };
+}
+
+/// Only glibc has `malloc_trim`.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap() {}
+
 /// Go `writeOutputs`: resolves `results` into a graph and writes graph.json, GRAPH_REPORT.md, the
 /// cache and the stat sidecar under the out directory of `root`. A refused shrink is a warning
 /// on `stderr` and `Ok(None)`, with nothing written. `workers` is the fan-out of the build (R5).
@@ -975,6 +994,7 @@ pub(crate) fn write_outputs(
     });
     let (mut nodes, mut edges) = extract::resolve_parts(&results, files, workers);
     drop(results);
+    trim_heap();
     let drop_cache = |saved: &mut PendingCache| {
         let _ = saved.wait();
         let _ = fs::remove_file(&pending);

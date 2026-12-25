@@ -116,6 +116,14 @@ pub struct Edge {
     pub confidence_score: f64,
     /// D-424: upstream's `context`, where the extraction knows it; see [`context_of`].
     pub context: &'static str,
+    /// What few edges have, behind one pointer (#764). `None` when all of it is empty, so that
+    /// `==` holds; read it with [`Edge::predicates`] and [`Edge::also_seen`].
+    pub extra: Option<Box<EdgeExtra>>,
+}
+
+/// [`Edge::extra`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EdgeExtra {
     /// #872: upstream's `declared_predicates` of a Markdown reference, each as `predicate L3`,
     /// joined by a space. Set when the reference is resolved; graph.json alone holds it.
     pub predicates: Text,
@@ -180,17 +188,27 @@ fn note_call_site(kept: &mut Edge, dup: &Edge) {
     {
         return;
     }
-    for loc in std::iter::once(dup.loc()).chain(dup.also_seen.iter().copied()) {
-        if loc.0 != 0
-            && loc != kept.loc()
-            && let Err(i) = kept.also_seen.binary_search(&loc)
-        {
-            kept.also_seen.insert(i, loc);
+    for loc in std::iter::once(dup.loc()).chain(dup.also_seen().iter().copied()) {
+        if loc.0 != 0 && loc != kept.loc() {
+            let seen = &mut kept.extra.get_or_insert_default().also_seen;
+            if let Err(i) = seen.binary_search(&loc) {
+                seen.insert(i, loc);
+            }
         }
     }
 }
 
 impl Edge {
+    /// [`EdgeExtra::predicates`], empty for none.
+    pub fn predicates(&self) -> &str {
+        self.extra.as_deref().map_or("", |x| &x.predicates)
+    }
+
+    /// [`EdgeExtra::also_seen`], empty for none.
+    pub fn also_seen(&self) -> &[Loc] {
+        self.extra.as_deref().map_or(&[], |x| &x.also_seen)
+    }
+
     /// Go `Edge.Loc`: the location without the flag bits.
     pub fn loc(&self) -> Loc {
         Loc(self.source_location.0 & !LOC_FLAGS)
@@ -307,7 +325,13 @@ impl Unmarshal for Edge {
             "also_seen" => {
                 let mut sites: Vec<CallSite> = Vec::new();
                 d.value(&mut sites)?;
-                self.also_seen = sites.into_iter().map(|s| s.source_location).collect();
+                // No key sets `predicates`.
+                self.extra = (!sites.is_empty()).then(|| {
+                    Box::new(EdgeExtra {
+                        also_seen: sites.into_iter().map(|s| s.source_location).collect(),
+                        ..EdgeExtra::default()
+                    })
+                });
                 Ok(())
             }
             _ => d.value(&mut self.confidence_score),

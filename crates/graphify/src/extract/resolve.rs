@@ -353,15 +353,14 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    let whole: Vec<Cow<'_, Result>> = results.iter().map(Cow::Borrowed).collect();
-    let all = resolve_all(&whole, files, workers);
+    let all = resolve_all(results.iter().map(Cow::Borrowed).collect(), files, workers);
     if results.iter().all(|r| r.go_early.is_empty()) {
         return all;
     }
     // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
     // that is ever too slow.
-    let early: Vec<Cow<'_, Result>> = results.iter().map(Result::go_without_late).collect();
-    keep_early(resolve_all(&early, files, workers), all)
+    let early = results.iter().map(Result::go_without_late).collect();
+    keep_early(resolve_all(early, files, workers), all)
 }
 
 /// #424: an `includes` edge of an EJS template names the template beside it, `x`, `x.ejs` or
@@ -449,7 +448,9 @@ fn keep_early(
         let name = name.rsplit('.').next().unwrap_or(name).into();
         (e.source, name, e.relation, e.source_location)
     };
-    let in_all: HashSet<Link> = new.iter().flatten().map(link).collect();
+    // Sized at once: a set that grows holds its old table too.
+    let mut in_all: HashSet<Link> = HashSet::with_capacity(new.iter().map(Vec::len).sum());
+    in_all.extend(new.iter().flatten().map(link));
     let mut lost: HashSet<Link> = HashSet::new();
     for part in &mut edges {
         part.retain(|e| {
@@ -463,7 +464,9 @@ fn keep_early(
             same || back
         });
     }
-    let had: HashSet<Link> = edges.iter().flatten().map(link).collect();
+    drop(in_all);
+    let mut had: HashSet<Link> = HashSet::with_capacity(edges.iter().map(Vec::len).sum());
+    had.extend(edges.iter().flatten().map(link));
     for part in &mut new {
         part.retain(|e| !had.contains(&link(e)) && !lost.contains(&site(e)));
     }
@@ -481,6 +484,20 @@ fn keep_early(
         });
     }
     (nodes, edges)
+}
+
+/// `few` as a part of its own, without the edges on a pair that `edges` links. The set is of the
+/// pairs of `few`: one of every edge's pair was the peak of a Python corpus (#764).
+fn push_unlinked(edges: &mut Vec<Vec<Edge>>, mut few: Vec<Edge>) {
+    if few.is_empty() {
+        return;
+    }
+    let mut open: HashSet<(Text, Text)> = few.iter().map(|e| (e.source, e.target)).collect();
+    for e in edges.iter().flatten() {
+        open.remove(&(e.source, e.target));
+    }
+    few.retain(|e| open.contains(&(e.source, e.target)));
+    edges.push(few);
 }
 
 /// What the type references of one run of files bind to; [`TypeRefs::join`] puts the runs
@@ -585,25 +602,31 @@ fn side_by_side<T: Sync, R: Send>(runs: &[&[T]], f: impl Fn(&[T]) -> R + Sync) -
 
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
-    results: &[Cow<'_, Result>],
+    results: Vec<Cow<'_, Result>>,
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    if let Some(fixed) = super::idsalt::salt_file_collisions(results) {
-        return resolve_all(&fixed, files, workers);
+    // A pass that rewrites results starts again, without the vector it replaces (#764).
+    if let Some(fixed) = super::idsalt::salt_file_collisions(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
-    if let Some(fixed) = super::idsalt::merge_cs_partials(results) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = super::idsalt::merge_cs_partials(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
-    let jovl = java_overloads(results);
+    let jovl = java_overloads(&results);
     let jlater = java_later(&jovl);
-    if let Some(fixed) = java_without_later(results, &jlater) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = java_without_later(&results, &jlater) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
-    if let Some(fixed) = php_without_stubs(results) {
-        return resolve_all(&fixed, files, workers);
+    if let Some(fixed) = php_without_stubs(&results) {
+        drop(results);
+        return resolve_all(fixed, files, workers);
     }
+    let results = &results[..];
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
@@ -2454,7 +2477,7 @@ fn resolve_all(
     let refs_runs = runs(results, workers, |r| r.type_refs.len());
     let TypeRefs {
         inherit,
-        mut py_uses,
+        py_uses,
         supers: super_list,
         open_super,
         edged_super,
@@ -2963,22 +2986,9 @@ fn resolve_all(
     edges.push(py_syms);
     edges.push(rs_syms);
     // D-248 (upstream build.py): a specific relation on the pair wins over `uses`.
-    if !py_uses.is_empty() {
-        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
-            .map(|e| (e.source.as_str(), e.target.as_str()))
-            .collect();
-        py_uses.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
-        edges.push(py_uses);
-    }
+    push_unlinked(&mut edges, py_uses);
     // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
-    let mut rb_new = ruby_const_calls(results);
-    if !rb_new.is_empty() {
-        let linked: HashSet<(&str, &str)> = (edges.iter().flatten())
-            .map(|e| (e.source.as_str(), e.target.as_str()))
-            .collect();
-        rb_new.retain(|e| !linked.contains(&(e.source.as_str(), e.target.as_str())));
-        edges.push(rb_new);
-    }
+    push_unlinked(&mut edges, ruby_const_calls(results));
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
@@ -9657,7 +9667,7 @@ fn resolve_markdown(
     }
 
     for (at, p) in declared {
-        out[at].predicates = p.join(" ").into();
+        out[at].extra.get_or_insert_default().predicates = p.join(" ").into();
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.

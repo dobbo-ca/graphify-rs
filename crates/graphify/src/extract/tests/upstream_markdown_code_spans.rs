@@ -1232,7 +1232,7 @@ fn test_predicate_of_a_skipped_link_goes_to_no_other_872() {
         ("other.md", "# O\n"),
     ]);
     let e = r.ext.edges.iter().find(|e| e.target == "other").unwrap();
-    assert_eq!(e.predicates, "");
+    assert_eq!(e.predicates(), "");
 }
 
 // #872 (upstream #5887): an image embed of a document or a source file is no link
@@ -1267,13 +1267,7 @@ fn test_declared_wikilink_predicates_survive_an_earlier_plain_link() {
         .edges
         .iter()
         .filter(|e| e.relation == Relation::REFERENCES)
-        .map(|e| {
-            (
-                e.target.as_str(),
-                e.loc().to_string(),
-                e.predicates.as_str(),
-            )
-        })
+        .map(|e| (e.target.as_str(), e.loc().to_string(), e.predicates()))
         .collect();
     assert_eq!(
         refs,

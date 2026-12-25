@@ -99,5 +99,6 @@ mod tests {
         let json = gostd::json::marshal(&map).unwrap();
         assert_eq!(gostd::json::marshal(&all).unwrap(), json);
         assert_eq!(size_of::<super::super::Node>(), 72);
+        assert_eq!(size_of::<super::super::Edge>(), 72);
     }
 }

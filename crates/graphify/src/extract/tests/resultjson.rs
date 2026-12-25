@@ -39,8 +39,7 @@ fn full() -> Result {
         confidence_score: f64::from(n) / 8.0,
         context: "",
         // only a resolved edge has any
-        predicates: "".into(),
-        also_seen: Vec::new(),
+        extra: None,
     };
     let s = |n: u32| format!("s{n}");
     Result {

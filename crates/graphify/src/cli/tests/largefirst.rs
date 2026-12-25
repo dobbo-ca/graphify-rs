@@ -46,6 +46,8 @@ fn test_assemble_large_first() {
         stats.parsed,
         new_cache.len()
     );
+    // #764: the Cargo and manifest results are pushed without a copy of the vector.
+    assert!(results.capacity() >= files.len() + 2);
     for (i, f) in ["a.go", "big1.go", "b.go", "big2.go", "c.go"]
         .iter()
         .enumerate()
