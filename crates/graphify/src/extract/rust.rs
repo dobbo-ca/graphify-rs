@@ -951,11 +951,11 @@ fn rs_block_names(a: Node<'_>, src: &[u8]) -> HashSet<String> {
 }
 
 /// Whether the function `f` is an `async fn`.
-fn rs_is_async(f: Node<'_>, src: &[u8]) -> bool {
+fn rs_is_async(f: Node<'_>) -> bool {
     (0..f.child_count())
         .filter_map(|i| f.child(i))
         .filter(|c| c.kind() == "function_modifiers")
-        .any(|m| node_text(m, src).split_whitespace().any(|w| w == "async"))
+        .any(|m| (0..m.child_count()).any(|i| m.child(i).is_some_and(|c| c.kind() == "async")))
 }
 
 /// Whether every segment of the path is `crate`, `self` or `super`.
@@ -3027,7 +3027,7 @@ impl Ex<'_> {
                 && !ty.starts_with('\x07')
                 && (item.is_some() || mod_depth(f) == 0)
                 // The call of an `async fn` makes a future.
-                && !rs_is_async(f, src)
+                && !rs_is_async(f)
             {
                 out.insert("->".to_string(), ty);
             }
