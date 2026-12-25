@@ -28,8 +28,15 @@ fn request_body_golden() {
 // anthropic-sdk-go v1.51.0 under Go 1.27.4. One line per case: the hex of the input (note path, NUL,
 // note body), a tab, the body. To regenerate: run the oracle-probe workflow, job bedrock-body
 // (parity/probe/bedrock-body), and commit its artifact `request-bodies` as this file.
+//
+// D-465 changes the bytes after the note, which no input changes: each case holds Go's bytes up to
+// there, and `request_body.json` the rest.
 #[test]
 fn request_bodies_match_anthropic_sdk_go() {
+    // Unescaped quotes, so it is never inside a note.
+    const AFTER_NOTE: &str = r#","type":"text"}],"role":"user"}],"model":"#;
+    let golden = std::fs::read_to_string(testdata("request_body.json")).expect("read golden");
+    let rest = &golden[golden.find(AFTER_NOTE).expect("end of the note")..];
     let all = std::fs::read_to_string(testdata("request_bodies.tsv")).expect("read golden");
     for (n, line) in all.lines().enumerate() {
         let (hex, want) = line.split_once('\t').expect("input, tab, body");
@@ -43,7 +50,8 @@ fn request_bodies_match_anthropic_sdk_go() {
             .expect("NUL after the path");
         let file = std::str::from_utf8(&input[..nul]).expect("UTF-8 note path");
         let got = crate::client::request_body(file, &input[nul + 1..]);
-        assert_eq!(got, want, "case {n}");
+        let note = &want[..want.find(AFTER_NOTE).expect("end of the note")];
+        assert_eq!(got, format!("{note}{rest}"), "case {n}");
     }
     assert_eq!(all.lines().count(), 201);
 }

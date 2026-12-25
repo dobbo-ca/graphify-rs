@@ -823,7 +823,9 @@ pub(crate) fn write_outputs(
     carried.retain(|h| {
         let source = export::hyperedge_source(h);
         source.is_empty()
-            || (!hyper.sources.contains(source) && Path::new(root).join(source).is_file())
+            || (!hyper.sources.contains(source)
+                && !export::walk_excluded(&[&walk.ignored, &walk.pruned], source)
+                && Path::new(root).join(source).is_file())
     });
     carried.append(&mut hyper.hyperedges);
     g.set_hyperedges(carried);
@@ -1614,7 +1616,6 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
-    g.set_hyperedges(export::read_hyperedges(Path::new(&graph)));
     let mut communities = cluster::cluster_with(&g, knobs);
     let previous: BTreeMap<String, i64> = old
         .nodes

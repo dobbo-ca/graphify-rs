@@ -136,49 +136,43 @@ pub fn enrich(
 
         let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
 
-        if let Some(e) = prev.get(&note.id)
-            && e.hash == hash
-        {
-            new_cache.insert(note.id.clone(), e.clone());
-            collect(
-                &mut add_nodes,
-                &mut add_edges,
-                &mut emitted,
-                &known,
-                &e.nodes,
-                &e.edges,
-            );
-            continue;
-        }
-
-        let f = match backend.extract(note) {
-            Ok(r) => r,
-            Err(err) => {
-                // Go ignores the write error of Fprintf(os.Stderr, ...).
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "  semantic: skipped {} ({err})",
-                    note.file
-                );
-                continue;
-            }
+        let last = prev.get(&note.id);
+        let entry = match last {
+            Some(e) if e.hash == hash => e.clone(),
+            _ => match backend.extract(note) {
+                Ok(f) => {
+                    let (nodes, edges) = sanitize(note, f.nodes, f.edges);
+                    Entry {
+                        hash,
+                        nodes,
+                        edges,
+                        hyperedges: sanitize_hyperedges(note, f.hyperedges),
+                    }
+                }
+                Err(err) => {
+                    // Go ignores the write error of Fprintf(os.Stderr, ...).
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "  semantic: skipped {} ({err})",
+                        note.file
+                    );
+                    // D-465: the last extraction stands, under its old hash, so that the note
+                    // is tried again.
+                    let Some(e) = last else {
+                        continue;
+                    };
+                    checked(note, e)
+                }
+            },
         };
-        let (nodes, edges) = sanitize(note, f.nodes, f.edges);
-        let hyperedges = sanitize_hyperedges(note, f.hyperedges);
         collect(
             &mut add_nodes,
             &mut add_edges,
             &mut emitted,
             &known,
-            &nodes,
-            &edges,
+            &entry.nodes,
+            &entry.edges,
         );
-        let entry = Entry {
-            hash,
-            nodes,
-            edges,
-            hyperedges,
-        };
         new_cache.insert(note.id.clone(), entry);
     }
 
@@ -211,27 +205,32 @@ pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction
         if is_sensitive(&note.file) {
             continue;
         }
-        // The cache file is in the tree: sanitize it again.
-        let (nodes, edges) = sanitize(note, e.nodes.clone(), e.edges.clone());
+        let entry = checked(note, e);
         collect(
             &mut add_nodes,
             &mut add_edges,
             &mut emitted,
             &known,
-            &nodes,
-            &edges,
+            &entry.nodes,
+            &entry.edges,
         );
-        let entry = Entry {
-            hash: e.hash.clone(),
-            hyperedges: sanitize_hyperedges(note, e.hyperedges.clone()),
-            nodes,
-            edges,
-        };
         used.insert(note.id.clone(), entry);
     }
     base.nodes.extend(add_nodes);
     base.edges.extend(add_edges);
     (base, used)
+}
+
+/// A cache entry whose hash was not checked: the cache file is in the tree, so it is sanitized
+/// again.
+fn checked(note: &Note, e: &Entry) -> Entry {
+    let (nodes, edges) = sanitize(note, e.nodes.clone(), e.edges.clone());
+    Entry {
+        hash: e.hash.clone(),
+        nodes,
+        edges,
+        hyperedges: sanitize_hyperedges(note, e.hyperedges.clone()),
+    }
 }
 
 /// Upstream `_normalize_hyperedge_members` and `_fold_confidence` (`build.py`): each object's

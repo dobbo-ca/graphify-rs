@@ -349,6 +349,27 @@ fn test_enrich_failed_note_is_retried_not_cached() {
     assert_eq!(*ok.calls.borrow(), ["f1"]);
 }
 
+/// D-465: a failed extraction must not delete the last good one.
+#[test]
+fn test_enrich_failed_note_keeps_the_last_extraction() {
+    let be = FakeBackend::with(|_n: &Note| (vec![node("concept_x", "X", "concept")], Vec::new()));
+    let cfg = Config { backend: Some(&be) };
+    let (_, c1) = enrich(&cfg, base_extraction(), &notes(), Cache::new()).expect("Enrich");
+
+    let fail = FakeBackend {
+        fail_on: BTreeSet::from(["notes_appconfig_bake".to_string()]),
+        prompt: "another prompt",
+        ..FakeBackend::default()
+    };
+    let cfg = Config {
+        backend: Some(&fail),
+    };
+    let (out, c2) = enrich(&cfg, base_extraction(), &notes(), c1.clone()).expect("Enrich");
+    assert_eq!(fail.call_cnt(), 1);
+    assert_eq!(c2, c1);
+    assert!(out.nodes.iter().any(|n| n.id == "concept_x"));
+}
+
 /// Added (R6): Go `Enrich` with a nil backend returns `semantic: no backend configured`
 /// (`semantic.go:101`); no Go test pins the text.
 #[test]

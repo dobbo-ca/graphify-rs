@@ -240,8 +240,9 @@ no oracle stage of its own (plan decision 6); the evidence is the ported tests b
 SigV4 vectors, and two request-body goldens in `crates/bedrock/testdata/`: `request_body.json` (one
 case, byte for byte on the wire) and `request_bodies.tsv` (201 cases: the golden note and 200
 generated notes). The second is the output of anthropic-sdk-go v1.51.0 marshalling graphify-go's
-`MessageNewParams` under Go 1.27.4, and `bedrock::request_body` must equal it. It replaced the live
-oracle package `bedrock-body` (graphify-rs-1kw, #584). To regenerate it, run the `oracle-probe`
+`MessageNewParams` under Go 1.27.4, and `bedrock::request_body` must equal it up to the end of the
+note; the rest is that of `request_body.json`, which holds the additions of D-465. It replaced the
+live oracle package `bedrock-body` (graphify-rs-1kw, #584). To regenerate it, run the `oracle-probe`
 workflow, job `bedrock-body` (`parity/probe/bedrock-body`), and commit the artifact
 `request-bodies`.
 

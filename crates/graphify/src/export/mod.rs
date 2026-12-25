@@ -10,7 +10,7 @@ mod oldnodes;
 pub use cypher::cypher_from_json;
 pub use export::{
     ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, hyperedge_source,
-    pretty_json, read_hyperedges, read_shrink_guard, to_json, write_communities,
+    pretty_json, read_hyperedges, read_shrink_guard, to_json, walk_excluded, write_communities,
 };
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
 pub use okf::okf_from_json;

@@ -748,10 +748,9 @@ impl ShrinkGuard {
             // source, so a still-present directory must not block the shrink: mirrors upstream
             // skipping nodes with no file extractor.
             let on_disk = gostd::filepath::join(&[root, n.source_file.as_str()]);
-            let walk_excluded = excluded.iter().flat_map(|l| l.iter()).any(|e| {
-                *e == n.source_file || (e.ends_with('/') && n.source_file.starts_with(e.as_str()))
-            });
-            if !walk_excluded && fs::metadata(on_disk).is_ok_and(|m| m.is_file()) {
+            if !walk_excluded(excluded, &n.source_file)
+                && fs::metadata(on_disk).is_ok_and(|m| m.is_file())
+            {
                 // Source still on disk but absent from the corpus: excluded by a new ignore
                 // rule, not deleted. Fail closed so its nodes are not evicted.
                 return Err(Error::GraphShrink(format!(
@@ -764,6 +763,14 @@ impl ShrinkGuard {
         }
         Ok(())
     }
+}
+
+/// Whether the walk pruned or ignored `source`. `excluded` is as in [`ShrinkGuard::check`].
+pub fn walk_excluded(excluded: &[&[String]], source: &str) -> bool {
+    excluded
+        .iter()
+        .flat_map(|l| l.iter())
+        .any(|e| e == source || (e.ends_with('/') && source.starts_with(e.as_str())))
 }
 
 /// Whether a lost node is no content of its `source_file`: the node a `.sln` or a project file
