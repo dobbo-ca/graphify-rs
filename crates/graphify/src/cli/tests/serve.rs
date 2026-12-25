@@ -175,6 +175,56 @@ fn test_tool_arguments_are_robust() {
     assert_eq!(out, "error: top_n must be an integer");
 }
 
+// #910: an argument of the wrong type is an error, not the default.
+#[test]
+fn test_badly_typed_arguments() {
+    let srv = new_server();
+    let community = |v: &[(&str, Value)]| srv.tool_get_community(&args(v));
+    assert!(community(&[("community_id", s("0"))]).starts_with("Community 0 "));
+    let not_int = "error: community_id must be an integer";
+    assert_eq!(community(&[]), not_int);
+    let budget = [
+        ("community_id", n(0.0)),
+        ("token_budget", Value::Bool(true)),
+    ];
+    assert_eq!(community(&budget), "error: token_budget must be an integer");
+    let neighbors = |v: Value| {
+        srv.tool_get_neighbors(&args(&[("label", s("checkToken")), ("token_budget", v)]))
+    };
+    assert!(neighbors(s("1")).starts_with("Truncated: "));
+    assert!(neighbors(n(0.0)).starts_with("Truncated: "));
+    for hops in [s("1"), n(0.0)] {
+        let out = srv.tool_shortest_path(&args(&[
+            ("source", s("authValidate")),
+            ("target", s("log")),
+            ("max_hops", hops),
+        ]));
+        assert!(out.contains("max_hops=1"), "{out}");
+    }
+    assert_eq!(
+        srv.tool_affected(&args(&[("target", s("log()")), ("relations", n(5.0))])),
+        "error: relations must be a list of strings"
+    );
+    assert_eq!(
+        srv.tool_surprising(&args(&[("top_n", Value::Bool(true))])),
+        "error: top_n must be an integer"
+    );
+}
+
+#[test]
+fn test_serve_ping() {
+    let resps = drive(
+        &mut new_server(),
+        &[
+            r#"{"jsonrpc":"2.0","method":"ping"}"#, // notification: no reply
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 1, "{resps:?}");
+    assert!(resps[0].error.is_none(), "{:?}", resps[0].error);
+    assert!(object(&resps[0].result).is_empty());
+}
+
 #[test]
 fn test_tool_get_node_not_found() {
     let out = new_server().tool_get_node(&args(&[("label", s("nope"))]));

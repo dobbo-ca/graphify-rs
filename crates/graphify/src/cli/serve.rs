@@ -337,6 +337,7 @@ impl McpServer {
                 )]),
             )),
             "tools/call" => Some(self.call_tool(&req)),
+            "ping" if !notification => Some(reply(&req, object(vec![]))),
             "notifications/initialized" | "notifications/cancelled" => None,
             _ if notification => None,
             m => Some(fail(&req, -32601, &format!("method not found: {m}"))),
@@ -503,13 +504,23 @@ impl McpServer {
             ));
         }
         let header = format!("Neighbors of {}:", sanitize_label(label_or_id(&ex.node)));
-        budget_lines(&header, &items, arg_token_budget(args))
+        match arg_token_budget(args) {
+            Ok(budget) => budget_lines(&header, &items, budget),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolGetCommunity`. Go sorts the community's slice in place; the order is not read
     /// anywhere else (`analyze::surprising` only maps node to community), so a sorted copy.
     fn tool_get_community(&self, args: &Args) -> String {
-        let cid = arg_int(args, "community_id", -1);
+        // Upstream: a missing id is not an integer either.
+        if matches!(args.get("community_id"), None | Some(Value::Null)) {
+            return "error: community_id must be an integer".to_string();
+        }
+        let cid = match safe_int_arg(args, "community_id", 0) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         let mut nodes = match self.ctx.communities.get(&cid) {
             Some(nodes) if !nodes.is_empty() => nodes.clone(),
             _ => return format!("Community {cid} not found."),
@@ -535,7 +546,10 @@ impl McpServer {
             }
         }
         let header = format!("{header} ({} nodes):", nodes.len());
-        budget_lines(&header, &items, arg_token_budget(args))
+        match arg_token_budget(args) {
+            Ok(budget) => budget_lines(&header, &items, budget),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolGodNodes`.
@@ -563,11 +577,11 @@ impl McpServer {
 
     /// Go `toolSurprising`: the report's cross-file "surprising connections".
     fn tool_surprising(&self, args: &Args) -> String {
-        let found = analyze::surprising(
-            &self.ctx.god,
-            &self.ctx.communities,
-            arg_int(args, "top_n", 5),
-        );
+        let top_n = match safe_int_arg(args, "top_n", 5) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let found = analyze::surprising(&self.ctx.god, &self.ctx.communities, top_n);
         if found.is_empty() {
             return "No surprising connections - all connections are within the same source files."
                 .to_string();
@@ -643,8 +657,12 @@ impl McpServer {
             Err(e) => return e,
         };
         let relations = match args.get("relations") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::String(r)) => vec![r.clone()],
-            _ => arg_strings(args, "relations"),
+            Some(Value::Array(a)) if a.iter().all(|v| matches!(v, Value::String(_))) => {
+                arg_strings(args, "relations")
+            }
+            Some(_) => return "error: relations must be a list of strings".to_string(),
         };
         let g = &self.ctx.g;
         let (mut files, mut seeds) = (Vec::new(), Vec::new());
@@ -725,13 +743,12 @@ impl McpServer {
     fn tool_shortest_path(&self, args: &Args) -> String {
         let (src, tgt) = (arg_string(args, "source"), arg_string(args, "target"));
         let undirected = matches!(args.get("undirected"), Some(Value::Bool(true)));
-        match query::path_edges(
-            &self.ctx.g,
-            src,
-            tgt,
-            arg_int(args, "max_hops", 8),
-            undirected,
-        ) {
+        // At least 1, as upstream: `path_edges` reads 0 as no cap.
+        let max_hops = match safe_int_arg(args, "max_hops", 8) {
+            Ok(n) => n.max(1),
+            Err(e) => return e,
+        };
+        match query::path_edges(&self.ctx.g, src, tgt, max_hops, undirected) {
             Ok(res) => format!(
                 "Shortest path ({} hops):\n  {}\n{}",
                 res.edges.len(),
@@ -832,12 +849,9 @@ fn s(v: &str) -> Value {
     Value::String(v.to_string())
 }
 
-/// Go `argTokenBudget`: `token_budget`, 2000 when absent or below 1.
-fn arg_token_budget(args: &Args) -> i64 {
-    match arg_int(args, "token_budget", 2000) {
-        b if b < 1 => 2000,
-        b => b,
-    }
+/// Upstream's `token_budget` of `get_neighbors` and `get_community`: 2000 when absent, at least 1.
+fn arg_token_budget(args: &Args) -> Result<i64, String> {
+    safe_int_arg(args, "token_budget", 2000).map(|b| b.max(1))
 }
 
 /// Go `budgetLines`: `header` and the `items` that fit in about 3 characters per token, with a
@@ -957,16 +971,9 @@ fn opt_arg<'a>(args: &'a Args, key: &str) -> Option<&'a str> {
     Some(arg_string(args, key)).filter(|v| !v.is_empty())
 }
 
-/// Go `argInt`: a number argument as Go `int(v)`, `def` when absent or not a number.
-fn arg_int(args: &Args, key: &str, def: i64) -> i64 {
-    match args.get(key) {
-        Some(Value::Number(v)) => go_int(*v),
-        _ => def,
-    }
-}
-
-/// Upstream `_safe_int_arg` (D-155): like `arg_int`, but a bool or non-numeric value is the error
-/// text `error: <key> must be an integer` instead of the default. Numeric strings parse as ints (no trimming).
+/// Upstream `_safe_int_arg` (D-155): a number argument as Go `int(v)`, `def` when absent. A bool or
+/// non-numeric value is the error text `error: <key> must be an integer`. Numeric strings parse as
+/// ints (no trimming).
 fn safe_int_arg(args: &Args, key: &str, def: i64) -> Result<i64, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(def),
