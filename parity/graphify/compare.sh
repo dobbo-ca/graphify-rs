@@ -82,7 +82,7 @@ same() {
         t=$(mktemp); u=$(mktemp); h=$(mktemp)
         rows "$2" > "$t"
         c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stdout$/, "", n) } $1 == n { print $2 }' /parity/graphify/commands.txt)
-        heads "$go/corpus/$c/graphify-out/graph.json" > "$h"
+        heads "$go/corpus/$c/graph.json" > "$h"
         rows "$g" | awk -v rs="$t" -v heads="$h" '
           BEGIN { while ((getline l < rs) > 0) has[l]; while ((getline l < heads) > 0) head[l] }
           { l = $0; if (!sub(/ - [0-9]+ edges$/, "", l)) { sub(/^.*"label": "/, "", l); sub(/", *"degree": [0-9]+$/, "", l) } }
