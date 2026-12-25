@@ -9,7 +9,7 @@ use std::path::Path;
 
 use super::core_util::{graph_node_count, write_tree};
 use super::{VERSION, assemble, cache_stamp, cmd_build, cmd_update, lock_current, write_outputs};
-use crate::cache::{self, Cache, Entry, FILE_NAME, STAT_FILE_NAME, StatIndex};
+use crate::cache::{self, Cache, Entry, FILE_NAME, Hashes, STAT_FILE_NAME, StatIndex};
 use crate::cli::maintenance::cmd_watch;
 use crate::cli::maintenance::maint_util::{args, names, text};
 use crate::cli::semantic::SemanticOpts;
@@ -216,13 +216,7 @@ fn test_refused_shrink_aborts_all_outputs() {
     // the graph shrinks and the lost node's source (b.go) lands in the skipped set.
     let files = vec!["a.go".to_string(), "b.go".to_string()];
     let ra = extract::file(r, "a.go").expect("extract a.go");
-    let new_cache = Cache::from([(
-        "a.go".to_string(),
-        Entry {
-            hash: "h".to_string(),
-            result: ra.clone(),
-        },
-    )]);
+    let new_cache = Hashes::from([("a.go".to_string(), ("h".to_string(), 0))]);
     let walk = WalkReport {
         files,
         ..WalkReport::default()
@@ -402,7 +396,19 @@ fn test_assemble_non_utf8_name() {
     let rep = crate::detect::collect_files_report(root.path(), WORKERS).expect("walk");
     assert_eq!(rep.files, ["\u{FFFD}.py"]);
     let none = StatIndex::new();
-    let (_, cache, stat, stats) = assemble(root.path(), &rep.files, &rep.raw, None, &none, WORKERS);
+    let (results, hashes, stat, stats) =
+        assemble(root.path(), &rep.files, &rep.raw, None, &none, WORKERS);
+    let cache: Cache = (hashes.into_iter())
+        .map(|(k, (hash, i))| {
+            (
+                k,
+                Entry {
+                    hash,
+                    result: results[i].clone(),
+                },
+            )
+        })
+        .collect();
     assert!(
         stats.parsed == 1 && stats.warnings.is_empty(),
         "first pass: {stats:?}"
