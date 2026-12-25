@@ -132,11 +132,16 @@ FROM qemu-arm64 AS arm64
 # thread here, with its safety deadlines scaled 10x (BEDROCK_TEST_TIME_SCALE). graphify's
 # cli::maintenance tests start git and met the same (a hung test and then an OOM kill; a git that
 # "is not a git repository"), so they run on one thread too.
+# Two graphify lib tests use under 40 MB natively but add about 7 GB and 2 GB under qemu-user, and
+# the memory stays until the process stops (#575, OOM). Each runs in a process of its own.
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     --mount=type=bind,from=testinputs,source=/gotest,target=/gotest \
     --mount=type=bind,from=ucd,source=/ucd,target=/ucd \
     sh ci/fresh.sh && GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked --workspace --exclude bedrock --target aarch64-unknown-linux-gnu -- --skip cli::maintenance:: \
+        --skip incr_equals_full_tests::test_update_equals_full_build --skip stream::test_write_json_matches_marshal_indent \
+    && cargo test --locked -p graphify --lib --target aarch64-unknown-linux-gnu incr_equals_full_tests::test_update_equals_full_build \
+    && cargo test --locked -p graphify --lib --target aarch64-unknown-linux-gnu stream::test_write_json_matches_marshal_indent \
     && cargo test --locked -p graphify --lib --target aarch64-unknown-linux-gnu cli::maintenance:: -- --test-threads=1 \
     && BEDROCK_TEST_TIME_SCALE=10 cargo test --locked -p bedrock --target aarch64-unknown-linux-gnu -- --test-threads=1
 # The scalar SHA-256 tier on aarch64 (the default run above uses the ARMv8 tier).
