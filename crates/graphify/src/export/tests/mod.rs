@@ -12,6 +12,7 @@ mod okf;
 mod oldnodes;
 mod push;
 mod stream;
+mod wiki;
 
 /// The encoder fan-out the tests give `to_json` (Go: `runtime.GOMAXPROCS`).
 const WORKERS: usize = 4;

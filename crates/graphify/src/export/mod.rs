@@ -7,6 +7,8 @@ mod formats;
 mod okf;
 mod oldnodes;
 mod push;
+mod view;
+mod wiki;
 
 pub use cypher::cypher_from_json;
 pub use export::{
@@ -16,6 +18,9 @@ pub use export::{
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
 pub use okf::okf_from_json;
 pub use push::{push_to_falkordb, push_to_neo4j};
+#[cfg(test)]
+pub(crate) use wiki::md_files;
+pub use wiki::wiki_from_json;
 
 #[cfg(test)]
 mod tests;
