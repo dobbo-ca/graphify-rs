@@ -5,6 +5,8 @@
 //! `record_concepts` calls with the note's path and content.
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::sync::Once;
 
 use gostd::json::Value;
 
@@ -80,11 +82,56 @@ impl Backend for BedrockBackend {
     /// turns the tool call into concept nodes and edges. A note with no usable tool call yields
     /// nothing rather than an error. Go checks `ctx` only inside the SDK call; it is dropped.
     fn extract(&self, n: &Note) -> Result<Fragments, Error> {
-        match self.client.record_concepts(&n.file, &n.content) {
-            Err(e) => Err(Error::Msg(format!("bedrock invoke: {e}"))),
+        let reply = match &n.media {
+            None => self.client.record_concepts(&n.file, &n.content),
+            Some(m) => {
+                let data = std::fs::read(&m.path).map_err(|e| Error::Msg(e.to_string()))?;
+                self.client
+                    .record_media_concepts(&n.file, m.media_type, &data)
+            }
+        };
+        match reply {
+            Err(e) => Err(invoke_error(n.media.is_some(), &e)),
             Ok(Some(raw)) => parse_concepts(n, raw.as_bytes()),
             Ok(None) => Ok(Fragments::default()),
         }
+    }
+}
+
+const FILE_FAULTS: [&str; 11] = [
+    "image.source.base64",
+    "document.source.base64",
+    "could not process image",
+    "could not process pdf",
+    "the pdf specified",
+    "pdf pages",
+    "password protected",
+    "password-protected",
+    "image dimensions",
+    "image exceeds",
+    "prompt is too long",
+];
+
+/// A 400 or 413 for a media file is about the file (truncated, encrypted, too large) only when
+/// the body says so; the account, the model or a gateway give the same statuses.
+pub(super) fn invoke_error(media: bool, e: &::bedrock::Error) -> Error {
+    let msg = format!("bedrock invoke: {e}");
+    match e {
+        ::bedrock::Error::Api(a) if media && matches!(a.status, 400 | 413) => {
+            let body = a.body.to_ascii_lowercase();
+            if FILE_FAULTS.iter().any(|f| body.contains(f)) {
+                return Error::Refused(msg);
+            }
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "  semantic: a 400 or 413 reply that does not name the file is not cached; such files are sent again on the next build"
+                );
+            });
+            Error::Msg(msg)
+        }
+        _ => Error::Msg(msg),
     }
 }
 

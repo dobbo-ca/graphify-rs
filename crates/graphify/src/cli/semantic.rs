@@ -1,6 +1,7 @@
 //! Port of `cmd/graphify/semantic.go`: the opt-in `--semantic` stage of `build`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use gostd::filepath::join;
@@ -10,7 +11,10 @@ use super::main::{StoredGraph, out_dir_for};
 use super::{Error, Out, msg, path_error};
 use crate::detect::{doc_node_ids, go_lossy};
 use crate::model::{Confidence, Edge, Extraction, File, Node};
-use crate::semantic::{self, Backend, BedrockBackend, Config, MAX_NOTE_BYTES, Note};
+use crate::semantic::{
+    self, Backend, BedrockBackend, Config, MAX_NOTE_BYTES, MAX_OFFICE_BYTES, Media, Note,
+    office_text,
+};
 
 // Go marshals `semantic.Cache` by reflection; the semantic package gives `Entry` no JSON of its
 // own, and only this file persists it.
@@ -168,10 +172,12 @@ pub(crate) fn keep(
         .map(|(id, file, _)| (id.clone(), file.clone()))
         .collect();
     let notes = || {
-        files.iter().map(|(id, file, path)| Note {
-            id: id.clone(),
-            file: file.clone(),
-            content: read_note(path).unwrap_or_default(),
+        files.iter().map(|(id, file, path)| {
+            read_note(id.clone(), file.clone(), path.clone()).unwrap_or_else(|| Note {
+                id: id.clone(),
+                file: file.clone(),
+                ..Note::default()
+            })
         })
     };
     let missing: Vec<Note> = match graph {
@@ -216,8 +222,16 @@ pub(crate) fn keep(
     (out, hyper)
 }
 
-/// Go `proseTypes`: the markdown node file_types whose source documents go to the backend.
-const PROSE_TYPES: [&str; 5] = ["document", "note", "learning", "decision", "adr"];
+/// Go `proseTypes`: the node file_types whose source documents go to the backend, plus `image`
+/// and `paper` (D-486).
+const PROSE_TYPES: [&str; 7] = [
+    "document", "note", "learning", "decision", "adr", "image", "paper",
+];
+
+/// Upstream `_MAX_IMAGE_BYTES`.
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// A PDF travels base64 in the request body, which Bedrock caps at 20 MB.
+const MAX_PDF_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Go `enrich`: runs the semantic stage over `ext` and returns the additively enriched
 /// extraction, loading and saving the semantic cache beside graph.json.
@@ -281,8 +295,8 @@ fn new_semantic_backend(name: &str) -> Result<Box<dyn Backend>, Error> {
     }
 }
 
-/// A `document` node for each text document no extractor reads (`.txt`, `.rst`, `.html`, ...),
-/// so it becomes a note (D-485).
+/// A node for each document no extractor reads (`.txt`, `.html`, `.docx`, `.pdf`, `.png`, ...),
+/// so it becomes a note (D-485, D-486).
 pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
     let mut taken: HashSet<String> = ext.nodes.iter().map(|n| n.id.to_string()).collect();
     for rel in docs {
@@ -295,7 +309,12 @@ pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
         ext.nodes.push(Node {
             id: id.into(),
             label: gostd::filepath::base(rel).into(),
-            file_type: "document".into(),
+            file_type: match lower_ext(rel).as_str() {
+                ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" => "image",
+                ".pdf" => "paper",
+                _ => "document",
+            }
+            .into(),
             source_file: rel.into(),
             source_location: "L1".into(),
             ..Node::default()
@@ -322,31 +341,91 @@ fn report_skipped(
     for rel in docs.iter().filter(|d| !read.contains(d.as_str())) {
         w!(
             stderr,
-            "  semantic: skipped {rel} (unreadable or over 200 KB)\n"
+            "  semantic: skipped {rel} (unreadable, no text, not the type its name says, or over the size limit)\n"
         )?;
     }
     Ok(())
 }
 
-/// The note's text, if it is readable and no larger than [`MAX_NOTE_BYTES`]. A file over the
-/// limit is never read.
-fn read_note(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_NOTE_BYTES as u64) {
+fn lower_ext(rel: &str) -> String {
+    gostd::strings::to_lower(gostd::filepath::ext(rel))
+}
+
+/// The media type of a file the backend reads itself; `None` for one sent as text. `.svg` is
+/// markup, so text (upstream `_VISION_IMAGE_EXTENSIONS`).
+fn media_type(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
+/// Whether the file starts as `media_type` says. The API refuses an empty file, a Git LFS pointer
+/// or a misnamed image, and a refused file is not cached, so it would be sent on every build.
+fn has_magic(media_type: &str, path: &Path) -> bool {
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(12).read_to_end(&mut head))
+        .is_ok()
+        && match media_type {
+            "image/png" => head.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "image/jpeg" => head.starts_with(b"\xFF\xD8\xFF"),
+            "image/gif" => head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a"),
+            "image/webp" => {
+                head.starts_with(b"RIFF") && head.get(8..).is_some_and(|t| t == b"WEBP")
+            }
+            _ => head.starts_with(b"%PDF-"),
+        }
+}
+
+/// The note of file `file`, or `None` for one that is unreadable, over its size cap or not the
+/// media type its name says. An oversized file is never read into memory.
+fn read_note(id: String, file: String, path: PathBuf) -> Option<Note> {
+    let ext = lower_ext(&file);
+    let media_type = media_type(&ext);
+    let cap = match ext.as_str() {
+        ".pdf" => MAX_PDF_BYTES,
+        ".docx" | ".xlsx" => MAX_OFFICE_BYTES,
+        _ if media_type.is_some() => MAX_IMAGE_BYTES,
+        _ => MAX_NOTE_BYTES as u64,
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > cap || media_type.is_some_and(|t| !has_magic(t, &path)) {
         return None;
     }
-    let content = go_lossy(&std::fs::read(path).ok()?);
-    (content.len() <= MAX_NOTE_BYTES).then_some(content)
+    let (content, media) = match media_type {
+        Some(media_type) => (String::new(), Some(Media { media_type, path })),
+        None => {
+            let body = std::fs::read(path).ok()?;
+            let content = match ext.as_str() {
+                ".docx" => office_text(&body, false)?,
+                ".xlsx" => office_text(&body, true)?,
+                _ => go_lossy(&body),
+            };
+            (content, None)
+        }
+    };
+    // The limit holds for the decoded text too.
+    (content.len() <= MAX_NOTE_BYTES).then_some(Note {
+        id,
+        file,
+        content,
+        media,
+    })
 }
 
 /// Each file is read when the iterator reaches it.
 fn read_notes(files: Vec<(String, String, PathBuf)>) -> impl Iterator<Item = Note> {
-    files.into_iter().filter_map(|(id, file, path)| {
-        let content = read_note(&path)?;
-        Some(Note { id, file, content })
-    })
+    files
+        .into_iter()
+        .filter_map(|(id, file, path)| read_note(id, file, path))
 }
 
-/// Go `collectNotes`: a note per prose node with a readable source file.
+/// Go `collectNotes`: a note per prose node with a readable source file within its size cap.
 #[cfg(test)]
 pub(crate) fn collect_notes(
     root: &str,

@@ -9,6 +9,6 @@ mod tables;
 pub use marshal::{HEADER, Node, escape_attr, escape_text, marshal_indent};
 pub use read::{
     Attr, Element, Name, SyntaxError, Token, input_pos_after_tokens, is_in_character_range,
-    proc_inst, raw_token_spans, raw_tokens, tokens, tokens_partial, tokens_with_entity,
-    unmarshal_element,
+    proc_inst, raw_token_spans, raw_token_stream, raw_tokens, tokens, tokens_partial,
+    tokens_with_entity, unmarshal_element,
 };

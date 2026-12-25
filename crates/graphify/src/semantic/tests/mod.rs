@@ -108,5 +108,6 @@ fn notes() -> Vec<Note> {
         id: "notes_appconfig_bake".to_string(),
         file: "learnings/appconfig-bake.md".to_string(),
         content: "AppConfig managed strategies bake for 10 minutes.".to_string(),
+        media: None,
     }]
 }

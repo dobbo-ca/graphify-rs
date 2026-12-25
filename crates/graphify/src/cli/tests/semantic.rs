@@ -91,6 +91,7 @@ fn layer(nodes: &str, links: &str, notes: &[(&str, &str)]) -> Cache {
             id: id.to_string(),
             file: file.to_string(),
             content: String::new(),
+            media: None,
         })
         .collect();
     layer_of(graph.as_bytes(), &notes.iter().collect::<Vec<_>>())
@@ -328,6 +329,7 @@ fn test_links_to_refused_targets_are_not_notes() {
     );
     for (link, target) in [
         ("env.txt", ".env"),
+        ("env.png", ".env"),
         ("env.md", ".env"),
         ("log.txt", "private.log"),
         ("dir.md", "build_notes/n"),
@@ -354,6 +356,242 @@ fn test_decoded_text_over_the_limit_is_not_a_note() {
     add_doc_nodes(&mut ext, &rep.docs);
     let r = root.path().to_str().expect("UTF-8 temp path");
     assert_eq!(collect_notes(r, &rep.raw, &ext).count(), 0);
+}
+
+/// A zip of deflated members, as an office file is.
+fn zip(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut out, mut dir) = (Vec::new(), Vec::new());
+    for (name, body) in parts {
+        let packed = deflate::encode(body, deflate::DEFAULT_COMPRESSION).expect("deflate");
+        let mut sizes = Vec::new();
+        for n in [0, packed.len() as u32, body.len() as u32] {
+            sizes.extend(n.to_le_bytes());
+        }
+        sizes.extend((name.len() as u16).to_le_bytes());
+        let offset = out.len() as u32;
+        out.extend(b"PK\x03\x04\x14\0\0\0\x08\0\0\0\0\0");
+        out.extend(&sizes);
+        out.extend([0; 2]);
+        out.extend(name.as_bytes());
+        out.extend(&packed);
+        dir.extend(b"PK\x01\x02\x14\0\x14\0\0\0\x08\0\0\0\0\0");
+        dir.extend(&sizes);
+        dir.extend([0; 12]);
+        dir.extend(offset.to_le_bytes());
+        dir.extend(name.as_bytes());
+    }
+    let (at, len, n) = (out.len() as u32, dir.len() as u32, parts.len() as u16);
+    out.extend(dir);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(n.to_le_bytes());
+    out.extend(n.to_le_bytes());
+    out.extend(len.to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend([0; 2]);
+    out
+}
+
+// #444: `update` keeps the layer of images, PDFs and office files.
+#[test]
+fn test_update_keeps_the_layer_of_media_documents() {
+    let docs = [("i", "i.png"), ("p", "p.pdf"), ("w", "w.docx")];
+    let cache: Vec<String> = docs
+        .iter()
+        .map(|(id, file)| {
+            format!(
+                r#""{id}":{{"hash":"h","file":"{file}","nodes":[{{"id":"concept_{id}","label":"{id}","file_type":"semantic_concept"}}],"edges":[{{"source":"{id}","target":"concept_{id}","relation":"cites","confidence":"INFERRED"}}]}}"#
+            )
+        })
+        .collect();
+    let cache = format!("{{{}}}", cache.join(","));
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            ("m.py", "def f():\n    pass\n"),
+            ("graphify-out/.graphify_semantic.json", &cache),
+        ],
+    );
+    let docx = zip(&[(
+        "word/document.xml",
+        br#"<w:document xmlns:w="w"><w:p><w:r><w:t>x</w:t></w:r></w:p></w:document>"#,
+    )]);
+    for (file, bytes) in [
+        ("i.png", &b"\x89PNG\r\n\x1a\n"[..]),
+        ("p.pdf", b"%PDF-1.4\n"),
+        ("w.docx", &docx),
+    ] {
+        std::fs::write(root.join(file), bytes).expect("write");
+    }
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    crate::cli::main::cmd_update(&args(&[r]), &mut out, &mut err).expect("update");
+    let graph = read_graph(&root.join("graphify-out/graph.json"));
+    let graph = crate::detect::go_lossy(graph.as_ref());
+    for (id, file) in docs {
+        assert!(graph.contains(&format!("concept_{id}")), "{graph}");
+        assert!(graph.contains(file), "{graph}");
+    }
+}
+
+// #447 / D-486..D-488: images and PDFs are media notes, office files are notes of their text.
+#[test]
+fn test_media_and_office_documents_are_semantic_notes() {
+    use crate::cli::semantic::{add_doc_nodes, collect_notes};
+    use crate::model::Extraction;
+    use crate::semantic::office_text;
+
+    let docx = zip(&[(
+        "word/document.xml",
+        br#"<w:document xmlns:w="w"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+<w:r><w:t>Title</w:t></w:r></w:p><w:p><w:r><w:t>Bo</w:t></w:r><w:del><w:r><w:t>gone</w:t></w:r></w:del>
+<w:r><w:t>dy</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let xlsx = zip(&[
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns:r="r"><sheets><sheet name="Costs" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        ("xl/sharedStrings.xml", b"<sst><si><t>Flux</t></si></sst>"),
+        (
+            "xl/worksheets/sheet1.xml",
+            br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>7</v></c></row></sheetData></worksheet>"#,
+        ),
+    ]);
+    assert_eq!(
+        office_text(&docx, false).as_deref(),
+        Some("# Title\nBody\n")
+    );
+    assert_eq!(
+        office_text(&xlsx, true).as_deref(),
+        Some("## Sheet: Costs\nFlux | 7\n")
+    );
+    // A sheet part named twice is read once.
+    let twice = zip(&[
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns:r="r"><sheet name="A" r:id="rId1"/><sheet name="B" r:id="rId1"/></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<Relationships><Relationship Id="rId1" Target="s.xml"/></Relationships>"#,
+        ),
+        ("xl/s.xml", b"<row><c><v>7</v></c></row>"),
+    ]);
+    assert_eq!(
+        office_text(&twice, true).as_deref(),
+        Some("## Sheet: A\n7\n")
+    );
+    // The main part is where `_rels/.rels` says; a tracked old style does not win.
+    let online = zip(&[
+        (
+            "_rels/.rels",
+            br#"<Relationships><Relationship Id="rId1" Type="x/officeDocument" Target="/word/document2.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document2.xml",
+            br#"<w:document xmlns:w="w"><w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pPrChange><w:pPr>
+<w:pStyle w:val="Normal"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>non</w:t><w:noBreakHyphen/>
+<w:t>breaking</w:t><w:ptab/><w:t>tab</w:t></w:r></w:p></w:document>"#,
+        ),
+    ]);
+    assert_eq!(
+        office_text(&online, false).as_deref(),
+        Some("# non-breaking tab\n")
+    );
+    // Unreadable shared strings fail the file; a workbook with no cells has no text.
+    let book: (&str, &[u8]) = (
+        "xl/workbook.xml",
+        br#"<workbook xmlns:r="r"><sheet name="S" r:id="rId1"/></workbook>"#,
+    );
+    let rels: (&str, &[u8]) = (
+        "xl/_rels/workbook.xml.rels",
+        br#"<Relationships><Relationship Id="rId1" Target="s.xml"/></Relationships>"#,
+    );
+    let cell: (&str, &[u8]) = ("xl/s.xml", b"<row><c><v>7</v></c></row>");
+    let broken = zip(&[book, rels, cell, ("xl/sharedStrings.xml", b"<sst>")]);
+    assert_eq!(office_text(&broken, true), None);
+    // A long folder name is copied into each relationship's part name, so those are capped.
+    let dir = "d".repeat(60_000);
+    let root_rels = format!(
+        r#"<Relationships><Relationship Type="x/officeDocument" Target="{dir}/w.xml"/></Relationships>"#
+    );
+    // Bytes that do not compress keep the file under the 200:1 ratio cap.
+    let noise: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let long = |n: usize| {
+        let many = format!(
+            r#"<Relationships>{}</Relationships>"#,
+            r#"<Relationship Id="rId1" Target="s.xml"/>"#.repeat(n)
+        );
+        zip(&[
+            ("_rels/.rels", root_rels.as_bytes()),
+            (&format!("{dir}/w.xml"), book.1),
+            (&format!("{dir}/_rels/w.xml.rels"), many.as_bytes()),
+            (&format!("{dir}/s.xml"), cell.1),
+            ("noise", &noise),
+        ])
+    };
+    assert!(office_text(&long(1), true).is_some());
+    assert_eq!(office_text(&long(600), true), None);
+    let empty = zip(&[book, rels, ("xl/s.xml", b"<worksheet/>")]);
+    assert_eq!(office_text(&empty, true), None);
+    // Over upstream's 200:1 compression ratio.
+    let bomb = zip(&[("word/document.xml", &vec![b' '; 1 << 20])]);
+    assert_eq!(office_text(&bomb, false), None);
+
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            ("p.pdf", "%PDF-"),
+            ("s.svg", "<svg/>"),
+            ("x.xcassets/i.pdf", "%PDF-"),
+        ],
+    );
+    std::fs::write(root.join("a.png"), b"\x89PNG\r\n\x1a\n").expect("write");
+    // A Git LFS pointer in place of the image.
+    let pointer = "version https://git-lfs.github.com/spec/v1\n";
+    std::fs::write(root.join("lfs.png"), pointer).expect("write");
+    std::fs::write(root.join("big.png"), vec![0; 5 * 1024 * 1024 + 1]).expect("write");
+    std::fs::write(root.join("d.docx"), &docx).expect("write");
+    std::fs::write(root.join("e.png"), b"").expect("write");
+    let rep = crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    assert_eq!(
+        rep.docs,
+        [
+            "a.png", "big.png", "d.docx", "e.png", "lfs.png", "p.pdf", "s.svg"
+        ]
+    );
+
+    let mut ext = Extraction::default();
+    add_doc_nodes(&mut ext, &rep.docs);
+    let types: Vec<&str> = ext.nodes.iter().map(|n| n.file_type.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "image", "image", "document", "image", "image", "paper", "image"
+        ]
+    );
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    let got: Vec<(String, Option<&str>, String)> = collect_notes(r, &rep.raw, &ext)
+        .map(|n| (n.file, n.media.map(|m| m.media_type), n.content))
+        .collect();
+    let want = |f: &str, m, c: &str| (f.to_string(), m, c.to_string());
+    assert_eq!(
+        got,
+        [
+            want("a.png", Some("image/png"), ""),
+            want("d.docx", None, "# Title\nBody\n"),
+            want("p.pdf", Some("application/pdf"), ""),
+            want("s.svg", None, "<svg/>"),
+        ]
+    );
 }
 
 // A wrong-case target names the same file on a case-insensitive filesystem. `.GIT` is a real

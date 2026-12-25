@@ -4,6 +4,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
 
 use gostd::json::Value;
 
@@ -30,12 +31,21 @@ pub(super) const VALID_RELATIONS: [&str; 3] = [
     "semantically_similar_to",
 ];
 
+/// A file the backend reads itself: a raster image or a PDF (D-486).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub media_type: &'static str,
+    pub path: PathBuf,
+}
+
 /// Go `Note`: one prose document handed to the backend.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Note {
     pub id: String,
     pub file: String,
     pub content: String,
+    /// Set for a media file; `content` is then empty.
+    pub media: Option<Media>,
 }
 
 /// Go `error` values of this package. `Display` is Go's text byte for byte (plan R6).
@@ -45,13 +55,15 @@ pub enum Error {
     NoBackend,
     /// Any other Go error text, verbatim (`bedrock: ...`, `bedrock invoke: ...`).
     Msg(String),
+    /// The backend refuses this media file itself, so sending it again cannot help (D-486).
+    Refused(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NoBackend => f.write_str("semantic: no backend configured"),
-            Error::Msg(m) => f.write_str(m),
+            Error::Msg(m) | Error::Refused(m) => f.write_str(m),
         }
     }
 }
@@ -91,7 +103,8 @@ pub type Cache = BTreeMap<String, Entry>;
 
 /// Go `Entry` (JSON keys `hash`, `nodes`, `edges`), plus upstream's `hyperedges`. `hash` covers
 /// the backend's prompt and the note. `file` is the note's file (#826): an id can change owner
-/// between runs. `text_hash` covers the note alone, so a renamed note is known with no backend.
+/// between runs. `text_hash` covers the note alone (a media file's bytes), so a renamed note is
+/// known with no backend.
 /// Both are empty in a cache of an older version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
@@ -148,25 +161,32 @@ pub(crate) fn enrich_each(
             continue;
         }
 
-        let hash = note_hash(&prompt, note);
+        let Some(body) = body(note) else {
+            continue;
+        };
+        let hash = note_hash(&prompt, &body);
 
+        let text_hash = hash_bytes(&body);
         let last = lookup.get(note);
         let last = last.as_deref();
-        let text_hash = hash_bytes(note.content.as_bytes());
+        let mut refused = false;
         let answer = match last {
             Some(e) if e.hash == hash => valid(Entry {
-                text_hash,
+                text_hash: text_hash.clone(),
                 ..checked(note, e)
             }),
             _ => backend
                 .extract(note)
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    refused = matches!(e, Error::Refused(_));
+                    e.to_string()
+                })
                 .and_then(|f| {
                     let (nodes, edges) = sanitize(note, f.nodes, f.edges);
                     valid(Entry {
-                        hash,
+                        hash: hash.clone(),
                         file: note.file.clone(),
-                        text_hash,
+                        text_hash: text_hash.clone(),
                         nodes,
                         edges,
                         hyperedges: sanitize_hyperedges(note, f.hyperedges),
@@ -178,11 +198,22 @@ pub(crate) fn enrich_each(
             Err(why) => {
                 skip(note, &why);
                 // D-465: the last extraction stands, under its old hash, so that the note is
-                // tried again.
-                let Some(Ok(e)) = last.map(|e| valid(checked(note, e))) else {
-                    continue;
-                };
-                e
+                // tried again. A refused file is not (D-486): what there is, if anything, is
+                // cached under the new hash.
+                let old = last.and_then(|e| valid(checked(note, e)).ok());
+                if refused {
+                    Entry {
+                        hash,
+                        file: note.file.clone(),
+                        text_hash,
+                        ..old.unwrap_or_default()
+                    }
+                } else {
+                    let Some(e) = old else {
+                        continue;
+                    };
+                    e
+                }
             }
         };
         new_cache.insert(note.id.clone(), entry.clone());
@@ -192,8 +223,8 @@ pub(crate) fn enrich_each(
     Ok((merge(base, entries), new_cache))
 }
 
-fn note_hash(prompt: &str, note: &Note) -> String {
-    hash_bytes(format!("{prompt}\0{}", note.content).as_bytes())
+fn note_hash(prompt: &str, body: &[u8]) -> String {
+    hash_bytes(&[prompt.as_bytes(), b"\0", body].concat())
 }
 
 /// Whether `cache`, as [`enrich`] returned it, holds every note it reads as that note is now. A
@@ -207,9 +238,11 @@ pub fn complete(
         let n = n.borrow();
         is_sensitive(&n.file)
             || n.content.len() > MAX_NOTE_BYTES
-            || cache
-                .get(&n.id)
-                .is_some_and(|e| e.hash == note_hash(prompt, n))
+            || body(n).is_some_and(|b| {
+                cache
+                    .get(&n.id)
+                    .is_some_and(|e| e.hash == note_hash(prompt, &b))
+            })
     })
 }
 
@@ -252,6 +285,14 @@ pub(crate) fn replay_each(
         entries.push(entry);
     }
     (merge(base, entries), used)
+}
+
+/// What the hashes of `note` cover: its text, or the bytes of its media file.
+fn body(note: &Note) -> Option<Cow<'_, [u8]>> {
+    match &note.media {
+        None => Some(Cow::Borrowed(note.content.as_bytes())),
+        Some(m) => std::fs::read(&m.path).ok().map(Cow::Owned),
+    }
 }
 
 fn names(notes: &[Note]) -> Vec<(String, String)> {
@@ -322,7 +363,8 @@ impl<'a> Lookup<'a> {
     }
 
     fn renamed(&self, e: &Entry, note: &Note) -> bool {
-        !self.notes.contains(e.file.as_str()) && e.text_hash == hash_bytes(note.content.as_bytes())
+        !self.notes.contains(e.file.as_str())
+            && body(note).is_some_and(|b| e.text_hash == hash_bytes(&b))
     }
 }
 

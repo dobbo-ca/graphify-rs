@@ -165,6 +165,23 @@ pub fn raw_tokens(data: &[u8]) -> Result<Vec<Token>, SyntaxError> {
     }
 }
 
+/// `raw_tokens` one at a time, for a caller that must not hold the whole list. Stop at the
+/// first `Err`: it repeats. An element with more than `max_attrs` attributes is an error, so
+/// that one token stays small.
+#[doc(hidden)]
+pub fn raw_token_stream(
+    data: &[u8],
+    max_attrs: usize,
+) -> impl Iterator<Item = Result<Token, SyntaxError>> + '_ {
+    let mut d = Decoder::new(data, &[]);
+    d.max_attrs = max_attrs;
+    std::iter::from_fn(move || match d.raw_token() {
+        Ok(t) => Some(Ok(t)),
+        Err(Stop::Eof) => None,
+        Err(Stop::Syntax(e)) => Some(Err(e)),
+    })
+}
+
 /// `RawToken` stream (with `Decoder.Entity` set to `entity`) with `(token, start, end)` where start/end are
 /// `Decoder.InputOffset()` before and after each call (Go `testRawToken`).
 #[doc(hidden)]
@@ -249,6 +266,8 @@ struct Decoder<'a> {
     line: usize,
     linestart: usize,
     entity: &'a [(&'a str, &'a str)],
+    /// The most attributes one element may have (Go has no limit).
+    max_attrs: usize,
 }
 
 fn collect(d: &mut Decoder<'_>, raw: bool) -> (Vec<Token>, Option<SyntaxError>) {
@@ -278,6 +297,7 @@ impl<'a> Decoder<'a> {
             line: 1,
             linestart: 0,
             entity,
+            max_attrs: usize::MAX,
         }
     }
 
@@ -877,6 +897,9 @@ impl<'a> Decoder<'a> {
             }
             self.space();
             let value = self.attrval()?;
+            if attr.len() == self.max_attrs {
+                return self.fail("too many attributes");
+            }
             attr.push(Attr {
                 name: aname,
                 value: String::from_utf8_lossy(&value).into_owned(),
