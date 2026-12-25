@@ -18,6 +18,9 @@ use crate::model::Text;
 struct Seen {
     depth: u32,
     ctxs: Vec<(&'static str, u64, u64)>,
+    /// The line of the declaration, when the name is on a later one: upstream reads a signature
+    /// as a whole. `true`: a component keeps its own line, but for a context bound.
+    decl: Option<(Loc, bool)>,
 }
 
 /// The `Seen` of a name on a line, for each kind of source that can hold it: a type or a file,
@@ -248,7 +251,7 @@ struct Open {
 const COMPONENTS: &str = "components";
 
 /// Notes the typed names of one tree, each with its rank in upstream's order of emission: the
-/// bases, then the text, then the return type of a Java or C# method. A name inside a body or a
+/// bases, then the text, then the return type of a Java or C# method, then a context bound. A name inside a body or a
 /// value does not replace one outside: upstream reads only the type.
 pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut stack: Vec<Open> = Vec::new();
@@ -264,6 +267,11 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let (mut muted, mut bases) = (0, 0);
     // The return type of a Java or C# method, which upstream emits after the parameters.
     let mut late = 0..0;
+    // The roots by which `extends_clause` and `class_parameter` are Scala's and Kotlin's.
+    let (scala, kotlin) = (
+        root.kind() == "compilation_unit",
+        root.kind() == "source_file",
+    );
     root.preorder(|n| {
         while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
             stack.pop();
@@ -280,7 +288,16 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
-        if kind & is::UNREAD != 0 || unread.contains(&n.start_byte()) && n.kind() == "parameters" {
+        if kind & is::UNREAD != 0
+            || unread.contains(&n.start_byte()) && n.kind() == "parameters"
+            // upstream reads no type argument of a Scala base, and no plain Kotlin parameter
+            || scala && n.kind() == "extends_clause"
+            || kotlin
+                && n.kind() == "class_parameter"
+                && !(0..n.child_count())
+                    .filter_map(|i| n.child(i))
+                    .any(|c| matches!(c.kind(), "val" | "var"))
+        {
             muted = n.end_byte();
             return true;
         }
@@ -310,6 +327,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             ctx = "";
             frozen = false;
             func = None;
+        } else if n.kind() == "context_bound" {
+            ctx = "type_bound";
         } else if kind & is::TYPE_ARGUMENTS != 0
             // Python spells the arguments of `list[X]` as a type parameter
             || (kind & is::TYPE_PARAMETER != 0 && parent & is::GENERIC_TYPE != 0)
@@ -372,14 +391,14 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         // The outermost node of a signature: C has a `function_declarator` inside its
         // `function_definition`.
         // A member of a type and an enum case too; `field_declaration_list` also reads `FIELD`.
-        if kind & (is::FUNCTION | is::CONSTRUCTOR | is::FIELD | is::ENUM_ENTRY) != 0
-            && kind & is::MEMBERS == 0
-        {
-            func = func.or_else(|| Some(line(n)));
-        }
-        // the bases carry the line of their type
-        if kind & is::BASES != 0 {
+        // The bases and the components carry the line of their type.
+        if kind & is::BASES != 0 || ctx == COMPONENTS {
             func = func.or_else(|| stack.last().map(|o| o.at));
+        }
+        let declaration =
+            is::FUNCTION | is::DECLARED_FUNCTION | is::CONSTRUCTOR | is::FIELD | is::ENUM_ENTRY;
+        if kind & declaration != 0 && kind & is::MEMBERS == 0 {
+            func = func.or_else(|| Some(line(n)));
         }
         // The next node starts at the end of a leaf or after it, so a leaf never encloses.
         if n.child_count() > 0 {
@@ -396,8 +415,10 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             });
         } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
+            let component = ctx == COMPONENTS || stack.iter().any(|o| o.ctx == COMPONENTS);
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
             let phase: u64 = match n.start_byte() {
+                _ if ctx == "type_bound" => 3,
                 at if at < bases => 0,
                 at if late.contains(&at) => 2,
                 _ => 1,
@@ -405,7 +426,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             let rank = phase << 32 | u64::from(n.start_byte());
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
-                let mut put = |at| {
+                let mut put = |at, decl| {
                     let seen = m.entry((at, name.clone())).or_default();
                     for (i, old) in seen.iter_mut().enumerate() {
                         if !(i == source || closure && i == CLOSURE)
@@ -417,16 +438,18 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                             old.ctxs.clear();
                         }
                         old.depth = depth;
+                        old.decl = decl;
                         match old.ctxs.iter_mut().find(|c| c.0 == ctx) {
                             Some(c) => (c.1, c.2) = (c.1.min(rank), c.2.max(rank)),
                             None => old.ctxs.push((ctx, rank, rank)),
                         }
                     }
                 };
-                if let Some(at) = func.filter(|at| *at != line(n)) {
-                    put(at);
+                let decl = func.filter(|at| *at != line(n));
+                if let Some(at) = decl {
+                    put(at, None);
                 }
-                put(line(n));
+                put(line(n), decl.map(|at| (at, component)));
             });
         }
         true
@@ -451,7 +474,7 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
         })
         .collect();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
-    let mut last_of: HashMap<(Text, Text), (Text, Loc)> = HashMap::new();
+    let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
     // JS/TS: upstream drops a repeat of a context whatever its line.
     let mut js_seen: HashSet<(Text, Text, Text)> = HashSet::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
@@ -462,8 +485,17 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
         let ext = t.file.rsplit('.').next().unwrap_or("");
         // Upstream keeps the first copy of a repeated edge, but not in Go or Rust.
         let repeats = matches!(ext, "go" | "rs");
-        if let Some(seen) = names.get(&(t.loc, last.to_string()))
-            && let Some(seen) = order.iter().map(|&i| &seen[i]).find(|s| !s.ctxs.is_empty())
+        let seen_at = |at| {
+            let seen = names.get(&(at, last.to_string()))?;
+            order.iter().map(|&i| &seen[i]).find(|s| !s.ctxs.is_empty())
+        };
+        let seen = seen_at(t.loc).map(|seen| match seen.decl {
+            Some((at, component)) => seen_at(at)
+                .filter(|d| !component || d.ctxs.iter().any(|c| c.0 == "type_bound"))
+                .unwrap_or(seen),
+            None => seen,
+        });
+        if let Some(seen) = seen
             && let Some(&(ctx, ..)) =
                 { seen.ctxs.iter() }.max_by_key(|c| if repeats { c.2 } else { c.1 })
             && (t.context.is_empty() || weak && ctx == "generic_arg")
@@ -484,15 +516,11 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
                 | "astro"
         );
         if !t.context.is_empty() && (!js || js_seen.insert((t.from_id, t.name, t.context))) {
-            // Scala emits a context bound after the parameters and the return type of its line
-            let old = last_of.get(&(t.from_id, t.name));
-            if !old.is_some_and(|&(c, at)| c == "type_bound" && at == t.loc) {
-                last_of.insert((t.from_id, t.name), (t.context, t.loc));
-            }
+            last_of.insert((t.from_id, t.name), t.context);
         }
     }
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
-        if let Some((ctx, _)) = last_of.get(&(t.from_id, t.name)) {
+        if let Some(ctx) = last_of.get(&(t.from_id, t.name)) {
             t.context = *ctx;
         }
     }

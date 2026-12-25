@@ -492,3 +492,140 @@ fn test_references_context_of_groovy_bounds_and_subscripts() {
         ),
     ]);
 }
+
+// #487: a plain Kotlin parameter and a Scala base argument give no reference upstream.
+#[test]
+fn test_references_context_beside_an_unread_position() {
+    let g = "generic_arg";
+    assert_context(&[
+        (
+            "a.kt",
+            "class Foo\nclass A(a: Foo) : H<Foo>(a)\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "a.kt",
+            "class Foo\nclass A(a: List<Foo>, b: Foo) : H<Foo>(a)\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "a.kt",
+            "class Foo\nclass A(val a: Foo, b: List<Foo>)\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.scala",
+            "class Foo\ncase class A(id: Foo, xs: List[Foo]) extends Base[Foo]\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "class Foo\nclass A extends H[Foo] { val a: Foo = x; val b: List[Foo] = x }\n",
+            "A",
+            "Foo",
+            g,
+        ),
+    ]);
+}
+
+// #487: upstream reads a signature over many lines as one declaration.
+#[test]
+fn test_references_context_over_a_signature() {
+    let (g, p, b) = ("generic_arg", "parameter_type", "type_bound");
+    let java = "class Foo {}\nclass A {\n  void m(Foo a,\n         List<Foo> b, Foo c) {}\n}\n";
+    assert_context(&[
+        ("A.java", java, ".m()", "Foo", g),
+        (
+            "A.java",
+            "class Foo {}\nclass A {\n  void m(\n    List<Foo> b,\n    Foo c,\n    List<Foo> d) {}\n}\n",
+            ".m()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A {\n  void m(Foo a,\n         List<Foo> b, Foo c) {}\n}\n",
+            ".m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.kt",
+            "class Foo\nfun m(\n  a: Foo,\n  b: List<Foo>,\n  c: Foo) {}\n",
+            "m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "class Foo\nobject O {\n  def m(a: Foo,\n    b: List[Foo], c: Foo): Unit = ()\n}\n",
+            ".m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass A { def m[B: Ord](x: B): List[Ord[B]] = x }\n",
+            ".m()",
+            "Ord",
+            b,
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass B[T: Ord](x: List[Ord[T]])\n",
+            "B",
+            "Ord",
+            b,
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass A {\n  def m[B: Ord](\n    x: Ord[B]\n  ): Unit = ()\n}\n",
+            ".m()",
+            "Ord",
+            b,
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass A {\n  def m[B: Ord](\n    x: B\n  ): Ord[B] = x\n}\n",
+            ".m()",
+            "Ord",
+            b,
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass B[T: Ord](\n  x: Ord[T]\n)\n",
+            "B",
+            "Ord",
+            b,
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A {\n  init(\n    a: Foo\n  ) {}\n}\n",
+            ".init()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A {\n  @objc\n  init(a: Foo) {}\n}\n",
+            ".init()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nprotocol P {\n  init(\n    a: Foo)\n}\n",
+            ".init()",
+            "Foo",
+            p,
+        ),
+    ]);
+}
