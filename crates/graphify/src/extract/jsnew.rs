@@ -54,6 +54,8 @@ pub(super) struct JsNews {
     /// declared elsewhere (upstream `_js_type_receiver_shadowed`). A name read from a module
     /// (`const { Repo } = require('./m')`) can. The file's own scope holds values only.
     hides: HashMap<Span, HashMap<String, bool>>,
+    /// #862: per scope other than the file, the classes declared in it.
+    classes: HashMap<Span, HashSet<String>>,
     /// Names that hold a module: `import * as ns`, and what is read from a module.
     modules: HashSet<String>,
 }
@@ -462,6 +464,9 @@ impl JsNews {
                         && !matches!(holder(n), Some("internal_module" | "module"))
                     {
                         self.hide(outer, &nm, true);
+                        if kind.ends_with("class_declaration") {
+                            self.classes.entry(outer).or_default().insert(nm.clone());
+                        }
                     }
                     if typ == "!fn" {
                         self.fn_decls
@@ -624,12 +629,14 @@ impl JsNews {
     }
 
     /// Whether the innermost scope that binds `name` at `call` hides a class of that name:
-    /// `Some(true)` for a value of the file itself, `Some(false)` for one of a function or block.
+    /// `Some(true)` for a value of the file itself or a class of a function or block, which can
+    /// have members in this file, `Some(false)` for another value of a function or block.
     pub(super) fn hides(&self, call: Node<'_>, name: &str) -> Option<bool> {
         self.around(call)
             .find_map(|o| {
                 let hides = self.hides.get(&o.span)?.get(name)?;
-                Some((o.kind == "program", *hides))
+                let class = self.classes.get(&o.span).is_some_and(|c| c.contains(name));
+                Some((o.kind == "program" || class, *hides))
             })
             .filter(|(_, hides)| *hides)
             .map(|(top, _)| top)

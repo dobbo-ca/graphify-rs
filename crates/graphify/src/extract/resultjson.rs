@@ -45,6 +45,9 @@ impl Result {
             if d.is_static {
                 boolean(b, r#","Static":"#, true);
             }
+            if d.is_instance {
+                boolean(b, r#","Instance":"#, true);
+            }
             if d.extension {
                 boolean(b, r#","Extension":"#, true);
             }
