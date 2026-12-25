@@ -655,8 +655,7 @@ pub fn cmd_benchmark(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
         .into_iter()
         .next()
         .unwrap_or_else(default_graph_path);
-    let mut g = query::load(Path::new(&graph_path)).map_err(msg)?;
-    query::edges_as_links(&mut g).map_err(msg)?;
+    let g = query::load(Path::new(&graph_path)).map_err(msg)?;
     // networkx counts the endpoints of dangling links as nodes
     let node_count = (g.nodes.iter().map(|n| &n.id))
         .chain(g.links.iter().flat_map(|l| [&l.source, &l.target]))

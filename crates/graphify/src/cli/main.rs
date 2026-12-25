@@ -1621,12 +1621,15 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
 #[derive(Default)]
 pub(crate) struct StoredGraph {
     pub(crate) nodes: Vec<crate::model::Node>,
-    pub(crate) links: Vec<crate::model::Edge>,
+    pub(crate) links: Option<Vec<crate::model::Edge>>,
+    /// The older name of `links`.
+    pub(crate) edges: Option<Vec<crate::model::Edge>>,
 }
 
 gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
     nodes => "nodes",
     links => "links",
+    edges => "edges" omitempty,
 });
 
 /// Upstream `cluster-only` (cli.py, without its LLM labels):
@@ -1684,7 +1687,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     for n in stored.nodes {
         g.add_node(n);
     }
-    for e in stored.links {
+    for e in stored.links.or(stored.edges).unwrap_or_default() {
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
@@ -2648,6 +2651,13 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(msg(e)),
                     _ => return w!(stdout, "--no-viz: skipped graph.html\n"),
                 }
+            }
+            if limit > export::MAX_NODES_FOR_VIZ {
+                w!(
+                    stderr,
+                    "--node-limit {limit} clamped to {}\n",
+                    export::MAX_NODES_FOR_VIZ
+                )?;
             }
             match export::html_from_json(jp, labels, Path::new(&out), limit).map_err(msg)? {
                 export::Html::Full => w!(
