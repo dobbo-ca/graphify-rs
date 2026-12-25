@@ -98,6 +98,36 @@ fn test_an_import_of_the_submodule_in_another_file_keeps_the_edge() {
 }
 
 #[test]
+fn test_self_field_reads_the_import_of_its_method() {
+    for (class, file) in [
+        (
+            "    def go(self):\n        from a import K\n        self.k = K()\n        self.k.inst()\n",
+            "a.py",
+        ),
+        (
+            "    def set(self):\n        from a import K\n        k = K()\n        self.k = k\n    def go(self):\n        self.k.inst()\n",
+            "a.py",
+        ),
+        (
+            "    def set(self, k: K):\n        from a import K\n        self.k = k\n    def go(self):\n        self.k.inst()\n",
+            "b.py",
+        ),
+        (
+            "    def set(self):\n        self.k = K()\n    def go(self):\n        self.k.inst()\n",
+            "b.py",
+        ),
+    ] {
+        assert_eq!(
+            typed(A, &format!("class Z:\n{class}")),
+            hit(file),
+            "{class}"
+        );
+    }
+    let two = "class Z:\n    def set(self):\n        from a import K\n        self.k = K()\n    def reset(self):\n        self.k = K()\n    def go(self):\n        self.k.inst()\n";
+    assert_eq!(typed(A, two), []);
+}
+
+#[test]
 fn test_package_object_hides_the_submodule() {
     let sub = "def other():\n    pass\n";
     let main = "from pkg import sub\n\ndef f():\n    sub.other()\n";
