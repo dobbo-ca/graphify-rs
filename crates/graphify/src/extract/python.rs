@@ -31,11 +31,13 @@ use crate::model::{Confidence, Edge, Loc, PY_VALUE, Relation, rel};
 pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::python::language(), |root| {
         let (py_singletons, py_objects) = py_singletons(root, src);
+        let bindings = py_module_bindings(root, src);
         let mut p = Py {
             b: Builder::new(rel),
             py_mods: py_modules(root, src),
             py_paths: py_module_paths(root, src),
-            py_lost: py_lost_imports(root, src),
+            py_lost: py_lost_imports(&bindings),
+            py_rebound: py_rebound_classes(root, src, &bindings),
             py_renamed: py_renamed(root, src),
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
@@ -46,6 +48,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_objects,
             py_fields: HashMap::new(),
             js_linked: HashSet::new(),
+            py_stubs: HashMap::new(),
             in_err: false,
             py_scope: Vec::new(),
             py_scoped: PyScoped::default(),
@@ -72,6 +75,11 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         for a in &p.b.res.import_aliases {
             if !a.in_func {
                 p.py_own.insert(a.local.clone());
+            }
+        }
+        for d in &p.b.res.defs {
+            if !d.nested && p.py_rebound.contains(&*d.name) && d.id == p.b.id(&[&d.name]) {
+                p.b.res.py_rebound.push(d.id.to_string());
             }
         }
         let dyn_ = py_dynamic(root, src);
@@ -109,6 +117,10 @@ pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
 /// resolver binds it through the class the visible fixture of that name gives, or to nothing.
 pub(crate) const PY_FIXTURE_RECV: &str = "\x00fx:";
 
+/// #861 (upstream #5927): the mark on the class `C` or `mod.C` of a receiver `C()` or `mod.C()`; the
+/// resolver binds it to that class's method, or to nothing.
+pub(crate) const PY_CTOR_RECV: &str = "\x00ct:";
+
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
 /// below it alone: `func` and the body are those of the function around. `outer` is the function
 /// a def is made in, which runs its defaults; `local` marks a method of a class made in a
@@ -145,6 +157,8 @@ struct Py<'t> {
     py_paths: PyPaths,
     /// D-366: (start of an import, name) -> the `lost` of its alias, when not 0.
     py_lost: HashMap<(u32, String), u32>,
+    /// #861: see [`py_rebound_classes`].
+    py_rebound: HashSet<String>,
     /// D-366: an imported name -> the name or dotted name the module binds it to later.
     py_renamed: HashMap<String, String>,
     py_type_vars: HashSet<String>,
@@ -162,6 +176,9 @@ struct Py<'t> {
     py_fields: HashMap<u32, Rc<PyFields>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
     js_linked: HashSet<(String, String)>,
+    /// #861: the id of a def that an `@overload` stub made -> the indexes of its node and of the
+    /// edge from its owner.
+    py_stubs: HashMap<String, (usize, usize)>,
     /// D-202: inside an `ERROR` node.
     in_err: bool,
     /// D-235: the nested classes (true) and the imports (false) each class body around the walk has
@@ -349,7 +366,9 @@ impl<'t> Py<'t> {
             return;
         }
         let id = self.b.id(&[&name]);
+        let nodes = self.b.res.nodes.len();
         self.b.def(&id, &name, &format!("{name}()"), line(n));
+        py_overload(&mut self.b.res, &mut self.py_stubs, &id, n, nodes, src);
         self.py_refs(&id, n, deco, src);
         self.py_tops.push((n, id.clone()));
         self.py_bodies.push(PyBody {
@@ -492,7 +511,9 @@ impl<'t> Py<'t> {
                 py_conditional(m, &mname, src)
             };
             let loc = line(plain.unwrap_or(m));
+            let nodes = self.b.res.nodes.len();
             let mid = self.py_member(class_id, &mname, &label, Relation::METHOD, nested, loc);
+            py_overload(&mut self.b.res, &mut self.py_stubs, &mid, m, nodes, src);
             if let Some(d) = self.b.res.defs.last_mut() {
                 d.is_abstract = stub;
             }
@@ -924,6 +945,7 @@ impl<'t> Py<'t> {
                     sc.body_lo = cbody.start_byte();
                     sc.body_hi = cbody.end_byte();
                     sc.local = inn.local || inn.id != inn.func;
+                    let nodes = self.b.res.nodes.len();
                     if !self.b.seen.contains(&sc.id) {
                         made.insert(sc.id.clone());
                         self.b.add_node(&sc.id, &format!("{name}()"), line(c));
@@ -937,6 +959,7 @@ impl<'t> Py<'t> {
                             ..Edge::default()
                         });
                     }
+                    py_overload(&mut self.b.res, &mut self.py_stubs, &sc.id, c, nodes, src);
                     // A method of a local class is no name of the scope around it. Two names
                     // of one id (`_f`, `f`) both reach its node.
                     // `make_id` drops `_`: an inner `_` has the id of the def around
@@ -1006,7 +1029,8 @@ impl<'t> Py<'t> {
                         sites.push(Site {
                             caller,
                             callee: node_text(a, src).into_owned(),
-                            recv: recv_text(Some(f), Some(a), src),
+                            recv: py_ctor_recv(f, src)
+                                .unwrap_or_else(|| recv_text(Some(f), Some(a), src)),
                             loc: line(c),
                             member: true,
                             local: inn.local,
@@ -1095,6 +1119,27 @@ impl<'t> Py<'t> {
                 }
             } else {
                 let mut recv = c.recv.clone();
+                if let Some(class) = recv.strip_prefix(PY_CTOR_RECV) {
+                    // The name must be bound by a class or an import, and by nothing nearer.
+                    let first = class.split('.').next().unwrap_or("");
+                    let hidden = py_shadowed(&recv_shadows, first, c.at as usize);
+                    let (val, in_fn) = imported(&c.caller, first, hidden);
+                    let bound = if in_fn {
+                        // ponytail: `import m` in a function is not followed.
+                        val.contains(':')
+                    } else {
+                        !hidden
+                            && !self.py_rebound.contains(first)
+                            && (!val.is_empty()
+                                || self.py_mods.is_none()
+                                || self.py_own.contains(first)
+                                || (self.py_paths.get(first)).is_some_and(|p| !p.1))
+                    };
+                    if bound {
+                        self.b.call_recv(&c.caller, &c.callee, &recv, c.loc);
+                    }
+                    continue;
+                }
                 // The self of a local class has no node to bind on.
                 if is_self_recv(&recv) && c.local {
                     continue;
@@ -2498,6 +2543,50 @@ fn py_is_property(deco: Node<'_>, src: &[u8]) -> bool {
         })
 }
 
+/// #861 (upstream #5892, #5955): Python discards an `@overload` stub, so its node and the edge from
+/// its owner move to the def that follows. `n` is a def of `id`, and `nodes` the number of nodes
+/// before it added its own.
+fn py_overload(
+    res: &mut Result,
+    stubs: &mut HashMap<String, (usize, usize)>,
+    id: &str,
+    n: Node<'_>,
+    nodes: usize,
+    src: &[u8],
+) {
+    if py_is_overload(n, src) {
+        if res.nodes.len() > nodes {
+            stubs.insert(id.to_string(), (res.nodes.len() - 1, res.edges.len() - 1));
+        }
+    } else if let Some((node, edge)) = stubs.remove(id) {
+        res.nodes[node].source_location = line(n).to_string().into();
+        res.edges[edge].source_location = line(n);
+    }
+}
+
+/// #861: whether the decorators of the def `n` have `@overload`, `@typing.overload` or their like.
+fn py_is_overload(n: Node<'_>, src: &[u8]) -> bool {
+    let Some(deco) = n.parent().filter(|p| p.kind() == "decorated_definition") else {
+        return false;
+    };
+    (0..deco.named_child_count())
+        .filter_map(|i| deco.named_child(i))
+        .filter(|d| d.kind() == "decorator")
+        .filter_map(|d| d.named_child(0))
+        .any(|e| {
+            let t = node_text(e, src);
+            t == "overload" || t.ends_with(".overload")
+        })
+}
+
+/// #861: the receiver of the method call `f` when it is `C()` or `mod.C()`: the class, marked.
+fn py_ctor_recv(f: Node<'_>, src: &[u8]) -> Option<String> {
+    let made = f.child_by_field_name("object")?;
+    let class = field_text(made, "function", src);
+    (made.kind() == "call" && PY_DOTTED_CLASS.match_string(&class))
+        .then(|| format!("{PY_CTOR_RECV}{class}"))
+}
+
 /// D-137: `x.a(...)` is a call and `x.a = ...`, `for x.a in ...`, `del x.a` store; neither reads
 /// `a`. `x.a += ...` does.
 fn py_is_call_or_store(a: Node<'_>) -> bool {
@@ -2918,6 +3007,7 @@ struct PyPlace {
 struct PyBinding {
     at: u32,
     import: bool,
+    class: bool,
     place: Rc<PyPlace>,
 }
 
@@ -2965,6 +3055,7 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
             out.entry(name).or_default().push(PyBinding {
                 at: n.start_byte(),
                 import,
+                class: n.kind() == "class_definition",
                 place: Rc::clone(&place),
             });
         }
@@ -3029,9 +3120,10 @@ impl PyCount {
 
 /// D-366 (upstream `_python_import_stays_bound`): each import of the module that is not what
 /// leaves its name bound, as `ImportAlias::lost`.
-fn py_lost_imports(root: Node<'_>, src: &[u8]) -> HashMap<(u32, String), u32> {
+fn py_lost_imports(bindings: &HashMap<String, Vec<PyBinding>>) -> HashMap<(u32, String), u32> {
     let mut out = HashMap::new();
-    for (name, mut all) in py_module_bindings(root, src) {
+    for (name, all) in bindings {
+        let mut all: Vec<&PyBinding> = all.iter().collect();
         if !all.iter().any(|b| b.import) {
             continue;
         }
@@ -3087,6 +3179,35 @@ fn py_lost_imports(root: Node<'_>, src: &[u8]) -> HashMap<(u32, String), u32> {
                     in_all.entry(*st).or_default().add(b);
                 }
             }
+        }
+    }
+    out
+}
+
+/// #861: the names that may not be the class of that name when a function runs: a function binds the
+/// name as a `global`, or the module binds it to a class and to something else, and does not end
+/// with the class.
+fn py_rebound_classes(
+    root: Node<'_>,
+    src: &[u8],
+    bindings: &HashMap<String, Vec<PyBinding>>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+    walk_kinds(Some(root), mask, |c| {
+        let def = matches!(c.kind(), "function_definition" | "class_definition");
+        if def {
+            py_global_binds(c, src, &mut out);
+        }
+        !def
+    });
+    for (name, all) in bindings {
+        let last = all.iter().max_by_key(|b| b.at);
+        if all.iter().any(|b| b.class)
+            && !all.iter().all(|b| b.class)
+            && !last.is_some_and(|b| b.class && b.place.parts.is_empty())
+        {
+            out.insert(name.clone());
         }
     }
     out

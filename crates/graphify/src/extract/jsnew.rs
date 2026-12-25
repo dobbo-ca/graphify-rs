@@ -7,18 +7,21 @@
 //! different things in a scope types nothing; so does a parameter, a catch or loop variable, and
 //! a name assigned anywhere after its declaration.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use arborist::Node;
 
 use super::builder::{bind_type, node_text};
-use super::golang::unquote;
+use super::golang::{field_text, unquote};
 use super::javascript::{TS_DESTRUCTURED_RECV, TS_TYPED_RECV};
+use super::lua::child_by_kind;
 
 /// Marks a name a function binds to a relative module: `REQUIRE\0spec@end`.
 const REQUIRE: &str = "\x00rm:";
 
-/// Marks a name bound to what a function returns: `FACTORY\0name` (D-373).
+/// Marks a name bound to what a function returns: `FACTORY\0name`, or `FACTORY\0Class.name` for
+/// a static method (D-373).
 const FACTORY: &str = "\x00fc:";
 
 /// Marks a name destructured from `this`: `THIS_FIELD\0field@end`.
@@ -58,7 +61,13 @@ pub(super) struct JsNews {
     classes: HashMap<Span, HashSet<String>>,
     /// Names that hold a module: `import * as ns`, and what is read from a module.
     modules: HashSet<String>,
+    /// What each variable and property (`.x`) of the file holds, made by [`JsNews::held`].
+    held: OnceCell<HashMap<String, Held>>,
 }
+
+/// The one class a name holds besides `null` and `undefined` ("" for none), `None` when it can
+/// hold anything else.
+type Held = Option<String>;
 
 fn is_function(kind: &str) -> bool {
     matches!(
@@ -168,6 +177,99 @@ fn holder(n: Node<'_>) -> Option<&'static str> {
         .filter(|g| matches!(g.kind(), "internal_module" | "module"))
         .or(Some(p))
         .map(|p| p.kind())
+}
+
+/// `n` without the parentheses around it.
+pub(super) fn unparen(mut n: Node<'_>) -> Node<'_> {
+    while n.kind() == "parenthesized_expression"
+        && let Some(c) = n.named_child(0)
+    {
+        n = c;
+    }
+    n
+}
+
+/// The variable `x`, or `.x` for a property, that each target in the pattern `n` names.
+fn target_keys(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match n.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            out.push(node_text(n, src).into_owned());
+        }
+        "member_expression" => out.push(format!(".{}", field_text(n, "property", src))),
+        "subscript_expression" => {
+            if let Some(i) = n.child_by_field_name("index") {
+                out.push(format!(".{}", unquote(&node_text(i, src))));
+            }
+        }
+        _ => {
+            for i in 0..n.named_child_count() {
+                if let Some(c) = n.named_child(i) {
+                    target_keys(c, src, out);
+                }
+            }
+        }
+    }
+}
+
+/// Every `new` expression the value `v` can be, `None` when it can be anything else. The `x` of
+/// `x || (x = new T())` and `x ?? (x = new T())` goes to `kept`.
+fn made<'t>(
+    v: Node<'t>,
+    src: &[u8],
+    out: &mut Vec<Node<'t>>,
+    kept: &mut Vec<Node<'t>>,
+) -> Option<()> {
+    let v = unparen(v);
+    let field = |f| v.child_by_field_name(f).map(unparen);
+    match v.kind() {
+        "new_expression" => out.push(v),
+        "assignment_expression" => made(field("right")?, src, out, kept)?,
+        "ternary_expression" => {
+            made(field("consequence")?, src, out, kept)?;
+            made(field("alternative")?, src, out, kept)?;
+        }
+        "binary_expression" => {
+            let (left, right) = (field("left")?, field("right")?);
+            if !matches!(node_text(field("operator")?, src).as_ref(), "||" | "??") {
+                return None;
+            }
+            let keeps = right.kind() == "assignment_expression"
+                && right
+                    .child_by_field_name("left")
+                    .is_some_and(|l| node_text(l, src) == node_text(left, src));
+            if keeps {
+                kept.push(left);
+            } else {
+                made(left, src, out, kept)?;
+            }
+            made(right, src, out, kept)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The function a call names: `make`, or `Class.make` of a capitalised name.
+fn factory_name(f: Node<'_>, src: &[u8]) -> Option<String> {
+    match f.kind() {
+        "identifier" => Some(node_text(f, src).into_owned()),
+        "member_expression" => {
+            let class = f
+                .child_by_field_name("object")
+                .filter(|o| o.kind() == "identifier")?;
+            let method = f
+                .child_by_field_name("property")
+                .filter(|p| p.kind() == "property_identifier")?;
+            let class = node_text(class, src);
+            is_class_name(&class).then(|| format!("{class}.{}", node_text(method, src)))
+        }
+        _ => None,
+    }
+}
+
+/// The name of the class or function that `f` of [`factory_name`] starts with.
+fn factory_root(f: &str) -> &str {
+    f.split('.').next().unwrap_or(f)
 }
 
 /// The value of each `return` of `n` itself, not of a function or class in it.
@@ -538,14 +640,14 @@ impl JsNews {
             }
         } else {
             // Last resort, after the alias and function-value forms: `const r: Repo = make()`,
-            // else `const r = make()` with `make` no local of a function or block (D-373).
+            // else `const r = make()` or `Class.make()` with that name no local of a function or
+            // block (D-373).
             annotated_class(n, "name", src).unwrap_or_else(|| {
                 value
                     .filter(|v| v.kind() == "call_expression")
                     .and_then(|v| v.child_by_field_name("function"))
-                    .filter(|f| f.kind() == "identifier")
-                    .map(|f| node_text(f, src).into_owned())
-                    .filter(|f| f != "require" && !self.shadows(n, f))
+                    .and_then(|f| factory_name(f, src))
+                    .filter(|f| f != "require" && !self.shadows(n, factory_root(f)))
                     .map(|f| format!("{FACTORY}\0{f}"))
                     .unwrap_or_default()
             })
@@ -658,11 +760,12 @@ impl JsNews {
     /// The function whose result `name` holds at `call`, when nothing assigns that function.
     pub(super) fn factory_of(&self, call: Node<'_>, name: &str) -> Option<&str> {
         let f = self.lookup(call, name)?.strip_prefix(FACTORY)?;
-        f.strip_prefix('\0').filter(|f| !self.assigned.contains(*f))
+        f.strip_prefix('\0')
+            .filter(|f| !self.assigned.contains(factory_root(f)))
     }
 
     /// The class `T` when the function `f`, called `name`, is no generator and no `async`
-    /// function, and every one of its `return`s is `new T()`, `T` being no local of `f`.
+    /// function, and every one of its `return`s is `new T()` ([`made`]), `T` being no local of `f`.
     pub(super) fn returned_class(&self, f: Node<'_>, name: &str, src: &[u8]) -> Option<String> {
         if f.kind().starts_with("generator")
             || (0..f.child_count()).any(|i| f.child(i).is_some_and(|c| c.kind() == "async"))
@@ -678,14 +781,11 @@ impl JsNews {
             values.push(Some(body));
         }
         let mut class: Option<String> = None;
+        let (mut news, mut kept) = (Vec::new(), Vec::new());
         for v in values {
-            let mut v = v?;
-            while v.kind() == "parenthesized_expression" {
-                v = v.named_child(0)?;
-            }
-            if v.kind() != "new_expression" {
-                return None;
-            }
+            made(v?, src, &mut news, &mut kept)?;
+        }
+        for v in news {
             let c = v
                 .child_by_field_name("constructor")
                 .filter(|c| c.kind() == "identifier")?;
@@ -695,7 +795,123 @@ impl JsNews {
             }
             class = Some(c);
         }
-        class
+        (kept.iter().all(|x| self.kept_class(*x, src) == class)).then_some(class)?
+    }
+
+    /// The one class that `x`, read in a function, can hold: a variable the file declares, or a
+    /// property of the class around it (`this.x`, `C.x`) that no base can hold.
+    fn kept_class(&self, x: Node<'_>, src: &[u8]) -> Held {
+        let mut up = std::iter::successors(x.parent(), |p| p.parent());
+        let key = if x.kind() == "identifier" {
+            let name = node_text(x, src);
+            self.around(x)
+                .any(|o| (self.scopes.get(&o.span)).is_some_and(|m| m.contains_key(name.as_ref())))
+                .then(|| name.into_owned())?
+        } else {
+            let o = x
+                .child_by_field_name("object")
+                .filter(|_| x.kind() == "member_expression")?;
+            let class = up.find(|p| {
+                matches!(
+                    p.kind(),
+                    "class" | "class_declaration" | "abstract_class_declaration"
+                )
+            })?;
+            let name = field_text(x, "property", src);
+            let body = class.child_by_field_name("body")?;
+            let declares = |i| {
+                body.named_child(i).is_some_and(|f| {
+                    ["name", "property"]
+                        .iter()
+                        .any(|k| field_text(f, k, src) == name)
+                })
+            };
+            let own = child_by_kind(class, "class_heritage").is_none()
+                || (0..body.named_child_count()).any(declares);
+            let this = o.kind() == "this"
+                || o.kind() == "identifier"
+                    && node_text(o, src) == field_text(class, "name", src)
+                    && !self.shadows(x, &node_text(o, src));
+            (own && this).then(|| format!(".{name}"))?
+        };
+        self.held
+            .get_or_init(|| self.held(up.last().unwrap_or(x), src))
+            .get(&key)?
+            .clone()
+    }
+
+    /// Reads every binding and assignment of the file `root`, by name alone: a parameter `x`
+    /// anywhere makes every `x` hold anything.
+    fn held(&self, root: Node<'_>, src: &[u8]) -> HashMap<String, Held> {
+        let mut out: HashMap<String, Held> = HashMap::new();
+        root.preorder(|n| {
+            let field = |f| n.child_by_field_name(f);
+            let mut keys = Vec::new();
+            let mut holds = None;
+            let mut store = |to: Option<Node<'_>>, v: Option<Held>| {
+                let Some(to) = to.map(unparen) else { return };
+                target_keys(to, src, &mut keys);
+                if !matches!(to.kind(), "object_pattern" | "array_pattern") {
+                    holds = v.flatten();
+                }
+            };
+            let value =
+                |f| Some(field(f).map_or(Some(String::new()), |v| self.value_class(v, src)));
+            match n.kind() {
+                "variable_declarator" => {
+                    let up = n.parent().and_then(|p| p.parent());
+                    let ambient = up.is_some_and(|p| p.kind() == "ambient_declaration");
+                    store(field("name"), value("value").filter(|_| !ambient));
+                }
+                "assignment_expression" => store(field("left"), value("right")),
+                "augmented_assignment_expression" => {
+                    let op = field("operator").map(|o| node_text(o, src));
+                    let sets = matches!(op.as_deref(), Some("||=" | "??=" | "&&="));
+                    store(field("left"), value("right").filter(|_| sets));
+                }
+                "update_expression" => store(field("argument"), None),
+                "for_in_statement" => store(field("left"), None),
+                "catch_clause" => store(field("parameter"), None),
+                "field_definition" | "public_field_definition" => {
+                    let name = field("property").or_else(|| field("name"));
+                    keys.extend(name.map(|p| format!(".{}", unquote(&node_text(p, src)))));
+                    holds = value("value").flatten();
+                }
+                k => {
+                    if k == "method_definition" {
+                        keys.push(format!(".{}", field_text(n, "name", src)));
+                    }
+                    if is_function(k) {
+                        for p in ["parameters", "parameter"].into_iter().filter_map(field) {
+                            target_keys(p, src, &mut keys);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                let had = out.entry(k).or_insert_with(|| Some(String::new()));
+                *had = match (had.take(), &holds) {
+                    (Some(a), Some(b)) if a.is_empty() || a == *b => Some(b.clone()),
+                    (Some(a), Some(b)) if b.is_empty() => Some(a),
+                    _ => None,
+                };
+            }
+            true
+        });
+        out
+    }
+
+    /// The [`Held`] of a variable that takes the value `v`.
+    fn value_class(&self, v: Node<'_>, src: &[u8]) -> Held {
+        let v = unparen(v);
+        if matches!(node_text(v, src).as_ref(), "null" | "undefined") {
+            return Some(String::new());
+        }
+        let c = v
+            .child_by_field_name("constructor")
+            .filter(|c| v.kind() == "new_expression" && c.kind() == "identifier")?;
+        let c = node_text(c, src);
+        (!self.shadows(v, &c)).then(|| c.into_owned())
     }
 
     /// The specifier `name` was bound to by a `require` in a function or block around `call`.

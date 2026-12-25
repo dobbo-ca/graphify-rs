@@ -575,6 +575,8 @@ namespace Three {
         want: &[
             "Crowd.Inner()[Crowd.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Crowd.Inner()[Crowd.cs] -> Decoy.Step()[Model.cs] INFERRED 0.85",
+            // As upstream 0.9.133: the parameter hides the field only in the lambda (#870).
+            "Crowd.LambdaUntyped()[Crowd.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Crowd.SameType()[Crowd.cs] -> Agent.Step()[Model.cs] INFERRED 0.85",
             "Crowd.SameType()[Crowd.cs] -> Agent[Model.cs] INFERRED 0.85",
             "Crowd.Shadow()[Crowd.cs] -> Decoy[Model.cs] INFERRED 0.85",

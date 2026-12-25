@@ -83,6 +83,9 @@ fn callflow_keeps_a_community_named_overview() {
     let done = callflow_from_json(&p("graph.json"), &p("labels.json"), d.path(), &o).unwrap();
     let html = fs::read_to_string(&done.path).unwrap();
     assert_eq!(done.tables, 2);
+    // Upstream #6096: Mermaid refuses a diagram over 50000 characters by default.
+    assert!(html.contains("maxTextSize: 250000,"));
+    assert!(html.contains("\"maxTextSize\": 250000, "));
     assert!(
         html.contains("<td><code>Overview</code><br>") && html.contains("Architecture Overview"),
         "{html}"

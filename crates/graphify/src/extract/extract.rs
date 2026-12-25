@@ -34,6 +34,7 @@ pub struct Def {
     /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
+    /// A PHP type (#869): its namespace.
     pub mods: Text,
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
     /// still needs evidence to bind it.
@@ -454,7 +455,8 @@ pub struct Result {
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
     /// D-394: `p name` is a `package` clause of a Scala file. D-564: a Kotlin file also has, split
-    /// by tabs, `t id` of each class and the lines of `KtSig::line` and `call_line`.
+    /// by tabs, `t id` of each class and the lines of `KtSig::line` and `call_line`. D-566: `e id
+    /// type` of each top-level extension function, `v id name` of each property of a type; `w package` of each wildcard import, as Java.
     pub java_ovl: Vec<String>,
     // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
     // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).
@@ -464,12 +466,14 @@ pub struct Result {
     /// package, `?` for a qualifier no import of the file gives, and for any type of a file with a dot import).
     /// A trailing `GO_UNSURE` marks a receiver whose type may be another of that name.
     pub go_typed: Vec<String>,
-    /// A Go struct's named field and its type, as `Owner field Type`.
+    /// A Go struct's named field and its type, as `Owner field Type` (empty when unknown). #867:
+    /// also `Type = ` for each declared type and `Owner +Name Type` for each type it embeds.
     pub go_fields: Vec<String>,
     /// D-261: a Go call on a plain name the walk left untyped, as `index Type` for a local
     /// `var x = T{}` and `index ` for a name neither the function nor an import declares.
     pub go_recvs: Vec<String>,
-    /// D-261: a Go package-level `var` and its type, as `name Type` (empty when unknown).
+    /// D-261: a Go package-level `var` and its type, as `name Type` (empty when unknown). #867:
+    /// also `name() Type` for the first result of a function.
     pub go_vars: Vec<String>,
     /// D-263: a Go method with type parameters of its own, as `id Owner name`. No `Def`, so that
     /// no name that bound without it is a tie; it satisfies no interface.
@@ -508,12 +512,17 @@ pub struct Result {
     /// D-236 (#345): the pytest fixtures of a Python module, as `id\tname\tType` (`Type` as
     /// written, empty when unknown).
     pub py_fixtures: Vec<String>,
+    /// #861: the ids of the module-level Python classes whose name the module may bind again.
+    pub py_rebound: Vec<String>,
     /// D-193: what a Pascal file leaves to the corpus (`pascal.rs`), as `u\tmodule id\tline\tunit`
     /// (a `uses` entry), `b\tclass id\tline\tbase` (a base class declared elsewhere) and
     /// `c\tcaller id\tline\tcallee` (a call the file cannot place).
     pub pas: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
+    /// The line of the syntax error that lost symbols (upstream's `parse_errors` and the gate of
+    /// its warning, #6182); 0 for none.
+    pub error_line: u32,
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
     /// the target of a C-family reference.
     pub plain_c: bool,
@@ -585,8 +594,10 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,
     py_fixtures => "PyFixtures" omitempty,
+    py_rebound => "PyRebound" omitempty,
     pas => "Pas" omitempty,
     over_budget => "OverBudget" omitempty,
+    error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
@@ -716,7 +727,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use arborist_grammars::{javascript, tsx, typescript};
-    super::idsalt::two_pass(rel, || match ext.as_str() {
+    let mut out = super::idsalt::two_pass(rel, || match ext.as_str() {
         ".go" => super::golang::extract_go(rel, src),
         ".js" | ".jsx" | ".mjs" | ".cjs" => {
             super::javascript::extract_js_file(rel, src, javascript::language())
@@ -743,7 +754,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".rs" => super::rust::extract_rust(rel, src),
         ".h" if is_cpp_header(src) => super::cpp::extract_cpp(rel, src),
         ".h" | ".c" => super::c::extract_c(rel, src),
-        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" => {
+        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" | ".ino" => {
             super::cpp::extract_cpp(rel, src)
         }
         ".java" => super::java::extract_java(rel, src),
@@ -790,7 +801,57 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".astro" => super::component::extract_component(rel, src, true),
         ".ejs" => super::component::extract_ejs(rel, src),
         _ => Some(Result::default()),
-    })
+    })?;
+    if let Some((line, multiline)) = super::builder::take_syntax_error()
+        && is_generic(&ext)
+        && (multiline || out.nodes.len() <= 1)
+    {
+        out.error_line = line;
+    }
+    Some(out)
+}
+
+/// The languages of upstream's `_extract_generic`, the one extractor that records syntax errors.
+fn is_generic(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".py"
+            | ".js"
+            | ".jsx"
+            | ".mjs"
+            | ".cjs"
+            | ".ts"
+            | ".tsx"
+            | ".mts"
+            | ".cts"
+            | ".vue"
+            | ".svelte"
+            | ".astro"
+            | ".java"
+            | ".c"
+            | ".h"
+            | ".cpp"
+            | ".cc"
+            | ".cxx"
+            | ".hpp"
+            | ".hh"
+            | ".hxx"
+            | ".cu"
+            | ".cuh"
+            | ".metal"
+            | ".rb"
+            | ".rake"
+            | ".cs"
+            | ".kt"
+            | ".kts"
+            | ".scala"
+            | ".sc"
+            | ".php"
+            | ".phtml"
+            | ".lua"
+            | ".luau"
+            | ".swift"
+    )
 }
 
 /// Go `cppHeaderMarkers`: tokens no plain C header contains. `extern "C"` is D-140 (upstream

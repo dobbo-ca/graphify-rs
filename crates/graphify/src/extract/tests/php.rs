@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::extract_php;
 use crate::extract::{file_from_bytes, kinds, resolve};
-use crate::model::{Confidence, Edge, Extraction};
+use crate::model::{Confidence, Edge, Extraction, Relation};
 use crate::testutil::testdata;
 
 // php test (ihc.34): needs resolve
@@ -2393,4 +2393,400 @@ fn test_a_class_from_another_language_never_answers_a_php_receiver() {
         ),
     ]);
     assert!(greet(&ext, "run", "Greeter").is_none());
+}
+
+// ---- upstream 0.9.133 test_php_nullsafe_member_calls.py (#6125, #869): the scoped receiver types ----
+
+/// The class whose `bar()` each method (or the closure on its line) reaches, for `->` and `?->`.
+fn bars(src: &str, want: &[(&str, &str)]) {
+    for arrow in ["->", "?->"] {
+        let src = src.replace("ARROW", arrow);
+        let ext = run(&[("U.php", &src)]);
+        let ids = id2label(&ext);
+        let got: BTreeSet<(String, String)> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation == Relation::CALLS && ids[e.target.as_str()].ends_with(".bar()"))
+            .map(|e| {
+                let at: usize = e.source_location.to_string()[1..].parse().unwrap();
+                let line = src.lines().nth(at - 1).unwrap();
+                let name = line.split(" function ").nth(1).unwrap();
+                let name = name.split('(').next().unwrap();
+                let class = ids[e.target.as_str()].trim_end_matches(".bar()");
+                (name.to_string(), class.to_string())
+            })
+            .collect();
+        let want = want.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(got, want.collect(), "{arrow}");
+    }
+}
+
+#[test]
+fn test_a_receiver_is_typed_by_its_own_scope() {
+    bars(
+        r"<?php
+class Foo { public function bar(): void {} }
+class Other { public function bar(): void {} }
+class U {
+    private Foo $g;
+    public function a(Foo $g) { $gARROWbar(); }
+    public function b(Other $g) { $gARROWbar(); }
+    public function c($g) { $gARROWbar(); }
+    public function d() { $this->gARROWbar(); }
+    public function e() { $g = new Other(); $gARROWbar(); }
+    public function f() { $g = new Foo(); $g = new Other(); $gARROWbar(); }
+    public function g(Foo $x) { $x = make(); $xARROWbar(); }
+    public function h(Foo $x) { return fn() => $xARROWbar(); }
+    public function i(Foo $x) { return function () use ($x) { $xARROWbar(); }; }
+    public function j(Foo $x) { return function () { $xARROWbar(); }; }
+    public function k(array $xs) { foreach ($xs as $x) { $xARROWbar(); } }
+    public function l(Other $x, array $xs) { foreach ($xs as $x) {} $xARROWbar(); }
+    public function m() { $this->thisARROWbar(); }
+    public function n() { $This = new Foo(); $ThisARROWbar(); }
+}
+",
+        &[
+            ("a", "Foo"),
+            ("b", "Other"),
+            ("d", "Foo"),
+            ("e", "Other"),
+            ("h", "Foo"),
+            ("i", "Foo"),
+            ("n", "Foo"),
+        ],
+    );
+}
+
+#[test]
+fn test_an_untyped_property_is_typed_by_its_class_assignments() {
+    bars(
+        r"<?php
+class Foo { public function bar(): void {} }
+class Other { public function bar(): void {} }
+class Sub extends Foo {}
+class P {
+    private $fromParam;
+    private $fromNew;
+    private $twice;
+    private $untyped;
+    private $never;
+    protected $shared;
+    private Foo $declared;
+    public function __construct(Foo $fromParam, $raw) {
+        $this->fromParam = $fromParam;
+        $this->fromNew = new Other();
+        $this->twice = new Foo();
+        $this->untyped = $raw;
+        $this->declared = new Sub();
+        $this->shared = new Foo();
+    }
+    public function reset(): void { $this->twice = new Other(); }
+    public function a() { $this->fromParamARROWbar(); }
+    public function b() { $this->fromNewARROWbar(); }
+    public function c() { $this->twiceARROWbar(); }
+    public function d() { $this->untypedARROWbar(); }
+    public function e() { $this->neverARROWbar(); }
+    public function f() { $this->declaredARROWbar(); }
+    public function g() { $this->sharedARROWbar(); }
+}
+",
+        &[("a", "Foo"), ("b", "Other"), ("f", "Foo")],
+    );
+}
+
+#[test]
+fn test_every_rebinding_leaves_a_variable_untyped() {
+    bars(
+        r"<?php
+class Foo { public function bar(): void {} }
+class Other { public function bar(): void {} }
+class R {
+    public function useRebound(Foo $y) { return function () use ($y) { $yARROWbar(); $y = new Other(); }; }
+    public function useKept(Foo $y) { return function () use ($y) { $yARROWbar(); }; }
+    public function refUse(Foo $y) { $f = function () use (&$y) { $y = new Other(); }; $yARROWbar(); }
+    public function caught(Foo $e) { try {} catch (\Exception $e) {} $eARROWbar(); }
+    public function global1(Foo $x) { global $x; $xARROWbar(); }
+    public function static1() { static $x = null; $x = new Foo(); $xARROWbar(); }
+    public function listed() { $x = new Foo(); [$x] = [1]; $xARROWbar(); }
+    public function concat() { $x = new Foo(); $x .= 'a'; $xARROWbar(); }
+    public function byRef(Foo $x) { $x = &$y; $xARROWbar(); }
+    public function variadic(Foo ...$xs) { $xsARROWbar(); }
+    public function arrowParam(Other $x) { return fn(Foo $x) => $xARROWbar(); }
+}
+",
+        &[("arrowParam", "Foo"), ("useKept", "Foo")],
+    );
+}
+
+#[test]
+fn test_a_property_any_other_code_can_write_stays_untyped() {
+    bars(
+        r"<?php
+class Foo { public function bar(): void {} }
+class Other { public function bar(): void {} }
+trait T { public function t(): void {} }
+class Q {
+    public $pub;
+    private $listed;
+    private $looped;
+    private $foreign;
+    private Foo $p;
+    public function __construct(array $xs, Q $o) { $this->pub = new Foo(); $this->listed = new Foo(); [$this->listed] = [new Other()]; $this->looped = new Foo(); foreach ($xs as $this->looped) {} $this->foreign = new Foo(); $o->foreign = new Other(); }
+    public function a() { $this->pubARROWbar(); }
+    public function b() { $this->listedARROWbar(); }
+    public function c() { $this->loopedARROWbar(); }
+    public function d() { $this->foreignARROWbar(); }
+    public function e() { return new class($this->pARROWbar()) { private Other $p; }; }
+    public function f() { return new class {
+        private Other $p;
+        public function g() { $this->pARROWbar(); }
+    }; }
+}
+class WithTrait {
+    use T;
+    private $p;
+    public function __construct() { $this->p = new Foo(); }
+    public function h() { $this->pARROWbar(); }
+}
+",
+        &[("e", "Foo"), ("g", "Other")],
+    );
+}
+
+#[test]
+fn test_a_reference_or_computed_property_write_untypes_it() {
+    for (extra, want) in [
+        ("", &[("run", "Foo")][..]),
+        ("$r = &$this->p; $r = new Other();", &[]),
+        ("$a = [&$this->p]; $a[0] = new Other();", &[]),
+        ("$k = 'p'; $this->$k = new Other();", &[]),
+        ("fill($this->p);", &[]),
+        ("fill(($this->p));", &[]),
+    ] {
+        bars(
+            &format!(
+                "<?php\nclass Foo {{ public function bar(): void {{}} }}\nclass Other {{ public function bar(): void {{}} }}\nclass W {{\n    private $p;\n    public function init() {{ $this->p = new Foo(); {extra} }}\n    public function run() {{ $this->p->bar(); }}\n}}\n"
+            ),
+            want,
+        );
+    }
+}
+
+/// #869: `$v = new Svc()` of one method does not type the `$v` of another.
+#[test]
+fn test_a_local_types_no_variable_of_another_method() {
+    let ext = run(&[(
+        "a.php",
+        "<?php\nclass Svc { function run() {} }\nclass D {\n    public function d() { $v = new Svc(); }\n    public function e($v) { $v->run(); }\n}\n",
+    )]);
+    assert!(!has_edge(&ext, "D.e()", "calls", "Svc.run()"));
+    assert!(has_edge(&ext, "D.d()", "calls", "Svc"));
+}
+
+// ---- upstream 0.9.133 test_php_closure_enclosing_class.py (#6080, #869) ----
+
+const CLOSURE_BASE: &str =
+    "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n}\n";
+
+/// `class A` with these members and `mine()`; the closures that call it.
+fn closures_to_mine(kind: &str, members: &str) -> usize {
+    let src = format!("<?php\n{kind} A {{ {members}\n function mine() {{}} }}\n");
+    let calls = pairs(&run(&[("A.php", &src)]), "calls");
+    let hit = |(a, b): &&(String, String)| a.starts_with("{closure") && b == "A.mine()";
+    calls.iter().filter(hit).count()
+}
+
+#[test]
+fn test_static_needs_no_this_in_a_closure() {
+    let members = "static function s() { $f = function () { static::mine(); }; } function i() { $f = static function () { static::mine(); }; } static function a() { return array_map(fn ($x) => static::mine(), []); }";
+    assert_eq!(closures_to_mine("class", members), 3);
+}
+
+#[test]
+fn test_a_call_that_takes_no_closure_of_the_method_rebinds_none() {
+    let mine = "array_map(function ($x) { $this->mine(); }, []);";
+    for (body, want) in [
+        (format!("$client->call($params); {mine}"), 1),
+        (format!("Schema::macro($name, 1); {mine}"), 1),
+        (
+            "App::bind($name, function () { $this->mine(); });".into(),
+            1,
+        ),
+        (
+            "$f = function () { $this->mine(); }; $client->call($params); $f();".into(),
+            1,
+        ),
+        // The closure, by its variable, by one that may hold it, and one around it.
+        (
+            "$f = function () { $this->mine(); }; $f->call($params);".into(),
+            0,
+        ),
+        (
+            "$f = function () { $this->mine(); }; $g = $f; $g->call($params);".into(),
+            0,
+        ),
+        (
+            "$fs = ['a' => fn () => $this->mine()]; foreach ($fs as $f) { $f->call($params); }"
+                .into(),
+            0,
+        ),
+        (
+            "Schema::macro('x', function () { array_map(fn ($x) => $this->mine(), []); });".into(),
+            0,
+        ),
+    ] {
+        let method = format!("function go($client, $params, $name) {{ {body} }}");
+        assert_eq!(closures_to_mine("class", &method), want, "{body}");
+    }
+}
+
+/// The calls of the closures of `Child`, whose method `run` has this body.
+fn closure_calls(body: &str) -> BTreeSet<String> {
+    let child = format!(
+        "<?php\nnamespace App;\n\nclass Child extends Base\n{{\n    public static function helper(): void {{}}\n    public function run($o): void {{ {body} }}\n    public static function fixed(): void {{ (fn () => $this->boot())(); (fn () => parent::boot())(); }}\n}}\n"
+    );
+    let ext = run(&[
+        ("src/Child.php", &child),
+        ("src/Base.php", CLOSURE_BASE),
+        (
+            "src/Other.php",
+            "<?php\nnamespace App;\n\nfinal class Other\n{\n    public static function helper(): void {}\n    public function boot(): void {}\n}\n",
+        ),
+    ]);
+    pairs(&ext, "calls")
+        .into_iter()
+        .map(|(a, b)| format!("{a} {b}"))
+        .collect()
+}
+
+#[test]
+fn test_a_closure_calls_through_the_class_of_its_method() {
+    for (body, want) in [
+        ("(function () { parent::boot(); })();", "Base.boot()"),
+        ("(fn () => $this->boot())();", "Base.boot()"),
+        ("(fn () => self::helper())();", "Child.helper()"),
+        ("(static fn () => self::helper())();", "Child.helper()"),
+        ("(static function () { $this->boot(); })();", ""),
+        // Another object only: `self` and `parent` keep the class.
+        ("$b = (fn () => parent::boot())->bindTo($o);", "Base.boot()"),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), $o);",
+            "Base.boot()",
+        ),
+        ("$b = (fn () => $this->boot())->bindTo($o);", ""),
+        ("$b = (fn () => static::helper())->bindTo($o);", ""),
+        // Perhaps another class.
+        ("Str::macro('shout', fn () => parent::boot());", ""),
+        ("$fn = fn () => parent::boot(); $fn?->call($o);", ""),
+        (
+            "$b = (fn () => parent::boot())->bindTo($o, Other::class);",
+            "",
+        ),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), null, Other::class);",
+            "",
+        ),
+        (
+            "$b = \\Closure::bind(newThis: $o, closure: fn () => parent::boot());",
+            "",
+        ),
+        // No closure is rebound here.
+        (
+            "$o->call('x', fn () => parent::boot()); $this->call($o);",
+            "Base.boot()",
+        ),
+        (
+            "App::bind(Other::class, fn () => parent::boot());",
+            "Base.boot()",
+        ),
+        // An anonymous class is a class of its own.
+        (
+            "new class { function f() { (fn () => parent::boot())(); } };",
+            "",
+        ),
+    ] {
+        let got = closure_calls(body);
+        let first: BTreeSet<_> = got
+            .iter()
+            .filter(|c| c.starts_with("{closure#1}"))
+            .collect();
+        let want = format!("{{closure#1}}() {want}");
+        let want: BTreeSet<_> = [&want].into_iter().filter(|w| !w.ends_with(' ')).collect();
+        assert_eq!(first, want, "{body}");
+        // A static method has no `$this`.
+        assert!(!got.contains("{closure#2}() Base.boot()"), "{body}");
+        assert!(got.contains("{closure#3}() Base.boot()"), "{body}");
+    }
+}
+
+/// `self` in a trait names the class that uses it; `$this` binds as it does outside a closure.
+#[test]
+fn test_a_closure_in_a_trait() {
+    for (body, want) in [
+        ("fn () => self::mine()", 0),
+        ("fn () => static::mine()", 0),
+        ("function () { $this->mine(); }", 1),
+        ("static function () { $this->mine(); }", 0),
+    ] {
+        let member = format!("function a() {{ $f = {body}; }}");
+        assert_eq!(closures_to_mine("trait", &member), want, "{body}");
+    }
+}
+
+// ---- upstream test_php_object_creation.py (#3115, #869) ----
+
+#[test]
+fn test_new_calls_the_constructed_class() {
+    let ext = run(&[
+        (
+            "src/Bar.php",
+            "<?php\nnamespace Src;\nclass Bar { public function __construct() {} }\n",
+        ),
+        ("lib/helpers.php", "<?php\nfunction Baz() {}\n"),
+        (
+            "Caller.php",
+            "<?php\nuse Src\\Bar;\nclass Caller {\n    public function a($bus) { $bus->dispatch(new Bar(2)); }\n    public function b() { $b = new \\Src\\Bar(); }\n    public function c($cls) { new $cls(); new self(); new static(); new Baz(); new DateTime(); new class {}; }\n}\nfunction f() { return new Bar(); }\n$g = fn () => new Bar();\n",
+        ),
+    ]);
+    let want = ["Caller.a()", "Caller.b()", "f()", "{closure#1}()"];
+    let want: BTreeSet<_> = want.map(|c| (c.to_string(), "Bar".to_string())).into();
+    assert_eq!(pairs(&ext, "calls"), want);
+    assert!(!label_set(&ext).contains("DateTime"));
+}
+
+/// #869: `new Foo` names one full class name, whatever the path of its file.
+#[test]
+fn test_new_follows_the_namespace_and_the_imports() {
+    let class = |ns: &str, name: &str| format!("<?php\nnamespace {ns};\nclass {name} {{}}\n");
+    let corpus = [
+        ("b.php", class("App\\Models", "Client")),
+        ("c.php", class("App\\Exceptions", "Exception")),
+        ("d.php", class("App\\Http", "Near")),
+    ];
+    for (uses, new, want) in [
+        ("use GuzzleHttp\\Client;", "Client", None),
+        ("", "\\Exception", None),
+        ("", "Client", None),
+        ("", "Models\\Client", None),
+        ("", "Near", Some("Near")),
+        ("", "\\App\\Models\\Client", Some("Client")),
+        ("use App\\Models;", "Models\\Client", Some("Client")),
+        ("use App\\Models\\Client as C;", "C", Some("Client")),
+        (
+            "use App\\{Http\\Near, Models\\Client as C};",
+            "c",
+            Some("Client"),
+        ),
+        ("use function App\\Models\\Client;", "Client", None),
+    ] {
+        let a = format!(
+            "<?php\nnamespace App\\Http;\n{uses}\nclass K {{ function g() {{ return new {new}(); }} }}\n"
+        );
+        let mut files = vec![("a.php", a.as_str())];
+        files.extend(corpus.iter().map(|(f, s)| (*f, s.as_str())));
+        let got: Vec<String> = (pairs(&run(&files), "calls").into_iter())
+            .map(|(_, to)| to)
+            .collect();
+        assert_eq!(got.first().map(String::as_str), want, "{uses} {new}");
+    }
 }

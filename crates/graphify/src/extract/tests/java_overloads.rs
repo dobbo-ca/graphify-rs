@@ -230,3 +230,93 @@ fn test_an_overloaded_implementer_keeps_its_dispatch_edge() {
         .count();
     assert_eq!(n, 1, "{:?}", ext.edges);
 }
+
+/// #876: `new T()` is a call of the type `T` the file can see, and of nothing else.
+#[test]
+fn a_construction_calls_the_type_in_scope() {
+    let g = G::new(&[
+        (
+            "a/Impl.java",
+            "package a; public class Impl { public Impl() {} }\n",
+        ),
+        (
+            "a/Same.java",
+            "package a; class Same { void s() { new Impl(); } }\n",
+        ),
+        (
+            "b/One.java",
+            "package b; import a.Impl; class One { void s() { new Impl(); } }\n",
+        ),
+        (
+            "b/Wild.java",
+            "package b; import a.*; class Wild { void s() { new Impl(); } }\n",
+        ),
+        (
+            "c/Full.java",
+            "package c; class Full { void s() { new a.Impl(); } <Impl> void t() { new Impl(); } }\n",
+        ),
+        (
+            "c/No.java",
+            "package c; import ext.*; class No { void s() { new Impl(); } }\n",
+        ),
+        (
+            "a/Anon.java",
+            "package a; class Anon { void s() { new Impl() {}; } }\n",
+        ),
+        ("a/Py.py", "class PyOnly:\n    pass\n"),
+        (
+            "Def.java",
+            "class Def { void s() { new PyOnly(); new Missing(); } }\n",
+        ),
+    ]);
+    let mut from: Vec<&str> = g.calls.iter().map(|c| c.0.as_str()).collect();
+    from.sort();
+    assert_eq!(
+        from,
+        [
+            "a_same_java_same_s",
+            "b_one_java_one_s",
+            "b_wild_java_wild_s",
+            "c_full_java_full_s"
+        ]
+    );
+    assert!(g.calls.iter().all(|c| c.1 == "a_impl_java_impl"));
+}
+
+/// #866, #876: a `new T()` in an initializer is a call of the type around it, not of itself; one in
+/// a class nested in the initializer is nobody's.
+#[test]
+fn a_construction_in_an_initializer_is_the_types() {
+    let g = G::new(&[
+        (
+            "a/Impl.java",
+            "package a; public class Impl { void go() {} }\n",
+        ),
+        (
+            "a/Obj.java",
+            "package a; class Obj { Object f = new Impl(); }\n",
+        ),
+        (
+            "a/Blk.java",
+            "package a; class Blk { static { new Impl().go(); } }\n",
+        ),
+        (
+            "a/Self.java",
+            "package a; class Self { static final Self I = new Self(); }\n",
+        ),
+        (
+            "a/In.java",
+            "package a; class In { Object f = new Object() { void m() { new Impl(); } }; }\n",
+        ),
+    ]);
+    let mut calls: Vec<(&str, &str)> = g.calls.iter().map(|c| (&*c.0, &*c.1)).collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            ("a_blk_java_blk", "a_impl_java_impl"),
+            ("a_blk_java_blk", "a_impl_java_impl_go"),
+            ("a_obj_java_obj", "a_impl_java_impl"),
+        ]
+    );
+}

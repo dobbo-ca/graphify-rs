@@ -34,7 +34,8 @@ struct JsRe {
     name: String,
     /// Go `as`.
     as_: String,
-    /// D-240: only a workspace names `target`. An empty `target` is a name from no corpus file.
+    /// D-240: only a workspace names `target`. An empty `target` is a name from no corpus file, or one
+    /// the file exports of its own.
     ws: bool,
 }
 
@@ -52,11 +53,14 @@ pub(crate) struct JsMods<'a> {
     reex: HashMap<String, Vec<JsRe>>,
     /// File -> index in `results`, made by `is_fn`.
     by_file: Option<HashMap<String, usize>>,
+    /// #863: the id of `ns` in `export * as ns from './m'` -> the file of `./m`, and whether only
+    /// a workspace names it. An `ns` with no node (`_`, `$`) has the id `*` and that file.
+    spaces: HashMap<String, (String, bool)>,
     /// File -> its exports of imported names, no `names`.
     exp: HashMap<String, Vec<Imp>>,
     /// Ids of the value defs (consts) of the JS/TS files: no call target.
     values: HashSet<String>,
-    memo: HashMap<([String; 2], bool), String>,
+    memo: HashMap<([String; 2], bool), Option<String>>,
 }
 
 impl<'a> JsMods<'a> {
@@ -75,6 +79,7 @@ impl<'a> JsMods<'a> {
             defaults: HashMap::new(),
             default_objs: HashMap::new(),
             reex: HashMap::new(),
+            spaces: HashMap::new(),
             by_file: None,
             exp: HashMap::new(),
             values: HashSet::new(),
@@ -113,6 +118,11 @@ impl<'a> JsMods<'a> {
                 for n in &im.names {
                     let (name, as_) = n.split_once(" as ").unwrap_or((n, ""));
                     let as_ = if as_.is_empty() { name } else { as_ };
+                    if name == "*" && !target.is_empty() {
+                        let ids = type_defs(m.local_of(&r.file, as_), as_, id_file);
+                        let id = (ids.first()).map_or(format!("*{target}"), Text::to_string);
+                        m.spaces.insert(id, (target.clone(), ws));
+                    }
                     m.reex.entry(r.file.clone()).or_default().push(JsRe {
                         target: target.clone(),
                         name: name.to_string(),
@@ -157,6 +167,7 @@ impl<'a> JsMods<'a> {
         for e in &r.exports {
             let (local, as_) = e.split_once(" as ").unwrap_or((e, ""));
             let as_ = if as_.is_empty() { local } else { as_ };
+            let mut imported = false;
             for im in &r.imps {
                 for n in &im.names {
                     let (name, l) = n.split_once(" as ").unwrap_or((n, ""));
@@ -164,6 +175,7 @@ impl<'a> JsMods<'a> {
                     if im.export || l != local || name == "*" {
                         continue;
                     }
+                    imported = true;
                     let (target, ws) = self.target(im).unwrap_or_default();
                     let found = !target.is_empty();
                     self.reex.entry(r.file.clone()).or_default().push(JsRe {
@@ -181,6 +193,13 @@ impl<'a> JsMods<'a> {
                     self.exp.entry(r.file.clone()).or_default().push(ex);
                 }
             }
+            // A name of the file itself hides `export *` too.
+            if !imported {
+                self.reex.entry(r.file.clone()).or_default().push(JsRe {
+                    as_: as_.to_string(),
+                    ..JsRe::default()
+                });
+            }
         }
     }
 
@@ -188,6 +207,13 @@ impl<'a> JsMods<'a> {
     /// chain of re-exports leads to. "default" is the file's own default export. D-240: `ws`
     /// also follows the re-exports of workspace packages.
     pub(crate) fn def(&mut self, file: &str, name: &str, ws: bool) -> String {
+        self.look(file, name, ws)
+            .filter(|id| !id.starts_with('*'))
+            .unwrap_or_default()
+    }
+
+    /// [`find`](Self::find) with the memo.
+    fn look(&mut self, file: &str, name: &str, ws: bool) -> Option<String> {
         let key = ([file.to_string(), name.to_string()], ws);
         if let Some(id) = self.memo.get(&key) {
             return id.clone();
@@ -197,16 +223,18 @@ impl<'a> JsMods<'a> {
         id
     }
 
-    /// Go `find`: `def` without the memo. `seen` stops a cycle of `export *` barrels.
+    /// Go `find`: `def` without the memo. `seen` stops a cycle of `export *` barrels. `None` is a
+    /// name that an explicit export takes from no corpus file, or from a workspace package without
+    /// `ws`. A module with no node is its key in `spaces`.
     fn find(
         &self,
         file: &str,
         name: &str,
         ws: bool,
         seen: &mut HashSet<([String; 2], bool)>,
-    ) -> String {
+    ) -> Option<String> {
         if !seen.insert(([file.to_string(), name.to_string()], ws)) {
-            return String::new();
+            return Some(String::new());
         }
         let own = if name == "default" {
             self.defaults.get(file).cloned().unwrap_or_default()
@@ -215,42 +243,42 @@ impl<'a> JsMods<'a> {
         };
         let ids = type_defs(self.local_of(file, &own), &own, self.id_file);
         if !own.is_empty() && !ids.is_empty() {
-            return ids[0].to_string();
+            return Some(ids[0].to_string());
         }
         let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
         // D-240: with the workspaces, a name that no `export {..} from` a package takes is first
         // what it is without them.
         if ws && !reex.iter().any(|re| re.ws && re.as_ == name) {
             let id = self.find(file, name, false, seen);
-            if !id.is_empty() {
+            if id.as_ref().is_some_and(|id| !id.is_empty()) {
                 return id;
             }
         }
-        // With them a named re-export is also read before any `export *`.
-        let first = reex.iter().filter(|re| !ws || !re.as_.is_empty());
-        let last = reex.iter().filter(|re| ws && re.as_.is_empty());
-        for re in first.chain(last) {
-            // Without them there is no re-export of a package, nor of a name with no file.
-            if !ws && (re.ws || re.target.is_empty()) {
-                continue;
-            }
-            let from = if re.as_.is_empty() && name != "default" {
-                name
-            } else if re.as_ != name {
+        // An explicit export of the name hides every `export *` (ES).
+        let named = reex.iter().any(|re| re.as_ == name);
+        for re in reex {
+            let from = if re.as_ == name {
+                re.name.as_str()
+            } else if named || !re.as_.is_empty() || name == "default" {
                 continue;
             } else {
-                re.name.as_str()
+                name
             };
-            // A name from outside the corpus hides `export *`.
-            if re.target.is_empty() {
-                return String::new();
+            if re.target.is_empty() || (re.ws && !ws) {
+                if named {
+                    return None;
+                }
+                continue;
+            }
+            if from == "*" {
+                return Some(format!("*{}", re.target));
             }
             let id = self.find(&re.target, from, ws, seen);
-            if !id.is_empty() {
+            if id.as_ref().is_none_or(|id| !id.is_empty()) {
                 return id;
             }
         }
-        String::new()
+        Some(String::new())
     }
 
     /// Go `each`: calls `f` for every name an import or re-export of `r` binds to a definition:
@@ -374,17 +402,47 @@ impl<'a> JsMods<'a> {
     }
 
     /// graphify-rs-0gc.2: maps each local name `r` binds to a whole module (`import * as ns`,
-    /// `const m = require('./m')`) to the file it names.
+    /// `const m = require('./m')`) to the file it names. #863: also `import { ns }` of an
+    /// `export * as ns from './m'`.
     pub(crate) fn modules(&mut self, r: &Result, ws: bool) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for im in r.imps.iter().filter(|im| !im.export) {
-            let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("* as ")) else {
+            if self.spaces.is_empty() && !im.names.iter().any(|n| n.starts_with("* as ")) {
+                continue;
+            }
+            let Some((f, _)) = self.target(im).filter(|(_, by_ws)| ws || !by_ws) else {
                 continue;
             };
-            if let Some((f, by_ws)) = self.target(im)
-                && (ws || !by_ws)
-            {
-                out.insert(local.to_string(), f);
+            for n in &im.names {
+                let (name, local) = n.split_once(" as ").unwrap_or((n, n));
+                let file = if name == "*" {
+                    Some(f.clone())
+                } else {
+                    let id = self.look(&f, name, ws).unwrap_or_default();
+                    let space = self.spaces.get(&id).filter(|(_, by_ws)| ws || !by_ws);
+                    space.map(|(t, _)| t.clone())
+                };
+                if let Some(file) = file {
+                    out.insert(local.to_string(), file);
+                }
+            }
+        }
+        out
+    }
+
+    /// #863: the names `r` binds by an import that leads to no file of the corpus, at once or by
+    /// a barrel's explicit re-export.
+    pub(crate) fn outside(&mut self, r: &Result) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for im in r.imps.iter().filter(|im| !im.export) {
+            let target = self.target(im).map(|(t, _)| t);
+            for n in &im.names {
+                let (name, local) = n.split_once(" as ").unwrap_or((n, n));
+                let found = (target.as_ref())
+                    .is_some_and(|t| name == "*" || self.look(t, name, true).is_some());
+                if !found {
+                    out.insert(local.to_string());
+                }
             }
         }
         out
@@ -482,6 +540,16 @@ impl<'a> JsMods<'a> {
             }
             id
         };
+        if id.is_empty() || self.is_fn(&id) {
+            return String::new();
+        }
+        id
+    }
+
+    /// #863: the base `name` of a heritage clause that qualifies it by the module `file`
+    /// (`extends ns.Base`); a function is no base.
+    pub(crate) fn qualified_base(&mut self, file: &str, name: &str) -> String {
+        let id = self.def(file, name, true);
         if id.is_empty() || self.is_fn(&id) {
             return String::new();
         }

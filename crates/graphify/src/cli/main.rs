@@ -780,6 +780,34 @@ pub(crate) fn write_outputs(
             )?;
         }
     }
+    let partial: BTreeMap<String, (u32, usize)> = results
+        .iter()
+        .filter(|r| r.error_line > 0)
+        .map(|r| {
+            let kept = r.nodes.len().saturating_sub(1);
+            (r.file.clone(), (r.error_line, kept))
+        })
+        .collect();
+    if !partial.is_empty() {
+        let shown: Vec<String> = partial
+            .iter()
+            .take(5)
+            .map(|(file, (line, kept))| match kept {
+                0 => format!("{file} (error region at line {line}, no symbols extracted)"),
+                n => format!("{file} (error region at line {line}, {n} symbol(s) extracted)"),
+            })
+            .collect();
+        let more = match partial.len() {
+            n @ 6.. => format!(" (+{} more)", n - 5),
+            _ => String::new(),
+        };
+        w!(
+            stderr,
+            "  warning: {} file(s) had syntax errors and may be partially extracted: {}{more}\n",
+            partial.len(),
+            shown.join(", ")
+        )?;
+    }
     let results = Arc::new(results);
     // The cache is encoded beside resolve, build and cluster; the file is only moved into place after
     // graph.json and the report are written, and a run that writes nothing drops it.
@@ -857,6 +885,7 @@ pub(crate) fn write_outputs(
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
     g.over_budget_dart = over_budget_dart;
+    g.partial = partial;
     carried.retain(|h| {
         let source = export::hyperedge_source(h);
         source.is_empty()
@@ -1900,14 +1929,16 @@ fn ask_budget(s: &str) -> Result<i64, Error> {
     Ok(n)
 }
 
-/// `ask` defaults from the graph root's `.graphifyrc` (upstream `rcfile.load_graphifyrc`):
-/// `query_budget`, `query_depth` (1-6) and `demote_docs` (alias `query_demote_docs`). A bad
-/// line drops the whole file with a warning, as upstream; other keys are ignored.
+/// Defaults from the graph root's `.graphifyrc` (upstream `rcfile.load_graphifyrc`):
+/// for `ask`, `query_budget`, `query_depth` (1-6) and `demote_docs` (alias `query_demote_docs`);
+/// for `export html`, `viz_hulls`. A bad line drops the whole file with a warning, as upstream; other keys are ignored.
 #[derive(Default)]
-struct AskRc {
+pub(super) struct AskRc {
     budget: Option<i64>,
     depth: Option<i64>,
     demote_docs: Option<bool>,
+    /// `export html`: whether the page starts with the hyperedges drawn.
+    pub(super) viz_hulls: Option<bool>,
 }
 
 /// Upstream `paths.graph_root_for`: an absolute `.graphify_root` marker beside the graph that
@@ -1941,6 +1972,18 @@ pub(super) fn graph_root_for(graph_path: &str) -> String {
         return root;
     }
     gdir
+}
+
+/// [`ask_rc`] of the root of the graph at `graph_path`; a file it cannot read is a warning.
+pub(super) fn rc_for(graph_path: &str, stderr: Out<'_>) -> AskRc {
+    let rc_path = join(&[&graph_root_for(graph_path), ".graphifyrc"]);
+    ask_rc(&rc_path).unwrap_or_else(|e| {
+        let _ = w!(
+            stderr,
+            "warning: ignoring project settings in {rc_path}: {e}\n"
+        );
+        AskRc::default()
+    })
 }
 
 fn ask_rc(path: &str) -> Result<AskRc, String> {
@@ -1980,16 +2023,16 @@ fn ask_rc(path: &str) -> Result<AskRc, String> {
                 Ok(v) if (1..=6).contains(&v) => rc.depth = Some(v),
                 _ => return Err(bad("an integer from 1 to 6")),
             },
-            "demote_docs" | "query_demote_docs" => {
+            "demote_docs" | "query_demote_docs" | "viz_hulls" => {
                 let v = match val.to_ascii_lowercase().as_str() {
                     "true" | "1" | "yes" | "on" => true,
                     "false" | "0" | "no" | "off" => false,
                     _ => return Err(bad("true or false")),
                 };
-                if key == "demote_docs" {
-                    demote = Some(v);
-                } else {
-                    alias = Some(v);
+                match key {
+                    "demote_docs" => demote = Some(v),
+                    "viz_hulls" => rc.viz_hulls = Some(v),
+                    _ => alias = Some(v),
                 }
             }
             _ => {}
@@ -2119,14 +2162,7 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
                 || exclusions.iter().any(|x| x.match_string(&src))
         });
     }
-    let rc_path = join(&[&graph_root_for(&graph_path), ".graphifyrc"]);
-    let rc = ask_rc(&rc_path).unwrap_or_else(|e| {
-        let _ = w!(
-            stderr,
-            "warning: ignoring project settings in {rc_path}: {e}\n"
-        );
-        AskRc::default()
-    });
+    let rc = rc_for(&graph_path, stderr);
     let depth = depth.or(rc.depth).unwrap_or(2);
     let budget = budget.or(rc.budget).unwrap_or(2000);
     let demote_docs = demote_docs.or(rc.demote_docs).unwrap_or(true);
@@ -2522,7 +2558,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let (mut root, mut graph) = (".", None);
     let (mut push, mut user, mut password) = (None, None, None);
     let (mut labels, mut vault) = (None, None);
-    let (mut limit, mut no_viz) = (export::MAX_NODES_FOR_VIZ, false);
+    let (mut limit, mut no_viz, mut no_hulls) = (export::MAX_NODES_FOR_VIZ, false, false);
     let mut flow = export::CallflowOptions::default();
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
@@ -2534,6 +2570,8 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             limit = v.ok_or_else(|| Error::Msg("--node-limit must be an integer".to_string()))?;
         } else if a == "--no-viz" {
             no_viz = true;
+        } else if a == "--no-hulls" {
+            no_hulls = true;
         } else if a == "--dir" {
             vault = rest.next().cloned();
         } else if a == "--labels" {
@@ -2712,7 +2750,12 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     export::MAX_NODES_FOR_VIZ
                 )?;
             }
-            match export::html_from_json(jp, labels, Path::new(&out), limit).map_err(msg)? {
+            let hulls = if no_hulls {
+                Some(false)
+            } else {
+                rc_for(&json_path, stderr).viz_hulls
+            };
+            match export::html_from_json(jp, labels, Path::new(&out), limit, hulls).map_err(msg)? {
                 export::Html::Full => w!(
                     stdout,
                     "graph.html written - open in any browser, no server needed\n"
@@ -2910,7 +2953,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
             files.push(a.clone());
         } else {
             // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
-            seeds.push(super::lookup::resolve_seed(&g, a, stderr)?);
+            seeds.extend(super::lookup::resolve_seed(&g, a, stderr)?);
         }
     }
     if files.is_empty() && seeds.is_empty() {

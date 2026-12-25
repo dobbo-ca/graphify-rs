@@ -577,7 +577,7 @@ impl McpServer {
         } else {
             let mut err = Vec::new();
             match super::lookup::resolve_seed(g, target, &mut err) {
-                Ok(id) => seeds.push(id),
+                Ok(ids) => seeds = ids,
                 Err(_) => {
                     let e = go_lossy(&err).trim_end_matches('\n').to_string();
                     return if e.is_empty() {

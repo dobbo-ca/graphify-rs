@@ -297,6 +297,9 @@ pub struct Graph {
     pub over_budget: i64,
     /// The `.dart` files among [`Graph::over_budget`]: their limit is fixed (D-482).
     pub over_budget_dart: i64,
+    /// Upstream `partial_extraction` (#6182): a file that lost symbols to a syntax error, with the
+    /// line of the error and how many symbols it kept.
+    pub partial: BTreeMap<String, (u32, usize)>,
     /// Upstream `G.graph["hyperedges"]`: objects whose `nodes` are node ids (#444).
     pub hyperedges: Vec<Value>,
 }

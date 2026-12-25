@@ -696,6 +696,22 @@ impl CsIndex<'_> {
         ids[0].clone()
     }
 
+    /// The type around `caller`: its own type for the initializers of one (#870).
+    fn enc<'s>(&'s self, caller: &'s str) -> &'s str {
+        if self.ns.contains_key(caller) || self.nested_ids.contains(caller) {
+            caller
+        } else {
+            text(self.owner, caller)
+        }
+    }
+
+    /// #870: whether `tgt` cannot be what the bare call `name` in an initializer of the type
+    /// `caller` names: the type has its own, in a half that `bare` does not trust.
+    pub(crate) fn not_own(&self, caller: &str, name: &str, tgt: &str) -> bool {
+        let own = list(&self.mkey, &format!("{caller}\0{}", cs_key(name)));
+        !own.is_empty() && !contains(own, tgt) && self.enc(caller) == caller
+    }
+
     /// Go `bind` (`csharp_resolve.go:309`): the target of a C# call with a receiver code made in
     /// `file`, and its confidence.
     ///
@@ -709,7 +725,7 @@ impl CsIndex<'_> {
         recv: &str,
         argc: Option<usize>,
     ) -> (String, Confidence) {
-        let enc = text(self.owner, caller);
+        let enc = self.enc(caller);
         if recv == "new" || recv.starts_with("new ") {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
@@ -750,7 +766,7 @@ impl CsIndex<'_> {
     /// for none, the confidence of a call through it, its twin, and whether the receiver is only a
     /// name in source.
     fn recv_type(&self, file: &str, caller: &str, recv: &str) -> (String, Confidence, Twin, bool) {
-        let enc = text(self.owner, caller);
+        let enc = self.enc(caller);
         let mut t = String::new();
         let mut conf = Confidence::INFERRED;
         let mut tw: Twin = None;
@@ -844,7 +860,7 @@ impl CsIndex<'_> {
             return none;
         }
         let (t, conf) = if recv.is_empty() {
-            (text(self.owner, caller).to_string(), Confidence::INFERRED)
+            (self.enc(caller).to_string(), Confidence::INFERRED)
         } else {
             let (t, conf, ..) = self.recv_type(file, caller, recv);
             if recv != "this" && self.generic_twins.contains(t.as_str()) {
@@ -1174,7 +1190,7 @@ impl CsIndex<'_> {
         argc: usize,
     ) -> Option<(Vec<String>, bool)> {
         let (key, dir) = (cs_key(name), path::dir(file));
-        let mut enc = text(self.owner, caller);
+        let mut enc = self.enc(caller);
         if !self.members.contains(&key) || self.deep.contains(enc) {
             return None;
         }

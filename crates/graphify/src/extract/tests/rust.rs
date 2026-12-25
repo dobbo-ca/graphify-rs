@@ -6993,10 +6993,10 @@ fn test_rust_long_glob_list_binds_as_a_short_one() {
         .map(|i| format!("use crate::module_{i}::*;\n"))
         .collect();
     let user = format!(
-        "{globs}struct S {{ a: Pg }}\nimpl S {{ fn field(&self) {{ self.a.get(); }} }}\nfn param(x: &Pg) {{ x.get(); }}\nimpl Pg {{ pub fn far(&self) {{}} }}\nfn away(x: &Pg) {{ x.far(); }}\n"
+        "{globs}struct S {{ a: Pg }}\nimpl S {{ fn field(&self) {{ self.a.get(); }} }}\nfn param(x: &Pg) {{ x.get(); }}\nimpl Pg {{ pub fn far(&self) {{}} }}\nfn away(x: &Pg) {{ x.far(); }}\nfn made() {{ Pg::new().get(); }}\n"
     );
     let lib = format!("{mods}mod user;\nmod other;\n");
-    let other = "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n";
+    let other = "pub struct Pg;\nimpl Pg { pub fn new() -> Self { Pg } pub fn get(&self) {} }\n";
     let files = [
         ("src/lib.rs", lib.as_str()),
         ("src/module_19.rs", other),
@@ -7007,6 +7007,24 @@ fn test_rust_long_glob_list_binds_as_a_short_one() {
         assert_eq!(call_files(&files, caller), ["src/module_19.rs"], "{caller}");
     }
     assert_eq!(call_files(&files, "away()"), ["src/user.rs"]);
+    // #868: `Pg::new` and the method of what it returns.
+    assert_eq!(call_files(&files, "made()"), ["src/module_19.rs"; 2]);
+}
+
+/// #868: each call on what a factory returns looked at every function of the factory's name.
+#[test]
+fn test_rust_calls_on_a_factory_beside_many_namesakes_stay_fast() {
+    let lines = |f: &dyn Fn(usize) -> String| (0..12000).map(f).collect::<String>();
+    let src = "pub struct One;\nimpl One { pub fn go(&self) {} }\nfn mk() -> One { One }\n"
+        .to_string()
+        + &lines(&|i| format!("struct Y{i};\nimpl Y{i} {{ fn mk() {{}} }}\n"))
+        + &lines(&|i| format!("fn c{i}() {{ mk().go(); }}\n"));
+    let start = std::time::Instant::now();
+    let ext = run(&[("src/lib.rs", &src)]);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert!((ext.edges.iter()).any(|e| e.relation == Relation::CALLS
+        && e.source == "src_lib_rs_c7"
+        && e.target == "src_lib_rs_one_go"));
 }
 
 /// #889: each name that a glob may bring read and copied every glob: 10 s in a release build.

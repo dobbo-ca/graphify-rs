@@ -1,0 +1,130 @@
+//! #868: upstream 0.9.133 `test_rust_struct_literal_receiver_calls.py` and
+//! `test_rust_chained_factory_calls.py`.
+
+use crate::extract::{file_from_bytes, resolve};
+use crate::model::Relation;
+
+/// `caller -> target confidence` of the `calls` edges that end on a method called one of `names`.
+fn calls(srcs: &[(&str, &str)], names: &[&str]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = (srcs.iter())
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let ext = resolve(&results, &files, 2);
+    let label = |id: &str| {
+        let node = ext.nodes.iter().find(|n| *n.id == *id);
+        node.map_or(String::new(), |n| n.label.to_string())
+    };
+    let mut out: Vec<String> = (ext.edges.iter())
+        .filter(|e| e.relation == Relation::CALLS)
+        .map(|e| (label(&e.source), label(&e.target), &e.confidence))
+        .filter(|(_, t, _)| names.iter().any(|m| t.ends_with(&format!(".{m}()"))))
+        .map(|(s, t, c)| format!("{s} -> {t} {c}"))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_call_on_a_struct_literal_binds_to_its_type() {
+    let util = "pub struct Boxed;\nimpl Boxed {\n pub fn bar(&self) {}\n pub fn ref_call(&self) {}\n pub fn paren_call(&self) {}\n pub fn self_lit() { Self {}.bar(); }\n}\n";
+    let lib = "pub mod util;\nuse crate::util::Boxed;\npub fn call_lit() { Boxed {}.bar(); }\npub fn call_ref() { (&Boxed {}).ref_call(); }\npub fn call_paren() { (Boxed {}).paren_call(); }\npub fn call_qual() { crate::util::Boxed {}.bar(); }\npub fn call_mut() { (&mut Boxed {}).bar(); }\n";
+    let got = calls(
+        &[("src/util.rs", util), ("src/lib.rs", lib)],
+        &["bar", "ref_call", "paren_call"],
+    );
+    let want = [
+        "Boxed.self_lit() -> Boxed.bar() EXTRACTED",
+        "call_lit() -> Boxed.bar() EXTRACTED",
+        "call_mut() -> Boxed.bar() EXTRACTED",
+        "call_paren() -> Boxed.paren_call() EXTRACTED",
+        "call_qual() -> Boxed.bar() EXTRACTED",
+        "call_ref() -> Boxed.ref_call() EXTRACTED",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_struct_literal_that_is_not_certain_makes_no_edge() {
+    let a = "pub struct Item;\nimpl Item { pub fn only_a(&self) {} pub fn shared(&self) {} }\n";
+    let b = "pub struct Item;\nimpl Item { pub fn shared(&self) {} }\npub struct Unimported;\nimpl Unimported { pub fn ping(&self) {} }\n";
+    let lib = "pub mod a;\npub mod b;\npub struct LocalA;\nimpl LocalA { pub fn dup(&self) {} }\npub struct LocalB;\nimpl LocalB { pub fn dup(&self) {} }\npub enum Marker { One }\npub fn qual_a() { crate::a::Item {}.only_a(); }\npub fn ambig_bare() { Item {}.shared(); }\npub fn unimported_bare() { Unimported {}.ping(); }\npub fn local_only() { LocalA {}.dup(); }\npub fn no_type_match() { LocalA {}.Marker(); }\npub fn hidden() { use crate::b::Item as LocalA; LocalA {}.dup(); }\n";
+    let got = calls(
+        &[("src/a.rs", a), ("src/b.rs", b), ("src/lib.rs", lib)],
+        &["only_a", "shared", "ping", "dup", "Marker"],
+    );
+    let want = [
+        "local_only() -> LocalA.dup() EXTRACTED",
+        "qual_a() -> Item.only_a() EXTRACTED",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_call_on_what_a_factory_returns_binds_to_the_returned_type() {
+    let util = "pub struct Runner;\nimpl Runner { pub fn execute(&self) {} }\npub struct Boxed;\nimpl Boxed {\n pub fn new() -> Self { Boxed }\n pub fn to_runner() -> Runner { Runner }\n pub fn bar(&self) {}\n pub fn ref_call(&self) {}\n pub fn paren_call(&self) {}\n pub fn self_chain() { Self::new().bar(); }\n pub fn build(&self) -> Runner { Runner }\n pub fn run(&self) {}\n}\npub fn make_boxed() -> Boxed { Boxed }\n";
+    let lib = "pub mod util;\nuse crate::util::{Boxed, make_boxed, make_boxed as mk};\npub fn call_assoc() { Boxed::new().bar(); }\npub fn call_qual() { crate::util::Boxed::new().bar(); }\npub fn call_ref() { (&Boxed::new()).ref_call(); }\npub fn call_paren() { (Boxed::new()).paren_call(); }\npub fn call_free_factory() { make_boxed().bar(); }\npub fn call_alias() { mk().bar(); }\npub fn call_cross_type() { Boxed::to_runner().execute(); }\npub fn make() { Boxed::new().build(); }\npub fn go() { Boxed::new().run(); }\n";
+    let got = calls(
+        &[("src/util.rs", util), ("src/lib.rs", lib)],
+        &["execute", "bar", "ref_call", "paren_call", "build", "run"],
+    );
+    let want = [
+        "Boxed.self_chain() -> Boxed.bar() EXTRACTED",
+        "call_alias() -> Boxed.bar() INFERRED",
+        "call_assoc() -> Boxed.bar() INFERRED",
+        "call_cross_type() -> Runner.execute() INFERRED",
+        "call_free_factory() -> Boxed.bar() INFERRED",
+        "call_paren() -> Boxed.paren_call() INFERRED",
+        "call_qual() -> Boxed.bar() INFERRED",
+        "call_ref() -> Boxed.ref_call() INFERRED",
+        "go() -> Boxed.run() INFERRED",
+        "make() -> Boxed.build() INFERRED",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_factory_that_a_block_hides_or_that_gives_a_future_makes_no_edge() {
+    let types = "pub struct A;\npub struct B;\nimpl A { pub fn m(&self) {} pub async fn open() -> A { A } }\nimpl B { pub fn m(&self) {} }\nfn mk() -> A { A }\nfn other() -> B { B }\npub async fn load() -> A { A }\n";
+    for (body, want) in [
+        ("fn u() { mk().m(); }", &["u() -> A.m() EXTRACTED"][..]),
+        ("fn u() { const mk: fn() -> B = other; mk().m(); }", &[]),
+        ("fn u() { static mk: fn() -> B = other; mk().m(); }", &[]),
+        ("fn u() { extern \"C\" { fn mk() -> B; } mk().m(); }", &[]),
+        ("fn u() { { let mk = other; mk().m(); } }", &[]),
+        (
+            "fn u() { { let mk = other; } mk().m(); }",
+            &["u() -> A.m() EXTRACTED"],
+        ),
+        ("fn u() { A::open().m(); load().m(); }", &[]),
+        // In both orders.
+        (
+            "#[cfg(a)]\nfn p() -> Option<B> { None }\n#[cfg(b)]\nfn p() -> A { A }\nfn u() { p().m(); }",
+            &[],
+        ),
+        (
+            "#[cfg(b)]\nfn p() -> A { A }\n#[cfg(a)]\nfn p() -> Option<B> { None }\nfn u() { p().m(); }",
+            &[],
+        ),
+    ] {
+        let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+        assert_eq!(got, want, "{body}");
+    }
+}
+
+#[test]
+fn a_factory_that_is_not_certain_makes_no_edge() {
+    let a = "pub struct Item;\nimpl Item {\n pub fn build_a() -> Self { Item }\n pub fn only_a(&self) {}\n pub fn shared(&self) {}\n}\npub fn make_result() -> Result<Item, ()> { Ok(Item) }\npub fn make_item() -> Item { Item }\n";
+    let b = "pub struct Item;\nimpl Item {\n pub fn make_b() -> Self { Item }\n pub fn shared(&self) {}\n}\n";
+    let lib = "pub mod a;\npub mod b;\nuse crate::a::{make_item, make_result};\npub struct LocalA;\nimpl LocalA { pub fn make() -> Self { LocalA } pub fn dup(&self) {} }\npub struct LocalB;\nimpl LocalB { pub fn dup(&self) {} }\npub fn qual_a() { crate::a::Item::build_a().only_a(); }\npub fn ambig_bare() { Item::make_b().shared(); }\npub fn result_wrapped() { make_result().only_a(); }\npub fn local_only() { LocalA::make().dup(); }\npub fn boxed() { Box::<LocalA>::make().dup(); }\npub fn shadowed(make_item: fn() -> LocalB) { make_item().only_a(); }\npub fn param<LocalA: T>() { LocalA::make().dup(); }\n#[cfg(unix)]\nfn pick() -> LocalA { LocalA }\n#[cfg(windows)]\nfn pick() -> LocalB { LocalB }\npub fn picked() { pick().dup(); }\n";
+    let got = calls(
+        &[("src/a.rs", a), ("src/b.rs", b), ("src/lib.rs", lib)],
+        &["only_a", "shared", "dup"],
+    );
+    let want = [
+        "local_only() -> LocalA.dup() EXTRACTED",
+        "qual_a() -> Item.only_a() INFERRED",
+    ];
+    assert_eq!(got, want);
+}

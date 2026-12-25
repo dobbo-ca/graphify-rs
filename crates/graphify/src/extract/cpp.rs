@@ -694,7 +694,7 @@ impl Cpp {
                 });
                 self.cpp_signature(&mid, n, src);
                 self.cpp_record_types(&mid, n, &scope_name, src);
-                self.cpp_calls(n.child_by_field_name("body"), &mid, src);
+                self.cpp_calls(n, &mid, src);
                 self.qual.clear();
                 return;
             }
@@ -720,7 +720,7 @@ impl Cpp {
             });
             self.cpp_signature(&mid, n, src);
             self.cpp_record_types(&mid, n, &scope_name, src);
-            self.cpp_calls(n.child_by_field_name("body"), &mid, src);
+            self.cpp_calls(n, &mid, src);
             self.qual.clear();
             return;
         }
@@ -755,7 +755,7 @@ impl Cpp {
         }) {
             self.qual = "@anon".to_string();
         }
-        self.cpp_calls(n.child_by_field_name("body"), &id, src);
+        self.cpp_calls(n, &id, src);
         self.qual.clear();
     }
 
@@ -1122,7 +1122,7 @@ impl Cpp {
         });
         self.cpp_signature(&mid, m, src);
         self.cpp_record_types(&mid, m, name, src);
-        self.cpp_calls(m.child_by_field_name("body"), &mid, src);
+        self.cpp_calls(m, &mid, src);
     }
 
     /// The class a declared type names, for the receiver of a member call: `T`, `T*`, `const T&`,
@@ -1211,62 +1211,65 @@ impl Cpp {
                 }
             }
         }
-        walk(func.child_by_field_name("body"), |n| {
-            match n.kind() {
-                "declaration" => {
-                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                    let (from, to) = cpp_scope(n, &CPP_BLOCKS, (fs, fe));
-                    for i in 0..n.child_count() {
-                        if let Some(d) = n.child(i)
-                            && n.field_name_for_child(i) == Some("declarator")
-                        {
-                            for (name, typed) in cpp_bound_names(d, src) {
-                                let t = if typed { t.clone() } else { String::new() };
-                                vars.push((name, t, cpp_span(n).0, from, to));
+        for part in cpp_bodies(func) {
+            walk(Some(part), |n| {
+                match n.kind() {
+                    "declaration" => {
+                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                        let (from, to) = cpp_scope(n, &CPP_BLOCKS, (fs, fe));
+                        for i in 0..n.child_count() {
+                            if let Some(d) = n.child(i)
+                                && n.field_name_for_child(i) == Some("declarator")
+                            {
+                                for (name, typed) in cpp_bound_names(d, src) {
+                                    let t = if typed { t.clone() } else { String::new() };
+                                    vars.push((name, t, cpp_span(n).0, from, to));
+                                }
                             }
                         }
                     }
-                }
-                // A lambda or `catch` parameter.
-                "parameter_declaration" => {
-                    // Only the parameter list of a lambda or `catch` declares names in the body:
-                    // a function type, a function pointer or a local class's method does not.
-                    let list = n.parent();
-                    let up = list.and_then(|l| l.parent());
-                    let kinds = (
-                        up.map(|o| o.kind()),
-                        up.and_then(|o| o.parent()).map(|o| o.kind()),
-                    );
-                    if !matches!(
-                        kinds,
-                        (Some("catch_clause" | "lambda_expression"), _)
-                            | (
-                                Some("abstract_function_declarator" | "lambda_declarator"),
-                                Some("lambda_expression")
-                            )
-                    ) {
-                        return true;
-                    }
-                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                    let (from, to) = cpp_scope(n, &["lambda_expression", "catch_clause"], (fs, fe));
-                    if let Some(d) = n.child_by_field_name("declarator") {
-                        vars.push((cpp_field_name(d, src), t, from, from, to));
-                    }
-                }
-                "for_range_loop" => {
-                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                    let (from, to) = cpp_span(n);
-                    if let Some(d) = n.child_by_field_name("declarator") {
-                        for (name, typed) in cpp_bound_names(d, src) {
-                            let t = if typed { t.clone() } else { String::new() };
-                            vars.push((name, t, from, from, to));
+                    // A lambda or `catch` parameter.
+                    "parameter_declaration" => {
+                        // Only the parameter list of a lambda or `catch` declares names in the body:
+                        // a function type, a function pointer or a local class's method does not.
+                        let list = n.parent();
+                        let up = list.and_then(|l| l.parent());
+                        let kinds = (
+                            up.map(|o| o.kind()),
+                            up.and_then(|o| o.parent()).map(|o| o.kind()),
+                        );
+                        if !matches!(
+                            kinds,
+                            (Some("catch_clause" | "lambda_expression"), _)
+                                | (
+                                    Some("abstract_function_declarator" | "lambda_declarator"),
+                                    Some("lambda_expression")
+                                )
+                        ) {
+                            return true;
+                        }
+                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                        let (from, to) =
+                            cpp_scope(n, &["lambda_expression", "catch_clause"], (fs, fe));
+                        if let Some(d) = n.child_by_field_name("declarator") {
+                            vars.push((cpp_field_name(d, src), t, from, from, to));
                         }
                     }
+                    "for_range_loop" => {
+                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                        let (from, to) = cpp_span(n);
+                        if let Some(d) = n.child_by_field_name("declarator") {
+                            for (name, typed) in cpp_bound_names(d, src) {
+                                let t = if typed { t.clone() } else { String::new() };
+                                vars.push((name, t, from, from, to));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            true
-        });
+                true
+            });
+        }
         for (v, t, decl, from, to) in vars {
             if !v.is_empty() {
                 self.b
@@ -1881,6 +1884,13 @@ impl Cpp {
                         out.push((cpp_field_name(d, src), from, to));
                     }
                 }
+                // `[make = 3] {..}`
+                "lambda_capture_initializer" => {
+                    let (from, to) = cpp_block_bytes(n, &["lambda_expression"], whole);
+                    if let Some(d) = n.child_by_field_name("left") {
+                        out.push((node_text(d, src).to_string(), from, to));
+                    }
+                }
                 "for_range_loop" => {
                     if let Some(d) = n.child_by_field_name("declarator") {
                         for (name, _) in cpp_bound_names(d, src) {
@@ -1899,10 +1909,13 @@ impl Cpp {
     /// Go `cppCalls`: walks a function body and records each call site. Direct calls (`f()`),
     /// member calls (`x.f()` / `p->f()`), and scoped calls (`N::f()`) all record the trailing
     /// called name.
-    fn cpp_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
-        if body.is_none() {
-            return;
+    fn cpp_calls(&mut self, func: Node<'_>, caller_id: &str, src: &[u8]) {
+        for part in cpp_bodies(func) {
+            self.cpp_calls_in(Some(part), caller_id, src);
         }
+    }
+
+    fn cpp_calls_in(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
         self.b.distrust_broken(body, caller_id);
         let mut path = self.nsp.clone();
         path.extend(
@@ -1999,6 +2012,12 @@ impl Cpp {
                         }
                         // A template parameter is no class: `T::template Tick<int>()` binds nothing.
                         if !self.t_params.contains(&recv) {
+                            if !recv.is_empty() && !recv.starts_with("std") {
+                                self.b
+                                    .res
+                                    .cpp_types
+                                    .push(format!("Q\t{caller_id}\t{}\t{recv}", cpp_span(c).0));
+                            }
                             self.b.call_recv(
                                 caller_id,
                                 &cpp_name_text(Some(nm), src),
@@ -2018,6 +2037,20 @@ impl Cpp {
             true
         });
     }
+}
+
+/// The parts of the function `func` that run: the member-initializer list of a constructor, which
+/// lies beside the body, and the body. The body of `S::S() try : v(f()) {} catch (...) {}` is on
+/// no field.
+fn cpp_bodies(func: Node<'_>) -> Vec<Node<'_>> {
+    let body = func.child_by_field_name("body");
+    (0..func.child_count())
+        .filter_map(|i| func.child(i))
+        .filter(|c| {
+            c.kind() == "field_initializer_list" || c.kind() == "try_statement" && body.is_none()
+        })
+        .chain(body)
+        .collect()
 }
 
 /// `cpp_scope` in bytes: the span of the nearest ancestor of `n` that is one of `kinds`.

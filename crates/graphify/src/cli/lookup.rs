@@ -15,13 +15,14 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::process::Command;
 use std::rc::Rc;
 
 use gostd::filepath::{is_abs, join};
+use gostd::json::Value;
 
 use super::gitref::{self, Rev};
 use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
@@ -349,6 +350,25 @@ impl<'a> View<'a> {
         self.late.get_or_init(|| self.g.ruby_members())
     }
 
+    /// Each file with a `partial_extraction` record: its error line and the symbols kept.
+    fn partial_files(&self) -> HashMap<&'a str, (f64, f64)> {
+        let num = |v: Option<&Value>| match v {
+            Some(Value::Number(n)) => *n,
+            _ => 0.0,
+        };
+        self.g
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.partial_extraction {
+                Value::Object(p) if !n.source_file.is_empty() => Some((
+                    n.source_file.as_str(),
+                    (num(p.get("error_line")), num(p.get("symbols_extracted"))),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn label(&self, id: &str) -> String {
         self.by_id
             .get(id)
@@ -439,6 +459,13 @@ fn base_name(p: &str) -> &str {
 
 fn stem(p: &str) -> &str {
     p.rsplit_once('.').map_or(p, |(s, _)| s)
+}
+
+/// A path without its extension.
+fn no_ext(p: &str) -> &str {
+    p.rsplit_once('.')
+        .filter(|(_, e)| !e.contains('/'))
+        .map_or(p, |(s, _)| s)
 }
 
 // ------------------------------------------------------------------ name resolution
@@ -616,10 +643,23 @@ fn one_of<'a>(
 }
 
 /// `affected NAME`: the id of the one node `NAME` (`Name`, `Class.method`, `FILE:NAME` or
-/// `FILE::NAME`) resolves to; exit 4 for a miss and 3 for a tie, as `def` does (D-047).
-pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<String, Error> {
+/// `FILE::NAME`) resolves to; exit 4 for a miss and 3 for a tie, as `def` does (D-047). A type
+/// comes with its constructors, which carry its name (upstream #5971), in Java and C# only: the
+/// graph has no edge for a C++ `new Impl()`, so there "nothing impacted" would be false. `Impl()`
+/// and `.Impl` are left as written.
+pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec<String>, Error> {
     let v = View::new(g, &default_graph_path(), Filter::ALL, None);
-    resolve_one(&v, stderr, &name.replacen("::", ":", 1)).map(|n| n.id.clone())
+    let name = &name.replacen("::", ":", 1);
+    let hits = resolve(&v, name);
+    let sym = split_name(name).1.trim();
+    let built = |n: &&Node| n.source_file.ends_with(".java") || n.source_file.ends_with(".cs");
+    let one = if sym.starts_with('.') || sym.contains('(') || !hits.iter().all(built) {
+        hits.clone()
+    } else {
+        testable(&v, hits.clone(), false)
+    };
+    one_of(&v, stderr, name, one)?;
+    Ok(hits.iter().map(|n| n.id.clone()).collect())
 }
 
 fn is_call(l: &Link) -> bool {
@@ -631,11 +671,35 @@ fn is_call(l: &Link) -> bool {
 fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let nodes = resolve(v, name);
     if nodes.is_empty() {
-        return not_found(v, stderr, name);
+        let miss = not_found(v, stderr, name);
+        let n = v.partial_files().len();
+        if n > 0 {
+            w!(
+                stderr,
+                "note: this graph has {n} partially extracted file(s); the symbol may be among their missing symbols\n"
+            )?;
+        }
+        return miss;
     }
+    let mut files = BTreeSet::new();
     for n in nodes {
         for (file, line) in sites(n) {
             w!(stdout, "{}\n", fmt_def(v, file, line))?;
+            files.insert(file);
+        }
+    }
+    partial_notes(v, &files, stderr)
+}
+
+/// Upstream `_partial_note` (#6182) for each of `files` that lost symbols to a syntax error.
+fn partial_notes(v: &View<'_>, files: &BTreeSet<&str>, stderr: Out<'_>) -> Result<(), Error> {
+    let partial = v.partial_files();
+    for file in files {
+        if let Some((line, kept)) = partial.get(file) {
+            w!(
+                stderr,
+                "note: {file} was partially extracted (syntax error at line {line}; {kept} symbol(s) kept) — its symbols may be missing from this graph\n"
+            )?;
         }
     }
     Ok(())
@@ -849,21 +913,18 @@ fn is_target(n: &Node, target: &str) -> bool {
         // A path (`py/util`, `./js/app.ts`) or a package (`crypto/sha256`, `@scope/pkg`), which
         // is a node of its own with a label and no file.
         let t = target.strip_prefix("./").unwrap_or(target);
-        let no_ext = n
-            .source_file
-            .rsplit_once('.')
-            .filter(|(_, e)| !e.contains('/'))
-            .map_or(n.source_file.as_str(), |(s, _)| s);
         return n.id == t
             || n.label == t
             || (!n.source_file.is_empty()
-                && (path_matches(&n.source_file, t) || path_matches(no_ext, t)));
+                && (path_matches(&n.source_file, t) || path_matches(no_ext(&n.source_file), t)));
     }
-    let want = [target, stem(target)];
     let bn = base_name(&n.source_file);
+    // Of `unittest.mock` the first part too, but only of a module with no file here, as upstream:
+    // `pkg.js` is not `pkg.mod`.
+    let first = if bn.is_empty() { stem(target) } else { target };
     [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
         .iter()
-        .any(|c| !c.is_empty() && want.contains(c))
+        .any(|c| !c.is_empty() && (*c == target || *c == first))
 }
 
 /// The import links of the external module `target` names as the source writes it
@@ -925,14 +986,38 @@ fn names_module(v: &View<'_>, l: &Link, target: &str, quoted: bool) -> bool {
         .any(|(i, _)| !head[..i].ends_with(part) && !head[i + target.len()..].starts_with(part))
 }
 
+/// Upstream `_module_file_ids` (#5950): the nodes of the file that a dotted module name of the
+/// corpus names: `pkg.mod` is `pkg/mod.<ext>` or `pkg/mod/__init__.<ext>`, below any directory.
+fn module_file_ids<'a>(v: &View<'a>, target: &str) -> HashSet<&'a str> {
+    let word = |p: &str| {
+        !p.starts_with(|c: char| c.is_numeric())
+            && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    if !target.split('.').all(|p| !p.is_empty() && word(p)) {
+        return HashSet::new();
+    }
+    let module = target.replace('.', "/");
+    v.g.nodes
+        .iter()
+        .filter(|n| {
+            let no_ext = no_ext(&n.source_file);
+            path_matches(no_ext.strip_suffix("/__init__").unwrap_or(no_ext), &module)
+        })
+        .map(|n| n.id.as_str())
+        .collect()
+}
+
 fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let external = external_links(v, target);
-    let ids: HashSet<&str> =
+    let mut ids: HashSet<&str> =
         v.g.nodes
             .iter()
             .filter(|n| is_target(n, target))
             .map(|n| n.id.as_str())
             .collect();
+    if ids.is_empty() && external.is_empty() {
+        ids = module_file_ids(v, target);
+    }
     if ids.is_empty() && external.is_empty() {
         w!(stderr, "not found: no file or module matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
@@ -965,8 +1050,9 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
 }
 
 /// `hits` without the nodes that make no tie for `tests` (D-080): a constructor beside its own
-/// type, whose members count anyway, and a field that nothing calls beside a function.
-fn testable<'a>(v: &View<'a>, mut hits: Vec<&'a Node>) -> Vec<&'a Node> {
+/// type, whose members count anyway, and, with `fields`, a field that nothing calls beside a
+/// function. `affected` drops the constructors alone.
+fn testable<'a>(v: &View<'a>, mut hits: Vec<&'a Node>, fields: bool) -> Vec<&'a Node> {
     if hits.len() < 2 {
         return hits;
     }
@@ -987,7 +1073,7 @@ fn testable<'a>(v: &View<'a>, mut hits: Vec<&'a Node>) -> Vec<&'a Node> {
             {
                 drop.insert(to);
             }
-            "defines" if any_callable && ids.contains(to) && !callable(to) => {
+            "defines" if fields && any_callable && ids.contains(to) && !callable(to) => {
                 drop.insert(to);
             }
             _ => {}
@@ -1007,7 +1093,7 @@ fn testable<'a>(v: &View<'a>, mut hits: Vec<&'a Node>) -> Vec<&'a Node> {
 }
 
 fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let node = one_of(v, stderr, name, testable(v, resolve(v, name)))?;
+    let node = one_of(v, stderr, name, testable(v, resolve(v, name), true))?;
     // Tests call a type's members far more often than the type (upstream #6183). A file holds
     // unrelated symbols, so its members never count.
     let mut ids: HashSet<&str> = HashSet::from([node.id.as_str()]);
@@ -1113,7 +1199,7 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
     let lang = match ext.as_str() {
         "c" => g::c::language(),
         "h" if !is_cpp_header(src.as_bytes()) => g::c::language(),
-        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" => {
+        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" | "ino" => {
             g::cpp::language()
         }
         "cs" => g::csharp::language(),
@@ -1380,17 +1466,22 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
         if target.contains('/') {
             path_matches(sf, target)
         } else {
-            let bn = base_name(sf);
-            !sf.is_empty() && bn == target
+            !sf.is_empty() && base_name(sf) == target
         }
     };
-    let files: HashSet<&str> =
+    let matching = |by: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
         v.g.nodes
             .iter()
             .flat_map(sites)
             .map(|(sf, _)| sf)
-            .filter(|sf| in_file(sf))
-            .collect();
+            .filter(|sf| by(sf))
+            .collect()
+    };
+    let mut files = matching(&in_file);
+    if files.is_empty() {
+        // No file has that name: it is one without its extension (#5946).
+        files = matching(&|sf| in_file(no_ext(sf)));
+    }
     if files.is_empty() {
         w!(stderr, "not found: no file matching '{target}'\n")?;
         return Err(Error::Exit(EXIT_NOT_FOUND));
@@ -1406,7 +1497,7 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
     rows.sort();
     rows.dedup_by(|a, b| (a.0, a.3) == (b.0, b.3));
     if rows.is_empty() {
-        return w!(stdout, "no symbols recorded for '{target}'\n");
+        w!(stdout, "no symbols recorded for '{target}'\n")?;
     }
     for (f, l, label, _) in rows {
         w!(
@@ -1415,7 +1506,7 @@ fn outline(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Resu
             fmt_loc(f, Some(l).filter(|l| *l > 0))
         )?;
     }
-    Ok(())
+    partial_notes(v, &files, stderr)
 }
 
 // ------------------------------------------------------------------ rg cross-check

@@ -820,3 +820,31 @@ fn test_ask_prints_no_node_kind() {
         "{out}"
     );
 }
+
+/// Upstream `tests/test_query_compound_seeds.py` (#6185): two adjacent words name the identifier
+/// that fuses them, and a repeated word makes no pair that was not typed.
+#[test]
+fn test_ask_adjacent_words_name_a_compound_identifier() {
+    let g = load_json(&graph_json(
+        &[
+            node_json("sr", "SelectionReport", "core/SelectionReport.kt", "L69"),
+            node_json("sel", "Selection", "api/Filter.kt", "L28"),
+            node_json("rep", "Report", "core/SourceInventory.kt", "L31"),
+            node_json("mig", "Migration", "app/Migration.kt", "L3"),
+        ],
+        &[],
+    ));
+    let ranked = |g: &Graph, q: &str| score_query(g, &query_terms(q), Some((q, true))).ranked;
+    let out = ranked(&g, "how does migration build the selection report");
+    assert_eq!(out[0].id, "sr", "{out:?}");
+
+    let g = load_json(&graph_json(
+        &[
+            node_json("ls", "LookupStore", "core/LookupStore.kt", "L1"),
+            node_json("cache", "Cache", "core/Cache.kt", "L1"),
+        ],
+        &[],
+    ));
+    assert_eq!(ranked(&g, "lookup store")[0].id, "ls");
+    assert_eq!(ranked(&g, "cache lookup cache store")[0].id, "cache");
+}

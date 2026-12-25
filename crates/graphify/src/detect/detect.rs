@@ -199,6 +199,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".cu",
     ".cuh",
     ".metal",
+    ".ino",
     ".java",
     ".groovy",
     ".gradle",

@@ -350,6 +350,7 @@ pub fn cmd_diagnose(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
                 .ok_or_else(|| Error::Msg(format!("{a} requires {what}")))
         };
         match a.as_str() {
+            _ if a.starts_with("--graph=") => graph_path = a["--graph=".len()..].to_string(),
             "--graph" => graph_path = value("a path")?.clone(),
             "--extract-path" => extract_path = Some(value("a path")?.clone()),
             "--json" => as_json = true,

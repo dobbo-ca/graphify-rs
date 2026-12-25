@@ -22,7 +22,7 @@ fn html_keeps_hostile_names_out_of_the_markup() {
     .unwrap();
     let out = p("graph.html");
     let page = |limit| {
-        let done = html_from_json(&p("graph.json"), &p("none"), &out, limit).unwrap();
+        let done = html_from_json(&p("graph.json"), &p("none"), &out, limit, None).unwrap();
         (done, fs::read_to_string(&out).unwrap())
     };
     for (limit, want) in [
@@ -50,7 +50,7 @@ fn html_marks_the_nodes_with_a_lesson() {
     )
     .unwrap();
     let page = || {
-        html_from_json(&p("graph.json"), &p("none"), &p("graph.html"), 5000).unwrap();
+        html_from_json(&p("graph.json"), &p("none"), &p("graph.html"), 5000, None).unwrap();
         let html = fs::read_to_string(p("graph.html")).unwrap();
         let line = html.lines().find(|l| l.starts_with("const RAW_NODES = "));
         line.unwrap().to_string()
@@ -76,4 +76,36 @@ fn html_marks_the_nodes_with_a_lesson() {
         assert!(nodes.contains(want), "{want} not in {nodes}");
     }
     assert_eq!(nodes.matches(r#""borderWidth":3"#).count(), 2, "{nodes}");
+}
+
+/// Upstream `test_html_theme.py` (#5788, #6073): the Hulls box and the legend groups.
+#[test]
+fn html_hulls_toggle_and_legend_groups() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let page = |hyperedges: usize, hulls| {
+        let h = vec![r#"{"id":"h","label":"H","nodes":["a","b"]}"#; hyperedges].join(",");
+        let g = format!(
+            r#"{{"nodes":[{{"id":"a","community":0}},{{"id":"b","community":1}}],"links":[],"hyperedges":[{h}]}}"#
+        );
+        fs::write(p("graph.json"), g).unwrap();
+        html_from_json(&p("graph.json"), &p("none"), &p("o.html"), 5000, hulls).unwrap();
+        fs::read_to_string(p("o.html")).unwrap()
+    };
+    let on = r#"id="hulls-cb" checked onchange="toggleHulls(this.checked)""#;
+    let off = r#"id="hulls-cb" onchange="toggleHulls(this.checked)""#;
+    for (n, hulls, control, show) in [
+        (1, None, on, "true"),
+        (1, Some(false), off, "false"),
+        (500, None, off, "false"),
+        (500, Some(true), on, "true"),
+    ] {
+        let html = page(n, hulls);
+        assert!(html.contains(control), "{n} {hulls:?}");
+        assert!(html.contains(&format!("let showHulls = {show};")));
+    }
+    let html = page(0, None);
+    assert!(!html.contains(r#"id="hulls-cb""#) && !html.contains("@@"));
+    assert!(html.contains("enableLegendGrouping(legendEl, toggleAllCommunities);"));
+    assert!(html.contains(r"label.split(/\s+/, 2)"));
 }

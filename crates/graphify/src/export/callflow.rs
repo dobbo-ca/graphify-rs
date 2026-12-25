@@ -473,7 +473,7 @@ fn mermaid_init(scale: f64) -> String {
     let s = s.clamp(0.65, 1.8);
     let r = |v: f64| (v * s).round_ties_even();
     format!(
-        "%%{{init: {{\"theme\": \"dark\", \"themeVariables\": {{\"fontSize\": \"{:.1}px\", \
+        "%%{{init: {{\"theme\": \"dark\", \"maxTextSize\": 250000, \"themeVariables\": {{\"fontSize\": \"{:.1}px\", \
          \"fontFamily\": \"Segoe UI, system-ui, sans-serif\", \"primaryColor\": \"#1e293b\", \
          \"primaryTextColor\": \"#e2e8f0\", \"primaryBorderColor\": \"#38bdf8\", \
          \"secondaryColor\": \"#0f172a\", \"tertiaryColor\": \"#334155\", \

@@ -563,3 +563,163 @@ fn a_require_anywhere_in_a_function_is_the_functions_import() {
     let none = "const mods = [require(name), require.resolve('./h.cjs'), o.require('./h.cjs')];";
     assert_eq!(imports(none), Vec::<String>::new());
 }
+
+/// The `(target file, method)` calls of `run()` in `main.ts`, which holds `src`, beside a
+/// `base.ts` with the classes `Base` and `Child`.
+fn made(src: &str) -> Vec<String> {
+    let (_, calls) = graph(&[
+        (
+            "base.ts",
+            "export class Base { ping() { return 1; } }\nexport class Child extends Base {}\n",
+        ),
+        ("main.ts", src),
+    ]);
+    (calls.into_iter())
+        .filter(|(s, t)| s.ends_with("run()") && t.ends_with(".ping()"))
+        .map(|(_, t)| t)
+        .collect()
+}
+
+// Upstream 0.9.133 `test_ts_new_chained_calls.py` (#863).
+#[test]
+fn a_method_called_on_a_new_expression_binds_to_its_class() {
+    for src in [
+        "import { Base } from './base';\nexport function run() { return new Base().ping(); }",
+        "import { Base } from './base';\nexport function run() { return (new Base()).ping(); }",
+        "import { Base as B } from './base';\nexport function run() { return new B().ping(); }",
+        "import { Child } from './base';\nexport function run() { return new Child().ping(); }",
+        "import * as ns from './base';\nexport function run() { return new ns.Base().ping(); }",
+        "import * as ns from './base';\n\
+         export function run() { const Base = 1; return new ns.Base().ping(); }",
+    ] {
+        assert_eq!(made(src), ["base.ts:Base.ping()"], "{src}");
+    }
+    assert_eq!(
+        made("class Own { ping() {} }\nexport function run() { return new Own().ping(); }"),
+        ["Own.ping()"]
+    );
+    for src in [
+        "import { Base } from './base';\nexport function run(Base) { return new Base().ping(); }",
+        "import * as ns from './base';\nexport function run(ns) { return new ns.Base().ping(); }",
+        "export function run() { return new Base().ping(); }",
+        "import { Child } from './base';\nimport { Base } from 'ext';\n\
+         export function run() { return new Base().ping(); }",
+        "import { Base } from './base';\nimport * as ext from 'ext';\n\
+         export function run() { return new ext.Base().ping(); }",
+        "import { Base } from './base';\n\
+         export class R { Base = Base; run() { return new this.Base().ping(); } }",
+        "import { Base } from './base';\nexport function run(base) { return new base().ping(); }",
+    ] {
+        assert!(made(src).is_empty(), "{src}: {:?}", made(src));
+    }
+}
+
+/// The callers of a `doThing()` where `make` is a member of the class `Svc` of `svc.ts`.
+fn factory_callers(make: &str, src: &str) -> Vec<String> {
+    let svc = format!(
+        "export class Svc {{ {make} doThing() {{}} }}\nexport class Other {{ doThing() {{}} }}\n"
+    );
+    let (_, calls) = graph(&[("svc.ts", &svc), ("use.ts", src)]);
+    (calls.into_iter())
+        .filter(|(_, t)| t.ends_with(".doThing()"))
+        .map(|(s, t)| format!("{s} {t}"))
+        .collect()
+}
+
+// Upstream 0.9.133 `test_ts_receiver_member_calls.py` (#5889, #6274; #863).
+#[test]
+fn a_static_factory_types_its_receiver() {
+    let local = "import { Svc } from './svc';\n\
+                 export function run() { const s = Svc.make(); return s.doThing(); }";
+    let module = "import { Svc } from './svc';\nconst s = Svc.make();\n\
+                  export function run() { return s.doThing(); }";
+    for make in [
+        "static make(): Svc { return pick(); }",
+        "static make(): Svc | null { return pick(); }",
+        "static make() { return new Svc(); }",
+        "static make() { return this._i || (this._i = new Svc()); }",
+        "static make() { return this._i ?? (this._i = new Svc()); }",
+        "static make(x) { return x ? new Svc(1) : new Svc(2); }",
+    ] {
+        for src in [local, module] {
+            let got = factory_callers(make, src);
+            assert_eq!(got, ["run() svc.ts:Svc.doThing()"], "{make} {src}");
+        }
+    }
+    for make in [
+        "static make(x) { return x ? new Svc() : new Other(); }",
+        "static make() { return pick() || new Svc(); }",
+        "static async make() { return new Svc(); }",
+        "static get make() { return new Svc(); }",
+        "static make<Svc>(): Svc { return pick(); }",
+        "static make(a: 1): Svc; static make(a: 2): Other; static make(a: any): Svc { return pick(); }",
+        "make(): Svc { return new Svc(); }",
+    ] {
+        let got = factory_callers(make, local);
+        assert!(got.is_empty(), "{make}: {got:?}");
+    }
+    let make = "static make(): Svc { return new Svc(); }";
+    for src in [
+        "import { Svc } from './svc';\n\
+         export function run(Svc) { const s = Svc.make(); return s.doThing(); }",
+        "import { Svc } from 'ext';\nimport { Other } from './svc';\n\
+         export function run() { const s = Svc.make(); return s.doThing(); }",
+        "import { Svc } from './svc';\nconst factory = { make(): Svc { return new Svc(); } };\n\
+         const s = factory.make();\nexport function run() { return s.doThing(); }",
+    ] {
+        let got = factory_callers(make, src);
+        assert!(got.is_empty(), "{src}: {got:?}");
+    }
+}
+
+/// Whether `x || (x = new Svc())` types the result of the factory: only an `x` that can hold
+/// nothing else does.
+#[test]
+fn a_kept_instance_is_its_class_only_when_nothing_else_is_stored() {
+    let calls = |src: &str| -> Vec<String> {
+        let src = format!(
+            "class Svc {{ go() {{}} }}\nclass Other {{ go() {{}} }}\n{src}\n\
+             export function run() {{ const s = make(); return s.go(); }}\n\
+             export function run2() {{ const s = R.make(); return s.go(); }}\n"
+        );
+        let (_, calls) = graph(&[("a.ts", &src)]);
+        (calls.into_iter())
+            .filter(|(_, t)| t.ends_with(".go()"))
+            .map(|(s, t)| format!("{s} {t}"))
+            .collect()
+    };
+    for src in [
+        "let cur; function make() { return cur || (cur = new Svc()); }",
+        "let cur: Svc | null = null; function make() { return cur ?? (cur = new Svc()); }\n\
+         function reset() { cur = undefined; }",
+    ] {
+        assert_eq!(calls(src), ["run() Svc.go()"], "{src}");
+    }
+    for src in [
+        "class R { static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static #i; static make() { return this.#i ?? (this.#i = new Svc()); } }",
+        "class R extends B { static i = null; static make() { return R.i || (R.i = new Svc()); } }",
+    ] {
+        assert_eq!(calls(src), ["run2() Svc.go()"], "{src}");
+    }
+    for src in [
+        "function make(l) { return l || (l = new Svc()); }",
+        "function make(l: Other) { return l ?? (l = new Svc()); }",
+        "let cur = new Other(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; cur = pick(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; [cur] = pick(); function make() { return cur || (cur = new Svc()); }",
+        "let cur; cur ||= new Other(); function make() { return cur || (cur = new Svc()); }",
+        "declare let cur; function make() { return cur || (cur = new Svc()); }",
+        "function make() { return cur || (cur = new Svc()); }",
+        "import { o } from './o'; function make() { return o.i || (o.i = new Svc()); }",
+        "class R { static make(v: Other) { return v ?? (v = new Svc()); } }",
+        "let cur = new Other(); class R { static make() { return cur || (cur = new Svc()); } }",
+        "class R { static i = new Other(); static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static get i() { return pick(); } static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static make() { return R.i || (R.i = new Svc()); } }\nR.i = pick();",
+        "class R extends B { static make() { return R.i || (R.i = new Svc()); } }",
+        "class R { static make() { return Q.i || (Q.i = new Svc()); } }",
+    ] {
+        assert!(calls(src).is_empty(), "{src}: {:?}", calls(src));
+    }
+}

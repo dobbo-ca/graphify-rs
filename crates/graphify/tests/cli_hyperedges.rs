@@ -228,3 +228,22 @@ fn update_splits_the_cached_concepts_c_cpp_and_csharp() {
     check(&graph, "one", "concept_cplusplus");
     check(&graph, "two", "concept_cplusplus");
 }
+
+/// Upstream #5788: `--no-hulls`, else `viz_hulls` of `.graphifyrc`.
+#[test]
+fn export_html_hides_the_hulls_on_request() {
+    let d = common::TempDir::new();
+    d.write(
+        "graphify-out/graph.json",
+        r#"{"nodes":[{"id":"a","community":0},{"id":"b","community":0}],"links":[],"hyperedges":[{"id":"h","nodes":["a","b"]}]}"#,
+    );
+    let show = |args: &[&str]| {
+        common::ok_in(d.path(), args, &[]);
+        let html = std::fs::read_to_string(d.path().join("graphify-out/graph.html")).unwrap();
+        html.contains("let showHulls = true;")
+    };
+    assert!(show(&["export", "html"]));
+    assert!(!show(&["export", "html", "--no-hulls"]));
+    d.write(".graphifyrc", "viz_hulls = off\n");
+    assert!(!show(&["export", "html"]));
+}

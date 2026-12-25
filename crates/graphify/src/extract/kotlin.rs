@@ -10,7 +10,7 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
-use super::extract::{Def, Result};
+use super::extract::{Def, INDIRECT_RECV, Result};
 use super::golang::field_text;
 use super::kotlin_calls::{KtFile, KtNames, KtSig, call_line, lambda_call};
 use super::resolve::MD_BUILTIN_GLOBALS;
@@ -52,18 +52,64 @@ static KT_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
-    KT_CALL_KINDS
-        .get_or_init(|| arborist_grammars::kotlin::language().kind_mask(&["call_expression"]));
+    KT_CALL_KINDS.get_or_init(|| {
+        arborist_grammars::kotlin::language().kind_mask(&["call_expression", "callable_reference"])
+    });
 }
 
 /// Go `extractKotlin`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
+    let blanked = kt_blank_backing_fields(src);
+    let src = blanked.as_deref().unwrap_or(src);
     parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
         b.kt_file = KtFile::new(root, src);
         b.kt_top(root, false, src);
         b.res
     })
+}
+
+/// Upstream `_normalize_kotlin_explicit_backing_fields` (#866): `src` with the keyword of each
+/// explicit backing field (a line `field = ...`, Kotlin 2.2) that is in an `ERROR` node blanked, when
+/// it parses with no error then. The grammar does not know them and loses the rest of the file.
+pub(super) fn kt_blank_backing_fields(src: &[u8]) -> Option<Vec<u8>> {
+    let lang = arborist_grammars::kotlin::language();
+    let mut at = 0;
+    let mut fields: Vec<(usize, usize)> = Vec::new(); // row, byte of `field`
+    for (row, l) in src.split(|b| *b == b'\n').enumerate() {
+        let blank = |l: &[u8]| l.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        let indent = blank(l);
+        if let Some(rest) = l[indent..].strip_prefix(b"field")
+            && rest[blank(rest)..].starts_with(b"=")
+        {
+            fields.push((row, at + indent));
+        }
+        at += l.len() + 1;
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    crate::ts::parse(src, lang, |root| {
+        let mut stack = vec![root];
+        let mut errors = Vec::new();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "ERROR" {
+                errors.push(n.start_position().row as usize..=n.end_position().row as usize);
+            } else if n.has_error() {
+                stack.extend(kt_children(n));
+            }
+        }
+        fields.retain(|(row, _)| errors.iter().any(|e| e.contains(row)));
+    })?;
+    if fields.is_empty() {
+        return None;
+    }
+    let mut out = src.to_vec();
+    for (_, at) in fields {
+        out[at..at + b"field".len()].fill(b' ');
+    }
+    let clean = crate::ts::parse(&out, lang, |root| !root.has_error())?;
+    clean.then_some(out)
 }
 
 impl Builder {
@@ -99,6 +145,14 @@ impl Builder {
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &format!("{name}()"), line(n));
+        // D-566: `fun Fallback.icon()`.
+        let kids = kt_children(n);
+        if let Some(dot) = kids.iter().position(|c| c.kind() == ".")
+            && let Some(t) = dot.checked_sub(1).map(|i| kids[i])
+        {
+            let ovl = format!("e\t{id}\t{}", kt_type_name(t, src));
+            self.res.java_ovl.push(ovl);
+        }
         self.kt_signature(&id, n, &HashSet::new(), src);
         self.kt_calls(n, &id, None, src);
     }
@@ -467,8 +521,15 @@ impl Builder {
 
     /// Go `ktImport` records the dotted path of an `import` directive as an import spec.
     fn kt_import(&mut self, n: Node<'_>, src: &[u8]) {
-        // D-181: upstream `extract.py:1431-1433` makes no edge for a wildcard import.
+        // D-181: upstream `extract.py:1431-1433` makes no edge for a wildcard import. D-566: the
+        // resolver looks a type up in the package, as Java's `w spec` (D-166).
         if (0..n.child_count()).any(|i| n.child(i).is_some_and(|c| c.kind() == "*")) {
+            if let Some(p) =
+                kt_first(n, "qualified_identifier").or_else(|| kt_first(n, "identifier"))
+            {
+                let wild = format!("w {}", node_text(p, src));
+                self.res.java_ovl.push(wild);
+            }
             return;
         }
         for i in 0..n.child_count() {
@@ -582,6 +643,25 @@ impl Builder {
             if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
                 return true;
             }
+            if c.kind() == "callable_reference" {
+                // D-566: `::name`, a function handed over to be called later.
+                let parts: Vec<_> = kt_children(c)
+                    .into_iter()
+                    .filter(|n| n.is_named())
+                    .collect();
+                if let [name] = parts[..]
+                    && name.kind() == "identifier"
+                    && !names.binds(&node_text(name, src), c)
+                {
+                    let name = node_text(name, src);
+                    if in_companion {
+                        let ovl = format!("c\t{}\tc\t0", self.res.calls.len());
+                        self.res.java_ovl.push(ovl);
+                    }
+                    self.call_recv(caller_id, &name, INDIRECT_RECV, line(c));
+                }
+                return true;
+            }
             let lambdas = wrapped.remove(&(c.start_byte(), c.end_byte()));
             let lambdas = lambdas.unwrap_or(0);
             if let Some(call) = lambda_call(c) {
@@ -617,6 +697,15 @@ impl Builder {
                         && owner != Some(&*node_text(nm, src))
                     {
                         let mut recv = recv_text(Some(callee), Some(nm), src);
+                        // D-566: `!rule.ready()` parses as `(!rule).ready()`: a prefix operator is
+                        // applied to the result.
+                        let operand = recv.trim_start_matches(['!', '-', '+', ' ']);
+                        if operand.starts_with(gostd::unicode::is_letter) {
+                            recv = operand.to_string();
+                        }
+                        if recv.starts_with("super<") {
+                            recv.retain(|c| !gostd::unicode::is_space(c));
+                        }
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
                         // that type.
                         let t = match recv.strip_prefix("this.") {
@@ -637,8 +726,9 @@ impl Builder {
                                     None => scope.and_then(|s| s.declared(head)).cloned(),
                                 };
                                 // A value hides the object or class of its name.
+                                // One of the first name of `pkg.Type` hides the package (D-566).
                                 if t.as_ref().is_some_and(|t| t.is_empty() || end.is_some())
-                                    && kt_upper(head)
+                                    && recv.split('.').any(kt_upper)
                                 {
                                     return true;
                                 }
@@ -940,6 +1030,9 @@ impl Builder {
                     field = true;
                 }
             }
+            if field {
+                self.kt_prop_name(type_id, p, src);
+            }
             if let Some(t) = kt_type_of(p)
                 && field
             {
@@ -954,9 +1047,16 @@ impl Builder {
         let mut t = kt_type_of(p);
         if let Some(v) = kt_first(p, "variable_declaration") {
             t = kt_type_of(v);
+            self.kt_prop_name(type_id, v, src);
         }
         self.kt_type_refs(type_id, t, skip, src);
         self.kt_annotations(type_id, p, true, src);
+    }
+
+    /// D-566: the property `d` of a type hides the object and the function of its name.
+    fn kt_prop_name(&mut self, type_id: &str, d: Node<'_>, src: &[u8]) {
+        let ovl = format!("v\t{type_id}\t{}", kt_entry_name(d, src));
+        self.res.java_ovl.push(ovl);
     }
 
     /// Go `ktSignature` records the parameter and return types and the annotations of function

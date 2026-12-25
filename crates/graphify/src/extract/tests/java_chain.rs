@@ -339,7 +339,7 @@ fn test_java_anonymous_class_without_node() {
 }
 
 // Only the members of an anonymous class take its calls: one in a field initialiser or an
-// initialiser block (a `{{ }}` map), its own or a member type's, stays the method's.
+// initialiser block (a `{{ }}` map) of its own stays the method's.
 #[test]
 fn test_java_anonymous_class_initialiser_calls() {
     let src = "class A {\n\
@@ -365,7 +365,8 @@ fn test_java_anonymous_class_initialiser_calls() {
             ("A.use()", "calls", "A.compute()"),
             ("A.use()", "calls", "A.field()"),
             ("A.use()", "calls", "A.block()"),
-            ("A.use()", "calls", "A.memberField()"),
+            // A member type has the calls of its own initializers (D-566).
+            ("M", "calls", "A.memberField()"),
             ("Base.go()", "calls", "A.other()"),
             ("M.mm()", "calls", "A.inMember()"),
         ],

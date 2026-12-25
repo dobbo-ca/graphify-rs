@@ -332,7 +332,7 @@ fn unqualified_type_does_not_bind_to_an_interface_of_another_package() {
         ),
     ]);
     assert!(
-        no_call_to(&edges, "pg/store.go:Use()", "Put()"),
+        no_call_to(&edges, "pg/store.go:Use()", "Store.Put()"),
         "{edges:?}"
     );
     // f10: a wrapper of an outside type is no `cache.Client`.
@@ -408,7 +408,7 @@ fn external_test_package_does_not_bind_to_the_interface_of_the_package_under_tes
         ),
     ]);
     assert!(
-        no_call_to(&edges, "store/store_test.go:use()", "Put()"),
+        no_call_to(&edges, "store/store_test.go:use()", "Store.Put()"),
         "{edges:?}"
     );
 }

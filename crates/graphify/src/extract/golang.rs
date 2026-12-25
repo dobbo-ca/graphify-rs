@@ -7,7 +7,7 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::builder::{
-    Builder, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
+    Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
 };
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::lua::first_named;
@@ -24,6 +24,13 @@ pub(crate) const GO_FIELD_RECV: char = '\x01';
 
 /// Ends the `go_typed` entry of a receiver whose name or type name the function may declare anew.
 pub(crate) const GO_UNSURE: char = '\x01';
+
+/// #867: after `INDIRECT_RECV`, marks a method value stored in a composite literal, not passed.
+pub(crate) const GO_STORED_RECV: char = '\x03';
+
+/// #867: begins a type that is the first result of the function that follows: `()newT`, or
+/// `()import/path.NewT`. Ends the name of a function in [`Result::go_vars`].
+pub(crate) const GO_CALLED: &str = "()";
 
 /// Go `goPredeclared` holds the predeclared types, which are no corpus symbols.
 static GO_PREDECLARED: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -239,7 +246,10 @@ fn go_file(
                     let name = field_text(n, "name", src);
                     if n.child_by_field_name("type_parameters").is_some() {
                         b.go_generic.insert(name.clone());
-                        rets.insert(format!("{name}{GO_GENERIC_FN}"), String::new());
+                    }
+                    let made = go_first_result(n, src, &pkgs);
+                    if !made.is_empty() {
+                        b.res.go_vars.push(format!("{name}{GO_CALLED} {made}"));
                     }
                     rets.insert(name, go_type_qual(n.child_by_field_name("result"), src));
                 }
@@ -279,7 +289,7 @@ fn go_file(
             // step aside for a node that owns their id.
             for n in pass() {
                 if n.kind() == "const_declaration" || n.kind() == "var_declaration" {
-                    b.go_values(n, src, &pkgs, &rets, &local_types);
+                    b.go_values(n, src, &pkgs, &local_types);
                 }
             }
             // D-136: the initialiser of a package-level var runs at package init, with no
@@ -430,6 +440,7 @@ impl Builder {
             }
             let id = self.id(&[&name]);
             self.def(&id, &name, &name, line(c));
+            self.res.go_fields.push(format!("{name} = "));
             let skip = go_type_params(c.child_by_field_name("type_parameters"), "identifier", src);
             let Some(t) = c.child_by_field_name("type") else {
                 continue;
@@ -443,16 +454,17 @@ impl Builder {
                         // An unnamed field embeds its type (D-237) and references that
                         // type's arguments.
                         if f.child_by_field_name("name").is_some() {
-                            let ft = go_field_type(f.child_by_field_name("type"), src, pkgs);
-                            if !ft.is_empty() && !skip.contains(ft.as_str()) {
-                                for k in 0..f.named_child_count() {
-                                    if let Some(fi) = f.named_child(k)
-                                        && fi.kind() == "field_identifier"
-                                    {
-                                        self.res
-                                            .go_fields
-                                            .push(format!("{name} {} {ft}", node_text(fi, src)));
-                                    }
+                            let mut ft = go_field_type(f.child_by_field_name("type"), src, pkgs);
+                            if skip.contains(ft.as_str()) {
+                                ft.clear();
+                            }
+                            for k in 0..f.named_child_count() {
+                                if let Some(fi) = f.named_child(k)
+                                    && fi.kind() == "field_identifier"
+                                {
+                                    self.res
+                                        .go_fields
+                                        .push(format!("{name} {} {ft}", node_text(fi, src)));
                                 }
                             }
                             self.go_refs(
@@ -465,6 +477,7 @@ impl Builder {
                             );
                         } else {
                             let ft = f.child_by_field_name("type");
+                            self.go_embedded(&name, ft, src, pkgs);
                             self.go_embed(&id, ft, &skip, src, line(f), pkgs);
                             self.go_type_args(&id, f, &skip, src, pkgs);
                         }
@@ -487,6 +500,7 @@ impl Builder {
                                 r.context = "type_constraint".into();
                             }
                         } else {
+                            self.go_embedded(&name, e.named_child(0), src, pkgs);
                             self.go_embed(&id, e.named_child(0), &skip, src, line(e), pkgs);
                             self.go_type_args(&id, e, &skip, src, pkgs);
                         }
@@ -504,7 +518,6 @@ impl Builder {
         n: Node<'_>,
         src: &[u8],
         pkgs: &HashMap<String, String>,
-        rets: &HashMap<String, String>,
         types: &HashSet<String>,
     ) {
         let no_skip = HashSet::new();
@@ -542,7 +555,7 @@ impl Builder {
                 }
             }
             if !is_const {
-                for (name, t, _) in go_spec_types(s, src, pkgs, rets) {
+                for (name, t, _) in go_spec_types(s, src, pkgs) {
                     self.res.go_vars.push(format!("{name} {t}"));
                 }
             }
@@ -776,6 +789,21 @@ impl Builder {
         self.go_signature(&mid, m, skip, src, pkgs);
     }
 
+    /// #867: `owner` embeds the type t, which is also its field of the name of t.
+    fn go_embedded(
+        &mut self,
+        owner: &str,
+        t: Option<Node<'_>>,
+        src: &[u8],
+        pkgs: &HashMap<String, String>,
+    ) {
+        let typ = go_field_type(t, src, pkgs);
+        let name = t.map(|t| base_type_name(&node_text(t, src)));
+        let name = name.unwrap_or_default();
+        let name = name.trim_start_matches('*');
+        (self.res.go_fields).push(format!("{owner} +{name} {typ}"));
+    }
+
     /// D-237: an `embeds` edge from id to the embedded type t, without its type arguments.
     fn go_embed(
         &mut self,
@@ -928,8 +956,8 @@ impl Builder {
     /// or `var` (`x Foo`, `x *Foo`, `x pkg.Foo`), a composite literal (`x := Foo{}`,
     /// `x := &Foo{}`) or a call to a function in rets (`x := newFoo()`). A local also
     /// declared with anything else, range and type switch included, maps to "".
-    // ponytail: one flat scope per function, and rets only knows this file, so
-    // `x := pkg.New()` is untyped; that needs return types across files.
+    // ponytail: one flat scope per function; [`GoDecls`] types what this map leaves, such as
+    // `x := pkg.New()`.
     fn go_calls(
         &mut self,
         func: Node<'_>,
@@ -946,16 +974,20 @@ impl Builder {
             func.child_by_field_name("body").map(|b| b.start_byte())
         };
         // The scope is flat, so a receiver is typed only once every local is seen.
-        struct Site {
+        struct Site<'t> {
             callee: String,
             recv: String,
             loc: Loc,
             member: bool,
             /// D-152: a method value passed as an argument, not a call.
             value: bool,
+            /// #867: a method value stored in a composite literal.
+            stored: bool,
+            /// #867: the type of a receiver `T{}`, `(&T{})` or `newT()`, and where it is written.
+            made: Option<(String, Node<'t>)>,
             at: u32,
         }
-        let mut sites: Vec<Site> = Vec::new();
+        let mut sites: Vec<Site<'_>> = Vec::new();
         let mut types: HashMap<String, String> = HashMap::new();
         // Type names and variables that the function declares in a way `types` does not follow.
         let mut unsure: HashSet<String> = HashSet::new();
@@ -980,7 +1012,7 @@ impl Builder {
         }
         let mask = *GO_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(Some(func), mask, |c| {
-            decls.visit(c, src, &self.go_imps, rets);
+            decls.visit(c, src, &self.go_imps);
             match c.kind() {
                 "call_expression" => {
                     let Some(f) = c.child_by_field_name("function") else {
@@ -996,6 +1028,8 @@ impl Builder {
                             loc: line(c),
                             member: false,
                             value: false,
+                            stored: false,
+                            made: None,
                             at: c.start_byte(),
                         }),
                         "selector_expression" => {
@@ -1006,6 +1040,12 @@ impl Builder {
                                     loc: line(c),
                                     member: true,
                                     value: false,
+                                    stored: false,
+                                    made: go_made(
+                                        f.child_by_field_name("operand"),
+                                        src,
+                                        &self.go_imps,
+                                    ),
                                     at: c.start_byte(),
                                 });
                             }
@@ -1025,9 +1065,43 @@ impl Builder {
                                     loc: line(c),
                                     member: true,
                                     value: true,
+                                    stored: false,
+                                    made: go_made(
+                                        a.child_by_field_name("operand"),
+                                        src,
+                                        &self.go_imps,
+                                    ),
                                     at: c.start_byte(),
                                 });
                             }
+                        }
+                    }
+                }
+                // #867: `[]Handler{s.Health}`, `Route{H: s.Health}`; a key is no value.
+                "literal_value" if body_start.is_some_and(|s| c.start_byte() >= s) => {
+                    for e in go_named(c) {
+                        let mut v = Some(e);
+                        if e.kind() == "keyed_element" {
+                            v = go_named(e).pop();
+                        }
+                        while let Some(p) = v.filter(|v| {
+                            matches!(v.kind(), "literal_element" | "parenthesized_expression")
+                        }) {
+                            v = go_named(p).pop();
+                        }
+                        if let Some(v) = v.filter(|v| v.kind() == "selector_expression")
+                            && let Some(name) = v.child_by_field_name("field")
+                        {
+                            sites.push(Site {
+                                callee: node_text(name, src).into_owned(),
+                                recv: recv_text(Some(v), Some(name), src),
+                                loc: line(v),
+                                member: true,
+                                value: true,
+                                stored: true,
+                                made: go_made(v.child_by_field_name("operand"), src, &self.go_imps),
+                                at: v.start_byte(),
+                            });
                         }
                     }
                 }
@@ -1168,14 +1242,24 @@ impl Builder {
             } else {
                 known = false;
             }
-            if c.value && !known {
+            // D-261: the resolver takes this type only when the name binds nothing.
+            let var = if known {
+                None
+            } else if let Some((t, written)) = c.made {
+                (!decls.hides(written, src)).then_some(t)
+            } else {
+                decls.receiver(&recv, c.at, src, &self.go_imps)
+            };
+            if c.value && !known && var.is_none() {
                 continue;
+            }
+            if c.stored {
+                recv.insert(0, GO_STORED_RECV);
             }
             if c.value {
                 recv.insert_str(0, INDIRECT_RECV);
             }
-            // D-261: the resolver takes this type only when the name binds nothing.
-            if !known && let Some(t) = decls.receiver(&recv, c.at, src, &self.go_imps) {
+            if let Some(t) = var {
                 let at = self.res.calls.len();
                 self.res.go_recvs.push(format!("{at} {t}"));
             }
@@ -1207,11 +1291,7 @@ impl Builder {
     }
 }
 
-/// Ends the name of a generic function in the map of result types: its result can be one of its
-/// type parameters.
-const GO_GENERIC_FN: char = '[';
-
-/// D-261: a local `var x = T{}`.
+/// D-261: a local `var x = T{}` or (#867) `x := newT()`.
 struct GoVar<'t> {
     typ: String,
     /// The type or the called function as written: a local of a name in it hides the type.
@@ -1232,20 +1312,18 @@ impl<'t> GoDecls<'t> {
     }
 
     /// Records what the node c declares.
-    fn visit(
-        &mut self,
-        c: Node<'t>,
-        src: &[u8],
-        pkgs: &HashMap<String, String>,
-        rets: &HashMap<String, String>,
-    ) {
+    fn visit(&mut self, c: Node<'t>, src: &[u8], pkgs: &HashMap<String, String>) {
         let names = match c.kind() {
-            "var_spec" => {
+            "var_spec" | "short_var_declaration" => {
                 let mut up = c.parent();
                 while let Some(p) = up
                     && !matches!(
                         p.kind(),
                         "block"
+                            | "if_statement"
+                            | "for_statement"
+                            | "expression_switch_statement"
+                            | "type_switch_statement"
                             | "expression_case"
                             | "type_case"
                             | "communication_case"
@@ -1256,7 +1334,7 @@ impl<'t> GoDecls<'t> {
                 }
                 // None: a package variable.
                 if let Some(scope) = up {
-                    for (name, typ, written) in go_spec_types(c, src, pkgs, rets) {
+                    for (name, typ, written) in go_spec_types(c, src, pkgs) {
                         let var = written.filter(|_| !typ.is_empty()).map(|written| GoVar {
                             typ,
                             written,
@@ -1276,9 +1354,7 @@ impl<'t> GoDecls<'t> {
             | "variadic_parameter_declaration"
             | "type_parameter_declaration"
             | "const_spec" => Some(c),
-            "range_clause" | "short_var_declaration" | "receive_statement" => {
-                c.child_by_field_name("left")
-            }
+            "range_clause" | "receive_statement" => c.child_by_field_name("left"),
             "type_switch_statement" => c.child_by_field_name("alias"),
             _ => return,
         };
@@ -1290,6 +1366,16 @@ impl<'t> GoDecls<'t> {
                 self.add(node_text(v, src).into_owned(), None);
             }
         }
+    }
+
+    /// Whether the function declares a name of the type or function `written`.
+    fn hides(&self, written: Node<'_>, src: &[u8]) -> bool {
+        let mut hidden = false;
+        walk(Some(written), |n| {
+            hidden |= n.child_count() == 0 && self.0.contains_key(&*node_text(n, src));
+            !hidden
+        });
+        hidden
     }
 
     /// The type of the receiver recv of a call at the byte `at`: of a local `var` whose every
@@ -1308,75 +1394,100 @@ impl<'t> GoDecls<'t> {
         };
         let vars: Vec<&GoVar<'_>> = vars.iter().map(Option::as_ref).collect::<Option<_>>()?;
         let typ = &vars.first()?.typ;
-        let mut hidden = false;
-        for v in &vars {
-            walk(Some(v.written), |n| {
-                hidden |= n.child_count() == 0 && self.0.contains_key(&*node_text(n, src));
-                !hidden
-            });
-        }
-        (!hidden
+        (!vars.iter().any(|v| self.hides(v.written, src))
             && vars.iter().all(|v| v.typ == *typ)
             && vars.iter().any(|v| v.from <= at && at < v.to))
         .then(|| typ.clone())
     }
 }
 
-/// D-261: each name a `var_spec` declares, its type as `go_field_type` gives it ("" when unknown)
-/// and the node that names the type: the declared type, else a composite literal (`T{}`,
-/// `&T{}`) or a call to a function in rets.
+/// The named children of n, without the comments.
+fn go_named<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+    (0..n.named_child_count())
+        .filter_map(|i| n.named_child(i))
+        .filter(|c| c.kind() != "comment")
+        .collect()
+}
+
+/// #867: the type of the value `T{}`, `(&T{})`, `newT()` or `pkg.NewT()`, as [`go_field_type`]
+/// gives it or a [`GO_CALLED`] function, and the node that names the type or the function.
+fn go_made<'t>(
+    e: Option<Node<'t>>,
+    src: &[u8],
+    pkgs: &HashMap<String, String>,
+) -> Option<(String, Node<'t>)> {
+    let mut e = e?;
+    loop {
+        e = match e.kind() {
+            "parenthesized_expression" => go_named(e).pop()?,
+            "unary_expression" if field_text(e, "operator", src) == "&" => {
+                e.child_by_field_name("operand")?
+            }
+            _ => break,
+        };
+    }
+    let (typ, at) = match e.kind() {
+        "composite_literal" => {
+            let t = e.child_by_field_name("type")?;
+            (go_field_type(Some(t), src, pkgs), t)
+        }
+        "call_expression" => {
+            let f = e.child_by_field_name("function")?;
+            let typ = match f.kind() {
+                // With a dot import it may be a function of that package.
+                "identifier" if !pkgs.contains_key(".") => {
+                    format!("{GO_CALLED}{}", node_text(f, src))
+                }
+                "selector_expression" => {
+                    let path = pkgs.get(&field_text(f, "operand", src))?;
+                    format!("{GO_CALLED}{path}.{}", field_text(f, "field", src))
+                }
+                _ => return None,
+            };
+            (typ, f)
+        }
+        _ => return None,
+    };
+    (!typ.is_empty()).then_some((typ, at))
+}
+
+/// #867: the type of the first result of the function n, "" when that is a type parameter.
+fn go_first_result(n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) -> String {
+    let mut t = n.child_by_field_name("result");
+    if let Some(list) = t.filter(|t| t.kind() == "parameter_list") {
+        let first = go_named(list).into_iter().next();
+        t = first.and_then(|p| p.child_by_field_name("type"));
+    }
+    let typ = go_field_type(t, src, pkgs);
+    let params = go_type_params(n.child_by_field_name("type_parameters"), "identifier", src);
+    if params.contains(&typ) {
+        return String::new();
+    }
+    typ
+}
+
+/// D-261: each name a `var_spec` or a `short_var_declaration` declares, its type as
+/// `go_field_type` gives it ("" when unknown) and the node that names the type: the declared
+/// type, else what [`go_made`] gives. One call gives several names its results: the first is typed.
 fn go_spec_types<'t>(
     spec: Node<'t>,
     src: &[u8],
     pkgs: &HashMap<String, String>,
-    rets: &HashMap<String, String>,
 ) -> Vec<(String, String, Option<Node<'t>>)> {
-    let named = |n: Node<'t>| -> Vec<Node<'t>> {
-        (0..n.named_child_count())
-            .filter_map(|i| n.named_child(i))
-            .filter(|c| c.kind() != "comment")
-            .collect()
-    };
-    let mut names = named(spec);
-    names.retain(|c| c.kind() == "identifier");
-    let values = spec
-        .child_by_field_name("value")
-        .map(named)
-        .filter(|v| v.len() == names.len());
+    let left = spec.child_by_field_name("left");
+    let mut names = go_named(left.unwrap_or(spec));
+    names.retain(|c| left.is_some() || c.kind() == "identifier");
+    let value = if left.is_some() { "right" } else { "value" };
+    let values = (spec.child_by_field_name(value)).map_or(Vec::new(), go_named);
     let type_of = |k: usize| -> Option<(String, Node<'t>)> {
         if let Some(t) = spec.child_by_field_name("type") {
             return Some((go_field_type(Some(t), src, pkgs), t));
         }
-        let mut e = values.as_ref()?[k];
-        if e.kind() == "unary_expression" && field_text(e, "operator", src) == "&" {
-            e = e.child_by_field_name("operand")?;
-            if e.kind() != "composite_literal" {
-                return None;
-            }
+        let call = k == 0 && values.len() == 1 && values[0].kind() == "call_expression";
+        if values.len() != names.len() && !call {
+            return None;
         }
-        match e.kind() {
-            "composite_literal" => {
-                let t = e.child_by_field_name("type")?;
-                Some((go_field_type(Some(t), src, pkgs), t))
-            }
-            "call_expression" => {
-                let f = e.child_by_field_name("function")?;
-                let name = node_text(f, src);
-                if rets.contains_key(&format!("{name}{GO_GENERIC_FN}")) {
-                    return None;
-                }
-                let (q, t) = rets.get(&*name)?.split_once(GO_TYPED_RECV)?;
-                let t = if !q.is_empty() {
-                    format!("{}.{t}", pkgs.get(q)?)
-                } else if pkgs.contains_key(".") {
-                    return None;
-                } else {
-                    t.to_string()
-                };
-                Some((t, f))
-            }
-            _ => None,
-        }
+        go_made(Some(values[k]), src, pkgs)
     };
     names
         .iter()
@@ -1590,6 +1701,7 @@ pub(super) fn register_kinds() {
         "variadic_parameter_declaration",
         "const_spec",
         "receive_statement",
+        "literal_value",
     ]));
 }
 

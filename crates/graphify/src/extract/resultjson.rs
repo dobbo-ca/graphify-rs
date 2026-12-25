@@ -223,6 +223,7 @@ impl Result {
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),
             (r#","PyFixtures":"#, &self.py_fixtures),
+            (r#","PyRebound":"#, &self.py_rebound),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
             (r#","JsWorkspaces":"#, &self.js_workspaces),
@@ -241,6 +242,9 @@ impl Result {
         }
         if self.over_budget {
             b.extend_from_slice(br#","OverBudget":true"#);
+        }
+        if self.error_line != 0 {
+            b.extend_from_slice(format!(r#","ErrorLine":{}"#, self.error_line).as_bytes());
         }
         if self.plain_c {
             b.extend_from_slice(br#","PlainC":true"#);

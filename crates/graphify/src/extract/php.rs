@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
-use gostd::strings::to_lower;
+use gostd::strings::{fields, to_lower, trim_space};
 
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
@@ -23,17 +23,62 @@ struct Cx {
     /// `Scope::MEMBER` accesses: (source id, scope class name, line). Resolved against the
     /// file's own types once the whole file is read.
     consts: Vec<(String, String, Loc)>,
-    /// #347: the class a receiver name (`$g`, `$this->g`) is written down as, first in the file
-    /// wins (upstream `_php_receiver_type_table`).
-    recv_types: HashMap<String, String>,
+    /// #347, #869: the class of a `$g` or `$this->g` receiver, by the end byte of its node.
+    recv_types: HashMap<u32, String>,
+    /// #869: the namespace read last, and its class imports: the lower-case local name to the
+    /// full one.
+    ns: String,
+    uses: HashMap<String, String>,
+}
+
+impl Cx {
+    /// The full name of the class written as `name`, without a leading `\`.
+    fn full_name(&self, name: &str) -> String {
+        if let Some(full) = name.strip_prefix('\\') {
+            return full.to_string();
+        }
+        let first = name.find('\\').unwrap_or(name.len());
+        match self.uses.get(&to_lower(&name[..first])) {
+            Some(full) => format!("{full}{}", &name[first..]),
+            None if self.ns.is_empty() => name.to_string(),
+            None => format!("{}\\{name}", self.ns),
+        }
+    }
+
+    /// The class imports of a `use` declaration, from its text: `use A\B, C as D;`,
+    /// `use A\{B, C as D};`.
+    fn import(&mut self, text: &str) {
+        let text = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let text = trim_space(text).trim_end_matches(';');
+        let text = trim_space(text).trim_end_matches('}');
+        let (prefix, list) = text.split_once('{').unwrap_or(("", text));
+        // `use function f;` imports no class.
+        let class = |s: &str| !matches!(to_lower(s).as_str(), "function" | "const");
+        if !fields(prefix).into_iter().all(class) {
+            return;
+        }
+        for clause in list.split(',') {
+            let words: Vec<&str> = fields(clause);
+            let (name, local) = match words[..] {
+                [name] => (name, name.rsplit('\\').next().unwrap_or(name)),
+                [name, as_, local] if to_lower(as_) == "as" => (name, local),
+                _ => continue,
+            };
+            let full = format!("{}{name}", trim_space(prefix));
+            let full = full.trim_start_matches('\\').to_string();
+            self.uses.insert(to_lower(local), full);
+        }
+    }
 }
 
 /// Go `extractPHP`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_php(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::php::language(), |root| {
         let mut b = Builder::new(rel);
-        let mut cx = Cx::default();
-        php_recv_types(root, &mut cx.recv_types, src);
+        let mut cx = Cx {
+            recv_types: php_recv_types(root, src),
+            ..Cx::default()
+        };
         php_items(&mut b, &mut cx, root, src);
         php_const_edges(&mut b, cx);
         b.res
@@ -63,13 +108,18 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
             | "interface_declaration"
             | "trait_declaration"
             | "enum_declaration" => php_type(b, cx, c, src),
-            "namespace_use_declaration" => php_use(b, c, src),
+            "namespace_use_declaration" => {
+                cx.import(&node_text(c, src));
+                php_use(b, c, src);
+            }
             "namespace_definition" => {
+                cx.ns = field_text(c, "name", src);
+                cx.uses.clear();
                 if let Some(body) = c.child_by_field_name("body") {
                     stack.push((body, 0));
                 }
             }
-            _ => php_closures(b, cx, Some(c), "", src),
+            _ => php_closures(b, cx, Some(c), None, src),
         }
     }
 }
@@ -84,8 +134,8 @@ fn php_func(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     b.def(&id, &name, &format!("{name}()"), line(n));
     php_signature(b, cx, &id, "", n, src);
     let body = n.child_by_field_name("body");
-    php_calls(b, cx, body, &id, "", src);
-    php_closures(b, cx, body, "", src);
+    php_calls(b, cx, body, &id, None, src);
+    php_closures(b, cx, body, None, src);
 }
 
 /// Go `phpType`: records a class/interface/trait/enum and the methods in its body, scoping each
@@ -97,6 +147,9 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     }
     let type_id = b.id(&[&name]);
     b.def(&type_id, &name, &name, line(n));
+    if let Some(d) = b.res.defs.last_mut() {
+        d.mods = cx.ns.as_str().into();
+    }
     php_bases(b, &type_id, n, src);
 
     let Some(body) = n.child_by_field_name("body") else {
@@ -145,8 +198,8 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         });
         php_signature(b, cx, &mid, &type_id, m, src);
         let mbody = m.child_by_field_name("body");
-        php_calls(b, cx, mbody, &mid, "", src);
-        php_closures(b, cx, mbody, &name, src);
+        php_calls(b, cx, mbody, &mid, None, src);
+        php_closures(b, cx, mbody, Some((&name, m)), src);
     }
 }
 
@@ -184,9 +237,17 @@ static PHP_CLOSURE_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// B45: a node for every `function () {}` and `fn () =>` under `n`, in document order, with the
 /// calls of its body (a nested closure's excepted) credited to it. A closure passed to a routing
-/// call is named `VERB /path`, any other `{closure#N}`; both are labelled `name()`.
-fn php_closures(b: &mut Builder, cx: &mut Cx, n: Option<Node<'_>>, owner: &str, src: &[u8]) {
+/// call is named `VERB /path`, any other `{closure#N}`; both are labelled `name()`. `owner` is the
+/// class and the method around them.
+fn php_closures(
+    b: &mut Builder,
+    cx: &mut Cx,
+    n: Option<Node<'_>>,
+    owner: Option<(&str, Node<'_>)>,
+    src: &[u8],
+) {
     let mask = *PHP_CLOSURE_KINDS.get().expect("register_kinds");
+    let mut rebinds = None;
     walk_kinds(n, mask, |c| {
         let name = php_route_name(c, src).unwrap_or_else(|| {
             cx.closures += 1;
@@ -197,9 +258,241 @@ fn php_closures(b: &mut Builder, cx: &mut Cx, n: Option<Node<'_>>, owner: &str, 
             b.def(&id, &name, &format!("{name}()"), line(c));
         }
         php_signature(b, cx, &id, "", c, src);
-        php_calls(b, cx, c.child_by_field_name("body"), &id, owner, src);
+        let scope = owner.and_then(|(name, method)| {
+            let rebinds = rebinds.get_or_insert_with(|| php_rebinds(method, src));
+            php_scope(name, c, method, rebinds, src)
+        });
+        php_calls(b, cx, c.child_by_field_name("body"), &id, scope, src);
         true
     });
+}
+
+/// The type around a closure and which receivers name it there (#869).
+struct Owner<'a> {
+    name: &'a str,
+    /// `$this`
+    this: bool,
+    /// `static`
+    late: bool,
+    /// `self` and `parent`
+    class: bool,
+}
+
+/// #869: what a closure of `method` sees of the type `name`. It has no `$this` when the method,
+/// the closure or one around it is `static`; what rebinds one around it rebinds it too. In a trait
+/// `self`, `static` and `parent` name the class that uses it. `None` when another class or
+/// function is between them.
+fn php_scope<'a>(
+    name: &'a str,
+    closure: Node<'_>,
+    method: Node<'_>,
+    rebinds: &Rebinds,
+    src: &[u8],
+) -> Option<Owner<'a>> {
+    let is_static = |n: Node<'_>| kids(n).any(|c| c.kind() == "static_modifier");
+    let mut this = !is_static(method);
+    let mut rebound = Rebound::No;
+    let mut at = Some(closure);
+    while let Some(n) = at.filter(|n| n.start_byte() != method.start_byte()) {
+        match n.kind() {
+            "anonymous_function" | "arrow_function" => {
+                this &= !is_static(n);
+                rebound = rebound.max(rebinds.of(n, src));
+            }
+            "anonymous_class"
+            | "class_declaration"
+            | "trait_declaration"
+            | "enum_declaration"
+            | "interface_declaration"
+            | "function_definition" => return None,
+            _ => {}
+        }
+        at = n.parent();
+    }
+    let in_trait = method
+        .parent()
+        .and_then(|b| b.parent())
+        .is_some_and(|t| t.kind() == "trait_declaration");
+    Some(Owner {
+        name,
+        this: this && rebound == Rebound::No,
+        late: !in_trait && rebound == Rebound::No,
+        class: !in_trait && rebound != Rebound::Scope,
+    })
+}
+
+/// #869: what a call does to a closure.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Rebound {
+    #[default]
+    No,
+    /// `$fn->bindTo($obj)`, `Closure::bind($fn, $obj)`: another `$this` and `static`.
+    This,
+    /// Another class too: a scope argument, `$fn->call($obj)`, `macro('x', $fn)`.
+    Scope,
+}
+
+/// The values a method may rebind.
+// ponytail: by variable name, whatever the order; upstream `_php_closure_rebinding` follows each
+// use of the variable, and keeps a closure that also runs unbound.
+#[derive(Default)]
+struct Rebinds {
+    /// A closure written in place, by its first byte.
+    direct: HashMap<u32, Rebound>,
+    vars: HashMap<String, Rebound>,
+    /// The strongest one of a value that may be any closure of the method.
+    any: Rebound,
+}
+
+impl Rebinds {
+    /// What happens to `closure` itself.
+    fn of(&self, closure: Node<'_>, src: &[u8]) -> Rebound {
+        let direct = self.direct.get(&closure.start_byte()).copied();
+        let mut p = closure.parent();
+        while let Some(n) = p.filter(|n| n.kind() == "parenthesized_expression") {
+            p = n.parent();
+        }
+        let held = p.map_or(Rebound::No, |p| match p.kind() {
+            // Run, handed to a call or returned: no variable of the method holds it.
+            "argument"
+            | "return_statement"
+            | "arrow_function"
+            | "function_call_expression"
+            | "member_call_expression"
+            | "nullsafe_member_call_expression"
+            | "expression_statement" => Rebound::No,
+            "assignment_expression" => {
+                let var = p.child_by_field_name("left").and_then(|l| php_var(l, src));
+                let of = var.and_then(|v| self.vars.get(&v).copied());
+                of.unwrap_or_default().max(self.any)
+            }
+            _ => self.any,
+        });
+        direct.unwrap_or_default().max(held)
+    }
+}
+
+/// `n` without the parentheses around it.
+fn php_unwrap(mut n: Node<'_>) -> Node<'_> {
+    while n.kind() == "parenthesized_expression"
+        && let Some(inner) = n.named_child(0)
+    {
+        n = inner;
+    }
+    n
+}
+
+/// #869: the calls of `method` that rebind a closure.
+fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebinds {
+    let mask = *PHP_CALL_KINDS.get().expect("register_kinds");
+    let mut out = Rebinds::default();
+    let mut found: Vec<(Rebound, Node<'_>)> = Vec::new();
+    walk_kinds(Some(method), mask, |c| {
+        let callee = c
+            .child_by_field_name("name")
+            .or_else(|| c.child_by_field_name("function"));
+        let name = to_lower(&callee.map_or_else(Default::default, |n| node_text(n, src)));
+        let args: Vec<Node<'_>> = c
+            .child_by_field_name("arguments")
+            .map_or_else(Vec::new, |a| {
+                kids(a).filter(|a| a.kind() == "argument").collect()
+            });
+        let plain = args.iter().all(|a| {
+            a.child_by_field_name("name").is_none()
+                && !kids(*a).any(|k| k.kind() == "variadic_unpacking")
+        });
+        let copy = |most: usize| {
+            if plain && args.len() <= most {
+                Rebound::This
+            } else {
+                Rebound::Scope
+            }
+        };
+        // The value of an argument is its last child, after a name.
+        fn value<'t>(a: &Node<'t>) -> Option<Node<'t>> {
+            a.named_child(a.named_child_count().checked_sub(1)?)
+        }
+        let object = || c.child_by_field_name("object").map(php_unwrap);
+        match name.trim_start_matches('\\') {
+            "macro" => found.extend(
+                args.iter()
+                    .filter_map(value)
+                    .map(|v| (Rebound::Scope, php_unwrap(v))),
+            ),
+            "bind" if c.kind() == "scoped_call_expression" => {
+                // `Closure::bind($fn, $obj)`; an alias of `Closure` is not told from another class.
+                let most = if plain { 1 } else { args.len() };
+                let first = args.iter().take(most).filter_map(value);
+                found.extend(first.map(|v| (copy(2), php_unwrap(v))));
+            }
+            "bindto" => found.extend(object().map(|o| (copy(1), o))),
+            "call" => found.extend(object().map(|o| (Rebound::Scope, o))),
+            _ => {}
+        }
+        true
+    });
+    if found.is_empty() {
+        return out;
+    }
+    // The variables that may hold any value: assigned one, or a parameter of a closure.
+    let mut open: HashSet<String> = HashSet::new();
+    let mut stack: Vec<Node<'_>> = kids(method)
+        .filter(|c| c.kind() != "formal_parameters")
+        .collect();
+    while let Some(n) = stack.pop() {
+        let mut held: Vec<Node<'_>> = Vec::new();
+        match n.kind() {
+            "assignment_expression" | "reference_assignment_expression" => {
+                // What a `new` makes and a closure written there are known.
+                let known = n.child_by_field_name("right").map(php_unwrap);
+                if !known.is_some_and(|r| {
+                    matches!(
+                        r.kind(),
+                        "object_creation_expression" | "anonymous_function" | "arrow_function"
+                    )
+                }) {
+                    held.extend(n.child_by_field_name("left"));
+                }
+            }
+            "foreach_statement" => held.extend(
+                kids(n)
+                    .skip_while(|c| c.kind() != "as")
+                    .take_while(|c| c.kind() != ")"),
+            ),
+            "simple_parameter" | "variadic_parameter" => held.extend(kids(n)),
+            _ => {}
+        }
+        while let Some(h) = held.pop() {
+            match php_var(h, src) {
+                Some(v) => {
+                    open.insert(v);
+                }
+                None => held.extend(kids(h)),
+            }
+        }
+        stack.extend(kids(n));
+    }
+    for (how, v) in found {
+        match v.kind() {
+            "anonymous_function" | "arrow_function" => {
+                let e = out.direct.entry(v.start_byte()).or_default();
+                *e = how.max(*e);
+            }
+            "variable_name" => {
+                let Some(name) = php_var(v, src) else {
+                    continue;
+                };
+                if open.contains(&name) {
+                    out.any = out.any.max(how);
+                }
+                let e = out.vars.entry(name).or_default();
+                *e = how.max(*e);
+            }
+            "subscript_expression" => out.any = out.any.max(how),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The text of the first string child of `n`, without its quotes.
@@ -385,14 +678,14 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
 /// method calls (`$x->f()`, `$x?->f()`), and static calls (`C::f()`) all record the trailing
 /// simple name. A closure is its own caller (B45), so its body is left to `php_closures`; a
 /// `Scope::MEMBER` is a reference from the caller (B46). `owner` is the type enclosing a closure
-/// caller: a `$this`/`self`/`static` receiver is recorded as that type, since the closure has no
-/// type of its own for the resolver to look up.
+/// caller: a `$this`/`self`/`static`/`parent` receiver that names it is
+/// recorded with that type, since the closure has no type of its own for the resolver to look up.
 fn php_calls(
     b: &mut Builder,
     cx: &mut Cx,
     body: Option<Node<'_>>,
     caller_id: &str,
-    owner: &str,
+    owner: Option<Owner<'_>>,
     src: &[u8],
 ) {
     if body.is_none() {
@@ -426,17 +719,39 @@ fn php_calls(
                     && nm.kind() == "name"
                 {
                     let mut recv = recv_text(Some(c), Some(nm), src);
-                    if !owner.is_empty() && matches!(recv.as_str(), "$this" | "self" | "static") {
-                        recv = owner.to_string();
+                    // The resolver looks in the type, for `parent` in its bases.
+                    if let Some(o) = &owner
+                        && match recv.as_str() {
+                            "$this" => o.this,
+                            "static" => o.late,
+                            "self" | "parent" => o.class,
+                            _ => false,
+                        }
+                    {
+                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", o.name);
                     }
                     // #347: `$g->m()` or `$this->g->m()` with `g` written down as one class.
                     if c.kind() != "scoped_call_expression"
-                        && let Some(t) = php_recv_key(c.child_by_field_name("object"), src)
-                            .and_then(|k| cx.recv_types.get(&k))
+                        && let Some(t) = c
+                            .child_by_field_name("object")
+                            .and_then(|o| cx.recv_types.get(&o.end_byte()))
                     {
                         recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
                     }
                     b.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
+                }
+            }
+            // #869: `new Foo()` calls the class; `new $c`, `new self` and `new class {}` name none.
+            "object_creation_expression" => {
+                if let Some(t) = kids(c).find(|k| matches!(k.kind(), "name" | "qualified_name")) {
+                    let full = cx.full_name(&node_text(t, src));
+                    let (ns, name) = full.rsplit_once('\\').unwrap_or(("", &full));
+                    if !matches!(to_lower(name).as_str(), "self" | "static" | "parent") {
+                        b.type_ref(caller_id, name, "calls", line(c));
+                        if let Some(r) = b.res.type_refs.last_mut() {
+                            r.qual = ns.into();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -445,103 +760,373 @@ fn php_calls(
     });
 }
 
-/// #347: the receiver-type table: a typed property, a promoted constructor parameter, a typed
-/// parameter, and `$g = new Greeter()`. One class only: `?T` is `T`; a union, an intersection or
-/// a primitive names none. Flat over the file, first in document order wins.
-fn php_recv_types(root: Node<'_>, table: &mut HashMap<String, String>, src: &[u8]) {
-    let var = |n: Option<Node<'_>>| {
-        n.filter(|n| n.kind() == "variable_name")
-            .and_then(|n| kids(n).find(|c| c.kind() == "name"))
-            .map(|c| node_text(c, src).into_owned())
-    };
-    let class = |n: Node<'_>| {
-        let n = if n.kind() == "optional_type" {
-            kids(n).find(|c| c.is_named())?
+/// A type by name; `None` is a name bound to two types, or to a value of no known type.
+type Types = HashMap<String, Option<String>>;
+
+/// One PHP variable scope: a function, a method, a closure, an arrow function or the file.
+#[derive(Default)]
+struct Scope {
+    /// The scope around a closure or an arrow function.
+    parent: Option<usize>,
+    arrow: bool,
+    vars: Types,
+    params: HashSet<String>,
+    uses: HashSet<String>,
+    ref_uses: HashSet<String>,
+}
+
+/// The property types of a class: the declared ones, else what its own methods assign.
+#[derive(Default)]
+struct Props {
+    declared: Types,
+    /// The untyped, `private`, non-static ones: only this class body can write them.
+    untyped: HashSet<String>,
+    /// A property, the class of a `new` or a variable, and the scope of the write.
+    assigned: Vec<(String, Option<String>, Option<String>, usize)>,
+    /// A trait, or a class that uses one: its code writes properties unseen here.
+    closed: bool,
+}
+
+/// `_php_bind`: two different bindings of one name make it untyped.
+fn php_bind(table: &mut Types, name: String, ty: Option<String>) {
+    if name == "this" {
+        return;
+    }
+    let e = table.entry(name).or_insert_with(|| ty.clone());
+    if *e != ty {
+        *e = None;
+    }
+}
+
+/// The bare name of a `variable_name`: `g` for `$g`.
+fn php_var(n: Node<'_>, src: &[u8]) -> Option<String> {
+    (n.kind() == "variable_name")
+        .then(|| kids(n).find(|c| c.kind() == "name"))?
+        .map(|c| node_text(c, src).into_owned())
+}
+
+/// `_php_property_name`: `(p, is $this)` for `$x->p` and `$x?->p`.
+fn php_prop(n: Node<'_>, src: &[u8]) -> Option<(String, bool)> {
+    if !PHP_MEMBER_ACCESS.contains(&n.kind()) {
+        return None;
+    }
+    let field = n.child_by_field_name("name")?;
+    let this = n
+        .child_by_field_name("object")
+        .and_then(|o| php_var(o, src))
+        .is_some_and(|v| v == "this");
+    (field.kind() == "name").then(|| (node_text(field, src).into_owned(), this))
+}
+
+const PHP_MEMBER_ACCESS: [&str; 2] = [
+    "member_access_expression",
+    "nullsafe_member_access_expression",
+];
+
+/// `_php_first_declared_type`: the class the type of a property or a parameter names. One class
+/// only: `?T` is `T`; a union, an intersection or a primitive names none.
+fn php_declared(n: Node<'_>, src: &[u8]) -> Option<String> {
+    kids(n).find_map(|c| {
+        let c = if c.kind() == "optional_type" {
+            kids(c).find(|c| c.is_named())?
         } else {
-            n
+            c
         };
-        if n.kind() != "named_type" {
-            return None;
+        (c.kind() == "named_type")
+            .then(|| kids(c).find(|c| matches!(c.kind(), "name" | "qualified_name")))?
+            .map(|c| php_last(c, src))
+    })
+}
+
+/// `_php_new_class_name`: `Foo` for `new Foo(...)`.
+fn php_new_class(n: Node<'_>, src: &[u8]) -> Option<String> {
+    (n.kind() == "object_creation_expression")
+        .then(|| kids(n).find(|c| matches!(c.kind(), "name" | "qualified_name")))?
+        .map(|c| php_last(c, src))
+        .filter(|t| !matches!(to_lower(t).as_str(), "self" | "static" | "parent"))
+}
+
+/// What [`php_recv_types`] reads off the file.
+#[derive(Default)]
+struct RecvTypes {
+    scopes: Vec<Scope>,
+    classes: Vec<Props>,
+    /// The properties the file writes other than by `$this->p = ...` in a class body.
+    foreign: HashSet<String>,
+    /// Whether it writes a property by a computed name (`$this->$k = $v`).
+    dynamic: bool,
+}
+
+impl RecvTypes {
+    /// Everything that a destructuring or a `foreach` target writes is untyped.
+    fn untype(&mut self, n: Node<'_>, scope: usize, src: &[u8]) {
+        let mut stack = vec![n];
+        while let Some(n) = stack.pop() {
+            if let Some(v) = php_var(n, src) {
+                php_bind(&mut self.scopes[scope].vars, v, None);
+                continue;
+            }
+            self.foreign.extend(php_prop(n, src).map(|p| p.0));
+            stack.extend(kids(n).filter(|c| c.is_named()));
         }
-        kids(n)
-            .find(|c| matches!(c.kind(), "name" | "qualified_name"))
-            .map(|c| php_tail(&node_text(c, src)))
-    };
-    let declared = |n: Node<'_>| kids(n).find_map(&class);
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    }
+
+    /// `left = right`; no `right` for `.=` and `=&`.
+    fn write(
+        &mut self,
+        left: Option<Node<'_>>,
+        right: Option<Node<'_>>,
+        (scope, class): (usize, Option<usize>),
+        src: &[u8],
+    ) {
+        let Some(left) = left else { return };
+        let new = right.and_then(|r| php_new_class(r, src));
+        if left.kind() == "variable_name" {
+            if let Some(v) = php_var(left, src) {
+                php_bind(&mut self.scopes[scope].vars, v, new);
+            }
+        } else if matches!(left.kind(), "list_literal" | "array_creation_expression") {
+            self.untype(left, scope, src);
+        } else if let Some((prop, this)) = php_prop(left, src) {
+            match (class, right) {
+                (Some(class), Some(right)) if this => {
+                    let var = php_var(right, src);
+                    self.classes[class].assigned.push((prop, new, var, scope));
+                }
+                _ => {
+                    self.foreign.insert(prop);
+                }
+            }
+        } else {
+            self.dynamic |= PHP_MEMBER_ACCESS.contains(&left.kind());
+        }
+    }
+
+    /// A parameter or a `use` clause of the callable whose scope is `at`.
+    fn signature(&mut self, n: Node<'_>, at: usize, class: Option<usize>, src: &[u8]) {
         match n.kind() {
-            "property_declaration" => {
-                if let Some(t) = declared(n) {
-                    for e in kids(n).filter(|e| e.kind() == "property_element") {
-                        if let Some(v) = var(kids(e).find(|c| c.kind() == "variable_name")) {
-                            table.entry(v).or_insert_with(|| t.clone());
+            "formal_parameters" => {
+                for p in kids(n) {
+                    let Some(name) = kids(p).find_map(|c| php_var(c, src)) else {
+                        continue;
+                    };
+                    self.scopes[at].params.insert(name.clone());
+                    // `Foo ...$xs` is an array.
+                    let promoted = p.kind() == "property_promotion_parameter";
+                    if promoted || p.kind() == "simple_parameter" {
+                        let ty = php_declared(p, src);
+                        if let Some(class) = class.filter(|_| promoted) {
+                            let declared = &mut self.classes[class].declared;
+                            php_bind(declared, name.clone(), ty.clone());
                         }
+                        php_bind(&mut self.scopes[at].vars, name, ty);
                     }
                 }
             }
-            "property_promotion_parameter" | "simple_parameter" => {
-                if let (Some(v), Some(t)) = (
-                    var(kids(n).find(|c| c.kind() == "variable_name")),
-                    declared(n),
-                ) {
-                    table.entry(v).or_insert(t);
+            "anonymous_function_use_clause" => {
+                for v in kids(n) {
+                    let by_ref = v.kind() == "by_ref";
+                    let name = php_var(v, src).or_else(|| kids(v).find_map(|c| php_var(c, src)));
+                    if let Some(name) = name {
+                        if by_ref {
+                            self.scopes[at].ref_uses.insert(name.clone());
+                        }
+                        self.scopes[at].uses.insert(name);
+                    }
                 }
             }
-            "assignment_expression" => {
-                if let Some(r) = n
-                    .child_by_field_name("right")
-                    .filter(|r| r.kind() == "object_creation_expression")
-                    && let (Some(v), Some(t)) = (
-                        var(n.child_by_field_name("left")),
-                        kids(r)
-                            .find(|c| matches!(c.kind(), "name" | "qualified_name"))
-                            .map(|c| php_tail(&node_text(c, src))),
-                    )
+            _ => {}
+        }
+    }
+
+    fn property(&mut self, n: Node<'_>, class: usize, src: &[u8]) {
+        let ty = php_declared(n, src);
+        let private = kids(n)
+            .any(|c| c.kind() == "visibility_modifier" && node_text(c, src) == "private")
+            && !kids(n).any(|c| c.kind() == "static_modifier");
+        for e in kids(n).filter(|e| e.kind() == "property_element") {
+            let Some(name) = kids(e).find_map(|c| php_var(c, src)) else {
+                continue;
+            };
+            if ty.is_some() {
+                php_bind(&mut self.classes[class].declared, name, ty.clone());
+            } else if private {
+                self.classes[class].untyped.insert(name);
+            }
+        }
+    }
+
+    /// The type of a variable: an arrow function sees the variables around it, a closure those of
+    /// its `use` clause.
+    fn var(&self, scope: usize, name: &str) -> Option<&String> {
+        let mut at = scope;
+        let mut own: Vec<Option<&String>> = Vec::new();
+        let outer = loop {
+            let s = &self.scopes[at];
+            let up = s
+                .parent
+                .filter(|_| !s.params.contains(name) && (s.arrow || s.uses.contains(name)));
+            let ty = s.vars.get(name).map(Option::as_ref);
+            let Some(up) = up else {
+                break ty.flatten();
+            };
+            own.extend(ty);
+            at = up;
+        };
+        // A write in a scope inside must agree with the type it took over.
+        outer.filter(|t| own.iter().all(|o| *o == Some(t)))
+    }
+
+    fn prop(&self, class: usize, name: &str) -> Option<String> {
+        let c = &self.classes[class];
+        if let Some(t) = c.declared.get(name) {
+            return t.clone();
+        }
+        if c.closed || !c.untyped.contains(name) || self.foreign.contains(name) || self.dynamic {
+            return None;
+        }
+        let mut writes = c.assigned.iter().filter(|a| a.0 == name).map(|a| {
+            let var = || self.var(a.3, a.2.as_ref()?).cloned();
+            a.1.clone().or_else(var)
+        });
+        let first = writes.next()?;
+        first.filter(|t| writes.all(|w| w.as_ref() == Some(t)))
+    }
+}
+
+/// #347, #869 (upstream `_php_receiver_types_at_calls`): the class of each `$g` and `$this->g`
+/// receiver, by the end byte of its node. A variable is typed by the bindings of its own function
+/// (a typed parameter, `$g = new Greeter()`), a property by its declaration, a promoted parameter,
+/// or, when it is an untyped `private` one that nothing else can write, by what the class assigns
+/// to it. A name bound to two types or to another value has none, whatever the order.
+fn php_recv_types(root: Node<'_>, src: &[u8]) -> HashMap<u32, String> {
+    let mut t = RecvTypes {
+        scopes: vec![Scope::default()],
+        ..RecvTypes::default()
+    };
+    let mut calls: Vec<(u32, String, bool, usize, Option<usize>)> = Vec::new();
+    let mut stack: Vec<(Node<'_>, usize, Option<usize>)> = vec![(root, 0, None)];
+    while let Some((n, mut scope, class)) = stack.pop() {
+        let field = |f: &str| n.child_by_field_name(f);
+        match n.kind() {
+            "class_declaration"
+            | "trait_declaration"
+            | "enum_declaration"
+            | "interface_declaration"
+            | "anonymous_class" => {
+                let uses = kids(n)
+                    .filter(|c| c.kind() == "declaration_list")
+                    .any(|b| kids(b).any(|c| c.kind() == "use_declaration"));
+                t.classes.push(Props {
+                    closed: uses || n.kind() == "trait_declaration",
+                    ..Props::default()
+                });
+                let own = Some(t.classes.len() - 1);
+                let at = stack.len();
+                // The arguments of `new class($this->p) {}` run in the method around it.
+                stack.extend(kids(n).map(|c| {
+                    let args = c.kind() == "arguments";
+                    (c, scope, if args { class } else { own })
+                }));
+                stack[at..].reverse();
+                continue;
+            }
+            k @ ("function_definition"
+            | "method_declaration"
+            | "anonymous_function"
+            | "arrow_function") => {
+                let closure = matches!(k, "anonymous_function" | "arrow_function");
+                t.scopes.push(Scope {
+                    parent: closure.then_some(scope),
+                    arrow: k == "arrow_function",
+                    ..Scope::default()
+                });
+                scope = t.scopes.len() - 1;
+                for c in kids(n) {
+                    t.signature(c, scope, class, src);
+                }
+            }
+            "property_declaration" => {
+                if let Some(class) = class {
+                    t.property(n, class, src);
+                }
+            }
+            "assignment_expression" => t.write(field("left"), field("right"), (scope, class), src),
+            "augmented_assignment_expression" => t.write(field("left"), None, (scope, class), src),
+            "reference_assignment_expression" => {
+                t.write(field("left"), None, (scope, class), src);
+                // `$r = &$this->p`: a later write to `$r` writes `p`.
+                if let Some(r) = field("right") {
+                    t.untype(r, scope, src);
+                }
+            }
+            // `[&$this->p]`, and `fill($this->p)`, which may take it by reference.
+            "by_ref" | "argument" => {
+                for mut c in kids(n).filter(|c| c.is_named()) {
+                    while c.kind() == "parenthesized_expression"
+                        && let Some(inner) = c.named_child(0)
+                    {
+                        c = inner;
+                    }
+                    t.foreign.extend(php_prop(c, src).map(|p| p.0));
+                }
+            }
+            "foreach_statement" => {
+                for c in kids(n)
+                    .skip_while(|c| c.kind() != "as")
+                    .take_while(|c| c.kind() != ")")
+                    .filter(|c| c.is_named())
                 {
-                    table.entry(v).or_insert(t);
+                    t.untype(c, scope, src);
+                }
+            }
+            "catch_clause" | "global_declaration" | "static_variable_declaration" => {
+                for v in kids(n).filter_map(|c| php_var(c, src)) {
+                    php_bind(&mut t.scopes[scope].vars, v, None);
+                }
+            }
+            "member_call_expression" | "nullsafe_member_call_expression" => {
+                if let Some(o) = field("object") {
+                    if let Some(v) = php_var(o, src).filter(|v| v != "this") {
+                        calls.push((o.end_byte(), v, false, scope, class));
+                    } else if let Some((p, true)) = php_prop(o, src) {
+                        calls.push((o.end_byte(), p, true, scope, class));
+                    }
                 }
             }
             _ => {}
         }
         let at = stack.len();
-        stack.extend(kids(n));
+        stack.extend(kids(n).map(|c| (c, scope, class)));
         stack[at..].reverse();
     }
+    // A `use (&$v)` closure writes the `$v` around it, innermost first.
+    for i in (0..t.scopes.len()).rev() {
+        let Some(up) = t.scopes[i].parent else {
+            continue;
+        };
+        for v in std::mem::take(&mut t.scopes[i].ref_uses) {
+            if let Some(ty) = t.scopes[i].vars.get(&v).cloned() {
+                php_bind(&mut t.scopes[up].vars, v, ty);
+            }
+        }
+    }
+    let ty = |name: &str, prop: bool, scope: usize, class: Option<usize>| {
+        if prop {
+            t.prop(class?, name)
+        } else {
+            t.var(scope, name).cloned()
+        }
+    };
+    calls
+        .iter()
+        .filter_map(|(at, name, prop, scope, class)| Some((*at, ty(name, *prop, *scope, *class)?)))
+        .collect()
 }
 
 /// The children of `n`.
 fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
     (0..n.child_count()).filter_map(move |i| n.child(i))
-}
-
-/// The last segment of a PHP name: `Greeter` for `App\Greeter`.
-fn php_tail(s: &str) -> String {
-    s.rsplit('\\').next().unwrap_or(s).to_string()
-}
-
-/// #347: the table key of a receiver: `g` for `$g` and for `$this->g`; `None` for a longer chain
-/// or any other receiver.
-fn php_recv_key(o: Option<Node<'_>>, src: &[u8]) -> Option<String> {
-    let name = |n: Node<'_>| {
-        kids(n)
-            .find(|c| c.kind() == "name")
-            .map(|c| node_text(c, src).into_owned())
-    };
-    let o = o?;
-    match o.kind() {
-        "variable_name" => name(o).filter(|v| v != "this"),
-        "member_access_expression" => {
-            let inner = o.child_by_field_name("object")?;
-            if inner.kind() != "variable_name" || name(inner)? != "this" {
-                return None;
-            }
-            o.child_by_field_name("name")
-                .filter(|n| n.kind() == "name")
-                .map(|n| node_text(n, src).into_owned())
-        }
-        _ => None,
-    }
 }
 
 /// Go `phpName`: the simple callee name for a function call target, taking the trailing segment
@@ -689,6 +1274,7 @@ pub(super) fn register_kinds() {
         "class_constant_access_expression",
         "anonymous_function",
         "arrow_function",
+        "object_creation_expression",
     ]));
     let _ = PHP_CLOSURE_KINDS.set(
         arborist_grammars::php::language().kind_mask(&["anonymous_function", "arrow_function"]),

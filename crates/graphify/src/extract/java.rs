@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -14,7 +15,7 @@ use gostd::strings::equal_fold;
 use super::builder::{
     Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk_kinds,
 };
-use super::extract::{CallText, Def, Result};
+use super::extract::{CallText, Def, INDIRECT_RECV, Imp, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
@@ -26,10 +27,14 @@ use crate::model::{Confidence, Edge, File, Relation, Text, file_of};
 /// resolver takes it as the class's base and makes no edge; it also marks the node as anonymous.
 pub(crate) const JAVA_ANON_BASE: &str = "java_anon_base";
 
+/// The callee of a `new T()`, whose receiver is `#T`. A keyword, so no method has the name.
+const JAVA_NEW: &str = "new";
+
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::java::language(), |root| {
         let mut b = Builder::new(rel);
+        b.java_names = Rc::new(JavaNames::new(root, src));
         // Go `javaRets` (a map on the builder): method id -> declared return type.
         let mut rets: HashMap<String, String> = HashMap::new();
 
@@ -228,9 +233,14 @@ fn java_body(
                     java_type_refs(b, type_id, m.child_by_field_name("type"), skip, false, src);
                 }
                 // D-390: an anonymous class is named after its base, so its fields get no node.
+                // D-242: and their calls are those of the method around it.
                 if owner.kind() != "object_creation_expression" {
                     java_field_nodes(b, type_id, name, m, src);
+                    java_init_calls(b, type_id, m, src);
                 }
+            }
+            "static_initializer" | "block" if owner.kind() != "object_creation_expression" => {
+                java_init_calls(b, type_id, m, src);
             }
             "annotation_type_element_declaration" => {
                 java_type_refs(b, type_id, m.child_by_field_name("type"), skip, true, src)
@@ -261,7 +271,9 @@ fn java_body(
                                 src,
                             );
                             java_field_nodes(b, type_id, name, f, src);
+                            java_init_calls(b, type_id, f, src);
                         }
+                        "static_initializer" | "block" => java_init_calls(b, type_id, f, src),
                         "class_declaration"
                         | "interface_declaration"
                         | "enum_declaration"
@@ -297,10 +309,8 @@ fn java_field_nodes(b: &mut Builder, owner_id: &str, owner: &str, f: Node<'_>, s
 /// graphify-rs-0gc.91 (D-105): records the declared type of each field of `owner_id` in
 /// `java_rets` under the key `owner_id.name` (an id has no dot), so `Type.field.m()` can be typed.
 fn java_field_types(b: &mut Builder, owner_id: &str, f: Node<'_>, src: &[u8]) {
+    // One of no project type hides the field of its name in a base (D-566).
     let t = java_recv_type(f.child_by_field_name("type"), src);
-    if t.is_empty() {
-        return;
-    }
     for i in 0..f.named_child_count() {
         if let Some(d) = f.named_child(i)
             && d.kind() == "variable_declarator"
@@ -583,27 +593,23 @@ fn java_anon_classes(body: Option<Node<'_>>) -> Vec<Node<'_>> {
     out
 }
 
-/// The spans, in source order, of the methods and constructors that [`java_body`] reads under the
-/// anonymous class body `n`. Its other calls (field initialisers, initialiser blocks) have no
-/// member to take them and stay the enclosing method's, as upstream.
+/// The spans, in source order, of the methods, constructors and member types that [`java_body`]
+/// reads in the anonymous class body `n`. Its other calls (field initialisers, initialiser blocks)
+/// have no member to take them and stay the enclosing method's, as upstream.
 fn java_member_spans(n: Node<'_>, out: &mut Vec<std::ops::Range<u32>>) {
     for i in 0..n.child_count() {
         let Some(c) = n.child(i) else { continue };
-        match c.kind() {
-            "method_declaration" | "constructor_declaration" => {
-                out.push(c.start_byte()..c.end_byte())
-            }
-            "class_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration"
-            | "annotation_type_declaration"
-            | "class_body"
-            | "interface_body"
-            | "enum_body"
-            | "enum_body_declarations"
-            | "enum_constant" => java_member_spans(c, out),
-            _ => {}
+        if matches!(
+            c.kind(),
+            "method_declaration"
+                | "constructor_declaration"
+                | "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "annotation_type_declaration"
+        ) {
+            out.push(c.start_byte()..c.end_byte());
         }
     }
 }
@@ -728,6 +734,11 @@ fn java_enum_constant(
         source_location: line(n),
         ..Edge::default()
     });
+    // D-566: `Status.OK` is a `Status`.
+    b.res.java_rets.push(format!("{type_id}.{cname} ="));
+    if let Some(args) = n.child_by_field_name("arguments") {
+        java_code_calls(b, type_id, n.parent(), args, src);
+    }
     let none = HashSet::new();
     for i in 0..n.child_count() {
         let Some(body) = n.child(i) else { continue };
@@ -785,9 +796,10 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 /// Go `javaCallKinds` (`java.go:186`).
 static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
-/// Go `javaCalls`: walks a method body and records each invocation. Both direct calls (`f()`) and
-/// object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
-/// and of their member types belong to those (see [`java_member_spans`]).
+/// Go `javaCalls`: walks a method body and records each invocation and each `new T()`. Both direct
+/// calls (`f()`) and object/method calls (`x.f()`) are recorded by the invoked name. Calls
+/// in the methods of `anon` and of their member types belong to those (see
+/// [`java_member_spans`]).
 fn java_calls(
     b: &mut Builder,
     body: Option<Node<'_>>,
@@ -795,38 +807,129 @@ fn java_calls(
     anon: &[Node<'_>],
     src: &[u8],
 ) {
-    let Some(body_node) = body else { return };
-    let table = java_receiver_table(body_node, src);
+    let Some(body) = body else { return };
+    let method = body.parent();
+    let params = method.and_then(|m| m.child_by_field_name("parameters"));
+    let from = (method.and_then(|m| m.parent()), params);
+    java_calls_in(b, body, caller_id, anon, from, false, src);
+}
+
+/// D-566: the calls of the initializer `m` of the type `type_id` (the values of a field, or a
+/// `{ }` block) are the type's.
+fn java_init_calls(b: &mut Builder, type_id: &str, m: Node<'_>, src: &[u8]) {
+    if !matches!(m.kind(), "field_declaration" | "constant_declaration") {
+        return java_code_calls(b, type_id, m.parent(), m, src);
+    }
+    for i in 0..m.named_child_count() {
+        let value = m
+            .named_child(i)
+            .and_then(|d| d.child_by_field_name("value"));
+        if let Some(value) = value {
+            java_code_calls(b, type_id, m.parent(), value, src);
+        }
+    }
+}
+
+/// The calls of `code`, which runs when the type `type_id` with the members `owner` is set up.
+fn java_code_calls(
+    b: &mut Builder,
+    type_id: &str,
+    owner: Option<Node<'_>>,
+    code: Node<'_>,
+    src: &[u8],
+) {
+    let anon = java_anon_classes(Some(code));
+    java_calls_in(b, code, type_id, &anon, (owner, None), true, src);
+}
+
+/// [`java_calls`] of code with the parameters `params` in a type with the members `owner`. `init`:
+/// the caller is a type, not a method, and a call whose receiver nothing types is dropped.
+fn java_calls_in(
+    b: &mut Builder,
+    body: Node<'_>,
+    caller_id: &str,
+    anon: &[Node<'_>],
+    (owner, params): (Option<Node<'_>>, Option<Node<'_>>),
+    init: bool,
+    src: &[u8],
+) {
+    let names = Rc::clone(&b.java_names);
+    let fields = owner.and_then(|o| names.fields.get(&o.start_byte()));
+    let mut scope = JavaScope {
+        fields,
+        own: java_own_receivers(fields, params, body, src),
+        names: &names,
+        inherited: init,
+    };
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
     let mut skip = Vec::new();
     for body in anon.iter().filter_map(|n| child_by_kind(*n, "class_body")) {
         java_member_spans(body, &mut skip);
     }
-    walk_kinds(body, mask, |c| {
+    walk_kinds(Some(body), mask, |c| {
         let i = skip.partition_point(|r| r.end <= c.start_byte());
         if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
             return true;
         }
-        if let Some(name) = c.child_by_field_name("name") {
-            // Upstream binds no bare call to a builtin global's name (`set(x)`, `max(a, b)`).
-            if c.child_by_field_name("object").is_none()
-                && MD_BUILTIN_GLOBALS.contains(&&*node_text(name, src))
+        if c.kind() == "object_creation_expression" {
+            // An anonymous class may be of an interface, which has no constructor (D-242).
+            if child_by_kind(c, "class_body").is_none() && !(init && java_in_nested_type(c, body)) {
+                let t = java_recv_type(c.child_by_field_name("type"), src);
+                if !t.is_empty() {
+                    b.call_recv(caller_id, JAVA_NEW, &format!("#{t}"), line(c));
+                }
+            }
+            return true;
+        }
+        if c.kind() == "method_reference" {
+            scope.inherited = true;
+            if let Some((recv, name)) = java_method_reference(c, src)
+                && !java_in_nested_type(c, body)
+                && let (chain, true) = java_chain(Some(recv), &scope, src, 0)
             {
+                let recv = format!("{INDIRECT_RECV}#{chain}");
+                b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
+            }
+            scope.inherited = init;
+            return true;
+        }
+        if let Some(name) = c.child_by_field_name("name") {
+            let object = c.child_by_field_name("object");
+            // Upstream binds no bare call to a builtin global's name (`set(x)`, `max(a, b)`).
+            if object.is_none() && MD_BUILTIN_GLOBALS.contains(&&*node_text(name, src)) {
                 return true;
             }
             let mut recv = recv_text(Some(c), Some(name), src);
-            if let Some(obj) = c.child_by_field_name("object")
-                && !java_in_nested_type(c, body_node)
+            if init {
+                // `Type.m()` is looked up as in a method.
+                let of_type = object.is_some_and(|o| {
+                    o.kind() == "identifier"
+                        && java_upper(&recv)
+                        && scope.typed(&recv).is_none()
+                        && !names.bound(&recv, o.start_byte())
+                });
+                if java_in_nested_type(c, body) {
+                    return true;
+                }
+                if !of_type {
+                    recv = match object.map(|o| java_chain(Some(o), &scope, src, 0)) {
+                        None => "#".to_string(),
+                        Some((chain, true)) => format!("#{chain}"),
+                        Some(_) => return true,
+                    };
+                }
+            } else if let Some(obj) = object
+                && !java_in_nested_type(c, body)
             {
                 let k = obj.kind();
                 if k == "identifier" {
                     // #366: a parameter, local or field typed by its declaration.
-                    if let Some(t) = table.get(&*node_text(obj, src)) {
+                    if let Some(t) = scope.typed(&node_text(obj, src)) {
                         recv = format!("#{t}");
                     }
                 } else if k != "this"
                     && k != "super"
-                    && let (chain, true) = java_chain(Some(obj), &table, src, 0)
+                    && let (chain, true) = java_chain(Some(obj), &scope, src, 0)
                 {
                     recv = format!("#{chain}");
                 }
@@ -847,6 +950,131 @@ fn java_calls(
         }
         true
     });
+}
+
+/// Upstream `_java_method_reference`: the receiver and the name of `svc::run`; `None` for
+/// `Type::new`.
+fn java_method_reference<'t>(n: Node<'t>, src: &[u8]) -> Option<(Node<'t>, Node<'t>)> {
+    let parts: Vec<Node<'t>> = (0..n.named_child_count())
+        .filter_map(|i| n.named_child(i))
+        .filter(|c| !c.kind().ends_with("comment"))
+        .collect();
+    let [recv, .., name] = parts[..] else {
+        return None;
+    };
+    (name.kind() == "identifier" && node_text(name, src) != "new").then_some((recv, name))
+}
+
+fn java_upper(name: &str) -> bool {
+    name.starts_with(gostd::unicode::is_upper)
+}
+
+/// D-566: the bytes of the file in which each name that it binds is a variable: a field in its
+/// type, a parameter in its method or lambda, a local in its block (a pattern variable, a loop
+/// variable and the like are taken to reach all of the block around them).
+#[derive(Default)]
+pub(super) struct JavaNames {
+    vars: HashMap<String, Vec<(u32, u32)>>,
+    /// The declared types of the fields of each type, by the byte that its members start at. One
+    /// of no project type is left out.
+    fields: HashMap<u32, HashMap<String, String>>,
+}
+
+impl JavaNames {
+    fn new(root: Node<'_>, src: &[u8]) -> Self {
+        let mut out = JavaNames::default();
+        let mut stack = vec![(root, (root.start_byte(), root.end_byte()))];
+        while let Some((n, around)) = stack.pop() {
+            let mut inside = around;
+            let mut names: Vec<Node<'_>> = Vec::new();
+            let idents = |n: Node<'_>| n.kind() == "identifier";
+            if matches!(n.kind(), "field_declaration" | "constant_declaration") {
+                let t = java_recv_type(n.child_by_field_name("type"), src);
+                if let Some(owner) = n.parent().filter(|_| !t.is_empty()) {
+                    let all = out.fields.entry(owner.start_byte()).or_default();
+                    let names = java_declarator_names(n, src);
+                    all.extend(names.into_iter().map(|name| (name, t.clone())));
+                }
+            }
+            match n.kind() {
+                "class_body"
+                | "interface_body"
+                | "enum_body"
+                | "annotation_type_body"
+                | "record_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
+                | "block"
+                | "constructor_body" => inside = (n.start_byte(), n.end_byte()),
+                "lambda_expression" => {
+                    inside = (n.start_byte(), n.end_byte());
+                    names.extend(n.child_by_field_name("parameters").filter(|p| idents(*p)));
+                }
+                "formal_parameter"
+                | "variable_declarator"
+                | "enhanced_for_statement"
+                | "resource"
+                | "catch_formal_parameter"
+                | "instanceof_expression" => names.extend(n.child_by_field_name("name")),
+                "inferred_parameters" | "record_pattern_component" | "type_pattern" => names
+                    .extend(
+                        (0..n.named_child_count())
+                            .filter_map(|i| n.named_child(i))
+                            .filter(|c| idents(*c)),
+                    ),
+                _ => {}
+            }
+            // The one parameter of a lambda holds in the lambda.
+            let at = if n.kind() == "lambda_expression" {
+                inside
+            } else {
+                around
+            };
+            for name in names {
+                let all = out
+                    .vars
+                    .entry(node_text(name, src).into_owned())
+                    .or_default();
+                all.push(at);
+            }
+            stack.extend(
+                (0..n.child_count())
+                    .filter_map(|i| n.child(i))
+                    .map(|c| (c, inside)),
+            );
+        }
+        out
+    }
+
+    /// Whether `name` is a variable at the byte `at`.
+    fn bound(&self, name: &str, at: u32) -> bool {
+        let spans = self.vars.get(name).map_or(&[][..], Vec::as_slice);
+        spans.iter().any(|(from, to)| *from <= at && at < *to)
+    }
+}
+
+/// What types a receiver: the fields of the type, what hides them ([`java_own_receivers`]) and the
+/// names in scope.
+struct JavaScope<'a> {
+    fields: Option<&'a HashMap<String, String>>,
+    own: HashMap<String, Option<String>>,
+    names: &'a JavaNames,
+    /// A name that nothing in the file binds is a field that the class inherits.
+    inherited: bool,
+}
+
+impl JavaScope<'_> {
+    /// The declared type of the receiver `x` or `this.x`.
+    fn typed(&self, name: &str) -> Option<&String> {
+        let field = |f: &str| self.fields.and_then(|all| all.get(f));
+        if let Some(f) = name.strip_prefix("this.") {
+            return field(f);
+        }
+        self.own
+            .get(name)
+            .map_or_else(|| field(name), Option::as_ref)
+    }
 }
 
 /// D-128: the overload groups of `results` (first id -> `(id, parameters, varargs)` in order of
@@ -957,23 +1185,23 @@ fn java_in_nested_type(c: Node<'_>, body: Node<'_>) -> bool {
     false
 }
 
-/// Go `javaChain`: encodes root then ".call" per link. #366: a root named in `table` is its type.
+/// Go `javaChain`: encodes root then ".call" per call and ".:field" per field, enum constant or
+/// nested type (D-566). #366: a root that the table of `scope` types is its type.
 fn java_chain(
     n: Option<Node<'_>>,
-    table: &HashMap<String, String>,
+    scope: &JavaScope<'_>,
     src: &[u8],
     depth: i32,
 ) -> (String, bool) {
-    let Some(n) = n else {
-        return (String::new(), false);
-    };
+    let none = (String::new(), false);
+    let Some(n) = n else { return none };
     if depth > 16 {
-        return (String::new(), false);
+        return none;
     }
     match n.kind() {
         "parenthesized_expression" => {
             if n.named_child_count() == 1 {
-                return java_chain(n.named_child(0), table, src, depth + 1);
+                return java_chain(n.named_child(0), scope, src, depth + 1);
             }
         }
         "object_creation_expression" | "cast_expression" => {
@@ -981,44 +1209,69 @@ fn java_chain(
             let ok = !t.is_empty();
             return (t, ok);
         }
+        // The type of `Box<String>::open` or `demo.Box<String>::open`.
+        "type_identifier" | "scoped_type_identifier" | "generic_type" => {
+            let t = java_recv_type(Some(n), src);
+            let ok = !t.is_empty();
+            return (t, ok);
+        }
         // graphify-rs-0gc.91 (D-105): `Type.field`, a static field read.
         "field_access" => {
-            if let (Some(o), Some(f)) = (
+            let (Some(o), Some(f)) = (
                 n.child_by_field_name("object"),
                 n.child_by_field_name("field"),
-            ) {
-                // #366: `this.f`, a field of the class.
-                if o.kind() == "this" {
-                    let t = table.get(&format!("this.{}", node_text(f, src)));
-                    return t.map_or((String::new(), false), |t| (t.clone(), true));
+            ) else {
+                return none;
+            };
+            // #366: `this.f`, a field of the class.
+            if o.kind() == "this" {
+                let f = node_text(f, src);
+                if let Some(t) = scope.typed(&format!("this.{f}")) {
+                    return (t.clone(), true);
                 }
-                if o.kind() == "identifier"
-                    && !table.contains_key(&*node_text(o, src))
-                    && let (root, true) = java_chain(Some(o), table, src, depth + 1)
-                {
-                    return (format!("{root}.{}", node_text(f, src)), true);
-                }
+                let inherited = scope.inherited && !scope.names.bound(&f, n.start_byte());
+                return (format!("this.:{f}"), inherited);
             }
-            return (String::new(), false);
+            // D-566: `Type.CONST`, `pkg.Type`, `pkg.Type.CONST`: a variable of the first name
+            // hides the type or package.
+            let path = java_dotted(n, src);
+            let Some(at) = path.iter().position(|s| java_upper(s)) else {
+                return none;
+            };
+            if scope.typed(&path[0]).is_some() || scope.names.bound(&path[0], n.start_byte()) {
+                return none;
+            }
+            let mut out = path[..=at].join("/");
+            for s in &path[at + 1..] {
+                out.push_str(".:");
+                out.push_str(s);
+            }
+            return (out, true);
         }
         "this" | "super" => return (n.kind().to_string(), true),
         "identifier" => {
             let t = node_text(n, src).into_owned();
-            if let Some(typed) = table.get(&t) {
+            if let Some(typed) = scope.typed(&t) {
                 return (typed.clone(), true);
             }
-            let upper = t.chars().next().is_some_and(gostd::unicode::is_upper);
-            return (t, upper);
+            if scope.names.bound(&t, n.start_byte()) {
+                return none;
+            }
+            if java_upper(&t) {
+                let ok = !java_type_variable(n, &t, src);
+                return (t, ok);
+            }
+            return (format!("this.:{t}"), scope.inherited);
         }
         "method_invocation" => {
             let Some(name) = n.child_by_field_name("name") else {
-                return (String::new(), false);
+                return none;
             };
             let mut inner = String::new();
             if let Some(obj) = n.child_by_field_name("object") {
-                let (s, ok) = java_chain(Some(obj), table, src, depth + 1);
+                let (s, ok) = java_chain(Some(obj), scope, src, depth + 1);
                 if !ok {
-                    return (String::new(), false);
+                    return none;
                 }
                 inner = s;
             }
@@ -1026,37 +1279,45 @@ fn java_chain(
         }
         _ => {}
     }
-    (String::new(), false)
+    none
+}
+
+/// The names of the `field_access` `n` (`a.b.C`); empty when a part of it is no name.
+fn java_dotted(mut n: Node<'_>, src: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    while n.kind() == "field_access" {
+        let (Some(o), Some(f)) = (
+            n.child_by_field_name("object"),
+            n.child_by_field_name("field"),
+        ) else {
+            return Vec::new();
+        };
+        out.push(node_text(f, src).into_owned());
+        n = o;
+    }
+    if n.kind() != "identifier" {
+        return Vec::new();
+    }
+    out.push(node_text(n, src).into_owned());
+    out.reverse();
+    out
 }
 
 /// #366: upstream `_java_method_receiver_types`: the declared type of each name a receiver can be
-/// in the method of `body`. The fields of its class come first (also as `this.f`), then its
-/// parameters, locals and typed lambda parameters shadow them. A name bound to two types, or a
+/// in the code `body` with the parameters `params`, past the `fields` of its class: its parameters,
+/// locals and typed lambda parameters shadow them, `None` for one that is dropped. A name bound to two types, or a
 /// local or lambda parameter that differs from the field it shadows, is dropped: a call keeps no
 /// lexical scope. So is a parameter of no project type (`String`, `int`, `T`, an array), and a
 /// for-each, resource, catch or pattern variable of another type than its namesake (upstream keeps
 /// the namesake's type for those). ponytail: fields of the class itself only; upstream also takes
 /// the fields of in-repo bases (`_fields_up_chain`) and an unbound name as an inherited field.
-fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut fields: HashMap<String, String> = HashMap::new();
-    let method = body.parent();
-    if let Some(owner) = method.and_then(|m| m.parent()) {
-        for i in 0..owner.named_child_count() {
-            let Some(f) = owner.named_child(i) else {
-                continue;
-            };
-            if !matches!(f.kind(), "field_declaration" | "constant_declaration") {
-                continue;
-            }
-            let t = java_recv_type(f.child_by_field_name("type"), src);
-            if t.is_empty() {
-                continue;
-            }
-            for name in java_declarator_names(f, src) {
-                fields.insert(name, t.clone());
-            }
-        }
-    }
+fn java_own_receivers(
+    fields: Option<&HashMap<String, String>>,
+    params: Option<Node<'_>>,
+    body: Node<'_>,
+    src: &[u8],
+) -> HashMap<String, Option<String>> {
+    let field = |name: &str| fields.and_then(|all| all.get(name));
     let mut own: HashMap<String, String> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
     fn bind(own: &mut HashMap<String, String>, amb: &mut HashSet<String>, name: String, t: String) {
@@ -1070,7 +1331,7 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
             own.insert(name, t);
         }
     }
-    if let Some(ps) = method.and_then(|m| m.child_by_field_name("parameters")) {
+    if let Some(ps) = params {
         for i in 0..ps.named_child_count() {
             let Some(p) = ps.named_child(i) else { continue };
             let (name, t) = java_param(p, src);
@@ -1081,9 +1342,7 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
             }
         }
     }
-    let mut stack: Vec<Node<'_>> = (0..body.child_count())
-        .filter_map(|i| body.child(i))
-        .collect();
+    let mut stack = vec![body];
     let mut hiding: Vec<(String, String)> = Vec::new();
     while let Some(n) = stack.pop() {
         let mut locals = Vec::new();
@@ -1134,7 +1393,7 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         let lambda = n.kind() == "lambda_expression";
         for (name, t) in locals {
             // A local that differs from the field it shadows, or an untyped lambda parameter.
-            if (lambda && t.is_empty()) || fields.get(&name).is_some_and(|f| *f != t) {
+            if (lambda && t.is_empty()) || field(&name).is_some_and(|f| *f != t) {
                 own.remove(&name);
                 ambiguous.insert(name);
             } else {
@@ -1144,21 +1403,15 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         stack.extend((0..n.child_count()).filter_map(|i| n.child(i)));
     }
     for (name, t) in hiding {
-        let known = own.get(&name).or_else(|| fields.get(&name));
+        let known = own.get(&name).or_else(|| field(&name));
         if known.is_some_and(|k| *k != t) {
             ambiguous.insert(name);
         }
     }
-    let mut table: HashMap<String, String> = fields
-        .iter()
-        .map(|(k, v)| (format!("this.{k}"), v.clone()))
-        .collect();
-    table.extend(fields);
-    table.extend(own);
-    for name in &ambiguous {
-        table.remove(name);
-    }
-    table
+    let mut out: HashMap<String, Option<String>> =
+        own.into_iter().map(|(name, t)| (name, Some(t))).collect();
+    out.extend(ambiguous.into_iter().map(|name| (name, None)));
+    out
 }
 
 /// The name of a parameter and its declared type: empty when that is no project type. `T... x`, an
@@ -1234,7 +1487,15 @@ fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
     if name.is_empty() || java_builtin().contains(name.as_str()) {
         return String::new();
     }
-    let mut p = t.parent();
+    if java_type_variable(t, &name, src) {
+        return String::new();
+    }
+    if qual.is_empty() { name } else { qual }
+}
+
+/// Whether `name` is a type parameter of a method or type around `n`.
+fn java_type_variable(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut p = n.parent();
     while let Some(x) = p {
         if matches!(
             x.kind(),
@@ -1243,13 +1504,13 @@ fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
                 | "record_declaration"
                 | "method_declaration"
                 | "constructor_declaration"
-        ) && java_type_params(x, src, &HashSet::new()).contains(&name)
+        ) && java_type_params(x, src, &HashSet::new()).contains(name)
         {
-            return String::new();
+            return true;
         }
         p = x.parent();
     }
-    if qual.is_empty() { name } else { qual }
+    false
 }
 
 /// Go `javaSupertypes`: records the declared parents of a type: `extends X` on a class is an
@@ -1781,6 +2042,8 @@ pub(crate) fn resolve_java_chains(
         c: CallText,
         file: File,
         argc: Option<usize>,
+        /// A method reference.
+        indirect: bool,
     }
     let mut chains: Vec<ChainCall> = Vec::new();
     for r in results {
@@ -1793,11 +2056,16 @@ pub(crate) fn resolve_java_chains(
             java_argc(r)
         };
         for (i, n) in r.calls.iter().enumerate() {
-            if r.call_text[n.recv as usize].starts_with('#') {
+            let recv = r.call_text[n.recv as usize].as_str();
+            let reference = recv.strip_prefix(INDIRECT_RECV);
+            if let Some(chain) = reference.unwrap_or(recv).strip_prefix('#') {
+                let mut c = r.call(n);
+                c.recv = chain.to_string();
                 chains.push(ChainCall {
-                    c: r.call(n),
+                    c,
                     file: file_of(&r.file),
                     argc: argc.get(&i).copied(),
+                    indirect: reference.is_some(),
                 });
             }
         }
@@ -1818,9 +2086,16 @@ pub(crate) fn resolve_java_chains(
         }
     }
     for ch in &chains {
-        let rest = &ch.c.recv[1..];
+        let rest = ch.c.recv.as_str();
         let root = rest.split_once('.').map_or(rest, |(a, _)| a);
         types.insert(type_tail(root).to_string(), Vec::new());
+    }
+    // The types whose members a file with an initializer imports.
+    for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+        if r.calls.iter().any(|n| r.call_text[n.recv as usize] == "#") {
+            let owners = r.imps.iter().filter_map(|i| i.spec.rsplit('.').nth(1));
+            types.extend(owners.map(|t| (t.to_string(), Vec::new())));
+        }
     }
     let mut parent: HashMap<&str, &str> = HashMap::new(); // nested type node -> its owner
     let mut node_label: HashMap<&str, &str> = HashMap::new();
@@ -2034,8 +2309,9 @@ pub(crate) fn resolve_java_chains(
         }
         Some(bases)
     };
-    // Exactly one declaration across the bases.
-    let method_on = |t: &str, name: &str| -> String {
+    // Exactly one declaration across the bases; `Some("")` when it is not known, `None` when there
+    // is none.
+    let method_of = |t: &str, name: &str| -> Option<String> {
         let mut hits: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = vec![t.to_string()];
@@ -2054,14 +2330,44 @@ pub(crate) fn resolve_java_chains(
                 continue;
             }
             let Some(bases) = jvm_bases(&nid) else {
-                return String::new();
+                return Some(String::new());
             };
             frontier.extend(bases);
         }
-        if hits.len() == 1 {
-            return hits.swap_remove(0);
+        match hits.len() {
+            0 => None,
+            1 => hits.pop(),
+            _ => Some(String::new()),
         }
-        String::new()
+    };
+    let method_on = |t: &str, name: &str| method_of(t, name).unwrap_or_default();
+    // D-566: the declared type of the field `name` of the class `t`, or of its nearest base with
+    // one, and the class that declares it. An enum constant has the type "=".
+    let field_on = |t: &str, name: &str| -> Option<(String, String)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut level = vec![t.to_string()];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for nid in level {
+                if let Some(ty) = rets.get(&format!("{nid}.{name}")) {
+                    return Some((ty.clone(), nid));
+                }
+                next.extend(jvm_bases(&nid).unwrap_or_default());
+            }
+            level = next
+                .into_iter()
+                .filter(|b| seen.insert(b.clone()))
+                .collect();
+        }
+        None
+    };
+    // The class of a method, or the type itself that an initializer sets up.
+    let class_of = |caller: &str| -> String {
+        let class = text(owner, caller);
+        if class.is_empty() || parent.contains_key(caller) {
+            return caller.to_string();
+        }
+        class.to_string()
     };
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for (id, p) in &parent {
@@ -2074,7 +2380,7 @@ pub(crate) fn resolve_java_chains(
     };
     let chain_type = |enc: &str, caller: &str| -> String {
         let links: Vec<&str> = enc.split('.').collect();
-        let mut t = text(owner, caller).to_string();
+        let mut t = class_of(caller);
         match links[0] {
             "" | "this" => {}
             "super" => {
@@ -2086,39 +2392,99 @@ pub(crate) fn resolve_java_chains(
                     t = bases[0].clone();
                 }
             }
+            // An inherited field of the first name hides the package.
+            root if (root.split_once('/'))
+                .is_some_and(|(p, _)| !java_upper(p) && field_on(&t, p).is_some()) =>
+            {
+                return String::new();
+            }
             root => t = type_named(root, caller),
         }
-        for call in &links[1..] {
+        for link in &links[1..] {
             if t.is_empty() {
                 return String::new();
             }
-            let m = method_on(&t, call);
-            // `Outer.Inner.m()`: a link naming a type nested in `t`.
-            if m.is_empty()
-                && let Some(nt) = nested_in(&t, call)
-            {
-                t = nt;
-                continue;
-            }
-            // No method of that name: a field of the type.
-            let (key, near) = if m.is_empty() {
-                (format!("{t}.{call}"), t.clone())
+            t = if let Some(name) = link.strip_prefix(':') {
+                match field_on(&t, name) {
+                    Some((ty, class)) if ty == "=" => class,
+                    Some((ty, class)) => type_named(&ty, &class),
+                    // `Outer.Inner.m()`: a link naming a type nested in `t`.
+                    None => nested_in(&t, name).unwrap_or_default(),
+                }
             } else {
-                (m.clone(), m)
+                let m = method_on(&t, link);
+                type_named(rets.get(&m).map_or("", String::as_str), &m)
             };
-            t = type_named(rets.get(&key).map_or("", String::as_str), &near);
         }
         t
+    };
+
+    // D-566: a bare call in an initializer names a method of the type or its bases, else of the
+    // types around it, else one that a static import names. What a base outside the corpus
+    // declares is not known.
+    let bare = |c: &CallText| -> String {
+        // Bounded so ids that own each other can't hang.
+        let mut class = class_of(&c.caller_id);
+        for _ in 0..64 {
+            if let Some(m) = method_of(&class, &c.callee) {
+                return m;
+            }
+            class = text(owner, &class).to_string();
+        }
+        let file = text(id_file, &c.caller_id);
+        let imps = file_imps.get(file).map_or(&[][..], Vec::as_slice);
+        let mut hits = imps.iter().filter_map(|i| {
+            let class = i.strip_suffix(c.callee.as_str())?.strip_suffix('.')?;
+            let class = type_named(&class.replace('.', "/"), &c.caller_id);
+            Some(method_on(&class, &c.callee)).filter(|m| !m.is_empty())
+        });
+        hits.next().unwrap_or_default()
+    };
+
+    let imps_of: HashMap<&str, &Vec<Imp>> =
+        (results.iter().map(|r| (r.file.as_str(), &r.imps))).collect();
+    // Whether `file` sees the JVM type `t`, found by the name `root`: of its package, imported, or
+    // written with its package.
+    let in_scope = |t: &str, root: &str, file: &str| -> bool {
+        let tf = node_file.get(t).map_or("", String::as_str);
+        let pkg = |f: &str| file_pkg.get(f).copied().unwrap_or("");
+        let (own, first) = (pkg(tf), root.split('/').next().unwrap_or(""));
+        crate::langfamily::of(tf) == "jvm"
+            && (own == pkg(file)
+                || !own.is_empty()
+                    && (root.starts_with(&format!("{}/", own.replace('.', "/")))
+                        || imps_of.get(file).is_some_and(|v| {
+                            v.iter().any(|i| {
+                                i.spec == own
+                                    || i.spec.starts_with(&format!("{own}."))
+                                        && i.spec.ends_with(&format!(".{first}"))
+                            })
+                        })))
     };
 
     let mut hits: Vec<(usize, String)> = Vec::new(); // chain index, target
     let mut pairs: HashMap<(String, String), bool> = HashMap::new(); // caller, target -> already linked
     for (i, ch) in chains.iter().enumerate() {
-        let t = chain_type(&ch.c.recv[1..], &ch.c.caller_id);
-        if t.is_empty() {
+        let mut m = if ch.c.recv.is_empty() {
+            bare(&ch.c)
+        } else {
+            let t = chain_type(&ch.c.recv, &ch.c.caller_id);
+            if t.is_empty() {
+                continue;
+            }
+            if ch.c.callee == JAVA_NEW {
+                if t != ch.c.caller_id && in_scope(&t, &ch.c.recv, ch.file.as_str()) {
+                    pairs.insert((ch.c.caller_id.clone(), t.clone()), false);
+                    hits.push((i, t));
+                }
+                continue;
+            }
+            method_on(&t, &ch.c.callee)
+        };
+        // Nothing tells which overload a method reference means.
+        if ch.indirect && ovl.get(&m).is_some_and(|g| g.len() > 1) {
             continue;
         }
-        let mut m = method_on(&t, &ch.c.callee);
         if !m.is_empty() {
             m = java_pick(ovl, &m, ch.argc);
         }
@@ -2136,7 +2502,8 @@ pub(crate) fn resolve_java_chains(
         .collect();
     for p in edges {
         for e in p {
-            if !callers.contains(e.source.as_str()) {
+            // A type also has a `method` edge to each of its methods.
+            if !callers.contains(e.source.as_str()) || e.relation == Relation::METHOD {
                 continue;
             }
             if let Some(v) = pairs.get_mut(&(e.source.to_string(), e.target.to_string())) {
@@ -2144,6 +2511,8 @@ pub(crate) fn resolve_java_chains(
             }
         }
     }
+    // One edge for a pair: a call goes before a method reference.
+    hits.sort_by_key(|(i, _)| chains[*i].indirect);
     let mut out: Vec<Edge> = Vec::new();
     for (i, tgt) in &hits {
         let ch = &chains[*i];
@@ -2152,14 +2521,25 @@ pub(crate) fn resolve_java_chains(
             continue;
         }
         pairs.insert(k.clone(), true);
+        // The source names the target of `m()`, `this.m()` and `super.m()`.
+        let sure = !ch.indirect && matches!(ch.c.recv.as_str(), "" | "this" | "super");
         out.push(Edge {
             source: k.0.into(),
             target: k.1.into(),
-            relation: Relation::CALLS,
-            confidence: Confidence::INFERRED,
-            confidence_score: 0.85,
+            relation: if ch.indirect {
+                Relation::INDIRECT_CALL
+            } else {
+                Relation::CALLS
+            },
+            confidence: if sure {
+                Confidence::EXTRACTED
+            } else {
+                Confidence::INFERRED
+            },
+            confidence_score: if sure { 0.0 } else { 0.85 },
             source_file: ch.file,
             source_location: ch.c.loc,
+            context: if ch.indirect { "method_reference" } else { "" },
             ..Edge::default()
         });
     }
@@ -2181,7 +2561,11 @@ pub(super) fn register_kinds() {
         "record_declaration",
         "annotation_type_declaration",
     ]));
-    let _ = JAVA_CALL_KINDS.set(l.kind_mask(&["method_invocation"]));
+    let _ = JAVA_CALL_KINDS.set(l.kind_mask(&[
+        "method_invocation",
+        "method_reference",
+        "object_creation_expression",
+    ]));
 }
 
 #[cfg(test)]
@@ -2191,3 +2575,7 @@ mod java_tests;
 #[cfg(test)]
 #[path = "tests/java_chain.rs"]
 mod java_chain_tests;
+
+#[cfg(test)]
+#[path = "tests/jvm_calls.rs"]
+mod jvm_calls_tests;

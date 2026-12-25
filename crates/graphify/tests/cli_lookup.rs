@@ -714,3 +714,134 @@ fn a_rust_construction_is_a_call_site() {
         "{html}"
     );
 }
+
+// ---------------------------------------------------------------- upstream 0.9.129-0.9.132 (#876)
+
+#[test]
+fn importers_resolves_a_dotted_module_of_the_corpus() {
+    let d = TempDir::new();
+    d.write("lib/pkg/__init__.py", "");
+    d.write("lib/pkg/mod.py", "def f():\n    pass\n");
+    d.write("lib/b.py", "import pkg.mod\nimport pkg\n");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    assert_eq!(go(&d, &["importers", "pkg.mod"]).stdout, "lib/b.py:1\n");
+    // a whole path component, not the end of one
+    assert_eq!(go(&d, &["importers", "kg.mod"]).code, Some(4));
+
+    // a file with the stem of the first part is another module
+    let d = TempDir::new();
+    d.write("pkg/__init__.py", "");
+    d.write("pkg/mod.py", "def f():\n    pass\n");
+    d.write("src/b.py", "import pkg.mod\n");
+    d.write("web/pkg.js", "export const z = 1;\n");
+    d.write("web/use.js", "import {z} from \"./pkg\";\n");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    assert_eq!(go(&d, &["importers", "pkg.mod"]).stdout, "src/b.py:1\n");
+    assert_eq!(go(&d, &["importers", "pkg.js"]).stdout, "web/use.js:1\n");
+}
+
+#[test]
+fn outline_takes_a_stem_when_no_file_has_the_name() {
+    let d = TempDir::new();
+    let f = |id: &str, file: &str| node(id, &format!("{id}()"), file, "L2", "code");
+    write_graph(
+        &d,
+        &[
+            f("cfg", "src/config.py"),
+            f("json", "src/config.py.json"),
+            f("dotted", "src/my.utils.py"),
+        ],
+        &[],
+    );
+    for (target, want) in [
+        ("config", "src/config.py:2  cfg()\n"),
+        ("src/config", "src/config.py:2  cfg()\n"),
+        ("config.py", "src/config.py:2  cfg()\n"),
+        ("my.utils", "src/my.utils.py:2  dotted()\n"),
+    ] {
+        assert_eq!(go(&d, &["outline", target]).stdout, want, "{target}");
+    }
+    assert_eq!(go(&d, &["outline", "my"]).code, Some(4));
+}
+
+/// Upstream `tests/test_partial_extraction_persistence.py` and `test_partial_extraction_warning.py`.
+#[test]
+fn a_file_with_a_syntax_error_is_marked_partial() {
+    let d = TempDir::new();
+    d.write("fine.py", "def fine():\n    return 1\n");
+    d.write("broken.lua", "local t = {\nfunction f() end\n");
+    d.write(
+        "bad.js",
+        "function ok() {}\nfunction broken( { ) ] }}}}\nfunction after() {}\n",
+    );
+    // one short error that costs nothing beside other symbols is no loss
+    d.write("small.js", "function a() {}\nlet x = ;\nfunction b() {}\n");
+    let r = go(&d, &["build", "."]);
+    assert!(
+        r.stderr.contains("2 file(s) had syntax errors and may be partially extracted: bad.js (error region at line 2, 1 symbol(s) extracted), broken.lua (error region at line"),
+        "{}",
+        r.stderr
+    );
+    let json = std::fs::read_to_string(d.path().join("graphify-out/graph.json")).unwrap();
+    assert_eq!(json.matches("partial_extraction").count(), 2, "{json}");
+
+    let note = "note: bad.js was partially extracted (syntax error at line 2; 1 symbol(s) kept)";
+    for args in [["outline", "bad.js"], ["def", "ok"]] {
+        let r = go(&d, &args);
+        assert_eq!(r.code, Some(0));
+        assert!(r.stderr.contains(note), "{args:?}: {}", r.stderr);
+    }
+    assert_eq!(go(&d, &["outline", "fine.py"]).stderr, "");
+    let r = go(&d, &["def", "after"]);
+    assert_eq!(r.code, Some(4));
+    assert!(
+        r.stderr.contains("2 partially extracted file(s)"),
+        "{}",
+        r.stderr
+    );
+    // the record of an unchanged file comes back from the cache
+    d.write("fine.py", "def finer():\n    return 1\n");
+    assert_eq!(go(&d, &["update", "."]).code, Some(0));
+    assert!(go(&d, &["outline", "bad.js"]).stderr.contains(note));
+}
+
+/// Upstream `tests/test_class_over_constructor.py`.
+#[test]
+fn affected_of_a_type_takes_its_constructors_along() {
+    let d = TempDir::new();
+    d.write(
+        "src/Impl.java",
+        "public class Impl {\n  public Impl() {}\n  public Impl(int a) {}\n  public void go() {}\n  static class Inner { Inner() {} }\n}\n",
+    );
+    d.write(
+        "src/Use.java",
+        "public class Use {\n  public void run() { new Impl().go(); }\n  void inner() { new Impl.Inner(); }\n}\n",
+    );
+    d.write(
+        "src/Cs.cs",
+        "class Cs {\n  public Cs() {}\n}\nclass CsU {\n  void R() { new Cs(); }\n}\n",
+    );
+    // the graph has no edge for a C++ construction: a refusal, not "nothing impacted"
+    d.write(
+        "src/cc.cpp",
+        "class Cc {\npublic:\n  Cc() {}\n};\nvoid run() { new Cc(); }\n",
+    );
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    for (name, user) in [
+        ("Impl", "Use.run()"),
+        ("src/Impl.java::Impl", "Use.run()"),
+        ("Inner", "Use.inner()"),
+        ("Cs", "CsU.R()"),
+    ] {
+        let r = go(&d, &["affected", name]);
+        assert_eq!(r.code, Some(0), "{name}: {}", r.stderr);
+        assert!(
+            r.stdout.contains(&format!("impacted (1):\n  {user}")),
+            "{}",
+            r.stdout
+        );
+    }
+    for name in ["Impl()", "Cc"] {
+        assert_eq!(go(&d, &["affected", name]).code, Some(3), "{name}");
+    }
+}

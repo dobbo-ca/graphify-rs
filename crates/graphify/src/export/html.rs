@@ -19,6 +19,10 @@ pub(crate) const HTML_PAGE: &str = include_str!("graph.html");
 /// The most nodes the page draws one by one (upstream `MAX_NODES_FOR_VIZ`).
 pub const MAX_NODES_FOR_VIZ: usize = 5000;
 
+/// From this many hyperedges on, the page starts with their hulls hidden (upstream
+/// `_HULL_AUTO_HIDE_THRESHOLD`).
+const HULL_AUTO_HIDE: usize = 500;
+
 /// What [`html_from_json`] did.
 #[derive(Debug, PartialEq)]
 pub enum Html {
@@ -137,7 +141,17 @@ fn render(
     edges: &[Edge],
     legend: &BTreeMap<i64, (String, usize)>,
     hyperedges: Vec<Value>,
+    hulls: Option<bool>,
 ) -> Result<(), Error> {
+    let show_hulls = hulls.unwrap_or(hyperedges.len() < HULL_AUTO_HIDE);
+    let hulls_control = if hyperedges.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      <label><input type=\"checkbox\" id=\"hulls-cb\"{} onchange=\"toggleHulls(this.checked)\">Hulls</label>",
+            if show_hulls { " checked" } else { "" }
+        )
+    };
     let max_degree = nodes.iter().map(|x| x.degree).max().unwrap_or(0).max(1);
     let max_members = nodes
         .iter()
@@ -235,6 +249,8 @@ fn render(
         ("edges", script_json(js_edges.collect())?),
         ("legend", script_json(js_legend.collect())?),
         ("hyperedges", script_json(hyperedges)?),
+        ("show_hulls", show_hulls.to_string()),
+        ("hulls_control", hulls_control),
     ];
     // One pass over the template: a label holding `@@edges@@` stays a label.
     let mut page = String::new();
@@ -250,11 +266,13 @@ fn render(
 }
 
 /// `export html`: over `limit` nodes, the page shows communities and the links between them.
+/// `hulls`: whether it starts with the hyperedges drawn; `None` decides by their number.
 pub fn html_from_json(
     json_path: &Path,
     labels: &Path,
     out: &Path,
     limit: usize,
+    hulls: Option<bool>,
 ) -> Result<Html, Error> {
     let v = View::load(json_path, labels)?;
     let mut community = vec![0i64; v.nodes.len()];
@@ -345,7 +363,7 @@ pub fn html_from_json(
                 ]))
             })
             .collect();
-        render(out, &nodes, &edges, &legend, hyperedges)?;
+        render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
         return Ok(Html::Aggregated {
             nodes: nodes.len(),
             edges: edges.len(),
@@ -383,6 +401,6 @@ pub fn html_from_json(
             }
         })
         .collect();
-    render(out, &nodes, &edges, &legend, v.hyperedges.clone())?;
+    render(out, &nodes, &edges, &legend, v.hyperedges.clone(), hulls)?;
     Ok(Html::Full)
 }
