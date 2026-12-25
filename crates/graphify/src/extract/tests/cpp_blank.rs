@@ -113,6 +113,36 @@ fn export_macro_on_a_definition_adds_no_phantom_node() {
     assert_eq!(with.len(), control.len(), "{with:?} vs {control:?}");
 }
 
+/// #371: a CUDA specifier is neither a field nor a type, and hides no method.
+#[test]
+fn cuda_specifiers_make_no_node() {
+    let with = "struct Block {\n  static __device__ __forceinline__ unsigned int id() { return x; }\n  __host__ __device__ ~Block() {}\n  __device__ int put(int v) const;\n  int x;\n};\n__global__ void run(__shared__ int *p) {}\n";
+    let mut without = with.to_string();
+    for s in [
+        "__device__ ",
+        "__forceinline__ ",
+        "__host__ ",
+        "__global__ ",
+        "__shared__ ",
+    ] {
+        without = without.replace(s, "");
+    }
+    let got = labels("a.hpp", with);
+    assert!(got.contains("Block.id()"), "{got:?}");
+    assert_eq!(got, labels("a.hpp", &without));
+    for keep in [
+        "int f() __attribute__((__noinline__));\n",
+        "#define HD __host__ __device__ int\n",
+        "// __device__ int f();\n",
+        "struct A { __device__ operator float() const { return get(); } };\n",
+        "struct A { __device__ explicit operator ns::T*(); };\n",
+        "template <> inline __device__ detail::dim getDim<0>() { return x; }\n",
+        "int a;\ntemplate < >\n__host__ __device__ int f<1>();\n",
+    ] {
+        assert_eq!(decl(keep), keep);
+    }
+}
+
 fn define(src: &str) -> Option<String> {
     blank_define_comments(src.as_bytes()).map(|b| String::from_utf8(b).unwrap())
 }

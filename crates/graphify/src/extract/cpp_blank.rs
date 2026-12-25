@@ -267,7 +267,48 @@ impl<'a> Excluded<'a> {
     }
 }
 
-/// Blanks an export macro that leads a free-function or variable declaration (#5550):
+/// The execution and memory space specifiers of CUDA, which the C++ grammar reads as a type or as
+/// the name of a field (`__device__ __forceinline__ int id()` was a field `__forceinline__`).
+const CUDA_SPECIFIERS: [&[u8]; 8] = [
+    b"__host__",
+    b"__device__",
+    b"__global__",
+    b"__shared__",
+    b"__constant__",
+    b"__managed__",
+    b"__noinline__",
+    b"__forceinline__",
+];
+
+/// Whether the statement that `before` ends in the middle of has a `template <>`.
+fn in_specialization(before: &[u8]) -> bool {
+    let from = before
+        .iter()
+        .rposition(|c| b";{}".contains(c))
+        .map_or(0, |i| i + 1);
+    let stmt = &before[from..];
+    (0..stmt.len()).any(|i| {
+        stmt[i..].strip_prefix(b"template").is_some_and(|t| {
+            t.trim_ascii_start()
+                .strip_prefix(b"<")
+                .is_some_and(|t| t.trim_ascii_start().starts_with(b">"))
+        })
+    })
+}
+
+/// Whether the declarator that `after` starts with is `operator T`, not `operator+` or `f`.
+fn is_conversion(after: &[u8]) -> bool {
+    let head = after.split(|c| b"(;{}".contains(c)).next().unwrap_or(after);
+    let Some(at) = head.windows(8).position(|w| w == b"operator") else {
+        return false;
+    };
+    let name = &head[at + 8..];
+    let ty = name.trim_ascii_start();
+    ty.len() < name.len() && ty.first().is_some_and(|&c| is_word(c) || c == b':')
+}
+
+/// Blanks an export macro that leads a free-function or variable declaration (#5550), and the
+/// `CUDA_SPECIFIERS` of a declaration or lambda:
 /// `MYLIB_EXPORT uint64_t f(int);`, `extern FOO_API int n;`. Only names ending in `EXPORT` or
 /// `_API` with a non-empty prefix match: `DWORD WINAPI run()` has the same shape the other way
 /// round. `None` when nothing is blanked.
@@ -285,18 +326,22 @@ pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
         let w = &src[start..i];
+        let cuda = CUDA_SPECIFIERS.contains(&w);
         let pre = if w.ends_with(b"EXPORT") {
             w.len() - 6
         } else if w.ends_with(b"_API") {
             w.len() - 4
+        } else if cuda {
+            0
         } else {
             continue;
         };
-        if pre == 0
-            || !w[0].is_ascii_uppercase()
-            || !w
-                .iter()
-                .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        if !cuda
+            && (pre == 0
+                || !w[0].is_ascii_uppercase()
+                || !w
+                    .iter()
+                    .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'))
         {
             continue;
         }
@@ -304,10 +349,11 @@ pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
             .iter()
             .take_while(|c| b" \t\r\n".contains(c))
             .count();
+        // `[=] __device__ (int i) {}` and `__device__ ~T();`, but not `__attribute__((__noinline__))`.
         if ws == 0
-            || !src
-                .get(i + ws)
-                .is_some_and(|&c| c == b'_' || c == b':' || c.is_ascii_alphabetic())
+            || !src.get(i + ws).is_some_and(|&c| {
+                c == b'_' || c == b':' || c.is_ascii_alphabetic() || cuda && b"~(".contains(&c)
+            })
         {
             continue;
         }
@@ -331,6 +377,12 @@ pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         if ex.has(start) {
+            continue;
+        }
+        // An explicit specialization (`template <> __device__ ns::T f<0>()`) and a conversion
+        // (`__device__ operator float()`) keep them: the function has a node only by the way the
+        // grammar misreads it with one.
+        if cuda && (in_specialization(&src[..start]) || is_conversion(&src[i..])) {
             continue;
         }
         out.get_or_insert_with(|| src.to_vec())[start..i].fill(b' ');
