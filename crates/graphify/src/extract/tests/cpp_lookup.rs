@@ -2054,3 +2054,101 @@ fn a_bare_call_in_an_inline_method_survives_a_same_named_class_elsewhere() {
         assert!(edges.contains(&edge), "{dir}: {edges:?}");
     }
 }
+
+// #848: an explicit specialization is a node with its calls, and takes no call by its name.
+#[test]
+fn an_explicit_specialization_is_a_node_that_no_name_binds() {
+    let h = "void help() {}\ntemplate <class T> int f() { return 0; }\ntemplate <> int f<0>() { help(); return 1; }\ntemplate <> int* f<int *>() { return 0; }\nint use() { return f(); }\n";
+    let (nodes, edges) = graph(&[("a.cpp", h)]);
+    for n in ["f()", "f<0>()", "f<int *>()"] {
+        assert!(nodes.contains(n), "{n}: {nodes:?}");
+    }
+    assert!(has(&edges, "a.cpp", "contains", "f<0>()"), "{edges:?}");
+    assert!(has(&edges, "f<0>()", "calls", "help()"), "{edges:?}");
+    assert!(has(&edges, "use()", "calls", "f()"), "{edges:?}");
+    assert!(!has(&edges, "use()", "calls", "f<0>()"), "{edges:?}");
+}
+
+#[test]
+fn a_specialization_takes_nothing_from_its_primary() {
+    // Same file: the receiver of a member call in the body keeps its type.
+    let one = "struct Box { void open(); };\ntemplate <class T> void f(T t) {}\ntemplate <> void f<int>(int n) { Box b; b.open(); }\ntemplate <> void f<long>(long n) { Box b; b.open(); }\n";
+    let (_, edges) = graph(&[("a.cpp", one)]);
+    for f in ["f<int>()", "f<long>()"] {
+        assert!(has(&edges, f, "calls", "Box.open()"), "{f}: {edges:?}");
+    }
+    // `namespace std` beside a corpus `app::swap`, and a second file.
+    let app = "namespace app { struct Box {}; void swap(Box &a, Box &b) {} void go(Box &a) { swap(a, a); } }\n";
+    let std = "namespace std { template <> void swap<app::Box>(app::Box &a, app::Box &b) {} }\n";
+    for files in [
+        vec![("app.cpp", format!("{app}{std}"))],
+        vec![("app.cpp", app.to_string()), ("std.cpp", std.to_string())],
+    ] {
+        let files: Vec<_> = files.iter().map(|(f, s)| (*f, s.as_str())).collect();
+        let (_, edges) = graph(&files);
+        assert!(has(&edges, "go()", "calls", "swap()"), "{edges:?}");
+    }
+    // The primary is outside the corpus: a bare `swap` is not the specialization.
+    let other = "void go2(int a) { swap(a, a); }\n";
+    let (nodes, edges) = graph(&[("std.cpp", std), ("other.cpp", other)]);
+    assert!(nodes.contains("swap<app::Box>()"), "{nodes:?}");
+    assert!(!edges.iter().any(|e| e.1 == "calls"), "{edges:?}");
+    // Parses that look alike and are no specialization of a function.
+    let alike = "template <> class API Foo<int> { int x; };\n";
+    let (nodes, _) = graph(&[("b.hpp", alike)]);
+    assert!(!nodes.iter().any(|n| n.ends_with(">()")), "{nodes:?}");
+}
+
+#[test]
+fn a_cuda_specialization_is_left_as_the_grammar_misreads_it() {
+    // A qualified one does not join the member it specializes: the primary keeps its call.
+    let qualified = "struct Box { void open(); };\ntemplate <class T> struct Foo { __device__ T get(T t) { Box b; b.open(); return t; } };\ntemplate <> __device__ inline ns::T3 Foo<ns::T3>::get(ns::T3 t) { Box b; b.open(); return t; }\n";
+    let (_, edges) = graph(&[("a.hpp", qualified)]);
+    assert!(has(&edges, "Foo.get()", "calls", "Box.open()"), "{edges:?}");
+    // Nor does it compete with its namespaced primary for a bare call.
+    let bare = "namespace ns { template <class T> __device__ void f(T t) { }\ninline void in(){ f(1); } }\ntemplate <> __device__ void ns::f<int>(int n) { }\n";
+    let (_, edges) = graph(&[("a.hpp", bare)]);
+    assert!(has(&edges, "in()", "calls", "f()"), "{edges:?}");
+    // In a class body it keeps the node and the calls the misread gives it.
+    let member = "void help() {}\nstruct A { template <class T> __device__ T get();\n template <> __device__ q::R get<long>() { help(); return 1; }\n template <> __device__ __forceinline__ Vec<int> put<long>() { help(); }\n};\n";
+    let (nodes, edges) = graph(&[("a.hpp", member)]);
+    for f in ["A.R()", "A.put()"] {
+        assert!(has(&edges, f, "calls", "help()"), "{f}: {nodes:?}");
+    }
+}
+
+#[test]
+fn a_specialization_that_does_not_parse_makes_no_node() {
+    // An unknown macro before the return type would name the node after the macro or the type.
+    let h = "template <> M Packet4f padd<Packet4f>(int a) { return a; }\ntemplate <> M int padd<int>(int a) { return a; }\ntemplate <> M Packet4f* pset<Packet4f>(int a) { return 0; }\ntemplate <> M void pst<Packet4f>(int a) { }\ntemplate <> int __device__ late<int>() { return 0; }\n";
+    let (nodes, _) = graph(&[("a.hpp", h)]);
+    assert!(!nodes.iter().any(|n| n.ends_with(">()")), "{nodes:?}");
+}
+
+#[test]
+fn a_specialization_written_twice_is_one_node() {
+    let h = "void a() {}\nvoid b() {}\n#ifdef X\ntemplate <> void f<int>(int) { a(); }\n#else\ntemplate <> void f<int>(int) { b(); }\n#endif\n";
+    let (nodes, edges) = raw(&[("a.hpp", h)]);
+    assert_eq!(
+        nodes.iter().filter(|n| n.1 == "f<int>()").count(),
+        1,
+        "{nodes:?}"
+    );
+    assert_eq!(
+        edges.iter().filter(|e| e.1 == "calls").count(),
+        2,
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn a_specialization_keeps_its_id_from_a_later_name() {
+    let h = "template <> void f<int>() {}\nstruct Box {};\nvoid f_int_spec(Box b) {}\n";
+    let (nodes, _) = raw(&[("a.cpp", h)]);
+    let id = |label: &str| nodes.iter().find(|n| n.1 == label).map(|n| &n.0);
+    let (spec, later) = (id("f<int>()"), id("f_int_spec()"));
+    assert!(
+        spec.is_some() && later.is_some() && spec != later,
+        "{nodes:?}"
+    );
+}
