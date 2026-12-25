@@ -855,3 +855,21 @@ fn a_bare_call_in_deep_types_stays_fast() {
     ];
     assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
 }
+
+#[test]
+fn deep_and_wide_using_lists_stay_cheap_and_bind_as_unread() {
+    let deep: String = (0..200)
+        .map(|i| format!("namespace n{i} {{ using L = L.S; "))
+        .collect();
+    let wide: String = (0..2000).map(|i| format!("using U{i}; ")).collect();
+    for head in [deep, format!("{wide}using L = Ext.L; namespace Q {{ ")] {
+        let close = "}".repeat(head.matches('{').count());
+        let e =
+            format!("{head}public class E : L.Box {{ public void M() {{ this.A(); }} }} {close}\n");
+        let got = binds(&[("A.cs", BOX), ("E.cs", &e)]);
+        assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+        let r = crate::extract::csharp::extract_csharp("E.cs", e.as_bytes()).unwrap();
+        let held: usize = r.cs_types.iter().map(String::len).sum();
+        assert!(held < 8 * e.len(), "{held} for {}", e.len());
+    }
+}

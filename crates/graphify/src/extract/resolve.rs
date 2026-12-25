@@ -8808,8 +8808,11 @@ impl<'a> CsScopes<'a> {
             let mut at = 0;
             for c in f {
                 if let Some(ns) = c.strip_prefix('|') {
-                    at = cs_plain(ns).len();
-                } else if c.starts_with(['+', '&']) {
+                    at = ns.parse().unwrap_or(0);
+                } else if c.starts_with(['+', '&'])
+                    && s.uses.len() <= CS_USES
+                    && !s.uses.contains(&(at, c))
+                {
                     s.uses.push((at, c));
                 }
                 if let Some(u) = c.strip_prefix('+') {
@@ -8972,19 +8975,34 @@ fn cs_names_other(
     };
     let full = cs_plain(&format!("{ns}.{name}"));
     let full = full.trim_start_matches('.');
+    // Past the caps the name is in doubt, and the reference binds as if it were not read.
+    if own.iter().any(|s| s.uses.len() > CS_USES) {
+        return false;
+    }
+    let mut steps = CS_STEPS;
     let mut scopes = own.iter();
-    !scopes.any(|s| s.can_name(&path, full, usize::MAX))
+    !scopes.any(|s| s.can_name(&path, full, usize::MAX, &mut steps))
 }
 
+/// #674: the `using`s of a type, and the names tried for one reference, that are read at most:
+/// each name is looked for among all the `using`s.
+const CS_USES: usize = 64;
+const CS_STEPS: u32 = 256;
+
 /// A C# dotted name without its white space and the `@` of a verbatim identifier.
-fn cs_plain(s: &str) -> String {
+pub(super) fn cs_plain(s: &str) -> String {
     s.replace(|c: char| c == '@' || gostd::unicode::is_space(c), "")
 }
 
 impl CsScope<'_> {
     /// #674: whether the type name `path` written here can be the type `full`. It reads the
-    /// aliases of the namespaces shorter than `below`: one does not see those beside it.
-    fn can_name(&self, path: &str, full: &str, below: usize) -> bool {
+    /// aliases of the namespaces shorter than `below`: one does not see those beside it. It can,
+    /// when `steps` run out.
+    fn can_name(&self, path: &str, full: &str, below: usize, steps: &mut u32) -> bool {
+        let Some(left) = steps.checked_sub(1) else {
+            return true;
+        };
+        *steps = left;
         // An array, a pointer, a tuple, a comment or an escape is not read.
         if path.contains(['[', '?', '*', '(', '/', '\\']) {
             return true;
@@ -9031,9 +9049,9 @@ impl CsScope<'_> {
         || tail.is_empty()
             && self.uses.iter().any(|(lv, u)| {
                 let u = u.strip_prefix('+').filter(|_| *lv > at).map(cs_plain);
-                u.is_some_and(|u| self.can_name(&format!("{u}.{path}"), full, *lv))
+                u.is_some_and(|u| self.can_name(&format!("{u}.{path}"), full, *lv, steps))
             })
-        || self.can_name(&format!("{to}{tail}"), full, at)
+        || self.can_name(&format!("{to}{tail}"), full, at, steps)
     }
 }
 

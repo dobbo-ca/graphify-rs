@@ -326,6 +326,8 @@ impl Ex<'_> {
         mut uses: Vec<String>,
     ) {
         let src = self.src;
+        // #674: the length of the namespace that the last `|` of `uses` was written for.
+        let mut marked = 0;
         for mut c in kids(n) {
             // Top-level statements wrap their inner statement in a global_statement.
             if c.kind() == "global_statement"
@@ -334,10 +336,9 @@ impl Ex<'_> {
             {
                 c = inner;
             }
-            let in_if = self
-                .ifs
-                .iter()
-                .any(|r| r.contains(&(c.start_byte() as usize)));
+            let byte = c.start_byte() as usize;
+            let next = self.ifs.partition_point(|r| r.end <= byte);
+            let in_if = self.ifs.get(next).is_some_and(|r| r.start <= byte);
             self.unsure |= in_if
                 && (is_type_decl(c.kind())
                     || matches!(
@@ -364,9 +365,11 @@ impl Ex<'_> {
                     }
                     if !u.is_empty() {
                         // #674: the namespace that the `using`s after it are in.
-                        let at = format!("|{ns}");
-                        if !ns.is_empty() && !uses.contains(&at) {
-                            uses.push(at);
+                        // Its length only: every type of the namespace holds a copy.
+                        let at = super::resolve::cs_plain(&ns).len();
+                        if at != marked {
+                            marked = at;
+                            uses.push(format!("|{at}"));
                         }
                         uses.push(u);
                     }
