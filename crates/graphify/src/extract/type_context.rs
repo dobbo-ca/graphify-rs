@@ -24,6 +24,8 @@ struct Open {
     kind: &'static str,
     /// Inside a function type of a typed position: the outer position names every type.
     frozen: bool,
+    /// The line of the function whose signature this is in: the line its references carry.
+    func: Option<Loc>,
 }
 
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
@@ -40,9 +42,9 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             stack.pop();
         }
         let kind = n.kind();
-        let (mut ctx, parent, mut frozen) = stack
+        let (mut ctx, parent, mut frozen, mut func) = stack
             .last()
-            .map_or(("", "", false), |o| (o.ctx, o.kind, o.frozen));
+            .map_or(("", "", false, None), |o| (o.ctx, o.kind, o.frozen, o.func));
         if matches!(
             kind,
             "block" | "body" | "compound_statement" | "statement_block" | "class_body"
@@ -50,6 +52,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         {
             ctx = "";
             frozen = false;
+            func = None;
         } else if kind.contains("type_argument")
             || kind == "template_argument_list"
             // Python spells the arguments of `list[X]` as a type parameter
@@ -100,11 +103,20 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 returns.insert((t.start_byte(), t.end_byte()));
             }
         }
+        // The outermost node of a signature: C has a `function_declarator` inside its
+        // `function_definition`.
+        if ["function", "method", "constructor"]
+            .iter()
+            .any(|k| kind.contains(k))
+        {
+            func = func.or_else(|| Some(line(n)));
+        }
         stack.push(Open {
             end: n.end_byte(),
             ctx,
             kind,
             frozen,
+            func,
         });
         // PHP spells a type name `name`
         if !ctx.is_empty()
@@ -113,21 +125,32 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         {
             let name = node_text(n, src).into_owned();
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
-            NAMES.with_borrow_mut(|m| m.insert((line(n), name), ctx));
+            NAMES.with_borrow_mut(|m| {
+                // a name of a signature over many lines is also found on the function's line
+                if let Some(at) = func.filter(|at| *at != line(n)) {
+                    m.insert((at, name.clone()), ctx);
+                }
+                m.insert((line(n), name), ctx);
+            });
         }
         true
     });
 }
 
-/// Gives each `references` of one file its context, and forgets the names noted so far.
+/// Gives each `references` of one file its context, unless its extractor set one, and forgets the
+/// names noted so far.
 pub(super) fn apply(refs: &mut [TypeRef]) {
     let names = NAMES.take();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
     let mut last_of: HashMap<(String, String), String> = HashMap::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
-        if let Some(ctx) = names.get(&(t.loc, last.to_string())) {
+        if t.context.is_empty()
+            && let Some(ctx) = names.get(&(t.loc, last.to_string()))
+        {
             t.context = (*ctx).to_string();
+        }
+        if !t.context.is_empty() {
             last_of.insert((t.from_id.clone(), t.name.clone()), t.context.clone());
         }
     }

@@ -621,8 +621,7 @@ pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
 }
 
 /// The `context` upstream writes on an edge, where the relation alone gives it (#487).
-// ponytail: `references` edges get none; `parameter_type`, `return_type` and `field` need the
-// extractors to record them.
+/// A `references` edge has its own from extraction (`extract/type_context.rs`).
 fn link_context(relation: &str) -> &'static str {
     match relation {
         "calls" => "call",
