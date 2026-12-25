@@ -8999,7 +8999,6 @@ fn cs_names_other(
         return false;
     };
     if own.is_empty()
-        || t.qual.starts_with('?')
         || decls.unsure.contains(t.file.as_str())
         || decls.unsure.contains(text(id_file, tgt))
     {

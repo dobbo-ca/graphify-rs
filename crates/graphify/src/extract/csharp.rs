@@ -1962,10 +1962,9 @@ fn cs_type_name(n: Option<Node<'_>>, src: &[u8]) -> (String, bool, String, bool)
         }
         "qualified_name" => {
             let text = node_text(n, src);
-            let (tail_from, prefix) = match text.rfind('.') {
-                Some(i) => (&text[i + 1..], &text[..i]),
-                None => (&text[..], ""),
-            };
+            let tail_from = after_last_dot(&text);
+            let prefix = text[..text.len() - tail_from.len()].strip_suffix('.');
+            let prefix = prefix.unwrap_or("");
             let tail = cut_before(tail_from, "<");
             return (tail.to_string(), true, prefix.to_string(), true);
         }
@@ -2493,8 +2492,7 @@ fn cs_ref(b: &mut Builder, id: &str, name: &str, qual: &str, skip: &HashSet<Stri
     }
 }
 
-/// D-393: the `TypeRef::qual` of the type name `t`; `X::` of an `X::T`. It starts with `?` when the
-/// name after the last dot, which the reference takes, is a type argument's (`A.B<C.D<int>>`).
+/// D-393: the `TypeRef::qual` of the type name `t`; `X::` of an `X::T`.
 fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
     let mut q = field_text(t, "qualifier", src);
     if t.kind() == "alias_qualified_name" {
@@ -2506,15 +2504,22 @@ fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
     if n > 0 {
         q.push_str(&format!("`{n}"));
     }
-    if t.kind() == "qualified_name" && node_text(name, src).contains('.') {
-        q.insert(0, '?');
-    }
     q
 }
 
-/// Go `text[strings.LastIndex(text, ".")+1:]`.
+/// The text after the last dot that is in no type argument list (`A.B<C.D>` gives `B<C.D>`).
+/// Go cuts at the last dot of all (#856).
 fn after_last_dot(text: &str) -> &str {
-    text.rfind('.').map_or(text, |i| &text[i + 1..])
+    let mut depth = 0usize;
+    for (i, c) in text.bytes().enumerate().rev() {
+        match c {
+            b'>' => depth += 1,
+            b'<' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => return &text[i + 1..],
+            _ => {}
+        }
+    }
+    text
 }
 
 /// Go `csTypeRefs`: a reference from `id` to each type `t` names, generic arguments included.
@@ -2534,6 +2539,12 @@ fn cs_type_refs(
             let text = node_text(t, src);
             let name = cut_before(after_last_dot(&text), "<");
             cs_ref(b, id, name, &cs_qual(t, src), skip, line(t));
+            // #856: the last name's type arguments are types too.
+            if let Some(g) = t.child_by_field_name("name")
+                && g.kind() == "generic_name"
+            {
+                cs_type_args(b, id, g, skip, src);
+            }
         }
         "generic_name" => {
             if let Some(c) = named(t).find(|c| matches!(c.kind(), "identifier" | "qualified_name"))
