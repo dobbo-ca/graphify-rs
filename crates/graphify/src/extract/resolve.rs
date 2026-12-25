@@ -3337,6 +3337,14 @@ struct RsCrates {
     rebound: HashSet<(String, String)>,
     /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
     twice: HashSet<String>,
+    /// A file and a name that a `type` of it declares.
+    aliases: HashSet<(String, String)>,
+    /// A name and what a `type` or a `use .. as` of the corpus makes it stand for.
+    renames: Vec<(String, String)>,
+    /// A trait and the names of its default methods that take `self`.
+    default_names: HashMap<String, Vec<String>>,
+    /// Each `impl` of a trait, with its file.
+    trait_impls: Vec<(String, RsTraitImpl)>,
     /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
     pointer_methods: HashSet<String>,
     /// The same for another `std` type that derefs ([`RS_DEREF_TYPES`]).
@@ -3388,6 +3396,33 @@ struct RsUse {
     cfg: bool,
     /// The module path of a name out of the crate.
     root: String,
+}
+
+/// The wrapper kinds of each name that `edges` lead to from `todo`, the start names and kinds.
+fn rs_spread<'a>(
+    mut todo: Vec<(&'a str, u8)>,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashMap<&'a str, u8> {
+    let mut kinds: HashMap<&str, u8> = HashMap::new();
+    while let Some((name, kind)) = todo.pop() {
+        let at = kinds.entry(name).or_default();
+        if *at | kind != *at {
+            *at |= kind;
+            todo.extend(edges.get(name).into_iter().flatten().map(|n| (*n, kind)));
+        }
+    }
+    kinds
+}
+
+/// The `.w` fact of an `impl Tr for T`.
+struct RsTraitImpl {
+    ty: String,
+    of: String,
+    /// The type is written from `std`.
+    std: bool,
+    /// The type is a type parameter: every type, so every wrapper too.
+    blanket: bool,
+    methods: Vec<String>,
 }
 
 /// The methods a `derive` gives.
@@ -3506,12 +3541,72 @@ impl RsCrates {
         for (ty, m) in me.by_label.keys().filter_map(|l| l.split_once('.')) {
             if matches!(ty, "Arc" | "Rc" | "Box") {
                 me.pointer_methods.insert(m.to_string());
-            // A corpus type named `Ref` is not the `std` one.
-            } else if RS_DEREF_TYPES.contains(&ty) && !me.type_files.contains_key(ty) {
-                me.deref_methods.insert(m.to_string());
             }
         }
+        me.wrapper_methods(corpus);
         me
+    }
+
+    /// Adds to `pointer_methods` and `deref_methods` what a trait's `impl` on a wrapper gives it:
+    /// the methods it writes and the trait's defaults. A wrapper is a name of [`RS_DEREF_TYPES`],
+    /// or one that stands for such a name, unless the file of the `impl` means a corpus type.
+    fn wrapper_methods(&mut self, corpus: &Corpus) {
+        let mut stands_for: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut named_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, of) in &self.renames {
+            stands_for.entry(name).or_default().push(of);
+            named_by.entry(of).or_default().push(name);
+        }
+        let std_types = RS_DEREF_TYPES.iter().map(|t| match *t {
+            "Arc" | "Rc" | "Box" => (*t, RS_POINTER),
+            _ => (*t, RS_OTHER_DEREF),
+        });
+        let kinds = rs_spread(std_types.collect(), &named_by);
+        let mut methods: Vec<(u8, &String)> = Vec::new();
+        let mut traits = Vec::new();
+        for (file, i) in &self.trait_impls {
+            let kind = match kinds.get(i.ty.as_str()) {
+                _ if i.blanket => RS_POINTER | RS_OTHER_DEREF,
+                Some(k) if i.std || !self.corpus_type(file, &i.ty, corpus) => *k,
+                _ => continue,
+            };
+            methods.extend(i.methods.iter().map(|m| (kind, m)));
+            traits.push((i.of.as_str(), kind));
+        }
+        // The defaults of each trait, under each name it may be renamed from.
+        for (tr, kind) in rs_spread(traits, &stands_for) {
+            let defaults = self.default_names.get(tr).into_iter().flatten();
+            methods.extend(defaults.map(|m| (kind, m)));
+        }
+        for (kind, m) in methods {
+            if kind & RS_POINTER != 0 {
+                self.pointer_methods.insert(m.clone());
+            }
+            if kind & RS_OTHER_DEREF != 0 {
+                self.deref_methods.insert(m.clone());
+            }
+        }
+    }
+
+    /// Whether `ty` in `file` is for certain a type that the corpus declares, not a `std` one of
+    /// its name: the file declares it, or its one `use` of the name leads to a declaration.
+    fn corpus_type(&self, file: &str, ty: &str, corpus: &Corpus) -> bool {
+        let key = (file.to_string(), ty.to_string());
+        if self.types.contains(&key) {
+            return !self.aliases.contains(&key);
+        }
+        let Some([u]) = self.uses.get(&key).map(Vec::as_slice) else {
+            return false;
+        };
+        let at = match u.path.is_empty() {
+            true if self.in_corpus(&u.root) => &u.root,
+            _ => &u.path,
+        };
+        !u.cfg
+            && !at.is_empty()
+            && self
+                .find_type(file, at, &u.orig, corpus)
+                .is_some_and(|f| !f.is_empty() && f.is_disjoint(&self.aliases))
     }
 
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
@@ -3559,6 +3654,35 @@ impl RsCrates {
                 }
                 (Some(".r"), Some(label)) => {
                     delegating.insert(label);
+                }
+                (Some(".y"), Some(name)) => {
+                    let of = p.next().unwrap_or("").to_string();
+                    if p.next() == Some("1") {
+                        self.aliases.insert((r.file.clone(), name.to_string()));
+                    }
+                    self.renames.push((name.to_string(), of));
+                }
+                (Some(".D"), Some(tr)) => {
+                    let m = p.next().unwrap_or("").to_string();
+                    self.default_names
+                        .entry(tr.to_string())
+                        .or_default()
+                        .push(m);
+                }
+                (Some(".w"), Some(ty)) => {
+                    let i = RsTraitImpl {
+                        ty: ty.to_string(),
+                        of: p.next().unwrap_or("").to_string(),
+                        std: p.next() == Some("1"),
+                        blanket: p.next() == Some("1"),
+                        methods: p
+                            .next()
+                            .unwrap_or("")
+                            .split_terminator(',')
+                            .map(str::to_string)
+                            .collect(),
+                    };
+                    self.trait_impls.push((r.file.clone(), i));
                 }
                 (Some(".P"), Some(name)) => {
                     self.procs.insert((r.file.clone(), name.to_string()));

@@ -127,6 +127,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 }
                 _ => {}
             }
+            rs_alias_facts(cv, src, &mut ex.b.res.rs_mods);
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
             }
@@ -579,6 +580,36 @@ fn rs_names_cfg(a: Node<'_>, src: &[u8]) -> bool {
     text.retain(|c| !gostd::unicode::is_space(c));
     let body = text.trim_start_matches(['#', '!', '[']);
     body.starts_with("cfg(") || body.starts_with("cfg_attr(") && body.contains(",cfg(")
+}
+
+/// The `.y` facts of [`Result::rs_mods`] of the node `n`: each other name that a `type` alias or a
+/// `use .. as` of any scope gives a type, and what it stands for (`1`: a `type` declares it).
+fn rs_alias_facts(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match n.kind() {
+        // An associated type names nothing outside its `impl`.
+        "type_item"
+            if !n
+                .parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item")) =>
+        {
+            let name = field_text(n, "name", src);
+            let of = rust_type_name(n.child_by_field_name("type"), src);
+            out.push(format!(".y\t{name}\t{of}\t1"));
+        }
+        "use_declaration" => {
+            let mut leaves = Vec::new();
+            if let Some(a) = n.child_by_field_name("argument") {
+                use_leaves(a, "", src, &mut leaves);
+            }
+            for (name, _, orig) in leaves {
+                if name != orig && !matches!(name.as_str(), "_" | "*") {
+                    out.push(format!(".y\t{name}\t{orig}\t0"));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The `.T`, `.u` and `.g` facts of [`Result::rs_mods`] of the file `root`.
@@ -2557,7 +2588,7 @@ impl Ex<'_> {
                             // The body may bind the type name, or the type parameter, itself.
                             let ups = climb_in(f, &outer, n);
                             if n.kind() == "let_declaration"
-                                && (!ty.starts_with('\x07') && rs_block_hides(&ups, t, src)
+                                && (rs_block_hides(&ups, t, src)
                                     || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)
                                     || bounds.contains_key(&written)
@@ -2818,6 +2849,11 @@ impl Ex<'_> {
                             && matches!(m.kind(), "function_item" | "function_signature_item")
                         {
                             self.rust_method(&name, &id, m, true);
+                            // `.D`: a default that a method call can reach, at any depth.
+                            if m.kind() == "function_item" && rust_self_kind(m, self.src) != 'n' {
+                                let m = field_text(m, "name", self.src);
+                                self.b.res.rs_mods.push(format!(".D\t{name}\t{m}"));
+                            }
                         }
                     }
                     self.tparams = outer;
@@ -2920,6 +2956,8 @@ impl Ex<'_> {
                                 || self.tparams.contains(&*node_text(a, self.src))
                         })
                 });
+        // The methods the `impl` writes, for `.w`.
+        let mut written_methods = Vec::new();
         // A `cfg` above a method, or an inner one of the body.
         let (mut cfg, mut cfg_body) = (false, false);
         for i in 0..body.child_count() {
@@ -2935,6 +2973,7 @@ impl Ex<'_> {
                 let cfg = std::mem::take(&mut cfg) || cfg_body;
                 self.rust_method(type_name, &type_id, m, false);
                 let name = field_text(m, "name", self.src);
+                written_methods.push(name.to_string());
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
                 let seen_by = (0..m.child_count())
@@ -2981,6 +3020,23 @@ impl Ex<'_> {
                     mods.push(format!(".r\t{type_name}.{name}"));
                 }
             }
+        }
+        // `.w`: a trait's `impl` as the wrapper check reads it: whether the type is written from
+        // `std`, whether it is a bare type parameter (`impl<T> Tr for T`), and its methods.
+        if let (Some(tr), Some(t)) = (&trait_, n.child_by_field_name("type")) {
+            let mut inner = t;
+            while inner.kind() == "reference_type"
+                && let Some(x) = inner.child_by_field_name("type")
+            {
+                inner = x;
+            }
+            let std = u8::from(rs_std_path(&node_text(inner, self.src)));
+            let blanket =
+                u8::from(t.kind() == "type_identifier" && self.tparams.contains(type_name));
+            let methods = written_methods.join(",");
+            self.b.res.rs_mods.push(format!(
+                ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}"
+            ));
         }
     }
 
