@@ -123,8 +123,8 @@ fn is_raw_call_file(file: &str) -> bool {
 
 fn edge(src: &str, tgt: &str, relation: Relation, file: &str, loc: crate::model::Loc) -> Edge {
     Edge {
-        source: src.to_string(),
-        target: tgt.to_string(),
+        source: src.into(),
+        target: tgt.into(),
         relation,
         confidence: Confidence::EXTRACTED,
         source_file: file_of(file),
@@ -224,9 +224,9 @@ pub(crate) fn resolve_pascal(
         }
         if ids.insert(key.clone()) {
             new_nodes.push(Node {
-                id: key.clone(),
-                label: key.clone(),
-                file_type: "concept".to_string(),
+                id: (&key).into(),
+                label: (&key).into(),
+                file_type: "concept".into(),
                 ..Node::default()
             });
         }
@@ -235,7 +235,7 @@ pub(crate) fn resolve_pascal(
     let by_file: HashMap<&str, &Result> = results.iter().map(|r| (r.file.as_str(), &**r)).collect();
     let mut new_nodes: Vec<Node> = Vec::new();
     let mut new_edges: Vec<Edge> = Vec::new();
-    let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.clone()).collect();
+    let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.to_string()).collect();
     let mut seen: HashSet<(String, String, Relation)> = HashSet::new();
     // The `inherits` edges to a stub, which the repair below may retarget.
     let mut stub_edges: Vec<usize> = Vec::new();
@@ -295,11 +295,11 @@ pub(crate) fn resolve_pascal(
                             let id = make_id(&[&r.file, "base", name]);
                             if ids.insert(id.clone()) {
                                 new_nodes.push(Node {
-                                    id: id.clone(),
-                                    label: name.to_string(),
-                                    file_type: "code".to_string(),
-                                    source_file: r.file.clone(),
-                                    source_location: at.to_string(),
+                                    id: (&id).into(),
+                                    label: name.into(),
+                                    file_type: "code".into(),
+                                    source_file: (&r.file).into(),
+                                    source_location: at.to_string().into(),
                                     ..Node::default()
                                 });
                             }
@@ -382,7 +382,7 @@ pub(crate) fn resolve_pascal(
         out
     };
     for (i, t) in retargets {
-        new_edges[i].target = t;
+        new_edges[i].target = t.into();
     }
 
     // `resolve_pascal_inherited_calls`: a call a file could not place binds to the method of the
@@ -391,7 +391,7 @@ pub(crate) fn resolve_pascal(
         .iter()
         .flatten()
         .chain(new_edges.iter())
-        .map(|e| (e.source.clone(), e.target.clone()))
+        .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
     let mut calls: Vec<Edge> = Vec::new();
     {

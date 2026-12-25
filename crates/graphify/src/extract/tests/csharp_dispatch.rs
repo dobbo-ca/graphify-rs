@@ -22,8 +22,8 @@ const AUDIT_SRC: &str = "class Audit {\n  public string Build() { return \"y\"; 
 /// emitted yet, so the dispatch pass is fed the edge it will walk.
 fn implements_edge(impl_file: &str, impl_type: &str) -> Edge {
     Edge {
-        source: make_id(&[impl_file, impl_type]),
-        target: make_id(&["ireport.cs", "IReport"]),
+        source: make_id(&[impl_file, impl_type]).into(),
+        target: make_id(&["ireport.cs", "IReport"]).into(),
         relation: Relation::IMPLEMENTS,
         confidence: Confidence::EXTRACTED,
         source_file: file_of(impl_file),
@@ -140,9 +140,9 @@ fn test_c_sharp_dispatch_id_taken_by_other_language() {
         .iter()
         .filter(|n| n.label == "Report.Build()")
         .map(|n| Node {
-            id: n.id.clone(),
-            label: n.label.clone(),
-            source_file: "report.ts".to_string(),
+            id: n.id,
+            label: n.label,
+            source_file: "report.ts".into(),
             ..Node::default()
         })
         .collect();

@@ -103,11 +103,11 @@ impl Apex<'_> {
     fn node(&mut self, id: &str, label: &str, n: i64) {
         if self.seen.insert(id.to_string()) {
             self.res.nodes.push(Node {
-                id: id.to_string(),
-                label: label.to_string(),
-                file_type: "code".to_string(),
-                source_file: self.rel.to_string(),
-                source_location: line(n).to_string(),
+                id: id.into(),
+                label: label.into(),
+                file_type: "code".into(),
+                source_file: self.rel.into(),
+                source_location: line(n).to_string().into(),
                 ..Node::default()
             });
         }
@@ -115,8 +115,8 @@ impl Apex<'_> {
 
     fn edge(&mut self, src: &str, tgt: &str, relation: Relation, n: i64, confidence: Confidence) {
         self.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation,
             confidence,
             source_file: file_of(self.rel),

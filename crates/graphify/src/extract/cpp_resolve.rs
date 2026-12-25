@@ -536,7 +536,7 @@ impl CppTypes {
         }
         if !x.class_of.is_empty() {
             for n in results.iter().flat_map(|r| &r.nodes) {
-                if let Some(c) = x.class_of.get(&n.id)
+                if let Some(c) = x.class_of.get(n.id.as_str())
                     && let Some(m) = n
                         .label
                         .strip_prefix(c.as_str())
@@ -772,7 +772,7 @@ impl CppTypes {
                 let Some(&(x, file)) = to.get(n.id.as_str()) else {
                     return true;
                 };
-                at.insert(x, (file, n.source_location.clone()));
+                at.insert(x, (file, n.source_location.to_string()));
                 false
             });
         }
@@ -790,10 +790,10 @@ impl CppTypes {
             });
             for e in part.iter_mut() {
                 if let Some(&(x, _)) = to.get(e.source.as_str()) {
-                    e.source = x.to_string();
+                    e.source = x.into();
                 }
                 if let Some(&(x, _)) = to.get(e.target.as_str()) {
-                    e.target = x.to_string();
+                    e.target = x.into();
                 }
             }
         }
@@ -820,10 +820,10 @@ impl CppTypes {
             });
             for e in part.iter_mut() {
                 if let Some(&d) = to.get(e.source.as_str()) {
-                    e.source = d.to_string();
+                    e.source = d.into();
                 }
                 if let Some(&d) = to.get(e.target.as_str()) {
-                    e.target = d.to_string();
+                    e.target = d.into();
                 }
             }
         }

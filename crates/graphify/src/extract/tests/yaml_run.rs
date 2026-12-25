@@ -43,7 +43,7 @@ jobs:
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.source_file.clone())
+            .map(|n| n.source_file.to_string())
     };
     let mut got: Vec<(String, String, Option<String>)> = ext
         .edges

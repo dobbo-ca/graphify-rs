@@ -12,7 +12,7 @@ fn graph(extra_nodes: &[&str], extra_edges: &[(&str, &str)]) -> Graph {
     let (a, b) = (["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]);
     for id in (a.iter().chain(&b).chain(&["H", "l1", "l2", "l3"])).chain(extra_nodes) {
         g.add_node(Node {
-            id: (*id).to_string(),
+            id: (*id).into(),
             ..Default::default()
         });
     }
@@ -26,8 +26,8 @@ fn graph(extra_nodes: &[&str], extra_edges: &[(&str, &str)]) -> Graph {
     edges.extend_from_slice(extra_edges);
     for (u, v) in edges {
         g.add_edge(Edge {
-            source: u.to_string(),
-            target: v.to_string(),
+            source: u.into(),
+            target: v.into(),
             ..Default::default()
         });
     }

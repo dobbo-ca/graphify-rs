@@ -53,17 +53,17 @@ impl Tf<'_> {
         let id = make_id(&[&self.scope, addr]);
         if self.seen.insert(id.clone()) {
             self.res.nodes.push(model::Node {
-                id: id.clone(),
-                label: label.to_string(),
-                file_type: "code".to_string(),
-                source_file: self.rel.to_string(),
-                source_location: loc.to_string(),
-                computed_name: computed.to_string(),
+                id: (&id).into(),
+                label: label.into(),
+                file_type: "code".into(),
+                source_file: self.rel.into(),
+                source_location: loc.to_string().into(),
+                computed_name: computed.into(),
                 ..model::Node::default()
             });
             self.res.edges.push(Edge {
-                source: self.file_id.clone(),
-                target: id.clone(),
+                source: (&self.file_id).into(),
+                target: (&id).into(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.rel_f,
@@ -109,8 +109,8 @@ impl Tf<'_> {
                     let tgt = make_id(&[scope, &addr]);
                     if tgt != src_id {
                         edges.push(Edge {
-                            source: src_id.to_string(),
-                            target: tgt,
+                            source: src_id.into(),
+                            target: tgt.into(),
                             relation: rel2,
                             confidence: Confidence::EXTRACTED,
                             source_file: rel_f,
@@ -144,11 +144,11 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
             rel_f: file_of(rel),
             res: Result {
                 nodes: vec![model::Node {
-                    id: file_id.clone(),
-                    label: gostd::filepath::base(rel),
-                    file_type: "code".to_string(),
-                    source_file: rel.to_string(),
-                    source_location: "L1".to_string(),
+                    id: (&file_id).into(),
+                    label: gostd::filepath::base(rel).into(),
+                    file_type: "code".into(),
+                    source_file: rel.into(),
+                    source_location: "L1".into(),
                     ..model::Node::default()
                 }],
                 ..Result::default()

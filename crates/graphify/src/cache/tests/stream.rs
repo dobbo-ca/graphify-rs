@@ -56,8 +56,8 @@ fn test_write_cache_matches_marshal() {
         hash: format!("h{i}"),
         result: ExtractResult {
             nodes: vec![Node {
-                id: format!("n{i}"),
-                label: "<é&>\u{2028}".to_string(),
+                id: format!("n{i}").into(),
+                label: "<é&>\u{2028}".into(),
                 attributes: BTreeMap::from([
                     ("b".to_string(), "2".to_string()),
                     ("a".to_string(), "1".to_string()),
@@ -65,8 +65,8 @@ fn test_write_cache_matches_marshal() {
                 ..Node::default()
             }],
             edges: vec![Edge {
-                source: "a".to_string(),
-                target: "b\u{FFFD}".to_string(),
+                source: "a".into(),
+                target: "b\u{FFFD}".into(),
                 relation: Relation::CALLS,
                 weight: 0.5,
                 ..Edge::default()
@@ -209,8 +209,8 @@ fn test_load_split_matches_whole_decode() {
                 hash: format!("h{i}"),
                 result: ExtractResult {
                     nodes: vec![Node {
-                        id: k,
-                        label: r#"x}},"y":{"hash":"z"#.to_string(),
+                        id: k.into(),
+                        label: r#"x}},"y":{"hash":"z"#.into(),
                         attributes: BTreeMap::from([("a".to_string(), "}}".to_string())]),
                         ..Node::default()
                     }],
@@ -233,8 +233,8 @@ fn test_load_split_matches_whole_decode() {
                 hash: "h".to_string(),
                 result: ExtractResult {
                     nodes: vec![Node {
-                        id: k.to_string(),
-                        label: r#"}},"y":{"hash":"z"#.repeat(60000),
+                        id: k.into(),
+                        label: r#"}},"y":{"hash":"z"#.repeat(60000).into(),
                         ..Node::default()
                     }],
                     ..ExtractResult::default()

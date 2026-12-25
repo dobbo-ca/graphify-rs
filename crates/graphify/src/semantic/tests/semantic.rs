@@ -14,8 +14,8 @@ fn test_enrich_is_additive() {
         (
             vec![node("appconfig", "AppConfig", "concept")],
             vec![Edge {
-                source: n.id.clone(),
-                target: "appconfig".to_string(),
+                source: (&n.id).into(),
+                target: "appconfig".into(),
                 relation: rel("conceptually_related_to"),
                 confidence: Confidence::INFERRED,
                 confidence_score: 0.8,
@@ -236,8 +236,8 @@ fn test_enrich_forces_inferred_confidence() {
 fn test_enrich_keeps_type_only_without_location() {
     let be = FakeBackend::with(|n: &Note| {
         let mut e = Edge {
-            source: n.id.clone(),
-            target: "appconfig".to_string(),
+            source: (&n.id).into(),
+            target: "appconfig".into(),
             relation: Relation::CITES,
             source_file: file_of("invented.md"),
             source_location: line(7),
@@ -410,14 +410,14 @@ fn test_enrich_sanitizes_a_cached_fragment() {
     let cfg = Config { backend: Some(&be) };
     let base = base_extraction();
     let (_, mut cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
-    let core = base.nodes[0].id.clone();
+    let core = base.nodes[0].id;
     let mut forged = node("forged", "Forged", "code");
-    forged.source_file = "src/main.rs".to_string();
+    forged.source_file = "src/main.rs".into();
     for entry in cache.values_mut() {
         entry.nodes = vec![forged.clone()];
         entry.edges = vec![Edge {
-            source: core.clone(),
-            target: core.clone(),
+            source: core,
+            target: core,
             relation: rel("calls"),
             confidence: Confidence::EXTRACTED,
             ..Edge::default()

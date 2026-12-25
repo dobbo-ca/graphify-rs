@@ -67,12 +67,12 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
 
     let mut res = Result::default();
     res.nodes.push(Node {
-        id: concept_id.clone(),
-        label,
-        file_type,
-        source_file: rel.to_string(),
-        source_location: "L1".to_string(),
-        computed_name: computed_meta(&fm),
+        id: (&concept_id).into(),
+        label: label.into(),
+        file_type: file_type.into(),
+        source_file: rel.into(),
+        source_location: "L1".into(),
+        computed_name: computed_meta(&fm).into(),
         attributes: kind("page"),
     });
 
@@ -155,12 +155,12 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         }
         if seen.insert(hid.clone()) {
             res.nodes.push(Node {
-                id: hid.clone(),
-                label: title.to_string(),
-                file_type: "document".to_string(),
+                id: (&hid).into(),
+                label: title.into(),
+                file_type: "document".into(),
                 attributes: kind("heading"),
-                source_file: rel.to_string(),
-                source_location: loc.to_string(),
+                source_file: rel.into(),
+                source_location: loc.to_string().into(),
                 ..Node::default()
             });
         }
@@ -171,8 +171,8 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         }
         let parent = stack.last().map_or(&concept_id, |(_, id)| id).clone();
         res.edges.push(Edge {
-            source: parent,
-            target: hid.clone(),
+            source: parent.into(),
+            target: (&hid).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: rel_f,

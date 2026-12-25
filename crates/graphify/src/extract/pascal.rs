@@ -288,9 +288,9 @@ impl Callees {
         };
         for e in edges.iter().filter(|e| e.relation == Relation::INHERITS) {
             c.bases
-                .entry(e.source.clone())
+                .entry(e.source.to_string())
                 .or_default()
-                .push(e.target.clone());
+                .push(e.target.to_string());
         }
         for r in recs {
             c.owner.insert(r.id.clone(), r.container.clone());
@@ -404,11 +404,11 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let add_node = |res: &mut Result, id: &str, label: &str, n: i64| {
         if seen.borrow_mut().insert(id.to_string()) {
             res.nodes.push(Node {
-                id: id.to_string(),
-                label: label.to_string(),
-                file_type: "code".to_string(),
-                source_file: rel.to_string(),
-                source_location: line(n).to_string(),
+                id: id.into(),
+                label: label.into(),
+                file_type: "code".into(),
+                source_file: rel.into(),
+                source_location: line(n).to_string().into(),
                 ..Node::default()
             });
         }
@@ -416,8 +416,8 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let mut add_edge = |res: &mut Result, from: &str, to: &str, r: Relation, n: i64| {
         if seen_edges.insert((from.to_string(), to.to_string(), r)) {
             res.edges.push(Edge {
-                source: from.to_string(),
-                target: to.to_string(),
+                source: from.into(),
+                target: to.into(),
                 relation: r,
                 confidence: Confidence::EXTRACTED,
                 source_file: src_file,

@@ -120,7 +120,7 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
                 entry.nodes.push(n.clone());
             }
             let mut e = e.clone();
-            e.source.clone_from(&note.id);
+            e.source = (&note.id).into();
             entry.edges.push(e);
         }
     }
@@ -216,14 +216,14 @@ fn collect_notes(root: &str, raw: &HashMap<String, PathBuf>, ext: &Extraction) -
                 && PROSE_TYPES.contains(&n.file_type.as_str())
         })
         .filter_map(|n| {
-            let body = match raw.get(&n.source_file) {
+            let body = match raw.get(n.source_file.as_str()) {
                 Some(r) => std::fs::read(Path::new(root).join(r)),
                 None => std::fs::read(join(&[root, &n.source_file])),
             }
             .ok()?;
             Some(Note {
-                id: n.id.clone(),
-                file: n.source_file.clone(),
+                id: n.id.to_string(),
+                file: n.source_file.to_string(),
                 content: go_lossy(&body),
             })
         })

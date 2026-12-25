@@ -13,9 +13,9 @@ mod typeonly_cycle;
 /// Go `model.Node{ID: id, Label: label, SourceFile: source_file}`.
 fn node(id: &str, label: &str, source_file: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        source_file: source_file.to_string(),
+        id: id.into(),
+        label: label.into(),
+        source_file: source_file.into(),
         ..Node::default()
     }
 }
@@ -23,7 +23,7 @@ fn node(id: &str, label: &str, source_file: &str) -> Node {
 /// Go `model.Node{ID: id, Label: label, FileType: file_type, SourceFile: source_file}`.
 fn node_ft(id: &str, label: &str, file_type: &str, source_file: &str) -> Node {
     Node {
-        file_type: file_type.to_string(),
+        file_type: file_type.into(),
         ..node(id, label, source_file)
     }
 }
@@ -31,8 +31,8 @@ fn node_ft(id: &str, label: &str, file_type: &str, source_file: &str) -> Node {
 /// Go `model.Edge{Source: s, Target: t, Relation: relation, Confidence: confidence}`.
 fn edge(s: &str, t: &str, relation: Relation, confidence: Confidence) -> Edge {
     Edge {
-        source: s.to_string(),
-        target: t.to_string(),
+        source: s.into(),
+        target: t.into(),
         relation,
         confidence,
         ..Edge::default()

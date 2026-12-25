@@ -238,7 +238,7 @@ fn graph(ids: &[&str], edges: &[(&str, &str)]) -> Graph {
     let mut g = Graph::new();
     for id in ids {
         g.add_node(Node {
-            id: (*id).to_string(),
+            id: (*id).into(),
             ..Node::default()
         });
     }
@@ -392,7 +392,7 @@ fn test_scale_zero_still_partitions() {
     let right: Vec<String> = (0..4).map(|i| format!("R{i}")).collect();
     for id in left.iter().chain(&right) {
         g.add_node(Node {
-            id: id.clone(),
+            id: id.into(),
             ..Node::default()
         });
     }
@@ -419,7 +419,7 @@ fn test_no_copy_when_no_ambiguous_edges() {
     let mut g = Graph::new();
     for i in 0..4 {
         g.add_node(Node {
-            id: format!("n{i}"),
+            id: format!("n{i}").into(),
             ..Node::default()
         });
     }

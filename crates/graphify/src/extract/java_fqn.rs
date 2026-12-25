@@ -73,18 +73,16 @@ pub(super) fn rewire(
         }
         let fqn = if e.relation == Relation::IMPORTS {
             // Its target is the id of the last segment of an import, a concept the stub shares.
-            ids.get(&e.target)
+            ids.get(e.target.as_str())
                 .filter(|s| named.contains(s.as_str()))
                 .and_then(|s| m.get(s))
         } else {
             stub.get(e.target.as_str()).and_then(|l| m.get(*l))
         };
         let Some(fqn) = fqn else { continue };
-        let id = made
-            .entry(fqn.clone())
-            .or_insert_with(|| make_id(&[fqn]))
-            .clone();
-        from.insert(std::mem::replace(&mut e.target, id));
+        let id = made.entry(fqn.clone()).or_insert_with(|| make_id(&[fqn]));
+        from.insert(e.target.to_string());
+        e.target = (&*id).into();
     }
     if made.is_empty() {
         return;
@@ -101,14 +99,14 @@ pub(super) fn rewire(
     let fresh: Vec<Node> = made
         .iter()
         .map(|(fqn, id)| Node {
-            id: id.clone(),
-            label: fqn.clone(),
-            file_type: "code".to_string(),
+            id: id.into(),
+            label: fqn.into(),
+            file_type: "code".into(),
             ..Node::default()
         })
         .collect();
     for part in nodes.iter_mut() {
-        part.retain(|n| !dead.contains(&n.id));
+        part.retain(|n| !dead.contains(n.id.as_str()));
     }
     nodes.push(fresh);
 }

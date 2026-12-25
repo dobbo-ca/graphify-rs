@@ -96,7 +96,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     // Module nodes first, then dependency stubs, for a deterministic node order.
     for m in modules.values() {
         let mut n = stub_node(&m.pkg_id, &m.name, &m.rel);
-        n.file_type = "code".to_string();
+        n.file_type = "code".into();
         for (k, v) in [
             ("type", "package"),
             ("ecosystem", m.eco),
@@ -129,8 +129,8 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                 res.nodes.push(stub_node(&dep_id, dep, &m.rel));
             }
             res.edges.push(Edge {
-                source: m.pkg_id.clone(),
-                target: dep_id,
+                source: (&m.pkg_id).into(),
+                target: dep_id.into(),
                 relation: Relation::DEPENDS_ON,
                 confidence: Confidence::EXTRACTED,
                 weight: 1.0,
@@ -146,11 +146,11 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
 /// A dependency stub: a `package` node anchored to line 1 of `rel`.
 fn stub_node(id: &str, label: &str, rel: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        file_type: "package".to_string(),
-        source_file: rel.to_string(),
-        source_location: "L1".to_string(),
+        id: id.into(),
+        label: label.into(),
+        file_type: "package".into(),
+        source_file: rel.into(),
+        source_location: "L1".into(),
         ..Node::default()
     }
 }

@@ -283,7 +283,7 @@ fn test_cargo_introspect_large_workspace_dependency_chain() {
     let want: BTreeSet<String> = (0..CRATE_COUNT)
         .map(|index| format!("crate:crate_{index:03}"))
         .collect();
-    let got: BTreeSet<String> = res.nodes.iter().map(|n| n.id.clone()).collect();
+    let got: BTreeSet<String> = res.nodes.iter().map(|n| n.id.to_string()).collect();
     assert_eq!(got, want);
     // pins Go v0.12.0 (no edge context); upstream 0.9.107 emits context "cargo_dependency" -> P3
     assert!(has_edge(

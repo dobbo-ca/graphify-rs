@@ -91,7 +91,7 @@ fn resolve_src(srcs: &[(&str, &str)]) -> (Nodes, Edges) {
     let mut nodes = Nodes::new(); // source file, label
     let mut at: BTreeMap<&str, (String, String)> = BTreeMap::new();
     for n in &ext.nodes {
-        let k = (n.source_file.clone(), n.label.clone());
+        let k = (n.source_file.to_string(), n.label.to_string());
         nodes.insert(k.clone());
         at.insert(n.id.as_str(), k);
     }

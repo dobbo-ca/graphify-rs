@@ -30,7 +30,7 @@ fn test_go_calls_one_walk() {
         "}\n"
     );
     let res = file_from_bytes("p/a.go", src.as_bytes());
-    let last = res.defs.last().expect("defs").id.clone();
+    let last = res.defs.last().expect("defs").id;
     let got: Vec<(String, String, String)> = res
         .calls
         .iter()

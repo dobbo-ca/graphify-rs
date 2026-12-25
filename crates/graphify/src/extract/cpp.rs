@@ -674,10 +674,10 @@ impl Cpp {
                     .cpp_types
                     .push(format!("Y\tf\t{mid}\t{ns}\t{}\t{name}\t{sig}", self.qual));
                 self.b.res.defs.push(Def {
-                    id: mid.clone(),
-                    name,
-                    file: self.b.file.clone(),
-                    owner: scope,
+                    id: (&mid).into(),
+                    name: name.into(),
+                    file: (&self.b.file).into(),
+                    owner: scope.into(),
                     ..Def::default()
                 });
                 self.cpp_signature(&mid, n, src);
@@ -687,8 +687,8 @@ impl Cpp {
                 return;
             }
             self.b.res.edges.push(Edge {
-                source: type_id,
-                target: mid.clone(),
+                source: type_id.into(),
+                target: (&mid).into(),
                 // #311 (D-167): a method of the type; upstream makes no constructor node.
                 relation: if ctor {
                     Relation::CONTAINS
@@ -701,9 +701,9 @@ impl Cpp {
                 ..Edge::default()
             });
             self.b.res.defs.push(Def {
-                id: mid.clone(),
-                name,
-                file: self.b.file.clone(),
+                id: (&mid).into(),
+                name: name.into(),
+                file: (&self.b.file).into(),
                 ..Def::default()
             });
             self.cpp_signature(&mid, n, src);
@@ -916,9 +916,9 @@ impl Cpp {
                 let id = self.cpp_free_id(&[key, &name], "type");
                 self.b.add_node(&id, &name, line(n));
                 self.b.res.defs.push(Def {
-                    id: id.clone(),
-                    name: name.clone(),
-                    file: self.b.file.clone(),
+                    id: (&id).into(),
+                    name: (&name).into(),
+                    file: (&self.b.file).into(),
                     ..Def::default()
                 });
                 id
@@ -1069,8 +1069,8 @@ impl Cpp {
         self.b.add_node(&mid, &format!("{name}.{mname}()"), line(m));
         let ctor = mname.starts_with('~') || mname == name;
         self.b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: mid.clone(),
+            source: type_id.into(),
+            target: (&mid).into(),
             // #311 (D-167): a method of the type; upstream makes no constructor node.
             relation: if ctor {
                 Relation::CONTAINS
@@ -1084,9 +1084,9 @@ impl Cpp {
         });
         // Register under the bare method name so `x.method()` sites resolve.
         self.b.res.defs.push(Def {
-            id: mid.clone(),
-            name: mname,
-            file: self.b.file.clone(),
+            id: (&mid).into(),
+            name: mname.into(),
+            file: (&self.b.file).into(),
             ..Def::default()
         });
         self.cpp_signature(&mid, m, src);
@@ -1331,8 +1331,8 @@ impl Cpp {
             let mid = self.cpp_free_id_with(&|p| make_id(p), &[&en.enum_id, &en.name], "variant");
             self.b.add_node(&mid, &en.name, en.loc);
             self.b.res.edges.push(Edge {
-                source: en.enum_id,
-                target: mid,
+                source: en.enum_id.into(),
+                target: mid.into(),
                 relation: Relation::CASE_OF,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -1441,8 +1441,8 @@ impl Cpp {
                 .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
             done.insert(key, mid.clone());
             self.b.res.edges.push(Edge {
-                source: d.type_id,
-                target: mid.clone(),
+                source: d.type_id.into(),
+                target: (&mid).into(),
                 // #311 (D-167): a method of the type; upstream makes no constructor node.
                 relation: if ctor_or_dtor {
                     Relation::CONTAINS
@@ -1455,9 +1455,9 @@ impl Cpp {
                 ..Edge::default()
             });
             self.b.res.defs.push(Def {
-                id: mid,
-                name: d.name,
-                file: self.b.file.clone(),
+                id: mid.into(),
+                name: d.name.into(),
+                file: (&self.b.file).into(),
                 is_abstract: true,
                 ..Def::default()
             });
@@ -1571,8 +1571,8 @@ impl Cpp {
             self.t_params = t;
             if let Some(inner_id) = inner {
                 self.b.res.edges.push(Edge {
-                    source: ln.outer_id,
-                    target: inner_id,
+                    source: ln.outer_id.into(),
+                    target: inner_id.into(),
                     relation: Relation::CONTAINS,
                     confidence: Confidence::EXTRACTED,
                     source_file: self.b.src,
@@ -1596,8 +1596,8 @@ impl Cpp {
             let fid = self.cpp_free_id(&[&f.owner, &f.name], "field");
             self.b.add_node(&fid, &f.name, f.loc);
             self.b.res.edges.push(Edge {
-                source: f.type_id,
-                target: fid,
+                source: f.type_id.into(),
+                target: fid.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,

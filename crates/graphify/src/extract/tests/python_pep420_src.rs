@@ -22,7 +22,7 @@ fn label(ext: &Extraction, id: &str) -> String {
     ext.nodes
         .iter()
         .find(|n| n.id == id)
-        .map_or(id.to_string(), |n| n.label.clone())
+        .map_or(id.to_string(), |n| n.label.to_string())
 }
 
 fn node_id(ext: &Extraction, label: &str, file: &str) -> String {
@@ -31,7 +31,7 @@ fn node_id(ext: &Extraction, label: &str, file: &str) -> String {
         .find(|n| n.label == label && n.source_file == file)
         .unwrap_or_else(|| panic!("no node {label} in {file}"))
         .id
-        .clone()
+        .to_string()
 }
 
 // (source label, target label, confidence) of every calls edge.
@@ -74,7 +74,13 @@ fn test_namespace_distributions_under_src_resolve_across_each_other() {
         .edges
         .iter()
         .filter(|e| e.relation == Relation::INHERITS)
-        .map(|e| (e.source.clone(), e.target.clone(), e.confidence.as_str()))
+        .map(|e| {
+            (
+                e.source.to_string(),
+                e.target.to_string(),
+                e.confidence.as_str(),
+            )
+        })
         .collect();
     assert_eq!(inh, [(sub, hook, "EXTRACTED")]);
     let file = node_id(&ext, "sql.py", sql);
@@ -82,7 +88,7 @@ fn test_namespace_distributions_under_src_resolve_across_each_other() {
         .edges
         .iter()
         .filter(|e| e.relation == Relation::IMPORTS_FROM)
-        .map(|e| e.target.clone())
+        .map(|e| e.target)
         .collect();
     assert_eq!(imp, [file]);
 }

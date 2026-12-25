@@ -15,7 +15,7 @@ fn recursive(path: &str, src: &str) -> Vec<String> {
         .iter()
         .filter(|e| e.relation == Relation::CALLS && e.source == e.target)
         .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.source))
-        .map(|n| n.label.clone())
+        .map(|n| n.label.to_string())
         .collect();
     found.sort();
     found

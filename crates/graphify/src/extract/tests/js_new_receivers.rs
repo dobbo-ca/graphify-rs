@@ -19,7 +19,7 @@ fn owner_of_get(body: &str, caller: &str) -> Vec<String> {
     ext.edges
         .iter()
         .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(caller))
-        .map(|e| e.target.clone())
+        .map(|e| e.target.to_string())
         .filter(|t| t.ends_with("_get"))
         .collect()
 }
@@ -129,7 +129,7 @@ fn every_js_ts_extension_binds() {
             .edges
             .iter()
             .filter(|e| e.relation.as_str() == "calls" && e.target.ends_with("_get"))
-            .map(|e| e.target.clone())
+            .map(|e| e.target)
             .collect();
         assert_eq!(got.len(), 1, "{ext}: {got:?}");
         assert!(got[0].contains("cache"), "{ext}: {got:?}");
@@ -199,7 +199,7 @@ fn ts_get_targets(body: &str, caller: &str) -> Vec<String> {
         .edges
         .iter()
         .filter(|e| e.relation.as_str() == "calls" && e.source.contains(caller))
-        .map(|e| e.target.clone())
+        .map(|e| e.target.to_string())
         .filter(|t| t.ends_with("_get"))
         .collect()
 }
@@ -262,7 +262,7 @@ fn calls_from(body: &str, caller: &str) -> Vec<String> {
         .edges
         .iter()
         .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(caller))
-        .map(|e| e.target.clone())
+        .map(|e| e.target.to_string())
         .collect()
 }
 
@@ -478,7 +478,7 @@ fn alias_of_a_name_a_nested_block_declares_binds_nothing() {
                             .to_ascii_lowercase()
                             .ends_with(&name.to_ascii_lowercase())
                 })
-                .map(|e| e.target.clone())
+                .map(|e| e.target)
                 .collect();
             assert!(edges.is_empty(), "{ext} {name}: {edges:?}");
         }
@@ -540,7 +540,7 @@ fn alias_of_a_name_declared_anywhere_in_the_caller_binds_nothing() {
                             .to_ascii_lowercase()
                             .ends_with(&name.to_ascii_lowercase())
                 })
-                .map(|e| e.target.clone())
+                .map(|e| e.target)
                 .collect::<Vec<_>>()
         };
         for (name, body) in none {
@@ -571,7 +571,7 @@ fn ts_alias_of_a_non_function_declaration_binds_nothing() {
             .edges
             .iter()
             .filter(|e| e.relation.as_str() == "calls" && e.source.contains(caller))
-            .map(|e| e.target.clone())
+            .map(|e| e.target)
             .collect::<Vec<_>>()
     };
     for (what, body, caller) in [
@@ -637,7 +637,7 @@ fn ts_calls(files: &[(&str, &str)], caller: &str) -> Vec<String> {
         .edges
         .iter()
         .filter(|e| e.relation.as_str() == "calls" && e.source.ends_with(caller))
-        .map(|e| e.target.clone())
+        .map(|e| e.target.to_string())
         .collect()
 }
 

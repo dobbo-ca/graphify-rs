@@ -243,9 +243,9 @@ fn include_by_suffix_changes_no_other_edge_d238() {
             .filter(|e| !e.relation.as_str().starts_with("imports"))
             .map(|e| {
                 (
-                    e.source.clone(),
+                    e.source.to_string(),
                     e.relation.as_str().to_string(),
-                    e.target.clone(),
+                    e.target.to_string(),
                 )
             })
             .collect();

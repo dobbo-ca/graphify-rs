@@ -28,10 +28,13 @@ fn graph(srcs: &[(&str, &str)]) -> (Labels, Calls) {
             } else {
                 format!("{}:", t.source_file)
             };
-            Some((s.label.clone(), format!("{other}{}", t.label)))
+            Some((s.label.to_string(), format!("{other}{}", t.label)))
         })
         .collect();
-    (ext.nodes.iter().map(|n| n.label.clone()).collect(), calls)
+    (
+        ext.nodes.iter().map(|n| n.label.to_string()).collect(),
+        calls,
+    )
 }
 
 fn call(a: &str, b: &str) -> (String, String) {

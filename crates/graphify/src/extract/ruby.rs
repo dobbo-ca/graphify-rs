@@ -234,8 +234,8 @@ impl Rb {
         self.b
             .add_node(&mid, &format!("{type_name}.{name}()"), line(n));
         self.b.res.edges.push(Edge {
-            source: type_id.to_string(),
-            target: mid.clone(),
+            source: type_id.into(),
+            target: (&mid).into(),
             relation: Relation::METHOD,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -243,9 +243,9 @@ impl Rb {
             ..Edge::default()
         });
         self.b.res.defs.push(Def {
-            id: mid.clone(),
-            name,
-            file: self.b.file.clone(),
+            id: (&mid).into(),
+            name: name.into(),
+            file: (&self.b.file).into(),
             ..Def::default()
         });
         let class_method = self.singleton || n.kind() == "singleton_method";
@@ -278,8 +278,8 @@ impl Rb {
             Some((parent_id, _)) if parent_id != type_id => {
                 self.b.add_node(&type_id, &name, line(n));
                 self.b.res.edges.push(Edge {
-                    source: parent_id.to_string(),
-                    target: type_id.clone(),
+                    source: parent_id.into(),
+                    target: (&type_id).into(),
                     relation: Relation::CONTAINS,
                     confidence: Confidence::EXTRACTED,
                     source_file: self.b.src,
@@ -287,9 +287,9 @@ impl Rb {
                     ..Edge::default()
                 });
                 self.b.res.defs.push(Def {
-                    id: type_id.clone(),
-                    name: bare.to_string(),
-                    file: self.b.file.clone(),
+                    id: (&type_id).into(),
+                    name: bare.into(),
+                    file: (&self.b.file).into(),
                     ..Def::default()
                 });
             }
@@ -397,8 +397,13 @@ impl Rb {
             }
             true
         });
-        let mut labels: HashSet<String> =
-            self.b.res.nodes.iter().map(|n| n.label.clone()).collect();
+        let mut labels: HashSet<String> = self
+            .b
+            .res
+            .nodes
+            .iter()
+            .map(|n| n.label.to_string())
+            .collect();
         for (n, name, kind, class) in found {
             let Some(at) = late_owner(n, kind == "attr", src) else {
                 continue;
@@ -441,8 +446,8 @@ impl Rb {
                 self.b.res.rb_classes.push(id.clone());
             }
             self.b.res.edges.push(Edge {
-                source: owner_id,
-                target: id,
+                source: owner_id.into(),
+                target: id.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.b.src,
@@ -649,23 +654,25 @@ impl RbConsts {
         let mut c = RbConsts::default();
         for r in results.iter().filter(|r| langfamily::of(&r.file) == "ruby") {
             for e in &r.edges {
-                c.pairs.insert((e.source.clone(), e.target.clone()));
+                c.pairs.insert((e.source.to_string(), e.target.to_string()));
             }
             // A constant is no module (D-266).
-            let consts: HashSet<&String> = r.rust_only.iter().collect();
-            for n in (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(&n.id)) {
+            let consts: HashSet<&str> = r.rust_only.iter().map(String::as_str).collect();
+            for n in
+                (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(n.id.as_str()))
+            {
                 let segs = rb_segments(&n.label);
                 let Some(last) = segs.last() else {
                     continue;
                 };
-                c.label.insert(n.id.clone(), n.label.clone());
+                c.label.insert(n.id.to_string(), n.label.to_string());
                 let v = c.last.entry(last.clone()).or_default();
-                if !v.contains(&n.id) {
-                    v.push(n.id.clone());
+                if !v.iter().any(|x| n.id == *x) {
+                    v.push(n.id.to_string());
                 }
                 let v = c.fq.entry(segs).or_default();
-                if !v.contains(&n.id) {
-                    v.push(n.id.clone());
+                if !v.iter().any(|x| n.id == *x) {
+                    v.push(n.id.to_string());
                 }
             }
         }
@@ -715,11 +722,12 @@ pub(crate) fn ruby_new_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
     // last segment -> (path, id) of each class
     let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for r in ruby() {
-        let mut consts: HashSet<&String> = r.rust_only.iter().collect();
+        let mut consts: HashSet<&str> = r.rust_only.iter().map(String::as_str).collect();
         for id in &r.rb_classes {
-            consts.remove(id);
+            consts.remove(id.as_str());
         }
-        for n in (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(&n.id)) {
+        for n in (r.nodes.iter()).filter(|n| is_const(&n.label) && !consts.contains(n.id.as_str()))
+        {
             let last = n.label.rsplit("::").next().unwrap_or_default();
             let v = classes.entry(last).or_default();
             if !v.contains(&(&n.label, &n.id)) {
@@ -762,8 +770,8 @@ pub(crate) fn ruby_new_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
                 continue;
             }
             out.push(Edge {
-                source: c.caller_id,
-                target: (*id).to_string(),
+                source: c.caller_id.into(),
+                target: (*id).into(),
                 relation: Relation::CALLS,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&r.file),

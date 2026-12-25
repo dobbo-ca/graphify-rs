@@ -90,11 +90,11 @@ pub fn introspect_cargo(root: &Path) -> std::result::Result<Result, Error> {
     let mut res = Result::default();
     for (name, c) in &crates {
         res.nodes.push(Node {
-            id: c.id.clone(),
-            label: name.clone(),
-            file_type: "code".to_string(),
-            source_file: c.manifest.clone(),
-            source_location: "L1".to_string(),
+            id: (&c.id).into(),
+            label: name.into(),
+            file_type: "code".into(),
+            source_file: (&c.manifest).into(),
+            source_location: "L1".into(),
             ..Node::default()
         });
     }
@@ -144,8 +144,8 @@ pub fn introspect_cargo(root: &Path) -> std::result::Result<Result, Error> {
                 }
             }
             res.edges.push(Edge {
-                source: c.id.clone(),
-                target: target.id.clone(),
+                source: (&c.id).into(),
+                target: (&target.id).into(),
                 relation: Relation::CRATE_DEPENDS_ON,
                 confidence: Confidence::EXTRACTED,
                 weight: 1.0,

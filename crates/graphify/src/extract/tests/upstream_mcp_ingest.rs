@@ -77,8 +77,9 @@ fn id_by_kind(r: &Result, rel: &str, kind: &str) -> String {
     r.nodes
         .iter()
         .find(|n| n.label == label)
-        .map(|n| n.id.clone())
+        .map(|n| n.id)
         .unwrap_or_default()
+        .to_string()
 }
 
 fn set(v: Vec<&str>) -> BTreeSet<&str> {

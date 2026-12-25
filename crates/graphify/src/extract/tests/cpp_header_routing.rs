@@ -12,7 +12,7 @@ fn labels(src: &str) -> BTreeSet<String> {
     file_from_bytes("w.h", src.as_bytes())
         .nodes
         .into_iter()
-        .map(|n| n.label)
+        .map(|n| n.label.to_string())
         .collect()
 }
 
@@ -31,7 +31,7 @@ fn test_cpp_header_routes_to_cpp_extractor() {
         .expect("no parse budget stop")
         .nodes
         .into_iter()
-        .map(|n| n.label)
+        .map(|n| n.label.to_string())
         .collect();
     let got = labels(plain);
     assert!(

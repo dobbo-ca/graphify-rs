@@ -132,7 +132,7 @@ fn disambiguate_file_labels(g: &mut Graph) {
                 .find(|s| counts[*s] == 1)
                 .map_or_else(|| p.join("/"), |s| s.join("/"));
             if let Some(n) = g.node_mut(id) {
-                n.label = label;
+                n.label = label.into();
             }
         }
     }

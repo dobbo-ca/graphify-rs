@@ -355,7 +355,7 @@ fn god_nodes_by_sort(g: &Graph, top_n: i64, pct: i64) -> Vec<GodNode> {
         }
         out.push(GodNode {
             id: id.clone(),
-            label: g.node(id).map(|n| n.label.clone()).unwrap_or_default(),
+            label: g.node(id).map(|n| n.label).unwrap_or_default().to_string(),
             degree: g.degree(id) as i64,
         });
         if out.len() as i64 >= top_n {
@@ -378,9 +378,9 @@ fn test_god_nodes_matches_stable_sort() {
                 "a/x.go",
             );
             match rng.intn(6) {
-                0 => nd.label = "x.go".to_string(), // file hub
-                1 => nd.source_file.clear(),        // concept
-                2 => nd.label.push_str("()"),
+                0 => nd.label = "x.go".into(),   // file hub
+                1 => nd.source_file = "".into(), // concept
+                2 => nd.label = format!("{}()", nd.label).into(),
                 _ => {}
             }
             g.add_node(nd);

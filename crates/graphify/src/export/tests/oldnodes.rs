@@ -214,17 +214,17 @@ fn test_scan_old_nodes_takes_to_json() {
     let path = dir.join("graph.json");
     let mut g = Graph::new();
     g.add_node(Node {
-        id: "a".to_string(),
-        label: "a".to_string(),
-        file_type: "code".to_string(),
-        source_file: "pkg/a.go".to_string(),
+        id: "a".into(),
+        label: "a".into(),
+        file_type: "code".into(),
+        source_file: "pkg/a.go".into(),
         ..Node::default()
     });
     g.add_node(Node {
-        id: "b \"q\" \u{e9}<".to_string(),
-        label: "b".to_string(),
-        file_type: "code".to_string(),
-        source_file: "pkg/b.go".to_string(),
+        id: "b \"q\" \u{e9}<".into(),
+        label: "b".into(),
+        file_type: "code".into(),
+        source_file: "pkg/b.go".into(),
         ..Node::default()
     });
     let communities = BTreeMap::from([(0, vec!["a".to_string()])]);

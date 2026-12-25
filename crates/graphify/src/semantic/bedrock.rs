@@ -109,9 +109,9 @@ pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<Fragments, Error> {
         }
         if seen.insert(id.clone()) {
             nodes.push(Node {
-                id: id.clone(),
-                label: c.name.clone(),
-                file_type: CONCEPT_TYPE.to_string(),
+                id: (&id).into(),
+                label: c.name.into(),
+                file_type: CONCEPT_TYPE.into(),
                 ..Node::default()
             });
         }
@@ -121,8 +121,8 @@ pub(super) fn parse_concepts(n: &Note, raw: &[u8]) -> Result<Fragments, Error> {
             Confidence::INFERRED
         };
         edges.push(Edge {
-            source: n.id.clone(),
-            target: id,
+            source: (&n.id).into(),
+            target: id.into(),
             relation: rel(&c.relation),
             confidence,
             confidence_score: c.score,

@@ -12,7 +12,7 @@ fn cases(rel: &str, src: &str) -> Vec<(String, String, String)> {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     r.edges
         .iter()

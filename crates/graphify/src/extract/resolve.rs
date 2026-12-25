@@ -45,7 +45,7 @@ use super::rust::{
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 use crate::model::{
-    Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, context_of, file_of, rel,
+    Confidence, Edge, Extraction, Loc, Node, PY_VALUE, Relation, Text, context_of, file_of, rel,
 };
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
@@ -255,7 +255,7 @@ fn resolve_ejs_includes(
             })
             .flatten();
         e.target = match found {
-            Some(f) => make_id(&[&f]),
+            Some(f) => make_id(&[&f]).into(),
             None => {
                 let mut id = make_id(&[&raw]);
                 // another node's id (the page of `x.md` is `x`) is not the missing template
@@ -264,15 +264,15 @@ fn resolve_ejs_includes(
                 }
                 if stubs.insert(id.clone()) {
                     out_nodes.push(Node {
-                        id: id.clone(),
-                        label: raw,
-                        file_type: "code".to_string(),
-                        source_file: from,
-                        source_location: e.source_location.to_string(),
+                        id: (&id).into(),
+                        label: raw.into(),
+                        file_type: "code".into(),
+                        source_file: from.into(),
+                        source_location: e.source_location.to_string().into(),
                         ..Node::default()
                     });
                 }
-                id
+                id.into()
             }
         };
     }
@@ -286,10 +286,10 @@ fn keep_early(
     early: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
     all: (Vec<Vec<Node>>, Vec<Vec<Edge>>),
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    type Link = (String, String, Relation, Loc);
+    type Link = (Text, Text, Relation, Loc);
     fn link(e: &Edge) -> Link {
         let at = e.source_location;
-        (e.source.clone(), e.target.clone(), e.relation, at)
+        (e.source, e.target, e.relation, at)
     }
     let (early_nodes, mut edges) = early;
     let (mut nodes, mut new) = all;
@@ -300,8 +300,8 @@ fn keep_early(
     let site = |e: &Edge| {
         let label = node.get(e.target.as_str()).map_or("", |n| &n.label);
         let name = label.strip_suffix("()").unwrap_or(label);
-        let name = name.rsplit('.').next().unwrap_or(name).to_string();
-        (e.source.clone(), name, e.relation, e.source_location)
+        let name = name.rsplit('.').next().unwrap_or(name).into();
+        (e.source, name, e.relation, e.source_location)
     };
     let in_all: HashSet<Link> = new.iter().flatten().map(link).collect();
     let mut lost: HashSet<Link> = HashSet::new();
@@ -372,7 +372,7 @@ impl TypeRefs {
             all.inherit.extend(p.inherit.into_iter().filter(|e| {
                 e.relation.as_str() != "mixes_in"
                     || langfamily::of(e.source_file.as_str()) != "ruby"
-                    || mixed.insert((e.source.clone(), e.target.clone()))
+                    || mixed.insert((e.source.to_string(), e.target.to_string()))
             }));
             all.py_uses.extend(p.py_uses);
             all.supers.extend(p.supers);
@@ -381,7 +381,7 @@ impl TypeRefs {
             all.php_traits.extend(p.php_traits);
             all.py_bases.extend(p.py_bases);
             for n in p.stubs {
-                if all.stub_seen.insert(n.id.clone()) {
+                if all.stub_seen.insert(n.id.to_string()) {
                     all.stubs.push(n);
                 }
             }
@@ -466,7 +466,7 @@ fn resolve_all(
             }
             let ms = methods.entry(format!("{o}\x00{}", d.name)).or_default();
             if !contains(ms, &d.id) {
-                ms.push(d.id.clone());
+                ms.push(d.id.to_string());
             }
         }
     }
@@ -495,8 +495,8 @@ fn resolve_all(
                 let ms = typed_methods
                     .entry(format!("{}\x00{name}", e.source))
                     .or_default();
-                if !contains(ms, &e.target) && !jlater.contains(&e.target) {
-                    ms.push(e.target.clone());
+                if !contains(ms, &e.target) && !jlater.contains(e.target.as_str()) {
+                    ms.push(e.target.to_string());
                 }
             }
         }
@@ -565,15 +565,15 @@ fn resolve_all(
                 let key = k2(&d.file, &d.name);
                 // D-242: nor does one reach the members of a Java anonymous class.
                 if d.nested && (d.file.ends_with(".py") || d.file.ends_with(".java")) {
-                    id_file.insert(d.id.clone(), d.file.clone());
-                    nested.insert(d.id.clone());
+                    id_file.insert(d.id.to_string(), d.file.to_string());
+                    nested.insert(d.id.to_string());
                     if d.is_abstract {
-                        py_stubs.insert(d.id.clone());
+                        py_stubs.insert(d.id.to_string());
                     }
                     if d.file.ends_with(".py") {
-                        let v = inner.entry(d.name.clone()).or_default();
+                        let v = inner.entry(d.name.to_string()).or_default();
                         if !contains(v, &d.id) {
-                            v.push(d.id.clone());
+                            v.push(d.id.to_string());
                         }
                     }
                     continue;
@@ -581,30 +581,33 @@ fn resolve_all(
                 // One definition in both branches of an #ifdef is one candidate.
                 let l = local.entry(key.clone()).or_default();
                 if !contains(l, &d.id) {
-                    l.push(d.id.clone());
-                    global.entry(d.name.clone()).or_default().push(d.id.clone());
+                    l.push(d.id.to_string());
+                    global
+                        .entry(d.name.to_string())
+                        .or_default()
+                        .push(d.id.to_string());
                 }
-                id_file.insert(d.id.clone(), d.file.clone());
+                id_file.insert(d.id.to_string(), d.file.to_string());
                 if d.is_abstract && !d.owner.is_empty() && d.file.ends_with(".go") {
-                    abs_go.insert(d.id.clone(), d.owner.clone());
+                    abs_go.insert(d.id.to_string(), d.owner.to_string());
                 }
                 if d.value {
-                    value.insert(d.id.clone());
+                    value.insert(d.id.to_string());
                 }
                 if d.nested {
-                    nested.insert(d.id.clone());
+                    nested.insert(d.id.to_string());
                 }
                 if d.export {
-                    export.insert(d.id.clone());
+                    export.insert(d.id.to_string());
                 }
                 if !d.is_abstract && abstract_.contains(d.name.as_str()) {
                     let lc = local_c.entry(key).or_default();
                     if !contains(lc, &d.id) {
-                        lc.push(d.id.clone());
+                        lc.push(d.id.to_string());
                         global_c
-                            .entry(d.name.clone())
+                            .entry(d.name.to_string())
                             .or_default()
-                            .push(d.id.clone());
+                            .push(d.id.to_string());
                     }
                 }
             }
@@ -627,10 +630,10 @@ fn resolve_all(
     for r in results.iter().filter(|r| r.file.ends_with(".py")) {
         for d in &r.defs {
             if !d.nested {
-                nested.remove(&d.id);
+                nested.remove(d.id.as_str());
             }
             if !d.is_abstract {
-                py_stubs.remove(&d.id);
+                py_stubs.remove(d.id.as_str());
             }
         }
     }
@@ -694,17 +697,17 @@ fn resolve_all(
             for d in r.defs.iter().filter(|d| d.owner.is_empty()) {
                 if let Some(n) = label.get(d.id.as_str()).filter(|n| n.label == d.name) {
                     let q = if r.go_pkg.is_empty() {
-                        d.name.clone()
+                        d.name.to_string()
                     } else {
                         format!("{}.{}", r.go_pkg, d.name)
                     };
                     // A Java or Kotlin import of a Groovy type is not given the file edge.
                     if is_jvm(&r.file) {
-                        fqn.entry(q).or_default().push(d.id.clone());
+                        fqn.entry(q).or_default().push(d.id.to_string());
                     }
                     let at = crate::model::loc_of(&n.source_location);
                     simple
-                        .entry(d.name.clone())
+                        .entry(d.name.to_string())
                         .or_default()
                         .push((d.id.as_str(), r, at));
                 }
@@ -770,7 +773,7 @@ fn resolve_all(
                 jvm_hit.insert(k2(&r.file, &im.spec));
                 groovy_imps.push((
                     Edge {
-                        source: im.file_id.clone(),
+                        source: (&im.file_id).into(),
                         relation: Relation::IMPORTS,
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&im.file),
@@ -795,8 +798,8 @@ fn resolve_all(
                 jvm_hit.insert(k2(&r.file, &im.spec));
                 let mut edge = |target: String| {
                     jvm_edges.push(Edge {
-                        source: im.file_id.clone(),
-                        target,
+                        source: (&im.file_id).into(),
+                        target: target.into(),
                         relation: Relation::IMPORTS,
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&im.file),
@@ -974,31 +977,34 @@ fn resolve_all(
             }
             // member labels carry the owner
             for d in &r.defs {
-                if names.contains(d.name.as_str()) && !new_file.contains_key(&d.id) {
+                if names.contains(d.name.as_str()) && !new_file.contains_key(d.id.as_str()) {
                     new_ids
-                        .entry(d.name.clone())
+                        .entry(d.name.to_string())
                         .or_default()
-                        .push(d.id.clone());
+                        .push(d.id.to_string());
                     new_here
                         .entry(k2(&r.file, &d.name))
                         .or_default()
-                        .push(d.id.clone());
-                    new_file.insert(d.id.clone(), r.file.clone());
+                        .push(d.id.to_string());
+                    new_file.insert(d.id.to_string(), r.file.clone());
                 }
             }
             for (i, n) in r.nodes.iter().enumerate() {
-                if new_file.contains_key(&n.id) {
-                    new_pos.insert(n.id.clone(), i);
+                if new_file.contains_key(n.id.as_str()) {
+                    new_pos.insert(n.id.to_string(), i);
                 } else if n.file_type != "rationale" {
                     let l = n.label.trim_matches(['(', ')']).trim_start_matches('.');
                     if names.contains(l) {
-                        new_ids.entry(l.to_string()).or_default().push(n.id.clone());
+                        new_ids
+                            .entry(l.to_string())
+                            .or_default()
+                            .push(n.id.to_string());
                         new_here
                             .entry(k2(&r.file, l))
                             .or_default()
-                            .push(n.id.clone());
-                        new_file.insert(n.id.clone(), r.file.clone());
-                        new_pos.insert(n.id.clone(), i);
+                            .push(n.id.to_string());
+                        new_file.insert(n.id.to_string(), r.file.clone());
+                        new_pos.insert(n.id.to_string(), i);
                     }
                 }
             }
@@ -1060,7 +1066,7 @@ fn resolve_all(
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
-        .filter(|t| !(t.file.ends_with(".py") && nested.contains(&t.from_id)))
+        .filter(|t| !(t.file.ends_with(".py") && nested.contains(t.from_id.as_str())))
         .filter(|t| matches!(t.relation.as_str(), "inherits" | "implements" | "extends"))
         .map(|t| t.name.as_str())
         .collect();
@@ -1118,8 +1124,8 @@ fn resolve_all(
                 let rb = rb_consts.get_or_init(|| RbConsts::new(results));
                 if let Some(tgt) = rb.mixin(&t.from_id, &t.name) {
                     out.inherit.push(Edge {
-                        source: t.from_id.clone(),
-                        target: tgt,
+                        source: t.from_id,
+                        target: tgt.into(),
                         relation: rel(&t.relation),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&t.file),
@@ -1143,8 +1149,8 @@ fn resolve_all(
                 hits.dedup();
                 if let [tgt] = hits.as_slice() {
                     out.py_uses.push(Edge {
-                        source: t.from_id.clone(),
-                        target: tgt.clone(),
+                        source: t.from_id,
+                        target: tgt.into(),
                         relation: rel(&t.relation),
                         confidence: Confidence::INFERRED,
                         confidence_score: 0.95,
@@ -1157,7 +1163,7 @@ fn resolve_all(
             }
             // D-237: a Go embedded type is a type position too.
             let is_ref = matches!(t.relation.as_str(), "references" | "embeds");
-            let name = t.name.clone();
+            let name = t.name;
             let ext = to_lower(path::ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
@@ -1203,7 +1209,7 @@ fn resolve_all(
             // D-242: "-", an anonymous class's base that is a member type in scope.
             if t.relation == JAVA_ANON_BASE && name == "-" {
                 if let Some(id) = java_member_base(r, &t.from_id) {
-                    out.supers.push((t.from_id.clone(), id, false));
+                    out.supers.push((t.from_id.to_string(), id, false));
                 }
                 continue;
             }
@@ -1231,7 +1237,7 @@ fn resolve_all(
                 None
             };
             let py_type = if t.file.ends_with(".py") {
-                py.type_path(r, t, nested.contains(&t.from_id))
+                py.type_path(r, t, nested.contains(t.from_id.as_str()))
             } else {
                 None
             };
@@ -1243,7 +1249,7 @@ fn resolve_all(
                 stub_only = true;
             } else if js && is_ref && !t.deco {
                 // A type position binds a type the file imports by name.
-                tgt = bound.get(&t.name).cloned().unwrap_or_default();
+                tgt = bound.get(t.name.as_str()).cloned().unwrap_or_default();
                 if !tgt.is_empty() && !is_type(&tgt) {
                     tgt.clear();
                 }
@@ -1254,14 +1260,14 @@ fn resolve_all(
                 if let Some(id) = own_ids.first() {
                     tgt = id.clone();
                 } else {
-                    tgt = bound.get(&t.name).cloned().unwrap_or_default();
+                    tgt = bound.get(t.name.as_str()).cloned().unwrap_or_default();
                     if tgt.is_empty() {
                         // A definition in a namespace of the file is no Def.
                         for n in &r.nodes {
                             if (n.label == name || n.label == format!("{name}()"))
                                 && n.id != t.from_id
                             {
-                                tgt = n.id.clone();
+                                tgt = n.id.to_string();
                                 break;
                             }
                         }
@@ -1276,8 +1282,8 @@ fn resolve_all(
             } else if go_qual {
                 // pkg.T names T in the package of that import path only.
                 let im = Imp {
-                    file: t.file.clone(),
-                    spec: t.qual.clone(),
+                    file: t.file.to_string(),
+                    spec: t.qual.to_string(),
                     ..Imp::default()
                 };
                 let files = import_targets(&im, &corpus, &go_pkgs, &go_mods, go_targets);
@@ -1312,7 +1318,7 @@ fn resolve_all(
                     // D-366 (#391): a type alias of this file is no class of another.
                     stub_only = true;
                 } else if t.qual.is_empty()
-                    && let Some((id, stub)) = as_memo.get(&(name.clone(), is_ref, t.deco))
+                    && let Some((id, stub)) = as_memo.get(&(name.to_string(), is_ref, t.deco))
                 {
                     (tgt, stub_only) = (id.clone(), *stub);
                 } else if t.qual.is_empty() {
@@ -1353,7 +1359,7 @@ fn resolve_all(
                             break;
                         }
                     }
-                    as_memo.insert((name.clone(), is_ref, t.deco), (tgt.clone(), stub_only));
+                    as_memo.insert((name.to_string(), is_ref, t.deco), (tgt.clone(), stub_only));
                 }
             }
             // graphify-rs-0gc.5: a Rust name that a `use` brings in is a type of the crate the
@@ -1373,7 +1379,7 @@ fn resolve_all(
                 // A crate that only re-exports the name holds no definition of it.
                 let from: Vec<&String> = dirs
                     .iter()
-                    .filter_map(|d| rs_crates.imported.get(&(d.clone(), name.clone())))
+                    .filter_map(|d| rs_crates.imported.get(&(d.clone(), name.to_string())))
                     .flatten()
                     .collect();
                 let via = keep(&all, |id| from.contains(&&rs_crates.of(text(&id_file, id))));
@@ -1417,7 +1423,7 @@ fn resolve_all(
                                 && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
                             || cpp.is_folded_forward(&n.id)
                             || rust_only.contains(n.id.as_str())
-                            || nested.contains(&n.id) && n.source_file.ends_with(".py")
+                            || nested.contains(n.id.as_str()) && n.source_file.ends_with(".py")
                             || java_anon.contains(n.id.as_str())
                         {
                             continue;
@@ -1524,7 +1530,7 @@ fn resolve_all(
             // D-235: no function is a base, so the name is one of outside the corpus.
             if t.relation == "inherits"
                 && t.file.ends_with(".py")
-                && nested.contains(&t.from_id)
+                && nested.contains(t.from_id.as_str())
                 && !classes.contains(tgt.as_str())
             {
                 tgt.clear();
@@ -1535,10 +1541,10 @@ fn resolve_all(
                 || langfamily::cross(&t.file, text(&id_file, &tgt))
             {
                 if t.relation == "inherits" {
-                    out.open_super.insert(t.from_id.clone());
+                    out.open_super.insert(t.from_id.to_string());
                     // Upstream draws no edge to a builtin.
                     if t.stub || !tgt.is_empty() {
-                        out.edged_super.insert(t.from_id.clone());
+                        out.edged_super.insert(t.from_id.to_string());
                     }
                 }
                 if !t.stub || tgt == t.from_id {
@@ -1549,7 +1555,7 @@ fn resolve_all(
                 let label = if go_qual {
                     format!("{}.{}", t.qual, t.name)
                 } else {
-                    t.name.clone()
+                    t.name.to_string()
                 };
                 tgt = if std_ref {
                     make_id(&["std", &label])
@@ -1617,9 +1623,9 @@ fn resolve_all(
                 }
                 if !used && !impl_node && out.stub_seen.insert(tgt.clone()) {
                     out.stubs.push(Node {
-                        id: tgt.clone(),
-                        label,
-                        file_type: "code".to_string(),
+                        id: (&tgt).into(),
+                        label: label.into(),
+                        file_type: "code".into(),
                         ..Node::default()
                     });
                 }
@@ -1636,14 +1642,14 @@ fn resolve_all(
                 {
                     continue;
                 }
-                out.supers.push((t.from_id.clone(), tgt, false));
+                out.supers.push((t.from_id.to_string(), tgt, false));
                 continue;
             } else {
                 bound = true;
                 if t.relation == "inherits" {
-                    out.supers.push((t.from_id.clone(), tgt.clone(), true));
+                    out.supers.push((t.from_id.to_string(), tgt.clone(), true));
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
-                    out.php_traits.push((t.from_id.clone(), tgt.clone()));
+                    out.php_traits.push((t.from_id.to_string(), tgt.clone()));
                 }
             }
             // graphify-rs-02k (B05): a Rust name bound with no `use` of this crate or of a corpus
@@ -1691,8 +1697,8 @@ fn resolve_all(
                     .or_insert_with(|| tgt.clone());
             }
             out.inherit.push(Edge {
-                source: t.from_id.clone(),
-                target: tgt,
+                source: t.from_id,
+                target: tgt.into(),
                 relation: rel(&t.relation),
                 confidence,
                 source_file: file_of(&t.file),
@@ -1802,8 +1808,8 @@ fn resolve_all(
                             .is_empty();
                     if !f.is_empty() && f != r.file && !submodule && reexported.insert(f.clone()) {
                         py_syms.push(Edge {
-                            source: make_id(&[&r.file]),
-                            target: make_id(&[&f]),
+                            source: make_id(&[&r.file]).into(),
+                            target: make_id(&[&f]).into(),
                             relation: Relation::RE_EXPORTS,
                             confidence: Confidence::EXTRACTED,
                             source_file: file_of(&r.file),
@@ -1818,8 +1824,8 @@ fn resolve_all(
                 }
                 seen.insert(tgt.clone());
                 py_syms.push(Edge {
-                    source: make_id(&[&r.file]),
-                    target: tgt,
+                    source: make_id(&[&r.file]).into(),
+                    target: tgt.into(),
                     relation: Relation::IMPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&r.file),
@@ -1853,8 +1859,8 @@ fn resolve_all(
                     continue;
                 }
                 rs_syms.push(Edge {
-                    source: make_id(&[&r.file]),
-                    target: decl[0].clone(),
+                    source: make_id(&[&r.file]).into(),
+                    target: (&decl[0]).into(),
                     relation: Relation::IMPORTS_FROM,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&r.file),
@@ -1868,7 +1874,7 @@ fn resolve_all(
     // Go `refd`: the signature already links these.
     let mut refd: HashSet<Key2> = HashSet::new();
     for e in &inherit {
-        if new_callers.contains(&e.source) {
+        if new_callers.contains(e.source.as_str()) {
             refd.insert(k2(&e.source, &e.target));
         }
     }
@@ -1921,7 +1927,7 @@ fn resolve_all(
         .iter()
         .flat_map(|r| &r.defs)
         .filter(|d| d.trait_method)
-        .map(|d| d.id.clone())
+        .map(|d| d.id.to_string())
         .collect();
     let rs_not_fn: HashSet<String> = results
         .iter()
@@ -1929,7 +1935,7 @@ fn resolve_all(
         .filter(|r| r.file.ends_with(".rs") || r.file.ends_with(".py"))
         .flat_map(|r| &r.defs)
         .filter(|d| node(&d.id) == Some(false))
-        .map(|d| d.id.clone())
+        .map(|d| d.id.to_string())
         .collect();
     // Built from every file: a run holds only some, and the file of a property can be in another.
     let py_props: HashSet<&str> = results
@@ -2076,7 +2082,7 @@ fn resolve_all(
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
         if r.file.ends_with(".cs") {
-            ns.retain(|n| !n.id.starts_with("csharp_namespace_") || cs_ns.insert(n.id.clone()));
+            ns.retain(|n| !n.id.starts_with("csharp_namespace_") || cs_ns.insert(n.id.to_string()));
         }
         if r.file.ends_with(".go") {
             let have: HashMap<&str, &str> = r
@@ -2090,20 +2096,21 @@ fn resolve_all(
                 // The plain receiver id can be a var's or a function's too (casefolding), so
                 // the type's own node is always looked up.
                 if let Some(t) = go_types.get(o) {
-                    e.source = (*t).to_string();
+                    e.source = (*t).into();
                 } else if let Some((_, ty)) = o.split_once('\x00') {
                     // An id held by a node that is not this type is no type node: mint a
                     // separate one beside it (ponytail: `_type` suffix, not collision-proofed).
                     if have.get(e.source.as_str()).is_some_and(|l| *l != ty) {
-                        e.source = format!("{}_type", e.source);
+                        e.source = format!("{}_type", e.source).into();
                     }
-                    if !have.contains_key(e.source.as_str()) && minted.insert(e.source.clone()) {
+                    if !have.contains_key(e.source.as_str()) && minted.insert(e.source.to_string())
+                    {
                         ns.push(Node {
-                            id: e.source.clone(),
-                            label: ty.to_string(),
-                            file_type: "code".to_string(),
-                            source_file: e.source_file.to_string(),
-                            source_location: e.source_location.to_string(),
+                            id: e.source,
+                            label: ty.into(),
+                            file_type: "code".into(),
+                            source_file: e.source_file.to_string().into(),
+                            source_location: e.source_location.to_string().into(),
                             ..Node::default()
                         });
                     }
@@ -2120,13 +2127,15 @@ fn resolve_all(
     edges.push(inherit);
     let mut at: HashMap<(String, String), usize> = HashMap::new();
     for (mut e, target, key) in groovy_imps {
-        e.target = target.unwrap_or_else(|| {
-            groovy_ref
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| make_id(&[&key[1]]))
-        });
-        match at.entry((e.source.clone(), e.target.clone())) {
+        e.target = target
+            .unwrap_or_else(|| {
+                groovy_ref
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| make_id(&[&key[1]]))
+            })
+            .into();
+        match at.entry((e.source.to_string(), e.target.to_string())) {
             std::collections::hash_map::Entry::Occupied(o) => jvm_edges[*o.get()] = e,
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(jvm_edges.len());
@@ -2181,7 +2190,7 @@ fn resolve_all(
                 && e.relation == Relation::CONTAINS
             {
                 let mut e = e.clone();
-                e.source = o.to_string();
+                e.source = o.into();
                 if method {
                     e.relation = Relation::METHOD;
                 }
@@ -2214,8 +2223,8 @@ fn resolve_all(
                 };
             }
             let mut edge = Edge {
-                source: e.imp.file_id.clone(),
-                target: e.tgt,
+                source: (&e.imp.file_id).into(),
+                target: e.tgt.into(),
                 relation,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&e.imp.file),
@@ -2233,8 +2242,8 @@ fn resolve_all(
     }
     let mut out_nodes: Vec<Node> = imp_nodes;
     out_nodes.retain(|n| {
-        !groovy_stubs.contains(&n.id)
-            && (!rs_use_moved.contains(&n.id) || rs_use_kept.contains(&n.id))
+        !groovy_stubs.contains(n.id.as_str())
+            && (!rs_use_moved.contains(n.id.as_str()) || rs_use_kept.contains(n.id.as_str()))
     });
     out_nodes.extend(stubs);
     let mut out_edges: Vec<Edge> = Vec::new();
@@ -2252,30 +2261,30 @@ fn resolve_all(
         *folded.entry(make_id(&["tfmodule", dir])).or_default() += 1;
     }
     // An anchor never overwrites a node a file made (a directory named `tfmodule`).
-    let taken: HashSet<String> = nodes
+    let taken: HashSet<Text> = nodes
         .iter()
         .flatten()
         .chain(&out_nodes)
-        .map(|n| n.id.clone())
+        .map(|n| n.id)
         .collect();
     let mut anchors: HashMap<&str, String> = HashMap::new();
     let mut anchor_ids: HashSet<String> = HashSet::new();
     for (dir, members) in &tf_dirs {
         let mut dir_id = make_id(&["tfmodule", dir]);
-        if folded[&dir_id] > 1 || taken.contains(&dir_id) {
+        if folded[&dir_id] > 1 || taken.contains(dir_id.as_str()) {
             dir_id = salt_id(&dir_id, dir);
         }
         out_nodes.push(Node {
-            id: dir_id.clone(),
-            label: format!("Terraform module: {dir}"),
-            file_type: "code".to_string(),
-            source_file: members.iter().min().map_or("", |f| f).to_string(),
+            id: (&dir_id).into(),
+            label: format!("Terraform module: {dir}").into(),
+            file_type: "code".into(),
+            source_file: members.iter().min().map_or("", |f| f).into(),
             ..Node::default()
         });
         for f in members {
             out_edges.push(Edge {
-                source: dir_id.clone(),
-                target: make_id(&[f]),
+                source: (&dir_id).into(),
+                target: make_id(&[f]).into(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(f),
@@ -2313,8 +2322,8 @@ fn resolve_all(
                     && let Some(anchor) = anchors.get(dir.as_str())
                 {
                     out_edges.push(Edge {
-                        source: m.from_id.clone(),
-                        target: anchor.clone(),
+                        source: (&m.from_id).into(),
+                        target: anchor.into(),
                         relation: crate::model::rel("module_source"),
                         confidence: Confidence::EXTRACTED,
                         source_file: file_of(&m.file),
@@ -2331,15 +2340,15 @@ fn resolve_all(
             }
             if mod_seen.insert(ext_id.clone()) {
                 out_nodes.push(Node {
-                    id: ext_id.clone(),
-                    label: target.clone(),
-                    file_type: "concept".to_string(),
+                    id: (&ext_id).into(),
+                    label: target.into(),
+                    file_type: "concept".into(),
                     ..Node::default()
                 });
             }
             out_edges.push(Edge {
-                source: m.from_id.clone(),
-                target: ext_id,
+                source: (&m.from_id).into(),
+                target: ext_id.into(),
                 relation: Relation::REFERENCES,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&m.file),
@@ -2411,7 +2420,7 @@ fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     let mut lost: HashSet<(String, String)> = HashSet::new();
     for n in nodes.iter().flatten().filter(is_value) {
         if file.contains_key(n.id.as_str()) {
-            lost.insert((n.id.clone(), n.source_file.clone()));
+            lost.insert((n.id.to_string(), n.source_file.to_string()));
         } else {
             file.insert(&n.id, &n.source_file);
         }
@@ -2421,19 +2430,21 @@ fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     }
     for n in nodes.iter().flatten().filter(|n| !is_value(n)) {
         if let Some(f) = file.get(n.id.as_str()) {
-            lost.insert((n.id.clone(), (*f).to_string()));
+            lost.insert((n.id.to_string(), (*f).to_string()));
         }
     }
     if lost.is_empty() {
         return;
     }
     for ns in nodes {
-        ns.retain(|n| !is_value(&n) || !lost.contains(&(n.id.clone(), n.source_file.clone())));
+        ns.retain(|n| {
+            !is_value(&n) || !lost.contains(&(n.id.to_string(), n.source_file.to_string()))
+        });
     }
     for es in edges {
         es.retain(|e| {
             !matches!(e.relation.as_str(), "contains" | "defines" | "case_of")
-                || !lost.contains(&(e.target.clone(), e.source_file.to_string()))
+                || !lost.contains(&(e.target.to_string(), e.source_file.to_string()))
         });
     }
 }
@@ -2468,9 +2479,9 @@ fn import_edges<'r>(
     // D-107: the ids of the corpus files, which an absolute bash `source` never takes.
     let file_ids: HashSet<String> = results.iter().map(|r| make_id(&[&r.file])).collect();
     let dep_node = |spec: &str, id: &str| Node {
-        id: id.to_string(),
-        label: spec.to_string(),
-        file_type: "concept".to_string(),
+        id: id.into(),
+        label: spec.into(),
+        file_type: "concept".into(),
         ..Node::default()
     };
     // #535: the C-family files `idsalt` gave another id than their path's.
@@ -2561,9 +2572,9 @@ fn import_edges<'r>(
                         };
                         let mut node = dep_node(label, &dep);
                         if let Some(sf) = dyn_file {
-                            node.label.clone_from(&im.spec);
-                            node.file_type = "code".to_string();
-                            node.source_file = sf;
+                            node.label = (&im.spec).into();
+                            node.file_type = "code".into();
+                            node.source_file = sf.into();
                         }
                         imp_nodes.push(node);
                     }
@@ -3155,7 +3166,7 @@ impl RsCrates {
         };
         for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
             for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {
-                me.mods.insert(d.id.clone(), d.mods.clone());
+                me.mods.insert(d.id.to_string(), d.mods.to_string());
             }
             me.mount(r, corpus);
             me.impls(r);
@@ -3168,7 +3179,7 @@ impl RsCrates {
             let mut seen = HashSet::new();
             for d in &r.defs {
                 if !seen.insert(&d.id) {
-                    me.twice.insert(d.id.clone());
+                    me.twice.insert(d.id.to_string());
                 }
             }
             // A name that the crate takes from another package of the corpus may be a re-export.
@@ -3259,7 +3270,7 @@ impl RsCrates {
                     let key = (tr.to_string(), m);
                     for n in r.nodes.iter().filter(|n| n.label == label) {
                         let ids = self.default_ids.entry(key.clone()).or_default();
-                        ids.push((n.id.clone(), r.file.clone()));
+                        ids.push((n.id.to_string(), r.file.clone()));
                     }
                     self.defaults.insert(key, on);
                 }
@@ -3311,11 +3322,11 @@ impl RsCrates {
             };
             if let Some(impls) = of.get(label) {
                 let ids = self.by_label.entry(label.to_string()).or_default();
-                if !ids.contains(&n.id) {
-                    ids.push(n.id.clone());
+                if !contains(ids, &n.id) {
+                    ids.push(n.id.to_string());
                 }
                 self.methods.insert(
-                    n.id.clone(),
+                    n.id.to_string(),
                     (r.file.clone(), label.to_string(), impls.clone()),
                 );
             }
@@ -4223,7 +4234,8 @@ fn java_member_base(r: &Result, anon: &str) -> Option<String> {
                     && label(&e.target).is_some_and(|l| *l == name)
             })
         })
-        .map(|e| e.target.clone())
+        .map(|e| e.target)
+        .map(String::from)
 }
 
 /// D-242: the Java anonymous classes.
@@ -6046,8 +6058,8 @@ impl<'a> Binder<'a, '_> {
                     add(
                         &mut edges,
                         Edge {
-                            source: c.caller_id,
-                            target: make_id(&[cm]),
+                            source: c.caller_id.into(),
+                            target: make_id(&[cm]).into(),
                             relation: Relation::CALLS,
                             confidence: Confidence::EXTRACTED,
                             source_file: rf,
@@ -6071,8 +6083,8 @@ impl<'a> Binder<'a, '_> {
                     let target = self.go_var_method(r, &c.recv, t, &c.callee);
                     if !target.is_empty() && target != c.caller_id {
                         late.push(Edge {
-                            source: c.caller_id,
-                            target,
+                            source: c.caller_id.into(),
+                            target: target.into(),
                             relation: Relation::CALLS,
                             confidence: conf,
                             source_file: rf,
@@ -6199,8 +6211,8 @@ impl<'a> Binder<'a, '_> {
                     add(
                         &mut edges,
                         Edge {
-                            source: c.caller_id.clone(),
-                            target: id,
+                            source: (&c.caller_id).into(),
+                            target: id.into(),
                             relation: Relation::CALLS,
                             confidence: conf,
                             source_file: rf,
@@ -6213,8 +6225,8 @@ impl<'a> Binder<'a, '_> {
                 add(
                     &mut edges,
                     Edge {
-                        source: c.caller_id,
-                        target: tgt,
+                        source: c.caller_id.into(),
+                        target: tgt.into(),
                         relation,
                         confidence: conf,
                         source_file: rf,
@@ -6469,7 +6481,7 @@ fn md_evidence(
         });
     }
     distinct_identifier(&d.name, &d.file)
-        || cited_files.iter().any(|s| s.contains(&d.file))
+        || cited_files.iter().any(|s| s.contains(d.file.as_str()))
         || cited_ids
             .iter()
             .copied()
@@ -6590,7 +6602,9 @@ fn resolve_markdown(
                     && *q != owner_name
                     && *q != d.owner
                     && defs.values().any(|t| {
-                        t.name == *q && !value.contains(&t.id) && !funcs.contains(t.id.as_str())
+                        t.name == *q
+                            && !value.contains(t.id.as_str())
+                            && !funcs.contains(t.id.as_str())
                     })
                 {
                     id.clear();
@@ -6609,18 +6623,21 @@ fn resolve_markdown(
             }
             if !tgt.is_empty() {
                 out.push(Edge {
-                    source: m.from_id.clone(),
+                    source: (&m.from_id).into(),
                     // D-158: a source file's node id keeps its extension.
-                    target: page_ids.get(tgt.as_str()).map_or_else(
-                        || {
-                            make_id(&[if is_markdown(&tgt) {
-                                no_ext(&tgt)
-                            } else {
-                                &tgt
-                            }])
-                        },
-                        |id| (*id).to_string(),
-                    ),
+                    target: page_ids
+                        .get(tgt.as_str())
+                        .map_or_else(
+                            || {
+                                make_id(&[if is_markdown(&tgt) {
+                                    no_ext(&tgt)
+                                } else {
+                                    &tgt
+                                }])
+                            },
+                            |id| (*id).to_string(),
+                        )
+                        .into(),
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&m.file),
@@ -6648,8 +6665,8 @@ fn resolve_markdown(
                 continue;
             }
             out.push(Edge {
-                source: m.from_id.clone(),
-                target: id,
+                source: (&m.from_id).into(),
+                target: id.into(),
                 relation: Relation::REFERENCES,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(&m.file),
@@ -6678,8 +6695,8 @@ fn resolve_markdown(
             continue;
         };
         out.push(Edge {
-            source: page_id(&idx),
-            target: page_id(f),
+            source: page_id(&idx).into(),
+            target: page_id(f).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: file_of(&idx),
@@ -6761,9 +6778,9 @@ fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
                 n += 1;
             }
             if !d.owner.is_empty() && !contains(&toks.own, &d.owner) {
-                toks.own.push(d.owner.clone());
+                toks.own.push(d.owner.to_string());
             }
-            out.insert(d.id.clone(), toks);
+            out.insert(d.id.to_string(), toks);
         }
     }
     out
@@ -6892,13 +6909,13 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
             if matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
                 || (equal_fold(path::ext(&r.file), ".cs") && e.relation == rel("defines"))
             {
-                owner.insert(e.target.clone(), e.source.clone());
+                owner.insert(e.target.to_string(), e.source.to_string());
             }
         }
         for d in &r.defs {
             if !d.owner.is_empty() {
                 owner.insert(
-                    d.id.clone(),
+                    d.id.to_string(),
                     format!(
                         "{}\x00{}",
                         go_owner_dir(&d.file, pkg_of(&d.file), &clauses),
@@ -6917,14 +6934,14 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
                         && fam == langfamily::of(&s.file)
                         && !contains(&found, &s.id)
                     {
-                        found.push(s.id.clone());
+                        found.push(s.id.to_string());
                     }
                 }
                 if found.len() == 1 {
-                    owner.insert(d.id.clone(), found.swap_remove(0));
+                    owner.insert(d.id.to_string(), found.swap_remove(0));
                 }
             } else if is_plain_or_salted(text(&owner, &d.id), &make_id(&[&d.file])) {
-                owner.remove(&d.id);
+                owner.remove(d.id.as_str());
             }
         }
         for [id, of, _] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
@@ -7624,7 +7641,7 @@ fn resolve_import_guided(
                 index
                     .entry(format!("{stem}\x00{}", d.name))
                     .or_default()
-                    .push(d.id.clone());
+                    .push(d.id.to_string());
             }
         }
     }
@@ -7688,8 +7705,8 @@ fn resolve_import_guided(
             }
             resolved.insert((c.caller_id.clone(), c.callee.clone(), c.loc));
             out.push(Edge {
-                source: c.caller_id,
-                target: found[0].clone(),
+                source: c.caller_id.into(),
+                target: (&found[0]).into(),
                 relation: Relation::CALLS,
                 confidence: Confidence::EXTRACTED,
                 confidence_score: 1.0,

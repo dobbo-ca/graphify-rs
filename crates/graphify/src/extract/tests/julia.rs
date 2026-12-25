@@ -124,7 +124,7 @@ fn one(src: &str) -> (Vec<String>, Vec<String>) {
         })
         .collect();
     edges.sort();
-    let mut labels: Vec<String> = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    let mut labels: Vec<String> = ext.nodes.iter().map(|n| n.label.to_string()).collect();
     labels.sort();
     (labels, edges)
 }

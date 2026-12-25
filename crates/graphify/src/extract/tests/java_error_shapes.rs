@@ -11,9 +11,9 @@ fn graph(src: &str) -> (Vec<String>, Vec<(String, String, String)>) {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
-    let nodes = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    let nodes = ext.nodes.iter().map(|n| n.label.to_string()).collect();
     let edges = ext
         .edges
         .iter()

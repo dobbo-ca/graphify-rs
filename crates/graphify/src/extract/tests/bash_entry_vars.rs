@@ -17,7 +17,7 @@ fn loc(ext: &Extraction, label: &str) -> Vec<String> {
     ext.nodes
         .iter()
         .filter(|n| n.label == label)
-        .map(|n| n.source_location.clone())
+        .map(|n| n.source_location.to_string())
         .collect()
 }
 

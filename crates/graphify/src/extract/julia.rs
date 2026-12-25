@@ -70,8 +70,8 @@ impl<'t> Julia<'_, 't> {
 
     fn edge(&mut self, from: &str, to: &str, relation: Relation, loc: Loc) {
         self.b.res.edges.push(Edge {
-            source: from.to_string(),
-            target: to.to_string(),
+            source: from.into(),
+            target: to.into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -89,9 +89,9 @@ impl<'t> Julia<'_, 't> {
         self.edge(scope, id, rel("defines"), loc);
         if new {
             self.b.res.defs.push(Def {
-                id: id.to_string(),
-                name: name.to_string(),
-                file: self.b.file.clone(),
+                id: id.into(),
+                name: name.into(),
+                file: (&self.b.file).into(),
                 ..Def::default()
             });
         }

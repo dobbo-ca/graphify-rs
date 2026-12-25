@@ -11,9 +11,9 @@ fn labels_and_edges(src: &str) -> (Vec<String>, Vec<(String, String, String)>) {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
-    let nodes = r.nodes.iter().map(|n| n.label.clone()).collect();
+    let nodes = r.nodes.iter().map(|n| n.label.to_string()).collect();
     let edges = r
         .edges
         .iter()
@@ -73,7 +73,7 @@ fn resolved(srcs: &[(&str, &str)]) -> Vec<(String, String, String)> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     ext.edges
         .iter()
@@ -219,7 +219,7 @@ fn signature_type_refs_belong_to_the_final_node_id() {
         r.type_refs
             .iter()
             .filter(|t| t.name == name)
-            .map(|t| t.from_id.clone())
+            .map(|t| t.from_id)
             .collect::<Vec<_>>()
     };
     // `foo_bar` is taken by the function, so `Foo.bar()` steps aside.

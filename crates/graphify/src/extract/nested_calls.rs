@@ -142,8 +142,8 @@ impl Builder {
                 continue;
             }
             self.res.edges.push(Edge {
-                source: p.caller,
-                target: tgt,
+                source: p.caller.into(),
+                target: tgt.into(),
                 relation: Relation::CALLS,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,

@@ -18,7 +18,7 @@ fn test_c_include_relation_and_label() {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(String::new(), |n| n.label.clone())
+            .map_or(String::new(), |n| n.label.to_string())
     };
     let mut got: Vec<(String, String)> = ext
         .edges

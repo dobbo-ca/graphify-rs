@@ -303,7 +303,7 @@ fn test_report_corpus_check_sanitizes_extensions() {
 fn test_report_knowledge_gaps_match_the_question() {
     let mut g = report_graph();
     let mut alias = node("alias", "Alias", "pkg/a.go");
-    alias.source_location = "L5".to_string();
+    alias.source_location = "L5".into();
     g.add_node(alias);
     g.add_edge(edge(
         "fa",

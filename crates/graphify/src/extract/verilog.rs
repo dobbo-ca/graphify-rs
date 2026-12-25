@@ -106,8 +106,8 @@ impl Builder {
                     };
                     if !ty.is_empty() && locals.contains(&ty) {
                         self.res.edges.push(Edge {
-                            source: module.clone(),
-                            target: self.id(&[&ty]),
+                            source: (&module).into(),
+                            target: self.id(&[&ty]).into(),
                             relation: rel("instantiates"),
                             confidence: Confidence::EXTRACTED,
                             source_file: self.src,
@@ -173,8 +173,8 @@ impl Builder {
             let id = self.id(&[mod_name, &name]);
             self.add_node(&id, &sub_label(c, &name), line(c));
             self.res.edges.push(Edge {
-                source: mod_id.to_string(),
-                target: id,
+                source: mod_id.into(),
+                target: id.into(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,
@@ -500,9 +500,9 @@ impl Sv<'_> {
     /// marks a bare-labelled method, which a markdown span gates as a `name()` label is.
     fn def(&mut self, id: &str, name: &str, func: bool) {
         self.b.res.defs.push(Def {
-            id: id.to_string(),
-            name: name.to_string(),
-            file: self.b.file.clone(),
+            id: id.into(),
+            name: name.into(),
+            file: (&self.b.file).into(),
             func,
             ..Def::default()
         });
@@ -510,8 +510,8 @@ impl Sv<'_> {
 
     fn edge(&mut self, src: &str, tgt: &str, relation: Relation, ln: i64) {
         self.b.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -573,7 +573,7 @@ impl Builder {
             .res
             .nodes
             .iter()
-            .map(|n| (n.label.clone(), n.id.clone()))
+            .map(|n| (n.label.to_string(), n.id.to_string()))
             .collect();
         let file_id = self.file_id.clone();
         let mut sv = Sv {

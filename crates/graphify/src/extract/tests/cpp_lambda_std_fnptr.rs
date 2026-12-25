@@ -282,7 +282,7 @@ fn header_does_not_capture_an_import_of_another_language() {
                     .nodes
                     .iter()
                     .find(|n| n.id == e.target)
-                    .map_or(String::new(), |n| n.source_file.clone());
+                    .map_or(String::new(), |n| n.source_file.to_string());
                 (e.source_file.as_str().to_string(), tf)
             })
             .collect();

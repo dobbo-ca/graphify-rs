@@ -22,7 +22,7 @@ fn edges(srcs: &[(&str, &str)]) -> Vec<(String, String, String, String, String)>
                 e.source_file.to_string(),
                 e.relation.to_string(),
                 t.source_file.to_string(),
-                t.label.clone(),
+                t.label.to_string(),
                 e.confidence.as_str().to_string(),
             ))
         })

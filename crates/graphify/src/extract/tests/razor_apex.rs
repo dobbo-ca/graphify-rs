@@ -11,7 +11,7 @@ fn dump(rel: &str, src: &str) -> Vec<String> {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let mut out: Vec<String> = r
         .nodes
@@ -233,7 +233,7 @@ fn corpus(srcs: &[(&str, &str)]) -> Vec<String> {
     let scanned: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
     let mut ext = crate::extract::resolve(&results, &scanned, 1);
     let mut seen = std::collections::HashSet::new();
-    ext.nodes.retain(|n| seen.insert(n.id.clone()));
+    ext.nodes.retain(|n| seen.insert(n.id));
     let label = |id: &str| {
         ext.nodes
             .iter()

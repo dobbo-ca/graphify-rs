@@ -7,9 +7,9 @@ mod report;
 /// A node with the given ID, label and source file.
 fn node(id: &str, label: &str, source_file: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        source_file: source_file.to_string(),
+        id: id.into(),
+        label: label.into(),
+        source_file: source_file.into(),
         ..Node::default()
     }
 }
@@ -17,8 +17,8 @@ fn node(id: &str, label: &str, source_file: &str) -> Node {
 /// Go `model.Edge{Source: s, Target: t, Relation: r, Confidence: c}`.
 fn edge(s: &str, t: &str, relation: Relation, confidence: Confidence) -> Edge {
     Edge {
-        source: s.to_string(),
-        target: t.to_string(),
+        source: s.into(),
+        target: t.into(),
         relation,
         confidence,
         ..Edge::default()

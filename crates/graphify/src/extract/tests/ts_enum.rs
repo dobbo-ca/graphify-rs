@@ -13,7 +13,7 @@ fn enum_members_are_nodes_with_case_of_edges() {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let cases: Vec<(String, String)> = r
         .edges

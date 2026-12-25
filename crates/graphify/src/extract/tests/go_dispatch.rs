@@ -17,7 +17,7 @@ fn dispatch(srcs: &[(&str, &str)]) -> Vec<(String, String, f64)> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_default()
     };
     let mut v: Vec<_> = ext

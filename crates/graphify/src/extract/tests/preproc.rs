@@ -22,8 +22,8 @@ fn resolve_src(srcs: &[(&str, &str)]) -> (Nodes, Edges) {
     let mut nodes = Nodes::new();
     let mut at = std::collections::BTreeMap::new();
     for n in &ext.nodes {
-        nodes.insert((n.source_file.clone(), n.label.clone()));
-        at.insert(n.id.clone(), (n.source_file.clone(), n.label.clone()));
+        nodes.insert((n.source_file.to_string(), n.label.to_string()));
+        at.insert(n.id, (n.source_file, n.label));
     }
     let key = |id: &str| {
         let (f, l) = at.get(id).cloned().unwrap_or_default();

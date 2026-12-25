@@ -87,7 +87,7 @@ fn resolve_dispatch(
         } else if (e.relation == Relation::CONTAINS
             || e.relation == Relation::METHOD
             || e.relation == rel("defines"))
-            && !later.contains(&e.target)
+            && !later.contains(e.target.as_str())
         {
             let Some(m) = node.get(e.target.as_str()) else {
                 continue;
@@ -102,7 +102,7 @@ fn resolve_dispatch(
                 .entry(name.to_string())
                 .or_default();
             if !contains(ids, &e.target) {
-                ids.push(e.target.clone());
+                ids.push(e.target.to_string());
             }
         }
     }
@@ -133,8 +133,8 @@ fn resolve_dispatch(
             }
             let imp = node[candidates[0].as_str()];
             made.push(Edge {
-                source: declared[0].clone(),
-                target: candidates[0].clone(),
+                source: (&declared[0]).into(),
+                target: (&candidates[0]).into(),
                 relation: Relation::DISPATCHES_TO,
                 confidence: Confidence::INFERRED,
                 source_file: file_of(&imp.source_file),
@@ -200,7 +200,7 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
         }
         for d in r.defs.iter().filter(|d| !d.owner.is_empty()) {
             let m = if d.is_abstract { &mut own } else { &mut types };
-            m.entry((dir.clone(), d.owner.clone()))
+            m.entry((dir.clone(), d.owner.to_string()))
                 .or_default()
                 .entry(&d.name)
                 .or_default()
@@ -291,8 +291,8 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
             continue;
         }
         made.push(Edge {
-            source: src.to_string(),
-            target: dst.to_string(),
+            source: src.into(),
+            target: dst.into(),
             relation: Relation::DISPATCHES_TO,
             confidence: Confidence::INFERRED,
             confidence_score: score,

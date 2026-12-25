@@ -600,7 +600,7 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
 
 /// Go `toJSONNode` (`export.go:286`).
 pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
-    let comm = nc.get(&n.id).copied();
+    let comm = nc.get(n.id.as_str()).copied();
     let mut nl = norm_label(&n.label);
     // Computed names are built from repo content (null-label inputs, frontmatter); cap and strip
     // them once here, where every producer converges on serialization.
@@ -609,11 +609,11 @@ pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
         nl = format!("{nl} {}", norm_label(&cn));
     }
     JsonNode {
-        id: n.id.clone(),
-        label: n.label.clone(),
-        file_type: n.file_type.clone(),
-        source_file: n.source_file.clone(),
-        source_location: n.source_location.clone(),
+        id: n.id.to_string(),
+        label: n.label.to_string(),
+        file_type: n.file_type.to_string(),
+        source_file: n.source_file.to_string(),
+        source_location: n.source_location.to_string(),
         community: comm,
         community_name: String::new(),
         norm_label: nl,
@@ -640,8 +640,8 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         score = confidence_score(e.confidence.as_str());
     }
     JsonLink {
-        source: e.source.clone(),
-        target: e.target.clone(),
+        source: e.source.to_string(),
+        target: e.target.to_string(),
         relation: e.relation.as_str().to_string(),
         confidence: e.confidence.as_str().to_string(),
         context: Context(

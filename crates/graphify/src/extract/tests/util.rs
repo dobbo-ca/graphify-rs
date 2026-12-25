@@ -24,7 +24,7 @@ pub(crate) fn extract_all(srcs: &[(&str, &str)]) -> Vec<LabelEdge> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_default()
     };
     ext.edges
@@ -71,7 +71,7 @@ pub(crate) fn resolve_src(srcs: &[(&str, &str)]) -> (BTreeSet<[String; 2]>, BTre
     let mut nodes = BTreeSet::new();
     let mut at: BTreeMap<&str, [String; 2]> = BTreeMap::new(); // id -> source file, label
     for n in &ext.nodes {
-        let k = [n.source_file.clone(), n.label.clone()];
+        let k = [n.source_file.to_string(), n.label.to_string()];
         nodes.insert(k.clone());
         at.insert(n.id.as_str(), k);
     }

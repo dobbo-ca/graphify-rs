@@ -64,9 +64,9 @@ impl Backend for FakeBackend {
 /// Go `model.Node{ID: id, Label: label, FileType: file_type}`.
 fn node(id: &str, label: &str, file_type: &str) -> Node {
     Node {
-        id: id.to_string(),
-        label: label.to_string(),
-        file_type: file_type.to_string(),
+        id: id.into(),
+        label: label.into(),
+        file_type: file_type.into(),
         ..Node::default()
     }
 }
@@ -74,8 +74,8 @@ fn node(id: &str, label: &str, file_type: &str) -> Node {
 /// Go `model.Edge{Source: source, Target: target, Relation: rel, Confidence: conf}`.
 fn edge(source: &str, target: &str, relation: Relation, confidence: Confidence) -> Edge {
     Edge {
-        source: source.to_string(),
-        target: target.to_string(),
+        source: source.into(),
+        target: target.into(),
         relation,
         confidence,
         ..Edge::default()
@@ -86,11 +86,11 @@ fn edge(source: &str, target: &str, relation: Relation, confidence: Confidence) 
 /// plus an isolated note with no edges.
 fn base_extraction() -> Extraction {
     let mut bake = node("notes_appconfig_bake", "AppConfig bake", "document");
-    bake.source_file = "learnings/appconfig-bake.md".to_string();
-    bake.source_location = "L1".to_string();
+    bake.source_file = "learnings/appconfig-bake.md".into();
+    bake.source_location = "L1".into();
     let mut other = node("notes_other", "Other note", "document");
-    other.source_file = "learnings/other.md".to_string();
-    other.source_location = "L1".to_string();
+    other.source_file = "learnings/other.md".into();
+    other.source_location = "L1".into();
     Extraction {
         nodes: vec![bake, node("appconfig", "AppConfig", "concept"), other],
         edges: vec![edge(

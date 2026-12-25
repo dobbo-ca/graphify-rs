@@ -6,6 +6,7 @@ use gostd::json::{
     DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value, write_field,
 };
 
+use super::Text;
 use super::code::{Confidence, File, LOC_DEFERRED, LOC_FLAGS, LOC_TYPE_ONLY, Loc, Relation};
 
 /// D-265: the attribute of a Python variable, field or Enum member (`var`, `field`, `member`). No
@@ -19,12 +20,12 @@ pub const JS_VALUE: &str = "js_value";
 /// `source_location` (omitempty), `computed_name` (omitempty), `attributes` (omitempty).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Node {
-    pub id: String,
-    pub label: String,
-    pub file_type: String,
-    pub source_file: String,
-    pub source_location: String,
-    pub computed_name: String,
+    pub id: Text,
+    pub label: Text,
+    pub file_type: Text,
+    pub source_file: Text,
+    pub source_location: Text,
+    pub computed_name: Text,
     /// A Terraform block's literal key/value pairs, a C++ member's `definition_file` (D-260), or
     /// [`PY_VALUE`] or [`JS_VALUE`].
     pub attributes: BTreeMap<String, String>,
@@ -65,8 +66,8 @@ gostd::json_fields!(decode Node, "model.Node", {
 /// `confidence_score` (Go `Edge.MarshalJSON`, `model.go:75`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edge {
-    pub source: String,
-    pub target: String,
+    pub source: Text,
+    pub target: Text,
     pub relation: Relation,
     pub confidence: Confidence,
     pub source_file: File,
@@ -297,21 +298,21 @@ impl Graph {
 
     /// Go `Graph.AddNode`: insert or overwrite (last write wins, as `nx.add_node`).
     pub fn add_node(&mut self, n: Node) {
-        if !self.nodes.contains_key(&n.id) {
-            self.index.insert(n.id.clone(), self.order.len() as u32);
-            self.order.push(n.id.clone());
+        if !self.nodes.contains_key(n.id.as_str()) {
+            self.index.insert(n.id.to_string(), self.order.len() as u32);
+            self.order.push(n.id.to_string());
             self.adj.push(Vec::new());
         }
-        self.nodes.insert(n.id.clone(), n);
+        self.nodes.insert(n.id.to_string(), n);
     }
 
     /// Go `Graph.AddEdge`: a directed edge between existing nodes; exact (source, target,
     /// relation) duplicates are ignored, both directions and other relations kept.
     pub fn add_edge(&mut self, e: Edge) {
-        let Some(&src) = self.index.get(&e.source) else {
+        let Some(&src) = self.index.get(e.source.as_str()) else {
             return;
         };
-        let Some(&tgt) = self.index.get(&e.target) else {
+        let Some(&tgt) = self.index.get(e.target.as_str()) else {
             return;
         };
         if self.store(e, src, tgt).0 {
@@ -343,8 +344,8 @@ impl Graph {
             };
             let (s, t) = (src[i], tgt[i]);
             if e.source != self.order[s as usize] || e.target != self.order[t as usize] {
-                e.source.clone_from(&self.order[s as usize]);
-                e.target.clone_from(&self.order[t as usize]);
+                e.source.clone_from(&self.order[s as usize].as_str().into());
+                e.target.clone_from(&self.order[t as usize].as_str().into());
                 let (keep, by_string) = self.store(e, s, t);
                 collided |= !keep && by_string;
                 continue;
@@ -363,8 +364,8 @@ impl Graph {
             }
             for k in 0..self.edges.len() {
                 let (s, t) = (
-                    self.index[&self.edges[k].source],
-                    self.index[&self.edges[k].target],
+                    self.index[self.edges[k].source.as_str()],
+                    self.index[self.edges[k].target.as_str()],
                 );
                 self.link(s, t);
             }

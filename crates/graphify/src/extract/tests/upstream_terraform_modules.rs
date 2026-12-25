@@ -216,7 +216,7 @@ fn test_raw_extractor_scopes_ids_by_full_directory() {
                 .find(|n| n.label == "var.x")
                 .unwrap_or_else(|| panic!("no var.x in {rel}"))
                 .id
-                .clone()
+                .to_string()
         })
         .collect();
     assert_ne!(ids[0], ids[1]);
@@ -372,7 +372,7 @@ fn test_folding_directory_names_keep_their_own_anchor() {
         ext.nodes
             .iter()
             .find(|n| n.label == format!("{addr} [null-label]"))
-            .map(|n| n.computed_name.clone())
+            .map(|n| n.computed_name)
     };
     assert_eq!(computed("module.this").as_deref(), Some("acme-prod-app"));
     assert_eq!(
@@ -394,7 +394,7 @@ fn test_conditional_source_caller_completes_no_null_label() {
         ext.nodes
             .iter()
             .find(|n| n.label == "module.this [null-label]")
-            .map(|n| n.computed_name.clone())
+            .map(|n| n.computed_name)
             .unwrap()
     };
     assert_eq!(computed(literal), "one");

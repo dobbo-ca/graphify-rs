@@ -203,8 +203,8 @@ fn bash_items(
                     // `bash.py:958`: the file `defines` the variable.
                     let loc = line(*a);
                     b.res.edges.push(Edge {
-                        source: b.file_id.clone(),
-                        target: id,
+                        source: (&b.file_id).into(),
+                        target: id.into(),
                         relation: rel("defines"),
                         confidence: Confidence::EXTRACTED,
                         source_file: b.src,
@@ -333,8 +333,8 @@ fn bash_command(
                 caller_id.to_string()
             };
             b.res.edges.push(Edge {
-                source: caller,
-                target: tgt,
+                source: caller.into(),
+                target: tgt.into(),
                 // D-225: a non-shell interpreter `invokes` the script (upstream #3802).
                 relation: if invokes {
                     rel("invokes")

@@ -6,16 +6,16 @@ use std::collections::BTreeMap;
 
 use gostd::strings;
 
-use crate::model::{Graph, Node, Relation};
+use crate::model::{Graph, Node, Relation, Text};
 
 /// Go `g.Nodes[id]` on a missing id: the zero `Node`.
 static ZERO_NODE: Node = Node {
-    id: String::new(),
-    label: String::new(),
-    file_type: String::new(),
-    source_file: String::new(),
-    source_location: String::new(),
-    computed_name: String::new(),
+    id: Text::EMPTY,
+    label: Text::EMPTY,
+    file_type: Text::EMPTY,
+    source_file: Text::EMPTY,
+    source_location: Text::EMPTY,
+    computed_name: Text::EMPTY,
     attributes: BTreeMap::new(),
 };
 
@@ -81,7 +81,7 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
             at,
             GodNode {
                 id: id.clone(),
-                label: node_of(g, id).label.clone(),
+                label: node_of(g, id).label.to_string(),
                 degree: d,
             },
         );
@@ -205,8 +205,8 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<String>>, top_n: i64) -> Vec<
         }
         cands.push(Scored {
             s: Surprise {
-                source: node_of(g, u).label.clone(),
-                target: node_of(g, v).label.clone(),
+                source: node_of(g, u).label.to_string(),
+                target: node_of(g, v).label.to_string(),
                 relation: e.relation.as_str().to_string(),
                 confidence: e.confidence.as_str().to_string(),
                 source_files: [uf, vf],
@@ -462,7 +462,7 @@ fn is_semantic_entity_type(s: &str) -> bool {
 fn entity_loc(g: &Graph, id: &str) -> String {
     let n = node_of(g, id);
     if !n.source_file.is_empty() {
-        return n.source_file.clone();
+        return n.source_file.to_string();
     }
     if is_semantic_entity_type(&n.file_type) {
         return format!("concept:{id}");

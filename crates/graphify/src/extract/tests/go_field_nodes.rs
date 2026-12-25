@@ -14,7 +14,7 @@ fn named_fields_are_nodes_the_struct_defines() {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let defines: Vec<(String, String)> = r
         .edges
@@ -43,7 +43,7 @@ fn labels(src: &str) -> Vec<(String, String)> {
     let r = file_from_bytes("p/u.go", src.as_bytes());
     r.nodes
         .iter()
-        .map(|n| (n.id.clone(), n.label.clone()))
+        .map(|n| (n.id.to_string(), n.label.to_string()))
         .collect()
 }
 

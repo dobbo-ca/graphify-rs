@@ -10,6 +10,7 @@ use arborist::Node;
 use super::builder::{line, node_text};
 use super::extract::TypeRef;
 use crate::model::Loc;
+use crate::model::Text;
 
 type Names = HashMap<(Loc, String), &'static str>;
 
@@ -200,21 +201,21 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
 pub(super) fn apply(refs: &mut [TypeRef]) {
     let names = NAMES.take();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
-    let mut last_of: HashMap<(String, String), String> = HashMap::new();
+    let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
         if t.context.is_empty()
             && let Some(ctx) = names.get(&(t.loc, last.to_string()))
         {
-            t.context = (*ctx).to_string();
+            t.context = (*ctx).into();
         }
         if !t.context.is_empty() {
-            last_of.insert((t.from_id.clone(), t.name.clone()), t.context.clone());
+            last_of.insert((t.from_id, t.name), t.context);
         }
     }
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
-        if let Some(ctx) = last_of.get(&(t.from_id.clone(), t.name.clone())) {
-            t.context.clone_from(ctx);
+        if let Some(ctx) = last_of.get(&(t.from_id, t.name)) {
+            t.context = *ctx;
         }
     }
 }

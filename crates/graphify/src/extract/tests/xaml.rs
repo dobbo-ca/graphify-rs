@@ -14,7 +14,7 @@ fn label(res: &Result, id: &str) -> String {
     res.nodes
         .iter()
         .find(|n| n.id == id)
-        .map_or(id.to_string(), |n| n.label.clone())
+        .map_or(id.to_string(), |n| n.label.to_string())
 }
 
 /// `source label, relation, target label, location, confidence`.
@@ -45,9 +45,9 @@ fn kind(res: &Result, l: &str) -> (String, String, String) {
         .find(|n| n.label == l)
         .unwrap_or_else(|| panic!("node {l}"));
     (
-        n.file_type.clone(),
-        n.source_file.clone(),
-        n.source_location.clone(),
+        n.file_type.to_string(),
+        n.source_file.to_string(),
+        n.source_location.to_string(),
     )
 }
 
@@ -120,7 +120,7 @@ fn a_binding_concept_node_belongs_to_its_file() {
         "b/y.xaml",
         "<Page><Button Name=\"b\" Command=\"{Binding Go}\"/></Page>",
     );
-    let ids = |r: &Result| -> Vec<String> { r.nodes.iter().map(|n| n.id.clone()).collect() };
+    let ids = |r: &Result| -> Vec<String> { r.nodes.iter().map(|n| n.id.to_string()).collect() };
     assert!(ids(&a).iter().all(|i| !ids(&b).contains(i)));
 }
 

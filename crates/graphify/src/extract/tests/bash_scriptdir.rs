@@ -238,7 +238,7 @@ fn test_source_binds_the_file_beside_the_script_d238() {
             .edges
             .iter()
             .filter(|e| e.source == from && e.relation.as_str().starts_with("imports"))
-            .map(|e| e.target.clone())
+            .map(|e| e.target.to_string())
             .collect();
         to.sort();
         to

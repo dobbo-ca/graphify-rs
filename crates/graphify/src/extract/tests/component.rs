@@ -94,7 +94,11 @@ fn ejs_scriptlets_and_includes() {
         .filter(|e| e.relation.as_str() == "includes")
         .map(|e| {
             let t = node(&e.target).expect("include target");
-            (e.loc().to_string(), t.label.clone(), t.source_file.clone())
+            (
+                e.loc().to_string(),
+                t.label.to_string(),
+                t.source_file.to_string(),
+            )
         })
         .collect();
     got.sort();

@@ -23,7 +23,7 @@ fn gap_edges(rel: &str, code: &str) -> (HashSet<String>, HashSet<String>) {
     let mut nodes = HashSet::new();
     for n in &ext.nodes {
         id2label.insert(n.id.as_str(), n.label.as_str());
-        nodes.insert(n.label.clone());
+        nodes.insert(n.label.to_string());
     }
     let label = |id: &str| id2label.get(id).copied().unwrap_or("");
     let mut edges = HashSet::new();

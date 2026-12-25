@@ -240,6 +240,6 @@ fn exact_count(id: &str) -> usize {
 /// Go `setComputed`: the first node of `id` gets `name` as its computed name.
 fn set_computed(out: &mut Extraction, id: &str, name: &str) {
     if let Some(n) = out.nodes.iter_mut().find(|n| n.id == id) {
-        n.computed_name = name.to_string();
+        n.computed_name = name.into();
     }
 }

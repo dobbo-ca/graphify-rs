@@ -8,8 +8,8 @@ fn graph(nodes: &[(&str, &str)], edges: &[(&str, &str)]) -> Graph {
     let mut g = Graph::new();
     for (id, label) in nodes {
         g.add_node(Node {
-            id: (*id).to_string(),
-            label: (*label).to_string(),
+            id: (*id).into(),
+            label: (*label).into(),
             ..Node::default()
         });
     }

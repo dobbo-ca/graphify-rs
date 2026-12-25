@@ -22,13 +22,13 @@ impl G {
             nodes: ext
                 .nodes
                 .iter()
-                .map(|n| (n.label.clone(), n.id.clone()))
+                .map(|n| (n.label.to_string(), n.id.to_string()))
                 .collect(),
             calls: ext
                 .edges
                 .iter()
                 .filter(|e| e.relation.as_str() == "calls")
-                .map(|e| (e.source.clone(), e.target.clone()))
+                .map(|e| (e.source.to_string(), e.target.to_string()))
                 .collect(),
         }
     }

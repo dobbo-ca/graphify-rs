@@ -60,7 +60,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             // D-235: `id` claims the module-level spelling of the name, which a nested member
             // must not take from a module's `_name`.
             if !d.nested && d.id == p.b.id(&[&d.name]) {
-                p.py_own.insert(d.name.clone());
+                p.py_own.insert(d.name.to_string());
             }
         }
         for a in &p.b.res.import_aliases {
@@ -403,8 +403,8 @@ impl<'t> Py<'t> {
         let id = self.b.child_id(owner, name);
         self.b.add_node(&id, label, loc);
         self.b.res.edges.push(Edge {
-            source: owner.to_string(),
-            target: id.clone(),
+            source: owner.into(),
+            target: (&id).into(),
             relation,
             confidence: Confidence::EXTRACTED,
             source_file: self.b.src,
@@ -412,9 +412,9 @@ impl<'t> Py<'t> {
             ..Edge::default()
         });
         self.b.res.defs.push(Def {
-            id: id.clone(),
-            name: name.to_string(),
-            file: self.b.file.clone(),
+            id: (&id).into(),
+            name: name.into(),
+            file: (&self.b.file).into(),
             nested,
             ..Def::default()
         });
@@ -632,8 +632,8 @@ impl<'t> Py<'t> {
                 let plain = make_id(&[&class_id, &v.name]);
                 let id = self.py_value_node(plain, &label, kind, v.loc, &stubs);
                 self.b.res.edges.push(Edge {
-                    source: class_id.clone(),
-                    target: id,
+                    source: (&class_id).into(),
+                    target: id.into(),
                     relation: if member {
                         Relation::CASE_OF
                     } else {
@@ -949,8 +949,8 @@ impl<'t> Py<'t> {
                         made.insert(sc.id.clone());
                         self.b.add_node(&sc.id, &format!("{name}()"), line(c));
                         self.b.res.edges.push(Edge {
-                            source: inn.func.clone(),
-                            target: sc.id.clone(),
+                            source: (&inn.func).into(),
+                            target: (&sc.id).into(),
                             relation: Relation::CONTAINS,
                             confidence: Confidence::EXTRACTED,
                             source_file: self.b.src,
@@ -2532,9 +2532,9 @@ impl Py<'_> {
             // `(ns).M` is `ns.M`; the parentheses of a call stay.
             let text = node_text(o, src);
             t.qual = if py_has_call(o) {
-                text.into_owned()
+                text.into_owned().into()
             } else {
-                text.replace(['(', ')'], "")
+                text.replace(['(', ')'], "").into()
             };
         }
         let first = t.qual.split('.').next().filter(|f| !f.is_empty());

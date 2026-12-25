@@ -183,7 +183,7 @@ fn keys_carry_their_own_line() {
     let lines: BTreeMap<&str, String> = res
         .nodes
         .iter()
-        .map(|n| (n.label.as_str(), n.source_location.clone()))
+        .map(|n| (n.label.as_str(), n.source_location.to_string()))
         .collect();
     let want: BTreeMap<&str, String> = [
         ("values.yaml", "L1"),

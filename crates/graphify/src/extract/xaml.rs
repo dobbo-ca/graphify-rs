@@ -205,7 +205,7 @@ fn view_model_nodes(scan: &Scan, rel: &str, names: &[String]) -> Vec<Node> {
         found
     });
     all.iter()
-        .filter(|n| names.contains(&n.label))
+        .filter(|n| names.iter().any(|l| n.label == *l))
         .cloned()
         .collect()
 }
@@ -421,11 +421,11 @@ impl Xaml<'_> {
 
     fn node(&mut self, id: &str, label: &str, at: i64, file_type: &str) {
         let n = Node {
-            id: id.to_string(),
-            label: label.to_string(),
-            file_type: file_type.to_string(),
-            source_file: self.rel.to_string(),
-            source_location: line(at).to_string(),
+            id: id.into(),
+            label: label.into(),
+            file_type: file_type.into(),
+            source_file: self.rel.into(),
+            source_location: line(at).to_string().into(),
             ..Node::default()
         };
         self.existing_node(&n);
@@ -433,7 +433,7 @@ impl Xaml<'_> {
 
     /// Upstream `add_existing_node`.
     fn existing_node(&mut self, n: &Node) {
-        if !n.id.is_empty() && self.seen_nodes.insert(n.id.clone()) {
+        if !n.id.is_empty() && self.seen_nodes.insert(n.id.to_string()) {
             self.res.nodes.push(n.clone());
         }
     }
@@ -456,8 +456,8 @@ impl Xaml<'_> {
             return;
         }
         self.res.edges.push(Edge {
-            source: src.to_string(),
-            target: tgt.to_string(),
+            source: src.into(),
+            target: tgt.into(),
             relation,
             confidence,
             source_file: file_of(self.rel),
@@ -469,7 +469,7 @@ impl Xaml<'_> {
 
     /// Upstream `add_existing_edge`: an edge of a C# file, as it is.
     fn existing_edge(&mut self, e: &Edge, ctx: &'static str) {
-        let key = (e.source.clone(), e.target.clone(), e.relation, ctx);
+        let key = (e.source.to_string(), e.target.to_string(), e.relation, ctx);
         if self.seen_edges.insert(key) {
             self.res.edges.push(e.clone());
         }
@@ -590,7 +590,7 @@ pub(crate) fn extract_xaml_in(scan: Option<&Scan>, rel: &str, src: &[u8]) -> Opt
         let class_id = match &cb.class {
             Some(c) => {
                 x.existing_node(c);
-                c.id.clone()
+                c.id.to_string()
             }
             None => {
                 let label = class_name.rsplit('.').next().unwrap_or(class_name);
@@ -658,20 +658,20 @@ pub(crate) fn extract_xaml_in(scan: Option<&Scan>, rel: &str, src: &[u8]) -> Opt
                 "view_model",
                 vm_confidence,
             );
-            let src = std::fs::read(scan.root.join(&vm.source_file)).unwrap_or_default();
+            let src = std::fs::read(scan.root.join(&*vm.source_file)).unwrap_or_default();
             for (label, at, ctx) in toolkit_members(&crate::detect::go_lossy(&src)) {
                 let n = Node {
-                    id: make_id(&[&vm.id, &label]),
-                    label: label.clone(),
-                    file_type: "code".to_string(),
-                    source_file: vm.source_file.clone(),
-                    source_location: line(at).to_string(),
+                    id: make_id(&[&vm.id, &label]).into(),
+                    label: (&label).into(),
+                    file_type: "code".into(),
+                    source_file: vm.source_file,
+                    source_location: line(at).to_string().into(),
                     ..Node::default()
                 };
                 x.existing_node(&n);
                 let defines = Edge {
-                    source: vm.id.clone(),
-                    target: n.id.clone(),
+                    source: vm.id,
+                    target: n.id,
                     relation: model_rel("defines"),
                     confidence: Confidence::INFERRED,
                     source_file: file_of(&vm.source_file),

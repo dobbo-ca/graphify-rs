@@ -13,7 +13,7 @@ fn labels(rel: &str, src: &str) -> BTreeSet<String> {
     file_from_bytes(rel, src.as_bytes())
         .nodes
         .into_iter()
-        .map(|n| n.label)
+        .map(|n| n.label.to_string())
         .collect()
 }
 
@@ -22,7 +22,7 @@ fn refs(rel: &str, src: &str) -> BTreeSet<(String, String)> {
     file_from_bytes(rel, src.as_bytes())
         .type_refs
         .into_iter()
-        .map(|r| (r.from_id, r.name))
+        .map(|r| (r.from_id.to_string(), r.name.to_string()))
         .collect()
 }
 

@@ -21,10 +21,10 @@ fn ref_result(file: &str, defs: &[&str], refs: &[TypeRef]) -> Result {
     let mut r = Result {
         file: file.to_string(),
         nodes: vec![Node {
-            id: fid,
-            label: file.to_string(),
-            file_type: "code".to_string(),
-            source_file: file.to_string(),
+            id: fid.into(),
+            label: file.into(),
+            file_type: "code".into(),
+            source_file: file.into(),
             ..Node::default()
         }],
         ..Result::default()
@@ -37,26 +37,26 @@ fn ref_result(file: &str, defs: &[&str], refs: &[TypeRef]) -> Result {
         };
         let id = make_id(&[file, name]);
         r.nodes.push(Node {
-            id: id.clone(),
-            label: label.to_string(),
-            file_type: "code".to_string(),
-            source_file: file.to_string(),
+            id: (&id).into(),
+            label: label.into(),
+            file_type: "code".into(),
+            source_file: file.into(),
             ..Node::default()
         });
         r.defs.push(Def {
-            id,
-            name: name.to_string(),
-            file: file.to_string(),
+            id: id.into(),
+            name: name.into(),
+            file: file.into(),
             ..Def::default()
         });
     }
     for t in refs {
         let mut t = t.clone();
-        t.from_id = make_id(&[file, "f"]);
-        t.file = file.to_string();
+        t.from_id = make_id(&[file, "f"]).into();
+        t.file = file.into();
         t.stub = true;
         if t.relation.is_empty() {
-            t.relation = "references".to_string();
+            t.relation = "references".into();
         }
         r.type_refs.push(t);
     }
@@ -65,14 +65,14 @@ fn ref_result(file: &str, defs: &[&str], refs: &[TypeRef]) -> Result {
 
 fn tr(name: &str) -> TypeRef {
     TypeRef {
-        name: name.to_string(),
+        name: name.into(),
         ..TypeRef::default()
     }
 }
 
 fn tr_rel(name: &str, relation: &str) -> TypeRef {
     TypeRef {
-        relation: relation.to_string(),
+        relation: relation.into(),
         ..tr(name)
     }
 }

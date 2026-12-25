@@ -67,19 +67,19 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
     let mut communities: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     for i in 0..n {
         let mut node = Node {
-            id: format!("n{i}"),
-            label: labels[i % labels.len()].to_string(),
-            file_type: "code".to_string(),
-            source_file: "a/ü.go".to_string(),
+            id: format!("n{i}").into(),
+            label: labels[i % labels.len()].into(),
+            file_type: "code".into(),
+            source_file: "a/ü.go".into(),
             ..Node::default()
         };
         match i % 4 {
             1 => {
-                node.source_location = format!("L{i}");
+                node.source_location = format!("L{i}").into();
                 node.attributes = BTreeMap::new();
             }
             2 => {
-                node.computed_name = format!("computed {}", labels[(i + 1) % labels.len()]);
+                node.computed_name = format!("computed {}", labels[(i + 1) % labels.len()]).into();
                 node.attributes = BTreeMap::from([
                     ("z".to_string(), "<1>".to_string()),
                     ("a".to_string(), "é".to_string()),
@@ -92,7 +92,7 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
             communities
                 .entry((i % 5) as i64)
                 .or_default()
-                .push(node.id.clone());
+                .push(node.id.to_string());
         }
         g.add_node(node);
     }
@@ -100,8 +100,8 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
     let confs = ["EXTRACTED", "INFERRED", "AMBIGUOUS", "OTHER"];
     for i in 0..m {
         let mut e = Edge {
-            source: format!("n{}", i % n),
-            target: format!("n{}", (i * 7 + 1) % n),
+            source: format!("n{}", i % n).into(),
+            target: format!("n{}", (i * 7 + 1) % n).into(),
             relation: rel(&format!("{}{}", rels[i % rels.len()], i / n)),
             confidence: conf(confs[i % 4]),
             ..Edge::default()

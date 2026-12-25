@@ -19,7 +19,7 @@ fn calls(srcs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
         ext.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     ext.edges
         .iter()

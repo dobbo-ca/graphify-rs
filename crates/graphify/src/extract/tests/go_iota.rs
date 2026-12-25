@@ -10,7 +10,7 @@ fn case_of(src: &str) -> Vec<(String, String)> {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     r.edges
         .iter()
@@ -67,7 +67,7 @@ fn an_enum_member_steps_aside_for_a_node_of_its_id() {
         r.nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(id.to_string(), |n| n.label.clone())
+            .map_or(id.to_string(), |n| n.label.to_string())
     };
     let cases: Vec<(String, String)> = r
         .edges

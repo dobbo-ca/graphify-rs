@@ -76,13 +76,7 @@ fn js_require_const_is_no_call_target_in_another_file() {
     let rels: Vec<String> = files.iter().map(|(r, _)| (*r).to_string()).collect();
     let ext = resolve(&results, &rels, 1);
     assert!(ext.nodes.iter().any(|n| n.label == "merge"));
-    let m = ext
-        .nodes
-        .iter()
-        .find(|n| n.label == "merge")
-        .unwrap()
-        .id
-        .clone();
+    let m = ext.nodes.iter().find(|n| n.label == "merge").unwrap().id;
     assert!(
         !ext.edges
             .iter()
@@ -189,7 +183,7 @@ fn luau_is_lua_and_a_file_level_call_draws_no_calls_edge() {
     let src = "local Server = {}\n\nfunction Server.new(config)\n\treturn config\nend\n\nlocal function main()\n\tlocal s = Server.new({})\nend\n\nmain()\n";
     let results = vec![file_from_bytes(rel, src.as_bytes())];
     let ext = resolve(&results, &[rel.to_string()], 1);
-    let l: BTreeSet<String> = ext.nodes.iter().map(|n| n.label.clone()).collect();
+    let l: BTreeSet<String> = ext.nodes.iter().map(|n| n.label.to_string()).collect();
     assert!(l.contains("Server.new()") && l.contains("main()"), "{l:#?}");
     let main = ext.nodes.iter().find(|n| n.label == "main()").unwrap();
     assert!(

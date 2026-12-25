@@ -11,7 +11,7 @@ use super::cleanup::validate_fragment;
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Extraction, File, Loc, Node};
+use crate::model::{Confidence, Edge, Extraction, File, Loc, Node, Text};
 
 /// Go `ConceptType`: the file_type of semantic concept nodes.
 pub const CONCEPT_TYPE: &str = "semantic_concept";
@@ -246,7 +246,7 @@ fn cached<'a>(prev: &'a Cache, note: &Note, ids: &HashSet<&str>) -> Option<Cow<'
     }
     let mut e = prev.get(&plain)?.clone();
     for edge in e.edges.iter_mut().filter(|x| x.source == plain) {
-        edge.source.clone_from(&note.id);
+        edge.source = (&note.id).into();
     }
     Some(Cow::Owned(e))
 }
@@ -343,13 +343,13 @@ fn sanitize(note: &Note, nodes: Vec<Node>, edges: Vec<Edge>) -> (Vec<Node>, Vec<
             continue;
         }
         if n.file_type != RATIONALE_TYPE {
-            n.file_type = CONCEPT_TYPE.to_string();
+            n.file_type = CONCEPT_TYPE.into();
         }
         // Concept/rationale nodes are model inferences, not file-located facts: strip any source
         // provenance a backend invented (computed_name, which can carry the model's rationale
         // text, is kept).
-        n.source_file.clear();
-        n.source_location.clear();
+        n.source_file = Text::EMPTY;
+        n.source_location = Text::EMPTY;
         out_n.push(n);
     }
     let mut out_e = Vec::new();
@@ -389,14 +389,14 @@ fn collect(
     edges: &[Edge],
 ) {
     for n in nodes {
-        if known.contains(n.id.as_str()) || emitted.contains(&n.id) {
+        if known.contains(n.id.as_str()) || emitted.contains(n.id.as_str()) {
             continue; // deterministic node wins; concept already added
         }
-        emitted.insert(n.id.clone());
+        emitted.insert(n.id.to_string());
         add_nodes.push(n.clone());
     }
     for e in edges {
-        if !known.contains(e.target.as_str()) && !emitted.contains(&e.target) {
+        if !known.contains(e.target.as_str()) && !emitted.contains(e.target.as_str()) {
             continue; // dangling: target is neither core nor an emitted concept
         }
         add_edges.push(e.clone());

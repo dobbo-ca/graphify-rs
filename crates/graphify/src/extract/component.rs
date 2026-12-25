@@ -100,8 +100,8 @@ pub(crate) fn extract_ejs(rel: &str, src: &[u8]) -> Option<Result> {
             continue;
         };
         res.edges.push(Edge {
-            source: make_id(&[rel]),
-            target: format!("{EJS_INCLUDE}{}", go_text(&src[s0..s1])),
+            source: make_id(&[rel]).into(),
+            target: format!("{EJS_INCLUDE}{}", go_text(&src[s0..s1])).into(),
             relation: relation("includes"),
             confidence: Confidence::EXTRACTED,
             source_file: file_of(rel),

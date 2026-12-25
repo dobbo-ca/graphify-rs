@@ -146,11 +146,11 @@ pub(crate) fn extract_form(rel: &str, src: &[u8], binary: bool, lfm: bool) -> Re
     let mut add_node = |res: &mut Result, id: &str, label: &str, n: i64| {
         if seen.insert(id.to_string()) {
             res.nodes.push(Node {
-                id: id.to_string(),
-                label: label.to_string(),
-                file_type: "code".to_string(),
-                source_file: rel.to_string(),
-                source_location: line(n).to_string(),
+                id: id.into(),
+                label: label.into(),
+                file_type: "code".into(),
+                source_file: rel.into(),
+                source_location: line(n).to_string().into(),
                 ..Node::default()
             });
         }
@@ -158,8 +158,8 @@ pub(crate) fn extract_form(rel: &str, src: &[u8], binary: bool, lfm: bool) -> Re
     let mut add_edge = |res: &mut Result, from: &str, to: &str, relation: Relation, loc: Loc| {
         if seen_edges.insert((from.to_string(), to.to_string(), relation)) {
             res.edges.push(Edge {
-                source: from.to_string(),
-                target: to.to_string(),
+                source: from.into(),
+                target: to.into(),
                 relation,
                 confidence: Confidence::EXTRACTED,
                 source_file: src_file,

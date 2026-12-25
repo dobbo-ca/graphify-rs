@@ -20,7 +20,11 @@ fn calls(srcs: &[(&str, &str)]) -> Vec<(String, String, String)> {
         .filter(|e| e.relation == Relation::CALLS)
         .filter_map(|e| {
             let (s, t) = (node(&e.source)?, node(&e.target)?);
-            Some((s.label.clone(), t.source_file.to_string(), t.label.clone()))
+            Some((
+                s.label.to_string(),
+                t.source_file.to_string(),
+                t.label.to_string(),
+            ))
         })
         .collect();
     v.sort();
