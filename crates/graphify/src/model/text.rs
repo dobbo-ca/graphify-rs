@@ -11,24 +11,31 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal};
 
 /// A string that the process holds once (#764): ids, labels and paths repeat over nodes and
-/// edges, and a Go string copy shares its bytes. A copy is two words and allocates nothing.
+/// edges, and a Go string copy shares its bytes. A copy is one word, the
+/// address of the string's slot, and allocates nothing.
 // ponytail: a text is never freed, as a [`File`](super::File) code is not. A long `serve` or
 // `watch` grows by its new strings only: 1.2 MB for each new project of 14k nodes (a loaded graph
 // of it is about 40 MB), nothing for one it loads again, under 1 KB for an edit that renames ten
 // functions. If that is ever too much, count the references and drop the unused at a flush.
-#[derive(Clone, Copy, Default, Eq, PartialOrd, Ord)]
-pub struct Text(&'static str);
+#[derive(Clone, Copy, Eq, PartialOrd, Ord)]
+pub struct Text(&'static &'static str);
+
+/// The slot of the empty text, which is in no table.
+static EMPTY: &str = "";
 
 /// One part of the table; a thread locks only the part its string hashes to.
 #[derive(Default)]
 struct Shard {
-    known: HashSet<&'static str>,
+    known: HashSet<Text>,
     /// What is left of the last block, so that a short string needs no allocation of its own.
     free: &'static mut [u8],
+    /// The same for the slots.
+    slots: &'static mut [&'static str],
 }
 
 const SHARDS: usize = 64;
 const BLOCK: usize = 16 << 10;
+const SLOTS: usize = BLOCK / size_of::<&str>();
 
 static TABLE: LazyLock<(RandomState, Vec<Mutex<Shard>>)> = LazyLock::new(|| {
     let shards = (0..SHARDS).map(|_| Mutex::default()).collect();
@@ -39,16 +46,25 @@ static TABLE: LazyLock<(RandomState, Vec<Mutex<Shard>>)> = LazyLock::new(|| {
 /// "code") at once, and would wait for each other's lock.
 const RECENT: usize = 1024;
 thread_local! {
-    static LAST: [Cell<&'static str>; RECENT] = const { [const { Cell::new("") }; RECENT] };
+    static LAST: [Cell<Text>; RECENT] = const { [const { Cell::new(Text::EMPTY) }; RECENT] };
 }
 
 impl Shard {
     /// The one copy of `s`.
-    fn own(&mut self, s: &str) -> &'static str {
+    fn own(&mut self, s: &str) -> Text {
         if let Some(&own) = self.known.get(s) {
             return own;
         }
-        let own = self.add(s);
+        let bytes = self.add(s);
+        if self.slots.is_empty() {
+            self.slots = Box::leak(vec![""; SLOTS].into_boxed_slice());
+        }
+        let (slot, rest) = std::mem::take(&mut self.slots)
+            .split_first_mut()
+            .expect("a free slot");
+        self.slots = rest;
+        *slot = bytes;
+        let own = Text(slot);
         self.known.insert(own);
         own
     }
@@ -68,17 +84,23 @@ impl Shard {
 }
 
 impl Text {
-    pub const EMPTY: Text = Text("");
+    pub const EMPTY: Text = Text(&EMPTY);
 
     pub fn as_str(self) -> &'static str {
-        self.0
+        *self.0
+    }
+}
+
+impl Default for Text {
+    fn default() -> Text {
+        Text::EMPTY
     }
 }
 
 impl From<&str> for Text {
     fn from(s: &str) -> Text {
         if s.is_empty() {
-            return Text("");
+            return Text::EMPTY;
         }
         let (hasher, shards) = &*TABLE;
         let hash = hasher.hash_one(s) as usize;
@@ -92,7 +114,7 @@ impl From<&str> for Text {
                         .own(s),
                 );
             }
-            Text(last.get())
+            last.get()
         })
     }
 }
@@ -111,7 +133,7 @@ impl From<&String> for Text {
 
 impl From<Text> for String {
     fn from(s: Text) -> String {
-        s.0.to_owned()
+        s.as_str().to_owned()
     }
 }
 
@@ -141,10 +163,10 @@ impl Hash for Text {
     }
 }
 
-/// One text is at one place, so the bytes need no look.
+/// One text has one slot, so the bytes need no look.
 impl PartialEq for Text {
     fn eq(&self, other: &Text) -> bool {
-        self.0.len() == other.0.len() && (self.0.is_empty() || std::ptr::eq(self.0, other.0))
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -152,12 +174,12 @@ macro_rules! eq_str {
     ($($t:ty),*) => {$(
         impl PartialEq<$t> for Text {
             fn eq(&self, other: &$t) -> bool {
-                *self.0 == **other
+                **self.0 == **other
             }
         }
         impl PartialEq<Text> for $t {
             fn eq(&self, other: &Text) -> bool {
-                **self == *other.0
+                **self == **other.0
             }
         }
     )*};
@@ -166,7 +188,7 @@ eq_str!(&str, String);
 
 impl PartialEq<str> for Text {
     fn eq(&self, other: &str) -> bool {
-        self.0 == other
+        *self.0 == other
     }
 }
 
@@ -225,7 +247,7 @@ mod tests {
         for list in &all {
             for t in list {
                 let again = Text::from(t.as_str());
-                assert!(*t == again && std::ptr::eq(t.as_str(), again.as_str()) || t.is_empty());
+                assert!(*t == again && std::ptr::eq(t.as_str(), again.as_str()));
             }
         }
         assert_eq!(all[1][0], "text_1000");
