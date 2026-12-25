@@ -6587,3 +6587,20 @@ fn test_rust_root_rename_of_a_name_that_the_root_binds_makes_no_edge() {
         );
     }
 }
+
+// D-412: an associated `type` of a struct's name declares no second type: the field keeps its
+// type, and the call binds nothing by the name of the file.
+#[test]
+fn test_rust_associated_type_is_no_second_declaration() {
+    let vec = (
+        "src/vec.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n\
+         pub struct Other;\nimpl Other { pub fn push(&mut self, x: u8) {} }\n\
+         pub struct IntoIter { vec: Vec<u8>, db: Pg }\n\
+         impl IntoIter { pub fn own(&mut self) { self.vec.push(1); } pub fn go(&self) { self.db.get(); } }\n\
+         impl IntoIterator for W { type IntoIter = IntoIter; }\n",
+    );
+    let files = [("src/lib.rs", "mod vec;\n"), vec];
+    assert!(call_files(&files, "IntoIter.own()").is_empty());
+    assert_eq!(call_files(&files, "IntoIter.go()"), ["src/vec.rs"]);
+}
