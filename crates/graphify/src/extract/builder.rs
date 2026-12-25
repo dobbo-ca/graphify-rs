@@ -62,6 +62,8 @@ pub(crate) struct Builder {
     pub(crate) nested: super::nested_calls::Nested,
     /// #864: the types and aliases of a Kotlin file.
     pub(super) kt_file: super::kotlin_calls::KtFile,
+    /// D-566: the variables of a Java file.
+    pub(super) java_names: std::rc::Rc<super::java::JavaNames>,
     /// D-390: the fields to make nodes of: (owner id, owner name, name, kind, location).
     fields: Vec<(String, String, String, &'static str, Loc)>,
 }
@@ -92,6 +94,7 @@ impl Builder {
             stub_ids: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
             kt_file: super::kotlin_calls::KtFile::default(),
+            java_names: std::rc::Rc::default(),
             fields: Vec::new(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
