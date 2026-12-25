@@ -8384,7 +8384,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             for e in late {
                 // D-566: one edge for a pair, the call.
-                if e.context == "function_reference" && !kt_called.insert(k2(&e.source, &e.target)) {
+                if e.context == "function_reference" && !kt_called.insert(k2(&e.source, &e.target))
+                {
                     continue;
                 }
                 add(&mut edges, e);

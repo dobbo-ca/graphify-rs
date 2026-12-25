@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use super::main::rc_for;
 use super::{Error, Out};
 use crate::detect::dir_names;
 use crate::export;
@@ -30,8 +31,10 @@ pub(super) fn refresh(
     let (graph, labels) = (dir.join("graph.json"), dir.join(".graphify_labels.json"));
     let page = dir.join("graph.html");
     if ours(&page, export::HTML_PAGE, "") {
-        let done =
-            html.then(|| export::html_from_json(&graph, &labels, &page, export::MAX_NODES_FOR_VIZ));
+        let done = html.then(|| {
+            let hulls = rc_for(&graph.to_string_lossy(), stderr).viz_hulls;
+            export::html_from_json(&graph, &labels, &page, export::MAX_NODES_FOR_VIZ, hulls)
+        });
         if !matches!(
             done,
             Some(Ok(export::Html::Full | export::Html::Aggregated { .. }))

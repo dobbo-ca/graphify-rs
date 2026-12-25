@@ -644,14 +644,16 @@ fn one_of<'a>(
 
 /// `affected NAME`: the id of the one node `NAME` (`Name`, `Class.method`, `FILE:NAME` or
 /// `FILE::NAME`) resolves to; exit 4 for a miss and 3 for a tie, as `def` does (D-047). A type
-/// comes with its constructors, which carry its name (upstream #5971); `Impl()` and `.Impl` are
-/// left as written.
+/// comes with its constructors, which carry its name (upstream #5971), in Java and C# only: the
+/// graph has no edge for a C++ `new Impl()`, so there "nothing impacted" would be false. `Impl()`
+/// and `.Impl` are left as written.
 pub(super) fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec<String>, Error> {
     let v = View::new(g, &default_graph_path(), Filter::ALL, None);
     let name = &name.replacen("::", ":", 1);
     let hits = resolve(&v, name);
     let sym = split_name(name).1.trim();
-    let one = if sym.starts_with('.') || sym.contains('(') {
+    let built = |n: &&Node| n.source_file.ends_with(".java") || n.source_file.ends_with(".cs");
+    let one = if sym.starts_with('.') || sym.contains('(') || !hits.iter().all(built) {
         hits.clone()
     } else {
         testable(&v, hits.clone(), false)
@@ -916,11 +918,10 @@ fn is_target(n: &Node, target: &str) -> bool {
             || (!n.source_file.is_empty()
                 && (path_matches(&n.source_file, t) || path_matches(no_ext(&n.source_file), t)));
     }
-    let want = [target, stem(target)];
     let bn = base_name(&n.source_file);
     [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
         .iter()
-        .any(|c| !c.is_empty() && want.contains(c))
+        .any(|c| !c.is_empty() && *c == target)
 }
 
 /// The import links of the external module `target` names as the source writes it

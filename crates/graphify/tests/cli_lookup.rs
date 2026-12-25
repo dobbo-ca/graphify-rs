@@ -727,6 +727,17 @@ fn importers_resolves_a_dotted_module_of_the_corpus() {
     assert_eq!(go(&d, &["importers", "pkg.mod"]).stdout, "lib/b.py:1\n");
     // a whole path component, not the end of one
     assert_eq!(go(&d, &["importers", "kg.mod"]).code, Some(4));
+
+    // a file with the stem of the first part is another module
+    let d = TempDir::new();
+    d.write("pkg/__init__.py", "");
+    d.write("pkg/mod.py", "def f():\n    pass\n");
+    d.write("src/b.py", "import pkg.mod\n");
+    d.write("web/pkg.js", "export const z = 1;\n");
+    d.write("web/use.js", "import {z} from \"./pkg\";\n");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    assert_eq!(go(&d, &["importers", "pkg.mod"]).stdout, "src/b.py:1\n");
+    assert_eq!(go(&d, &["importers", "pkg.js"]).stdout, "web/use.js:1\n");
 }
 
 #[test]
@@ -798,27 +809,39 @@ fn a_file_with_a_syntax_error_is_marked_partial() {
 #[test]
 fn affected_of_a_type_takes_its_constructors_along() {
     let d = TempDir::new();
-    let n = |id: &str, label: &str, file: &str| node(id, label, file, "L1", "code");
-    write_graph(
-        &d,
-        &[
-            n("impl", "Impl", "src/Impl.java"),
-            n("ctor", "Impl.Impl()", "src/Impl.java"),
-            n("run", "Use.run()", "src/Use.java"),
-        ],
-        &[
-            link("impl", "ctor", "method", "src/Impl.java", "L2"),
-            link("run", "ctor", "calls", "src/Use.java", "L2"),
-        ],
+    d.write(
+        "src/Impl.java",
+        "public class Impl {\n  public Impl() {}\n  public Impl(int a) {}\n  public void go() {}\n  static class Inner { Inner() {} }\n}\n",
     );
-    for name in ["Impl", "src/Impl.java::Impl"] {
+    d.write(
+        "src/Use.java",
+        "public class Use {\n  public void run() { new Impl().go(); }\n  void inner() { new Impl.Inner(); }\n}\n",
+    );
+    d.write(
+        "src/Cs.cs",
+        "class Cs {\n  public Cs() {}\n}\nclass CsU {\n  void R() { new Cs(); }\n}\n",
+    );
+    // the graph has no edge for a C++ construction: a refusal, not "nothing impacted"
+    d.write(
+        "src/cc.cpp",
+        "class Cc {\npublic:\n  Cc() {}\n};\nvoid run() { new Cc(); }\n",
+    );
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    for (name, user) in [
+        ("Impl", "Use.run()"),
+        ("src/Impl.java::Impl", "Use.run()"),
+        ("Inner", "Use.inner()"),
+        ("Cs", "CsU.R()"),
+    ] {
         let r = go(&d, &["affected", name]);
         assert_eq!(r.code, Some(0), "{name}: {}", r.stderr);
         assert!(
-            r.stdout.contains("impacted (1):\n  Use.run()"),
+            r.stdout.contains(&format!("impacted (1):\n  {user}")),
             "{}",
             r.stdout
         );
     }
-    assert_eq!(go(&d, &["affected", "Impl()"]).code, Some(3));
+    for name in ["Impl()", "Cc"] {
+        assert_eq!(go(&d, &["affected", name]).code, Some(3), "{name}");
+    }
 }

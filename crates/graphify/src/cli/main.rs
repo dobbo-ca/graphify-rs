@@ -1933,12 +1933,12 @@ fn ask_budget(s: &str) -> Result<i64, Error> {
 /// for `ask`, `query_budget`, `query_depth` (1-6) and `demote_docs` (alias `query_demote_docs`);
 /// for `export html`, `viz_hulls`. A bad line drops the whole file with a warning, as upstream; other keys are ignored.
 #[derive(Default)]
-struct AskRc {
+pub(super) struct AskRc {
     budget: Option<i64>,
     depth: Option<i64>,
     demote_docs: Option<bool>,
     /// `export html`: whether the page starts with the hyperedges drawn.
-    viz_hulls: Option<bool>,
+    pub(super) viz_hulls: Option<bool>,
 }
 
 /// Upstream `paths.graph_root_for`: an absolute `.graphify_root` marker beside the graph that
@@ -1975,7 +1975,7 @@ pub(super) fn graph_root_for(graph_path: &str) -> String {
 }
 
 /// [`ask_rc`] of the root of the graph at `graph_path`; a file it cannot read is a warning.
-fn rc_for(graph_path: &str, stderr: Out<'_>) -> AskRc {
+pub(super) fn rc_for(graph_path: &str, stderr: Out<'_>) -> AskRc {
     let rc_path = join(&[&graph_root_for(graph_path), ".graphifyrc"]);
     ask_rc(&rc_path).unwrap_or_else(|e| {
         let _ = w!(

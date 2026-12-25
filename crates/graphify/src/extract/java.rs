@@ -15,7 +15,7 @@ use gostd::strings::equal_fold;
 use super::builder::{
     Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk_kinds,
 };
-use super::extract::{CallText, Def, INDIRECT_RECV, Result};
+use super::extract::{CallText, Def, INDIRECT_RECV, Imp, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
@@ -26,6 +26,9 @@ use crate::model::{Confidence, Edge, File, Relation, Text, file_of};
 /// D-242: the relation of the reference from an anonymous class to the type after its `new`. The
 /// resolver takes it as the class's base and makes no edge; it also marks the node as anonymous.
 pub(crate) const JAVA_ANON_BASE: &str = "java_anon_base";
+
+/// The callee of a `new T()`, whose receiver is `#T`. A keyword, so no method has the name.
+const JAVA_NEW: &str = "new";
 
 /// Go `extractJava`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
@@ -793,8 +796,8 @@ fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 /// Go `javaCallKinds` (`java.go:186`).
 static JAVA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
-/// Go `javaCalls`: walks a method body and records each invocation. Both direct calls (`f()`) and
-/// object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
+/// Go `javaCalls`: walks a method body and records each invocation and each `new T()`. Both direct
+/// calls (`f()`) and object/method calls (`x.f()`) are recorded by the invoked name. Calls in the methods of `anon`
 /// and of their member types belong to those (see [`java_member_spans`]).
 fn java_calls(
     b: &mut Builder,
@@ -865,6 +868,16 @@ fn java_calls_in(
     walk_kinds(Some(body), mask, |c| {
         let i = skip.partition_point(|r| r.end <= c.start_byte());
         if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
+            return true;
+        }
+        if c.kind() == "object_creation_expression" {
+            // An anonymous class may be of an interface, which has no constructor (D-242).
+            if child_by_kind(c, "class_body").is_none() && !(init && java_in_nested_type(c, body)) {
+                let t = java_recv_type(c.child_by_field_name("type"), src);
+                if !t.is_empty() {
+                    b.call_recv(caller_id, JAVA_NEW, &format!("#{t}"), line(c));
+                }
+            }
             return true;
         }
         if c.kind() == "method_reference" {
@@ -2427,6 +2440,27 @@ pub(crate) fn resolve_java_chains(
         hits.next().unwrap_or_default()
     };
 
+    let imps_of: HashMap<&str, &Vec<Imp>> =
+        (results.iter().map(|r| (r.file.as_str(), &r.imps))).collect();
+    // Whether `file` sees the JVM type `t`, found by the name `root`: of its package, imported, or
+    // written with its package.
+    let in_scope = |t: &str, root: &str, file: &str| -> bool {
+        let tf = node_file.get(t).map_or("", String::as_str);
+        let pkg = |f: &str| file_pkg.get(f).copied().unwrap_or("");
+        let (own, first) = (pkg(tf), root.split('/').next().unwrap_or(""));
+        crate::langfamily::of(tf) == "jvm"
+            && (own == pkg(file)
+                || !own.is_empty()
+                    && (root.starts_with(&format!("{}/", own.replace('.', "/")))
+                        || imps_of.get(file).is_some_and(|v| {
+                            v.iter().any(|i| {
+                                i.spec == own
+                                    || i.spec.starts_with(&format!("{own}."))
+                                        && i.spec.ends_with(&format!(".{first}"))
+                            })
+                        })))
+    };
+
     let mut hits: Vec<(usize, String)> = Vec::new(); // chain index, target
     let mut pairs: HashMap<(String, String), bool> = HashMap::new(); // caller, target -> already linked
     for (i, ch) in chains.iter().enumerate() {
@@ -2435,6 +2469,13 @@ pub(crate) fn resolve_java_chains(
         } else {
             let t = chain_type(&ch.c.recv, &ch.c.caller_id);
             if t.is_empty() {
+                continue;
+            }
+            if ch.c.callee == JAVA_NEW {
+                if t != ch.c.caller_id && in_scope(&t, &ch.c.recv, ch.file.as_str()) {
+                    pairs.insert((ch.c.caller_id.clone(), t.clone()), false);
+                    hits.push((i, t));
+                }
                 continue;
             }
             method_on(&t, &ch.c.callee)
@@ -2519,7 +2560,11 @@ pub(super) fn register_kinds() {
         "record_declaration",
         "annotation_type_declaration",
     ]));
-    let _ = JAVA_CALL_KINDS.set(l.kind_mask(&["method_invocation", "method_reference"]));
+    let _ = JAVA_CALL_KINDS.set(l.kind_mask(&[
+        "method_invocation",
+        "method_reference",
+        "object_creation_expression",
+    ]));
 }
 
 #[cfg(test)]
