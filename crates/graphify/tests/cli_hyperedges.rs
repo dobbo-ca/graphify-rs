@@ -20,8 +20,9 @@ fn update_keeps_hyperedges_and_drops_dead_members() {
     write(&t.join("doc.md"), "# Doc\n\ntext\n");
     write(&t.join("a.py"), "def a():\n    pass\n");
     // On disk, but out of the corpus: its hyperedge must go.
-    write(&t.join(".graphifyignore"), "private.md\n");
+    write(&t.join(".graphifyignore"), "private.md\nsecret.md\n");
     write(&t.join("private.md"), "# Private\n");
+    write(&t.join("secret.md"), "# Secret\n");
     let graph = run(&t, &["build", "."]);
     assert!(graph.contains(r#""id":"doc""#), "{graph}");
 
@@ -34,7 +35,7 @@ fn update_keeps_hyperedges_and_drops_dead_members() {
     // A hyperedge of another file, as upstream writes one, and one whose file is gone.
     let empty = r#""hyperedges":[]"#;
     assert!(graph.contains(empty), "{graph}");
-    let prior = r#""hyperedges":[{"id":"prior","nodes":["a_py","gone"],"source_file":"a.py"},{"id":"deleted","nodes":["a_py"],"source_file":"x.py"},{"id":"ignored","nodes":["a_py"],"source_file":"private.md"}]"#;
+    let prior = r#""hyperedges":[{"id":"prior","nodes":["a_py","gone"],"source_file":"a.py"},{"id":"deleted","nodes":["a_py"],"source_file":"x.py"},{"id":"ignored","nodes":["a_py"],"source_file":"private.md"},{"id":"sensitive","nodes":["a_py"],"source_file":"secret.md"}]"#;
     write(
         &t.join("graphify-out/graph.json"),
         &graph.replace(empty, prior),

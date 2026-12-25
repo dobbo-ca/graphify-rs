@@ -825,6 +825,8 @@ pub(crate) fn write_outputs(
         source.is_empty()
             || (!hyper.sources.contains(source)
                 && !export::walk_excluded(&[&walk.ignored, &walk.pruned], source)
+                // The walk lists a sensitive file as neither ignored nor collected.
+                && !detect::is_sensitive(source)
                 && Path::new(root).join(source).is_file())
     });
     carried.append(&mut hyper.hyperedges);
