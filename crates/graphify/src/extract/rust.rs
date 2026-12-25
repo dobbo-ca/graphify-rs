@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -355,23 +356,33 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
-/// Each leaf of a grouped `use` takes a copy of the path before its `{..}`. Past 256 bytes only
-/// its first segment (`crate`, `self`, `super`) and its last one are kept, around `?`, which names
-/// no module: the copies then stay linear in the source.
+/// A `use` path is copied into each leaf of its `{..}` list and into each fact that names what it
+/// binds. Comments and space are not part of it. Past 256 bytes the middle is a `?` and a digest of
+/// the whole path, which names no module and keeps two paths apart: the copies then stay linear in
+/// the source.
 fn rs_head(head: String) -> String {
     if head.len() <= 256 {
         return head;
     }
-    let first = head
-        .split("::")
-        .next()
-        .filter(|s| matches!(*s, "crate" | "self" | "super"));
-    let last = head.rsplit("::").next().filter(|s| s.len() <= 64);
-    [first, Some("?"), last]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("::")
+    let code = rs_uncomment(&head).unwrap_or_default();
+    let segments: Vec<&str> = code.split("::").map(trim_space).collect();
+    let path = segments.join("::");
+    if path.len() <= 256 {
+        return path;
+    }
+    let mut digest = DefaultHasher::new();
+    path.hash(&mut digest);
+    let digest = format!("?{:x}", digest.finish());
+    let short = |s: &&str| s.len() <= 64;
+    [
+        segments.first().copied().filter(short),
+        Some(digest.as_str()),
+        segments.last().copied().filter(short),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("::")
 }
 
 /// The names a `use` argument imports from this crate (its path starts at `crate`, `self` or
@@ -391,7 +402,7 @@ fn crate_imports(
     let rooted = |path: &str| {
         prefix.is_some() || matches!(path.split("::").next(), Some("crate" | "self" | "super"))
     };
-    let hint = |path: &str| path.to_string();
+    let hint = |path: &str| rs_head(path.to_string());
     match n.kind() {
         "identifier" => {
             if let Some(pre) = prefix {
@@ -439,7 +450,11 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
         pre => format!("{pre}::{p}"),
     };
     let mut leaf = |bound: &str, path: &str| {
-        out.push((bound.to_string(), path.to_string(), bound.to_string()));
+        out.push((
+            bound.to_string(),
+            rs_head(path.to_string()),
+            bound.to_string(),
+        ));
     };
     match n.kind() {
         // `use a::b::{self}` binds `b`.
@@ -474,7 +489,7 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
             } else {
                 joined(path)
             };
-            out.push(("*".to_string(), path, String::new()));
+            out.push(("*".to_string(), rs_head(path), String::new()));
         }
         "scoped_use_list" => {
             let pre = n
@@ -2671,8 +2686,9 @@ impl Ex<'_> {
                                 .unwrap_or("");
                             let written = rust_type_name(Some(t), src);
                             // The body may bind the type name, or the type parameter, itself.
-                            let ups = climb_in(f, &outer, n);
+                            // Only for a `let`: the climb walks the siblings before the node.
                             if n.kind() == "let_declaration"
+                                && let ups = climb_in(f, &outer, n)
                                 && (rs_block_hides(&ups, t, src)
                                     || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)

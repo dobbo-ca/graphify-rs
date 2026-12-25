@@ -3028,6 +3028,16 @@ fn import_edges<'r>(
                 && !jvm_hit.contains(&k2(&im.file, &im.spec))
                 && let Some(ups) = upstream_imports(im, corpus)
             {
+                // A Rust `use` group binding carries its own line after a tab. By id, read once:
+                // a group of n names else reads all n for each.
+                let mut lines: HashMap<String, Loc> = HashMap::new();
+                for u in &im.up {
+                    if let Some((m, at)) = u.split_once('\t')
+                        && let Ok(at) = at.parse()
+                    {
+                        lines.entry(make_id(&[m])).or_insert(Loc(at));
+                    }
+                }
                 for (dep, relation) in ups {
                     if !up_seen.insert((im.file_id.clone(), dep.clone(), relation)) {
                         continue;
@@ -3035,11 +3045,7 @@ fn import_edges<'r>(
                     if ext_seen.insert(dep.clone()) {
                         imp_nodes.push(dep_node(&dep, &dep));
                     }
-                    // A Rust `use` group binding carries its own line after a tab.
-                    let loc = im.up.iter().find_map(|u| {
-                        let (m, at) = u.split_once('\t')?;
-                        (make_id(&[m]) == dep).then(|| at.parse().ok().map(Loc))?
-                    });
+                    let loc = lines.get(dep.as_str()).copied();
                     push(
                         &mut parts,
                         &mut n,
