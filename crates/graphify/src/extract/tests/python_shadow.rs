@@ -366,6 +366,34 @@ fn test_dotted_module_of_a_src_layout_is_extracted() {
     }
 }
 
+/// D-366: an import under `if TYPE_CHECKING:` binds nothing in a module off the import path too.
+#[test]
+fn test_type_checking_import_of_a_src_layout_has_no_edge() {
+    let run = "from pkg.impl import f\n";
+    let types =
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from pkg.impl import f\n";
+    for src in [
+        "import pkg.tc\n\ndef h():\n    pkg.tc.f()\n",
+        "import pkg.tc as q\n\ndef h():\n    q.f()\n",
+        "def h():\n    import pkg.tc\n    pkg.tc.f()\n",
+    ] {
+        let calls = |tc| {
+            let mut v = member_calls(&[
+                ("app/main.py", src),
+                ("src/pkg/__init__.py", ""),
+                ("src/pkg/impl.py", "def f():\n    pass\n"),
+                ("src/pkg/tc.py", tc),
+            ]);
+            // `q.f()` still names the external node of the import.
+            v.retain(|(_, file, _)| !file.is_empty());
+            v
+        };
+        assert_eq!(calls(types), [], "{src}");
+        let want = ("h()".into(), "src/pkg/impl.py".into(), "EXTRACTED".into());
+        assert_eq!(calls(run), [want], "{src}");
+    }
+}
+
 /// The work must not grow with the depth or the number of the `global` statements: at the former
 /// cost (2^depth) this test does not end.
 #[test]

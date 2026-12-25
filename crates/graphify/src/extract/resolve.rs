@@ -6014,7 +6014,7 @@ impl<'a> Binder<'a, '_> {
                             && let Some(f) = py_module_off_path(spec, corpus)
                         {
                             let mut at = HashMap::from([(k2(&r.file, spec), f)]);
-                            tgt = self.py.symbol(&r.file, spec, &c.callee, &mut at);
+                            tgt = self.py.symbol_at_run(&r.file, spec, &c.callee, &mut at);
                         }
                     } else if let def = self.py.symbol(&r.file, spec, name, &mut py_mod)
                         && !def.is_empty()
