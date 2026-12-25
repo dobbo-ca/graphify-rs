@@ -28,6 +28,7 @@
 .vue js
 .svelte js
 .astro js
+.ejs js
 .java java
 .cs csharp
 .c c

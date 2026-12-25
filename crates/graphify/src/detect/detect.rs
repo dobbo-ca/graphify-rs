@@ -232,6 +232,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".vue",
     ".svelte",
     ".astro",
+    ".ejs",
     ".sln",
     ".slnx",
     ".csproj",
