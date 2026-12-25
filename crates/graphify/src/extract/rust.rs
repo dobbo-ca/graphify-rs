@@ -138,7 +138,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             true
         });
         let mut associated = HashMap::new();
-        count_type_decls(root, src, &mut ex.type_decls, &mut associated);
+        count_type_decls(root, src, false, &mut ex.type_decls, &mut associated);
         for (name, n) in associated {
             ex.type_decls.entry(name).or_insert(n);
         }
@@ -1185,10 +1185,12 @@ fn field_scope(n: Node<'_>) -> Option<u32> {
 
 /// Counts the declarations of each type name under `n`: struct, enum, union, trait and `type`.
 /// An associated `type` of an `impl` or a `trait` goes to `associated`: it counts only for a name
-/// that the file declares no other way.
+/// that the file declares no other way. `in_item` is that `n` is an `impl` or a `trait`, or its body
+/// (passed down, since `Node::parent` walks from the root).
 fn count_type_decls(
     n: Node<'_>,
     src: &[u8],
+    in_item: bool,
     out: &mut HashMap<String, usize>,
     associated: &mut HashMap<String, usize>,
 ) {
@@ -1196,12 +1198,7 @@ fn count_type_decls(
         n.kind(),
         "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
     ) {
-        let in_item = || {
-            n.parent()
-                .and_then(|p| p.parent())
-                .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item"))
-        };
-        let at = if n.kind() == "type_item" && in_item() {
+        let at = if n.kind() == "type_item" && in_item {
             &mut *associated
         } else {
             &mut *out
@@ -1209,9 +1206,11 @@ fn count_type_decls(
         *at.entry(field_text(n, "name", src).into_owned())
             .or_default() += 1;
     }
+    let in_item = matches!(n.kind(), "impl_item" | "trait_item")
+        || (in_item && n.kind() == "declaration_list");
     for i in 0..n.child_count() {
         if let Some(c) = n.child(i) {
-            count_type_decls(c, src, out, associated);
+            count_type_decls(c, src, in_item, out, associated);
         }
     }
 }
