@@ -746,3 +746,153 @@ fn test_kotlin_function_references_across_files() {
         ]
     );
 }
+
+#[test]
+fn test_java_calls_respect_an_import_of_an_outside_type() {
+    let svc = (
+        "p/Svc.java",
+        "package p;\npublic class Svc {\n  static int tick() { return 1; }\n}\n",
+    );
+    let sub = (
+        "p/Sub.java",
+        "package p;\npublic class Sub extends Svc {}\n",
+    );
+    let b = |import: &str| {
+        let src = format!(
+            "package q;\nimport {import};\nclass B {{\n  int z = Svc.tick();\n  static {{ Svc.tick(); Sub.tick(); }}\n  void m() {{ Svc.tick(); }}\n}}\n"
+        );
+        links(&[svc, sub, ("q/B.java", &src)])
+    };
+    assert_eq!(b("java.util.Svc"), [""; 0]);
+    assert_eq!(
+        b("p.Svc"),
+        [
+            "q/B.java:B > p/Svc.java:Svc.tick()",
+            "q/B.java:B.m() > p/Svc.java:Svc.tick()",
+        ]
+    );
+    let src = "package q;\nimport ext.Sub;\nclass B {\n  int z = Sub.tick();\n}\n";
+    assert_eq!(links(&[svc, sub, ("q/B.java", src)]), [""; 0]);
+}
+
+#[test]
+fn test_java_type_parameter_is_no_class() {
+    let t = ("T.java", "class T {\n  void tick() {}\n}\n");
+    for a in [
+        "class A<T extends Runnable> {\n  void go() { exec(T::tick); }\n}\n",
+        "class A {\n  <T> void go(T x) { exec(T::tick); }\n}\n",
+    ] {
+        assert_eq!(links(&[t, ("A.java", a)]), [""; 0], "{a}");
+    }
+}
+
+/// #866: the fields of a type are read once, not for each initializer.
+#[test]
+fn test_java_many_initializers_are_linear() {
+    let n = 10_000;
+    let t = std::time::Instant::now();
+    let line = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let fields = line(&|i| format!("  static final Helper C{i} = mk({i});\n"));
+    let constants = line(&|i| format!("  C{i}(mk({i})),\n"));
+    let mk = "  static Helper mk(int i) { return null; }\n";
+    for src in [
+        format!("class A {{\n{mk}{fields}}}\n"),
+        format!("enum A {{\n{constants}  ;\n{mk}}}\n"),
+    ] {
+        assert_eq!(links(&[("A.java", &src)]).len(), 1);
+    }
+    // A few seconds in a debug build; minutes when each one reads all fields.
+    assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+}
+
+#[test]
+fn test_kotlin_function_reference_scopes() {
+    let ping = "fun ping() {}\n";
+    for (src, want) in [
+        // A property of the class, of a base or of the companion.
+        ("class A { val ping = 1; fun go() { exec(::ping) } }", ""),
+        (
+            "class A(val ping: String) { fun go() { exec(::ping) } }",
+            "",
+        ),
+        (
+            "open class B { val ping = 1 }\nclass A : B() { fun go() { exec(::ping) } }",
+            "",
+        ),
+        (
+            "class A { companion object { val ping = 1; fun go() { exec(::ping) } } }",
+            "",
+        ),
+        // A plain constructor parameter is no property.
+        (
+            "class A(ping: String) { fun go() { exec(::ping) } }",
+            "A.go() ~ ping()",
+        ),
+        // A companion sees no instance method.
+        (
+            "class O { fun ping() {}; companion object { fun go() { exec(::ping) } } }",
+            ".go() ~ ping()",
+        ),
+        (
+            "class O { fun ping() {}; companion object { val f = exec(::ping) } }",
+            "O ~ ping()",
+        ),
+        (
+            "class O { companion object { fun ping() {}; fun go() { exec(::ping) } } }",
+            ".go() ~ .ping()",
+        ),
+        // What a base outside the corpus declares is not known.
+        ("class A : Missing() { fun go() { exec(::ping) } }", ""),
+    ] {
+        let got = kt(&format!("{ping}{src}\n"));
+        assert_eq!(got.join(", "), want, "{src}");
+    }
+}
+
+#[test]
+fn test_kotlin_function_reference_import_alias() {
+    let a = ("a/A.kt", "package a\nfun other() {}\n");
+    let p = ("b/P.kt", "package b\nfun ping() {}\nfun other() {}\n");
+    for (import, name, want) in [
+        ("a.other as ping", "ping", "a/A.kt:other()"),
+        ("a.other as x", "other", "b/P.kt:other()"),
+        ("kotlin.text.toInt as ping", "ping", ""),
+    ] {
+        let src = format!("package b\nimport {import}\nfun go() {{ exec(::{name}) }}\n");
+        let got = links(&[a, p, ("b/B.kt", &src)]).join(", ");
+        let want = if want.is_empty() {
+            String::new()
+        } else {
+            format!("b/B.kt:go() ~ {want}")
+        };
+        assert_eq!(got, want, "{import}");
+    }
+}
+
+#[test]
+fn test_kotlin_property_hides_an_object() {
+    let head = "object F : T()\nopen class T { fun icon() = 1 }\nclass U { fun icon() = 1 }\n";
+    for (src, want) in [
+        (
+            "open class B { val F = makeU() }\nclass H : B() { fun r() { F.icon() } }",
+            "",
+        ),
+        (
+            "class H { companion object { val F = makeU() }\n fun r() = F.icon() }",
+            "",
+        ),
+        ("class H { fun r() { F.icon() } }", "H.r() > T.icon()"),
+    ] {
+        assert_eq!(kt(&format!("{head}{src}\n")).join(", "), want, "{src}");
+    }
+}
+
+#[test]
+fn test_kotlin_enum_constant_override() {
+    let s = "enum class S {\n  OK { override fun log() {} }, ERR;\n  open fun log() {}\n  fun all() {}\n}\n";
+    let r = "fun r() { S.OK.log(); S.OK.all() }\nfun e() { S.ERR.log() }\n";
+    assert_eq!(
+        kt(&format!("{s}{r}")),
+        ["e() > S.log()", "r() > OK.log()", "r() > S.all()"]
+    );
+}

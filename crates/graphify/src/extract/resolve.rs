@@ -5545,8 +5545,10 @@ struct KtTypes<'a> {
     supers: HashMap<String, Vec<String>>,
     /// The types with a base or interface outside the corpus.
     open: HashSet<String>,
-    /// Each enum and the name of a constant of it.
-    constants: HashSet<Key2>,
+    /// The id of each constant, by its enum and name.
+    constants: HashMap<Key2, String>,
+    /// Each type and the name of a property or Java field of it.
+    props: HashSet<Key2>,
     /// The types that a top-level extension function extends; overloads share one node.
     extensions: HashMap<&'a str, Vec<&'a str>>,
 }
@@ -5560,7 +5562,8 @@ impl<'a> KtTypes<'a> {
         let mut out = KtTypes {
             supers: HashMap::new(),
             open: HashSet::new(),
-            constants: HashSet::new(),
+            constants: HashMap::new(),
+            props: HashSet::new(),
             extensions: HashMap::new(),
         };
         if !results.iter().any(|r| is_kotlin(&r.file)) {
@@ -5588,7 +5591,7 @@ impl<'a> KtTypes<'a> {
                 .collect();
             for e in r.edges.iter().filter(|e| e.relation == Relation::CASE_OF) {
                 if let Some(l) = label.get(e.target.as_str()) {
-                    out.constants.insert(k2(&e.source, l));
+                    out.constants.insert(k2(&e.source, l), e.target.to_string());
                 }
             }
             for s in r.java_ovl.iter().filter_map(|s| s.strip_prefix("e\t")) {
@@ -5596,16 +5599,38 @@ impl<'a> KtTypes<'a> {
                     out.extensions.entry(id).or_default().push(t);
                 }
             }
+            let kotlin = r.java_ovl.iter().filter_map(|s| s.strip_prefix("v\t"));
+            out.props.extend(
+                kotlin
+                    .filter_map(|s| s.split_once('\t'))
+                    .map(|(id, p)| k2(id, p)),
+            );
+            // An id has no dot, so the key of a method's return type is none here.
+            let java = r.java_rets.iter().filter_map(|s| s.split_once(' '));
+            out.props.extend(
+                java.filter_map(|(k, _)| k.split_once('.'))
+                    .map(|(id, p)| k2(id, p)),
+            );
         }
         out
     }
 
     /// Whether `ty` is `base` or has it above it.
     fn is(&self, ty: &str, base: &str) -> bool {
+        self.any(ty, |t| t == base)
+    }
+
+    /// Whether `ty` has a property or field `name`, its own or a base's.
+    fn has_prop(&self, ty: &str, name: &str) -> bool {
+        self.any(ty, |t| self.props.contains(&k2(t, name)))
+    }
+
+    /// Whether `ok` holds for `ty` or a type above it.
+    fn any(&self, ty: &str, ok: impl Fn(&str) -> bool) -> bool {
         let mut all = vec![ty];
         let mut i = 0;
         while i < all.len() {
-            if all[i] == base {
+            if ok(all[i]) {
                 return true;
             }
             for b in ids(&self.supers, all[i]) {
@@ -5842,6 +5867,35 @@ impl<'a, 'j> Binder<'a, 'j> {
         fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
     }
 
+    /// D-566: whether the Java file `r` imports a type `recv` of another package than the type of
+    /// that name whose method `tgt` is: `Logger.getLogger()` with `import java.util.logging.Logger`.
+    fn java_outside(&self, r: &Result, recv: &str, tgt: &str) -> bool {
+        let ty = text(self.owner, tgt);
+        if recv.is_empty() || ty.is_empty() || !r.file.ends_with(".java") {
+            return false;
+        }
+        let wild = |spec: &str| {
+            r.java_ovl
+                .iter()
+                .any(|s| s.strip_prefix("w ") == Some(spec))
+        };
+        let specs: Vec<&str> = (r.imps.iter().map(|i| i.spec.as_str()))
+            .filter(|s| s.rsplit_once('.').is_some_and(|(_, n)| n == recv) && !wild(s))
+            .collect();
+        let file = text(self.id_file, ty);
+        if specs.is_empty() || file == r.file || !is_jvm(file) {
+            return false;
+        }
+        let package = text(self.go_pkg_of, file);
+        let full = format!("{package}.{recv}");
+        let full = full.trim_start_matches('.');
+        if contains(ids(self.fqn, full), ty) {
+            return !specs.contains(&full);
+        }
+        contains(ids2(self.java_types, text(self.owner, ty), recv), ty)
+            && !specs.iter().any(|s| s.starts_with(package))
+    }
+
     /// D-566: the method of the type `k` or the nearest above it, interfaces included; "" for a tie
     /// or an unknown base.
     fn kt_method(&self, k: &str, name: &str, fits: &dyn Fn(&str) -> bool) -> String {
@@ -5890,7 +5944,7 @@ impl<'a, 'j> Binder<'a, 'j> {
         };
         let named = |path: &str| kt_path(path, &c.caller_id, self.owner, declared, top);
         // `pkg.Type.rest`: the first segment written as a type ends the full name.
-        let find = |path: &str| -> Option<(String, bool)> {
+        let find = |path: &str| -> Option<(String, Option<&String>)> {
             let segs: Vec<&str> = path.split('.').collect();
             let at = segs.iter().position(|s| kt_upper(s))?;
             let mut ty = if at == 0 {
@@ -5899,12 +5953,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                 unique(ids(self.fqn, &segs[..=at].join(".")), |_| true)
             };
             for (i, s) in segs.iter().enumerate().skip(at + 1) {
-                if i + 1 == segs.len() && types.constants.contains(&k2(&ty, s)) {
-                    return Some((ty, true));
+                if i + 1 == segs.len()
+                    && let Some(id) = types.constants.get(&k2(&ty, s))
+                {
+                    return Some((ty, Some(id)));
                 }
                 ty = declared(&ty, s);
             }
-            Some((ty, false)).filter(|(ty, _)| !ty.is_empty())
+            Some((ty, None)).filter(|(ty, _)| !ty.is_empty())
         };
         if let Some(base) = c.recv.strip_prefix("super<") {
             let base = find(base.strip_suffix('>')?)?.0;
@@ -5912,12 +5968,23 @@ impl<'a, 'j> Binder<'a, 'j> {
             return contains(bases, &base).then(|| self.kt_method(&base, &c.callee, &|_| true));
         }
         let (ty, constant) = find(&c.recv)?;
+        // A property of a type around the caller hides the object, enum or package of its name.
+        let head = c.recv.split('.').next().unwrap_or_default();
+        if kt_scopes(&c.caller_id, self.owner).any(|k| types.has_prop(k, head)) {
+            return Some(String::new());
+        }
+        let own = constant.map_or("", String::as_str);
+        let constant = constant.is_some();
         let object = self.rs_not_fn.contains(&ty) && self.kt_static.contains(ty.as_str());
         if !constant && !object {
             return None;
         }
         let fits = |id: &str| self.kt_fits(id, args) && !(constant && self.kt_static.contains(id));
-        let mut tgt = self.kt_method(&ty, &c.callee, &fits);
+        // What the constant itself declares or overrides goes first.
+        let mut tgt = unique(ids2(self.methods, own, &c.callee), |id| fits(id));
+        if tgt.is_empty() {
+            tgt = self.kt_method(&ty, &c.callee, &fits);
+        }
         // A member goes before an extension.
         if tgt.is_empty() && open_jvm_chain(&ty, &types.supers, &types.open).is_none() {
             tgt = unique(ids2(self.local, &r.file, &c.callee), |id| {
@@ -5933,16 +6000,52 @@ impl<'a, 'j> Binder<'a, 'j> {
         (!tgt.is_empty() && (constant || text(self.owner, &tgt) != ty)).then_some(tgt)
     }
 
-    /// D-566: the function that the Kotlin reference `::name` means: a method of the class around
-    /// it or of its bases, else a top-level function of the file, an imported one or one of the
-    /// package; or "", also for one of several overloads.
-    fn kt_reference(&self, r: &Result, c: &CallText, imported: &ImportedSet<'_>) -> String {
+    /// D-566: the function that the Kotlin reference `::name` means, see [`Self::kt_named`]; "" when
+    /// a property hides it, or when a base outside the corpus can declare the name.
+    fn kt_reference(
+        &self,
+        r: &Result,
+        c: &CallText,
+        companion: bool,
+        imported: &ImportedSet<'_>,
+    ) -> String {
+        let types = self.kt_types;
+        let tgt = self.kt_named(r, c, companion, imported);
+        let cls = text(self.owner, &tgt);
+        let is_type = |id: &str| self.rs_not_fn.contains(id);
+        for k in kt_scopes(&c.caller_id, self.owner).filter(|k| is_type(k)) {
+            if !cls.is_empty() && types.is(k, cls) {
+                break;
+            }
+            // As for a bare call, an anonymous object's base is passed over (D-564).
+            let o = text(self.owner, k);
+            let anon = self.kt_inner.contains(k) && !o.is_empty() && !is_type(o);
+            if types.has_prop(k, &c.callee)
+                || !anon && open_jvm_chain(k, &types.supers, &types.open).is_some()
+            {
+                return String::new();
+            }
+        }
+        tgt
+    }
+
+    /// The function that `::name` names: a method of the class around it or of its bases, else a
+    /// top-level function that is imported, of the file or of the package; or "", also for one of
+    /// several overloads. `companion`: it is in a companion object, which sees no instance.
+    fn kt_named(
+        &self,
+        r: &Result,
+        c: &CallText,
+        companion: bool,
+        imported: &ImportedSet<'_>,
+    ) -> String {
         let name = c.callee.as_str();
         let seen = std::cell::Cell::new(false);
         let method = |k: &str| {
-            self.kt_method(k, name, &|_| {
-                seen.set(true);
-                true
+            self.kt_method(k, name, &|id| {
+                let ok = !companion || self.kt_static.contains(id);
+                seen.set(seen.get() || ok);
+                ok
             })
         };
         let mut tgt = match self.kt_call(r, c, None, imported) {
@@ -5956,26 +6059,28 @@ impl<'a, 'j> Binder<'a, 'j> {
                     && !self.kt_types.extensions.contains_key(id)
                     && is_kotlin(text(self.id_file, id))
             };
-            let full = |id: &str| {
-                let package = text(self.go_pkg_of, text(self.id_file, id));
-                [package, name]
-                    .join(".")
-                    .trim_start_matches('.')
-                    .to_string()
+            // The functions of the full name `path`.
+            let all = |path: &str| -> Vec<Text> {
+                let (package, last) = path.rsplit_once('.').unwrap_or(("", path));
+                keep(ids(self.global, last), |id| {
+                    free(id) && text(self.go_pkg_of, text(self.id_file, id)) == package
+                })
             };
             let here = keep(ids2(self.local, &r.file, name), free);
-            let all = keep(ids(self.global, name), free);
-            let named = |i: &&Imp| i.spec.rsplit('.').next() == Some(name);
-            tgt = if !here.is_empty() {
+            // `import a.other as name`, or `import a.name`.
+            let named = |i: &&Imp| match &i.binds[..] {
+                [] => i.spec.rsplit('.').next() == Some(name),
+                aliases => aliases.iter().any(|a| a == name),
+            };
+            let imps: Vec<&Imp> = r.imps.iter().filter(named).collect();
+            tgt = if !imps.is_empty() {
+                let mut hits: Vec<Text> = imps.iter().flat_map(|i| all(&i.spec)).collect();
+                hits.dedup();
+                unique(&hits, |_| true)
+            } else if !here.is_empty() {
                 unique(&here, |_| true)
-            } else if r.imps.iter().any(|i| named(&i)) {
-                unique(&all, |id| {
-                    let full = full(id);
-                    r.imps.iter().any(|i| i.spec == full)
-                })
             } else {
-                let own = jvm_fqn(r, name);
-                unique(&all, |id| full(id) == own)
+                unique(&all(&jvm_fqn(r, name)), |_| true)
             };
         }
         self.kt_one(tgt)
@@ -7164,7 +7269,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 }
                 let lexical = lexical.or(exact).or_else(|| {
                     if kt_ref {
-                        return Some(self.kt_reference(r, &c, &imported));
+                        let companion = kt_calls.get(&i).is_some_and(|a| a.companion);
+                        return Some(self.kt_reference(r, &c, companion, &imported));
                     }
                     self.kt_call(r, &c, kt_calls.get(&i), &imported)
                 });
@@ -8103,6 +8209,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                     tgt = at.map_or_else(String::new, |(t, at)| {
                         self.go_method(t, at, &c.callee, &mut go_seen)
                     });
+                }
+                if self.java_outside(r, &c.recv, &tgt) {
+                    continue;
                 }
                 // #442: a function that calls itself keeps the edge, where upstream does.
                 // An overload that calls its name calls another signature.

@@ -806,8 +806,8 @@ fn java_calls(
     let Some(body) = body else { return };
     let method = body.parent();
     let params = method.and_then(|m| m.child_by_field_name("parameters"));
-    let table = java_receiver_table(method.and_then(|m| m.parent()), params, body, src);
-    java_calls_in(b, body, caller_id, anon, table, false, src);
+    let from = (method.and_then(|m| m.parent()), params);
+    java_calls_in(b, body, caller_id, anon, from, false, src);
 }
 
 /// D-566: the calls of the initializer `m` of the type `type_id` (the values of a field, or a
@@ -834,25 +834,26 @@ fn java_code_calls(
     code: Node<'_>,
     src: &[u8],
 ) {
-    let table = java_receiver_table(owner, None, code, src);
     let anon = java_anon_classes(Some(code));
-    java_calls_in(b, code, type_id, &anon, table, true, src);
+    java_calls_in(b, code, type_id, &anon, (owner, None), true, src);
 }
 
-/// [`java_calls`] with the receiver types of `table`. `init`: the caller is a type, not a method,
-/// and a call whose receiver nothing types is dropped.
+/// [`java_calls`] of code with the parameters `params` in a type with the members `owner`. `init`:
+/// the caller is a type, not a method, and a call whose receiver nothing types is dropped.
 fn java_calls_in(
     b: &mut Builder,
     body: Node<'_>,
     caller_id: &str,
     anon: &[Node<'_>],
-    table: HashMap<String, String>,
+    (owner, params): (Option<Node<'_>>, Option<Node<'_>>),
     init: bool,
     src: &[u8],
 ) {
     let names = Rc::clone(&b.java_names);
+    let fields = owner.and_then(|o| names.fields.get(&o.start_byte()));
     let mut scope = JavaScope {
-        table,
+        fields,
+        own: java_own_receivers(fields, params, body, src),
         names: &names,
         inherited: init,
     };
@@ -890,7 +891,7 @@ fn java_calls_in(
                 let of_type = object.is_some_and(|o| {
                     o.kind() == "identifier"
                         && java_upper(&recv)
-                        && !scope.table.contains_key(&recv)
+                        && scope.typed(&recv).is_none()
                         && !names.bound(&recv, o.start_byte())
                 });
                 if java_in_nested_type(c, body) {
@@ -909,7 +910,7 @@ fn java_calls_in(
                 let k = obj.kind();
                 if k == "identifier" {
                     // #366: a parameter, local or field typed by its declaration.
-                    if let Some(t) = scope.table.get(&*node_text(obj, src)) {
+                    if let Some(t) = scope.typed(&node_text(obj, src)) {
                         recv = format!("#{t}");
                     }
                 } else if k != "this"
@@ -958,7 +959,12 @@ fn java_upper(name: &str) -> bool {
 /// type, a parameter in its method or lambda, a local in its block (a pattern variable, a loop
 /// variable and the like are taken to reach all of the block around them).
 #[derive(Default)]
-pub(super) struct JavaNames(HashMap<String, Vec<(u32, u32)>>);
+pub(super) struct JavaNames {
+    vars: HashMap<String, Vec<(u32, u32)>>,
+    /// The declared types of the fields of each type, by the byte that its members start at. One
+    /// of no project type is left out.
+    fields: HashMap<u32, HashMap<String, String>>,
+}
 
 impl JavaNames {
     fn new(root: Node<'_>, src: &[u8]) -> Self {
@@ -968,6 +974,14 @@ impl JavaNames {
             let mut inside = around;
             let mut names: Vec<Node<'_>> = Vec::new();
             let idents = |n: Node<'_>| n.kind() == "identifier";
+            if matches!(n.kind(), "field_declaration" | "constant_declaration") {
+                let t = java_recv_type(n.child_by_field_name("type"), src);
+                if let Some(owner) = n.parent().filter(|_| !t.is_empty()) {
+                    let all = out.fields.entry(owner.start_byte()).or_default();
+                    let names = java_declarator_names(n, src);
+                    all.extend(names.into_iter().map(|name| (name, t.clone())));
+                }
+            }
             match n.kind() {
                 "class_body"
                 | "interface_body"
@@ -1004,7 +1018,10 @@ impl JavaNames {
                 around
             };
             for name in names {
-                let all = out.0.entry(node_text(name, src).into_owned()).or_default();
+                let all = out
+                    .vars
+                    .entry(node_text(name, src).into_owned())
+                    .or_default();
                 all.push(at);
             }
             stack.extend(
@@ -1018,17 +1035,32 @@ impl JavaNames {
 
     /// Whether `name` is a variable at the byte `at`.
     fn bound(&self, name: &str, at: u32) -> bool {
-        let spans = self.0.get(name).map_or(&[][..], Vec::as_slice);
+        let spans = self.vars.get(name).map_or(&[][..], Vec::as_slice);
         spans.iter().any(|(from, to)| *from <= at && at < *to)
     }
 }
 
-/// What types a receiver: the table of [`java_receiver_table`] and the names in scope.
+/// What types a receiver: the fields of the type, what hides them ([`java_own_receivers`]) and the
+/// names in scope.
 struct JavaScope<'a> {
-    table: HashMap<String, String>,
+    fields: Option<&'a HashMap<String, String>>,
+    own: HashMap<String, Option<String>>,
     names: &'a JavaNames,
     /// A name that nothing in the file binds is a field that the class inherits.
     inherited: bool,
+}
+
+impl JavaScope<'_> {
+    /// The declared type of the receiver `x` or `this.x`.
+    fn typed(&self, name: &str) -> Option<&String> {
+        let field = |f: &str| self.fields.and_then(|all| all.get(f));
+        if let Some(f) = name.strip_prefix("this.") {
+            return field(f);
+        }
+        self.own
+            .get(name)
+            .map_or_else(|| field(name), Option::as_ref)
+    }
 }
 
 /// D-128: the overload groups of `results` (first id -> `(id, parameters, varargs)` in order of
@@ -1180,7 +1212,7 @@ fn java_chain(
             // #366: `this.f`, a field of the class.
             if o.kind() == "this" {
                 let f = node_text(f, src);
-                if let Some(t) = scope.table.get(&format!("this.{f}")) {
+                if let Some(t) = scope.typed(&format!("this.{f}")) {
                     return (t.clone(), true);
                 }
                 let inherited = scope.inherited && !scope.names.bound(&f, n.start_byte());
@@ -1192,7 +1224,7 @@ fn java_chain(
             let Some(at) = path.iter().position(|s| java_upper(s)) else {
                 return none;
             };
-            if scope.table.contains_key(&path[0]) || scope.names.bound(&path[0], n.start_byte()) {
+            if scope.typed(&path[0]).is_some() || scope.names.bound(&path[0], n.start_byte()) {
                 return none;
             }
             let mut out = path[..=at].join("/");
@@ -1205,14 +1237,15 @@ fn java_chain(
         "this" | "super" => return (n.kind().to_string(), true),
         "identifier" => {
             let t = node_text(n, src).into_owned();
-            if let Some(typed) = scope.table.get(&t) {
+            if let Some(typed) = scope.typed(&t) {
                 return (typed.clone(), true);
             }
             if scope.names.bound(&t, n.start_byte()) {
                 return none;
             }
             if java_upper(&t) {
-                return (t, true);
+                let ok = !java_type_variable(n, &t, src);
+                return (t, ok);
             }
             return (format!("this.:{t}"), scope.inherited);
         }
@@ -1257,38 +1290,20 @@ fn java_dotted(mut n: Node<'_>, src: &[u8]) -> Vec<String> {
 }
 
 /// #366: upstream `_java_method_receiver_types`: the declared type of each name a receiver can be
-/// in the code `body` with the parameters `params`. The fields of its class, whose members `owner`
-/// holds, come first (also as `this.f`), then its
-/// parameters, locals and typed lambda parameters shadow them. A name bound to two types, or a
+/// in the code `body` with the parameters `params`, past the `fields` of its class: its parameters,
+/// locals and typed lambda parameters shadow them, `None` for one that is dropped. A name bound to two types, or a
 /// local or lambda parameter that differs from the field it shadows, is dropped: a call keeps no
 /// lexical scope. So is a parameter of no project type (`String`, `int`, `T`, an array), and a
 /// for-each, resource, catch or pattern variable of another type than its namesake (upstream keeps
 /// the namesake's type for those). ponytail: fields of the class itself only; upstream also takes
 /// the fields of in-repo bases (`_fields_up_chain`) and an unbound name as an inherited field.
-fn java_receiver_table(
-    owner: Option<Node<'_>>,
+fn java_own_receivers(
+    fields: Option<&HashMap<String, String>>,
     params: Option<Node<'_>>,
     body: Node<'_>,
     src: &[u8],
-) -> HashMap<String, String> {
-    let mut fields: HashMap<String, String> = HashMap::new();
-    if let Some(owner) = owner {
-        for i in 0..owner.named_child_count() {
-            let Some(f) = owner.named_child(i) else {
-                continue;
-            };
-            if !matches!(f.kind(), "field_declaration" | "constant_declaration") {
-                continue;
-            }
-            let t = java_recv_type(f.child_by_field_name("type"), src);
-            if t.is_empty() {
-                continue;
-            }
-            for name in java_declarator_names(f, src) {
-                fields.insert(name, t.clone());
-            }
-        }
-    }
+) -> HashMap<String, Option<String>> {
+    let field = |name: &str| fields.and_then(|all| all.get(name));
     let mut own: HashMap<String, String> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
     fn bind(own: &mut HashMap<String, String>, amb: &mut HashSet<String>, name: String, t: String) {
@@ -1364,7 +1379,7 @@ fn java_receiver_table(
         let lambda = n.kind() == "lambda_expression";
         for (name, t) in locals {
             // A local that differs from the field it shadows, or an untyped lambda parameter.
-            if (lambda && t.is_empty()) || fields.get(&name).is_some_and(|f| *f != t) {
+            if (lambda && t.is_empty()) || field(&name).is_some_and(|f| *f != t) {
                 own.remove(&name);
                 ambiguous.insert(name);
             } else {
@@ -1374,21 +1389,15 @@ fn java_receiver_table(
         stack.extend((0..n.child_count()).filter_map(|i| n.child(i)));
     }
     for (name, t) in hiding {
-        let known = own.get(&name).or_else(|| fields.get(&name));
+        let known = own.get(&name).or_else(|| field(&name));
         if known.is_some_and(|k| *k != t) {
             ambiguous.insert(name);
         }
     }
-    let mut table: HashMap<String, String> = fields
-        .iter()
-        .map(|(k, v)| (format!("this.{k}"), v.clone()))
-        .collect();
-    table.extend(fields);
-    table.extend(own);
-    for name in &ambiguous {
-        table.remove(name);
-    }
-    table
+    let mut out: HashMap<String, Option<String>> =
+        own.into_iter().map(|(name, t)| (name, Some(t))).collect();
+    out.extend(ambiguous.into_iter().map(|name| (name, None)));
+    out
 }
 
 /// The name of a parameter and its declared type: empty when that is no project type. `T... x`, an
@@ -1464,7 +1473,15 @@ fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
     if name.is_empty() || java_builtin().contains(name.as_str()) {
         return String::new();
     }
-    let mut p = t.parent();
+    if java_type_variable(t, &name, src) {
+        return String::new();
+    }
+    if qual.is_empty() { name } else { qual }
+}
+
+/// Whether `name` is a type parameter of a method or type around `n`.
+fn java_type_variable(n: Node<'_>, name: &str, src: &[u8]) -> bool {
+    let mut p = n.parent();
     while let Some(x) = p {
         if matches!(
             x.kind(),
@@ -1473,13 +1490,13 @@ fn java_recv_type(t: Option<Node<'_>>, src: &[u8]) -> String {
                 | "record_declaration"
                 | "method_declaration"
                 | "constructor_declaration"
-        ) && java_type_params(x, src, &HashSet::new()).contains(&name)
+        ) && java_type_params(x, src, &HashSet::new()).contains(name)
         {
-            return String::new();
+            return true;
         }
         p = x.parent();
     }
-    if qual.is_empty() { name } else { qual }
+    false
 }
 
 /// Go `javaSupertypes`: records the declared parents of a type: `extends X` on a class is an

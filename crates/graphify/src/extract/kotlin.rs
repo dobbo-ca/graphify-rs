@@ -654,6 +654,10 @@ impl Builder {
                     && !names.binds(&node_text(name, src), c)
                 {
                     let name = node_text(name, src);
+                    if in_companion {
+                        let ovl = format!("c\t{}\tc\t0", self.res.calls.len());
+                        self.res.java_ovl.push(ovl);
+                    }
                     self.call_recv(caller_id, &name, INDIRECT_RECV, line(c));
                 }
                 return true;
@@ -1026,6 +1030,9 @@ impl Builder {
                     field = true;
                 }
             }
+            if field {
+                self.kt_prop_name(type_id, p, src);
+            }
             if let Some(t) = kt_type_of(p)
                 && field
             {
@@ -1040,9 +1047,16 @@ impl Builder {
         let mut t = kt_type_of(p);
         if let Some(v) = kt_first(p, "variable_declaration") {
             t = kt_type_of(v);
+            self.kt_prop_name(type_id, v, src);
         }
         self.kt_type_refs(type_id, t, skip, src);
         self.kt_annotations(type_id, p, true, src);
+    }
+
+    /// D-566: the property `d` of a type hides the object and the function of its name.
+    fn kt_prop_name(&mut self, type_id: &str, d: Node<'_>, src: &[u8]) {
+        let ovl = format!("v\t{type_id}\t{}", kt_entry_name(d, src));
+        self.res.java_ovl.push(ovl);
     }
 
     /// Go `ktSignature` records the parameter and return types and the annotations of function

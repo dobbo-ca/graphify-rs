@@ -448,7 +448,7 @@ fn call_args<'t>(
 /// The arguments of a call.
 pub(crate) struct KtCall {
     /// Only the functions of a companion are in scope.
-    companion: bool,
+    pub(super) companion: bool,
     /// The call is in a lambda.
     in_lambda: bool,
     lambdas: usize,
