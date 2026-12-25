@@ -55,6 +55,8 @@ pub(crate) struct Corpus {
     files: HashSet<String>,
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    named: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    dirs: std::sync::OnceLock<HashSet<String>>,
     pub(super) workspaces: Workspaces,
 }
 
@@ -112,6 +114,40 @@ impl Corpus {
             }
             idx
         })
+    }
+
+    /// The files by base name, a markdown file also by the name without its extension. Built on
+    /// the first wikilink that names no path.
+    fn named(&self, name: &str) -> &[String] {
+        let named = self.named.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            for f in &self.files {
+                let base = path::base(f);
+                if is_markdown(f) && no_ext(&base) != base {
+                    let stem = no_ext(&base).to_string();
+                    idx.entry(stem).or_default().push(f.clone());
+                }
+                idx.entry(base).or_default().push(f.clone());
+            }
+            idx
+        });
+        named.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a file lies in `dir`, however deep. The set is built on the first question.
+    fn has_dir(&self, dir: &str) -> bool {
+        let dirs = self.dirs.get_or_init(|| {
+            let mut dirs = HashSet::new();
+            for f in &self.files {
+                for (i, _) in f.match_indices('/').rev() {
+                    if !dirs.insert(f[..i].to_string()) {
+                        break;
+                    }
+                }
+            }
+            dirs
+        });
+        dirs.contains(dir)
     }
 
     /// Lowercased base name -> the C/C++ headers of that name. Built on the first include miss.
@@ -824,6 +860,7 @@ fn resolve_all(
     let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
     // #380: a Go file -> the directories of the packages it dot-imports.
     let mut go_dots: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    let node_ids: OnceCell<HashSet<&str>> = OnceCell::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
     for r in results {
         let mut per = Vec::with_capacity(r.imps.len());
@@ -862,9 +899,11 @@ fn resolve_all(
                     // A file with no node of its id (JSON, YAML, Markdown) would lose the
                     // edge: the stub stays.
                     let id = make_id(&[&found]);
-                    if !found.is_empty()
-                        && !results.iter().any(|r| r.nodes.iter().any(|n| n.id == id))
-                    {
+                    let known = || {
+                        let nodes = results.iter().flat_map(|r| &r.nodes);
+                        nodes.map(|n| n.id.as_str()).collect()
+                    };
+                    if !found.is_empty() && !node_ids.get_or_init(known).contains(id.as_str()) {
                         found.clear();
                     }
                 }
@@ -876,6 +915,7 @@ fn resolve_all(
         }
         targets.push(per);
     }
+    drop(node_ids);
     let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus);
     drop(targets);
 
@@ -1199,7 +1239,7 @@ fn resolve_all(
                 })?;
                 Some(cells[usize::from(is_ref && !t.deco)].get_or_init(|| {
                     let ids = cands(ids(&global, &name), &name);
-                    let s = Namesakes::new(&ids, &id_file, &quals);
+                    let s = Namesakes::new(&ids, &id_file, &quals, &owner);
                     (ids, s)
                 }))
             };
@@ -2901,10 +2941,8 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
             if !b.is_empty() && corpus.contains(&format!("{b}__init__.py")) {
                 continue;
             }
-            let prefix = format!("{b}{dir}/");
-            if !corpus.contains(&format!("{prefix}__init__.py"))
-                && corpus.iter().any(|f| f.starts_with(&prefix))
-            {
+            let dir = format!("{b}{dir}");
+            if !corpus.contains(&format!("{dir}/__init__.py")) && corpus.has_dir(&dir) {
                 return Vec::new();
             }
         }
@@ -4258,6 +4296,8 @@ struct Namesakes<'a> {
     family: HashMap<&'static str, Vec<u32>>,
     /// [`QualSet::own`].
     own: HashMap<&'a str, Vec<u32>>,
+    /// The owner id, "" for a free function.
+    owner: HashMap<&'a str, Vec<u32>>,
 }
 
 impl<'a> Namesakes<'a> {
@@ -4265,6 +4305,7 @@ impl<'a> Namesakes<'a> {
         ids: &[String],
         id_file: &'a HashMap<String, String>,
         quals: &'a HashMap<String, QualSet>,
+        owner: &'a HashMap<String, String>,
     ) -> Self {
         let mut s = Namesakes::default();
         for (i, id) in (0..).zip(ids) {
@@ -4273,6 +4314,7 @@ impl<'a> Namesakes<'a> {
                 s.own.entry(q).or_default().push(i);
             }
             s.file.entry(text(id_file, id)).or_default().push(i);
+            s.owner.entry(text(owner, id)).or_default().push(i);
         }
         for (f, at) in &s.file {
             s.dir.entry(path::dir(f)).or_default().extend(at);
@@ -4296,11 +4338,8 @@ impl<'a> Namesakes<'a> {
     /// The positions, in order, of the candidates that answer to the qualifier `q`: by a label or
     /// an owner, and by the path of one of `files`.
     fn named(&self, q: &str, files: &[&str]) -> Vec<u32> {
-        let mut at = self.own.get(q).cloned().unwrap_or_default();
-        at.extend(files.iter().filter_map(|f| self.file.get(f)).flatten());
-        at.sort();
-        at.dedup();
-        at
+        let files = files.iter().filter_map(|f| self.file.get(f));
+        in_order(self.own.get(q).into_iter().chain(files))
     }
 
     /// [`disambiguate`] of the candidates `ids`; without `foreign`, of those that are not of
@@ -4336,6 +4375,14 @@ impl<'a> Namesakes<'a> {
 /// The names of `index` with so many definitions that a [`Namesakes`] pays.
 fn many(index: &HashMap<String, Vec<String>>) -> impl Iterator<Item = &str> {
     (index.iter().filter(|(_, ids)| ids.len() >= 8)).map(|(name, _)| name.as_str())
+}
+
+/// The positions of `lists`, each once.
+fn in_order<'p>(lists: impl Iterator<Item = &'p Vec<u32>>) -> Vec<u32> {
+    let mut at: Vec<u32> = lists.flatten().copied().collect();
+    at.sort();
+    at.dedup();
+    at
 }
 
 /// The id at the one position in `at`, if it holds just one.
@@ -4421,7 +4468,7 @@ impl<'a> Binder<'a, '_> {
             .iter()
             .position(|index| std::ptr::eq(ids(index, name), all))?;
         let cell = self.namesakes[i].get(name)?;
-        Some(cell.get_or_init(|| Namesakes::new(all, self.id_file, self.quals)))
+        Some(cell.get_or_init(|| Namesakes::new(all, self.id_file, self.quals, self.owner)))
     }
 
     /// D-361: whether every step from the class `cls` to the owner of `tgt` is a lone base that
@@ -5554,7 +5601,28 @@ impl<'a> Binder<'a, '_> {
                                 || named(id)
                         };
                         here = Cow::Owned(keep(&here, ok));
-                        all = Cow::Owned(keep(&all, ok));
+                        all = Cow::Owned(match self.namesakes(&c.callee, &all) {
+                            Some(s) => {
+                                let mut files: Vec<&str> = Vec::new();
+                                let set = imported.of(&r.file);
+                                files.extend(set.iter().flat_map(|s| s.iter()).map(String::as_str));
+                                for im in &r.imps {
+                                    if let Some(p) = im.spec.strip_suffix(c.callee.as_str())
+                                        && let Some(p) = p.strip_suffix('.')
+                                    {
+                                        let last = p.rsplit('.').next().unwrap_or("");
+                                        files.extend(
+                                            self.path_files.get(last).into_iter().flatten(),
+                                        );
+                                    }
+                                }
+                                let own = std::iter::once("").chain(chain.iter().copied());
+                                let own = own.filter_map(|o| s.owner.get(o));
+                                let files = files.iter().filter_map(|f| s.file.get(f));
+                                s.pick(&all, Some(&in_order(own.chain(files))), ok)
+                            }
+                            None => keep(&all, ok),
+                        });
                     }
                     if is_new {
                         all = Cow::Borrowed(ids(self.new_ids, &c.callee));
@@ -6459,6 +6527,7 @@ fn match_cited_file(
 fn md_evidence(
     id: &str,
     defs: &HashMap<&str, &Def>,
+    of_name: &HashMap<&str, Vec<&Def>>,
     owner: &HashMap<String, String>,
     cited_ids: &[&HashSet<String>],
     cited_files: &[&HashSet<String>],
@@ -6473,11 +6542,12 @@ fn md_evidence(
     }
     // A Go method, or a method whose class sits in its own file: the owner is "dir\0Type".
     if let Some((dir, ty)) = o.split_once('\0') {
-        return defs.values().any(|t| {
-            t.name == ty
-                && t.owner.is_empty()
-                && path::dir(&t.file) == dir.trim_end_matches('\x02')
-                && cited(&t.id)
+        return of_name.get(ty).is_some_and(|ts| {
+            ts.iter().any(|t| {
+                t.owner.is_empty()
+                    && path::dir(&t.file) == dir.trim_end_matches('\x02')
+                    && cited(&t.id)
+            })
         });
     }
     distinct_identifier(&d.name, &d.file)
@@ -6524,6 +6594,12 @@ fn resolve_markdown(
                 .map(|d| d.id.as_str()),
         )
         .collect();
+    let is_type = |d: &Def| !value.contains(d.id.as_str()) && !funcs.contains(d.id.as_str());
+    // The types and the definitions without an owner, by name.
+    let mut of_name: HashMap<&str, Vec<&Def>> = HashMap::new();
+    for &d in defs.values().filter(|d| d.owner.is_empty() || is_type(d)) {
+        of_name.entry(&d.name).or_default().push(d);
+    }
     // D-196: a salted page keeps its own id, so a link lands on the page node, not on the
     // plain-id holder (upstream remaps each edge target by its target file).
     let page_ids: HashMap<&str, &str> = results
@@ -6601,11 +6677,9 @@ fn resolve_markdown(
                 if let [.., q, _] = segs.as_slice()
                     && *q != owner_name
                     && *q != d.owner
-                    && defs.values().any(|t| {
-                        t.name == *q
-                            && !value.contains(t.id.as_str())
-                            && !funcs.contains(t.id.as_str())
-                    })
+                    && of_name
+                        .get(q)
+                        .is_some_and(|ts| ts.iter().any(|t| is_type(t)))
                 {
                     id.clear();
                 }
@@ -6659,7 +6733,7 @@ fn resolve_markdown(
             let files: Vec<&HashSet<String>> =
                 chain.iter().filter_map(|s| cited_files.get(s)).collect();
             if id.is_empty()
-                || (gated && !md_evidence(&id, &defs, owner, &ids, &files))
+                || (gated && !md_evidence(&id, &defs, &of_name, owner, &ids, &files))
                 || !seen_sym.insert(format!("{}\x00{id}", m.from_id))
             {
                 continue;
@@ -7261,11 +7335,12 @@ pub(crate) fn resolve_md_target(
 fn lookup_vault(target: &str, corpus: &Corpus) -> String {
     let t = path::clean(target.trim_start_matches('/'));
     let sfx = format!("/{t}");
-    corpus
-        .iter()
+    (corpus.named(&path::base(&t)).iter())
         .filter(|f| {
             let stem = if is_markdown(f) { no_ext(f) } else { f };
-            [*f, stem].iter().any(|c| *c == t || c.ends_with(&sfx))
+            [f.as_str(), stem]
+                .iter()
+                .any(|c| *c == t || c.ends_with(&sfx))
         })
         .min_by_key(|f| (f.matches('/').count(), *f))
         .map_or_else(String::new, |f| f.to_string())

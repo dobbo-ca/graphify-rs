@@ -4,6 +4,7 @@
 //! sites resolve.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -1803,13 +1804,20 @@ pub(crate) fn resolve_java_chains(
         out.reverse();
         out
     };
+    // The definitions of a type name in one file: a name such as `Builder` has many.
+    let mut in_file: HashMap<(&str, &str), Vec<&String>> = HashMap::new();
+    for (name, defs) in types.iter().filter(|(_, defs)| defs.len() > 1) {
+        for id in defs {
+            let file = node_file.get(id).map_or("", String::as_str);
+            in_file.entry((name, file)).or_default().push(id);
+        }
+    }
     // A name defined twice is the near file's.
-    let type_named = |name: &str, near: &str| -> String {
-        let mut defs: Vec<String> = types.get(type_tail(name)).cloned().unwrap_or_default();
+    let find_type = |name: &str, near_file: &str| -> String {
+        let all = types.get(type_tail(name)).map_or(&[][..], Vec::as_slice);
         // D-162: `Item/Builder` keeps the `Builder` nested in an `Item`, and, with none, the
         // namesakes it could not tell apart.
         let quals: Vec<&str> = name.split('/').rev().skip(1).collect();
-        let near_file = id_file.get(near).map_or("", String::as_str);
         // D-166: a qualifier past the owners spells the package, and a single-type import of
         // the first name fixes the type it means (upstream #5185).
         let first = name.split('/').next().unwrap_or("");
@@ -1857,12 +1865,19 @@ pub(crate) fn resolve_java_chains(
             }
             Some(hit)
         };
-        let fit: Vec<(String, usize)> = defs
-            .iter()
+        // With no qualifier and no import each one fits, and the near file picks.
+        let all: Vec<&String> = if all.len() > 1 && quals.is_empty() && want.is_empty() {
+            let own = in_file.get(&(type_tail(name), near_file));
+            own.cloned().unwrap_or_default()
+        } else {
+            all.iter().collect()
+        };
+        let fit: Vec<(String, usize)> = all
+            .into_iter()
             .filter_map(|d| depth(d).map(|h| (d.clone(), h)))
             .collect();
         let best = fit.iter().map(|f| f.1).max().unwrap_or(0);
-        defs = fit
+        let mut defs: Vec<String> = fit
             .into_iter()
             .filter(|f| f.1 == best)
             .map(|f| f.0)
@@ -1884,6 +1899,15 @@ pub(crate) fn resolve_java_chains(
             return defs.swap_remove(0);
         }
         String::new()
+    };
+    // The answer by name and near file: a name such as `Builder` has many definitions.
+    let named: RefCell<HashMap<(String, String), String>> = RefCell::default();
+    let type_named = |name: &str, near: &str| -> String {
+        let near_file = id_file.get(near).map_or("", String::as_str);
+        let mut named = named.borrow_mut();
+        (named.entry((name.to_string(), near_file.to_string())))
+            .or_insert_with(|| find_type(name, near_file))
+            .clone()
     };
     let jvm_bases = |t: &str| -> Option<Vec<String>> {
         if edged_super.contains(t) {
@@ -1926,11 +1950,13 @@ pub(crate) fn resolve_java_chains(
         }
         String::new()
     };
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, p) in &parent {
+        children.entry(p).or_default().push(id);
+    }
     let nested_in = |t: &str, name: &str| -> Option<String> {
-        let mut hit = parent
-            .iter()
-            .filter(|(id, p)| **p == t && node_label.get(**id) == Some(&name));
-        let first = hit.next()?.0;
+        let mut hit = (children.get(t)?.iter()).filter(|id| node_label.get(**id) == Some(&name));
+        let first = hit.next()?;
         hit.next().is_none().then(|| first.to_string())
     };
     let chain_type = |enc: &str, caller: &str| -> String {
