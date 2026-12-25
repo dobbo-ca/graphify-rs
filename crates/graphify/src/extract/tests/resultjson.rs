@@ -198,6 +198,7 @@ fn full() -> Result {
                 spec: s(4),
                 loc: line(5),
                 in_func: true,
+                lost: 2,
             },
             ImportAlias {
                 local: s(6),

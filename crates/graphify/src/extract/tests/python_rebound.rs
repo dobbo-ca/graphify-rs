@@ -1,0 +1,297 @@
+//! D-366 (#860): the import that a module leaves a name bound to; upstream
+//! `tests/test_python_package_reexport_module_call.py` (#6030, #6079) and the annotation cases of
+//! `tests/test_python_external_import_calls.py` (#6176).
+
+use crate::extract::{file_from_bytes, resolve};
+use crate::model::{Extraction, Relation};
+
+const CORE: &str = "class Engine:\n    pass\n\n\ndef helper():\n    return 1\n";
+const ALT: &str = "def helper():\n    return 3\n";
+const DEF: &str = "def helper():\n    return 0\n";
+const IMPORT: &str = "from .core import helper\n";
+const TYPING: &str = "from typing import TYPE_CHECKING\n\n";
+const MODELS: &str = "class Config: pass\nclass Local: pass\nclass Request: pass\n";
+
+fn graph(srcs: &[(&str, &str)]) -> Extraction {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = srcs
+        .iter()
+        .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(f, _)| (*f).to_string()).collect();
+    resolve(&results, &files, 1)
+}
+
+/// The file of every callee of `go()` in main.py, but for `load()`.
+fn callees(init: &str, main: &str) -> Vec<String> {
+    let ext = graph(&[
+        ("pkg/__init__.py", init),
+        ("pkg/core.py", CORE),
+        ("pkg/alt.py", ALT),
+        ("main.py", main),
+    ]);
+    let calls = ext.edges.iter().filter(|e| e.relation == Relation::CALLS);
+    let mut v: Vec<String> = calls
+        .filter(|e| e.source.ends_with("_go"))
+        .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
+        .map(|n| format!("{}:{}", n.source_file, n.label))
+        .collect();
+    v.sort();
+    let load = v.iter().position(|c| c == "pkg/__init__.py:load()");
+    v.remove(load.expect("the control call"));
+    v
+}
+
+#[test]
+fn test_a_name_resolves_to_what_the_package_leaves_it_bound_to() {
+    let imp = |rest: &str| format!("{IMPORT}{rest}");
+    let tc = |rest: &str| format!("{TYPING}{rest}");
+    let (core, alt, init) = ("pkg/core.py", "pkg/alt.py", "pkg/__init__.py");
+    let cases: Vec<(String, &str)> = vec![
+        (format!("{DEF}\n\n{IMPORT}"), core),
+        (imp(&format!("\n\n{DEF}")), init),
+        (
+            format!("try:\n    {IMPORT}except ImportError:\n    def helper():\n        return 0\n"),
+            core,
+        ),
+        (
+            format!("{DEF}\n\ntry:\n    {IMPORT}except ImportError:\n    pass\n"),
+            core,
+        ),
+        (
+            format!("try:\n    {IMPORT}except ImportError:\n    helper = None\n"),
+            core,
+        ),
+        (imp("\nhelper = print\n"), ""),
+        (imp("\nversion, helper = 1, print\n"), ""),
+        (format!("helper = None\n{IMPORT}"), core),
+        (imp("\nhelper: object\n"), core),
+        (tc(&format!("if TYPE_CHECKING:\n    {IMPORT}")), ""),
+        (
+            tc(&format!("\n{DEF}\n\nif TYPE_CHECKING:\n    {IMPORT}")),
+            init,
+        ),
+        (
+            tc(&format!(
+                "if TYPE_CHECKING:\n    helper = None\nelse:\n    {IMPORT}"
+            )),
+            core,
+        ),
+        (format!("class Box:\n    {IMPORT}"), ""),
+        (imp("import json as helper\n"), ""),
+        (imp("from . import alt as helper\n"), ""),
+        (imp("for helper in []:\n    pass\n"), ""),
+        (imp("with open(__file__) as helper:\n    pass\n"), ""),
+        (
+            imp("try:\n    pass\nexcept Exception as helper:\n    pass\n"),
+            "",
+        ),
+        (imp("del helper\n"), ""),
+        (imp("if (helper := None):\n    pass\n"), ""),
+        (imp("names = [(helper := v) for v in []]\n"), ""),
+        (imp("helper += 1\n"), ""),
+        (imp("first, *helper = [1, 2]\n"), ""),
+        (imp("match 1:\n    case helper:\n        pass\n"), ""),
+        (
+            imp("match 1:\n    case [first, *helper]:\n        pass\n"),
+            "",
+        ),
+        (imp("match 1:\n    case {'k': helper}:\n        pass\n"), ""),
+        (
+            imp("match 1:\n    case Box(size=helper):\n        pass\n"),
+            "",
+        ),
+        (imp("match 1:\n    case 1 as helper:\n        pass\n"), ""),
+        (imp("from .alt import helper\n"), alt),
+        (imp("names = [helper for helper in []]\n"), core),
+        (imp("f = lambda: (helper := 1)\n"), core),
+        (
+            imp("def setup():\n    helper = 1\n    return helper\n"),
+            core,
+        ),
+        (imp("class Box:\n    helper = None\n"), core),
+        (
+            tc(&imp(
+                "if TYPE_CHECKING:\n    from .alt import helper\n",
+            )),
+            core,
+        ),
+        (imp("import os.helper\n"), core),
+        (imp("match 1:\n    case helper():\n        pass\n"), core),
+        (
+            imp("match 1:\n    case Color.helper | _:\n        pass\n"),
+            core,
+        ),
+        (
+            format!("try:\n    {IMPORT}except ImportError:\n    from .alt import helper\n"),
+            core,
+        ),
+        (
+            format!("import sys\nif sys.x:\n    {IMPORT}else:\n    from .alt import helper\n"),
+            "",
+        ),
+        (
+            format!("import sys\nif sys.x:\n    {IMPORT}elif sys.y:\n    from .alt import helper\n"),
+            "",
+        ),
+        (
+            format!(
+                "import sys\nmatch sys.x:\n    case 'win32':\n        {IMPORT}    case _:\n        from .alt import helper\n"
+            ),
+            "",
+        ),
+        (
+            "import os\nif os.x:\n    from .alt import helper\nelse:\n    try:\n        from ._speedups import helper\n    except ImportError:\n        from .alt import helper\n".into(),
+            alt,
+        ),
+        // Not as upstream, which has no edge: the module of the `try` is not in the corpus.
+        (
+            "try:\n    from ._speedups import helper\nexcept ImportError:\n    from .alt import helper\n".into(),
+            alt,
+        ),
+        (
+            format!("import sys\nif sys.x:\n    {IMPORT}    from .alt import helper\n"),
+            alt,
+        ),
+        (
+            format!("for _ in []:\n    {IMPORT}else:\n    from .alt import helper\n"),
+            alt,
+        ),
+        (
+            tc(&format!("if TYPE_CHECKING and DEBUG:\n    {IMPORT}")),
+            "",
+        ),
+        (
+            tc(&format!("if TYPE_CHECKING or DEBUG:\n    {IMPORT}")),
+            core,
+        ),
+        (
+            "def setup():\n    from .core import helper\n    return helper()\n".into(),
+            "",
+        ),
+    ];
+    let module = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n";
+    let name = "from pkg import helper, load\n\n\ndef go():\n    load()\n    return helper()\n";
+    let mut wrong = Vec::new();
+    for (init, file) in cases {
+        let init = format!("{init}\n\ndef load():\n    return 2\n");
+        let want: Vec<String> = (!file.is_empty())
+            .then(|| format!("{file}:helper()"))
+            .into_iter()
+            .collect();
+        for main in [module, name] {
+            let got = callees(&init, main);
+            if got != want {
+                wrong.push(format!("{main}\n{init}\n{got:?}, not {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n----\n"));
+}
+
+#[test]
+fn test_a_type_alias_rebinds_a_reexport() {
+    for alias in ["type helper = list\n", "type helper[T] = list[T]\n"] {
+        let init = format!("{IMPORT}{alias}\n\ndef load():\n    return 2\n");
+        let main = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n";
+        assert_eq!(callees(&init, main), ["pkg/__init__.py:helper"]);
+    }
+}
+
+/// The file and label of the target of every reference out of app.py.
+fn refs(app: &str, models: &str) -> Vec<String> {
+    let ext = graph(&[("app.py", app), (models, MODELS)]);
+    (ext.edges.iter())
+        .filter(|e| e.relation == Relation::REFERENCES && e.source_file.to_string() == "app.py")
+        .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
+        .map(|n| format!("{}:{}", n.source_file, n.label))
+        .collect()
+}
+
+#[test]
+fn test_an_annotation_respects_an_external_import() {
+    let sig = "def handler(req: Request) -> list[Request]: pass\n";
+    for (import, sig, want) in [
+        ("from fastapi import Request", sig, ":Request"),
+        ("from fastapi import Incoming as Request", sig, ":Request"),
+        (
+            "if TYPE_CHECKING:\n    from fastapi import Request",
+            sig,
+            ":Request",
+        ),
+        ("from models import Request", sig, "models.py:Request"),
+        ("", sig, "models.py:Request"),
+        (
+            "import fastapi",
+            "def f(x: fastapi.Request): pass\n",
+            ":Request",
+        ),
+        (
+            "import fastapi.requests",
+            "def f(x: fastapi.requests.Request): pass\n",
+            ":Request",
+        ),
+        (
+            "import fastapi as f",
+            "def f(x: f.Request): pass\n",
+            ":Request",
+        ),
+        (
+            "from ext import api as f",
+            "def f(x: f.Request): pass\n",
+            ":Request",
+        ),
+        (
+            "import models as m",
+            "def f(x: m.Request): pass\n",
+            "models.py:Request",
+        ),
+    ] {
+        let got = refs(&format!("{import}\n{sig}"), "models.py");
+        assert!(
+            !got.is_empty() && got.iter().all(|t| t == want),
+            "{import}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_an_annotation_finds_a_package_under_another_source_root() {
+    let lib = "lib/pkg/__init__.py";
+    for app in [
+        "from pkg import Request\ndef handle(req: Request): pass\n",
+        "import pkg\ndef handle(req: pkg.Request): pass\n",
+    ] {
+        assert_eq!(refs(app, lib), [format!("{lib}:Request")], "{app}");
+    }
+}
+
+#[test]
+fn test_an_annotation_follows_a_module_rebinding() {
+    let after = "from __future__ import annotations\nfrom ext import Config\n";
+    let sig = "def handle(c: Config): pass\n";
+    for (binding, want) in [
+        ("def Config(): pass\n", "app.py:Config()"),
+        ("if True:\n    class Config: pass\n", "app.py:Config"),
+        (
+            "import models\nConfig = models.Config\n",
+            "models.py:Config",
+        ),
+        (
+            "from models import Local\nConfig = Local\n",
+            "models.py:Local",
+        ),
+        (
+            "from models import Local\nConfig = Local\nclass Config: pass\n",
+            "app.py:Config",
+        ),
+        ("Config = make()\n", ":Config"),
+    ] {
+        for app in [
+            format!("{after}{sig}{binding}"),
+            format!("{after}{binding}{sig}"),
+        ] {
+            assert_eq!(refs(&app, "models.py"), [want], "{app}");
+        }
+    }
+}

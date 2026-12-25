@@ -121,7 +121,17 @@ pub struct ImportAlias {
     pub spec: String,
     pub loc: Loc,
     pub in_func: bool,
+    /// Python (D-366): how the module leaves the name: 0, bound to this import, or one of
+    /// [`PY_REBOUND`], [`PY_TYPE_ONLY`] and [`PY_FALLBACK`].
+    pub lost: u32,
 }
+
+/// D-366: a later statement of the module binds the name again.
+pub(crate) const PY_REBOUND: u32 = 1;
+/// D-366: the import is under `if TYPE_CHECKING:` and never runs.
+pub(crate) const PY_TYPE_ONLY: u32 = 2;
+/// D-366: an `except` clause imports what the `try` body could not.
+pub(crate) const PY_FALLBACK: u32 = 3;
 
 gostd::json_fields!(decode ImportAlias, "extract.ImportAlias", {
     local => "Local",
@@ -130,6 +140,7 @@ gostd::json_fields!(decode ImportAlias, "extract.ImportAlias", {
     spec => "Spec",
     loc => "Loc",
     in_func => "InFunc" omitempty,
+    lost => "Lost" omitempty,
 });
 
 /// Go `extract.TypeRef`.

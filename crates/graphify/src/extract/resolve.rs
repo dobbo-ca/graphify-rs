@@ -24,8 +24,8 @@ use super::dispatch::{
     resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
 };
 use super::extract::{
-    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, Result, TypeRef,
-    is_kotlin,
+    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
+    PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
@@ -992,12 +992,15 @@ fn resolve_all(
 
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::new();
+    let mut in_body: HashSet<Key2> = HashSet::new();
     let mut py_imps: HashMap<&str, &[Imp]> = HashMap::new();
     let mut classes: HashSet<&str> = HashSet::new();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
                 reexports.entry(k2(&r.file, &a.local)).or_default().push(a);
+            } else {
+                in_body.insert(k2(&r.file, &a.local));
             }
         }
         if r.file.ends_with(".py") {
@@ -1044,6 +1047,7 @@ fn resolve_all(
         local: &local,
         owner: &owner,
         reexports: &reexports,
+        in_body: &in_body,
         methods: &typed_methods,
         nested: &nested,
         classes: &classes,
@@ -1408,7 +1412,7 @@ fn resolve_all(
                 let mut hits: Vec<String> = (t.qual.split(' '))
                     .filter_map(|from| from.split_once(':'))
                     .filter(|(_, name)| !name.starts_with('_'))
-                    .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
+                    .map(|(spec, name)| py.symbol_or_type(&r.file, spec, name, py_use_mods))
                     .filter(|id| {
                         classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
                     })
@@ -1625,6 +1629,17 @@ fn resolve_all(
                 } else if !type_defs(own, &name, &id_file).is_empty() && !c_fam {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
+                    // D-366: `from ext import N`, then `def N()`: the annotation reads the def.
+                    if is_ref
+                        && !t.deco
+                        && t.qual.is_empty()
+                        && !t.scoped
+                        && let [id] = type_defs(own, &name, &id_file).as_slice()
+                        && let Some(as_) = alias.get(name.as_str())
+                        && as_.iter().any(|a| a.lost == PY_REBOUND)
+                    {
+                        tgt = id.to_string();
+                    }
                 } else if t.qual.is_empty() && !t.scoped && py_alias.contains(&k2(&t.file, &name)) {
                     // D-366 (#391): a type alias of this file is no class of another.
                     stub_only = true;
@@ -1836,6 +1851,15 @@ fn resolve_all(
                             || stem_name(f) == a.module_stem
                             || path::base(&path::dir(f)) == a.module_stem
                 }) {
+                    tgt.clear();
+                }
+                // D-366: an annotation names what the import does, also outside the corpus.
+                if !tgt.is_empty()
+                    && is_ref
+                    && !t.deco
+                    && t.file.ends_with(".py")
+                    && py.outside(r, t, text(&id_file, &tgt))
+                {
                     tgt.clear();
                 }
                 // D-393: several declarations of one C# type.
@@ -2201,7 +2225,7 @@ fn resolve_all(
                         });
                     }
                 }
-                let tgt = py.symbol(&r.file, &a.spec, &a.imported, &mut py_mod);
+                let tgt = py.symbol_or_type(&r.file, &a.spec, &a.imported, &mut py_mod);
                 if tgt.is_empty() || text(&id_file, &tgt) == r.file || seen.contains(&tgt) {
                     continue;
                 }
@@ -6043,6 +6067,14 @@ impl<'a> Binder<'a, '_> {
                     {
                         continue;
                     }
+                    let called = if from { name } else { c.callee.as_str() };
+                    if tgt.is_empty()
+                        && from == c.recv.is_empty()
+                        && typed.is_empty()
+                        && self.py.bound_elsewhere(&r.file, spec, called)
+                    {
+                        continue;
+                    }
                     if !tgt.is_empty() {
                         // #679: a typed receiver is inferred, as by name.
                         conf = if ind || !typed.is_empty() {
@@ -8634,6 +8666,8 @@ struct Py<'a> {
     owner: &'a HashMap<Text, Text>,
     /// file, name -> the module-level from-imports of the name, in order
     reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
+    /// D-366: file, name -> a function or class body of the file has a from-import of the name.
+    in_body: &'a HashSet<Key2>,
     methods: &'a NamesIn,
     nested: &'a HashSet<Text>,
     /// D-235: the classes, by id.
@@ -8655,45 +8689,104 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
+        self.follow(from, spec, name, false, mods, &mut HashSet::new())
+    }
+
+    /// D-366: [`Self::symbol`], or what an import under `if TYPE_CHECKING:` binds the name to.
+    fn symbol_or_type(
+        &self,
+        from: &str,
+        spec: &str,
+        name: &str,
+        mods: &mut HashMap<Key2, String>,
+    ) -> String {
+        self.follow(from, spec, name, true, mods, &mut HashSet::new())
+    }
+
+    fn follow(
+        &self,
+        from: &str,
+        spec: &str,
+        name: &str,
+        types: bool,
+        mods: &mut HashMap<Key2, String>,
+        seen: &mut HashSet<Key2>,
+    ) -> String {
+        let key = k2(from, spec);
+        let f = match mods.get(&key) {
+            Some(f) => f.clone(),
+            None => {
+                let f = resolve_py_module(from, spec, self.corpus);
+                mods.insert(key, f.clone());
+                f
+            }
+        };
+        if f.is_empty() {
+            return String::new();
+        }
+        let key = k2(&f, name);
+        let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+        // A cycle of re-exports names nothing.
+        let aliases = if seen.insert(key) { aliases } else { &[] };
+        // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
+        let mut bound = |lost: u32| -> Option<String> {
+            let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
+                .map(|a| self.follow(&f, &a.spec, &a.imported, types, mods, seen))
+                .filter(|id| !id.is_empty())
+                .collect();
+            hits.sort_by(Ord::cmp);
+            hits.dedup();
+            (hits.len() < 2).then(|| hits.pop().unwrap_or_default())
+        };
+        // An import that the module leaves bound comes before a definition of its own.
+        match bound(0) {
+            Some(id) if id.is_empty() => {}
+            hit => return hit.unwrap_or_default(),
+        }
+        // A method or a nested type of that name is not what the import binds.
+        let (mut hit, mut n) = ("", 0);
+        for id in ids2(self.local, &f, name) {
+            if text(self.owner, id).is_empty() {
+                (hit, n) = (id, n + 1);
+            }
+        }
+        if n > 0 {
+            return if n > 1 {
+                String::new()
+            } else {
+                hit.to_string()
+            };
+        }
+        let mut id = bound(PY_FALLBACK).unwrap_or_default();
+        if id.is_empty() && types {
+            id = bound(PY_TYPE_ONLY).unwrap_or_default();
+        }
+        id
+    }
+
+    /// D-366: whether the module `spec`, which has no one definition for `name`, binds the name
+    /// to something else, to one of several, or only in a function: no namesake is meant.
+    fn bound_elsewhere(&self, from: &str, spec: &str, name: &str) -> bool {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
         let mut seen: HashSet<Key2> = HashSet::new();
-        loop {
-            let key = k2(&from, &spec);
-            let f = match mods.get(&key) {
-                Some(f) => f.clone(),
-                None => {
-                    let f = resolve_py_module(&from, &spec, self.corpus);
-                    mods.insert(key, f.clone());
-                    f
-                }
-            };
-            if f.is_empty() {
-                return String::new();
-            }
-            // A method or a nested type of that name is not what the import binds.
-            let (mut hit, mut n) = ("", 0);
-            for id in ids2(self.local, &f, &name) {
-                if text(self.owner, id).is_empty() {
-                    (hit, n) = (id, n + 1);
-                }
-            }
-            if n > 0 {
-                return if n > 1 {
-                    String::new()
-                } else {
-                    hit.to_string()
-                };
-            }
+        while let Some(f) = self.module(&from, &spec) {
             let key = k2(&f, &name);
-            let Some(a) = self.reexports.get(&key).and_then(|a| a.last()) else {
-                return String::new();
+            let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+            let mut live = all.iter().filter(|a| matches!(a.lost, 0 | PY_FALLBACK));
+            let Some(a) = live.next() else {
+                return !all.is_empty() || self.in_body.contains(&key);
             };
-            // A cycle of re-exports names nothing.
-            if !seen.insert(key) {
-                return String::new();
+            let sub = format!(
+                "{}.{}",
+                a.spec.strip_suffix('.').unwrap_or(&a.spec),
+                a.imported
+            );
+            if live.next().is_some() || self.module(&f, &sub).is_some() || !seen.insert(key) {
+                return true;
             }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
         }
+        false
     }
 
     /// D-235: the file of the module `spec` that the file `from` imports.
@@ -8719,7 +8812,12 @@ impl Py<'_> {
         if def.is_some() || self.reexports.contains_key(&key) {
             // A definition and an import of one name (`except ImportError: class conn`) must agree.
             let as_ = self.reexports.get(&key).into_iter().flatten();
-            let from = as_.map(|a| self.imported(file, a, seen));
+            // D-366: a name bound again is not what the import names, but still no namesake of a
+            // name from outside the corpus.
+            let from = as_.map(|a| match self.imported(file, a, seen) {
+                PyName::Def(_) | PyName::Module(_) if a.lost == PY_REBOUND => PyName::Unknown,
+                n => n,
+            });
             let plain = self.plain(file, &[name]).into_iter().map(|(n, _)| n);
             return agreed(def.into_iter().chain(from).chain(plain).collect());
         }
@@ -8856,6 +8954,47 @@ impl Py<'_> {
             hit if new && (!bare || hit == PyName::External) => Some(String::new()),
             _ => None,
         }
+    }
+
+    /// D-366 (upstream #6176): whether the imports of `r` that bind the first name of the type
+    /// reference `t` all name modules from outside the corpus, and none of them can be `file`, a
+    /// module under a root the importer does not see.
+    fn outside(&self, r: &Result, t: &TypeRef, file: &str) -> bool {
+        let (first, rest) = t.qual.split_once('.').unwrap_or((&t.qual, ""));
+        let bare = first.is_empty();
+        let first = if bare { t.name.as_str() } else { first };
+        let from = (r.import_aliases.iter())
+            .filter(|a| a.in_func == t.scoped && a.local == first)
+            .map(|a| match bare {
+                true => a.spec.clone(),
+                false => format!("{}.{}", a.spec, a.imported),
+            });
+        let plain = (r.imps.iter().filter(|im| !im.from_import && !t.scoped))
+            .filter(|im| match im.binds.as_slice() {
+                [] => im.spec.split('.').next() == Some(first),
+                b => contains(b, first),
+            })
+            // `import a.b` binds a, `import a.b as m` binds a.b.
+            .map(|im| {
+                if im.binds.is_empty() {
+                    first.to_string()
+                } else {
+                    im.spec.clone()
+                }
+            });
+        let mut mods = from.chain(plain).peekable();
+        mods.peek().is_some()
+            && mods.all(|m| {
+                let whole = if rest.is_empty() {
+                    m.clone()
+                } else {
+                    format!("{m}.{rest}")
+                };
+                !m.starts_with('.')
+                    && self.module(&r.file, &m).is_none()
+                    && self.module(&r.file, &whole).is_none()
+                    && !py_file_is_module(file, &whole)
+            })
     }
 
     /// D-235: whether the receiver `recv` of `r` is a name from outside the corpus, unless a
