@@ -2382,16 +2382,41 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
 
 /// Go `cmdExport`: `export <graphml|dot|csv|okf|neo4j|falkordb> [path]` (`run` checks the format is there).
 /// Upstream's `--graph PATH` (#412) reads that graph.json and writes beside it.
+/// `neo4j|falkordb --push URI [--user U] [--password P]` loads a running database instead.
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
+    // An option before the format would make its value the folder, which is printed back.
+    if format.starts_with('-') {
+        let name = format.split('=').next().unwrap_or_default();
+        w!(stderr, "error: unknown export option: {name}\n")?;
+        return Err(Error::Exit(2));
+    }
     let (mut root, mut graph) = (".", None);
+    let (mut push, mut user, mut password) = (None, None, None);
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
-        if a == "--graph" {
+        if a == "--push" {
+            push = rest.next().cloned();
+        } else if a == "--user" {
+            user = rest.next().cloned();
+        } else if a == "--password" {
+            password = rest.next().cloned();
+        } else if let Some(v) = a.strip_prefix("--push=") {
+            push = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--user=") {
+            user = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--password=") {
+            password = Some(v.to_string());
+        } else if a == "--graph" {
             graph = rest.next().cloned();
         } else if let Some(v) = a.strip_prefix("--graph=") {
             graph = Some(v.to_string());
+        } else if a.starts_with('-') {
+            // By name only: the value may be a password, and a folder is printed back.
+            let name = a.split('=').next().unwrap_or_default();
+            w!(stderr, "error: unknown export option: {name}\n")?;
+            return Err(Error::Exit(2));
         } else if root == "." {
             root = a;
         }
@@ -2437,6 +2462,26 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             export::csv_from_json(jp, Path::new(&nodes), Path::new(&edges)).map_err(msg)?;
             w!(stdout, "wrote {nodes} and {edges}\n")
         }
+        "neo4j" | "falkordb" if push.is_some() => {
+            let neo4j = format == "neo4j";
+            let (name, var) = if neo4j {
+                ("Neo4j", "NEO4J_PASSWORD")
+            } else {
+                ("FalkorDB", "FALKORDB_PASSWORD")
+            };
+            // The environment keeps the password off the command line.
+            let password = password
+                .or_else(|| std::env::var(var).ok())
+                .filter(|p| !p.is_empty());
+            let (uri, user) = (push.unwrap_or_default(), user.as_deref());
+            let sent = if neo4j {
+                export::push_to_neo4j(jp, &uri, user, password.as_deref())
+            } else {
+                export::push_to_falkordb(jp, &uri, user, password.as_deref())
+            };
+            let (nodes, edges) = sent.map_err(msg)?;
+            w!(stdout, "Pushed to {name}: {nodes} nodes, {edges} edges\n")
+        }
         "neo4j" | "falkordb" => {
             let out = join(&[&out_dir, "cypher.txt"]);
             export::cypher_from_json(jp, Path::new(&out)).map_err(msg)?;
@@ -2448,7 +2493,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             } else {
                 w!(
                     stdout,
-                    "cypher.txt written ({out}) - statements are OpenCypher. FalkorDB's GRAPH.QUERY runs one statement at a time (no bulk script import).\n"
+                    "cypher.txt written ({out}) - statements are OpenCypher. FalkorDB's GRAPH.QUERY runs one statement at a time (no bulk script import), so load a graph with: graphify export falkordb --push falkordb://localhost:6379\n"
                 )
             }
         }

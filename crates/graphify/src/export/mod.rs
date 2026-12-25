@@ -6,6 +6,7 @@ mod export;
 mod formats;
 mod okf;
 mod oldnodes;
+mod push;
 
 pub use cypher::cypher_from_json;
 pub use export::{
@@ -14,6 +15,7 @@ pub use export::{
 };
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
 pub use okf::okf_from_json;
+pub use push::{push_to_falkordb, push_to_neo4j};
 
 #[cfg(test)]
 mod tests;

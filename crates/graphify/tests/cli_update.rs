@@ -130,6 +130,26 @@ fn test_update_rejects_unknown_option_and_export_takes_graph() {
     assert!(read(&r.join("graphify-out/graph.graphml")).contains("F()"));
 }
 
+// `--password=x` and `--push=uri` were taken for the folder and printed back, password and all.
+#[test]
+fn test_export_reads_equals_options_and_prints_no_credential() {
+    let root = TempDir::new();
+    let r = root.path();
+    let push = "--push=bolt://u:hunter2@192.0.2.1:7687";
+    let args = ["export", "neo4j", "--password=hunter2", push];
+    let none = run_in(r, &args, &[("GRAPHIFY_OUT", "")]);
+    assert!(!none.stderr.contains("hunter2"), "{}", none.stderr);
+    root.write("graphify-out/graph.json", r#"{"nodes":[],"links":[]}"#);
+    let far = run_in(r, &args, &[("GRAPHIFY_OUT", "")]);
+    assert!(far.stderr.contains("not a loopback"), "{}", far.stderr);
+    assert!(!far.stderr.contains("hunter2"), "{}", far.stderr);
+    let typo = run_in(r, &["export", "neo4j", "--pasword=hunter2"], &[]);
+    assert_eq!(typo.code, Some(2));
+    assert_eq!(typo.stderr, "error: unknown export option: --pasword\n");
+    let first = run_in(r, &["export", "--password=hunter2", "neo4j"], &[]);
+    assert_eq!(first.stderr, "error: unknown export option: --password\n");
+}
+
 // #542: the cached wrapper module keeps its null-label inputs, so an update that re-extracts only
 // the caller composes the same computed_name as a clean build.
 #[test]

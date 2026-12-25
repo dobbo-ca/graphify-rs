@@ -10,6 +10,7 @@ mod export;
 mod formats;
 mod okf;
 mod oldnodes;
+mod push;
 mod stream;
 
 /// The encoder fan-out the tests give `to_json` (Go: `runtime.GOMAXPROCS`).
