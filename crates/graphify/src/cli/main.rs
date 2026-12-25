@@ -731,7 +731,8 @@ pub(crate) fn assemble_with(
         }
     });
 
-    let mut results = Vec::with_capacity(files.len());
+    // Room for the Cargo and manifest results: a growing vector holds its old block too (#764).
+    let mut results = Vec::with_capacity(files.len() + 2);
     let mut new_cache = Hashes::new();
     let mut new_stat = StatIndex::new();
     let mut stats = AssembleStats::default();
