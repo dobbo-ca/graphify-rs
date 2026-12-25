@@ -244,3 +244,16 @@ fn test_extract_cpp_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+/// #371: a call is in a local class when a class or function in the body holds it, not the body
+/// itself, and not when it only comes after one.
+#[test]
+fn a_receiver_in_a_local_class_gets_no_type() {
+    let src = "void f(A& a) {\n  a.x();\n  struct L { void g(A& a) { a.y(); } };\n  a.z();\n}\n";
+    let r = crate::extract::file_from_bytes("a.cpp", src.as_bytes());
+    let x: Vec<&str> = (r.cpp_types.iter())
+        .filter(|t| t.starts_with("X\ta_cpp_f\t"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(x, ["X\ta_cpp_f\t4\ta"]);
+}
