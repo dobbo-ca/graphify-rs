@@ -2626,6 +2626,8 @@ impl Py<'_> {
         if PY_TYPE_SKIP.contains(name) || self.py_type_vars.contains(name) {
             refs.truncate(before);
         } else {
+            // The syntax has the context under the name as written.
+            t.context = super::type_context::context_at(t.loc, &t.name).into();
             (t.qual, t.name) = (qual.into(), name.into());
         }
     }
@@ -2891,7 +2893,7 @@ fn py_module_paths(root: Node<'_>, src: &[u8]) -> PyPaths {
 }
 
 /// D-366: the part of an `if`, `match` or `try` that holds a statement.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PyPart {
     /// One of the branches of an `if` or `match`, by its start.
     Branch(u32),
@@ -3011,38 +3013,80 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
     out
 }
 
+/// D-366: how many bindings of one name are in a part of the module, and how many are imports.
+#[derive(Clone, Copy, Default)]
+struct PyCount {
+    all: usize,
+    imports: usize,
+}
+
+impl PyCount {
+    fn add(&mut self, b: &PyBinding) {
+        self.all += 1;
+        self.imports += usize::from(b.import);
+    }
+}
+
 /// D-366 (upstream `_python_import_stays_bound`): each import of the module that is not what
 /// leaves its name bound, as `ImportAlias::lost`.
 fn py_lost_imports(root: Node<'_>, src: &[u8]) -> HashMap<(u32, String), u32> {
     let mut out = HashMap::new();
-    for (name, all) in py_module_bindings(root, src) {
-        for (at, place) in all.iter().filter(|b| b.import).map(|b| (b.at, &b.place)) {
-            // The parts of one statement that hold the import and `b`, when they differ.
-            let apart = |b: &PyBinding, test: &dyn Fn(PyPart, PyPart) -> bool| {
-                place.parts.iter().any(|(st, own)| {
-                    let other = b.place.parts.iter().find(|(s, _)| s == st);
-                    other.is_some_and(|(_, other)| own != other && test(*own, *other))
-                })
-            };
-            let fallback = |own, other| matches!((own, other), (PyPart::Except(_), PyPart::Try));
-            let rebinds = |b: &&PyBinding| {
-                b.at > at
-                    && !b.place.type_only
-                    // The `except` of the import's own `try` runs when the import fails.
-                    && !apart(b, &|_, other| matches!(other, PyPart::Except(_)))
-                    // One branch of two runs.
-                    && !(b.import && apart(b, &|own, _| matches!(own, PyPart::Branch(_))))
-            };
-            let lost = if place.type_only {
-                PY_TYPE_ONLY
-            } else if all.iter().any(|b| rebinds(&b)) {
-                PY_REBOUND
-            } else if all.iter().any(|b| apart(b, &fallback)) {
-                PY_FALLBACK
-            } else {
+    for (name, mut all) in py_module_bindings(root, src) {
+        if !all.iter().any(|b| b.import) {
+            continue;
+        }
+        // The `try` statements whose body binds the name.
+        let tried: HashSet<u32> = (all.iter().flat_map(|b| &b.place.parts))
+            .filter(|(_, part)| *part == PyPart::Try)
+            .map(|(st, _)| *st)
+            .collect();
+        // The bindings after the one in work that run: all, those in each part of a statement,
+        // those in all its branches or `except` clauses.
+        let mut later = 0;
+        let mut in_part: HashMap<(u32, PyPart), PyCount> = HashMap::new();
+        let mut in_all: HashMap<u32, PyCount> = HashMap::new();
+        all.sort_by_key(|b| std::cmp::Reverse(b.at));
+        for b in &all {
+            let parts = &b.place.parts;
+            if b.import {
+                // Two places differ in the part of one statement at most, so none counts twice.
+                let excused = parts.iter().map(|(st, own)| {
+                    let all = in_all.get(st).copied().unwrap_or_default();
+                    let same = in_part.get(&(*st, *own)).copied().unwrap_or_default();
+                    match own {
+                        // One branch of two runs.
+                        PyPart::Branch(_) => all.imports - same.imports,
+                        PyPart::Except(_) => all.all - same.all,
+                        // The `except` of the import's own `try` runs when the import fails.
+                        PyPart::Try | PyPart::After => all.all,
+                    }
+                });
+                let rebound = later > excused.sum::<usize>();
+                let fallback = (parts.iter())
+                    .any(|(st, own)| matches!(own, PyPart::Except(_)) && tried.contains(st));
+                let lost = if b.place.type_only {
+                    PY_TYPE_ONLY
+                } else if rebound {
+                    PY_REBOUND
+                } else if fallback {
+                    PY_FALLBACK
+                } else {
+                    0
+                };
+                if lost != 0 {
+                    out.insert((b.at, name.clone()), lost);
+                }
+            }
+            if b.place.type_only {
                 continue;
-            };
-            out.insert((at, name.clone()), lost);
+            }
+            later += 1;
+            for (st, part) in parts {
+                in_part.entry((*st, *part)).or_default().add(b);
+                if matches!(part, PyPart::Branch(_) | PyPart::Except(_)) {
+                    in_all.entry(*st).or_default().add(b);
+                }
+            }
         }
     }
     out
