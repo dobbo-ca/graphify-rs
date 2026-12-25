@@ -578,7 +578,7 @@ impl Global {
             .map(|id| (text(&g.nodes[id], "label"), id))
             .filter(|(label, _)| !label.is_empty())
             .collect();
-        let remap: HashMap<String, String> = src
+        let mut remap: HashMap<String, String> = src
             .ids
             .iter()
             .filter(|id| sourceless(&src.nodes[*id]))
@@ -589,9 +589,26 @@ impl Global {
             .collect();
         let added = src.ids.len() - remap.len();
         let edge_count = src.edges.len();
+        let marked = |a: &Attrs| matches!(a.get("external"), Some(Value::Bool(true)));
         for id in &src.ids {
-            if !remap.contains_key(id) {
-                g.add_node(id, src.nodes.remove(id).unwrap_or_default());
+            if remap.contains_key(id) {
+                continue;
+            }
+            let mut attrs = src.nodes.remove(id).unwrap_or_default();
+            // An `external` stub keeps its bare id, which a stub `prune` kept for another
+            // repo's link may hold under another label: the incoming one takes the prefix.
+            if marked(&attrs)
+                && g.nodes
+                    .get(id)
+                    .is_some_and(|a| !marked(a) && text(a, "label") != text(&attrs, "label"))
+            {
+                let to = format!("{tag}::{id}");
+                attrs.insert("repo".to_string(), string(tag));
+                attrs.insert("local_id".to_string(), string(id.as_str()));
+                g.add_node(&to, attrs);
+                remap.insert(id.clone(), to);
+            } else {
+                g.add_node(id, attrs);
             }
         }
         let to = |id: String| remap.get(&id).cloned().unwrap_or(id);

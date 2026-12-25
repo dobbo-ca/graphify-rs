@@ -257,6 +257,51 @@ fn global_remove_does_not_merge_stubs_of_different_labels() {
 }
 
 #[test]
+fn global_add_does_not_overwrite_a_kept_stub_with_an_external_one() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let run = |args: &[&str]| ok_in(dir.path(), args, &home).stdout;
+    let add = |repo: &str, label: &str, mark: &str| {
+        let graph = format!(
+            r#"{{"nodes":[{{"id":"k","label":"{repo}","source_file":"m"}},
+{{"id":"bar","label":"{label}","source_file":""{mark}}}],
+"links":[{{"source":"k","target":"bar","relation":"imports"}}]}}"#
+        );
+        let path = dir.write(&format!("{repo}/graphify-out/graph.json"), &graph);
+        run(&["global", "add", s(&path)]);
+    };
+    add("j1", "org.Bar", "");
+    add("j2", "org.Bar", "");
+    run(&["global", "remove", "j1"]);
+    add("cs", "bar", r#","external":true"#);
+    let global = dir.join(".graphify/global-graph.json");
+    let graph = read(&global);
+    for want in [
+        r#""id":"bar","label":"org.Bar""#,
+        r#""source":"j2::k","target":"bar""#,
+        r#""source":"cs::k","target":"cs::bar""#,
+    ] {
+        assert!(graph.contains(want), "{want} in {graph}");
+    }
+    run(&["global", "remove", "j2"]);
+    run(&["global", "remove", "cs"]);
+    let graph = read(&global);
+    assert!(!graph.contains(r#""id""#), "{graph}");
+}
+
+#[test]
+fn exports_ignore_a_foreign_type_or_external_on_a_node() {
+    let dir = TempDir::new();
+    dir.write(
+        "graphify-out/graph.json",
+        r#"{"nodes":[{"id":"q","label":"q","type":["x"],"external":"yes"}],"links":[]}"#,
+    );
+    for kind in ["csv", "okf", "dot"] {
+        ok_in(dir.path(), &["export", kind], &[("HOME", s(dir.path()))]);
+    }
+}
+
+#[test]
 fn global_add_waits_for_the_store_lock() {
     use std::io::{BufRead, BufReader};
 
