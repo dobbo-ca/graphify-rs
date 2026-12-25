@@ -1438,8 +1438,8 @@ fn resolve_all(
                 }
                 continue;
             }
-            // D-237: a Go embedded type is a type position too.
-            let is_ref = matches!(t.relation.as_str(), "references" | "embeds");
+            // D-237: a Go embedded type is a type position too, and so is a PHP `new Foo` (#869).
+            let is_ref = matches!(t.relation.as_str(), "references" | "embeds" | "calls");
             let name = t.name;
             let ext = to_lower(path::ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
@@ -6479,7 +6479,8 @@ impl<'a> Binder<'a, '_> {
                             self_target(
                                 k,
                                 &c.callee,
-                                false,
+                                // `parent::m()` in a PHP closure (#869).
+                                sup && langfamily::of(&r.file) == "php",
                                 self.typed_methods,
                                 self.supers,
                                 self.open_super,
