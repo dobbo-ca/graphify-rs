@@ -225,6 +225,15 @@ pub(crate) enum FnKind {
     Unsettled,
 }
 
+/// Whether a part of a signature is a macro name (`CV_WRAP`, `CV_EXPORTS`).
+fn has_macro_type(sig: &str) -> bool {
+    sig.split('\u{1f}').any(|p| {
+        p.contains('_')
+            && p.bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    })
+}
+
 /// An anonymous namespace (`@anon`) in a path is that of `file`.
 fn anon(path: &str, file: &str) -> String {
     path.replace("@anon", &format!("@anon:{file}"))
@@ -661,8 +670,10 @@ impl CppTypes {
     /// one member. A definition names its class by the namespace blocks around it and its
     /// qualifier, or at file level by a `using namespace` of its file. The member folds when the
     /// corpus defines that class once, its declarations lie in one file and its definitions in
-    /// another that includes it, and the two have the same signatures (return type, parameter
-    /// types, cv/ref, `noexcept`): each overload declared is defined there, and no other.
+    /// another, which includes that header or is included by it, and the two sides have the same
+    /// signatures
+    /// (return type, parameter types, cv/ref, `noexcept`): each overload declared without a body
+    /// is defined once, and no other (#840).
     fn prove_folds(
         &self,
         decls: &[Fact],
@@ -692,6 +703,10 @@ impl CppTypes {
                 }
             }
         }
+        let defines: HashSet<(&str, String)> = bodies
+            .iter()
+            .map(|&(file, path)| (file, self.class_path(path, file)))
+            .collect();
         let mut defined: Members = BTreeMap::new();
         for d in defs {
             let mut paths = vec![d.qual.to_string()];
@@ -712,6 +727,10 @@ impl CppTypes {
                 [one] => one.clone(),
                 _ => own,
             };
+            // A body in the file that defines the class is that file's own node.
+            if defines.contains(&(d.file, path.clone())) {
+                continue;
+            }
             defined
                 .entry((path, d.name))
                 .or_default()
@@ -725,34 +744,43 @@ impl CppTypes {
                 *uses.entry(id).or_default() += 1;
             }
         }
-        // The one `(file, id)` of a group and its signatures, all known and all different.
-        let one = |group: &[(&str, &str, &str)]| {
-            let (file, id, _) = group[0];
-            let mut sigs: Vec<String> = group.iter().map(|m| m.2.to_string()).collect();
-            sigs.sort();
-            sigs.dedup();
-            (group.iter().all(|m| m.0 == file && m.1 == id)
-                && sigs.len() == group.len()
-                && !sigs[0].is_empty()
-                && uses[id] == 1)
-                .then(|| (file.to_string(), id.to_string(), sigs))
-        };
         let mut out = Vec::new();
         for (key, group) in &defined {
             let Some(decl) = declared.get(key) else {
                 continue;
             };
-            let (Some((file, id, sigs)), Some((dfile, did, dsigs))) = (one(group), one(decl))
-            else {
-                continue;
-            };
-            if sigs == dsigs
-                && !did.is_empty()
-                && dfile != file
-                && classes.get(&key.0) == Some(&1)
-                && closure.has(&file, &dfile)
+            let (dfile, did, _) = decl[0];
+            let (file, id, _) = group[0];
+            if did.is_empty()
+                || uses[did] != 1
+                || uses[id] != 1
+                || classes.get(&key.0) != Some(&1)
+                || decl.iter().any(|m| m.0 != dfile || m.1 != did)
+                // One definition file: the node records one (`definition_file`).
+                || group.iter().any(|m| m.0 != file || m.1 != id)
+                || file == dfile
+                // It sees the header, or the header sees it (`x.inl.hpp`).
+                || !(closure.has(file, dfile) || closure.has(dfile, file))
             {
-                out.push((id, did, file));
+                continue;
+            }
+            // An export macro before a member (`CV_WRAP String name();`) is read as its return
+            // type, and the written one is lost. C++ does not overload on the return type, so
+            // the group is then compared from the parameter list on.
+            let macro_type = decl.iter().chain(group).any(|m| has_macro_type(m.2));
+            // The signatures, all known and all different.
+            let sigs = |g: &[(&str, &str, &str)]| {
+                let part = |s: &str| match s.find("\u{1f}(").filter(|_| macro_type) {
+                    Some(i) => s[i..].to_string(),
+                    None => s.to_string(),
+                };
+                let mut sigs: Vec<String> = g.iter().map(|m| part(m.2)).collect();
+                sigs.sort();
+                sigs.dedup();
+                (sigs.len() == g.len() && g.iter().all(|m| !m.2.is_empty())).then_some(sigs)
+            };
+            if sigs(group).is_some_and(|s| Some(s) == sigs(decl)) {
+                out.push((id.to_string(), did.to_string(), file.to_string()));
             }
         }
         out
@@ -778,7 +806,8 @@ impl CppTypes {
                 let Some(&(x, file)) = to.get(n.id.as_str()) else {
                     return true;
                 };
-                at.insert(x, (file, n.source_location.to_string()));
+                // Of several definition files the node records the first.
+                at.entry(x).or_insert((file, n.source_location.to_string()));
                 false
             });
         }

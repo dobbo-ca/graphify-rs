@@ -1866,12 +1866,64 @@ fn overloads_fold_only_as_a_whole() {
     let two = format!("{inc}void Svc::Put(double b) {{}}\n");
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    // #840: a node records one definition file, so overloads defined in two stay apart.
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one), ("b.cpp", &two)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
-    // One overload has its body in the class: the node there is a definition already.
+    // #840: one overload can have its body in the class.
     let inline = h.replace("(int a);", "(int a) {}");
     let (nodes, _) = node_attrs(&[("svc.h", &inline), ("svc.cpp", &two)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
+    // Two files that define one overload each way are two candidates: no fold.
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &both), ("b.cpp", &two)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+}
+
+// #840: the node of a header's own body stands for the declaration only in its own class, and
+// not where the header also defines the member outside the class.
+#[test]
+fn a_header_body_lends_its_node_to_no_other_class_or_alternative() {
+    let cpp = "#include \"svc.h\"\nvoid a::Svc::Put(int n) {}\n";
+    let two = "namespace a { struct Svc { void Put(int n); }; }\nnamespace b { struct Svc { void Put(int n) {} }; }\n";
+    let (nodes, _) = node_attrs(&[("svc.h", two), ("a.cpp", cpp)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    let h =
+        "struct Svc { void Put(int n); };\n#ifdef _WIN32\ninline void Svc::Put(int n) {}\n#endif\n";
+    let cpp = "#include \"svc.h\"\nvoid Svc::Put(int n) {}\n";
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("posix.cpp", cpp)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+}
+
+// #840: a definition counts wherever its file does not define the class, also after a
+// forward declaration, so two alternatives stay apart.
+#[test]
+fn a_definition_after_a_forward_declaration_is_an_alternative() {
+    let fwd = "struct Svc;\nvoid Svc::Put(int n) {}\n";
+    let plain = "void Svc::Put(int n) {}\n";
+    let h = "struct Svc { void Put(int n); };\n#ifdef _WIN32\n#include \"win.hpp\"\n#else\n#include \"posix.hpp\"\n#endif\n";
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("win.hpp", fwd), ("posix.hpp", plain)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    let h = "struct Svc { void Put(double d) {} void Put(int n); };\n";
+    let inc = "#include \"svc.hpp\"\n";
+    let (win, posix) = (format!("{inc}{fwd}"), format!("{inc}{plain}"));
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("win.cpp", &win), ("posix.cpp", &posix)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    // Names that differ by case share an id: the header's own `Put` still counts.
+    let h = "struct Svc { void put(int n); void Put(int n); };\n#ifdef _WIN32\ninline void Svc::Put(int n) {}\n#endif\n";
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("posix.cpp", &posix)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+}
+
+// #840: an export macro is read as the return type, and a header includes its `.inl.hpp`.
+#[test]
+fn a_definition_folds_past_an_export_macro_and_from_an_included_inline_file() {
+    let h = "class Svc { public:\nCV_WRAP int Go(int n) const;\n};\n#include \"svc.inl.hpp\"\n";
+    let inl = "inline int Svc::Go(int n) const { return n; }\n";
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("svc.inl.hpp", inl)]);
+    assert_eq!(count_of(&nodes, "Svc.Go()"), 1, "{nodes:?}");
+    // The parameter types still decide.
+    let other = inl.replace("(int n)", "(long n)");
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("svc.inl.hpp", &other)]);
+    assert_eq!(count_of(&nodes, "Svc.Go()"), 2, "{nodes:?}");
 }
 
 // No proof, no fold: each case differs from a folding one in one thing.
