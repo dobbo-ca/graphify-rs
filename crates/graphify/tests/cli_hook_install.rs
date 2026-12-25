@@ -108,7 +108,7 @@ fn an_exported_work_tree_is_the_top() {
     assert!(common::read(&home.join(".gitattributes")).contains("merge=graphify"));
 }
 
-/// D-328: a scope flag of upstream names what does the same here.
+/// D-664: a scope flag of upstream names what does the same here.
 #[test]
 fn an_upstream_scope_flag_gets_a_hint() {
     let d = TempDir::new();

@@ -135,7 +135,7 @@ fn test_uninstall_removes_merge_driver_keeps_other_attrs() {
     assert!(!content.contains("merge=graphify"));
 }
 
-// D-325: the attribute line names the graph under `GRAPHIFY_OUT`.
+// D-661: the attribute line names the graph under `GRAPHIFY_OUT`.
 #[test]
 fn test_merge_attr_line_follows_graphify_out() {
     let repo = TempDir::new();

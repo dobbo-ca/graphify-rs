@@ -512,7 +512,7 @@ fn write_chunks(
     enc: &ChunkEncoder<'_>,
 ) -> Result<(), Error> {
     if n == 0 {
-        // D-327: an empty list, as upstream writes; Go writes its nil slice as `null`.
+        // D-663: an empty list, as upstream writes; Go writes its nil slice as `null`.
         w.write_all(b"[]")?;
         return Ok(());
     }

@@ -5,7 +5,7 @@ mod common;
 
 use common::{TempDir, run_in, s, write};
 
-// D-914: a --graph path typed on the command line may lie outside graphify-out.
+// D-600: a --graph path typed on the command line may lie outside graphify-out.
 #[test]
 fn test_cmd_ask_graph_outside_graphify_out() {
     let dir = TempDir::new();

@@ -371,7 +371,7 @@ impl Bucket {
     }
 }
 
-/// D-324: a saved value as one Markdown line, so a newline in it cannot end the list item or
+/// D-660: a saved value as one Markdown line, so a newline in it cannot end the list item or
 /// start a heading.
 fn one_line(s: &str) -> Cow<'_, str> {
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');

@@ -196,7 +196,7 @@ fn reflect_without_graph_or_memory() {
     assert!(!dir.join("graphify-out/.graphify_learning.json").exists());
 }
 
-/// D-324: a line break in a saved question cannot start a heading in GRAPH_REPORT.md.
+/// D-660: a line break in a saved question cannot start a heading in GRAPH_REPORT.md.
 #[test]
 fn report_dead_end_question_is_one_line() {
     let dir = TempDir::new();

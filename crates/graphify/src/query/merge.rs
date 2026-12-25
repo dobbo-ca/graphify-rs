@@ -239,7 +239,7 @@ pub fn merge(base: &Path, current: &Path, other: &Path) -> Result<(), Error> {
         directed: cur.directed,
         multigraph: cur.multigraph,
         graph,
-        // D-327: none is `[]`, as upstream writes; Go appends to nil slices and writes `null`.
+        // D-663: none is `[]`, as upstream writes; Go appends to nil slices and writes `null`.
         nodes: Some(nodes),
         links: Some(links),
         edges: RawMessage::default(),

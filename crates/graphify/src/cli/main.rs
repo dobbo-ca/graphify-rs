@@ -1564,7 +1564,7 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
-                // D-328: upstream's scope flags, with what does the same here.
+                // D-664: upstream's scope flags, with what does the same here.
                 let hint = match a.split('=').next().unwrap_or_default() {
                     "--exclude" => " (add the pattern to .graphifyignore)",
                     "--no-gitignore" => " (negate the path in .graphifyignore, e.g. `!gen/`)",
@@ -2276,7 +2276,7 @@ pub fn cmd_ask(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<()
 }
 
 /// A graph path typed on the command line (`--graph`, `diff`, `validate`): any regular file, as
-/// upstream (D-914); `query_load` applies the size cap. No MCP client's path comes here.
+/// upstream (D-600); `query_load` applies the size cap. No MCP client's path comes here.
 fn safe_graph_path(path: &str) -> Result<String, Error> {
     let abs = abs(Path::new(path)).map_or_else(|_| path.to_string(), |p| path_str(&p));
     if !fs::metadata(&abs).is_ok_and(|m| m.is_file()) {

@@ -247,7 +247,7 @@ fn is_attr_line(line: &[u8]) -> bool {
         })
 }
 
-/// D-325: the `.gitattributes` line of `dir` for the graph under `out` (`GRAPHIFY_OUT`): a
+/// D-661: the `.gitattributes` line of `dir` for the graph under `out` (`GRAPHIFY_OUT`): a
 /// relative one is under the directory the hooks update. `None` when it is outside `dir` or
 /// holds a line break.
 fn merge_attr_line(dir: &str, out: &str) -> Option<String> {
@@ -748,7 +748,7 @@ fn driver_command(self_: &str) -> String {
     } else {
         sh_quote(self_).replace('%', "%%")
     };
-    // D-326: as in `RUNNER`, a `graphify` on PATH that is this port stands in for a moved one.
+    // D-662: as in `RUNNER`, a `graphify` on PATH that is this port stands in for a moved one.
     format!(
         r#"g={word}; [ -x "$g" ] || {{ g=$(command -v graphify) && "$g" --help 2>/dev/null | grep -q -e "--ref REV"; }} || {{ echo "graphify: the merge driver binary is gone and PATH has no graphify-rs: run graphify hook install again" >&2; exit 1; }}; "$g" merge-driver %O %A %B"#
     )

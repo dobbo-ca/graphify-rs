@@ -63,7 +63,7 @@ same() {
       g=$(mktemp)
       sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
       cmp -s "$g" "$2"; r=$?
-      # D-206, D-662: Rust ranks no Markdown heading and no method, so its list has rows from below
+      # D-206, D-632: Rust ranks no Markdown heading and no method, so its list has rows from below
       # Go's cut. Without the rows Rust lacks whose label is one of those in Go's graph.json, the Go rows must be its first
       # ones, in order. One row per line, without the rank and the title (Rust prints none for an
       # empty list).
@@ -72,7 +72,7 @@ same() {
           !j { print; next }
           /^  }/ { print r; r = ""; next } { r = r $0 }'
       }
-      # the labels of Go's headings, and of its methods (D-662: the targets of `method` links, and `Type.name()` under `contains`): JSON
+      # the labels of Go's headings, and of its methods (D-632: the targets of `method` links, and `Type.name()` under `contains`): JSON
       # strings, and as the text rows print them
       heads() {
         awk '/^      "id": / { id = $0; sub(/^      "id": /, "", id) }

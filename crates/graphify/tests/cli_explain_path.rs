@@ -81,7 +81,7 @@ fn test_cmd_explain_path_graph_override() {
     );
 }
 
-// D-914: a --graph path typed on the command line may be any regular file.
+// D-600: a --graph path typed on the command line may be any regular file.
 #[test]
 fn test_cmd_explain_path_graph_outside_graphify_out() {
     let dir = TempDir::new();

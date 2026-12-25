@@ -247,7 +247,7 @@ fn test_merge_hyperedges_reads_every_slot_or_fails() {
     }
 }
 
-// D-327: a list with nothing in it is `[]`, which the Python readers need.
+// D-663: a list with nothing in it is `[]`, which the Python readers need.
 #[test]
 fn test_merge_driver_writes_empty_lists() {
     let doc = r#"{"directed":false,"multigraph":false,"graph":{},"nodes":[],"links":[]}"#;
