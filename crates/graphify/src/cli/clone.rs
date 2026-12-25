@@ -12,6 +12,7 @@ use gostd::regexp::Regexp;
 use super::githead::GIT_ENV;
 use super::{Error, Out, msg};
 use crate::detect::hardened_git;
+use crate::extract::builder::py_space;
 
 const USAGE: &str = "Usage: graphify clone <github-url> [--branch <branch>] [--out <dir>]";
 
@@ -47,6 +48,10 @@ fn clone_key(k: &str) -> bool {
 /// `owner` and `repo` of a GitHub URL with no trailing `/` or `.git`: upstream's anchored pattern.
 /// D-460: the user part holds no `?` or `#`, at which curl ends the host before the `@`.
 fn owner_repo(url: &str) -> Option<(&str, &str)> {
+    // Python's `\s` holds more than Go's: `\x0b`, U+00A0 and the like.
+    if url.contains(py_space) {
+        return None;
+    }
     let m = Regexp::must_compile(
         r"\A(?:https?://(?:[^/@\s?#]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)\z",
     )

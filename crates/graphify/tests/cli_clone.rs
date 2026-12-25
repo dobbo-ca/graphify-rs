@@ -69,6 +69,11 @@ fn rejects_parts_that_escape_and_dash_branches() {
         // D-460: curl reads the host of these as evil.example.
         "https://evil.example?@github.com/o/r",
         "https://evil.example#@github.com/o/r",
+        // Python's `\s`, not only Go's.
+        "https://a b@github.com/o/r",
+        "https://a\u{b}b@github.com/o/r",
+        "https://a\u{1f}b@github.com/o/r",
+        "https://a\u{a0}b@github.com/o/r",
     ] {
         let r = run(&t, &["clone", url]);
         assert_eq!(r.code, Some(1), "{url}");
