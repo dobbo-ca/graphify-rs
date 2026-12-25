@@ -13,20 +13,26 @@ use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, NODE_KIND, Node, Relation, file_of, line};
 
 /// Go `mdLink`: an inline link `[text](target)`; the target is `<...>` or runs to the first
-/// space or `)`.
+/// space or `)`. With the first group it is an image embed, no link (#872).
 static MD_LINK: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\[[^\]]*\]\((?:<([^>]+)>|([^)\s]+))"));
+    LazyLock::new(|| Regexp::must_compile(r"(!)?\[[^\]]*\]\((?:<([^>]+)>|([^)\s]+))"));
 
 /// Go `mdRefDef`: a reference definition `[label]: target` at the start of a line.
 static MD_REF_DEF: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?"));
-/// `[text][label]` and `[label][]`.
+/// `[text][label]` and `[label][]`; with the first group an image embed.
 static MD_REF_USE: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"\[([^\]]*)\]\[([^\]]*)\]"));
+    LazyLock::new(|| Regexp::must_compile(r"(!)?\[([^\]]*)\]\[([^\]]*)\]"));
 
 /// Go `mdWikilink`: a `[[target]]` wikilink, without its `#section` or `|alias`.
 static MD_WIKILINK: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"\[\[([^\]|#\\]+)\\?(?:[#|][^\]]*)?\]\]"));
+
+/// Upstream `_MD_PREDICATE_RE` (#872): `predicate:: [[target]]` at the start of a line, up to its
+/// first wikilink.
+static MD_PREDICATE: LazyLock<Regexp> = LazyLock::new(|| {
+    Regexp::must_compile(r"^\s*(?:[-*+]\s+)?([\p{L}\p{N}_][\p{L}\p{N}_.-]*)::\s*\[\[")
+});
 
 /// CommonMark ATX heading (D-115): up to 3 spaces of indent, 1-6 `#`, then a space or the end.
 static MD_HEADING: LazyLock<Regexp> =
@@ -39,6 +45,45 @@ fn fence(line: &str) -> Option<(u8, usize, &str)> {
     let c = *t.as_bytes().first().filter(|c| matches!(c, b'`' | b'~'))?;
     let n = t.bytes().take_while(|&b| b == c).count();
     (n >= 3).then(|| (c, n, &t[n..]))
+}
+
+/// The block a line is read in: an open code fence (its char and length), or an open HTML
+/// comment (#872, upstream `_html_comment_opens`).
+#[derive(Default)]
+struct Block {
+    fence: Option<(u8, usize)>,
+    comment: bool,
+}
+
+impl Block {
+    /// `None` for a line of a fenced code block, else whether the line can be a heading: a line
+    /// of an HTML comment is prose only.
+    fn read(&mut self, line: &str) -> Option<bool> {
+        if self.comment {
+            self.comment = !line.contains("-->");
+            return Some(false);
+        }
+        // D-115: a fence closes only on the same char, at least as long, with nothing after it.
+        if let Some((oc, on)) = self.fence {
+            if fence(line)
+                .is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
+            {
+                self.fence = None;
+            }
+            return None;
+        }
+        // a backtick fence's info string has no backtick (else it is an inline span)
+        if let Some((c, k, rest)) = fence(line)
+            && (c == b'~' || !rest.contains('`'))
+        {
+            self.fence = Some((c, k));
+            return None;
+        }
+        // Closed on its own line (`<!-->` too), a comment opens no block.
+        let t = line.trim_start_matches(' ');
+        self.comment = line.len() - t.len() <= 3 && t.starts_with("<!--") && !t.contains("-->");
+        Some(!self.comment)
+    }
 }
 
 /// Go `mdCodeSpan`: an inline `code` span.
@@ -82,7 +127,7 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
 
     let mut seen: HashSet<String> = HashSet::from([concept_id.clone()]);
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut open_fence: Option<(u8, usize)> = None;
+    let mut block = Block::default();
     // ponytail: the shortcut form `[label]` is no use site; add it if a document needs it.
     let ref_defs: BTreeMap<String, String> = body
         .split('\n')
@@ -93,32 +138,29 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     for (i, line_text) in body.split('\n').enumerate() {
         let n = (offset + i + 1) as i64;
         let loc = line(n);
-        // D-115: a fence closes only on the same char, at least as long, with nothing after it.
-        if let Some((oc, on)) = open_fence {
-            if fence(line_text)
-                .is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
-            {
-                open_fence = None;
-            }
+        let Some(markdown) = block.read(line_text) else {
             continue;
-        }
-        if let Some((c, k, rest)) = fence(line_text) {
-            // a backtick fence's info string has no backtick (else it is an inline span)
-            if c == b'~' || !rest.contains('`') {
-                open_fence = Some((c, k));
-                continue;
-            }
-        }
+        };
 
         // References anywhere in the doc (scanned on heading lines too). Inline `code` spans are
         // candidate references to a bare symbol name.
         let refs = &mut res.md_refs;
         for m in MD_LINK.find_all_string_submatch(line_text, -1) {
-            let target = format!("{}{}", m[1].unwrap_or(""), m[2].unwrap_or(""));
+            if m[1].is_some() {
+                continue;
+            }
+            let target = format!("{}{}", m[2].unwrap_or(""), m[3].unwrap_or(""));
             add_ref(refs, &concept_id, rel, &target, loc, false);
         }
+        let mut predicate = MD_PREDICATE
+            .find_string_submatch(line_text)
+            .and_then(|m| m[1]);
         for m in MD_WIKILINK.find_all_string_submatch(line_text, -1) {
+            let had = refs.len();
             add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, true);
+            if let (Some(p), Some(r)) = (predicate.take(), refs.get_mut(had)) {
+                r.predicate = p.to_string();
+            }
         }
         if let Some(m) = MD_REF_DEF.find_string_submatch(line_text) {
             add_ref(refs, &concept_id, rel, m[2].unwrap_or(""), loc, false);
@@ -129,7 +171,10 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         // #567 (upstream `evidence_owner`): a reference used here is evidence here, though
         // its definition line lies in another section.
         for m in MD_REF_USE.find_all_string_submatch(line_text, -1) {
-            let label = m[2].filter(|l| !l.is_empty()).or(m[1]).unwrap_or("");
+            if m[1].is_some() {
+                continue;
+            }
+            let label = m[3].filter(|l| !l.is_empty()).or(m[2]).unwrap_or("");
             if let Some(target) = ref_defs.get(&to_lower(label)) {
                 add_ref(refs, &concept_id, rel, target, loc, false);
                 if let Some(r) = refs.last_mut() {
@@ -144,7 +189,7 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             }
         }
 
-        let Some((level, title)) = heading_of(line_text) else {
+        let Some((level, title)) = heading_of(line_text).filter(|_| markdown) else {
             continue;
         };
         let title = title.as_str();
@@ -199,28 +244,16 @@ fn heading_of(line_text: &str) -> Option<(usize, String)> {
 }
 
 /// The headings [`extract_markdown`] turns into nodes, as `(file-absolute line, level, title)`:
-/// ATX headings outside frontmatter and code fences (the `section` command reads them back).
+/// ATX headings outside frontmatter, code fences and HTML comments (the `section` command reads them back).
 pub(crate) fn headings(s: &str) -> Vec<(usize, usize, String)> {
     let (_, body) = split_frontmatter(s);
     let offset = s[..s.len() - body.len()].matches('\n').count();
     let mut out = Vec::new();
-    let mut open_fence: Option<(u8, usize)> = None;
+    let mut block = Block::default();
     for (i, line_text) in body.split('\n').enumerate() {
-        if let Some((oc, on)) = open_fence {
-            if fence(line_text)
-                .is_some_and(|(c, k, rest)| c == oc && k >= on && trim_space(rest).is_empty())
-            {
-                open_fence = None;
-            }
-            continue;
-        }
-        if let Some((c, k, rest)) = fence(line_text)
-            && (c == b'~' || !rest.contains('`'))
+        if block.read(line_text) == Some(true)
+            && let Some((level, title)) = heading_of(line_text)
         {
-            open_fence = Some((c, k));
-            continue;
-        }
-        if let Some((level, title)) = heading_of(line_text) {
             out.push((offset + i + 1, level, title));
         }
     }
@@ -239,6 +272,7 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
             wiki,
             cite_only: false,
             definition: false,
+            predicate: String::new(),
         });
     }
 }

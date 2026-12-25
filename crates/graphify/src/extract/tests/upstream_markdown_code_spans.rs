@@ -9,8 +9,8 @@
 //!   (`resolve.go:1057` `mdCodeSymbol`) to the one code definition of that name whose
 //!   qualifiers match, as EXTRACTED. Since D-044 (B08) a bare function or method span also needs
 //!   evidence, as upstream asks; since D-158 (B48, B47) a trailing `()` is evidence, `App\Ns\Type`
-//!   binds, and source files and vault-wide wikilinks are linked. `path::Sym` spans stay no
-//!   identifier chain.
+//!   binds, and source files and vault-wide wikilinks are linked; since #872 a `path::Sym` span
+//!   binds in its file.
 //! - A link resolves to any corpus file (`resolve.go:1373`), and its edge targets
 //!   `make_id(path without extension)` for markdown and `make_id(path)` for any other file (D-158).
 //!
@@ -138,8 +138,8 @@ fn test_extract_markdown_heading_code_span_belongs_to_that_heading() {
 }
 
 // pins Go v0.12.0 (`Widget` and `Widget.render()` bind from the document, EXTRACTED; `helper()`
-// is defined twice and `path::Sym` spans are no identifier chain); upstream 0.9.107 binds them
-// per heading, INFERRED for bare names -> P3 (B48)
+// is defined twice); upstream 0.9.107 binds them per heading, INFERRED for bare names -> P3
+// (B48). #872: `src/gadget.py::helper` binds in its file
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_mentions_resolve_to_references_edges_end_to_end() {
@@ -151,7 +151,8 @@ fn test_mentions_resolve_to_references_edges_end_to_end() {
     let guide = doc("docs/guide.md");
     let widget = r.def("src/widget.py", "Widget");
     let render = r.def("src/widget.py", "render");
-    assert_eq!(r.refs(&guide), set(&[&widget, &render]));
+    let helper = r.def("src/gadget.py", "helper");
+    assert_eq!(r.refs(&guide), set(&[&widget, &render, &helper]));
     let e = r
         .ext
         .edges
@@ -499,8 +500,7 @@ fn test_bare_function_resolves_when_class_is_cited_after_it_in_document() {
     assert!(refs.contains(&r.def("deploy.py", "Deployer")));
 }
 
-// pins Go v0.12.0 (no edge: `deploy.py::Deployer` is no identifier chain, so it is no evidence);
-// upstream 0.9.107 binds `deploy` -> P3 (B48, D-044)
+// #872: the path-qualified span binds, and is the evidence of `deploy`, as upstream (Go: no edge)
 // nogrammar test (ihc.17): needs resolve
 #[test]
 fn test_bare_function_survives_with_path_qualified_evidence() {
@@ -514,7 +514,10 @@ fn test_bare_function_survives_with_path_qualified_evidence() {
             "# Notes\n\nSee `deploy.py::Deployer`. Then run `deploy`.\n",
         ),
     ]);
-    assert!(r.refs(&doc("notes.md")).is_empty());
+    assert_eq!(
+        r.refs(&doc("notes.md")),
+        set(&[r.def("deploy.py", "Deployer"), r.def("deploy.py", "deploy")])
+    );
 }
 
 // D-235 (#341): a class nested in a class is a definition, as upstream; Go reads none.
@@ -1120,4 +1123,92 @@ fn test_skill_and_md_of_one_name_are_two_pages() {
         .map(|n| (&n.label, &n.id))
         .collect();
     assert!(ids.len() == 2 && ids[0].1 != ids[1].1, "{:?}", r.ext.nodes);
+}
+
+/// The targets of the `references` edges from `docs/guide.md`, which holds `span`.
+fn span_refs(files: &[(&str, &str)], span: &str) -> BTreeSet<String> {
+    let text = format!("# T\nSee `{span}` here.\n");
+    let mut files = files.to_vec();
+    files.push(("docs/guide.md", &text));
+    run(&files).refs("docs_guide")
+}
+
+// #872 (upstream 0.9.130 #5883): `File.cs::Name` binds in its file, the class before its own
+// constructor, and each owner written is the direct one
+#[test]
+fn test_path_qualified_mention_872() {
+    let widget = "public class Widget { public Widget() {} public void Draw() {} }\n\
+                  public class Host { public class Inner { public void Draw() {} } }\n";
+    let other = "public class Widget { public void Draw() {} }\n";
+    let files = [("src/File.cs", widget), ("other/Other.cs", other)];
+    let class = "src_file_cs_widget";
+    for (span, want) in [
+        ("File.cs::Widget", vec![class]),
+        ("src/File.cs::Widget", vec![class]),
+        ("../src/File.cs::Widget", vec![class]),
+        ("File.cs::Widget::Draw", vec!["src_file_cs_widget_draw"]),
+        ("File.cs::Widget::Draw()", vec!["src_file_cs_widget_draw"]),
+        ("Other.cs::Draw", vec!["other_other_cs_widget_draw"]),
+        (
+            "File.cs::Host::Inner::Draw",
+            vec!["src_file_cs_host_inner_draw"],
+        ),
+        // two owners, no direct owner, another directory, no such file
+        ("File.cs::Draw", vec![]),
+        ("File.cs::Host::Draw", vec![]),
+        ("File.cs::cs", vec![]),
+        ("./File.cs::Widget", vec![]),
+        ("Nowhere.cs::Widget", vec![]),
+    ] {
+        assert_eq!(span_refs(&files, span), set(&want), "{span}");
+    }
+}
+
+// #872 (upstream #5887): an image embed of a document or a source file is no link
+#[test]
+fn test_image_embed_of_a_non_image_is_no_reference_872() {
+    let r = run(&[
+        ("gen.py", "def a():\n    pass\n"),
+        ("other.md", "# O\n"),
+        ("third.md", "# T\n"),
+        (
+            "doc.md",
+            "# T\n![code](gen.py) ![d](other.md)[t](third.md) and `a`.\n",
+        ),
+    ]);
+    assert_eq!(r.refs("doc"), set(&["third"]));
+}
+
+// #872 (upstream #6072): each `predicate:: [[target]]` stays on the one edge to its target
+#[test]
+fn test_declared_wikilink_predicates_survive_an_earlier_plain_link() {
+    let r = run(&[
+        ("Note.md", "# Note\n"),
+        (
+            "index.md",
+            "See [[Note]].\n- is_a::[[Note|alias]]\n- Derived-From:: [[Note]] and [[Other]]\n\
+             Example: ignored::[[Note]]\n```\n- fenced::[[Note]]\n```\n",
+        ),
+        ("Other.md", "# Other\n"),
+    ]);
+    let refs: Vec<(&str, String, &str)> = r
+        .ext
+        .edges
+        .iter()
+        .filter(|e| e.relation == Relation::REFERENCES)
+        .map(|e| {
+            (
+                e.target.as_str(),
+                e.loc().to_string(),
+                e.predicates.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            ("note", "L1".to_string(), "is_a L2 Derived-From L3"),
+            ("other", "L3".to_string(), ""),
+        ]
+    );
 }

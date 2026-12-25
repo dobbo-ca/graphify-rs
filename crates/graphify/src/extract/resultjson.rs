@@ -185,6 +185,9 @@ impl Result {
             if m.definition {
                 b.extend_from_slice(br#","Definition":true"#);
             }
+            if !m.predicate.is_empty() {
+                fields(b, &[(r#","Predicate":"#, &m.predicate)]);
+            }
             b.push(b'}');
             Ok(())
         })?;
