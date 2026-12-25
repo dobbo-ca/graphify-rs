@@ -2411,8 +2411,9 @@ fn cs_bases(
                     continue;
                 }
                 b.ref_q(type_id, &base, relation, &cs_qual(c, src), line(n));
-                if c.kind() == "generic_name" {
-                    cs_type_args(b, type_id, c, skip, src);
+                let last = c.child_by_field_name("name").unwrap_or(c);
+                if last.kind() == "generic_name" {
+                    cs_type_args(b, type_id, last, skip, src);
                 }
             }
             _ => b.type_ref(type_id, &base, relation, line(n)),
@@ -2510,16 +2511,23 @@ fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
 /// The text after the last dot that is in no type argument list (`A.B<C.D>` gives `B<C.D>`).
 /// Go cuts at the last dot of all (#856).
 fn after_last_dot(text: &str) -> &str {
-    let mut depth = 0usize;
-    for (i, c) in text.bytes().enumerate().rev() {
-        match c {
-            b'>' => depth += 1,
-            b'<' => depth = depth.saturating_sub(1),
-            b'.' if depth == 0 => return &text[i + 1..],
+    let b = text.as_bytes();
+    let (mut depth, mut from, mut i) = (0usize, 0, 0);
+    while i < b.len() {
+        match (b[i], b.get(i + 1)) {
+            // What a comment holds is not counted.
+            (b'/', Some(b'*')) => {
+                i += text[i + 2..].find("*/").map_or(b.len(), |n| n + 3);
+            }
+            (b'/', Some(b'/')) => i += text[i..].find('\n').unwrap_or(b.len()),
+            (b'<', _) => depth += 1,
+            (b'>', _) => depth = depth.saturating_sub(1),
+            (b'.', _) if depth == 0 => from = i + 1,
             _ => {}
         }
+        i += 1;
     }
-    text
+    &text[from..]
 }
 
 /// Go `csTypeRefs`: a reference from `id` to each type `t` names, generic arguments included.
@@ -2536,14 +2544,16 @@ fn cs_type_refs(
         "predefined_type" => {}
         "identifier" => cs_ref(b, id, &node_text(t, src), "", skip, line(t)),
         "qualified_name" => {
-            let text = node_text(t, src);
-            let name = cut_before(after_last_dot(&text), "<");
-            cs_ref(b, id, name, &cs_qual(t, src), skip, line(t));
+            // The last name from the tree: the text of each level of `A.B<A.B<..>>` is not read.
+            let Some(last) = t.child_by_field_name("name") else {
+                return;
+            };
+            let ident = named(last).find(|c| c.kind() == "identifier");
+            let name = node_text(ident.unwrap_or(last), src);
+            cs_ref(b, id, &name, &cs_qual(t, src), skip, line(t));
             // #856: the last name's type arguments are types too.
-            if let Some(g) = t.child_by_field_name("name")
-                && g.kind() == "generic_name"
-            {
-                cs_type_args(b, id, g, skip, src);
+            if last.kind() == "generic_name" {
+                cs_type_args(b, id, last, skip, src);
             }
         }
         "generic_name" => {

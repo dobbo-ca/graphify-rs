@@ -932,3 +932,18 @@ fn a_dot_in_a_type_argument_does_not_cut_the_name() {
         "{got:?}"
     );
 }
+
+#[test]
+fn a_comment_in_a_type_argument_and_a_generic_qualified_base() {
+    let gen_t = "namespace N { public class Gen<T> { public void A() {} } public interface IHandler<T> {} }\n";
+    let e = "namespace Q { public class E : N.IHandler<N.Box> { public void M(N.Gen<Cmd /* => */> g) { g.A(); } } }\n";
+    let got = binds(&[("A.cs", gen_t), ("B.cs", BOX), ("E.cs", e)]);
+    assert!(
+        got.contains(&"E.M() calls Gen.A()[A.cs]".to_string()),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&"E references Box[B.cs]".to_string()),
+        "{got:?}"
+    );
+}
