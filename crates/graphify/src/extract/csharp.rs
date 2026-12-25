@@ -733,8 +733,13 @@ impl Ex<'_> {
                 if let Some(imp) = self.b.res.imps.last_mut() {
                     let (kind, target) = cs_using_target(&node_text(n, self.src));
                     // #871: then its kind and the namespace it is in, for `CsDecls::using`.
+                    // Each `using` holds a copy, so a very long one is not read (`s`).
                     let ns = super::resolve::cs_plain(ns);
-                    imp.up = vec![format!("{target}\t{kind}{ns}")];
+                    let at = match ns.len() > super::resolve::CS_PATH {
+                        true => "s".to_string(),
+                        false => format!("{kind}{ns}"),
+                    };
+                    imp.up = vec![format!("{target}\t{at}")];
                 }
                 return;
             }

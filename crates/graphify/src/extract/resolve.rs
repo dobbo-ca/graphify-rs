@@ -10516,7 +10516,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
         {
             let mut ns = n.label.as_str();
             spaces.entry(ns).or_default().get_or_insert(&n.id);
-            while let Some(i) = ns.rfind('.') {
+            while let Some(i) = ns.rfind('.').filter(|_| n.label.len() <= CS_PATH) {
                 ns = &ns[..i];
                 spaces.entry(ns).or_default();
             }
@@ -10814,7 +10814,7 @@ const CS_STEPS: u32 = 256;
 /// Each step reads them all, and the name, which grows by an alias target at each step: the bytes
 /// of the `using`s and of a name that are read at most.
 const CS_BYTES: usize = 4096;
-const CS_PATH: usize = 256;
+pub(super) const CS_PATH: usize = 256;
 
 /// A C# dotted name without its white space and the `@` of a verbatim identifier.
 pub(super) fn cs_plain(s: &str) -> String {

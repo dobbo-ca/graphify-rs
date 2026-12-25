@@ -947,3 +947,88 @@ fn a_comment_in_a_type_argument_and_a_generic_qualified_base() {
         "{got:?}"
     );
 }
+
+/// The `imports` edges of `files`, as `from to[file]`; "" is a stub's file.
+fn imports(files: &[(&str, &str)]) -> Vec<String> {
+    let ext = super::csharp_tests::run(files);
+    let node = |id: &str| ext.nodes.iter().find(|n| n.id == id).expect(id);
+    let mut out: Vec<String> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "imports")
+        .map(|e| {
+            let (from, to) = (node(&e.source), node(&e.target));
+            format!("{} {}[{}]", from.label, to.label, to.source_file)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const FOO: &str = "namespace App { public class Foo { public void M() {} } }\n";
+const FOO2: &str = "namespace App.Models { public class Foo { public void Q() {} } }\n";
+
+/// #871: upstream `_resolve_cross_file_csharp_imports`.
+#[test]
+fn a_using_ends_on_its_namespace_or_type() {
+    let uses = "using App;\nusing System;\nusing F = App.Foo;\nusing G = global::App.Models.Foo;\nusing static App.Foo;\nusing Md = App.Models;\nclass U {}\n";
+    assert_eq!(
+        imports(&[("a/A.cs", FOO), ("b/B.cs", FOO2), ("U.cs", uses)]),
+        [
+            "U.cs App[a/A.cs]",
+            "U.cs Foo[a/A.cs]",
+            "U.cs Foo[b/B.cs]",
+            "U.cs app_foo[]",
+            "U.cs app_models[]",
+            "U.cs system[]",
+        ]
+    );
+    // Inside a namespace the names around it come first; a mere parent of one has no node.
+    let near = "namespace App { using Models; using F = Models.Foo; class U {} }\n";
+    let other = "namespace Models { public class Foo {} }\n";
+    assert_eq!(
+        imports(&[("a/A.cs", FOO2), ("b/B.cs", other), ("U.cs", near)]),
+        ["U.cs App.Models[a/A.cs]", "U.cs Foo[a/A.cs]"]
+    );
+    // Two arities of one name: which one is not known.
+    let generic = FOO.replace("Foo", "Foo<T>");
+    assert_eq!(
+        imports(&[
+            ("A.cs", FOO),
+            ("B.cs", &generic),
+            ("U.cs", "using F = App.Foo<int>;\n")
+        ]),
+        ["U.cs app_foo_int[]"]
+    );
+}
+
+/// #871: upstream `_resolve_alias`.
+#[test]
+fn a_reference_through_a_using_alias_binds_its_type() {
+    let with = |u: &str| binds(&[("a/A.cs", FOO), ("b/B.cs", FOO2), ("U.cs", u)]);
+    let u = |uses: &str, t: &str| {
+        format!(
+            "{uses}\nnamespace Q {{ public class U : {t} {{ public void R() {{ M(); var x = new {t}(); }} }} }}\n"
+        )
+    };
+    let bound = [
+        "U inherits Foo[a/A.cs]",
+        "U.R() calls Foo.M()[a/A.cs]",
+        "U.R() calls Foo[a/A.cs]",
+    ];
+    assert_eq!(with(&u("using F = App.Foo;", "F")), bound);
+    assert_eq!(with(&u("using F = global::App.Foo;", "F")), bound);
+    assert_eq!(
+        with(&u("using Md = App.Models;", "Md.Foo"))[0],
+        "U inherits Foo[b/B.cs]"
+    );
+    // An alias of an outer namespace in the target of the alias; the nearest decides.
+    let outer = "using F = App.Models.Foo;\nusing A = App;\nnamespace Q { using F = A.Foo; public class U : F {} }\n";
+    assert_eq!(with(outer), ["U inherits Foo[a/A.cs]"]);
+    // Outside the corpus, and a type `F` that is nearer than the alias.
+    let outside = "using F = Ext.Foo;\nnamespace Q { public class U : F {} }\n";
+    assert_eq!(with(outside), ["U inherits F[]"]);
+    let own = "using F = App.Foo;\nnamespace Q { public class F {} public class U : F {} }\n";
+    assert_eq!(with(own), ["U inherits F[U.cs]"]);
+    // In an `#if` the alias may not be the one built.
+    let doubt = "#if X\nusing F = App.Foo;\n#endif\nnamespace Q { public class U : F {} }\n";
+    assert_eq!(with(doubt), ["U inherits F[]"]);
+}

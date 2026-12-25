@@ -646,6 +646,7 @@ impl CsIndex<'_> {
             .alias_in
             .contains(&format!("{}\0{name}", text(self.id_file, from)));
         for a in aliases {
+            let a = a.strip_prefix("global::").unwrap_or(a);
             let Some(i) = a.rfind('.') else {
                 // Upstream never resolves a dotless alias.
                 continue;

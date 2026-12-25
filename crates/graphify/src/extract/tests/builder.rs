@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::extract::builder::{Builder, climb, climb_in, go_text, parse_root, walk};
+use crate::extract::builder::{Builder, Climber, climb, go_text, parse_root, walk};
 use crate::idutil::make_id;
 
 /// A node range that ends inside a rune gives Go's bytes (one U+FFFD per bad byte, which
@@ -41,17 +41,23 @@ fn member_id_sees_references_that_come_between_calls() {
 
 /// #371: the walk down from a node gives the same nodes as `Node::parent` from the file root.
 #[test]
-fn climb_in_is_the_climb_to_the_root() {
+fn a_climber_gives_the_climb_to_the_root() {
     let src = b"mod m { impl T { fn f(&self) { if a() { b(|x| c(x).d()); } let y = [e(), 1]; } } }";
     let seen = parse_root(src, arborist_grammars::rust::language(), |root| {
         let mut seen = 0;
         walk(Some(root), |top| {
-            let outer = climb(top);
+            let mut climber = Climber::new(top, climb(top));
+            let mut all = Vec::new();
             walk(Some(top), |n| {
-                assert!(climb_in(top, &outer, n) == climb(n), "{}", n.kind());
+                all.push(n);
+                assert!(climber.climb(n) == climb(n), "{}", n.kind());
                 seen += 1;
                 true
             });
+            // Out of document order it starts again.
+            for n in all.into_iter().rev().step_by(3) {
+                assert!(climber.climb(n) == climb(n), "{}", n.kind());
+            }
             true
         });
         seen
