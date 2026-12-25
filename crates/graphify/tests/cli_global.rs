@@ -409,3 +409,68 @@ fn built_import_stubs_are_external_and_unify() {
     assert_eq!(merged.matches(r#""id":"os""#).count(), 1, "{merged}");
     assert!(!merged.contains("::os"), "{merged}");
 }
+
+#[test]
+fn merge_graphs_offsets_the_community_of_a_stub() {
+    let dir = TempDir::new();
+    let graph = |stub: &str| {
+        format!(
+            r#"{{"nodes":[{{"id":"app","source_file":"a.py","community":0}},
+{{"id":"{stub}","source_file":"","external":true,"community":0}}],
+"links":[{{"source":"app","target":"{stub}","relation":"imports"}}]}}"#
+        )
+    };
+    let a = dir.write("a/graphify-out/graph.json", &graph("os"));
+    let b = dir.write("b/graphify-out/graph.json", &graph("zlib"));
+    let out = dir.join("merged.json");
+    ok_in(
+        dir.path(),
+        &["merge-graphs", s(&a), s(&b), "--out", s(&out)],
+        &[],
+    );
+    let merged = read(&out);
+    assert!(
+        merged.contains(r#""community":1,"external":true,"id":"zlib","local_community":0"#),
+        "{merged}"
+    );
+}
+
+#[test]
+fn global_drops_an_external_stub_with_its_last_link() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let run = |args: &[&str]| ok_in(dir.path(), args, &home).stdout;
+    let add = |repo: &str, stubs: &[&str]| {
+        let nodes: String = stubs
+            .iter()
+            .map(|id| {
+                format!(r#",{{"id":"{id}","label":"{id}","source_file":"","external":true}}"#)
+            })
+            .collect();
+        let links: Vec<String> = stubs
+            .iter()
+            .map(|id| format!(r#"{{"source":"k","target":"{id}","relation":"imports"}}"#))
+            .collect();
+        let graph = format!(
+            r#"{{"nodes":[{{"id":"k","source_file":"m.py"}}{nodes}],"links":[{}]}}"#,
+            links.join(",")
+        );
+        let path = dir.write(&format!("{repo}/graphify-out/graph.json"), &graph);
+        run(&["global", "add", s(&path)]);
+        read(&dir.join(".graphify/global-graph.json"))
+    };
+    add("a", &["os", "gone", "mine"]);
+    add("b", &["os"]);
+    // A re-add that drops an import drops its stub.
+    let graph = add("a", &["os", "mine"]);
+    assert!(!graph.contains(r#""id":"gone""#), "{graph}");
+    run(&["global", "remove", "a"]);
+    let graph = read(&dir.join(".graphify/global-graph.json"));
+    assert!(!graph.contains(r#""id":"mine""#), "{graph}");
+    for want in [r#""id":"os""#, r#""source":"b::k","target":"os""#] {
+        assert!(graph.contains(want), "{want} in {graph}");
+    }
+    run(&["global", "remove", "b"]);
+    let graph = read(&dir.join(".graphify/global-graph.json"));
+    assert!(!graph.contains(r#""id""#), "{graph}");
+}

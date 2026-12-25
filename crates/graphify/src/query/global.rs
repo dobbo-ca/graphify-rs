@@ -200,12 +200,13 @@ fn prefixed(mut g: Simple, tag: &str, community_offset: f64) -> Simple {
             attrs
                 .entry("local_id".to_string())
                 .or_insert_with(|| string(id.as_str()));
-            if community_offset != 0.0
-                && let Some(c) = int(attrs.get("community"))
-            {
-                attrs.insert("local_community".to_string(), Value::Number(c));
-                attrs.insert("community".to_string(), Value::Number(c + community_offset));
-            }
+        }
+        // A stub too (upstream skips it): its raw number is another input's community.
+        if community_offset != 0.0
+            && let Some(c) = int(attrs.get("community"))
+        {
+            attrs.insert("local_community".to_string(), Value::Number(c));
+            attrs.insert("community".to_string(), Value::Number(c + community_offset));
         }
         h.add_node(&rename(id), attrs);
     }
@@ -659,7 +660,7 @@ impl Global {
 /// Upstream `prune_repo_from_graph`: drops the nodes tagged `tag` and their edges. A stub of
 /// `tag` (no `source_file`) that another node's link reaches is shared: it stays, in the form of
 /// upstream's external nodes (no prefix, no `repo`). It keeps the prefix if a node of another
-/// label has the bare id, and goes with the last link to it.
+/// label has the bare id. It and an `external` node go with the last link to them.
 fn prune(g: &mut Simple, tag: &str) -> usize {
     let own = |a: &Attrs| matches!(a.get("repo"), Some(Value::String(r)) if r == tag);
     let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -723,8 +724,8 @@ fn prune(g: &mut Simple, tag: &str) -> usize {
             (u, v) => lost.extend(u.into_iter().chain(v).cloned()),
         }
     }
-    // A stub kept by an earlier prune goes when this one takes its last link. Upstream's
-    // `external` nodes stay.
+    // A stub, `external` or kept by an earlier prune, goes when this one takes its last link
+    // (upstream keeps it).
     for (u, v, _) in &kept.edges {
         lost.remove(u);
         lost.remove(v);
@@ -732,9 +733,7 @@ fn prune(g: &mut Simple, tag: &str) -> usize {
     let nodes = &kept.nodes;
     lost.retain(|id| {
         let a = &nodes[id];
-        !a.contains_key("repo")
-            && text(a, "source_file").is_empty()
-            && !matches!(a.get("external"), Some(Value::Bool(true)))
+        !a.contains_key("repo") && text(a, "source_file").is_empty()
     });
     removed += lost.len();
     kept.ids.retain(|id| !lost.contains(id));
