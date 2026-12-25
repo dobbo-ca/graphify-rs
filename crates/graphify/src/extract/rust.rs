@@ -15,7 +15,7 @@ use arborist::Node;
 use gostd::strings::trim_space;
 
 use super::builder::{
-    Builder, bind_type, climb, climb_in, go_text, line, node_text, parse_root, recv_text, walk,
+    Builder, Climber, bind_type, climb, go_text, line, node_text, parse_root, recv_text, walk,
     walk_kinds,
 };
 use super::extract::{Def, Result};
@@ -851,9 +851,16 @@ fn use_in_scope(ups: &[Node<'_>], name: &str, src: &[u8], seen: &UsesIn) -> bool
 /// its `use`s may bind.
 type UsesIn = RefCell<HashMap<u32, (bool, HashSet<String>)>>;
 
-/// `\x05path\x06name` for each name, `*` for a glob, that a `use` of a block or an inline `mod`
-/// of `ups`, the [`climb`] of a node, binds; `path` is empty for one out of the crate.
-fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -> String {
+/// `\x05n` for each block or inline `mod` with a `use` of `ups`, the [`climb`] of a node: the text
+/// `n` of the file is `path\x06name` for each name, `*` for a glob, that a `use` there binds, with
+/// `\x05` between them; `path` is empty for one out of the crate. The number, not the names: each
+/// call of the scope has it (#916).
+fn rs_near_uses(
+    b: &mut Builder,
+    ups: &[Node<'_>],
+    src: &[u8],
+    seen: &mut HashMap<u32, String>,
+) -> String {
     let mut out = String::new();
     for (at, a) in ups.iter().enumerate() {
         if a.kind() == "declaration_list" || a.kind() == "block" {
@@ -862,7 +869,7 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
                 out.push_str(known);
                 continue;
             }
-            let from = out.len();
+            let mut names = Vec::new();
             let mods = rs_child_mods(*a, src);
             let depth = mods_in(&ups[at + 1..]);
             let mut items = Vec::new();
@@ -877,10 +884,15 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
                         .and_then(|p| rs_from_file(&p, depth))
                         .unwrap_or_default();
                     let orig = if name == "*" { "*" } else { &orig };
-                    out.push_str(&format!("\x05{path}\x06{orig}"));
+                    names.push(format!("{path}\x06{orig}"));
                 }
             }
-            seen.insert(a.start_byte(), out[from..].to_string());
+            let mark = match names.is_empty() {
+                true => String::new(),
+                false => format!("\x05{}", b.text(&names.join("\x05"))),
+            };
+            out.push_str(&mark);
+            seen.insert(a.start_byte(), mark);
         }
     }
     out
@@ -1183,22 +1195,28 @@ fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
     }
 }
 
-/// Whether an identifier under `n` can bind `name`: not a field (`q.p`), and not the head of
-/// `p.m()`, `p(..)` or `p::X`, which only reads it.
-fn rust_names(n: Node<'_>, name: &str, src: &[u8]) -> bool {
-    let kind = |i: u32| n.child(i).map(|c| c.kind());
-    (0..n.child_count()).any(|i| {
-        let Some(c) = n.child(i) else { return false };
+/// Adds to `out` each name that an identifier under `n` can bind: not a field (`q.p`), and not the
+/// head of `p.m()`, `p(..)` or `p::X`, which only reads it.
+fn rust_names(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    if n.kind() == "identifier" {
+        out.insert(node_text(n, src).into_owned());
+    }
+    let mut kids = Vec::new();
+    n.children(&mut kids);
+    for (i, c) in kids.iter().enumerate() {
         if c.kind() != "identifier" {
-            return rust_names(c, name, src);
+            rust_names(*c, src, out);
+            continue;
         }
-        let read = i > 0 && kind(i - 1) == Some(".")
-            || matches!(kind(i + 1), Some("." | "::"))
-            || n.child(i + 1).is_some_and(|x| {
-                x.kind() == "token_tree" && src.get(x.start_byte() as usize) == Some(&b'(')
+        let read = i > 0 && kids[i - 1].kind() == "."
+            || kids.get(i + 1).is_some_and(|x| {
+                matches!(x.kind(), "." | "::")
+                    || x.kind() == "token_tree" && src.get(x.start_byte() as usize) == Some(&b'(')
             });
-        !read && node_text(c, src).trim_start_matches("r#") == name
-    }) || n.kind() == "identifier" && node_text(n, src) == name
+        if !read {
+            out.insert(node_text(*c, src).trim_start_matches("r#").to_string());
+        }
+    }
 }
 
 /// Macros that take expressions or a pattern of their own and bind nothing for the caller.
@@ -2932,7 +2950,7 @@ impl Ex<'_> {
                 .then(|| format!("{RS_MADE}{name}{RS_MADE}{key}"))
         };
         let mut rest = Vec::new();
-        let mut hidden = Vec::new();
+        let mut hidden = HashSet::new();
         let mut made = Vec::new();
         // The node in work and those around it, down from `f`.
         let mut path: Vec<Node<'t>> = Vec::new();
@@ -2991,13 +3009,17 @@ impl Ex<'_> {
                 }
                 "closure_parameters" => rest.push(n),
                 // A block `const p` or `static p` is what `p` names there.
-                "const_item" | "static_item" => hidden.extend(n.child_by_field_name("name")),
+                "const_item" | "static_item" => {
+                    if let Some(name) = n.child_by_field_name("name") {
+                        rust_names(name, src, &mut hidden);
+                    }
+                }
                 // A macro that is given `p` can bind it anew (`bind!(p, q)`).
                 "macro_invocation" => {
                     let name = field_text(n, "macro", src);
                     let name = name.rsplit("::").next().unwrap_or("");
                     if !macro_args_are_exprs(name) && !macro_binds_nothing(name) {
-                        hidden.push(n);
+                        rust_names(n, src, &mut hidden);
                     }
                 }
                 _ => {}
@@ -3016,7 +3038,7 @@ impl Ex<'_> {
                 ty.clear();
             }
             // What the name is then is not known: no edge, by type or by name.
-            if hidden.iter().any(|h| rust_names(*h, name, src)) {
+            if hidden.contains(name) {
                 *ty = "\x02".to_string();
             }
         }
@@ -3678,6 +3700,7 @@ impl Ex<'_> {
         let Some(body) = body else { return };
         let outer = climb(body);
         let func = outer.first().copied();
+        let mut climber = Climber::new(body, outer);
         let mut locals = func.map(|f| self.local_types(f)).unwrap_or_default();
         if let Some(ty) = locals.remove("->")
             && let Some(d) = self.b.res.defs.last_mut().filter(|d| &*d.id == caller_id)
@@ -3686,7 +3709,7 @@ impl Ex<'_> {
         }
         let parsed = self.b.res.calls.len();
         walk_kinds(Some(body), mask, |c| {
-            let ups = climb_in(body, &outer, c);
+            let ups = climber.climb(c);
             match c.kind() {
                 "call_expression" => {
                     let Some(f) = c.child_by_field_name("function") else {
@@ -3736,7 +3759,12 @@ impl Ex<'_> {
                                     };
                                     let near = match t {
                                         "\x02" => String::new(),
-                                        _ => rs_near_uses(&ups, src, &mut self.near_uses),
+                                        _ => rs_near_uses(
+                                            &mut self.b,
+                                            &ups,
+                                            src,
+                                            &mut self.near_uses,
+                                        ),
                                     };
                                     if (f.child_by_field_name("value")).is_some_and(|v| {
                                         rs_bare_value(v).kind() == "struct_expression"

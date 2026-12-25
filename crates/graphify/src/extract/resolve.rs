@@ -11,6 +11,7 @@ use std::borrow::{Borrow, Cow};
 use std::cell::{LazyCell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use gostd::path;
@@ -1030,7 +1031,8 @@ fn resolve_all(
         targets.push(per);
     }
     drop(node_ids);
-    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus);
+    let cs_decls: OnceLock<CsDecls> = OnceLock::new();
+    let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus, &cs_decls);
     drop(targets);
 
     let md_edges = resolve_markdown(
@@ -1234,7 +1236,6 @@ fn resolve_all(
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     // #869: the namespace of each PHP type that has one.
     let php_ns: OnceLock<HashMap<&str, &str>> = OnceLock::new();
-    let cs_decls: OnceLock<CsDecls> = OnceLock::new();
     let kt_class = kt_classes(results.iter().map(|r| &**r));
     // D-394: the superclass of each Kotlin and Java type, as its name is written there; and D-162:
     // by Java file and place, what each type reference written with a qualifier names, "" outside
@@ -1966,6 +1967,16 @@ fn resolve_all(
                     tgt.clear();
                 }
             }
+            // #871: the type its `using` alias stands for.
+            let mut cs_alias = false;
+            if tgt.is_empty() && has_ext(&t.file, ".cs") {
+                let decls = cs_decls.get_or_init(|| cs_decls_of(results));
+                let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
+                if let Some(id) = cs_alias_type(t, ids(&global, &name), scopes, decls, &id_file) {
+                    tgt = id.to_string();
+                    (cs_other, cs_alias) = (false, true);
+                }
+            }
             // D-235: no function is a base, so the name is one of outside the corpus.
             if t.relation == "inherits"
                 && has_ext(&t.file, ".py")
@@ -2103,7 +2114,7 @@ fn resolve_all(
                 // D-394: a nested Kotlin type has the default methods of its interfaces.
                 if t.relation == "inherits" || kt_base {
                     // D-392: no C# name lookup from here finds that type.
-                    if has_ext(&t.file, ".cs") {
+                    if has_ext(&t.file, ".cs") && !cs_alias {
                         let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                         let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                         if !cs_sure_base(&tgt, ids(&global, &name), t, scopes, &decls.kinds) {
@@ -3074,6 +3085,7 @@ fn import_edges<'r>(
     targets: &[Vec<Vec<String>>],
     jvm_hit: &HashSet<Key2>,
     corpus: &Corpus,
+    cs_decls: &OnceLock<CsDecls<'r>>,
 ) -> (Vec<Node>, Vec<Vec<ImpRec<'r>>>) {
     fn push<'r>(parts: &mut Vec<Vec<ImpRec<'r>>>, n: &mut usize, e: ImpRec<'r>) {
         if (*n).is_multiple_of(IMP_PART) {
@@ -3298,11 +3310,19 @@ fn import_edges<'r>(
                         lines.entry(make_id(&[m])).or_insert(Loc(at));
                     }
                 }
+                // #871: a C# `using` of a namespace or type of the corpus ends on its node.
+                let cs = (im.up.first()).filter(|_| has_ext(&im.file, ".cs"));
+                let cs = cs.and_then(|up| {
+                    let decls = cs_decls.get_or_init(|| cs_decls_of(results));
+                    decls.using(up, &im.file)
+                });
                 for (dep, relation) in ups {
+                    let known = cs.is_some();
+                    let dep = cs.clone().unwrap_or(dep);
                     if !up_seen.insert((im.file_id.clone(), dep.clone(), relation)) {
                         continue;
                     }
-                    if ext_seen.insert(dep.clone()) {
+                    if !known && ext_seen.insert(dep.clone()) {
                         imp_nodes.push(dep_node(&dep, &dep));
                     }
                     let loc = lines.get(dep.as_str()).copied();
@@ -3678,6 +3698,18 @@ pub(crate) fn holds_path(paths: &HashSet<String>, file: &str) -> bool {
     let cuts: Vec<usize> = file.match_indices('/').map(|(i, _)| i).collect();
     (cuts.iter().enumerate())
         .any(|(n, &a)| (cuts[n + 1..].iter()).any(|&b| paths.contains(&file[a + 1..b])))
+}
+
+/// Each name that the `use`s of a block or an inline `mod` take, `*` for a glob -> its paths.
+type RsUses<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+/// The [`RsUses`] of a text that `rs_near_uses` wrote.
+fn rs_uses(text: &str) -> RsUses<'_> {
+    let mut out = RsUses::new();
+    for (path, name) in text.split('\x05').filter_map(|u| u.split_once('\x06')) {
+        out.entry(name).or_default().insert(path);
+    }
+    out
 }
 
 /// The Cargo packages of the corpus (graphify-rs-0gc.5, 0gc.26).
@@ -4085,7 +4117,7 @@ impl RsCrates {
         m: &str,
         tgt: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
     ) -> bool {
         if kinds & RS_POINTER != 0 && self.pointer_methods.contains(m) {
             return true;
@@ -4101,8 +4133,6 @@ impl RsCrates {
                 impls.filter(move |at| *on == 'v' || self.trait_impls[**at].1.blanket != 2)
             });
         let mut memo = HashMap::new();
-        // Read once, not once per `impl`: many `use`s and many `impl`s are both cheap to write.
-        let near: HashSet<&str> = near.iter().map(|(_, n)| *n).collect();
         written.chain(defaults).any(|at| {
             let (file, i) = &self.trait_impls[*at];
             i.kinds & kinds != 0
@@ -4114,19 +4144,26 @@ impl RsCrates {
                         || self.default_ids.get(&key).is_some_and(|d| d.iter().any(|d| d.0 == tgt))
                 })
                 // A blanket one only of a trait that the caller can name.
-                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, &near))
+                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, near))
                 && self.meets(i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
         })
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
     /// nothing of it can bring the name: no declaration, `use`, glob or item macro.
-    fn may_name(&self, caller: &str, from: &str, traits: &[String], near: &HashSet<&str>) -> bool {
+    fn may_name(
+        &self,
+        caller: &str,
+        from: &str,
+        traits: &[String],
+        near: &[Rc<RsUses<'_>>],
+    ) -> bool {
+        let near = |name: &str| near.iter().any(|u| u.contains_key(name));
         caller == from
             || self.globs.contains_key(caller)
             || self.macros.contains(caller)
-            || near.contains("*")
-            || traits.iter().any(|t| near.contains(t.as_str()))
+            || near("*")
+            || traits.iter().any(|t| near(t))
             || traits.iter().any(|t| {
                 let key = (caller.to_string(), t.clone());
                 self.types.contains(&key) || self.named.contains_key(&key)
@@ -4385,7 +4422,7 @@ impl RsCrates {
         id: &str,
         caller: &str,
         by_mut: bool,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         let Some((file, label, all)) = self.methods.get(id) else {
@@ -4532,7 +4569,7 @@ impl RsCrates {
         caller: &str,
         from: &str,
         tr: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         let mut theirs = HashSet::new();
@@ -4542,16 +4579,17 @@ impl RsCrates {
         {
             theirs.clear();
         }
-        near.iter().any(|(path, name)| {
-            if theirs.is_empty() {
-                // A trait of another crate, named as such.
-                return path.is_empty() && *name == tr;
-            }
-            let path = match *name {
-                "*" => format!("*{path}"),
-                n if n == tr => (*path).to_string(),
-                _ => return false,
-            };
+        let paths = |name: &str| -> Vec<&str> {
+            let of = near.iter().filter_map(|u| u.get(name));
+            of.flatten().copied().collect()
+        };
+        if theirs.is_empty() {
+            // A trait of another crate, named as such.
+            return paths(tr).contains(&"");
+        }
+        let globs = paths("*").into_iter().map(|path| format!("*{path}"));
+        let mut named = globs.chain(paths(tr).into_iter().map(str::to_string));
+        named.any(|path| {
             !path.is_empty()
                 && path != "*"
                 && self
@@ -4599,7 +4637,7 @@ impl RsCrates {
         caller: &str,
         file: &str,
         tr: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
         caller == file
@@ -4640,7 +4678,7 @@ impl RsCrates {
         recv: &str,
         name: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> String {
         let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
@@ -4717,7 +4755,7 @@ impl RsCrates {
         ty: &str,
         name: &str,
         caller: &str,
-        near: &[(&str, &str)],
+        near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> String {
         let Some(file) = self.one_file(ty) else {
@@ -6636,6 +6674,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .iter()
                 .filter_map(|i| i.parse().ok())
                 .collect();
+            // #916: the `use`s around a Rust call, each scope read once.
+            let mut rs_near: HashMap<usize, Rc<RsUses>> = HashMap::new();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 // D-152: a function passed or listed as a value.
@@ -6866,9 +6906,12 @@ impl<'a, 'j> Binder<'a, 'j> {
                     Some(at) if rs_typed => typed.split_off(at),
                     _ => String::new(),
                 };
-                let near: Vec<(&str, &str)> = near
-                    .split('\x05')
-                    .filter_map(|u| u.split_once('\x06'))
+                let near: Vec<Rc<RsUses>> = (near.split('\x05'))
+                    .filter_map(|n| n.parse::<usize>().ok())
+                    .map(|n| {
+                        let uses = || Rc::new(rs_uses(r.call_text.get(n).map_or("", |t| t)));
+                        rs_near.entry(n).or_insert_with(uses).clone()
+                    })
                     .collect();
                 // Rust: `Foo::new().m()`: the receiver is what `Foo::new` returns.
                 let mut made_here = false;
@@ -10379,6 +10422,48 @@ type CsKind<'a> = (&'a str, &'a str);
 /// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ.
 type CsKinds<'a> = HashMap<&'a str, Option<CsKind<'a>>>;
 
+/// The id, arity and file of a top-level C# type.
+type CsDecl<'a> = (&'a str, &'a str, &'a str);
+
+/// #871: the top-level C# types of one full name.
+#[derive(Default)]
+struct CsNamed<'a> {
+    decls: Vec<CsDecl<'a>>,
+    /// each directory that holds one, and each above it ("" for all) -> the first by file of those
+    /// in or below it, `None` when they lie in several. Empty when they differ in arity.
+    near: OnceLock<HashMap<&'a str, Option<CsDecl<'a>>>>,
+}
+
+impl<'a> CsNamed<'a> {
+    /// The one nearest to `file`, as in `cs_first_decl` (D-393), without a scan of them all.
+    fn nearest(&self, file: &str) -> Option<CsDecl<'a>> {
+        fn dir(file: &str) -> &str {
+            file.rsplit_once('/').map_or(".", |(d, _)| d)
+        }
+        fn dirs(file: &str) -> impl Iterator<Item = &str> {
+            std::iter::successors(Some(dir(file)), |d| {
+                (!d.is_empty()).then(|| d.rfind('/').map_or("", |i| &d[..i]))
+            })
+        }
+        let near = self.near.get_or_init(|| {
+            let mut near: HashMap<&str, Option<CsDecl>> = HashMap::new();
+            if self.decls.iter().any(|d| d.1 != self.decls[0].1) {
+                return near;
+            }
+            for d in &self.decls {
+                for up in dirs(d.2) {
+                    let first = near.entry(up).or_insert(Some(*d));
+                    *first = first
+                        .filter(|f| dir(f.2) == dir(d.2))
+                        .map(|f| if d.2 < f.2 { *d } else { f });
+                }
+            }
+            near
+        });
+        dirs(file).find_map(|d| near.get(d).copied())?
+    }
+}
+
 /// What the C# files of the corpus declare.
 struct CsDecls<'a> {
     kinds: CsKinds<'a>,
@@ -10386,9 +10471,92 @@ struct CsDecls<'a> {
     nested: HashSet<&'a str>,
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
+    /// #871: namespace, name -> the top-level types of the `.cs` files
+    types: HashMap<(&'a str, &'a str), CsNamed<'a>>,
+    /// #871: each namespace and each parent of one -> its node; a mere parent has none
+    spaces: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> CsDecls<'a> {
+    /// #871: the first hit of `path`, read in the namespace `ns`, as a name relative to it, to
+    /// each namespace around it, then in full. `global::` is in full only.
+    fn seen_from<T>(path: &str, ns: &str, hit: impl Fn(&str) -> Option<T>) -> Option<T> {
+        let mut ns = ns;
+        let path = path
+            .strip_prefix("global::")
+            .inspect(|_| ns = "")
+            .unwrap_or(path);
+        while !ns.is_empty() {
+            if let Some(id) = hit(&format!("{ns}.{path}")) {
+                return Some(id);
+            }
+            ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+        }
+        hit(path)
+    }
+
+    /// #871: the id and arity of the type `path` that `file` names in the namespace `ns`: of
+    /// several declarations the nearest (D-393). `None` when they differ in arity: an alias does
+    /// not keep the one written.
+    fn type_at(&self, path: &str, ns: &str, file: &str) -> Option<(&'a str, &'a str)> {
+        Self::seen_from(path, ns, |full| {
+            let of = self
+                .types
+                .get(&full.rsplit_once('.').unwrap_or(("", full)))?;
+            Some(of.nearest(file).map(|(id, arity, _)| (id, arity)))
+        })?
+    }
+
+    /// #871: the node that a `using` directive of `file` names, `up` being its `Imp::up`: a
+    /// namespace, or the type of an alias. As upstream, not a `using static`, nor an alias of a
+    /// namespace or of a nested type.
+    fn using(&self, up: &str, file: &str) -> Option<String> {
+        let (path, at) = up.rsplit_once('\t')?;
+        if let Some(ns) = at.strip_prefix('+') {
+            let hit = Self::seen_from(&cs_plain(path), ns, |p| self.spaces.get(p).copied())?;
+            return hit.map(str::to_string);
+        }
+        let path = cs_plain(super::csharp::cs_strip_args(path));
+        let hit = self.type_at(&path, at.strip_prefix('=')?, file)?;
+        Some(hit.0.to_string())
+    }
 }
 
 fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
+    let mut types: HashMap<_, CsNamed> = HashMap::new();
+    let mut spaces: HashMap<&str, Option<&str>> = HashMap::new();
+    for r in results.iter().filter(|r| has_ext(&r.file, ".cs")) {
+        let names: HashMap<&str, &str> = (r.defs.iter())
+            .map(|d| (d.id.as_str(), d.name.as_str()))
+            .collect();
+        for e in &r.cs_types {
+            let mut f = e.split(' ');
+            let (Some(id), Some(ns)) = (f.next(), f.next()) else {
+                continue;
+            };
+            let Some(name) = names.get(id) else {
+                continue;
+            };
+            let arity = f.find_map(|f| f.strip_prefix(['`', '<'])).unwrap_or("");
+            let at = &mut types.entry((ns, *name)).or_default().decls;
+            // Two types of one file with one id are one node.
+            if at.last().is_none_or(|l| l.0 != id) {
+                at.push((id, arity, r.file.as_str()));
+            }
+        }
+        for n in r
+            .nodes
+            .iter()
+            .filter(|n| n.id.starts_with("csharp_namespace_"))
+        {
+            let mut ns = n.label.as_str();
+            spaces.entry(ns).or_default().get_or_insert(&n.id);
+            while let Some(i) = ns.rfind('.').filter(|_| n.label.len() <= CS_PATH) {
+                ns = &ns[..i];
+                spaces.entry(ns).or_default();
+            }
+        }
+    }
     let mut kinds = HashMap::new();
     for e in results.iter().flat_map(|r| &r.cs_types) {
         let mut f = e.split(' ');
@@ -10412,6 +10580,8 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
         kinds,
         nested,
         unsure,
+        types,
+        spaces,
     }
 }
 
@@ -10626,6 +10796,50 @@ fn cs_names_other(
     !scopes.any(|s| s.can_name(&path, full, usize::MAX, &mut steps))
 }
 
+/// #871: the type that `t` names through a `using` alias that it sees: `F`, `M.Foo` or `M::Foo`
+/// for `using F = App.Foo` or `using M = App`, as upstream `_resolve_alias` and
+/// `resolve_qualified`. `None` when in doubt: a type of the name that is written, one of `ids`,
+/// may be nearer than the alias (see `CsScope::can_name`), as may a nested one. Past
+/// [`CS_RIVALS`] such types it is in doubt too.
+fn cs_alias_type<'a>(
+    t: &TypeRef,
+    ids: &[Text],
+    scopes: &CsScopes<'_>,
+    decls: &CsDecls<'a>,
+    id_file: &HashMap<Text, Text>,
+) -> Option<&'a str> {
+    let own = scopes.of(&t.from_id);
+    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    let head = qual.split(['.', ':']).next().filter(|h| !h.is_empty());
+    let head = head.unwrap_or(&t.name);
+    if ids.len() > CS_RIVALS
+        || !own.iter().any(|s| s.aliases.contains(head))
+        || own.iter().any(|s| s.long)
+        || qual.is_empty() && !args.is_empty()
+        || decls.unsure.contains(t.file.as_str())
+        // ponytail: any of the corpus, as in `cs_first_decl`.
+        || decls.nested.contains(head)
+    {
+        return None;
+    }
+    let path = match qual {
+        "" => cs_plain(&t.name),
+        q => cs_plain(&format!("{}.{}", q.trim_end_matches("::"), t.name)),
+    };
+    let mut hits = own.iter().map(|s| {
+        let (path, ns) = s.unalias(&path.replacen("::", ".", 1))?;
+        let (id, arity) = decls.type_at(&path, &ns, &t.file)?;
+        (qual.is_empty() || arity == args).then_some(id)
+    });
+    let one = hits.next()??;
+    let mut rivals = ids.iter().filter(|id| *id != one);
+    let alone = rivals.all(|id| cs_names_other(id, t, scopes, decls, id_file));
+    (alone && hits.all(|h| h == Some(one))).then_some(one)
+}
+
+/// #871: the types of one name that are read at most for a reference through an alias.
+const CS_RIVALS: usize = 64;
+
 /// #674: the `using`s of a type, and the names tried for one reference, that are read at most:
 /// each name is looked for among all the `using`s.
 const CS_USES: usize = 64;
@@ -10633,7 +10847,7 @@ const CS_STEPS: u32 = 256;
 /// Each step reads them all, and the name, which grows by an alias target at each step: the bytes
 /// of the `using`s and of a name that are read at most.
 const CS_BYTES: usize = 4096;
-const CS_PATH: usize = 256;
+pub(super) const CS_PATH: usize = 256;
 
 /// A C# dotted name without its white space and the `@` of a verbatim identifier.
 pub(super) fn cs_plain(s: &str) -> String {
@@ -10641,6 +10855,34 @@ pub(super) fn cs_plain(s: &str) -> String {
 }
 
 impl CsScope<'_> {
+    /// #871: `path` with the nearest alias of its first name replaced by its target, then an
+    /// alias of an outer namespace in that target, and the namespace the last one is in. `None`
+    /// without an alias, or with two of one namespace.
+    fn unalias(&self, path: &str) -> Option<(String, String)> {
+        let own = cs_plain(self.ns);
+        let (mut path, mut below) = (path.to_string(), usize::MAX);
+        loop {
+            let head = path.split('.').next().unwrap_or("");
+            let mut near: Option<(usize, String)> = None;
+            for (at, u) in self.uses.iter().filter(|(at, _)| *at < below) {
+                if let Some((a, to)) = u.strip_prefix('&').and_then(|u| u.split_once('='))
+                    && cs_plain(a) == head
+                    && near.as_ref().is_none_or(|n| n.0 <= *at)
+                {
+                    if near.is_some_and(|n| n.0 == *at) {
+                        return None;
+                    }
+                    near = Some((*at, cs_plain(to)));
+                }
+            }
+            let Some((at, to)) = near else {
+                return (below != usize::MAX).then_some((path, own.get(..below)?.to_string()));
+            };
+            path = format!("{to}{}", &path[head.len()..]);
+            below = at;
+        }
+    }
+
     /// #674: whether the type name `path` written here can be the type `full`. It reads the
     /// aliases of the namespaces shorter than `below`: one does not see those beside it. It can,
     /// when `steps` run out.

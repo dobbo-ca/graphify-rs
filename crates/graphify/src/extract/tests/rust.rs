@@ -7123,3 +7123,31 @@ fn test_rust_deep_let_pattern_after_a_call() {
         .collect();
     assert_eq!(recvs, ["", crate::extract::rust::RS_SHADOWED_RECV]);
 }
+
+/// #916: each call held the names of the `use`s around it, a call read the statements before it,
+/// and each typed local each macro: over a minute in a debug build.
+#[test]
+fn test_rust_wide_bodies_stay_fast() {
+    let lines = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let near = format!(
+        "mod a {{\nuse crate::x::{{Y,{}}};\n{}}}\n",
+        lines(4000, &|i| format!("n{i},")),
+        lines(4000, &|i| format!("fn f{i}(y{i}: &Y) {{ y{i}.go(); }}\n")),
+    );
+    let lets = format!(
+        "fn f() {{\n{}}}\n",
+        lines(4000, &|i| format!("let x{i} = 1; h();\n"))
+    );
+    let macros = format!(
+        "struct Y;\nfn f() {{\n{}}}\n",
+        lines(3000, &|i| format!("let x{i}: Y = Y; bind!(p{i}, q{i});\n"))
+    );
+    crate::extract::kinds::register_kinds();
+    let start = std::time::Instant::now();
+    for src in [near, lets, macros] {
+        let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+        let text: usize = r.call_text.iter().map(String::len).sum();
+        assert!(text < 1_000_000, "{text}");
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

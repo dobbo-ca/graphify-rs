@@ -310,6 +310,10 @@ fn a_declared_extension_changes_no_edge() {
         "class B {}\nclass A {\n  init(\n    b: B,\n    n: Int\n  ) {}\n}\n",
     )];
     let csharp: &[(&str, &str)] = &[("a", "class B {}\nclass A { public B Item { get; set; } }\n")];
+    let using: &[(&str, &str)] = &[
+        ("a", "namespace App { public class Foo {} }\n"),
+        ("b", "using App;\nusing F = App.Foo;\nclass U : F {}\n"),
+    ];
     for (files, native, ext, want) in [
         (rust, "rs", "rsx", "imports_from"),
         (lua, "lua", "wlua", "imports"),
@@ -317,6 +321,7 @@ fn a_declared_extension_changes_no_edge() {
         (python, "py", "pyx", "\"export\""),
         (swift, "swift", "swft", "parameter_type"),
         (csharp, "cs", "csz", "\"field\""),
+        (using, "cs", "csz", "\"target\":\"csharp_namespace_"),
     ] {
         let expected = links(files, native, None);
         assert!(expected.iter().any(|l| l.contains(want)), "{expected:#?}");

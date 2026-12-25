@@ -7,7 +7,8 @@
 //! Go binds a base or a type position by name alone (the file's own definition, else the one
 //! definition of the corpus, else a stub per file); it has no namespace-aware binding, no node
 //! for a nested type, an enum member or a delegate, and node ids carry no namespace. The cases of
-//! namespace-aware or alias binding are ported at the end, asserting where Go's edge ends.
+//! namespace-aware binding are ported at the end, asserting where Go's edge ends; those of a
+//! `using` alias are as upstream (#871).
 
 use std::collections::BTreeMap;
 
@@ -1063,8 +1064,7 @@ fn test_csharp_qualified_ref_unknown_qualifier_dangles() {
     assert_eq!(ends(&ext, "inherits", "Use"), [("T".to_string(), true)]);
 }
 
-// pins Go v0.12.0 (Good inherits a sourceless stub T: two definitions in one directory, and no
-// alias binding); upstream 0.9.107 emits Good -> X.Y.T -> P3
+// #871: as upstream.
 #[test]
 fn test_csharp_qualified_in_scope_alias_shadows_namespace() {
     let ext = run(&[
@@ -1075,7 +1075,9 @@ fn test_csharp_qualified_in_scope_alias_shadows_namespace() {
             "namespace A { using B = X.Y; class Good : B.T {} }\nnamespace C { using B = Z.Q; }\n",
         ),
     ]);
-    assert_eq!(ends(&ext, "inherits", "Good"), [("T".to_string(), false)]);
+    let good = targets_from(&ext, "inherits", "Good");
+    assert_eq!(good.len(), 1);
+    assert_eq!(good[0].source_file, "xy.cs");
 }
 
 // pins Go v0.12.0 (Good and Bad both inherit N.T: the one definition of T); upstream 0.9.107 emits
@@ -1164,8 +1166,7 @@ fn test_csharp_external_type_shares_one_placeholder_across_files() {
     assert_eq!(ends(&ext, "references", "B"), [("List".to_string(), false)]);
 }
 
-// pins Go v0.12.0 (Weapon inherits a sourceless stub Dmg: Go binds no `using` alias); upstream
-// 0.9.107 emits Weapon -> Game.Core.Damage -> P3
+// #871: as upstream.
 #[test]
 fn test_csharp_using_alias_resolves_to_aliased_type() {
     let ext = run(&[
@@ -1180,35 +1181,31 @@ fn test_csharp_using_alias_resolves_to_aliased_type() {
     ]);
     assert_eq!(
         ends(&ext, "inherits", "Weapon"),
-        [("Dmg".to_string(), false)]
+        [("Damage".to_string(), true)]
     );
-    assert!(targets(&ext, "inherits", "Damage").is_empty());
 }
 
-// pins Go v0.12.0 (Use inherits a sourceless stub Bx: Go binds no `using` alias); upstream 0.9.107
-// emits Use -> N.Box -> P3
+// #871: as upstream.
 #[test]
 fn test_csharp_generic_alias_resolves_to_base_type() {
     let ext = run(&[
         ("core.cs", "namespace N { class Box {} }\n"),
         ("use.cs", "using Bx = N.Box<int>;\nclass Use : Bx {}\n"),
     ]);
-    assert_eq!(ends(&ext, "inherits", "Use"), [("Bx".to_string(), false)]);
+    assert_eq!(ends(&ext, "inherits", "Use"), [("Box".to_string(), true)]);
 }
 
-// pins Go v0.12.0 (Use inherits a sourceless stub B: Go binds no `using` alias); upstream 0.9.107
-// emits Use -> N.Box -> P3
+// #871: as upstream.
 #[test]
 fn test_csharp_alias_matching_file_stem_resolves_via_token() {
     let ext = run(&[
         ("core.cs", "namespace N { class Box {} }\n"),
         ("b.cs", "using B = N.Box;\nclass Use : B {}\n"),
     ]);
-    assert_eq!(ends(&ext, "inherits", "Use"), [("B".to_string(), false)]);
+    assert_eq!(ends(&ext, "inherits", "Use"), [("Box".to_string(), true)]);
 }
 
-// pins Go v0.12.0 (Good and Bad both inherit a sourceless stub AliasT: Go binds no `using` alias);
-// upstream 0.9.107 emits only Good -> N.T -> P3
+// #871: as upstream.
 #[test]
 fn test_csharp_alias_using_scoped_to_its_block() {
     let ext = run(&[
@@ -1218,10 +1215,7 @@ fn test_csharp_alias_using_scoped_to_its_block() {
             "namespace A { using AliasT = N.T; class Good : AliasT {} }\nnamespace A { class Bad : AliasT {} }\n",
         ),
     ]);
-    assert_eq!(
-        ends(&ext, "inherits", "Good"),
-        [("AliasT".to_string(), false)]
-    );
+    assert_eq!(ends(&ext, "inherits", "Good"), [("T".to_string(), true)]);
     assert_eq!(
         ends(&ext, "inherits", "Bad"),
         [("AliasT".to_string(), false)]

@@ -356,7 +356,7 @@ impl Ex<'_> {
                 "method_declaration" => self.cs_loose_method(c),
                 "ERROR" => self.cs_items(c, ifaces, ns.clone(), uses.clone()),
                 "using_directive" => {
-                    self.cs_using(c);
+                    self.cs_using(c, &ns);
                     let u = cs_use_code(&node_text(c, src));
                     if let Some((a, _)) = u.strip_prefix('&').and_then(|a| a.split_once('=')) {
                         // A comment or `unsafe` is read as a part of the name.
@@ -725,13 +725,21 @@ impl Ex<'_> {
     /// Go `csUsing`: records the namespace path of a `using` directive as an import. The imported
     /// namespace is the directive's `qualified_name`/`identifier` child; aliased usings
     /// (`using Foo = Bar;`) keep the aliased path.
-    fn cs_using(&mut self, n: Node<'_>) {
+    fn cs_using(&mut self, n: Node<'_>, ns: &str) {
         for c in kids(n) {
             if matches!(c.kind(), "qualified_name" | "identifier") {
                 self.b.imp(&node_text(c, self.src), line(n));
                 // D-181: upstream `extract.py:1377-1405` reads the target from the directive's text.
                 if let Some(imp) = self.b.res.imps.last_mut() {
-                    imp.up = vec![cs_using_target(&node_text(n, self.src))];
+                    let (kind, target) = cs_using_target(&node_text(n, self.src));
+                    // #871: then its kind and the namespace it is in, for `CsDecls::using`.
+                    // Each `using` holds a copy, so a very long one is not read (`s`).
+                    let ns = super::resolve::cs_plain(ns);
+                    let at = match ns.len() > super::resolve::CS_PATH {
+                        true => "s".to_string(),
+                        false => format!("{kind}{ns}"),
+                    };
+                    imp.up = vec![format!("{target}\t{at}")];
                 }
                 return;
             }
@@ -1391,27 +1399,32 @@ fn cs_use_code(text: &str) -> String {
     }
     let mut code = format!("+{}", trim_space(body));
     if let Some((a, t)) = body.split_once('=') {
-        // Upstream strips only a trailing <...>.
-        let mut t = trim_space(t);
-        if t.ends_with('>') {
-            let bs = t.as_bytes();
-            let mut depth: i64 = 0;
-            for i in (0..bs.len()).rev() {
-                if bs[i] == b'>' {
-                    depth += 1;
-                } else if bs[i] == b'<' {
-                    depth -= 1;
-                    if depth == 0 {
-                        t = &t[..i];
-                        break;
-                    }
-                }
-            }
-        }
-        code = format!("&{}={}", trim_space(a), trim_space(t));
+        code = format!("&{}={}", trim_space(a), cs_strip_args(t));
     }
     // Spaces split CsTypes codes.
     code.replace(' ', "\t")
+}
+
+/// The target of a `using` alias without its type arguments: upstream strips only a trailing
+/// `<...>`.
+pub(super) fn cs_strip_args(t: &str) -> &str {
+    let mut t = trim_space(t);
+    if t.ends_with('>') {
+        let bs = t.as_bytes();
+        let mut depth: i64 = 0;
+        for i in (0..bs.len()).rev() {
+            if bs[i] == b'>' {
+                depth += 1;
+            } else if bs[i] == b'<' {
+                depth -= 1;
+                if depth == 0 {
+                    t = &t[..i];
+                    break;
+                }
+            }
+        }
+    }
+    trim_space(t)
 }
 
 /// Go `csRecv`: the receiver code of a member call made at byte `at`.
@@ -3262,22 +3275,23 @@ fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 /// D-181 (upstream `extract.py:1377-1396`): the namespace of a `using` directive, read from its
-/// text: after `global`, `static`, or the `=` of an alias.
-fn cs_using_target(text: &str) -> String {
+/// text: after `global`, `static`, or the `=` of an alias. Before it, its kind: `+` a namespace,
+/// `=` an alias, `s` a `using static`.
+fn cs_using_target(text: &str) -> (char, String) {
     let mut text = trim_space(text).trim_end_matches(';');
     if let Some(r) = text.strip_prefix("global ") {
         text = trim_space(r);
     }
     let Some(body) = text.strip_prefix("using") else {
-        return String::new();
+        return ('+', String::new());
     };
     let body = trim_space(body);
     if let Some(r) = body.strip_prefix("static ") {
-        return trim_space(r).to_string();
+        return ('s', trim_space(r).to_string());
     }
     match body.split_once('=') {
-        Some((_, rhs)) => trim_space(rhs).to_string(),
-        None => body.to_string(),
+        Some((_, rhs)) => ('=', trim_space(rhs).to_string()),
+        None => ('+', body.to_string()),
     }
 }
 
