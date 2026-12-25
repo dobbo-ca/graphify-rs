@@ -6372,7 +6372,16 @@ impl<'a> Binder<'a, '_> {
                     tgt = id.clone();
                     conf = Confidence::EXTRACTED;
                 } else if is_self {
-                    tgt = self_target(
+                    // #862: an inherited JS/TS member of `this` is static when the caller is.
+                    // One of its own class is taken as it is: a static and an instance member
+                    // of one name share a node.
+                    let is_static = |id: &str| self.kt_static.contains(id);
+                    let fits = |id: &str| {
+                        sup || langfamily::of(&r.file) != "jsts"
+                            || text(owner, id) == self_class()
+                            || is_static(id) == is_static(&c.caller_id)
+                    };
+                    tgt = self_target_where(
                         self_class(),
                         &c.callee,
                         sup,
@@ -6380,6 +6389,7 @@ impl<'a> Binder<'a, '_> {
                         self.supers,
                         self.open_super,
                         [self.nested, self.stubs],
+                        &fits,
                     );
                     if !ind && self.py_named_chain(self_class(), &tgt) {
                         conf = Confidence::EXTRACTED;

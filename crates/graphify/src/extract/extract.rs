@@ -43,7 +43,7 @@ pub struct Def {
     /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
     pub inner: bool,
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
-    /// reached without an instance.
+    /// reached without an instance. Or a `static` member of a JS or TS class (#862).
     pub is_static: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
