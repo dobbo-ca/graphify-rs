@@ -5,6 +5,7 @@
 //! PowerShell ignores case, so ids are plain (`Get-Data` and `get-data` are one function).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use arborist::Node;
 use gostd::strings::{to_lower, trim_space};
@@ -47,8 +48,11 @@ fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     children(n).find(|c| c.kind() == kind)
 }
 
+/// In one read: `Node::child(i)` reads the siblings before it again.
 fn children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
+    let mut out = Vec::new();
+    n.children(&mut out);
+    out.into_iter()
 }
 
 fn body_of(n: Node<'_>) -> Option<Node<'_>> {
@@ -92,7 +96,7 @@ struct Decls<'t> {
     class_ids: HashMap<String, Vec<String>>,
     class_names: HashMap<String, String>,
     methods: HashMap<String, HashMap<String, String>>,
-    /// Lowercased class or enum name -> as declared.
+    /// The id of a class or enum name -> as declared.
     types: HashMap<String, String>,
     refs: Vec<Ref>,
 }
@@ -101,11 +105,19 @@ struct Decls<'t> {
 pub(crate) fn extract_powershell(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::powershell::language(), |root| {
         let mut b = Builder::new(rel);
+        // `Build-Docs.ps1 -Force` runs the script.
+        b.res.defs.push(Def {
+            id: (&b.file_id).into(),
+            name: gostd::filepath::base(rel).into(),
+            file: rel.into(),
+            ..Def::default()
+        });
         let mut d = Decls::default();
-        declare(&mut b, &mut d, root, None, src);
+        declare(&mut b, &mut d, root, src);
 
         for r in std::mem::take(&mut d.refs) {
-            let name = d.types.get(&to_lower(&r.name)).unwrap_or(&r.name);
+            // A type of the file as declared, any other as the file first writes it.
+            let name = (d.types.entry(make_id(&[&r.name]))).or_insert_with(|| r.name.clone());
             b.ref_(&r.from, name, r.relation, false, r.loc);
             if let Some(t) = b.res.type_refs.last_mut() {
                 t.context = r.context.into();
@@ -137,93 +149,120 @@ pub(crate) fn extract_powershell(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// The declarations and imports under `node`.
-fn declare<'t>(
-    b: &mut Builder,
-    d: &mut Decls<'t>,
-    node: Node<'t>,
-    class: Option<&str>,
-    src: &[u8],
-) {
-    walk(Some(node), |n| match n.kind() {
-        "function_statement" => {
-            let Some(name) = child(n, "function_name") else {
+/// A function or class the walk is in.
+struct Scope {
+    end: u32,
+    /// The part the walk reads: the body of a function, all of a class.
+    part: (u32, u32),
+    class: Option<Rc<str>>,
+}
+
+/// The declarations and imports of the file. One walk, no recursion: functions nest without limit.
+fn declare<'t>(b: &mut Builder, d: &mut Decls<'t>, root: Node<'t>, src: &[u8]) {
+    let mut scopes: Vec<Scope> = Vec::new();
+    walk(Some(root), |n| {
+        let (start, end) = (n.start_byte(), n.end_byte());
+        while scopes.last().is_some_and(|s| s.end <= start) {
+            scopes.pop();
+        }
+        let mut class = None;
+        if let Some(s) = scopes.last() {
+            if end <= s.part.0 || start >= s.part.1 {
                 return false;
-            };
-            let name = node_text(name, src);
-            let id = b.plain_id(&[&name]);
-            b.def(&id, &name, &format!("{name}()"), line(n));
-            if let Some(body) = body_of(n) {
+            }
+            class = s.class.clone();
+        }
+        match n.kind() {
+            "function_statement" => {
+                let Some(name) = child(n, "function_name") else {
+                    return false;
+                };
+                let name = node_text(name, src);
+                let id = b.plain_id(&[&name]);
+                b.def(&id, &name, &format!("{name}()"), line(n));
+                let Some(body) = body_of(n) else {
+                    return false;
+                };
                 d.bodies.push((id, body, None));
-                declare(b, d, body, class, src);
+                scopes.push(Scope {
+                    end,
+                    part: (body.start_byte(), body.end_byte()),
+                    class,
+                });
+                true
             }
-            false
-        }
-        "enum_statement" => {
-            let Some(name) = child(n, "simple_name") else {
-                return false;
-            };
-            let name = node_text(name, src);
-            let id = b.plain_id(&[&name]);
-            d.types.insert(to_lower(&name), name.to_string());
-            b.def(&id, &name, &name, line(n));
-            for m in children(n).filter(|c| c.kind() == "enum_member") {
-                if let Some(member) = child(m, "simple_name") {
-                    b.enum_member(&id, &node_text(member, src), line(m), false, false);
+            "enum_statement" => {
+                let Some(name) = child(n, "simple_name") else {
+                    return false;
+                };
+                let name = node_text(name, src);
+                let id = b.plain_id(&[&name]);
+                d.types
+                    .entry(make_id(&[&name]))
+                    .or_insert_with(|| name.to_string());
+                b.def(&id, &name, &name, line(n));
+                for m in children(n).filter(|c| c.kind() == "enum_member") {
+                    if let Some(member) = child(m, "simple_name") {
+                        b.enum_member(&id, &node_text(member, src), line(m), false, false);
+                    }
                 }
+                false
             }
-            false
-        }
-        "class_statement" => {
-            let Some(name) = child(n, "simple_name") else {
-                return false;
-            };
-            let name = node_text(name, src);
-            let id = b.plain_id(&[&name]);
-            let lower = to_lower(&name);
-            d.class_ids
-                .entry(lower.clone())
-                .or_default()
-                .push(id.clone());
-            d.class_names.insert(id.clone(), lower.clone());
-            d.types.insert(lower, name.to_string());
-            b.def(&id, &name, &name, line(n));
-            // The first base is the superclass, the rest are interfaces.
-            let bases = children(n)
-                .skip_while(|c| c.kind() != ":")
-                .filter(|c| c.kind() == "simple_name");
-            for (i, base) in bases.enumerate() {
-                d.refs.push(Ref {
-                    from: id.clone(),
-                    name: node_text(base, src).into_owned(),
-                    relation: if i == 0 { "inherits" } else { "implements" },
-                    context: "",
-                    loc: line(n),
+            "class_statement" => {
+                let Some(name) = child(n, "simple_name") else {
+                    return false;
+                };
+                let name = node_text(name, src);
+                let id = b.plain_id(&[&name]);
+                let lower = to_lower(&name);
+                d.class_ids
+                    .entry(lower.clone())
+                    .or_default()
+                    .push(id.clone());
+                d.class_names.insert(id.clone(), lower.clone());
+                d.types
+                    .entry(make_id(&[&name]))
+                    .or_insert_with(|| name.to_string());
+                b.def(&id, &name, &name, line(n));
+                // The first base is the superclass, the rest are interfaces.
+                let bases = children(n)
+                    .skip_while(|c| c.kind() != ":")
+                    .filter(|c| c.kind() == "simple_name");
+                for (i, base) in bases.enumerate() {
+                    d.refs.push(Ref {
+                        from: id.clone(),
+                        name: node_text(base, src).into_owned(),
+                        relation: if i == 0 { "inherits" } else { "implements" },
+                        context: "",
+                        loc: line(n),
+                    });
+                }
+                scopes.push(Scope {
+                    end,
+                    part: (start, end),
+                    class: Some(id.into()),
                 });
+                true
             }
-            for c in children(n) {
-                declare(b, d, c, Some(&id), src);
+            "class_property_definition" if class.is_some() => {
+                if let (Some(class), Some(name)) = (class, type_name(n, src)) {
+                    d.refs.push(Ref {
+                        from: class.to_string(),
+                        name,
+                        relation: "references",
+                        context: "field",
+                        loc: line(n),
+                    });
+                }
+                false
             }
-            false
-        }
-        "class_property_definition" if class.is_some() => {
-            if let (Some(class), Some(name)) = (class, type_name(n, src)) {
-                d.refs.push(Ref {
-                    from: class.to_string(),
-                    name,
-                    relation: "references",
-                    context: "field",
-                    loc: line(n),
-                });
+            "class_method_definition" => {
+                method(b, d, n, class.as_deref(), src);
+                false
             }
-            false
+            "command" => command(b, n, src),
+            _ => true,
         }
-        "class_method_definition" => {
-            method(b, d, n, class, src);
-            false
-        }
-        "command" => command(b, n, src),
-        _ => true,
     });
 }
 

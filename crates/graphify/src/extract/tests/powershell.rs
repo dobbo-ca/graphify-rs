@@ -136,3 +136,94 @@ fn test_powershell_manifest() {
         ]
     );
 }
+
+/// A module name ends on the one file of that name, as upstream's id and alias lookup.
+#[test]
+fn test_powershell_import_ends_on_the_file() {
+    let x = run(&[
+        (
+            "a.ps1",
+            "Import-Module Root\n. ./lib/foo-bar.ps1\nusing module Two\nImport-Module Other\nGet-It\n\
+             . ./a.ps1\n",
+        ),
+        ("Root.psm1", "function Get-It { 1 }\n"),
+        ("lib/Get.ps1", "function Get-It { 2 }\n"),
+        ("b.ps1", "function Get-It { 3 }\n"),
+        ("lib/Foo_Bar.ps1", "1\n"),
+        ("x/Two.psm1", "1\n"),
+        ("y/Two.psm1", "1\n"),
+        ("z/Other.py", "x = 1\n"),
+    ]);
+    let got: Vec<String> = edges(&x)
+        .into_iter()
+        .filter(|e| !e.contains(" contains "))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "a.ps1 calls Get-It()",
+            "a.ps1 imports_from Foo_Bar.ps1",
+            "a.ps1 imports_from Root.psm1",
+            "a.ps1 imports_from other",
+            "a.ps1 imports_from two",
+        ]
+    );
+    let call = x.edges.iter().find(|e| e.relation.as_str() == "calls");
+    assert_eq!(call.unwrap().target.as_str(), "root_psm1_get_it");
+}
+
+/// One type written in two cases is one node, named as the file first writes it.
+#[test]
+fn test_powershell_type_case() {
+    let x = run(&[
+        (
+            "a.ps1",
+            "class A { [Other]$o; [other]$p }\nclass B : OTHER { }\n",
+        ),
+        ("b.psm1", "class Other { }\n"),
+    ]);
+    want(&x, &["A references Other [field]", "B inherits Other"]);
+    assert!(!x.nodes.iter().any(|n| n.source_file.is_empty()));
+}
+
+/// `b.ps1 -x` runs the script `b.ps1`.
+#[test]
+fn test_powershell_script_call() {
+    let x = run(&[
+        ("a.ps1", "function F { Build-It.ps1 -x 1 }\n"),
+        ("s/Build-It.ps1", "1\n"),
+    ]);
+    want(&x, &["F() calls Build-It.ps1"]);
+}
+
+/// Nested functions overflowed the stack.
+#[test]
+fn test_powershell_deep_functions() {
+    let n = 60_000;
+    let deep = "function F { ".repeat(n) + "Get-X" + &" }".repeat(n);
+    crate::testutil::on_worker_stack(|| {
+        assert_eq!(file_from_bytes("a.ps1", deep.as_bytes()).nodes.len(), 2);
+    });
+}
+
+/// D-960: edges of upstream that are not made here.
+#[test]
+fn test_powershell_differences() {
+    let x = run(&[
+        (
+            "a.ps1",
+            "function Thing { }\nclass A { [Thing]$t; [Foo]$f; [Red]$r }\nfunction F { Foo; Red }\n\
+             Import-Module ..\\Tools\n",
+        ),
+        ("b.ps1", "enum E { Red }\n"),
+        ("M.psd1", "@{ RequiredModules = @{ 'ModuleName' = 'Q' } }\n"),
+    ]);
+    let got: Vec<String> = edges(&x)
+        .into_iter()
+        .filter(|e| !e.contains(" contains ") && !e.contains(" case_of "))
+        .collect();
+    assert_eq!(
+        got,
+        ["A references Foo [field]", "A references Red [field]"]
+    );
+}
