@@ -102,3 +102,33 @@ jobs:
         .collect();
     assert_eq!(got, [("calls".to_string(), "L6".to_string())]);
 }
+
+/// A script whose name starts with a two-byte letter has an extension too.
+#[test]
+fn run_steps_source_a_script_with_a_non_ascii_name() {
+    kinds::register_kinds();
+    let ci = "on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: source ./\u{fc}bung.sh
+";
+    let files = [
+        (".github/workflows/ci.yml", ci),
+        ("\u{fc}bung.sh", "x() { :; }\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = resolve(&results, &rels, 1);
+    assert!(
+        ext.edges
+            .iter()
+            .any(|e| e.relation.as_str() == "imports_from"),
+        "{:?}",
+        ext.edges
+    );
+}

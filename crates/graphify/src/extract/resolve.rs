@@ -235,7 +235,8 @@ fn resolve_ejs_includes(
         return;
     }
     let files: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.clone()).collect();
+    let ids: HashSet<&str> = nodes.iter().flatten().map(|n| n.id.as_str()).collect();
+    let mut stubs: HashSet<String> = HashSet::new();
     for e in &mut pending {
         let raw = e.target[super::component::EJS_INCLUDE.len()..].to_string();
         let from = e.source_file.to_string();
@@ -254,8 +255,12 @@ fn resolve_ejs_includes(
         e.target = match found {
             Some(f) => make_id(&[&f]),
             None => {
-                let id = make_id(&[&raw]);
-                if ids.insert(id.clone()) {
+                let mut id = make_id(&[&raw]);
+                // another node's id (the page of `x.md` is `x`) is not the missing template
+                if ids.contains(id.as_str()) {
+                    id = make_id(&["include", &raw]);
+                }
+                if stubs.insert(id.clone()) {
                     out_nodes.push(Node {
                         id: id.clone(),
                         label: raw,

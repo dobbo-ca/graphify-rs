@@ -1164,13 +1164,17 @@ fn attrs_suffix(n: &Node) -> String {
         Some(_) => format!("{}...", s.chars().take(max - 3).collect::<String>()),
         None => s,
     };
-    if n.attributes.is_empty() {
+    // `node_kind` says nothing about a node (D-421), so it takes none of the budget.
+    let kept: Vec<_> = (n.attributes.iter())
+        .filter(|(k, _)| *k != crate::model::NODE_KIND)
+        .collect();
+    if kept.is_empty() {
         return String::new();
     }
-    let mut pairs: Vec<String> = (n.attributes.iter().take(10))
+    let mut pairs: Vec<String> = (kept.iter().take(10))
         .map(|(k, v)| format!("{k}={}", cut(format!("\"{v}\""), 60)))
         .collect();
-    if n.attributes.len() >= 10 {
+    if kept.len() >= 10 {
         pairs.push("...".to_string());
     }
     format!(" attrs={{{}}}", sanitize_label(&cut(pairs.join(", "), 200)))

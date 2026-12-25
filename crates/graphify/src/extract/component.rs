@@ -152,6 +152,8 @@ fn mask_ejs(src: &[u8]) -> Vec<u8> {
         };
         mark[j..j + 2].fill(0);
         mark[close..close + 2].fill(0);
+        // the `-` or `_` of `-%>` and `_%>` is whitespace slurp, not code
+        let slurp = close > j + 2 && matches!(src[close - 1], b'-' | b'_');
         match src[j + 2] {
             b'=' | b'-' if j + 2 < close => {
                 for m in &mut mark[j + 2..close] {
@@ -169,6 +171,9 @@ fn mask_ejs(src: &[u8]) -> Vec<u8> {
                     mark[body..close].fill(KEEP);
                 }
             }
+        }
+        if slurp {
+            mark[close - 1] = 0;
         }
         i = close + 2;
     }

@@ -558,7 +558,8 @@ impl Out {
                     let stem_ext = gostd::filepath::base(&im.spec);
                     if im.spec.starts_with('/')
                         || im.spec.contains('$')
-                        || !stem_ext.get(1..).is_some_and(|s| s.contains('.'))
+                        // a dot past the first character: `.env` has no extension
+                        || !stem_ext.chars().skip(1).any(|c| c == '.')
                     {
                         continue;
                     }

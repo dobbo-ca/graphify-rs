@@ -975,6 +975,9 @@ fn kotlin_this_of_another_object_takes_no_property_type() {
         "fun go() {\n        val cb = object : Cb {\n            override fun on(k: Int) { this.repo.find(k) }\n        }\n    }",
         "companion object {\n        fun go(k: Int) { this.repo.find(k) }\n    }",
         "fun Foo.bar(k: Int) { this.repo.find(k) }",
+        "fun go(o: Foo) { o.apply { this.repo.find(1) } }",
+        "fun go(o: Foo) { o.run { this.repo.find(1) } }",
+        "fun go(o: Foo) { with(o) { this.repo.find(1) } }",
     ] {
         let src = format!("{repo}class Svc(private val repo: Repo) {{\n    {body}\n}}\n");
         let ext = run(&[("t.kt", &src)]);
