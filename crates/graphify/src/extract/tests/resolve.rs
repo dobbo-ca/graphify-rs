@@ -961,3 +961,50 @@ fn holds_path_matches_whole_parts() {
     }
     assert!(!holds_path(&HashSet::new(), "src/a/b.rs"));
 }
+
+/// #763: what type references of several files share (the pair of a mixin, the stub of a bare
+/// name, the bases of a partial type) comes out the same from one run of files and from many.
+#[test]
+fn type_references_do_not_depend_on_the_workers() {
+    crate::extract::kinds::register_kinds();
+    let srcs = [
+        ("a-b.rb", "module M\nend\nclass X\n  include M\nend\n"),
+        ("a_b.rb", "module N\nend\nclass X\n  include M\nend\n"),
+        (
+            "P1.cs",
+            "namespace N { class B { protected void Go() {} } partial class P : B { void A() { Go(); } } }\n",
+        ),
+        (
+            "P2.cs",
+            "namespace N { partial class P : B { void C() { Go(); } } }\n",
+        ),
+        ("U.groovy", "import q.Gone\nclass U { Gone g }\n"),
+        ("V.groovy", "import q.Gone\nclass V { Gone g }\n"),
+        (
+            "T.php",
+            "<?php\ntrait T { function t() {} }\nclass K { use T; }\nK::t();\n",
+        ),
+        (
+            "s.go",
+            "package s\ntype S struct{ B }\ntype B struct{}\nfunc (b B) M() {}\nfunc f(s S) { s.M() }\n",
+        ),
+    ];
+    let files: Vec<String> = srcs.iter().map(|(f, _)| (*f).to_string()).collect();
+    let results: Vec<Result> = srcs
+        .iter()
+        .map(|(f, src)| crate::extract::file_from_bytes(f, src.as_bytes()))
+        .collect();
+    let one = resolve(&results, &files, 1);
+    let mixins = one
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "mixes_in");
+    assert_eq!(
+        mixins.filter(|e| e.source_file.as_str() != "T.php").count(),
+        1
+    );
+    for workers in [2, 3, 64] {
+        let many = resolve(&results, &files, workers);
+        assert_eq!(format!("{one:?}"), format!("{many:?}"), "{workers} workers");
+    }
+}

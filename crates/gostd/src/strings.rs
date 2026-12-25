@@ -7,6 +7,9 @@ use crate::utf8::{decode_last_rune, decode_rune};
 
 /// Go `strings.ToLower`: per-rune `unicode::to_lower`, no final sigma, no expansions.
 pub fn to_lower(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     s.chars().map(unicode::to_lower).collect()
 }
 

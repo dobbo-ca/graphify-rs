@@ -675,7 +675,7 @@ impl RbConsts {
     /// The module `name` mixed into `from`: under each enclosing scope of `from`, innermost
     /// first, then top level (`::Name` only there); else the one corpus module with that last
     /// segment, for a bare name. A tie at any step binds nothing.
-    pub(crate) fn mixin(&mut self, from: &str, name: &str) -> Option<String> {
+    pub(crate) fn mixin(&self, from: &str, name: &str) -> Option<String> {
         let absolute = name.starts_with("::");
         let refs = rb_segments(name);
         let scope = if absolute {
@@ -702,10 +702,7 @@ impl RbConsts {
         {
             tgt = Some(id.clone());
         }
-        let tgt = tgt.filter(|t| t != from)?;
-        self.pairs
-            .insert((from.to_string(), tgt.clone()))
-            .then_some(tgt)
+        tgt.filter(|t| t != from && !self.pairs.contains(&(from.to_string(), t.clone())))
     }
 }
 

@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use gostd::path;
 
@@ -104,7 +104,7 @@ pub(crate) struct CIncludes<'a> {
 }
 
 /// The files a file may reach, and whether it does so through sure includes alone.
-type Reach<'a> = Rc<HashMap<&'a str, bool>>;
+type Reach<'a> = Arc<HashMap<&'a str, bool>>;
 
 /// Headers of ISO C, POSIX, the usual C libraries and the Windows SDK: `<x.h>` is theirs, not a
 /// corpus file of that name.
@@ -188,7 +188,7 @@ impl<'a> CIncludes<'a> {
             self.held = 0;
         }
         self.held += out.len();
-        let out = Rc::new(out);
+        let out = Arc::new(out);
         self.memo.insert(file.to_string(), out.clone());
         out
     }
