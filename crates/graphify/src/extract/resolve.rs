@@ -3520,7 +3520,9 @@ impl RsCrates {
                 [".B", lib, manifest] => {
                     let dir = path::dir(manifest);
                     let lib = path::join(&[&dir, lib]);
-                    if lib != path::join(&[&dir, "src/lib.rs"]) {
+                    // ponytail: only a root directly in `src/`, where `rs_module_files` looks.
+                    let src = path::join(&[&dir, "src"]);
+                    if path::dir(&lib) == src && lib != path::join(&[&src, "lib.rs"]) {
                         me.libs.insert(dir, lib);
                     }
                 }

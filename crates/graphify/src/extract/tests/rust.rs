@@ -6374,6 +6374,24 @@ fn test_rust_type_binds_through_a_lib_path_of_its_own() {
     }
 }
 
+// D-413 (#751): the modules of a root below `src/` sit beside it, so `src/` is not read for them.
+#[test]
+fn test_rust_lib_path_below_src_does_not_read_the_module_beside_main() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/server/server.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    let root = ("core/src/server/server.rs", "pub mod db;\n");
+    let got = run_crates_with(&[root, db, app], &pkgs, &[path]);
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
 // D-412 (#751): a `parking_lot` guard is read through as the `std` one is.
 #[test]
 fn test_rust_parking_lot_guard_is_read_through() {
