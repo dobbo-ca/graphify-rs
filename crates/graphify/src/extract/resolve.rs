@@ -2044,7 +2044,7 @@ fn resolve_all(
         ms.entry(name).or_default().extend(v);
     }
 
-    let cs_halves = super::idsalt::cs_nested_halves(results);
+    let cs_halves = super::idsalt::cs_nested_halves(results, files);
     let cs = new_cs_index(
         results,
         &owner,

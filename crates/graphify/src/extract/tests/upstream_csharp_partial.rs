@@ -1,7 +1,7 @@
 //! D-233 (#349): the cases of upstream `test_csharp_partial_classes.py`. Not ported: the assembly
-//! cases (no `.csproj` split here), the recursive-call ones (a self-call is dropped in every
-//! language here, #442), and `test_nested_partial_base_call_resolves_into_the_other_half` (no
-//! `using static` here).
+//! cases of a top-level type (no `.csproj` split there), the recursive-call ones (a self-call is
+//! dropped in every language here, #442), and
+//! `test_nested_partial_base_call_resolves_into_the_other_half` (no `using static` here).
 
 use super::csharp_tests::{has_edge, run};
 use crate::model::Extraction;
@@ -466,4 +466,44 @@ fn a_receiver_takes_no_half_of_another_directory() {
     assert_eq!(called(&ext, "User.Go()"), none);
     let ext = run(&[("P2/A.cs", &make), ("P2/B.cs", &bare), ("P2/U.cs", user)]);
     assert_eq!(called(&ext, "User.Go()"), ["Options.Make() P2/A.cs"]);
+}
+
+/// Upstream `test_same_namespace_partials_in_different_assemblies_not_merged` for a nested type:
+/// halves under different project directories are types of different assemblies.
+#[test]
+fn nested_halves_of_two_projects_stay_apart() {
+    let half = |m: &str| nest(&["Program", "Options"], &format!("public void {m}() {{}}"));
+    let (a, b, c, d) = (half("A"), half("B"), half("C"), half("D"));
+    let proj = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n";
+    let cs = [
+        ("src/P1/Program.cs", &*a),
+        ("src/P1/Cli/Options.cs", &*b),
+        ("src/P2/Program.cs", &*c),
+        ("tools/Program.cs", &*d),
+    ];
+    let of = |projects: &[&str]| {
+        let srcs = projects.iter().map(|p| (*p, proj));
+        declared(&run(&srcs.chain(cs).collect::<Vec<_>>()), "Options")
+    };
+    let (ab, all) = (
+        ["Options.A()", "Options.B()"],
+        ["Options.A()", "Options.B()", "Options.C()", "Options.D()"],
+    );
+    let apart = [ab.to_vec(), vec!["Options.C()"], vec!["Options.D()"]];
+    assert_eq!(
+        of(&["src/P1/P1.csproj", "src/P2/P2.fsproj", "tools/t.vbproj"]),
+        apart
+    );
+    // `tools` has no project of its own: the one at the root, or none.
+    assert_eq!(
+        of(&["src/P1/P1.csproj", "src/P2/P2.csproj", "All.csproj"]),
+        apart
+    );
+    assert_eq!(of(&["src/P1/P1.csproj", "src/P2/P2.csproj"]), apart);
+    assert_eq!(
+        of(&["src/All.csproj", "tools/t.csproj"]),
+        [all[..3].to_vec(), vec!["Options.D()"]]
+    );
+    assert_eq!(of(&["All.csproj"]), [all]);
+    assert_eq!(of(&[]), [all]);
 }

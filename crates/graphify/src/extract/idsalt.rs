@@ -5,6 +5,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use gostd::path;
+use gostd::strings::to_lower;
+
 use super::extract::{Result, is_kotlin};
 use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
@@ -229,9 +232,13 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
 
 /// #349, D-233: each half of a C# `partial` type nested in `partial` types to the half whose node
 /// the type keeps: the first by (file, location, id). Halves meet by namespace and path, with
-/// arities. An id that stands for anything else too (`Cfg` and `Cfg<T>` of one file, a node of a
-/// file whose path spells the same) is no half.
-pub(crate) fn cs_nested_halves(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
+/// arities, in one project: the nearest directory above the file with a project file of `files`, or
+/// none, as upstream. An id that stands for anything else too (`Cfg` and `Cfg<T>` of one file, a
+/// node of a file whose path spells the same) is no half.
+pub(crate) fn cs_nested_halves(
+    results: &[Cow<'_, Result>],
+    files: &[String],
+) -> HashMap<String, String> {
     // id -> its namespace and path, `None` when it is no half
     let mut types: HashMap<&str, Option<&str>> = HashMap::new();
     for e in results.iter().flat_map(|r| &r.cs_nested) {
@@ -263,12 +270,26 @@ pub(crate) fn cs_nested_halves(results: &[Cow<'_, Result>]) -> HashMap<String, S
             }
         }
     }
-    // namespace and path -> (file, location, id) of each half
-    let mut groups: HashMap<&str, Vec<[&str; 3]>> = HashMap::new();
+    // The directories of a file, the nearest first; "" is the root.
+    fn dirs(f: &str) -> impl Iterator<Item = &str> {
+        let ends = f.rmatch_indices('/').map(|(i, _)| i);
+        ends.map(|i| &f[..i]).chain([""])
+    }
+    let projects: HashSet<&str> = (files.iter())
+        .filter(|f| {
+            let ext = to_lower(path::ext(f));
+            matches!(ext.as_str(), ".csproj" | ".fsproj" | ".vbproj")
+        })
+        .filter_map(|f| dirs(f).next())
+        .collect();
+    // project, namespace and path -> (file, location, id) of each half
+    let mut groups: HashMap<(&str, &str), Vec<[&str; 3]>> = HashMap::new();
     for n in results.iter().flat_map(|r| &r.nodes) {
         if let Some(&Some(path)) = types.get(n.id.as_str()) {
             let half = [&*n.source_file, &*n.source_location, &*n.id];
-            groups.entry(path).or_default().push(half);
+            let project = dirs(&n.source_file).find(|d| projects.contains(d));
+            let key = (project.unwrap_or(""), path);
+            groups.entry(key).or_default().push(half);
         }
     }
     let mut to = HashMap::new();
