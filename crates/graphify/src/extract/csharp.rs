@@ -423,7 +423,13 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
         self.cs_delegate_ctor(&id, &name, n);
-        self.b.res.cs_types.push(format!("{id} {ns}"));
+        // D-393: `H` and `H<T>` are two types. Not the "`" of a class: the index counts those,
+        // and `new H(..)` binds the one node of both.
+        let arity = match cs_type_params(n, &HashSet::new(), self.src).len() {
+            0 => String::new(),
+            n => format!(" <{n}"),
+        };
+        self.b.res.cs_types.push(format!("{id} {ns}{arity}"));
     }
 
     /// D-200: the phantom constructor of a delegate, a `method` of the delegate type.
@@ -2152,7 +2158,7 @@ fn cs_bases(
                 if skip.contains(&base) {
                     continue;
                 }
-                b.ref_(type_id, &base, relation, false, line(n));
+                b.ref_q(type_id, &base, relation, &cs_qual(c, src), line(n));
                 if c.kind() == "generic_name" {
                     cs_type_args(b, type_id, c, skip, src);
                 }
@@ -2228,10 +2234,21 @@ fn cs_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
 }
 
 /// Go `csRef`.
-fn cs_ref(b: &mut Builder, id: &str, name: &str, skip: &HashSet<String>, loc: Loc) {
+fn cs_ref(b: &mut Builder, id: &str, name: &str, qual: &str, skip: &HashSet<String>, loc: Loc) {
     if !skip.contains(name) {
-        b.ref_(id, name, "references", false, loc);
+        b.ref_q(id, name, "references", qual, loc);
     }
+}
+
+/// D-393: the `TypeRef::qual` of the type name `t`.
+fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
+    let mut q = field_text(t, "qualifier", src);
+    let name = t.child_by_field_name("name").unwrap_or(t);
+    let n = cs_type_arg_list(name).len();
+    if n > 0 {
+        q.push_str(&format!("`{n}"));
+    }
+    q
 }
 
 /// Go `text[strings.LastIndex(text, ".")+1:]`.
@@ -2251,17 +2268,24 @@ fn cs_type_refs(
     let Some(t) = t else { return };
     match t.kind() {
         "predefined_type" => {}
-        "identifier" => cs_ref(b, id, &node_text(t, src), skip, line(t)),
+        "identifier" => cs_ref(b, id, &node_text(t, src), "", skip, line(t)),
         "qualified_name" => {
             let text = node_text(t, src);
             let name = cut_before(after_last_dot(&text), "<");
-            cs_ref(b, id, name, skip, line(t));
+            cs_ref(b, id, name, &cs_qual(t, src), skip, line(t));
         }
         "generic_name" => {
             if let Some(c) = named(t).find(|c| matches!(c.kind(), "identifier" | "qualified_name"))
             {
                 let text = node_text(c, src);
-                cs_ref(b, id, after_last_dot(&text), skip, line(c));
+                cs_ref(
+                    b,
+                    id,
+                    after_last_dot(&text),
+                    &cs_qual(t, src),
+                    skip,
+                    line(c),
+                );
             }
             cs_type_args(b, id, t, skip, src);
         }
@@ -2379,7 +2403,14 @@ fn cs_signature(b: &mut Builder, id: &str, m: Node<'_>, skip: &HashSet<String>, 
                 && let Some(nm) = a.child_by_field_name("name")
             {
                 let text = node_text(nm, src);
-                cs_ref(b, id, after_last_dot(&text), &skip, line(a));
+                cs_ref(
+                    b,
+                    id,
+                    after_last_dot(&text),
+                    &cs_qual(nm, src),
+                    &skip,
+                    line(a),
+                );
             }
         }
     }
@@ -2813,6 +2844,10 @@ mod csharp_preproc_bodies_tests;
 #[cfg(test)]
 #[path = "tests/csharp_ext_methods.rs"]
 mod csharp_ext_methods_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_bare_calls.rs"]
+mod csharp_bare_calls_tests;
 
 #[cfg(test)]
 #[path = "tests/csharp_overloads.rs"]
