@@ -185,3 +185,130 @@ fn test_references_context_of_a_decorator() {
         );
     }
 }
+
+/// Each case: a file, and the one context of `Foo` or the named target on the edges of `source`.
+fn assert_context(cases: &[(&str, &str, &str, &str, &str)]) {
+    crate::extract::kinds::register_kinds();
+    let mut wrong = Vec::new();
+    for &(file, src, source, target, want) in cases {
+        // a JS/TS type reference binds only an imported type
+        let mut files = vec![(file, src)];
+        if file.ends_with(".ts") {
+            files.push(("t.ts", "export class Foo {}\n"));
+        }
+        let results: Vec<_> = files
+            .iter()
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let paths: Vec<_> = files.iter().map(|(f, _)| f.to_string()).collect();
+        let ext = resolve(&results, &paths, 1);
+        let label = |id: &str| ext.nodes.iter().find(|n| n.id == id).map(|n| &*n.label);
+        let got: Vec<&str> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "references")
+            .filter(|e| label(&e.source).is_some_and(|l| l.ends_with(source)))
+            .filter(|e| label(&e.target) == Some(target))
+            .map(|e| e.context)
+            .collect();
+        if got.is_empty() || got.iter().any(|c| *c != want) {
+            wrong.push(format!("{file}: {src:?}: {target} {want}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// #487: the reference carries the declaration's line, the type name is on a later one.
+#[test]
+fn test_references_context_of_a_declaration_over_many_lines() {
+    assert_context(&[
+        (
+            "a.ts",
+            "import { Foo } from \"./t\";\nclass A {\n  @In()\n  user: Foo;\n}\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.ts",
+            "import { Foo } from \"./t\";\ninterface P {\n  f:\n    Foo;\n}\n",
+            "P",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A {\n  @Published\n  var f: Foo\n}\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nenum E {\n  case v(\n    Foo)\n}\n",
+            "E",
+            "Foo",
+            "type",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A:\n  H<Foo> {}\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A {\n  std::map<int,\n    Foo> m;\n};\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A {\n  [[nodiscard]]\n  Foo g;\n};\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A\n  : public H<Foo> {};\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+    ]);
+}
+
+// #487: class headers in Groovy.
+#[test]
+fn test_references_context_of_a_groovy_class_header() {
+    let src = "@Ann\nclass A extends H<Foo> {}\n";
+    assert_context(&[
+        ("a.groovy", src, "A", "Foo", "generic_arg"),
+        ("a.groovy", src, "A", "Ann", "attribute"),
+    ]);
+}
+
+// #487: Swift members over lines, and what a declaration over lines leaves without a context.
+#[test]
+fn test_references_context_of_a_member_over_lines_and_what_stays_without() {
+    assert_context(&[
+        (
+            "a.swift",
+            "class Foo {}\nclass A {\n  init(\n    a: Foo\n  ) {}\n}\n",
+            ".init()",
+            "Foo",
+            "parameter_type",
+        ),
+        // an argument of an attribute and a value are not the type
+        (
+            "a.swift",
+            "class Foo {}\nclass Bar {}\nclass A {\n  @W(Foo.self)\n  var f:\n    Bar = make(Foo.self)\n}\n",
+            "A",
+            "Bar",
+            "field",
+        ),
+    ]);
+}

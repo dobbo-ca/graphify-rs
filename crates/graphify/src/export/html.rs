@@ -13,7 +13,7 @@ use crate::fsutil::write_file_atomic;
 use crate::security::sanitize_label;
 
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
-const PAGE: &str = include_str!("graph.html");
+pub(crate) const HTML_PAGE: &str = include_str!("graph.html");
 
 /// The most nodes the page draws one by one (upstream `MAX_NODES_FOR_VIZ`).
 pub const MAX_NODES_FOR_VIZ: usize = 5000;
@@ -190,7 +190,7 @@ fn render(
     ];
     // One pass over the template: a label holding `@@edges@@` stays a label.
     let mut page = String::new();
-    for (i, part) in PAGE.split("@@").enumerate() {
+    for (i, part) in HTML_PAGE.split("@@").enumerate() {
         if i % 2 == 0 {
             page.push_str(part);
         } else if let Some((_, v)) = slots.iter().find(|(k, _)| *k == part) {

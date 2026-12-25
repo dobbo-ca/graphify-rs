@@ -13,6 +13,7 @@ use gostd::strings::{to_lower, to_upper, trim_space};
 use super::builder::Builder;
 use super::extract::{Def, Imp, Result};
 use super::groovy::text_lines;
+use super::idsalt::FileIds;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Relation, file_of, line};
 
@@ -608,13 +609,14 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         return Vec::new();
     }
     // Kinds: a file node, a program node, a paragraph (owner and label).
+    let fids = FileIds::new(results);
     let mut files: BTreeSet<String> = BTreeSet::new();
     let mut programs: BTreeSet<String> = BTreeSet::new();
     let mut owner: HashMap<&str, &str> = HashMap::new();
     let mut labels: HashMap<&str, String> = HashMap::new();
     let mut copied: HashMap<String, BTreeSet<String>> = HashMap::new();
     for r in &cobol {
-        let fid = make_id(&[&r.file]);
+        let fid = fids.of(&r.file);
         files.insert(fid.clone());
         for s in &r.cs_types {
             if let Some(id) = s.strip_prefix("K ") {
@@ -632,7 +634,7 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
             if let Some(rest) = s.strip_prefix("C ")
                 && let Some((from, target)) = rest.split_once(' ')
             {
-                let t = make_id(&[target]);
+                let t = fids.of(target);
                 if files.contains(&t) {
                     copied.entry(from.to_string()).or_default().insert(t);
                 }

@@ -1601,6 +1601,11 @@ fn read_dir_sorted(dir: &Path) -> (Vec<DirEntry>, Option<(&'static str, io::Erro
     (es, err)
 }
 
+/// The names in `dir`, sorted; empty when it cannot be read.
+pub(crate) fn dir_names(dir: &Path) -> Vec<OsString> {
+    read_dir_sorted(dir).0.into_iter().map(|e| e.name).collect()
+}
+
 /// The worker count of a walk (Go: GOMAXPROCS = NumCPU, R5).
 fn workers() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())

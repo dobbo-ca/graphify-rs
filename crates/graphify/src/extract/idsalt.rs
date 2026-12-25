@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use gostd::path;
 use gostd::strings::to_lower;
+use gostd::unicode::{is_letter, is_number};
 
 use super::extract::{Result, is_kotlin};
 use super::resolve::stub_id;
@@ -121,44 +122,52 @@ pub(crate) fn salt_file_collisions<'a>(
             }
         }
     }
-    // #535: C-family files whose paths fold to one id (`grpc/grpc.h`, `grpc++/grpc++.h`) each
-    // take a salted file id, as upstream; `resolve::import_edges` reads it back for the include
-    // edges.
+    // #535, #707: files whose paths fold to one id (`grpc/grpc.h` and `grpc++/grpc++.h`,
+    // `pkg/__main__.py` and `pkg/main.py`) each take a salted file id, as upstream; resolve
+    // reads it back through [`FileIds`].
     let mut files: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
-        if langfamily::of(&r.file) == "native"
-            && let Some(n) = r.nodes.first()
-            && n.id == make_id(&[&r.file])
+        if let Some(n) = r.nodes.first()
+            && n.id == make_id(&[path_of(r)])
         {
             files.entry(&n.id).or_default().push(i);
         }
     }
+    // The path of each file that moves, to its new id; and each (path, old id) that does.
+    let mut moved: HashMap<&str, String> = HashMap::new();
+    let mut gone: HashMap<(&str, &str), String> = HashMap::new();
+    let file = |i: usize| path_of(&results[i]);
     for (id, same) in files {
-        if same
-            .iter()
-            .any(|&i| results[i].file != results[same[0]].file)
-        {
-            renames.extend(same.iter().map(|&i| (i, id, salt_id(id, &results[i].file))));
-            // #650: a symbol id is built from the file id, so one name in two of these files is
-            // one id too. An id that does not start with the file id is shared on purpose.
+        if same.iter().any(|&i| file(i) != file(same[0])) {
+            for &i in &same {
+                let new = salt_id(id, file(i));
+                renames.push((i, id, new.clone()));
+                gone.insert((file(i), id), new.clone());
+                moved.insert(file(i), new);
+            }
+            // #650: a C-family symbol id is built from the file id, so one name in two of these
+            // files is one id too. An id that does not start with the file id is shared on
+            // purpose. Other languages keep one symbol node (D-041): their references recompute
+            // the plain id.
+            if langfamily::of(file(same[0])) != "native" {
+                continue;
+            }
             let prefix = format!("{id}_");
             let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
             for &i in &same {
                 for n in &results[i].nodes {
-                    if n.id.starts_with(&prefix) && n.source_file == results[i].file {
+                    if n.id.starts_with(&prefix) && *n.source_file == *file(i) {
                         holders.entry(&n.id).or_default().push(i);
                     }
                 }
             }
             for (sym, held) in holders {
-                if held
-                    .iter()
-                    .any(|&i| results[i].file != results[held[0]].file)
-                {
-                    renames.extend(
-                        held.iter()
-                            .map(|&i| (i, sym, salt_id(sym, &results[i].file))),
-                    );
+                if held.iter().any(|&i| file(i) != file(held[0])) {
+                    for i in held {
+                        let new = salt_id(sym, file(i));
+                        gone.insert((file(i), sym), new.clone());
+                        renames.push((i, sym, new));
+                    }
                 }
             }
         }
@@ -203,6 +212,28 @@ pub(crate) fn salt_file_collisions<'a>(
             (!map.is_empty()).then_some((i, map))
         })
         .collect();
+    // #707: a result may hold another file's node, under that file's id and path: a project
+    // that a solution names, the code-behind of a XAML view. A project id salted for a path
+    // that no file node took goes back to the plain one, so no second node is made.
+    let own: HashSet<&str> = (results.iter())
+        .filter_map(|r| Some(&*r.nodes.first()?.id))
+        .collect();
+    for (i, r) in results.iter().enumerate() {
+        for n in &r.nodes {
+            let sf = &*n.source_file;
+            if *sf == *path_of(r) {
+                continue;
+            }
+            if let Some(new) = gone.get(&(sf, &*n.id)) {
+                renames.push((i, &n.id, new.clone()));
+            } else if !moved.contains_key(sf)
+                && !own.contains(&*n.id)
+                && *n.id == *salt_id(&make_id(&[sf]), sf)
+            {
+                renames.push((i, &n.id, make_id(&[sf])));
+            }
+        }
+    }
     if renames.is_empty() && split.is_empty() {
         return None;
     }
@@ -224,7 +255,56 @@ pub(crate) fn salt_file_collisions<'a>(
             fix(&mut e.target);
         }
     }
+    // #707: an edge the extractor wrote to a path it names (a script call, a `run:` step)
+    // follows that file. The id of a path that does not move is not the rename's to change: a
+    // script's own id may be the same one.
+    for (i, r) in results.iter().enumerate() {
+        for p in &r.path_refs {
+            let Some((at, path)) = p.split_once('\t') else {
+                continue;
+            };
+            let Ok(at) = at.parse::<usize>() else {
+                continue;
+            };
+            let Some(e) = r.edges.get(at) else {
+                continue;
+            };
+            let to = moved.get(path).map_or(e.target, Text::from);
+            if out[i].edges[at].target != to {
+                out[i].to_mut().edges[at].target = to;
+            }
+        }
+    }
     Some(out)
+}
+
+/// The path of a result's file. Terraform, YAML, JSON and MCP results carry no `file`: the
+/// first node, the file's own, has it.
+fn path_of(r: &Result) -> &str {
+    match r.nodes.first() {
+        Some(n) if r.file.is_empty() => &n.source_file,
+        _ => &r.file,
+    }
+}
+
+/// #707: the id of the file at a path: the one [`salt_file_collisions`] gave it, else its plain
+/// id.
+pub(crate) struct FileIds<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> FileIds<'a> {
+    pub(crate) fn new(results: &'a [Cow<'_, Result>]) -> Self {
+        let salted = results.iter().filter_map(|r| {
+            let id: &str = &r.nodes.first()?.id;
+            let f = path_of(r);
+            (id == salt_id(&make_id(&[f]), f)).then_some((f, id))
+        });
+        FileIds(salted.collect())
+    }
+
+    pub(crate) fn of(&self, path: &str) -> String {
+        let salted = self.0.get(path).map(|id| (*id).to_string());
+        salted.unwrap_or_else(|| make_id(&[path]))
+    }
 }
 
 /// #349, D-233: the halves of a C# `partial` type, one node per file, made one node: the first by
@@ -436,6 +516,32 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     }
     for m in &mut r.imps {
         fix(&mut m.file_id);
+    }
+    r.py_props.iter_mut().for_each(fix);
+    r.default_members.iter_mut().for_each(fix);
+    for n in &mut r.null_labels {
+        fix(&mut n.node_id);
+    }
+    for m in &mut r.mod_invokes {
+        fix(&mut m.node_id);
+    }
+    // #707: these facts hold an id among other words (`id type`, `owner_id.name`, `#id/1/2`).
+    let word = |c: char| is_letter(c) || is_number(c) || c == '_';
+    for s in (r.java_rets.iter_mut())
+        .chain(&mut r.java_ovl)
+        .chain(&mut r.cs_types)
+        .chain(&mut r.cs_nested)
+        .chain(&mut r.pas)
+    {
+        if s.contains(old) {
+            *s = s
+                .split_inclusive(|c| !word(c))
+                .map(|p| match p.strip_prefix(old) {
+                    Some(end) if !end.starts_with(word) => format!("{new}{end}"),
+                    _ => p.to_string(),
+                })
+                .collect();
+        }
     }
     // #650: C++ facts name a function as a tab field, `f:`-prefixed for a `using` scope.
     for t in &mut r.cpp_types {

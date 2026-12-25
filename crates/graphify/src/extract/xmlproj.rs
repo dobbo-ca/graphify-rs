@@ -11,7 +11,7 @@ use gostd::xml::{Token, tokens};
 
 use super::extract::Result;
 use crate::detect::SUPPORTED_EXTENSIONS;
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Confidence, Edge, Loc, Relation, file_of, line, rel as model_rel};
 
 /// Upstream `_PROJECT_XML_MAX_BYTES`.
@@ -268,6 +268,21 @@ impl Out {
         });
     }
 
+    /// [`project_ref`], salted when another path of this file holds the id (D-041). Paths
+    /// that differ in case alone stay one project.
+    fn project(&self, p: &str) -> (String, String) {
+        let (sf, id) = project_ref(&self.rel, p);
+        let taken = |n: &crate::model::Node| {
+            n.id == *id && !gostd::strings::equal_fold(&n.source_file, &sf)
+        };
+        if self.res.nodes.iter().any(taken) {
+            let id = salt_id(&id, &sf);
+            (sf, id)
+        } else {
+            (sf, id)
+        }
+    }
+
     fn file_id(&self) -> String {
         make_id(&[&self.rel])
     }
@@ -296,7 +311,7 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
         let (sf, id) = if path == name {
             (name.to_string(), make_id(&[name]))
         } else {
-            project_ref(rel, &path)
+            o.project(&path)
         };
         // Upstream gives the solution's own node and the node of an unscanned project in its
         // directory with its stem (`curl.sln` and `curl.vcxproj`) one id: the project node
@@ -364,7 +379,7 @@ pub(crate) fn extract_slnx(rel: &str, src: &[u8]) -> Option<Result> {
             ids.push(None);
             continue;
         };
-        let (sf, id) = project_ref(rel, &path.replace('\\', "/"));
+        let (sf, id) = o.project(&path.replace('\\', "/"));
         if o.node(&id, py_stem(path), "code", &sf, Loc::default()) {
             o.edge(&file_id, &id, Relation::CONTAINS, Loc::default());
         }
@@ -381,7 +396,7 @@ pub(crate) fn extract_slnx(rel: &str, src: &[u8]) -> Option<Result> {
             let Some(dep) = d.get("Project").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let (_, to) = project_ref(rel, &dep.replace('\\', "/"));
+            let (_, to) = o.project(&dep.replace('\\', "/"));
             if !to.is_empty() && from != to && projects.contains(&to) {
                 o.edge(&from, &to, Relation::IMPORTS, Loc::default());
             }
@@ -442,7 +457,7 @@ pub(crate) fn extract_csproj(rel: &str, src: &[u8]) -> Option<Result> {
         if path.is_empty() {
             continue;
         }
-        let (sf, id) = project_ref(rel, &path);
+        let (sf, id) = o.project(&path);
         o.node(&id, &gostd::filepath::base(&path), "code", &sf, none);
         o.edge(&file_id, &id, Relation::IMPORTS, none);
     }

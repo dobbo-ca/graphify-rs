@@ -541,7 +541,13 @@ impl Out {
                 let first = at.line as i64 + i64::from(block);
                 // `Loc` holds the line number plus one.
                 let moved = |loc: Loc| line(first + i64::from(loc.0) - 1);
-                for mut e in res.edges {
+                let paths: HashMap<usize, &str> = res
+                    .path_refs
+                    .iter()
+                    .filter_map(|p| p.split_once('\t'))
+                    .filter_map(|(at, path)| Some((at.parse().ok()?, path)))
+                    .collect();
+                for (i, mut e) in res.edges.into_iter().enumerate() {
                     let relation = e.relation.as_str();
                     if relation != "calls" && relation != "invokes" {
                         continue;
@@ -549,7 +555,7 @@ impl Out {
                     e.source = file_id.into();
                     e.source_file = file_of(&self.rel);
                     e.source_location = moved(e.source_location);
-                    self.add_run_edge(e);
+                    self.add_run_edge(e, paths.get(&i).copied());
                 }
                 for im in res.imps {
                     // an absolute path or an unknown variable names no corpus file
@@ -564,7 +570,7 @@ impl Out {
                         continue;
                     }
                     let at = gostd::path::join(&[&gostd::path::dir(&virtual_rel), &im.spec]);
-                    self.add_run_edge(Edge {
+                    let edge = Edge {
                         source: file_id.into(),
                         target: make_id(&[&at]).into(),
                         relation: model_rel("imports_from"),
@@ -572,19 +578,25 @@ impl Out {
                         source_file: file_of(&self.rel),
                         source_location: moved(im.loc),
                         ..Edge::default()
-                    });
+                    };
+                    self.add_run_edge(edge, Some(&at));
                 }
             }
         }
     }
 
-    fn add_run_edge(&mut self, e: Edge) {
+    /// `path` is the one `e` targets, if it names a path: two paths of one id are two edges.
+    fn add_run_edge(&mut self, e: Edge, path: Option<&str>) {
         let key = (
             e.source.to_string(),
-            e.target.to_string(),
+            path.map_or_else(|| e.target.to_string(), str::to_string),
             e.relation.to_string(),
         );
         if e.source != e.target && self.seen_edge.insert(key) {
+            if let Some(path) = path {
+                let at = self.res.edges.len();
+                self.res.path_refs.push(format!("{at}\t{path}"));
+            }
             self.res.edges.push(e);
         }
     }

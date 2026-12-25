@@ -15,6 +15,7 @@ use gostd::path;
 use gostd::strings::{to_lower as lower, trim_space};
 
 use super::extract::Result;
+use super::idsalt::FileIds;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line, loc_of};
 
@@ -151,6 +152,7 @@ pub(crate) fn resolve_pascal(
     {
         return (Vec::new(), Vec::new());
     }
+    let fids = FileIds::new(results);
     let mut disk = Disk::new(files);
     // Upstream names a file node by the path without its extension, so `X.pas` and `X.dfm` share
     // a node id until its disambiguation salts them apart, and an edge that names one of them
@@ -215,12 +217,12 @@ pub(crate) fn resolve_pascal(
     // The node an import edge to `key` ends on, and the stub it makes when none.
     let attach = |key: String, new_nodes: &mut Vec<Node>, ids: &mut HashSet<String>| -> String {
         if let Some([f]) = stems.get(&key).map(Vec::as_slice) {
-            return make_id(&[f]);
+            return fids.of(f);
         }
         if let Some(Some(f)) = alias.get(&key)
             && !f.contains('\0')
         {
-            return make_id(&[f]);
+            return fids.of(f);
         }
         if ids.insert(key.clone()) {
             new_nodes.push(Node {

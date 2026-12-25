@@ -232,6 +232,7 @@ impl Result {
             (r#","NoRecursion":"#, &self.no_recursion),
             (r#","RazorInjects":"#, &self.razor_injects),
             (r#","JlBase":"#, &self.jl_base),
+            (r#","PathRefs":"#, &self.path_refs),
         ] {
             if !v.is_empty() {
                 b.extend_from_slice(key.as_bytes());

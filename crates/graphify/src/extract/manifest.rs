@@ -11,7 +11,7 @@ use gostd::toml::{self, Table, Value};
 use gostd::xml::Element;
 
 use super::extract::Result;
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
 /// Go `manifestInfo`: one parsed manifest.
@@ -42,14 +42,14 @@ fn manifest_ecosystem(base: &str) -> Option<&'static str> {
 /// upstream's `code` node with `type`, `ecosystem` and `version` in `attributes`), a
 /// stub `package` node per external dependency, and `depends_on` edges. `files` are the manifests
 /// under `root` as `detect::collect_manifests` lists them (Go calls it here; the caller passes
-/// the list, so this pass has no error). A malformed or nameless manifest is skipped.
+/// the list, so this pass has no error). A malformed or nameless manifest is skipped. D-522: two or
+/// more manifests with one package id each take a salted id.
 pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     let mut files = files.to_vec();
     files.sort();
 
-    // Pass 1: parse each manifest, keyed by canonical package id (last one wins on a name
-    // collision, deterministic given the sorted file order).
-    let mut modules: BTreeMap<String, ManifestInfo> = BTreeMap::new();
+    // Pass 1: parse each manifest, grouped by canonical package id.
+    let mut modules: BTreeMap<String, Vec<ManifestInfo>> = BTreeMap::new();
     let mut go_mods: BTreeMap<String, String> = BTreeMap::new();
     let mut libs = Vec::new();
     for rel in &files {
@@ -70,17 +70,20 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         if eco == "go" {
             go_mods.insert(gostd::filepath::dir(rel), name.clone());
         }
-        modules.insert(
-            id.clone(),
-            ManifestInfo {
-                pkg_id: id,
-                name,
-                rel: rel.clone(),
-                eco,
-                version,
-                deps,
-            },
-        );
+        modules.entry(id.clone()).or_default().push(ManifestInfo {
+            pkg_id: id,
+            name,
+            rel: rel.clone(),
+            eco,
+            version,
+            deps,
+        });
+    }
+    // D-522: upstream salts each holder of a shared id by its path, so none is lost.
+    for holders in modules.values_mut().filter(|h| h.len() > 1) {
+        for m in holders {
+            m.pkg_id = salt_id(&m.pkg_id, &m.rel);
+        }
     }
 
     let mut res = Result {
@@ -90,7 +93,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         ..Result::default()
     };
     // Module nodes first, then dependency stubs, for a deterministic node order.
-    for m in modules.values() {
+    for m in modules.values().flatten() {
         let mut n = stub_node(&m.pkg_id, &m.name, &m.rel);
         n.file_type = "code".into();
         for (k, v) in [
@@ -105,7 +108,8 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         res.nodes.push(n);
     }
     let mut stubbed: HashSet<String> = HashSet::new(); // external dep ids already emitted
-    for m in modules.values() {
+    for m in modules.values().flatten() {
+        let own_id = make_id(&["pkg", &m.name]);
         let mut dep_names: Vec<&str> = Vec::with_capacity(m.deps.len());
         let mut seen: HashSet<String> = HashSet::new();
         for dep in &m.deps {
@@ -113,7 +117,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                 continue;
             }
             let dep_id = make_id(&["pkg", dep]);
-            if dep_id == m.pkg_id || !seen.insert(dep_id) {
+            if dep_id == own_id || !seen.insert(dep_id) {
                 continue;
             }
             dep_names.push(dep);
@@ -121,12 +125,28 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         dep_names.sort();
         for dep in dep_names {
             let dep_id = make_id(&["pkg", dep]);
-            if !modules.contains_key(&dep_id) && stubbed.insert(dep_id.clone()) {
-                res.nodes.push(stub_node(&dep_id, dep, &m.rel));
-            }
+            let target = match modules.get(&dep_id).map(Vec::as_slice) {
+                None => {
+                    if stubbed.insert(dep_id.clone()) {
+                        res.nodes.push(stub_node(&dep_id, dep, &m.rel));
+                    }
+                    dep_id
+                }
+                // D-522: the holder at the dependency's Cargo `path`, else the last one, the node
+                // that was kept when a name had one.
+                Some(holders) => {
+                    let at = format!(".Q\t{}\t", dep.replace('-', "_"));
+                    let toml = res.rs_mods.iter().find_map(|l| {
+                        let (dir, rel) = l.strip_prefix(&at)?.split_once('\t')?;
+                        (rel == m.rel).then(|| gostd::filepath::join(&[dir, "Cargo.toml"]))
+                    });
+                    let named = toml.and_then(|t| holders.iter().find(|h| h.rel == t));
+                    named.unwrap_or(&holders[holders.len() - 1]).pkg_id.clone()
+                }
+            };
             res.edges.push(Edge {
                 source: (&m.pkg_id).into(),
-                target: dep_id.into(),
+                target: target.into(),
                 relation: Relation::DEPENDS_ON,
                 confidence: Confidence::EXTRACTED,
                 weight: 1.0,
@@ -294,7 +314,8 @@ fn parse_cargo(data: &Table) -> Parsed {
 /// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
 /// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
 /// under another name than its package (`kernel = { package = "my-core" }`), with no package when
-/// its tables give the name two of them (`[target.*]`).
+/// its tables give the name two of them (`[target.*]`); `.Q` (D-522), the directory of each
+/// dependency with a `path`, with none when two of its tables give different ones.
 fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lib = as_table(data.get("lib"));
@@ -309,11 +330,23 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
         .flat_map(|t| t.values())
         .filter_map(|t| as_table(Some(t)));
     let mut deps: BTreeMap<String, String> = BTreeMap::new();
+    let mut paths: BTreeMap<String, String> = BTreeMap::new();
     for table in std::iter::once(data).chain(targets) {
         for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
             for (name, dep) in as_table(table.get(kind)).into_iter().flatten() {
                 let name = name.replace('-', "_");
-                let package = as_str(as_table(Some(dep)).and_then(|d| d.get("package")));
+                let dep = as_table(Some(dep));
+                let dir = match as_str(dep.and_then(|d| d.get("path"))) {
+                    "" => String::new(),
+                    p => gostd::filepath::join(&[&gostd::filepath::dir(rel), p]),
+                };
+                if !dir.is_empty() {
+                    let at = paths.entry(name.clone()).or_insert_with(|| dir.clone());
+                    if *at != dir {
+                        at.clear();
+                    }
+                }
+                let package = as_str(dep.and_then(|d| d.get("package")));
                 let package = match package {
                     "" => name.clone(),
                     p => p.replace('-', "_"),
@@ -327,6 +360,8 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     }
     let renamed = deps.iter().filter(|(name, package)| name != package);
     out.extend(renamed.map(|(n, p)| format!(".R\t{n}\t{p}\t{rel}")));
+    let pathed = paths.iter().filter(|(_, dir)| !dir.is_empty());
+    out.extend(pathed.map(|(n, d)| format!(".Q\t{n}\t{d}\t{rel}")));
     out
 }
 

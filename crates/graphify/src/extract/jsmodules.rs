@@ -11,10 +11,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
+use super::idsalt::FileIds;
 use super::resolve::{
     Corpus, NamesIn, ids2, import_targets, js_imports, text, type_defs, workspace_target,
 };
-use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation, Text};
 
 /// Go `jsLike`: reports whether a file's imports are JS/TS ones (see `js_imp`).
@@ -295,6 +295,7 @@ impl<'a> JsMods<'a> {
     pub(crate) fn edges(&mut self, of: &mut impl FnMut(&str) -> File) -> Vec<Edge> {
         let mut out = Vec::new();
         let results = self.results;
+        let fids = FileIds::new(results);
         for r in results {
             if !js_imports(&r.file) {
                 continue;
@@ -310,7 +311,7 @@ impl<'a> JsMods<'a> {
                     ..Edge::default()
                 };
                 if im.export && id.is_empty() {
-                    e.target = make_id(&[file]).into();
+                    e.target = fids.of(file).into();
                     e.relation = Relation::RE_EXPORTS;
                     // upstream: `export` to a file, `re-export` to a name (`link_context`)
                     e.context = "export";
@@ -343,7 +344,7 @@ impl<'a> JsMods<'a> {
             for im in self.exp.get(&r.file).map_or(&[][..], Vec::as_slice) {
                 out.push(Edge {
                     source: (&im.file_id).into(),
-                    target: make_id(&[&self.target(im).unwrap_or_default().0]).into(),
+                    target: fids.of(&self.target(im).unwrap_or_default().0).into(),
                     relation: Relation::RE_EXPORTS,
                     confidence: Confidence::EXTRACTED,
                     source_file: of(&im.file),
