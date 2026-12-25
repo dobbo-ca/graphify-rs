@@ -29,9 +29,12 @@ pub(crate) const RS_USED_RECV: &str = "\x00use:";
 /// The receiver of a bare call whose callee name a `use` in scope binds: it may name no free
 /// function of the crate. The resolver strips it and skips the free-function preference.
 pub(crate) const RS_LOCAL_RECV: &str = "\x00var:";
-/// As [`RS_LOCAL_RECV`], for a macro call, or a name that a parameter or a pattern of the
+/// As [`RS_LOCAL_RECV`], for a name that a parameter or a pattern of the
 /// caller binds (`let next = || ..; next()`): an edge to a function of that name is a guess.
 pub(crate) const RS_SHADOWED_RECV: &str = "\x00shadow:";
+/// As [`RS_SHADOWED_RECV`], for the name of a macro: it names a `#[proc_macro]` function or no
+/// function (#750).
+pub(crate) const RS_MACRO_RECV: &str = "\x00macro:";
 /// D-423: the prefix on the receiver of a call read from the tokens of a macro's arguments. The
 /// resolver strips it: the call is read as written, but it stays a guess.
 pub(crate) const RS_MACRO_ARG_RECV: &str = "\x00macro-arg:";
@@ -532,9 +535,13 @@ fn rs_names_cfg(a: Node<'_>, src: &[u8]) -> bool {
 fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let mods = rs_child_mods(root, src);
     let mut cfg = false;
+    let mut proc = false;
     for c in (0..root.child_count()).filter_map(|i| root.child(i)) {
         match c.kind() {
-            "attribute_item" => cfg |= rs_names_cfg(c, src),
+            "attribute_item" => {
+                cfg |= rs_names_cfg(c, src);
+                proc |= node_text(c, src) == "#[proc_macro]";
+            }
             // `#![cfg(..)]`: the whole module, and every module below it.
             "inner_attribute_item" if rs_names_cfg(c, src) => out.push(".C".to_string()),
             "line_comment" | "block_comment" => {}
@@ -551,6 +558,10 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                 out.push(".x".to_string());
             }
             kind => {
+                // `.P`: a function-like procedural macro, only at the crate root.
+                if std::mem::take(&mut proc) && kind == "function_item" {
+                    out.push(format!(".P\t{}", field_text(c, "name", src)));
+                }
                 let cfg = u8::from(std::mem::take(&mut cfg));
                 let public = u8::from((0..c.child_count()).filter_map(|i| c.child(i)).any(|v| {
                     v.kind() == "visibility_modifier"
@@ -3095,6 +3106,7 @@ impl Ex<'_> {
                         }
                     }
                     let name = node_text(m, src);
+                    self.b.call_recv(caller_id, &name, RS_MACRO_RECV, line(c));
                     if macro_args_are_exprs(&name) {
                         let at = self.b.res.calls.len();
                         for i in 0..c.child_count() {

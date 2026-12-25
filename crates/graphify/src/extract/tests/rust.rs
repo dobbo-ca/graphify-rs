@@ -5739,3 +5739,25 @@ fn test_rust_roots_are_those_of_each_file_371() {
     assert!(calls_from(&ext, "src/both.rs", "f()").is_empty());
     assert_eq!(calls_from(&ext, "src/one.rs", "f()"), ["Db.own()"]);
 }
+
+// D-423 (#750): a macro call binds a `#[proc_macro]` function, and no other one.
+#[test]
+fn test_rust_macro_call_binds_a_proc_macro_only() {
+    let manifests = [("m", "m", &[][..]), ("app", "app", &["m"])];
+    let go = "use m::sql;\nfn go() { sql!(select); }\nfn go2() { m::sql!(x); }\n";
+    for (attr, bound) in [("/// Doc.\n#[proc_macro]\n", true), ("", false)] {
+        let lib = format!("{attr}pub fn sql(i: TokenStream) -> TokenStream {{ i }}\n");
+        let got = run_crates(
+            &[("m/src/lib.rs", &lib), ("app/src/lib.rs", go)],
+            &manifests,
+        );
+        for caller in ["go()", "go2()"] {
+            assert_eq!(
+                has_edge(&got, caller, "calls", "sql()"),
+                bound,
+                "{attr}{caller}: {:?}",
+                pairs(&got, "calls")
+            );
+        }
+    }
+}
