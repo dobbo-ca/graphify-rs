@@ -3330,20 +3330,18 @@ fn py_global_binds(scope: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
     while let Some(scope) = scopes.pop() {
         let (mut own, mut global) = (HashSet::new(), HashSet::new());
         let body = scope.child_by_field_name("body");
-        walk_kinds(body, mask, |n| {
-            match n.kind() {
-                "function_definition" | "class_definition" => {
-                    py_targets(n.child_by_field_name("name"), src, &mut own);
-                    scopes.push(n);
-                    false
-                }
-                "global_statement" => {
-                    py_targets(Some(n), src, &mut global);
-                    false
-                }
-                "lambda" => false,
-                _ => py_bind(n, src, false, &mut own),
+        walk_kinds(body, mask, |n| match n.kind() {
+            "function_definition" | "class_definition" => {
+                py_targets(n.child_by_field_name("name"), src, &mut own);
+                scopes.push(n);
+                false
             }
+            "global_statement" => {
+                py_targets(Some(n), src, &mut global);
+                false
+            }
+            "lambda" => false,
+            _ => py_bind(n, src, false, &mut own),
         });
         bound.extend(global.into_iter().filter(|n| own.contains(n)));
     }

@@ -2,7 +2,7 @@
 nodes only in upstream: 17, only in rs: 986
 labels differ: 595
 edges per relation (only in upstream / only in rs):
-  calls: 100 / 296
+  calls: 100 / 290
   contains: 19 / 732
   defines: 0 / 34
   imports: 55 / 141
@@ -36,7 +36,7 @@ edges per relation (only in upstream / only in rs):
   method: 2 / 0
   references: 85 / 95
 == gositter: upstream 5858 nodes 11100 edges, rs 16386 nodes 22120 edges
-nodes only in upstream: 68, only in rs: 10596
+nodes only in upstream: 75, only in rs: 10596
 labels differ: 893
 edges per relation (only in upstream / only in rs):
   calls: 115 / 237
@@ -45,14 +45,14 @@ edges per relation (only in upstream / only in rs):
   defines: 12 / 572
   depends_on: 0 / 64
   imports: 35 / 67
-  imports_from: 2 / 276
+  imports_from: 2 / 278
   indirect_call: 9 / 0
   inherits: 13 / 4
   invokes: 0 / 1
   method: 43 / 8
   mixes_in: 6 / 0
   re_exports: 3 / 0
-  references: 74 / 167
+  references: 84 / 167
   references_constant: 0 / 1
   uses_config: 2 / 0
 == redis: upstream 14262 nodes 50128 edges, rs 14605 nodes 50932 edges
@@ -67,7 +67,7 @@ edges per relation (only in upstream / only in rs):
   method: 3 / 0
   references: 4898 / 4900
 == upstream: upstream 1874 nodes 2388 edges, rs 1821 nodes 2315 edges
-nodes only in upstream: 89, only in rs: 36
+nodes only in upstream: 90, only in rs: 36
 labels differ: 165
 edges per relation (only in upstream / only in rs):
   bound_to: 2 / 0
@@ -82,7 +82,7 @@ edges per relation (only in upstream / only in rs):
   inherits: 3 / 0
   listened_by: 3 / 0
   method: 20 / 1
-  references: 93 / 72
+  references: 94 / 72
   references_constant: 0 / 5
   uses: 1 / 0
   uses_config: 2 / 0
