@@ -161,6 +161,9 @@ impl Result {
             if a.in_func {
                 b.extend_from_slice(br#","InFunc":true"#);
             }
+            if a.lost != 0 {
+                b.extend_from_slice(format!(r#","Lost":{}"#, a.lost).as_bytes());
+            }
             b.push(b'}');
             Ok(())
         })?;
