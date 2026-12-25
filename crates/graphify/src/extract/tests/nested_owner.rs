@@ -237,7 +237,7 @@ fn out_of(nodes: &[Node], edges: &[Edge], from: &str, rel: &str) -> Vec<String> 
 }
 
 #[test]
-fn test_java_nested_own_types_and_owner_params_are_not_refs() {
+fn test_java_nested_own_types_bind_and_owner_params_are_not_refs() {
     let (nodes, edges) = run(&[
         ("Builder.java", "class Builder {\n}\n"),
         ("A.java", "class A {\n}\n"),
@@ -247,13 +247,15 @@ fn test_java_nested_own_types_and_owner_params_are_not_refs() {
             "class Foo<T> {\n static class Builder {\n  Builder size(int n) { return this; }\n }\n static class A {\n  B make() { return null; }\n }\n static class B {\n  A back() { return null; }\n  T get() { return null; }\n }\n}\n",
         ),
     ]);
-    for m in ["Builder.size()", "B.make()", "B.back()", "B.get()"] {
-        assert_eq!(
-            out_of(&nodes, &edges, m, "references"),
-            [] as [&str; 0],
-            "{m}"
-        );
+    // As upstream 0.9.133: the nested type, never its top-level namesake; no type parameter.
+    for (m, want) in [
+        ("Builder.size()", "Builder"),
+        ("A.make()", "B"),
+        ("B.back()", "A"),
+    ] {
+        assert_eq!(out_of(&nodes, &edges, m, "references"), [want], "{m}");
     }
+    assert!(out_of(&nodes, &edges, "B.get()", "references").is_empty());
 }
 
 #[test]
@@ -1459,4 +1461,69 @@ fn test_java_unproven_qualified_nested_type_stays_a_stub() {
             "references Client.k() -> -",
         ]
     );
+}
+
+fn pairs(nodes: &[Node], edges: &[Edge], rel: &str) -> BTreeSet<(String, String)> {
+    let at = |id: &str| {
+        let n = nodes.iter().find(|n| n.id == id);
+        n.map(|n| format!("{}@{}", n.label, n.source_file))
+            .unwrap_or_default()
+    };
+    edges
+        .iter()
+        .filter(|e| e.relation.as_str() == rel)
+        .map(|e| (at(&e.source), at(&e.target)))
+        .collect()
+}
+
+/// A Java reference to a nested type in scope binds it, not a namesake of another file.
+#[test]
+fn java_refs_to_nested_types_in_scope() {
+    let (nodes, edges) = run(&[
+        (
+            "Use.java",
+            "class Use {\n  interface Node {}\n  static class Leaf { Leaf next; }\n  Node get(Leaf l) { return null; }\n}\n",
+        ),
+        ("Node.java", "public interface Node {}\n"),
+    ]);
+    let refs = pairs(&nodes, &edges, "references");
+    let want = [
+        ("Use.get()@Use.java", "Leaf@Use.java"),
+        ("Use.get()@Use.java", "Node@Use.java"),
+    ];
+    let want: BTreeSet<_> = want.map(|(a, b)| (a.to_string(), b.to_string())).into();
+    assert_eq!(refs, want);
+}
+
+/// An enum's member types are in scope in the bodies of its constants, and so are the owner's.
+#[test]
+fn java_enum_constant_bodies_see_nested_types() {
+    let (nodes, edges) = run(&[
+        (
+            "Use.java",
+            "class Use {\n  interface Node {}\n  enum Kind {\n    A { Node f(Leaf l) { return null; } };\n    static class Leaf {}\n  }\n}\n",
+        ),
+        ("Node.java", "public interface Node {}\n"),
+        ("Leaf.java", "public class Leaf {}\n"),
+    ]);
+    let want = [
+        ("A.f()@Use.java", "Leaf@Use.java"),
+        ("A.f()@Use.java", "Node@Use.java"),
+    ];
+    let want: BTreeSet<_> = want.map(|(a, b)| (a.to_string(), b.to_string())).into();
+    assert_eq!(pairs(&nodes, &edges, "references"), want);
+}
+
+/// A type nested out of scope leaves the name to the top-level type.
+#[test]
+fn java_type_nested_out_of_scope_does_not_hide_the_top_level_one() {
+    let (nodes, edges) = run(&[
+        (
+            "A.java",
+            "class A {\n  static class M { static class Conf {} }\n  enum E { X { Conf c(Conf q) { return null; } }; }\n}\n",
+        ),
+        ("Conf.java", "class Conf {}\n"),
+    ]);
+    let want = ("X.c()@A.java".to_string(), "Conf@Conf.java".to_string());
+    assert_eq!(pairs(&nodes, &edges, "references"), BTreeSet::from([want]));
 }

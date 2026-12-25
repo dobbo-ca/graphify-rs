@@ -48,6 +48,8 @@ pub(crate) struct Builder {
     pub(crate) go_imps: HashMap<String, String>,
     /// The generic functions of a Go file: the type one returns may be its type parameter.
     pub(crate) go_generic: HashSet<String>,
+    /// The names of the nested Java types in scope.
+    pub(crate) java_nested: HashSet<String>,
     /// D-263: the type parameters of each Go method that has its own, by its start byte.
     pub(crate) go_method_tparams: HashMap<u32, HashSet<String>>,
     /// D-263: the walk is at the declarations that come back with the type parameters blanked.
@@ -87,6 +89,7 @@ impl Builder {
             strs: HashMap::new(),
             go_imps: HashMap::new(),
             go_generic: HashSet::new(),
+            java_nested: HashSet::new(),
             go_method_tparams: HashMap::new(),
             go_late: false,
             claims: RefCell::default(),
