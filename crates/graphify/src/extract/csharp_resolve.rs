@@ -1458,6 +1458,10 @@ impl CsIndex<'_> {
             return (types[0].to_string(), Confidence::EXTRACTED);
         }
         let cands = list(&self.by_name, name);
+        if prefix.is_empty() && !lexical && cands.is_empty() && !self.nested_in.contains_key(name) {
+            // #871: no type has the name, so what is in scope is a `using` alias.
+            return (self.resolve(name, enc, false), Confidence::EXTRACTED);
+        }
         let in_ns = |id: &str| text(&self.ns, id) == prefix;
         let last = prefix.rfind('.').map_or(prefix, |i| &prefix[i + 1..]);
         if !prefix.is_empty()
