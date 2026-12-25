@@ -1,4 +1,5 @@
 //! #441 (D-393): a base named by one type declared in two files of one namespace.
+//! #429 (D-392): the method a bare `M()` calls, by C# name lookup.
 
 use super::csharp_calls_tests::cs_call_edges;
 use crate::extract::{file, kinds, resolve};
@@ -247,4 +248,287 @@ fn many_references_of_one_file_stay_fast() {
     assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
     let bound = ext.edges.iter().filter(|e| e.target == "a_cs_box").count();
     assert!(bound >= 12_000, "{bound} edges");
+}
+
+/// The calls edges of one file `A.cs`, as `from -> to`, of either confidence (D-423).
+fn calls(src: &str) -> Vec<String> {
+    let all = cs_call_edges(&[("A.cs", src)]);
+    let short = |e: &String| {
+        let e = e.replace("[A.cs]", "");
+        e.replace(" INFERRED 0.85", "").replace(" EXTRACTED 1", "")
+    };
+    all.iter().map(short).collect()
+}
+
+const NONE: [&str; 0] = [];
+const OTHER: &str = "class Other { void M(){} }\n";
+
+#[test]
+fn a_bare_call_walks_the_type_its_bases_and_the_enclosing_types() {
+    let two = "class A { void M(){} void Go(){ M(); } } class B { void M(){} void Go(){ M(); } }\n";
+    assert_eq!(calls(two), ["A.Go() -> A.M()", "B.Go() -> B.M()"]);
+    // A base, in another file, at any depth.
+    let base = "class Base0 { protected void M(){} } class Base : Base0 { private void M(){} }\n";
+    let d = "class D : Base { void Go(){ M(); } }\n";
+    assert_eq!(
+        cs_call_edges(&[("Base.cs", base), ("D.cs", d), ("Other.cs", OTHER)]),
+        ["D.Go()[D.cs] -> Base0.M()[Base.cs] INFERRED 0.85"]
+    );
+    // The enclosing types, and their bases.
+    let outer =
+        "class Outer { static void M(){} class Mid { class Inner { void Go(){ M(); } } } }\n";
+    assert_eq!(
+        calls(&format!("{outer}{OTHER}")),
+        ["Inner.Go() -> Outer.M()"]
+    );
+    let up = "class Outer : Base { class Inner : IFoo { void Go(){ M(); } } }\nclass Base { public void M(){} }\n";
+    assert_eq!(calls(&format!("{up}{OTHER}")), ["Inner.Go() -> Base.M()"]);
+    let mid = "class Outer { class Mid { static void M(){} class Inner { void Go(){ M(); } } } }\n";
+    assert_eq!(calls(&format!("{mid}{OTHER}")), ["Inner.Go() -> Mid.M()"]);
+}
+
+#[test]
+fn a_bare_call_picks_by_argument_count() {
+    // Nothing fits: not a method of another type.
+    let a = "class A { void M(int a){} void Go(){ M(); } }\n";
+    assert_eq!(calls(&format!("{a}{OTHER}")), NONE);
+    // The count may be misread: the lone method of the name keeps its edge.
+    let opt = "class A { void M([Optional] int a){} void Go(){ M(); } }\n";
+    assert_eq!(calls(opt), ["A.Go() -> A.M()"]);
+    // Nor when two fit.
+    let two = "class A { void M(int a){} void M(string a){} }\nclass D : A2 { void Go(){ M(1); } }\nclass A2 { public void M(int a){} public void M(string a){} }\n";
+    let other = "class Other { void M(int a){} }\n";
+    assert_eq!(
+        cs_call_edges(&[
+            ("A.cs", other),
+            ("B.cs", &two.replace("class A {", "class Z {"))
+        ]),
+        NONE
+    );
+    // The base overload that does.
+    let b = "class B { public void M(){} } class A : B { void M(int a){} void Go(){ M(); } }\n";
+    assert_eq!(calls(&format!("{b}{OTHER}")), ["A.Go() -> B.M()"]);
+}
+
+#[test]
+fn a_local_a_parameter_or_a_delegate_member_is_no_method() {
+    for go in [
+        "void Go(){ void M(){} M(); }",
+        "void Go(){ M(); void M(){} }",
+        "void Go(Action M){ M(); }",
+        "void Go(){ Action M = null; M(); }",
+        "void Go(){ if (true) { Action M = null; F(() => M()); } }",
+        "void Go(){ F(M => M()); F(delegate(Action M) { M(); }); }",
+        "void Go(){ foreach (var M in Ms) M(); }",
+        "void Go(){ foreach (var (n, M) in Ms) M(); }",
+        "void Go(){ var (n, M) = Two(); M(); }",
+        "void Go(object o){ if (o is Action M) M(); G(out Action N); }",
+        "void Go(){ for (Action M = null; ; ) M(); }",
+        "void Go(object o){ switch (o) { case Action M: M(); break; } }",
+        "int Go(object o) => o switch { Action M => M(), _ => 0 };",
+    ] {
+        let a = format!("class A {{ void M(){{}} {go} }}\n");
+        assert_eq!(calls(&a), NONE, "{go}");
+        let nested = format!("class A {{ class I {{ void M(){{}} {go} }} }}\n");
+        assert_eq!(calls(&nested), NONE, "nested {go}");
+    }
+    for member in [
+        "event Action M;",
+        "Action M;",
+        "Func<int>? M { get; }",
+        "delegate void H(); H M;",
+        "event Action M { add {} remove {} }",
+    ] {
+        let of = |t: &str| format!("class {t} {{ {member} void Go(){{ M(); }} }}\n");
+        assert_eq!(calls(&format!("{}{OTHER}", of("A"))), NONE, "{member}");
+        let nested = format!("class Outer {{ static void M(){{}} {} }}\n", of("I"));
+        assert_eq!(calls(&nested), NONE, "nested {member}");
+    }
+    let base = "class B { protected event Action M; } class D : B { void Go(){ M(); } }\n";
+    assert_eq!(calls(&format!("{base}{OTHER}")), NONE);
+    // Outside the scope of the local, and past a member that nothing can call.
+    let out = "class A { void M(){} void Go(){ { Action M = null; M(); } M(); } }\n";
+    assert_eq!(calls(out), ["A.Go() -> A.M()"]);
+    let case = "class A { void M(){} void Go(int k){ switch (k) { case 1: Action M = null; M(); break; } M(); } }\n";
+    assert_eq!(calls(case), ["A.Go() -> A.M()"]);
+    let label = "class A { void M(){} void Go(object o){ switch (o) { case Action M: break; default: M(); break; } } }\n";
+    assert_eq!(calls(label), ["A.Go() -> A.M()"]);
+    let count = "class B { public void M(){} } class D : B { int M; void Go(){ M(); } }\n";
+    assert_eq!(calls(&format!("{count}{OTHER}")), ["D.Go() -> B.M()"]);
+}
+
+#[test]
+fn an_unseen_base_leaves_the_call_to_the_unique_name() {
+    // (what comes before `M`, the call's edge)
+    for (src, want) in [
+        (
+            "class A(int x) : B(x) { void M(int a){} void Go(){ M(); } } class B(int x) { public void M(){} }",
+            "A.Go() -> B.M()",
+        ),
+        (
+            "record A(int X) : B(X) { void M(int a){} void Go(){ M(); } } record B(int X) { public void M(){} }",
+            "A.Go() -> B.M()",
+        ),
+        (
+            "class A : IOBase { void M(int a){} void Go(){ M(); } } class IOBase { public void M(){} }",
+            "A.Go() -> IOBase.M()",
+        ),
+        (
+            "class A : Ext { void M(int a){} void Go(){ M(); } } class B { public void M(){} }",
+            "A.Go() -> B.M()",
+        ),
+        (
+            "class O { static void M(){} class I : EventArgs { void Go(){ M(); } } }",
+            "I.Go() -> O.M()",
+        ),
+        (
+            "class O { static void M(){} partial class I { void Go(){ M(); } } }",
+            "I.Go() -> O.M()",
+        ),
+        (
+            "class A { RequestDelegate M; void Go(){ M(); } } class B { public void M(){} }",
+            "A.Go() -> B.M()",
+        ),
+        (
+            "class A : B, IFoo { void IFoo.M(){} void Go(){ M(); } } class B { public void M(){} }",
+            "A.Go() -> B.M()",
+        ),
+    ] {
+        assert_eq!(calls(&format!("{src}\n")), [want], "{src}");
+    }
+    // Two types of one file and name share a node: which one has `M` is not known.
+    let two = "namespace P { class A { void M(){} } } namespace Q { class A : B { void Go(){ M(); } } class B { public void M(){} } }\n";
+    assert_eq!(calls(two), NONE);
+}
+
+#[test]
+fn a_static_using_still_binds_a_unique_name() {
+    assert_eq!(
+        cs_call_edges(&[
+            (
+                "a.cs",
+                "using static N.Util;\nclass C { void Go(){ Help(); } }\n"
+            ),
+            (
+                "b.cs",
+                "namespace N { static class Util { public static void Help(){} } }\n"
+            ),
+        ]),
+        ["C.Go()[a.cs] -> Util.Help()[b.cs] INFERRED 0.85"]
+    );
+}
+
+/// The calls of `Home.Go()`, which calls `M()`, with `U.M()` for a `using static`.
+fn home(using: &str, base: &str, decl: &str) -> Vec<String> {
+    let home = format!(
+        "{using} using static Web.U;\nnamespace Web {{ class Home : {base} {{ void Go(){{ M(); }} }} }}\n"
+    );
+    let u = "namespace Web { static class U { public static void M(){} } }\n";
+    let decl = format!("namespace Game {{ {decl} }}\n");
+    let all = cs_call_edges(&[("g/Page.cs", &decl), ("w/Home.cs", &home), ("w/U.cs", u)]);
+    let short = |e: &String| e.replace(" INFERRED 0.85", "");
+    all.iter().map(short).collect()
+}
+
+const PAGE: &str = "class Page { protected void M(){} }";
+const TO_U: [&str; 1] = ["Home.Go()[Home.cs] -> U.M()[U.cs]"];
+const TO_PAGE: [&str; 1] = ["Home.Go()[Home.cs] -> Page.M()[Page.cs]"];
+
+#[test]
+fn a_bare_call_walks_only_a_base_the_type_can_name() {
+    // Another assembly's `Page`: the namespace is not open, another one is written, or an alias.
+    assert_eq!(home("using System.Web.UI;", "Page", PAGE), TO_U);
+    assert_eq!(home("using Game;", "System.Web.UI.Page", PAGE), TO_U);
+    assert_eq!(
+        home("using Game; using Page = Ext.Page;", "Page", PAGE),
+        TO_U
+    );
+    // Another arity.
+    let generic = PAGE.replace("Page", "Page<T>");
+    assert_eq!(home("using Game;", "Page", &generic), TO_U);
+    assert_eq!(home("using Game;", "Page<int>", PAGE), TO_U);
+    // The type itself, over the `using static`.
+    assert_eq!(home("using Game;", "Page", PAGE), TO_PAGE);
+    assert_eq!(home("", "Game.Page", PAGE), TO_PAGE);
+    assert_eq!(home("using Game;", "Page<int>", &generic), TO_PAGE);
+}
+
+#[test]
+fn a_base_only_its_name_ties_adds_no_edge() {
+    let decl = format!("namespace Game {{ {PAGE} }}\n");
+    let home = "using Ext;\nnamespace Web { class Home : Page { void Go(){ M(); } } }\n";
+    let [x, y] = ["X", "Y"].map(|t| format!("namespace Web {{ class {t} {{ void M(){{}} }} }}\n"));
+    let edges = |home: &str| {
+        cs_call_edges(&[
+            ("g/P.cs", &decl),
+            ("w/H.cs", home),
+            ("w/X.cs", &x),
+            ("w/Y.cs", &y),
+        ])
+    };
+    assert_eq!(edges(home), NONE);
+    assert_eq!(
+        edges(&home.replace("Ext", "Game")),
+        ["Home.Go()[H.cs] -> Page.M()[P.cs] INFERRED 0.85"]
+    );
+    // Two types the base can name: the one of the directory may be the wrong one.
+    let two = cs_call_edges(&[
+        ("g/P.cs", &decl),
+        ("w/P.cs", &decl.replace("Game", "Web")),
+        ("g/H.cs", &home.replace("Ext", "Game")),
+        ("g/X.cs", &x),
+    ]);
+    assert_eq!(two, NONE);
+}
+
+#[test]
+fn a_class_inherits_no_interface_method() {
+    let page = "public interface Page { void M(){} }";
+    assert_eq!(home("using Game;", "Page", page), TO_U);
+    // An interface does.
+    let i = "interface Sub : Page { void Go(){ M(); } }\n";
+    assert_eq!(
+        cs_call_edges(&[("I.cs", i), ("O.cs", OTHER), ("P.cs", page)]),
+        ["Sub.Go()[I.cs] -> Page.M()[P.cs] INFERRED 0.85"]
+    );
+    // Nor is an explicit implementation called by its name.
+    let explicit = "class A : Page { void Page.M(){} void Go(){ M(); } }\n";
+    assert_eq!(cs_call_edges(&[("A.cs", explicit), ("P.cs", page)]), NONE);
+}
+
+/// The climb through the enclosing types, and the walk of the bases, stop at 64 (they took 23 s
+/// and 14 s in a debug build), and a call from a deeper type makes no climb (64 steps of ids that
+/// grow with the depth).
+#[test]
+fn a_bare_call_in_deep_types_stays_fast() {
+    kinds::register_kinds();
+    let calls = |n: usize| (0..n).map(|i| format!("g{i}(); ")).collect::<String>();
+    let nest: String = (0..1000).map(|i| format!("class N{i} {{ ")).collect();
+    let deep = |calls: &str| format!("{nest}void F() {{ {calls} }}{}\n", " }".repeat(1000));
+    // No type declares the `g`s of the first call, `Z` those of the others.
+    let names = |n: usize| {
+        let decls: String = (0..n).map(|i| format!("void g{i}() {{ }} ")).collect();
+        format!("class Z {{ {decls}}}\n")
+    };
+    let bases: String = (1..1500)
+        .map(|i| format!("class C{i} : C{} {{ }}\n", i - 1))
+        .collect();
+    let last = format!("class D : C1499 {{ void F() {{ {} }} }}\n", calls(5000));
+    let time = |src: String| {
+        // A debug build walks 1000 levels on a larger stack only.
+        let run = move || {
+            let r = crate::extract::file_from_bytes("A.cs", src.as_bytes());
+            let start = std::time::Instant::now();
+            resolve(&[r], &["A.cs".to_string()], 1);
+            start.elapsed()
+        };
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread.spawn(run).expect("a thread").join().expect("a time")
+    };
+    let times = [
+        time(deep(&calls(5000))),
+        time(format!("{}{}", names(5000), deep(&calls(5000)))),
+        time(format!("class C0 {{ }}\n{bases}{}{last}", names(5000))),
+    ];
+    assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
 }

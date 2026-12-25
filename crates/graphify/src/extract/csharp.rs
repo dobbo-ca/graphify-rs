@@ -423,6 +423,7 @@ impl Ex<'_> {
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &name, line(n));
         self.cs_delegate_ctor(&id, &name, n);
+        self.b.res.cs_nested.push(format!("D {id}"));
         // D-393: `H` and `H<T>` are two types. Not the "`" of a class: the index counts those,
         // and `new H(..)` binds the one node of both.
         let arity = match cs_type_params(n, &HashSet::new(), self.src).len() {
@@ -510,6 +511,12 @@ impl Ex<'_> {
             self.decls[di].bases.push(cs_base_name(Some(bn), src));
         }
         cs_bases(&mut self.b, &type_id, n, src, ifaces, &skip);
+        if cs_unseen_base(n, src, ifaces, &skip, false) {
+            self.b.res.cs_nested.push(format!("O {type_id}"));
+        }
+        if n.kind() == "interface_declaration" {
+            self.b.res.cs_nested.push(format!("I {type_id}"));
+        }
         // A record or class with a primary constructor takes its parameters as members.
         for ps in kids(n) {
             if ps.kind() == "parameter_list" {
@@ -549,6 +556,7 @@ impl Ex<'_> {
                 }
                 "event_field_declaration" | "event_declaration" => {
                     self.cs_fields(&type_id, &name, m);
+                    self.cs_event_names(&type_id, m, n.kind());
                     continue;
                 }
                 "property_declaration" | "indexer_declaration" => {
@@ -626,7 +634,7 @@ impl Ex<'_> {
                     continue;
                 }
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &name, &tps);
+                    self.cs_nested(m, &type_id, &name, &tps, ifaces);
                     continue;
                 }
                 _ => continue,
@@ -645,6 +653,12 @@ impl Ex<'_> {
             );
             self.decls[di].methods.push(mname.clone());
             self.cs_shape_code(di, '#', &mid, m.child_by_field_name("parameters"));
+            // D-392: a method that a bare call in another type, or any bare call, cannot name.
+            if cs_explicit(m) || cs_private(m, n.kind(), src) {
+                let entry = self.decls[di].entry;
+                let who = if cs_explicit(m) { "/x" } else { "/p" };
+                self.b.res.cs_types[entry].push_str(who);
+            }
             let ret = cs_return_info(m, &tps, src);
             self.b
                 .res
@@ -753,12 +767,14 @@ impl Ex<'_> {
             let mut recv = None;
             match f.kind() {
                 // D-127: the argument count, for the overload pick.
-                "identifier" => b.call_recv(
-                    caller_id,
-                    &node_text(f, src),
-                    &format!("\u{1}{}", cs_argc(c)),
-                    line(c),
-                ),
+                "identifier" => {
+                    let callee = node_text(f, src);
+                    let scope = scope.get_or_init(|| cs_scope_of(fn_node, fields, tps, src));
+                    if !scope.local(&callee, c.start_byte()) {
+                        let argc = format!("\u{1}{}", cs_argc(c));
+                        b.call_recv(caller_id, &callee, &argc, line(c));
+                    }
+                }
                 "generic_name" => cs_targs(b, caller_id, f, &skip, src),
                 "member_access_expression" => {
                     name = f.child_by_field_name("name");
@@ -811,6 +827,8 @@ impl Ex<'_> {
         let src = self.src;
         let mask = *CALL_KINDS.get().expect("kinds::register_kinds not called");
         let nested = &mut self.b.nested;
+        let (fields, tps) = (HashMap::new(), HashSet::new());
+        let locals: std::cell::OnceCell<CsScope> = std::cell::OnceCell::new();
         let mut visit = |c: Node<'_>| {
             let Some(f) = c.child_by_field_name("function") else {
                 return true;
@@ -837,7 +855,14 @@ impl Ex<'_> {
                     Some(name)
                 };
                 if let Some(name) = name {
-                    nested.call(caller_id, scope, segs, &node_text(name, src), line(c));
+                    let callee = node_text(name, src);
+                    // D-392: a local of that name is what a bare call calls.
+                    let locals = || locals.get_or_init(|| cs_scope_of(fn_node, &fields, &tps, src));
+                    if f.kind() == "member_access_expression"
+                        || !locals().local(&callee, c.start_byte())
+                    {
+                        nested.call(caller_id, scope, segs, &callee, line(c));
+                    }
                 }
             }
             true
@@ -889,7 +914,14 @@ impl Ex<'_> {
     /// (`nested_calls`).
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
-    fn cs_nested(&mut self, n: Node<'_>, outer_id: &str, outer_path: &str, tps: &HashSet<String>) {
+    fn cs_nested(
+        &mut self,
+        n: Node<'_>,
+        outer_id: &str,
+        outer_path: &str,
+        tps: &HashSet<String>,
+        ifaces: &HashSet<String>,
+    ) {
         let src = self.src;
         let name = field_text(n, "name", src);
         if name.is_empty() {
@@ -906,15 +938,23 @@ impl Ex<'_> {
         self.cs_contains(outer_id, &type_id, n, Relation::CONTAINS);
         if n.kind() == "delegate_declaration" {
             self.cs_delegate_ctor(&type_id, &name, n);
+            self.b.res.cs_nested.push(format!("D {type_id}"));
         }
         let Some(body) = n.child_by_field_name("body") else {
             return;
         };
         let tps = cs_type_params(n, tps, src);
+        // D-392: its bases, primary constructor and other halves are not read.
+        let mut unseen = cs_unseen_base(n, src, ifaces, &HashSet::new(), true)
+            || kids(n).any(|k| k.kind() == "parameter_list")
+            || cs_modifier(n, src, &["partial"]);
+        let mut values: HashMap<String, String> = HashMap::new();
         for m in kids(body) {
+            cs_field(&mut values, m, &tps, src);
+            unseen |= m.kind() == "method_declaration" && cs_explicit(m);
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &path, &tps);
+                    self.cs_nested(m, &type_id, &path, &tps, ifaces);
                     continue;
                 }
                 "constructor_declaration" => name.clone(),
@@ -941,6 +981,7 @@ impl Ex<'_> {
                 }
                 "field_declaration" | "event_field_declaration" | "event_declaration" => {
                     self.cs_fields(&type_id, &name, m);
+                    self.cs_event_names(&type_id, m, n.kind());
                     continue;
                 }
                 _ => continue,
@@ -970,6 +1011,39 @@ impl Ex<'_> {
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
             self.cs_calls(m, &mid, &HashMap::new(), &tps);
+        }
+        if unseen {
+            self.b.res.cs_nested.push(format!("O {type_id}"));
+        }
+        let mut values: Vec<_> = (values.into_iter())
+            .filter(|(k, _)| !k.ends_with("[]") && !k.ends_with("{}"))
+            .map(|(k, t)| format!("H {type_id} {k} {t}"))
+            .collect();
+        values.sort();
+        self.b.res.cs_nested.extend(values);
+    }
+
+    /// D-392: records the names the event declaration `m` in a type of kind `owner` declares:
+    /// `H id name !`, `-` for a private event.
+    fn cs_event_names(&mut self, type_id: &str, m: Node<'_>, owner: &str) {
+        let src = self.src;
+        let mut names = Vec::new();
+        if m.kind() == "event_declaration" && !cs_explicit(m) {
+            names.push(field_text(m, "name", src));
+        } else if m.kind() == "event_field_declaration" {
+            let vars = named(m).filter(|v| v.kind() == "variable_declaration");
+            let vars = vars.flat_map(named);
+            names.extend(
+                vars.filter(|d| d.kind() == "variable_declarator")
+                    .map(|d| cs_decl_name(d, src)),
+            );
+        }
+        let who = if cs_private(m, owner, src) { '-' } else { '!' };
+        for name in names {
+            self.b
+                .res
+                .cs_nested
+                .push(format!("H {type_id} {name} {who}"));
         }
     }
 
@@ -1060,6 +1134,57 @@ impl Ex<'_> {
         });
         mid
     }
+}
+
+/// Whether the declaration `m` has one of the modifiers `any`.
+fn cs_modifier(m: Node<'_>, src: &[u8], any: &[&str]) -> bool {
+    kids(m).any(|k| k.kind() == "modifier" && any.contains(&&*node_text(k, src)))
+}
+
+/// D-392: whether the member `m` of a type of kind `owner` is private.
+fn cs_private(m: Node<'_>, owner: &str, src: &[u8]) -> bool {
+    if owner == "interface_declaration" {
+        return cs_modifier(m, src, &["private"]);
+    }
+    !cs_modifier(m, src, &["public", "protected", "internal"])
+}
+
+/// D-392: whether `m` implements an interface member explicitly (`void IFoo.M() {}`).
+fn cs_explicit(m: Node<'_>) -> bool {
+    kids(m).any(|k| k.kind() == "explicit_interface_specifier")
+}
+
+/// D-392: whether the type `n` has a base (of a class, its base class) that no `inherits` edge
+/// tells: the base of a record's primary constructor, a name in `skip`, a class with the name of an
+/// interface (`IOBase`; `I`, upper, lower is an interface), any base of a `nested` type.
+fn cs_unseen_base(
+    n: Node<'_>,
+    src: &[u8],
+    ifaces: &HashSet<String>,
+    skip: &HashSet<String>,
+    nested: bool,
+) -> bool {
+    let mut bases = kids(n)
+        .filter(|l| l.kind() == "base_list")
+        .flat_map(named)
+        .filter(|c| c.kind() != "comment");
+    match n.kind() {
+        "class_declaration" | "record_declaration" => {}
+        "interface_declaration" => {
+            return bases.any(|c| nested || skip.contains(&cs_base_name(Some(c), src)));
+        }
+        _ => return false,
+    }
+    // Only the first can be a class.
+    bases.next().is_some_and(|c| {
+        let base = cs_base_name(Some(c), src);
+        let by_name = cs_is_interface_name(&base, ifaces);
+        let sure =
+            ifaces.contains(&base) || by_name && base.chars().nth(2).is_some_and(|c| !is_upper(c));
+        c.kind() == "primary_constructor_base_type"
+            || skip.contains(&base)
+            || !sure && (nested || by_name)
+    })
 }
 
 /// D-096: the name of an operator or conversion operator: `operator +`, `operator implicit T`.
@@ -1352,9 +1477,23 @@ struct CsScope<'f> {
     binds: HashMap<String, Vec<CsBind>>,
     fields: &'f HashMap<String, String>,
     poison: HashSet<String>,
+    /// D-392: the byte range each local, parameter and local function is in scope over.
+    locals: HashMap<String, Vec<(u32, u32)>>,
 }
 
 impl CsScope<'_> {
+    /// D-392: whether `name` at byte `at` is a local, a parameter or a local function.
+    fn local(&self, name: &str, at: u32) -> bool {
+        let ranges = self.locals.get(name).map_or(&[][..], Vec::as_slice);
+        ranges.iter().any(|&(lo, hi)| lo <= at && at < hi)
+    }
+
+    /// D-392: declares the local `name` over `scope`.
+    fn declare(&mut self, name: String, scope: Node<'_>) {
+        let range = (scope.start_byte(), scope.end_byte());
+        self.locals.entry(name).or_default().push(range);
+    }
+
     /// D-142: whether `name` is a local, parameter or field: a value, never a namespace or type.
     fn declared(&self, name: &str) -> bool {
         self.binds.contains_key(name)
@@ -1422,6 +1561,7 @@ fn cs_scope_of<'f>(
         binds: HashMap::new(),
         fields,
         poison: HashSet::new(),
+        locals: HashMap::new(),
     };
     let bind = |s: &mut CsScope, name: &str, typ: &str, scope: Node<'_>, elem: &str| {
         if name.is_empty() {
@@ -1464,10 +1604,21 @@ fn cs_scope_of<'f>(
     // A property or indexer has no `body` field: its whole node is the scope.
     let body = fn_node.child_by_field_name("body").unwrap_or(fn_node);
     bind_params(&mut s, fn_node.child_by_field_name("parameters"), body);
-    // (node, scope), popped in preorder.
-    let mut stack: Vec<(Node<'_>, Node<'_>)> = kids(body).map(|c| (c, body)).collect();
+    for p in fn_node
+        .child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named)
+    {
+        s.declare(field_text(p, "name", src), body);
+    }
+    // (node, scope, D-392: scope of the locals), popped in preorder.
+    let mut stack: Vec<_> = kids(body).map(|c| (c, body, body)).collect();
     stack.reverse();
-    while let Some((n, mut scope)) = stack.pop() {
+    while let Some((n, mut scope, mut names)) = stack.pop() {
+        cs_declare(&mut s, n, names, src);
+        if cs_names_scope(n.kind()) {
+            names = n;
+        }
         match n.kind() {
             k if is_type_decl(k) => continue,
             "lambda_expression" => {
@@ -1549,7 +1700,7 @@ fn cs_scope_of<'f>(
             scope = n;
         }
         let at = stack.len();
-        stack.extend(kids(n).map(|c| (c, scope)));
+        stack.extend(kids(n).map(|c| (c, scope, names)));
         stack[at..].reverse();
     }
     // Hiding declarations are all known now.
@@ -1649,6 +1800,52 @@ fn cs_scope_of<'f>(
         s.binds.get_mut(&k).unwrap()[i].typ = t;
     }
     s
+}
+
+/// D-392: the nodes a local declared in them does not leave. An `if` is none: `o is Action a` in
+/// its condition is in scope after it.
+fn cs_names_scope(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "switch_body"
+            | "switch_section"
+            | "switch_expression_arm"
+            | "lambda_expression"
+            | "anonymous_method_expression"
+            | "local_function_statement"
+            | "for_statement"
+            | "foreach_statement"
+            | "while_statement"
+            | "do_statement"
+            | "using_statement"
+            | "fixed_statement"
+    )
+}
+
+/// D-392: keeps the names the node `n` declares in the scope `at`.
+// ponytail: no range variable of a query, no `var (a, b)` pattern (the grammar reads a call).
+fn cs_declare(s: &mut CsScope<'_>, n: Node<'_>, at: Node<'_>, src: &[u8]) {
+    // A `case` pattern is of its section, any other local of the whole switch.
+    let outer = || match at.kind() {
+        "switch_section" => at.parent().unwrap_or(at),
+        _ => at,
+    };
+    match n.kind() {
+        "parameter" | "declaration_expression" | "declaration_pattern" => {
+            s.declare(field_text(n, "name", src), at);
+        }
+        "implicit_parameter" => s.declare(node_text(n, src).into_owned(), at),
+        "local_function_statement" => s.declare(field_text(n, "name", src), outer()),
+        "variable_declarator" => s.declare(cs_decl_name(n, src), outer()),
+        "foreach_statement" => s.declare(field_text(n, "left", src), n),
+        "tuple_pattern" => {
+            for i in named(n).filter(|i| i.kind() == "identifier") {
+                s.declare(node_text(i, src).into_owned(), outer());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Go `csLoopSource`: the field and suffix ("", ".Keys", ".Values") of a foreach over `f`,

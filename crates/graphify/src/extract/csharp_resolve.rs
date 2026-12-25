@@ -93,6 +93,26 @@ pub(crate) struct CsIndex<'a> {
     ext: HashMap<String, Vec<(String, usize, usize)>>,
     /// D-127: method id -> (fewest, most) arguments it takes; `usize::MAX` for `params`
     sig: HashMap<String, (usize, usize)>,
+    /// D-392: method id -> its visibility to a bare call: 0, 1 from its own type and the ones in it
+    /// (private), 2 none (an explicit interface member)
+    hidden: HashMap<String, u8>,
+    /// D-392: type id\0name -> `!` for an event, `-` for a private one, else the declared type of
+    /// a field or property of a nested type
+    values: HashMap<String, String>,
+    /// D-392: the ids of the delegates
+    delegates: HashSet<String>,
+    /// D-392: the types with a base, a primary constructor or halves that are not read
+    unseen: HashSet<String>,
+    /// D-392: the types with an `inherits` edge that only the name of the base makes
+    unsure: &'a HashSet<String>,
+    /// D-392: the ids of the top-level interfaces
+    interfaces: HashSet<String>,
+    /// D-392: the ids two types of one file share (two namespaces, `Inner` and `Inner<T>`)
+    shared: HashSet<String>,
+    /// D-392: cs_key of every member name some type declares
+    members: HashSet<String>,
+    /// D-392: the types with 64 or more types around them
+    deep: HashSet<String>,
     /// #364: type id\0method name -> (type parameters, return type) of each declaration
     returns: HashMap<String, Vec<(usize, String)>>,
     /// D-127: type id -> its instance constructors, as (id, fewest, most)
@@ -122,6 +142,7 @@ pub(crate) fn new_cs_index<'a>(
     methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
+    unsure: &'a HashSet<String>,
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
         ns: HashMap::new(),
@@ -154,6 +175,15 @@ pub(crate) fn new_cs_index<'a>(
         mname: HashMap::new(),
         ext: HashMap::new(),
         sig: HashMap::new(),
+        hidden: HashMap::new(),
+        values: HashMap::new(),
+        delegates: HashSet::new(),
+        unseen: HashSet::new(),
+        unsure,
+        interfaces: HashSet::new(),
+        shared: HashSet::new(),
+        members: HashSet::new(),
+        deep: HashSet::new(),
         ctors: HashMap::new(),
         returns: HashMap::new(),
         foreign: OnceLock::new(),
@@ -179,7 +209,9 @@ pub(crate) fn new_cs_index<'a>(
             let id = parts[0];
             // Go indexes parts[1]; every entry holds "id ns".
             let ns = parts.get(1).copied().unwrap_or("");
-            x.ns.insert(id.to_string(), ns.to_string());
+            if (x.ns.insert(id.to_string(), ns.to_string())).is_some_and(|old| old != ns) {
+                x.shared.insert(id.to_string());
+            }
             let mut n = ns;
             while !n.is_empty() {
                 x.namespaces.insert(n.to_string());
@@ -245,14 +277,18 @@ pub(crate) fn new_cs_index<'a>(
                         continue;
                     }
                     b'#' | b'$' => {
-                        // D-127: `#id/fewest/most` a method, `$id/...` a constructor.
-                        let mut p = rest.splitn(3, '/');
+                        // D-127: `#id/fewest/most` a method, `$id/...` a constructor. D-392: then
+                        // `/p` for a private method, `/x` for an explicit interface one.
+                        let mut p = rest.splitn(4, '/');
                         if let (false, Some(m), Some(low), Some(max)) =
                             (upper, p.next(), p.next(), p.next())
                         {
                             let shape =
                                 (low.parse().unwrap_or(0), max.parse().unwrap_or(usize::MAX));
                             if c == b'#' {
+                                let who = p.next().map_or(0, |w| if w == "p" { 1 } else { 2 });
+                                let at = x.hidden.entry(m.to_string()).or_insert(who);
+                                *at = who.min(*at);
                                 x.sig.insert(m.to_string(), shape);
                             } else {
                                 x.ctors.entry(id.to_string()).or_default().push((
@@ -310,12 +346,33 @@ pub(crate) fn new_cs_index<'a>(
                 *decls.entry(id.to_string()).or_default() += 1;
             }
         }
+        // Nested type id -> how many types are around it; an outer type comes first.
+        let mut depth: HashMap<&str, usize> = HashMap::new();
         // #493: nested types and their methods, for a path that walks into them.
         for e in &r.cs_nested {
             match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
                 ["T", o, n, id] => {
                     x.nested_id.insert(format!("{o}\0{n}"), id.to_string());
-                    x.nested_ids.insert(id.to_string());
+                    if !x.nested_ids.insert(id.to_string()) {
+                        x.shared.insert(id.to_string());
+                    }
+                    let around = depth.get(o).copied().unwrap_or(0) + 1;
+                    depth.insert(id, around);
+                    if around >= 64 {
+                        x.deep.insert(id.to_string());
+                    }
+                }
+                ["D", id] => {
+                    x.delegates.insert(id.to_string());
+                }
+                ["I", id] => {
+                    x.interfaces.insert(id.to_string());
+                }
+                ["O", id] => {
+                    x.unseen.insert(id.to_string());
+                }
+                ["H", t, n, typ] => {
+                    x.values.insert(format!("{t}\0{n}"), typ.to_string());
                 }
                 ["R", t, n, rest] => {
                     let (k, ret) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -364,6 +421,9 @@ pub(crate) fn new_cs_index<'a>(
             }
         }
     }
+    x.members = (x.mkey.keys().chain(x.fields.keys()).chain(x.values.keys()))
+        .filter_map(|k| Some(k.split_once('\0')?.1.to_string()))
+        .collect();
     for (name, ids) in &mut x.by_name {
         // Go `slices.SortStableFunc` by file.
         ids.sort_by_key(|a| text(id_file, a));
@@ -947,15 +1007,152 @@ impl CsIndex<'_> {
             .is_none_or(|&(low, max)| low <= argc && argc <= max)
     }
 
-    /// #349: the methods `name` that type `t` itself declares, of those the ones whose recorded
-    /// signature `argc` fits. A method with none (a nested type's) is never picked, so it cannot
-    /// hide a base class overload.
-    pub(crate) fn own(&self, t: &str, name: &str, argc: usize) -> Vec<String> {
-        let ids = list(&self.mkey, &format!("{t}\0{}", cs_key(name)));
-        ids.iter()
-            .filter(|id| self.sig.contains_key(*id) && self.fits(id, argc))
-            .cloned()
-            .collect()
+    /// D-392: the methods a bare call `name(..)` with `argc` arguments in the method `caller` of
+    /// `file` can name, by C# simple name lookup: those that fit of the caller's type, else of its
+    /// bases, else of each enclosing type and its bases. The first type (with its bases) that
+    /// declares the name decides: `(ids, fit)`, where one id that fits is the target, and any
+    /// other set is the only candidates (none when a delegate has the name; those that do not fit
+    /// as the count may be misread, `[Optional]`). `None`: undecided, for no type declares it or
+    /// one of them is not fully known. In a type with 64 or more types around it, or past 64 bases
+    /// of one, it is undecided too: the ids grow with the depth, so a climb per call of a deeper
+    /// (generated) nesting takes minutes.
+    pub(crate) fn bare(
+        &self,
+        file: &str,
+        caller: &str,
+        name: &str,
+        argc: usize,
+    ) -> Option<(Vec<String>, bool)> {
+        let (key, dir) = (cs_key(name), path::dir(file));
+        let mut enc = text(self.owner, caller);
+        if !self.members.contains(&key) || self.deep.contains(enc) {
+            return None;
+        }
+        let mut around: HashSet<&str> = HashSet::new();
+        while around.len() < 64
+            && around.insert(enc)
+            && (self.ns.contains_key(enc) || self.nested_ids.contains(enc))
+        {
+            let mut hits: Vec<String> = Vec::new();
+            let mut unfit: Vec<String> = Vec::new();
+            let mut declared = false;
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut q = vec![enc.to_string()];
+            while let Some(t) = q.pop() {
+                if !seen.insert(t.clone()) {
+                    continue;
+                }
+                if seen.len() > 64 {
+                    return None;
+                }
+                let own = t == enc;
+                let at = format!("{t}\0{key}");
+                let twin = self.twins.contains_key(&t);
+                let tw = self.twin_of(&t, caller);
+                if twin && !own
+                    || self.shared.contains(&t)
+                    || self.upper.get(&t).copied().unwrap_or(false)
+                {
+                    return None;
+                }
+                let ids = keep(list(&self.mkey, &at), |id| {
+                    self.hidden.get(id).copied().unwrap_or(0) <= u8::from(own)
+                        // A twin of the file is known by its own methods.
+                        && (text(self.id_file, id) != file
+                            || tw.is_none_or(|i| contains(&self.twin_store[i].methods, &key)))
+                });
+                // #349: a half in another directory can be another assembly's.
+                let near = keep(&ids, |id| {
+                    let f = text(self.id_file, id);
+                    !own || f.is_empty() || path::dir(f) == dir
+                });
+                let fit = keep(&near, |id| self.fits(id, argc));
+                if !fit.is_empty() {
+                    // A nested type's method has no signature, so a base's may be the one.
+                    if self.unseen.contains(&t) && fit.iter().any(|id| !self.sig.contains_key(id)) {
+                        return None;
+                    }
+                    hits.extend(
+                        fit.into_iter()
+                            .filter(|id| !contains(&hits, id))
+                            .collect::<Vec<_>>(),
+                    );
+                    continue;
+                }
+                if twin || near.len() < ids.len() || self.unseen.contains(&t) {
+                    return None;
+                }
+                unfit.extend(ids.iter().cloned());
+                if ids.is_empty()
+                    && let Some(delegate) = self.value(&t, &at, own)
+                {
+                    if !delegate {
+                        return None;
+                    }
+                    declared = true;
+                    continue;
+                }
+                if self.unsure.contains(&t) {
+                    return None;
+                }
+                // Only an interface inherits the members of one.
+                let bases = self.bases(&t, None)?;
+                q.extend(keep(&bases, |b| {
+                    self.interfaces.contains(&t) || !self.interfaces.contains(b)
+                }));
+            }
+            if !hits.is_empty() {
+                return Some((hits, true));
+            }
+            if declared || !unfit.is_empty() {
+                return Some((unfit, false));
+            }
+            enc = text(self.owner, enc);
+        }
+        None
+    }
+
+    /// D-392: whether the method `id` only implements an interface member explicitly.
+    pub(crate) fn explicit(&self, id: &str) -> bool {
+        self.hidden.get(id) == Some(&2)
+    }
+
+    /// D-392: whether the event, field or property `at` (type id\0name) of type `t` is surely a
+    /// delegate; `None` without one that `own` (its type is around the call) can see.
+    fn value(&self, t: &str, at: &str, own: bool) -> Option<bool> {
+        match self.values.get(at).map(String::as_str) {
+            Some("!") => return Some(true),
+            Some("-") => return own.then_some(true),
+            Some(typ) => return Some(own && self.is_delegate(typ, t)),
+            None => {}
+        }
+        let vals = list(&self.fields, at);
+        let typ = |v: &String| v.split_once('\0').map_or("", |x| x.1).to_string();
+        // A base's can be private.
+        (!vals.is_empty()).then(|| own && vals.iter().all(|v| self.is_delegate(&typ(v), t)))
+    }
+
+    /// D-392: whether `typ`, read in type `t`, is a delegate of the corpus or one of .NET's.
+    fn is_delegate(&self, typ: &str, t: &str) -> bool {
+        let mut at = t;
+        // 64, as in `bare`.
+        for _ in 0..64 {
+            if self.ns.contains_key(at) || at.is_empty() {
+                break;
+            }
+            if let Some(id) = self.nested_id.get(&format!("{at}\0{typ}")) {
+                return self.delegates.contains(id);
+            }
+            at = text(self.owner, at);
+        }
+        let id = self.resolve_type(typ, at);
+        if !id.is_empty() {
+            return self.delegates.contains(&id);
+        }
+        matches!(
+            typ,
+            "Action" | "Func" | "Predicate" | "Comparison" | "Converter" | "EventHandler"
+        )
     }
 
     /// D-127: of the overloads among `ids`, the ones a call with `argc` arguments fits; `None`
