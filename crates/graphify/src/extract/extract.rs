@@ -531,7 +531,8 @@ pub struct Result {
     /// (inherent or trait, its `self`, `pub`), `.s\tT.m` for one of an `impl` that writes the
     /// type as a path and `.t\tT` for a type the file declares. D-411: of the top of the file,
     /// `.T\tT\tpub\tcfg` for a type, `.u\tname\tpath\torig\tpub\tcfg` for a `use` binding and
-    /// `.g\tpath\tpub\tcfg` for a glob and `.x` for a macro call among its items. D-414:
+    /// `.g\tpath\tpub\tcfg` for a glob, `.G\tmark\tlist` for a long list of globs that the types
+    /// name by its mark and `.x` for a macro call among its items. D-414:
     /// `.f\tT\tfield\ttype` for a typed field of a struct at the top, `.o\tT.m\ttype` for a method
     /// of an `impl` there of a `T` from another file (`type` as `rust.rs` keys it) and `.c\tx` for
     /// a `mod x;` under `cfg`.

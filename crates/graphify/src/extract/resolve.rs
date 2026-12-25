@@ -3589,9 +3589,13 @@ struct RsCrates {
     globs: HashMap<String, Vec<RsUse>>,
     /// [`RsCrates::find_type`] by asker, path and name: many typed calls ask the same, and each
     /// answer reads every glob on the way.
-    // ponytail: still one pass over the globs of a file for each name asked. An index of what a
-    // file's globs bring, if distinct names times distinct globs ever matters.
     found: Mutex<HashMap<[String; 3], Option<RsTypes>>>,
+    /// The mark of a long list of globs to the list (`.G` of [`Result::rs_mods`]).
+    glob_lists: HashMap<String, String>,
+    /// [`RsCrates::listed`] by asker and list, and [`RsCrates::globbed`] by file: distinct names
+    /// ask the same globs.
+    listed: Mutex<HashMap<(String, String), Arc<Vec<String>>>>,
+    globbed: Mutex<HashMap<String, Arc<RsGlobbed>>>,
     /// The files with a macro call among their items.
     macros: HashSet<String>,
     /// A file, a struct at its top and a field to the key of the field's type.
@@ -3620,6 +3624,17 @@ struct RsUse {
     cfg: bool,
     /// The module path of a name out of the crate.
     root: String,
+}
+
+/// What the globs at the top of a file bring names from.
+#[derive(Default)]
+struct RsGlobbed {
+    /// One of them is `pub`.
+    public: bool,
+    /// One of them is under `cfg`: `files` is then not read.
+    cfg: bool,
+    /// The files of the `pub` ones, and of all, each once and in order.
+    files: [Vec<String>; 2],
 }
 
 /// The wrapper kinds of each name that `edges` lead to from `todo`, the start names and kinds.
@@ -4106,6 +4121,10 @@ impl RsCrates {
                     };
                     self.globs.entry(r.file.clone()).or_default().push(g);
                 }
+                (Some(".G"), Some(mark)) => {
+                    let list = m.splitn(3, '\t').nth(2).unwrap_or("").to_string();
+                    self.glob_lists.insert(mark.to_string(), list);
+                }
                 (Some(".m"), Some(label)) => {
                     let _kind = p.next();
                     let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
@@ -4392,10 +4411,13 @@ impl RsCrates {
         let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
         let (from, ty) = recv.rsplit_once('\x01').unwrap_or(("", recv));
         let head = from.trim_start_matches(['*', ':']);
-        let head = head.split("::").next().unwrap_or("");
+        let head = self.glob_list(head).trim_start_matches(['*', ':']);
+        let (head, rest) = head.split_at(head.find([':', '|']).unwrap_or(head.len()));
+        // Globs that start with a crate root of no path below it: no one head.
+        let many = rest.starts_with('|');
         if ty.is_empty()
             || rust_builtin(ty)
-            || matches!(head, "std" | "core" | "alloc")
+            || !many && matches!(head, "std" | "core" | "alloc")
             || self.type_files.contains_key(ty)
         {
             return String::new();
@@ -4411,9 +4433,10 @@ impl RsCrates {
             return String::new();
         };
         let uses = self.uses.get(&(file.clone(), ty.to_string()));
-        let outside = !head.is_empty()
-            && !matches!(head, "crate" | "self" | "super")
-            && !self.in_corpus(caller, head);
+        let outside = many
+            || !head.is_empty()
+                && !matches!(head, "crate" | "self" | "super")
+                && !self.in_corpus(caller, head);
         let same =
             if outside {
                 // An outside type: the `impl` file takes the name by the same path.
@@ -4435,10 +4458,9 @@ impl RsCrates {
                                         g.path.is_empty() && !self.in_corpus(caller, &g.root)
                                     })
                         }
-                        p => p.trim_start_matches('*').split('|').any(|p| {
-                            self.module_of(caller, p, corpus)
-                                .is_some_and(|f| f.contains(file))
-                        }),
+                        p => self
+                            .listed(caller, p.trim_start_matches('*'), corpus)
+                            .contains(file),
                     }
             };
         if !same
@@ -4841,28 +4863,71 @@ impl RsCrates {
     fn look_type(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Option<RsTypes> {
         let mut out = HashSet::new();
         let mut seen = HashSet::new();
-        let (glob, paths) = match path.strip_prefix('*') {
-            Some(p) => (true, p),
-            None => (false, path),
+        let (asker, files) = match path.strip_prefix('*') {
+            Some(list) => (Some(from), self.listed(from, list, corpus)),
+            None => (None, Arc::new(self.module_of(from, path, corpus)?)),
         };
-        for p in paths.split('|') {
-            let files = match self.module_of(from, p, corpus) {
-                Some(files) => files,
-                // A glob of no file (an enum, an inline module) brings nothing from one.
-                None if glob => continue,
-                None => return None,
-            };
-            for f in files {
-                let asker = glob.then_some(from);
-                if self
-                    .in_file(&f, name, asker, &mut seen, &mut out, corpus)
-                    .is_none()
-                {
-                    return Some(HashSet::new());
-                }
+        for f in files.iter() {
+            if self
+                .in_file(f, name, asker, &mut seen, &mut out, corpus)
+                .is_none()
+            {
+                return Some(HashSet::new());
             }
         }
         Some(out)
+    }
+
+    /// The globs that `list` stands for: itself, or the long list it is the mark of.
+    fn glob_list<'a>(&'a self, list: &'a str) -> &'a str {
+        self.glob_lists.get(list).map_or(list, String::as_str)
+    }
+
+    /// The files of the modules that `from` globs by the paths `list`, `|` between them; each file
+    /// once. A glob of no file (an enum, an inline module) brings nothing from one.
+    fn listed(&self, from: &str, list: &str, corpus: &Corpus) -> Arc<Vec<String>> {
+        let key = (from.to_string(), list.to_string());
+        let known = || self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(files) = known().get(&key) {
+            return files.clone();
+        }
+        let paths = self.glob_list(list).split('|');
+        let files = paths.filter_map(|p| self.module_of(from, p, corpus));
+        let files = Arc::new(once_each(files.flatten()));
+        known().insert(key, files.clone());
+        files
+    }
+
+    /// The [`RsGlobbed`] of `file`.
+    fn globbed(&self, file: &str, corpus: &Corpus) -> Arc<RsGlobbed> {
+        let known = || self.globbed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(g) = known().get(file) {
+            return g.clone();
+        }
+        let globs = self.globs.get(file).map_or(&[][..], Vec::as_slice);
+        let mut out = RsGlobbed {
+            public: globs.iter().any(|g| g.public),
+            cfg: globs.iter().any(|g| g.cfg),
+            ..RsGlobbed::default()
+        };
+        if !out.cfg {
+            for g in globs {
+                let at = match g.path.is_empty() {
+                    true if self.in_corpus(file, &g.root) => &g.root,
+                    true => continue,
+                    false => &g.path,
+                };
+                let files = self.module_of(file, at, corpus).unwrap_or_default();
+                if g.public {
+                    out.files[0].extend(files.iter().cloned());
+                }
+                out.files[1].extend(files);
+            }
+            out.files = out.files.map(|f| once_each(f.into_iter()));
+        }
+        let out = Arc::new(out);
+        known().insert(file.to_string(), out.clone());
+        out
     }
 
     /// The file of the one type `name` of the corpus.
@@ -4894,10 +4959,9 @@ impl RsCrates {
         }
         let shown =
             |public: bool| public || glob.is_none_or(|from| from == file || rs_below(from, file));
-        let globs = self.globs.get(file).map_or(&[][..], Vec::as_slice);
         if let Some(&(public, cfg)) = self.top.get(&key) {
             // A `use` or a `type` of the name, or a glob beside a `cfg`, is another choice.
-            if self.rebound.contains(&key) || cfg && globs.iter().any(|g| g.public) {
+            if self.rebound.contains(&key) || cfg && self.globbed(file, corpus).public {
                 return None;
             }
             if shown(public) {
@@ -4930,21 +4994,19 @@ impl RsCrates {
         if self.rebound.contains(&key) {
             return None;
         }
-        if globs.is_empty() {
+        if !self.globs.contains_key(file) {
             return Some(());
         }
-        if self.macros.contains(file) || globs.iter().any(|g| g.cfg) {
+        if self.macros.contains(file) {
             return None;
         }
-        for g in globs.iter().filter(|g| shown(g.public)) {
-            let at = match g.path.is_empty() {
-                true if self.in_corpus(file, &g.root) => &g.root,
-                true => continue,
-                false => &g.path,
-            };
-            for f in self.module_of(file, at, corpus).unwrap_or_default() {
-                self.in_file(&f, name, Some(file), seen, out, corpus)?;
-            }
+        let globs = self.globbed(file, corpus);
+        if globs.cfg {
+            return None;
+        }
+        // The same file by a second glob gives nothing new, as a cycle.
+        for f in &globs.files[usize::from(shown(false))] {
+            self.in_file(f, name, Some(file), seen, out, corpus)?;
         }
         Some(())
     }
@@ -5244,6 +5306,12 @@ impl<'a> Namesakes<'a> {
 /// The names of `index` with so many definitions that a [`Namesakes`] pays.
 fn many(index: &HashMap<Text, Vec<Text>>) -> impl Iterator<Item = &str> {
     (index.iter().filter(|(_, ids)| ids.len() >= 8)).map(|(name, _)| name.as_str())
+}
+
+/// The first of each of `files`, in order.
+fn once_each(files: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    files.filter(|f| seen.insert(f.clone())).collect()
 }
 
 /// The positions of `lists`, each once.

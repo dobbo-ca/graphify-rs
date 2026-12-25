@@ -6853,3 +6853,45 @@ fn test_rust_scope_facts_read_once_keep_their_place() {
     );
     assert_eq!(recvs, ["", bound, bound, used]);
 }
+
+/// #889: past 256 bytes the types carry a mark of the glob list, which still finds their files.
+#[test]
+fn test_rust_long_glob_list_binds_as_a_short_one() {
+    let mods: String = (0..20).map(|i| format!("mod module_{i};\n")).collect();
+    let globs: String = (0..20)
+        .map(|i| format!("use crate::module_{i}::*;\n"))
+        .collect();
+    let user = format!(
+        "{globs}struct S {{ a: Pg }}\nimpl S {{ fn field(&self) {{ self.a.get(); }} }}\nfn param(x: &Pg) {{ x.get(); }}\nimpl Pg {{ pub fn far(&self) {{}} }}\nfn away(x: &Pg) {{ x.far(); }}\n"
+    );
+    let lib = format!("{mods}mod user;\nmod other;\n");
+    let other = "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n";
+    let files = [
+        ("src/lib.rs", lib.as_str()),
+        ("src/module_19.rs", other),
+        ("src/other.rs", other),
+        ("src/user.rs", user.as_str()),
+    ];
+    for caller in ["S.field()", "param()"] {
+        assert_eq!(call_files(&files, caller), ["src/module_19.rs"], "{caller}");
+    }
+    assert_eq!(call_files(&files, "away()"), ["src/user.rs"]);
+}
+
+/// #889: each name that a glob may bring read and copied every glob: 10 s in a release build.
+#[test]
+fn test_rust_many_names_through_many_globs_stay_fast() {
+    let lines = |f: &dyn Fn(usize) -> String| (0..2000).map(f).collect::<String>();
+    let user = lines(&|i| format!("use crate::none{i}::*;\n"))
+        + "use crate::t::*;\n"
+        + &lines(&|i| format!("fn f{i}(a: &T{i}) {{ a.go(); }}\n"));
+    let types = lines(&|i| format!("pub struct T{i};\nimpl T{i} {{ pub fn go(&self) {{}} }}\n"));
+    let files = [
+        ("src/lib.rs", "mod t;\nmod u;\n"),
+        ("src/t.rs", &types),
+        ("src/u.rs", &user),
+    ];
+    let start = std::time::Instant::now();
+    assert_eq!(call_files(&files, "f7()"), ["src/t.rs"]);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

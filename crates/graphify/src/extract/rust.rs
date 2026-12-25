@@ -1860,7 +1860,10 @@ struct Scope {
     /// The types it declares.
     decls: HashSet<String>,
     /// The paths it globs from this crate, `|` between them; empty when one of them is not certain.
+    /// A long list is a mark, `?*` and a digest, of its `.G` fact.
     globs: String,
+    /// One of them is `self` or starts at `crate`.
+    file_globs: bool,
     /// The names that any `use` of it binds.
     bound: HashSet<String>,
     /// Its child `mod`s.
@@ -2415,14 +2418,25 @@ impl Ex<'_> {
                 self.mod_depth -= 1;
             }
         }
+        let file_globs = !unsure && globs.iter().any(|g| g == "self" || g.starts_with("crate"));
+        let mut globs = if unsure {
+            String::new()
+        } else {
+            globs.join("|")
+        };
+        // Each name that a glob may bring takes a copy: a long list is one `.G` fact and its mark.
+        if globs.len() > 256 {
+            let mut digest = DefaultHasher::new();
+            globs.hash(&mut digest);
+            let mark = format!("?*{:x}", digest.finish());
+            self.b.res.rs_mods.push(format!(".G\t{mark}\t{globs}"));
+            globs = mark;
+        }
         let scope = Scope {
             imports,
             decls,
-            globs: if unsure {
-                String::new()
-            } else {
-                globs.join("|")
-            },
+            globs,
+            file_globs,
             bound,
             mods,
         };
@@ -2661,10 +2675,7 @@ impl Ex<'_> {
             && (!self.type_decls.contains_key(ty)
                 || self.top_decls.contains(ty)
                     && self.type_decls.get(ty) == Some(&1)
-                    && scope
-                    .globs
-                    .split('|')
-                    .any(|g| g == "self" || g.starts_with("crate")))
+                    && scope.file_globs)
             && !rust_builtin(ty)
     }
 
