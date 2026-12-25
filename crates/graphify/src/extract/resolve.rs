@@ -353,15 +353,26 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    let whole: Vec<Cow<'_, Result>> = results.iter().map(Cow::Borrowed).collect();
-    let all = resolve_all(&whole, files, workers);
+    // Each vector is a temporary, freed when its `resolve_all` returns.
+    let all = resolve_all(
+        &results.iter().map(Cow::Borrowed).collect::<Vec<_>>(),
+        files,
+        workers,
+    );
     if results.iter().all(|r| r.go_early.is_empty()) {
         return all;
     }
     // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
     // that is ever too slow.
-    let early: Vec<Cow<'_, Result>> = results.iter().map(Result::go_without_late).collect();
-    keep_early(resolve_all(&early, files, workers), all)
+    let early = resolve_all(
+        &results
+            .iter()
+            .map(Result::go_without_late)
+            .collect::<Vec<_>>(),
+        files,
+        workers,
+    );
+    keep_early(early, all)
 }
 
 /// #424: an `includes` edge of an EJS template names the template beside it, `x`, `x.ejs` or
@@ -449,7 +460,9 @@ fn keep_early(
         let name = name.rsplit('.').next().unwrap_or(name).into();
         (e.source, name, e.relation, e.source_location)
     };
-    let in_all: HashSet<Link> = new.iter().flatten().map(link).collect();
+    // Sized at once: a set that grows holds its old table too.
+    let mut in_all: HashSet<Link> = HashSet::with_capacity(new.iter().map(Vec::len).sum());
+    in_all.extend(new.iter().flatten().map(link));
     let mut lost: HashSet<Link> = HashSet::new();
     for part in &mut edges {
         part.retain(|e| {
@@ -463,7 +476,9 @@ fn keep_early(
             same || back
         });
     }
-    let had: HashSet<Link> = edges.iter().flatten().map(link).collect();
+    drop(in_all);
+    let mut had: HashSet<Link> = HashSet::with_capacity(edges.iter().map(Vec::len).sum());
+    had.extend(edges.iter().flatten().map(link));
     for part in &mut new {
         part.retain(|e| !had.contains(&link(e)) && !lost.contains(&site(e)));
     }
