@@ -41,6 +41,8 @@ fn by_ext(e: &str) -> &'static str {
         ".dart" => "dart",
         ".sql" => "sql",
         ".ps1" | ".psm1" | ".psd1" => "powershell",
+        // D-484: keyword ids are bare names, which another language's import may spell
+        ".robot" | ".resource" => "robot",
         _ => "",
     }
 }

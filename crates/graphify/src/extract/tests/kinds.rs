@@ -56,6 +56,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("php", include_str!("../php.rs")),
     ("python", include_str!("../python.rs")),
     ("razor", include_str!("../razor.rs")),
+    ("robot", include_str!("../robot.rs")),
     ("resolve", include_str!("../resolve.rs")),
     ("resultjson", include_str!("../resultjson.rs")),
     ("ruby", include_str!("../ruby.rs")),

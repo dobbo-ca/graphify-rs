@@ -259,6 +259,9 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".inc",
     ".dfm",
     ".lfm",
+    // D-484: Robot Framework suites and resource files.
+    ".robot",
+    ".resource",
 ];
 
 /// Go `skipDirs`.
