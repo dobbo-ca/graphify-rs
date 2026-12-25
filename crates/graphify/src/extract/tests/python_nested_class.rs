@@ -900,10 +900,13 @@ def i(t: Ice.Thing): return t
         "app_py_a inherits models_py_user",
         "app_py_b inherits models_py_user",
         "app_py_f references lib_loose_py_thing",
-        "app_py_f references models_py_user",
         "app_py_c_in inherits models_py_user",
         "app2_py_k_m references lib_loose_py_thing",
         "app3_py_g references acct_role_py_role",
+    ]);
+    // #860: a module from outside the corpus holds no class of it.
+    g.lacks(&[
+        "app_py_f references models_py_user",
         "app3_py_h references lib_loose_py_thing",
         "app3_py_i references lib_loose_py_thing",
     ]);
