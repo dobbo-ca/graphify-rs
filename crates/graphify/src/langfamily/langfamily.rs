@@ -1,7 +1,7 @@
 //! Port of `langfamily.go`: the language interop family of a source file. A call in one
 //! language never binds by name to a definition in another family, so a name-matched `calls`
-//! edge across families is a phantom label collision. Unknown extensions are `""` and are never
-//! filtered.
+//! edge across families is a phantom label collision. Unknown extensions are `""`: [`cross`]
+//! never filters them, but `graph::build` drops an INFERRED call from or to a known family.
 
 use gostd::filepath::ext;
 use gostd::strings::to_lower;
@@ -14,7 +14,7 @@ fn by_ext(e: &str) -> &'static str {
         // JS/TS module graph, and single-file components that script as JS/TS
         ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".mts" | ".cts" | ".tsx" | ".vue"
         | ".svelte" | ".astro" | ".ejs" => "jsts",
-        ".py" => "py",
+        ".py" | ".pyi" => "py",
         // JVM interop (Java/Kotlin/Scala)
         ".java" | ".kt" | ".kts" | ".scala" | ".sc" | ".groovy" | ".gradle" => "jvm",
         // C-family: shared headers, C/C++ mix

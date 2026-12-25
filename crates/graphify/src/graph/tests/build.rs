@@ -253,3 +253,29 @@ fn already_qualified_label_is_recomputed_from_source_file() {
     ]);
     assert_eq!(l, ["bash/language.go", "c/language.go"]);
 }
+
+// #794: upstream drops an INFERRED call between a known family and an unknown one.
+#[test]
+fn test_build_drops_inferred_calls_to_an_unknown_extension() {
+    let ext = Extraction {
+        nodes: vec![
+            node("py", "f()", "code", "a.py"),
+            node("pyi", "g()", "code", "a.pyi"),
+            node("x1", "h()", "code", "b.xyz"),
+            node("x2", "i()", "code", "c.xyz"),
+            node("bare", "j()", "code", "bin/run"),
+        ],
+        edges: vec![
+            edge("py", "x1", Relation::CALLS, Confidence::INFERRED), // dropped
+            edge("x1", "py", Relation::CALLS, Confidence::INFERRED), // dropped
+            edge("py", "pyi", Relation::CALLS, Confidence::INFERRED),
+            edge("x1", "x2", Relation::CALLS, Confidence::INFERRED),
+            edge("py", "bare", Relation::CALLS, Confidence::INFERRED),
+            edge("py", "x2", Relation::CALLS, Confidence::EXTRACTED),
+        ],
+        ..Extraction::default()
+    };
+    let g = build(ext);
+    assert_eq!(g.num_edges(), 4);
+    assert!(!g.has_edge("py", "x1"));
+}
