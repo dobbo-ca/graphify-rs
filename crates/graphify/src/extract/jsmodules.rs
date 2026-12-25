@@ -35,7 +35,7 @@ struct JsRe {
     /// Go `as`.
     as_: String,
     /// D-240: only a workspace names `target`. An empty `target` is a name from no corpus file, or one
-    /// the file exports of its own.
+    /// the file exports of its own; under another name (#925), `target` is the file itself.
     ws: bool,
 }
 
@@ -195,7 +195,11 @@ impl<'a> JsMods<'a> {
             }
             // A name of the file itself hides `export *` too.
             if !imported {
+                // #925: `export { X as Y }` of its own X is an export of this very file.
+                let own = local != as_ && !self.local_of(&r.file, local).is_empty();
                 self.reex.entry(r.file.clone()).or_default().push(JsRe {
+                    target: own.then(|| r.file.clone()).unwrap_or_default(),
+                    name: own.then(|| local.to_string()).unwrap_or_default(),
                     as_: as_.to_string(),
                     ..JsRe::default()
                 });
@@ -236,16 +240,17 @@ impl<'a> JsMods<'a> {
         if !seen.insert(([file.to_string(), name.to_string()], ws)) {
             return Some(String::new());
         }
+        let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
         let own = if name == "default" {
             self.defaults.get(file).cloned().unwrap_or_default()
         } else {
-            name.to_string()
+            let renamed = reex.iter().find(|re| re.as_ == name && re.target == file);
+            renamed.map_or(name, |re| &re.name).to_string()
         };
         let ids = type_defs(self.local_of(file, &own), &own, self.id_file);
         if !own.is_empty() && !ids.is_empty() {
             return Some(ids[0].to_string());
         }
-        let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
         // D-240: with the workspaces, a name that no `export {..} from` a package takes is first
         // what it is without them.
         if ws && !reex.iter().any(|re| re.ws && re.as_ == name) {

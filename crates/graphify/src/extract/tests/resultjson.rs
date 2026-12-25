@@ -64,6 +64,7 @@ fn full() -> Result {
                 is_static: true,
                 is_instance: true,
                 extension: true,
+                private: true,
             },
             Def {
                 id: s(5).into(),

@@ -718,6 +718,12 @@ impl JsNews {
             })
     }
 
+    /// Whether a function or block around `call` binds `name` to anything but what a module gives
+    /// (`const { f } = require('./m')`).
+    pub(super) fn is_local(&self, call: Node<'_>, name: &str) -> bool {
+        !self.modules.contains(name) && self.shadows(call, name)
+    }
+
     /// What `name` holds at `call`: the innermost scope that binds it decides; `None` when that
     /// binding is not one value.
     fn lookup(&self, call: Node<'_>, name: &str) -> Option<&str> {

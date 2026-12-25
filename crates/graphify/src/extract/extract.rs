@@ -53,6 +53,8 @@ pub struct Def {
     pub is_instance: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
+    /// #925: a JS/TS definition that its module does not export: no other file calls it.
+    pub private: bool,
 }
 
 impl Def {
@@ -85,6 +87,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     is_static => "Static" omitempty,
     is_instance => "Instance" omitempty,
     extension => "Extension" omitempty,
+    private => "Private" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value

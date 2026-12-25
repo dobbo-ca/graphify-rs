@@ -448,6 +448,7 @@ fn extract_js_typed(
             }
         }
         js.js_export_orphans(root, src, export);
+        js.js_private(root, src);
         // An owner node never takes the id of a declaration.
         for o in std::mem::take(&mut js.js_owners) {
             if !js.b.seen.contains(&o.id) {
@@ -609,6 +610,36 @@ fn push_rel(b: &mut Builder, relation: Relation, source: &str, target: &str, loc
 }
 
 impl Js {
+    /// #925: marks the definitions that an ES module (a file with a top-level `import` or
+    /// `export`) does not export.
+    // ponytail: a function a module hangs on `window` or `globalThis` counts as not exported.
+    fn js_private(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut module = false;
+        let mut names: HashSet<String> = HashSet::from([self.b.res.default.clone()]);
+        for st in (0..root.named_child_count()).filter_map(|i| root.named_child(i)) {
+            module |= matches!(st.kind(), "import_statement" | "export_statement");
+            if st.kind() != "export_statement" {
+                continue;
+            }
+            let Some(d) = st.child_by_field_name("declaration") else {
+                // `export = f`
+                names.extend(child_by_kind(st, "identifier").map(|n| node_text(n, src).into()));
+                continue;
+            };
+            names.insert(field_text(d, "name", src));
+            let decls = (0..d.named_child_count()).filter_map(|i| d.named_child(i));
+            names.extend(decls.map(|v| field_text(v, "name", src)));
+        }
+        if !module {
+            return;
+        }
+        let clause = self.b.res.exports.iter();
+        names.extend(clause.map(|e| e.split(" as ").next().unwrap_or(e).to_string()));
+        for d in &mut self.b.res.defs {
+            d.private = d.owner.is_empty() && !d.export && !names.contains(d.name.as_str());
+        }
+    }
+
     /// Go `jsExportOrphans`: gives every exported declarator that has no node yet a node with no
     /// edge, as upstream's export facts do. Any export statement counts, nested or under a parse
     /// error. A const or let with an identifier value also names its whole pattern.
@@ -2722,6 +2753,11 @@ impl Js {
             }
             return;
         }
+        if self.js_news.is_local(c, &name) {
+            self.b
+                .call_recv(&body.caller_id, &name, TS_RETURNED_RECV, line(c));
+            return;
+        }
         self.b.call(&body.caller_id, &name, line(c));
     }
 
@@ -2810,7 +2846,7 @@ impl Js {
                 if *caller_id == self.b.file_id && self.js_file_owns(&name) {
                     return;
                 }
-                if body.returned {
+                if body.returned || self.js_news.is_local(c, &name) {
                     self.b
                         .call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
                     return;

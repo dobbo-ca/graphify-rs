@@ -451,3 +451,68 @@ fn a_namespace_re_export_with_no_node_binds_its_members() {
     }
     assert!(!o.1.iter().any(|e| e[2].contains('*')), "{o:?}");
 }
+
+// #925: a local of a callback, or a function that a module does not export, is no call of another
+// file.
+#[test]
+fn a_bare_call_binds_to_no_unexported_function_of_another_file() {
+    let o = resolve_src(&[
+        (
+            "a.test.ts",
+            "import { defineStore } from './store';\nit('x', () => {\n  const useCounter = defineStore('c');\n  const action = (f) => f;\n  useCounter(); action(() => 1); helper(); kept();\n});\nit('p', () => { const { render } = lib(); render(); });\nexport function View() { const App = pick(); return App(); }\n",
+        ),
+        (
+            "b.test.ts",
+            "import { defineStore } from './store';\nfunction useCounter() {}\nfunction action() {}\nfunction App() {}\nfunction helper() {}\n",
+        ),
+        // A script: its functions are global, but a local still hides them.
+        ("c.js", "function render() {}\nfunction kept() {}\n"),
+        ("store.ts", "export function defineStore(n) {}\n"),
+    ]);
+    assert_eq!(
+        calls_from(&o, "a.test.ts"),
+        ["c.js:kept()", "store.ts:defineStore()"],
+        "{o:?}"
+    );
+}
+
+// #925: a local that takes a function out of a module keeps the edge.
+#[test]
+fn a_local_bound_by_a_require_still_calls_the_function() {
+    let o = resolve_src(&[
+        (
+            "a.js",
+            "function run() {\n  const { go } = require('./m');\n  go();\n}\n",
+        ),
+        ("m.js", "function go() {}\nmodule.exports = { go };\n"),
+    ]);
+    assert!(has(&o, "a.js:run()", "calls", "m.js:go()"), "{o:?}");
+}
+
+// #925: `export { Hono as HonoBase }` of the file's own class.
+#[test]
+fn a_class_exported_under_another_name_keeps_its_edges() {
+    let o = resolve_src(&[
+        (
+            "base.js",
+            "class Hono { get() {} }\nclass Other {}\nexport { Hono as HonoBase, Other as Hono };\n",
+        ),
+        (
+            "hono.js",
+            "import { HonoBase } from './base.js';\nexport class App extends HonoBase { run() { this.get(); } }\n",
+        ),
+        (
+            "ns.js",
+            "import * as b from './base.js';\nexport class Ns extends b.HonoBase {}\nexport class O extends b.Hono {}\n",
+        ),
+    ]);
+    for (s, rel, t) in [
+        ("hono.js:hono.js", "imports", "base.js:Hono"),
+        ("hono.js:App", "inherits", "base.js:Hono"),
+        ("hono.js:App.run()", "calls", "base.js:Hono.get()"),
+        ("ns.js:Ns", "inherits", "base.js:Hono"),
+        ("ns.js:O", "inherits", "base.js:Other"),
+    ] {
+        assert!(has(&o, s, rel, t), "{s} {rel} {t}: {o:?}");
+    }
+}

@@ -51,6 +51,9 @@ impl Result {
             if d.extension {
                 boolean(b, r#","Extension":"#, true);
             }
+            if d.private {
+                boolean(b, r#","Private":"#, true);
+            }
             b.push(b'}');
             Ok(())
         })?;

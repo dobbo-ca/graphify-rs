@@ -684,6 +684,7 @@ fn resolve_all(
     let mut kt_static: HashSet<&str> = HashSet::new();
     let mut js_instance: HashSet<&str> = HashSet::new();
     let mut kt_ext: HashSet<&str> = HashSet::new();
+    let mut private: HashSet<&str> = HashSet::new();
     let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
     // out: a name alone reaches none, and one there would tie with the top-level definition meant.
@@ -711,6 +712,9 @@ fn resolve_all(
                 }
                 if d.extension {
                     kt_ext.insert(&d.id);
+                }
+                if d.private {
+                    private.insert(&d.id);
                 }
                 // D-242: nor does one reach the members of a Java anonymous class; D-394: nor a
                 // nested Kotlin type or its members.
@@ -2636,6 +2640,7 @@ fn resolve_all(
         kt_static: &kt_static,
         js_instance: &js_instance,
         kt_ext: &kt_ext,
+        private: &private,
         stubs: &py_stubs,
         inner: &inner,
         owner: &owner,
@@ -5818,6 +5823,8 @@ struct Binder<'a, 'j> {
     js_instance: &'a HashSet<&'a str>,
     /// D-394: the Kotlin extension functions that a type declares.
     kt_ext: &'a HashSet<&'a str>,
+    /// See `Def::private`.
+    private: &'a HashSet<&'a str>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -8269,7 +8276,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     tgt.clear();
                 }
-                if returned && text(id_file, &tgt) != r.file && !sym_bound(&tgt) {
+                if (returned || self.private.contains(tgt.as_str()))
+                    && c.recv.is_empty()
+                    && text(id_file, &tgt) != r.file
+                    && !sym_bound(&tgt)
+                {
                     tgt.clear();
                 }
                 // new needs import evidence
