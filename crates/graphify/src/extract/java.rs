@@ -189,14 +189,14 @@ fn java_type(
         b.def(&id, &name, &name, line(n));
         id
     };
-    let mut nested = HashSet::new();
-    java_nested_types(n, src, &mut nested);
-    // A nested type sees its owner's type parameters, its own name and its siblings.
-    if let Some((_, _, o)) = outer {
-        nested.extend(o.iter().cloned());
-        nested.insert(name.clone());
+    // A nested type sees its owner's type parameters and nested types, its own name and its
+    // siblings. A reference to one of those is marked: it binds that type or nothing.
+    let around = b.java_nested.clone();
+    java_nested_types(n, src, &mut b.java_nested);
+    if outer.is_some() {
+        b.java_nested.insert(name.clone());
     }
-    let skip = java_type_params(n, src, &nested);
+    let skip = java_type_params(n, src, outer.map_or(&HashSet::new(), |o| o.2));
     java_supertypes(b, &type_id, n, &skip, src);
     java_annotations(b, &type_id, n, &skip, src);
     if n.kind() == "record_declaration" {
@@ -206,6 +206,7 @@ fn java_type(
     if let Some(body) = n.child_by_field_name("body") {
         java_body(b, rets, &type_id, &name, n, body, &skip, src);
     }
+    b.java_nested = around;
 }
 
 /// The members of the `body` of the type or anonymous class `owner`.
@@ -652,7 +653,8 @@ fn java_anon(
         });
         // A member type in scope has no def: "-" binds no namesake of it, and marks the node.
         let base = base_type_name(label);
-        let base = if skip.contains(&base) { "-" } else { &base };
+        let nested = skip.contains(&base) || b.java_nested.contains(&base);
+        let base = if nested { "-" } else { &base };
         b.type_ref(&id, base, JAVA_ANON_BASE, loc);
         let defs = b.res.defs.len();
         let mut skip = skip.clone();
@@ -1914,6 +1916,11 @@ fn java_type_refs(
             let name = node_text(t, src);
             if !skip.contains(&*name) && !java_builtin().contains(&*name) {
                 b.ref_(id, &name, "references", false, line(t));
+                if b.java_nested.contains(&*name)
+                    && let Some(r) = b.res.type_refs.last_mut()
+                {
+                    r.bare = true;
+                }
             }
         }
         "scoped_type_identifier" => java_scoped(b, id, t, qual, src),
