@@ -8,8 +8,9 @@ use gostd::filepath::join;
 use gostd::json::Value;
 
 use super::main::{StoredGraph, out_dir_for, out_dir_under};
-use super::{Error, Out, msg, path_error};
+use super::{Error, Out, msg};
 use crate::detect::{doc_node_ids, go_lossy};
+use crate::fsutil;
 use crate::model::{Confidence, Edge, Extraction, File, Node};
 use crate::semantic::{
     self, Backend, BedrockBackend, Config, MAX_NOTE_BYTES, MAX_OFFICE_BYTES, Media, Note,
@@ -493,5 +494,6 @@ fn load_semantic_cache(path: &str) -> semantic::Cache {
 /// Go `saveSemanticCache`.
 fn save_semantic_cache(path: &str, c: &semantic::Cache) -> Result<(), Error> {
     let data = gostd::json::marshal(c).map_err(msg)?;
-    std::fs::write(path, data).map_err(|e| path_error("open", Path::new(path), &e))
+    // Atomic: a link committed as the file is replaced, not written through.
+    fsutil::write_file_atomic(Path::new(path), &data, 0o644).map_err(msg)
 }

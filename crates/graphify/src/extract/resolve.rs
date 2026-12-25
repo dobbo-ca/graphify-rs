@@ -52,7 +52,7 @@ use super::rust::{
     RS_USED_RECV, rs_root_path, rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
-use crate::langfamily::{self, declared, has_ext, lang_ext};
+use crate::langfamily::{self, declared, has_ext, lang_ext, native_name};
 use crate::model::{
     Confidence, Edge, Extraction, Loc, MEMBER_VALUE, Node, PY_VALUE, Relation, Text, context_of,
     file_of, rel,
@@ -146,6 +146,19 @@ impl Corpus {
             .find(|f| self.files.contains(f) && has_ext(f, ".py"))
         };
         probe(".py").or_else(|| declared(&[".py"]).iter().find_map(|e| probe(e)))
+    }
+
+    /// The corpus file that `name`, spelled with a native extension, means: that file, else the one
+    /// of the same stem with an extension that `.graphifyrc` declares to be that one.
+    fn native(&self, name: &str) -> Option<String> {
+        let ext = path::ext(name);
+        let is = |f: &String| self.files.contains(f) && has_ext(f, ext);
+        let stem = no_ext(name);
+        (Some(name.to_string()).filter(is)).or_else(|| {
+            (declared(&[ext]).iter())
+                .map(|e| format!("{stem}{e}"))
+                .find(is)
+        })
     }
 
     /// The files by base name, a markdown file also by the name without its extension. Built on
@@ -3626,8 +3639,9 @@ fn rs_scope(file: &str) -> Option<&str> {
 /// Whether `caller` is in the parent module of the module of `file`, or below it: `a.rs` and
 /// `a/**` for `a/store.rs`, the directory above for `store/mod.rs`.
 fn rs_in_parent(caller: &str, file: &str) -> bool {
-    let dir = path::dir(file);
-    let up = match path::base(file).as_str() {
+    let (caller, file) = (native_name(caller), native_name(file));
+    let dir = path::dir(&file);
+    let up = match path::base(&file).as_str() {
         "mod.rs" => path::dir(&dir),
         _ => dir,
     };
@@ -3636,9 +3650,10 @@ fn rs_in_parent(caller: &str, file: &str) -> bool {
 
 /// Whether `file` is in the module of `of` or below it, where the private items of `of` are seen.
 fn rs_below(file: &str, of: &str) -> bool {
-    let below = match path::base(of).as_str() {
-        base @ ("mod.rs" | "lib.rs" | "main.rs") => of.trim_end_matches(base).to_string(),
-        _ => format!("{}/", of.trim_end_matches(".rs")),
+    let native = native_name(of);
+    let below = match path::base(&native).as_str() {
+        base @ ("mod.rs" | "lib.rs" | "main.rs") => native.trim_end_matches(base).to_string(),
+        _ => format!("{}/", native.trim_end_matches(".rs")),
     };
     file == of || file.starts_with(&below)
 }
@@ -4770,16 +4785,21 @@ impl RsCrates {
 
     /// Reads the mounts and bindings of one file ([`Result::rs_mods`]).
     fn mount(&mut self, r: &Result, corpus: &Corpus) {
-        let base = path::base(&r.file);
-        let dir = r.file.strip_suffix(base.as_str()).unwrap_or("");
+        let native = native_name(&r.file);
+        let base = path::base(&native);
+        let dir = native.strip_suffix(base.as_str()).unwrap_or("");
         let root = matches!(base.as_str(), "lib.rs" | "main.rs");
         // Where the children of the file sit.
         let under = if root || base == "mod.rs" {
             dir.to_string()
         } else {
-            format!("{}/", r.file.trim_end_matches(".rs"))
+            format!("{}/", native.trim_end_matches(".rs"))
         };
-        let child = |m: &str| [format!("{under}{m}.rs"), format!("{under}{m}/mod.rs")];
+        let child = |m: &str| {
+            [format!("{under}{m}.rs"), format!("{under}{m}/mod.rs")]
+                .into_iter()
+                .filter_map(|f| corpus.native(&f))
+        };
         for m in &r.rs_mods {
             if m.starts_with('.') {
                 continue;
@@ -4819,12 +4839,9 @@ impl RsCrates {
                     .insert(m.clone());
                 // A `mod x;` with no file below this one but one beside it: this file is a
                 // crate root of its own (a `[[bin]]` or `[lib]` path).
-                let beside = format!("{dir}{m}.rs");
-                if base == "main.rs" && m == "lib"
-                    || !root
-                        && base != "mod.rs"
-                        && corpus.contains(&beside)
-                        && !child(m).iter().any(|f| corpus.contains(f))
+                if let Some(beside) = corpus.native(&format!("{dir}{m}.rs"))
+                    && (base == "main.rs" && m == "lib"
+                        || !root && base != "mod.rs" && child(m).next().is_none())
                 {
                     self.odd.insert(beside);
                 }
@@ -4849,7 +4866,7 @@ impl RsCrates {
         if self.path_mounted(file) || self.odd.contains(file) {
             return Vec::new();
         }
-        let base = path::base(file);
+        let base = path::base(&native_name(file));
         if matches!(base.as_str(), "lib.rs" | "main.rs")
             && rs_module_files(file, "crate", corpus)
                 .iter()
@@ -4943,10 +4960,8 @@ impl RsCrates {
                 }
                 return Some(files);
             }
-            let lib = path::join(&[dir, "src/lib.rs"]);
-            return corpus
-                .contains(&lib)
-                .then(|| self.module_past(&lib, &format!("crate{rest}"), renames, corpus))?;
+            let lib = corpus.native(&path::join(&[dir, "src/lib.rs"]))?;
+            return self.module_past(&lib, &format!("crate{rest}"), renames, corpus);
         }
         // `pub use my_core as core;` at the crate root: `crate::core::db` is `my_core::db`. Only
         // the roots that mount `from` say so, and all of them.
@@ -5052,7 +5067,7 @@ impl RsCrates {
         self.chains(file, corpus).iter().any(|c| {
             c.iter().any(|f| self.inner_cfg.contains(f))
                 || c.windows(2).any(|w| {
-                    let base = path::base(&w[1]);
+                    let base = path::base(&native_name(&w[1]));
                     let name = match base.as_str() {
                         "mod.rs" => path::base(&path::dir(&w[1])),
                         b => b.trim_end_matches(".rs").to_string(),
@@ -5265,6 +5280,7 @@ impl RsCrates {
     /// directories; `crate`, `self` and `super` end the match. `strict`: the last segment names
     /// the file or the inline module itself, not a module above it that re-exports.
     fn on_path(&self, id: &str, file: &str, recv: &str, strict: bool) -> bool {
+        let file = native_name(file);
         let mut parts: Vec<&str> = file.split('/').collect();
         let base = parts.pop().unwrap_or("");
         let stem = base.strip_suffix(".rs").unwrap_or(base);
@@ -5316,6 +5332,7 @@ fn rs_spec(from: &str, spec: &str, corpus: &Corpus) -> String {
 /// `lib.rs` and `main.rs` for the crate root. Empty when the path leaves the file tree (an inline
 /// module, a path above the root) or `from` is not under a `src/`.
 fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
+    let from = native_name(from);
     let (mut root, mut rel) = match from.find("/src/") {
         Some(i) => (&from[..i + 5], &from[i + 5..]),
         None => match from.strip_prefix("src/") {
@@ -5328,10 +5345,8 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
     let mut d = rel;
     while let Some((dir, _)) = d.rsplit_once('/') {
         let at = format!("{root}{dir}");
-        if corpus.contains(&format!("{at}/lib.rs"))
-            && !corpus.contains(&format!("{at}/mod.rs"))
-            && !corpus.contains(&format!("{at}.rs"))
-        {
+        let has = |tail: &str| corpus.native(&format!("{at}{tail}")).is_some();
+        if has("/lib.rs") && !has("/mod.rs") && !has(".rs") {
             (root, rel) = from.split_at(at.len() + 1);
             break;
         }
@@ -5374,7 +5389,7 @@ fn rs_module_files(from: &str, path: &str, corpus: &Corpus) -> Vec<String> {
     } else {
         vec![format!("{base}.rs"), format!("{base}/mod.rs")]
     };
-    cands.into_iter().filter(|f| corpus.contains(f)).collect()
+    (cands.iter().filter_map(|f| corpus.native(f))).collect()
 }
 
 /// D-242: whether `label`, the type written after `new`, names a package other than `pkg`, that of
@@ -5797,7 +5812,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             s.free.entry(f).or_default().push(i);
             let mods = self.rs_crates.mods.get(id.as_str());
             let mods = mods.into_iter().flat_map(|m| m.split("::"));
-            for part in f.strip_suffix(".rs").unwrap_or(f).split('/').chain(mods) {
+            let stem = if has_ext(f, ".rs") { no_ext(f) } else { f };
+            for part in stem.split('/').chain(mods) {
                 let at = s.parts.entry(part).or_default();
                 if at.last() != Some(&i) {
                     at.push(i);
@@ -10886,7 +10902,9 @@ pub(crate) fn import_targets(
                 _ if js_imports(&im.file) && !spec.starts_with(['.', '/']) => {
                     corpus.workspaces.alias(&im.file, &spec, corpus)
                 }
-                Some(base) => resolve_js_path(&base, &im.file, corpus),
+                Some(base) => (Some(&base).filter(|_| lang_ext(from) == ".rb"))
+                    .and_then(|b| corpus.native(b))
+                    .unwrap_or_else(|| resolve_js_path(&base, &im.file, corpus)),
                 None => String::new(),
             };
             if !t.is_empty() {
@@ -10912,8 +10930,7 @@ fn resolve_lua_module(from: &str, module: &str, corpus: &Corpus) -> String {
     let mut dir = path::dir(from);
     for _ in 0..6 {
         for tail in [".lua", ".luau", "/init.lua", "/init.luau"] {
-            let file = path::join(&[&dir, &format!("{rel}{tail}")]);
-            if corpus.contains(&file) {
+            if let Some(file) = corpus.native(&path::join(&[&dir, &format!("{rel}{tail}")])) {
                 return file;
             }
         }
@@ -11196,7 +11213,7 @@ fn resolve_rust_path(from: &str, spec: &str, corpus: &Corpus) -> String {
     let dir = path::dir(from);
     // Children of mod.rs, lib.rs and main.rs sit beside it; any other file keeps them in a
     // directory named after itself.
-    let b = path::base(from);
+    let b = path::base(&native_name(from));
     let mut own = if b != "mod.rs" && b != "lib.rs" && b != "main.rs" {
         path::join(&[&dir, b.strip_suffix(".rs").unwrap_or(&b)])
     } else {
@@ -11206,9 +11223,8 @@ fn resolve_rust_path(from: &str, spec: &str, corpus: &Corpus) -> String {
         "crate" => {
             let mut root = dir.clone();
             loop {
-                if corpus.contains(&path::join(&[&root, "lib.rs"]))
-                    || corpus.contains(&path::join(&[&root, "main.rs"]))
-                {
+                let has = |f: &str| corpus.native(&path::join(&[&root, f])).is_some();
+                if has("lib.rs") || has("main.rs") {
                     break;
                 }
                 if root == "." || root == "/" {
@@ -11237,12 +11253,8 @@ fn resolve_rust_path(from: &str, spec: &str, corpus: &Corpus) -> String {
     for base in &bases {
         for n in (1..=segs.len()).rev() {
             let p = path::join(&[base, &path::join(&segs[..n])]);
-            let file = format!("{p}.rs");
-            if corpus.contains(&file) {
-                return file;
-            }
-            let file = format!("{p}/mod.rs");
-            if corpus.contains(&file) {
+            let mut files = [format!("{p}.rs"), format!("{p}/mod.rs")].into_iter();
+            if let Some(file) = files.find_map(|f| corpus.native(&f)) {
                 return file;
             }
         }

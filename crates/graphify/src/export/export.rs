@@ -703,11 +703,8 @@ pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
 /// The `context` upstream writes on an edge, where the relation and the language of the source
 /// file give it (#487). Any other comes from extraction.
 fn link_context(relation: &str, file: &str) -> &'static str {
-    let ext = &file
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()[..];
+    let ext = crate::langfamily::lang_ext(file).to_ascii_lowercase();
+    let ext = ext.trim_start_matches('.');
     let cobol = crate::extract::cobol::is_cobol(file);
     match relation {
         // upstream's zig and razor extractors write none, nor its zig and verilog imports, a

@@ -58,11 +58,13 @@ fn update_keeps_the_scope_of_build() {
 #[test]
 fn a_linked_scope_file_is_replaced_and_a_bad_one_ignored() {
     let d = tree();
-    let victim = d.write("victim.txt", "keep");
+    let victim = d.write("victim.txt", "{\"auth\":\"token\"}");
     std::fs::create_dir(d.join("graphify-out")).unwrap();
     std::os::unix::fs::symlink(&victim, d.join(SAVED)).unwrap();
     ok_in(d.path(), &["build", ".", "--exclude", "plugins/"], &[]);
-    assert_eq!(read(&victim), "keep");
+    assert_eq!(read(&victim), "{\"auth\":\"token\"}");
+    // Nor is it read: its keys are not the project's.
+    assert!(!read(&d.join(SAVED)).contains("token"));
     assert!(!graph(&d).contains("vend()"));
     d.write(SAVED, "[1");
     ok_in(d.path(), &["update", "."], &[]);
@@ -109,6 +111,40 @@ fn out_does_not_follow_a_link_out_of_its_directory() {
     assert_ne!(r.code, Some(0));
     assert!(r.stderr.contains("is a link that leaves"), "{}", r.stderr);
     assert!(!victim.join("graph.json").exists());
+}
+
+/// A link that stays in the directory can lead to one that does not.
+#[test]
+fn out_does_not_follow_a_link_to_a_link() {
+    use std::os::unix::fs::symlink;
+    let (d, victim) = (TempDir::new(), TempDir::new());
+    d.write("src/a.py", "def alpha(): pass\n");
+    d.write("real/graph.json", "{}");
+    symlink("real", d.join("graphify-out")).unwrap();
+    // A loop is no reason to refuse.
+    symlink(".", d.join("real/loop")).unwrap();
+    ok_in(d.path(), &["build", "src", "--out", "."], &[]);
+    let kept = victim.write("kept", "PRECIOUS=1");
+    symlink(&kept, d.join("real/.graphify_semantic.json")).unwrap();
+    let r = run_in(d.path(), &["build", "src", "--out", "."], &[]);
+    assert_ne!(r.code, Some(0));
+    assert!(r.stderr.contains("is a link that leaves"), "{}", r.stderr);
+}
+
+#[test]
+fn out_does_not_follow_a_link_above_the_output() {
+    let (d, victim) = (TempDir::new(), TempDir::new());
+    d.write("src/a.py", "def alpha(): pass\n");
+    std::os::unix::fs::symlink(victim.path(), d.join("build")).unwrap();
+    let env = [("GRAPHIFY_OUT", "build/graph")];
+    let r = run_in(d.path(), &["build", "src", "--out", "."], &env);
+    assert_ne!(r.code, Some(0));
+    assert!(r.stderr.contains("is a link that leaves"), "{}", r.stderr);
+    assert!(!victim.join("graph").exists());
+    // What the user names is no such link.
+    let env = [("GRAPHIFY_OUT", "../out")];
+    ok_in(&d.join("src"), &["build", ".", "--out", "."], &env);
+    assert!(d.join("out/graph.json").exists());
 }
 
 /// The graph is that of the same tree with the usual extension.
@@ -193,4 +229,107 @@ fn a_bad_or_foreign_graphifyrc_is_ignored() {
     assert!(r.stderr.contains(warning), "{}", r.stderr);
     assert!(!r.stderr.contains("secret"), "{}", r.stderr);
     assert!(!graph(&d).contains("helper()"));
+    // The commands that read other keys of it.
+    other.write("rc", "secret\n");
+    for args in [["ask", "alpha"], ["def", "alpha"], ["export", "html"]] {
+        let r = ok_in(d.path(), &args, &[]);
+        assert!(r.stderr.contains("leaves the project"), "{}", r.stderr);
+        assert!(!r.stderr.contains("secret"), "{}", r.stderr);
+    }
+}
+
+/// The links of a build of `files`, without the extensions in the ids.
+fn links(files: &[(&str, &str)], native: &str, declared: Option<&str>) -> Vec<String> {
+    let d = TempDir::new();
+    let ext = declared.unwrap_or(native);
+    if declared.is_some() {
+        d.write(".graphifyrc", &format!("language.{ext}=.{native}\n"));
+    }
+    for (f, text) in files {
+        d.write(&format!("{f}.{ext}"), text);
+    }
+    ok_in(d.path(), &["build", ".", "--no-cluster"], &[]);
+    let v: gostd::json::Value = gostd::json::unmarshal(graph(&d).as_bytes()).unwrap();
+    let gostd::json::Value::Object(ref g) = v else {
+        panic!("no object")
+    };
+    let gostd::json::Value::Array(ref all) = g["links"] else {
+        panic!("no links")
+    };
+    let mut out: Vec<String> = (all.iter())
+        .map(|l| gostd::json::marshal(l).unwrap())
+        .map(|l| String::from_utf8(l).unwrap())
+        .map(|l| {
+            l.replace(&format!(".{ext}"), "")
+                .replace(&format!("_{ext}"), "")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Every edge, its ends and its `context` are those of the same files with the usual extension.
+#[test]
+fn a_declared_extension_changes_no_edge() {
+    let rust: &[(&str, &str)] = &[
+        (
+            "src/main",
+            "mod helper;\nmod deep;\nuse crate::helper::speed;\nfn main() { speed(); deep::low::dig(); }\n",
+        ),
+        ("src/helper", "pub struct T;\npub fn speed() {}\n"),
+        (
+            "src/deep/mod",
+            "pub mod low;\nuse super::helper::T;\npub fn f(t: T) {}\n",
+        ),
+        (
+            "src/deep/low",
+            "use crate::helper;\npub fn dig() { helper::speed(); }\n",
+        ),
+    ];
+    let lua: &[(&str, &str)] = &[
+        ("util", "local M = {}\nfunction M.go() end\nreturn M\n"),
+        ("pkg/init", "local M = {}\nfunction M.run() end\nreturn M\n"),
+        (
+            "app/main",
+            "local u = require \"util\"\nlocal p = require(\"pkg\")\nfunction start() u.go() p.run() end\n",
+        ),
+    ];
+    let ruby: &[(&str, &str)] = &[
+        ("util", "module Loud\n  def shout; end\nend\n"),
+        (
+            "main",
+            "require_relative 'util'\nclass A\n  include Loud\n  def go; shout; end\nend\n",
+        ),
+    ];
+    let python: &[(&str, &str)] = &[
+        ("p/__init__", "from .m import f\nfrom . import m\n"),
+        ("p/m", "def f(): pass\n"),
+    ];
+    let swift: &[(&str, &str)] = &[(
+        "a",
+        "class B {}\nclass A {\n  init(\n    b: B,\n    n: Int\n  ) {}\n}\n",
+    )];
+    let csharp: &[(&str, &str)] = &[("a", "class B {}\nclass A { public B Item { get; set; } }\n")];
+    for (files, native, ext, want) in [
+        (rust, "rs", "rsx", "imports_from"),
+        (lua, "lua", "wlua", "imports"),
+        (ruby, "rb", "rbz", "mixin"),
+        (python, "py", "pyx", "\"export\""),
+        (swift, "swift", "swft", "parameter_type"),
+        (csharp, "cs", "csz", "\"field\""),
+    ] {
+        let expected = links(files, native, None);
+        assert!(expected.iter().any(|l| l.contains(want)), "{expected:#?}");
+        assert_eq!(links(files, native, Some(ext)), expected, "{ext}");
+    }
+}
+
+#[test]
+fn a_section_of_a_declared_markdown_file() {
+    let d = TempDir::new();
+    d.write(".graphifyrc", "language.mdz=markdown\n");
+    d.write("a.mdz", "# Top\n\n## Sub\n\nthe text\n");
+    ok_in(d.path(), &["build", "."], &[]);
+    let r = ok_in(d.path(), &["section", "Sub"], &[]);
+    assert!(r.stdout.contains("the text"), "{}", r.stdout);
 }

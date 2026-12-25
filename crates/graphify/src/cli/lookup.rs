@@ -26,7 +26,9 @@ use gostd::filepath::{is_abs, join};
 use gostd::json::Value;
 
 use super::gitref::{self, Rev};
-use super::main::{default_graph_path, load_graph_at, read_root_marker, root_usable, strs};
+use super::main::{
+    default_graph_path, load_graph_at, read_rc, read_root_marker, root_usable, strs,
+};
 use super::{Error, Out};
 use crate::detect::go_lossy;
 use crate::extract::is_cpp_header;
@@ -131,10 +133,13 @@ impl Filter {
     /// (also `yes`/`no`, `on`/`off`, `1`/`0`), in any case.
     fn from_rc(path: &str, stderr: Out<'_>) -> Result<Filter, Error> {
         let mut f = Filter::ALL;
-        let Ok(b) = fs::read(path) else {
-            return Ok(f);
+        let text = match read_rc(path) {
+            Ok(text) => text,
+            Err(e) => {
+                w!(stderr, "warning: ignoring {path}: {e}\n")?;
+                return Ok(f);
+            }
         };
-        let text = go_lossy(&b);
         for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.split('#').next().unwrap_or_default().trim();
             if line.is_empty() {

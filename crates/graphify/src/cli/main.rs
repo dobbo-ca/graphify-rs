@@ -251,12 +251,24 @@ pub(super) fn build_worktree(root: &str, stderr: Out<'_>) -> Result<(), Error> {
     built
 }
 
-/// The first link at or below `p` whose target is not inside `top`, a dangling one included.
-#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+/// The first link at or below `p` whose target is not inside `top`, a dangling one included. A
+/// link to a directory inside `top` is looked into.
 fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
+    link_out_past(p, top, &mut BTreeSet::new())
+}
+
+/// [`link_out_of`]; `seen` holds the link targets that were looked into.
+#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+fn link_out_past(p: &Path, top: &Path, seen: &mut BTreeSet<PathBuf>) -> Option<PathBuf> {
     let m = fs::symlink_metadata(p).ok()?;
     if m.is_symlink() {
-        return (!fs::canonicalize(p).is_ok_and(|t| t.starts_with(top))).then(|| p.to_path_buf());
+        let Some(to) = fs::canonicalize(p).ok().filter(|t| t.starts_with(top)) else {
+            return Some(p.to_path_buf());
+        };
+        if !seen.insert(to.clone()) {
+            return None;
+        }
+        return link_out_past(&to, top, seen);
     }
     if !m.is_dir() {
         return None;
@@ -264,7 +276,23 @@ fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
     fs::read_dir(p)
         .ok()?
         .flatten()
-        .find_map(|e| link_out_of(&e.path(), top))
+        .find_map(|e| link_out_past(&e.path(), top, seen))
+}
+
+/// [`link_out_of`] of `out`, the output directory in `dir`, or a link that leaves `dir` on the way
+/// to it (`GRAPHIFY_OUT=build/graph`). A `..` of the user's own `GRAPHIFY_OUT` is no link.
+fn link_out_to(dir: &str, out: &str) -> Option<PathBuf> {
+    let top = fs::canonicalize(dir).ok()?;
+    let inside = |p: &Path| fs::canonicalize(p).is_ok_and(|p| p.starts_with(&top));
+    let mut at = PathBuf::from(dir);
+    for c in Path::new(out).strip_prefix(dir).ok()?.components() {
+        let in_dir = inside(&at);
+        at.push(c);
+        if in_dir && at.is_symlink() && !inside(&at) {
+            return Some(at);
+        }
+    }
+    link_out_of(Path::new(out), &top)
 }
 
 /// The error of a read command with no graph at `graph`.
@@ -315,10 +343,11 @@ const BUILD_FILE_NAME: &str = ".graphify_build.json";
 type BuildConfig = BTreeMap<String, Value>;
 
 /// The saved options in `out_dir`; empty when there are none or they cannot be read. The file can
-/// be repository content, so it must be a regular one of a sane size.
+/// be repository content, so it must be a regular one of a sane size: [`write_scope`] copies the
+/// keys it does not know, and must not copy them from the target of a link.
 fn read_build_config(out_dir: &str) -> BuildConfig {
     let path = join(&[out_dir, BUILD_FILE_NAME]);
-    if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
         return BuildConfig::new();
     }
     let v = fs::read(&path)
@@ -388,16 +417,7 @@ fn same_path(a: &str, b: &str) -> bool {
 pub(super) fn activate_languages(root: &str, stderr: Out<'_>) -> Result<(), Error> {
     static WARNED: Mutex<String> = Mutex::new(String::new());
     let path = join(&[root, ".graphifyrc"]);
-    // The repository may not be the user's own: a link out of it is not read, as the warning
-    // quotes the line at fault.
-    let leaves = fs::canonicalize(&path)
-        .is_ok_and(|p| !fs::canonicalize(root).is_ok_and(|root| p.starts_with(root)));
-    let rc = if leaves {
-        Err(format!("{path} is a link that leaves the project"))
-    } else {
-        ask_rc(&path)
-    };
-    let (languages, warning) = match rc {
+    let (languages, warning) = match ask_rc(&path) {
         Ok(rc) => (rc.languages, String::new()),
         Err(e) => (BTreeMap::new(), e),
     };
@@ -1304,9 +1324,7 @@ pub(crate) fn cmd_build_with(
     // As in `build_worktree`: no write where a link committed in DIR points.
     if let Some(d) = &opts.out
         && !is_abs(&env_out())
-        && let Some(link) = fs::canonicalize(d)
-            .ok()
-            .and_then(|top| link_out_of(Path::new(&out_dir), &top))
+        && let Some(link) = link_out_to(d, &out_dir)
     {
         return Err(Error::Msg(format!(
             "not building {out_dir}: {} is a link that leaves {d}",
@@ -2287,21 +2305,26 @@ pub(super) fn rc_for(graph_path: &str, stderr: Out<'_>) -> AskRc {
     })
 }
 
-fn ask_rc(path: &str) -> Result<AskRc, String> {
-    let mut rc = AskRc::default();
+/// The text of the `.graphifyrc` at `path`, "" when there is none. The repository may not be the
+/// user's own: a link out of it is not read, as the warnings quote the line at fault.
+pub(super) fn read_rc(path: &str) -> Result<String, String> {
     // A FIFO must not hold up the build.
     if !Path::new(path).is_file() {
-        return Ok(rc);
+        return Ok(String::new());
     }
-    let Ok(b) = fs::read(path) else {
-        return Ok(rc);
-    };
-    let (mut demote, mut alias) = (None, None);
-    for (n, raw) in go_lossy(&b)
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .enumerate()
+    if fs::canonicalize(path)
+        .is_ok_and(|p| !fs::canonicalize(dir(path)).is_ok_and(|root| p.starts_with(root)))
     {
+        return Err(format!("{path} is a link that leaves the project"));
+    }
+    Ok(fs::read(path).map_or_else(|_| String::new(), |b| go_lossy(&b)))
+}
+
+fn ask_rc(path: &str) -> Result<AskRc, String> {
+    let mut rc = AskRc::default();
+    let text = read_rc(path)?;
+    let (mut demote, mut alias) = (None, None);
+    for (n, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = trim_space(raw);
         if line.is_empty() || line.starts_with('#') {
             continue;

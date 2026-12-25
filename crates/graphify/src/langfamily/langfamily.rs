@@ -3,6 +3,7 @@
 //! edge across families is a phantom label collision. Unknown extensions are `""`: [`cross`]
 //! never filters them, but `graph::build` drops an INFERRED call from or to a known family.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
 
@@ -50,6 +51,15 @@ pub fn lang_ext(file: &str) -> &str {
         .iter()
         .find(|(e, _)| *e == low)
         .map_or(own, |&(_, to)| to)
+}
+
+/// `file` with the extension it is read as: `src/mod.rs` for a `src/mod.rsx` declared as Rust.
+pub fn native_name(file: &str) -> Cow<'_, str> {
+    let (own, to) = (ext(file), lang_ext(file));
+    if own == to {
+        return Cow::Borrowed(file);
+    }
+    Cow::Owned(format!("{}{to}", &file[..file.len() - own.len()]))
 }
 
 /// Whether [`lang_ext`] of `file` is `want`.
