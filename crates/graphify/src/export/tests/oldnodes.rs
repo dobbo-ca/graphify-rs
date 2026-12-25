@@ -227,7 +227,7 @@ fn test_scan_old_nodes_takes_to_json() {
         source_file: "pkg/b.go".into(),
         ..Node::default()
     });
-    let communities = BTreeMap::from([(0, vec!["a".to_string()])]);
+    let communities = BTreeMap::from([(0, vec!["a".into()])]);
     to_json_at(&g, &communities, &path, "abc", true).expect("ToJSON");
     let doc = fs::read(&path).expect("read");
     assert!(

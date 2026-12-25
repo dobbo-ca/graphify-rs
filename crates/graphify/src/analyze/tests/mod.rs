@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::analyze::Cycle;
-use crate::model::{Confidence, Edge, Node, Relation};
+use crate::model::{Confidence, Edge, Node, Relation, Text};
 
 mod analyze;
 mod cycles;
@@ -40,10 +40,10 @@ fn edge(s: &str, t: &str, relation: Relation, confidence: Confidence) -> Edge {
 }
 
 /// `communityID -> members` from literals (Go `map[int][]string{...}`).
-fn communities(entries: &[(i64, &[&str])]) -> BTreeMap<i64, Vec<String>> {
+fn communities(entries: &[(i64, &[&str])]) -> BTreeMap<i64, Vec<Text>> {
     entries
         .iter()
-        .map(|(cid, nodes)| (*cid, nodes.iter().map(|s| (*s).to_string()).collect()))
+        .map(|(cid, nodes)| (*cid, nodes.iter().map(|s| (*s).into()).collect()))
         .collect()
 }
 

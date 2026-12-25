@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{edge, node, node_ft};
 use crate::analyze::suggest_questions;
-use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, rel};
+use crate::model::{Confidence, Graph, JS_VALUE, PY_VALUE, Text, rel};
 
 #[test]
 fn test_suggest_questions_single_category_uses_available_slots() {
@@ -19,7 +19,7 @@ fn test_suggest_questions_single_category_uses_available_slots() {
             g.add_edge(edge(a, b, rel("uses"), Confidence::AMBIGUOUS));
         }
     }
-    let c = BTreeMap::from([(0, ids.map(String::from).to_vec())]);
+    let c = BTreeMap::from([(0, ids.map(Text::from).to_vec())]);
     let q = suggest_questions(&g, &c, &BTreeMap::new(), 7);
     assert_eq!(q.len(), 7);
     assert!(q.iter().all(|q| q.kind == "ambiguous_edge"), "{q:?}");

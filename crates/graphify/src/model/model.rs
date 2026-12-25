@@ -242,9 +242,9 @@ pub struct Graph {
     /// The same for ids that contain NUL, by the joined key of v0.10.1.
     pub(super) seen_s: HashSet<String>,
     /// Node id -> position in `order`.
-    pub(super) index: HashMap<String, u32>,
+    pub(super) index: HashMap<Text, u32>,
     /// Node insertion order.
-    pub(super) order: Vec<String>,
+    pub(super) order: Vec<Text>,
     /// Go `Graph.Unclassified`: per lowercased extension, files the walk saw but no extractor handles.
     pub unclassified: BTreeMap<String, i64>,
     /// Go `Graph.OverBudget`: files whose parse the budget stopped.
@@ -303,8 +303,8 @@ impl Graph {
             self.nodes[i as usize] = n;
             return;
         }
-        self.index.insert(n.id.to_string(), self.order.len() as u32);
-        self.order.push(n.id.to_string());
+        self.index.insert(n.id, self.order.len() as u32);
+        self.order.push(n.id);
         self.adj.push(Vec::new());
         self.nodes.push(n);
     }
@@ -347,8 +347,8 @@ impl Graph {
             };
             let (s, t) = (src[i], tgt[i]);
             if e.source != self.order[s as usize] || e.target != self.order[t as usize] {
-                e.source.clone_from(&self.order[s as usize].as_str().into());
-                e.target.clone_from(&self.order[t as usize].as_str().into());
+                e.source = self.order[s as usize];
+                e.target = self.order[t as usize];
                 let (keep, by_string) = self.store(e, s, t);
                 collided |= !keep && by_string;
                 continue;
@@ -426,7 +426,7 @@ impl Graph {
         let mut ns: Vec<String> = self
             .neighbor_indexes(id)
             .iter()
-            .map(|&n| self.order[n as usize].clone())
+            .map(|&n| self.order[n as usize].to_string())
             .collect();
         ns.sort();
         ns
@@ -446,7 +446,7 @@ impl Graph {
     }
 
     /// Go `Graph.NodeIDs`: all node ids in insertion order.
-    pub fn node_ids(&self) -> &[String] {
+    pub fn node_ids(&self) -> &[Text] {
         &self.order
     }
 

@@ -6,10 +6,10 @@ use crate::cluster::{label_communities_by_hub, node_community};
 use crate::export::export::{
     CompactWriter, JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
 };
-use crate::model::{Edge, Graph, Node, conf, file_of, line, rel};
+use crate::model::{Edge, Graph, Node, Text, conf, file_of, line, rel};
 
 /// Go `wholeJSON`: the pre-streaming encoder, one MarshalIndent of the document.
-fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<String>>, commit: &str) -> Vec<u8> {
+fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<Text>>, commit: &str) -> Vec<u8> {
     let nc = node_community(communities);
     let names = label_communities_by_hub(g, communities);
     let mut out = JsonGraph {
@@ -43,7 +43,7 @@ fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<String>>, commit: &str)
 /// HTML and control characters, non-ASCII, invalid UTF-8, omitempty fields, attribute maps (nil,
 /// empty, multi-key) and weights. A Go string with an invalid UTF-8 byte (`\xff`, `\x80`) is a
 /// `String` with U+FFFD (plan R3); both encoders write it as `EF BF BD`.
-fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
+fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<Text>>) {
     let labels = [
         "plain",
         "<b>&amp;</b>",
@@ -64,7 +64,7 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
         "a\u{FFFD}b",
     ];
     let mut g = Graph::new();
-    let mut communities: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut communities: BTreeMap<i64, Vec<Text>> = BTreeMap::new();
     for i in 0..n {
         let mut node = Node {
             id: format!("n{i}").into(),
@@ -89,10 +89,7 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<String>>) {
             _ => {}
         }
         if !i.is_multiple_of(3) {
-            communities
-                .entry((i % 5) as i64)
-                .or_default()
-                .push(node.id.to_string());
+            communities.entry((i % 5) as i64).or_default().push(node.id);
         }
         g.add_node(node);
     }

@@ -148,7 +148,7 @@ fn edge(source: &str, target: &str, relation: Relation, confidence: Confidence) 
 
 /// Node ids, sorted: Python's `set(G.nodes)` / `sorted(G.nodes())`.
 fn sorted_ids(g: &Graph) -> Vec<String> {
-    let mut ids = g.node_ids().to_vec();
+    let mut ids: Vec<String> = g.node_ids().iter().map(|id| id.to_string()).collect();
     ids.sort();
     ids
 }

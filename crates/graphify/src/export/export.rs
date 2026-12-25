@@ -1,6 +1,6 @@
 //! Port of `export.go`: graph.json, the shrink guard and `norm_label`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
@@ -16,7 +16,7 @@ use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::fsutil::{write_atomic, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
-use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
+use crate::model::{Edge, Graph, Loc, Node, Text, append_json_float, append_json_string};
 use crate::query::Context;
 use crate::security::sanitize_label;
 
@@ -270,7 +270,7 @@ const ENVELOPE_SPLIT: &[u8] = b"\n  \"nodes\": null,\n  \"links\": null,\n";
 /// Go `ToJSON` (`export.go:94`). `workers` is the encoder fan-out (plan R5).
 pub fn to_json(
     g: &Graph,
-    c: &BTreeMap<i64, Vec<String>>,
+    c: &BTreeMap<i64, Vec<Text>>,
     path: &Path,
     built_at_commit: &str,
     force: bool,
@@ -313,7 +313,7 @@ pub fn to_json(
 pub fn write_communities(
     mut doc: Value,
     g: &Graph,
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
     path: &Path,
 ) -> Result<(), Error> {
     guard_no_shrink(path, g.num_nodes())?;
@@ -325,7 +325,7 @@ pub fn write_communities(
         for n in nodes {
             let Value::Object(n) = n else { continue };
             let community = match n.get("id") {
-                Some(Value::String(id)) => nc.get(id).copied(),
+                Some(Value::String(id)) => nc.get(id.as_str()).copied(),
                 _ => None,
             };
             n.remove("community_name");
@@ -409,7 +409,7 @@ impl Write for CompactWriter<'_> {
 pub(super) fn write_json(
     w: &mut dyn Write,
     g: &Graph,
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
     built_at_commit: &str,
     workers: usize,
     chunk: usize,
@@ -599,7 +599,7 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink) -> Result<(), JsonError> {
 }
 
 /// Go `toJSONNode` (`export.go:286`).
-pub(super) fn to_json_node(n: &Node, nc: &BTreeMap<String, i64>) -> JsonNode {
+pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
     let comm = nc.get(n.id.as_str()).copied();
     let mut nl = norm_label(&n.label);
     // Computed names are built from repo content (null-label inputs, frontmatter); cap and strip

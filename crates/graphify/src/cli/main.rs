@@ -34,7 +34,7 @@ use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
 use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
 use crate::extract::{self, Result as ExtractResult};
-use crate::model::Graph;
+use crate::model::{Graph, Text};
 use crate::{STACK_BYTES, analyze, cluster, export, fsutil, graph, query, report, security, ts};
 
 /// Go `version`: build metadata, injected at release time (Go `-ldflags`) from `GRAPHIFY_VERSION`.
@@ -746,7 +746,7 @@ pub(crate) fn write_outputs(
     held: Option<fs::File>,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<(Graph, BTreeMap<i64, Vec<String>>), Error> {
+) -> Result<(Graph, BTreeMap<i64, Vec<Text>>), Error> {
     let files = &walk.files;
     let out_dir = out_dir_for(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;

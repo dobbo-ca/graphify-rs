@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::export::{Error, to_json};
-use crate::model::Graph;
+use crate::model::{Graph, Text};
 
 mod callflow;
 mod export;
@@ -24,7 +24,7 @@ const WORKERS: usize = 4;
 /// Go `ToJSON(g, communities, path, commit, force)`.
 fn to_json_at(
     g: &Graph,
-    communities: &BTreeMap<i64, Vec<String>>,
+    communities: &BTreeMap<i64, Vec<Text>>,
     path: &Path,
     commit: &str,
     force: bool,

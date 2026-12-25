@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use super::{communities, edge, node, node_ft};
 use crate::analyze::analyze::{is_concept_node, is_file_node, is_json_key_node};
 use crate::analyze::{GodNode, god_nodes, import_cycles, surprising};
-use crate::model::{Confidence, Graph, Relation, conf, rel};
+use crate::model::{Confidence, Graph, Relation, Text, conf, rel};
 
 use crate::cluster::tests::gorand::GoRand;
 
@@ -334,7 +334,7 @@ fn test_god_nodes_exclude_hubs_percentile() {
 
 /// Go `godNodesBySort`: GodNodes as it was, a stable sort of every node by degree.
 fn god_nodes_by_sort(g: &Graph, top_n: i64, pct: i64) -> Vec<GodNode> {
-    let mut ids: Vec<String> = g.node_ids().to_vec();
+    let mut ids: Vec<Text> = g.node_ids().to_vec();
     let hub_threshold = if pct > 0 && !ids.is_empty() {
         let mut degrees: Vec<usize> = ids.iter().map(|id| g.degree(id)).collect();
         degrees.sort();
@@ -354,7 +354,7 @@ fn god_nodes_by_sort(g: &Graph, top_n: i64, pct: i64) -> Vec<GodNode> {
             continue;
         }
         out.push(GodNode {
-            id: id.clone(),
+            id: id.to_string(),
             label: g.node(id).map(|n| n.label).unwrap_or_default().to_string(),
             degree: g.degree(id) as i64,
         });
@@ -385,7 +385,7 @@ fn test_god_nodes_matches_stable_sort() {
             }
             g.add_node(nd);
         }
-        let ids: Vec<String> = g.node_ids().to_vec();
+        let ids: Vec<Text> = g.node_ids().to_vec();
         for _ in 0..rng.intn(3 * n) {
             g.add_edge(edge(
                 &ids[rng.intn(n)],

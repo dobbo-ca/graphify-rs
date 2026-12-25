@@ -6,7 +6,7 @@ use super::gorand::GoRand;
 use crate::cluster::cluster;
 use crate::cluster::cluster::louvain;
 use crate::cluster::louvain::{local_move_order, modularize, modularize_with};
-use crate::model::{Edge, Graph, Node, Relation};
+use crate::model::{Edge, Graph, Node, Relation, Text};
 
 struct LouvainCase {
     name: String,
@@ -25,8 +25,8 @@ fn build(n: usize, pairs: &[[usize; 2]]) -> Graph {
     let ids = g.node_ids().to_vec();
     for p in pairs {
         g.add_edge(Edge {
-            source: ids[p[0]].clone().into(),
-            target: ids[p[1]].clone().into(),
+            source: ids[p[0]],
+            target: ids[p[1]],
             relation: Relation::CALLS,
             ..Edge::default()
         });
@@ -137,7 +137,7 @@ fn louvain_cases() -> Vec<LouvainCase> {
 }
 
 /// Go `formatGroups`: renders groups as node indices, keeping group and member order.
-fn format_groups(groups: &[Vec<String>]) -> String {
+fn format_groups(groups: &[Vec<Text>]) -> String {
     let parts: Vec<String> = groups
         .iter()
         .map(|group| {
@@ -156,7 +156,7 @@ fn format_groups(groups: &[Vec<String>]) -> String {
     parts.join("|")
 }
 
-fn clustered(g: &Graph) -> Vec<Vec<String>> {
+fn clustered(g: &Graph) -> Vec<Vec<Text>> {
     // BTreeMap iterates in ascending community id, as Go sorts cids.
     cluster(g).into_values().collect()
 }
