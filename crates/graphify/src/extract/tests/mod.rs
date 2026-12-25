@@ -63,6 +63,7 @@ mod python_imports;
 mod python_modules;
 mod python_pep420_src;
 mod python_shadow;
+mod python_typed_local;
 mod python_uses;
 mod python_values;
 mod rationale_label;
