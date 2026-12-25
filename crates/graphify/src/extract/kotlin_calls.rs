@@ -223,6 +223,11 @@ impl KtNames {
             .max_by_key(|b| b.from)
     }
 
+    /// Whether something that the function writes binds `name` at `c`.
+    pub(super) fn binds(&self, name: &str, c: Node<'_>) -> bool {
+        self.at(name, c.start_byte(), |_| true).is_some()
+    }
+
     /// The type and receiver type of the parameter or local `name` at `c`.
     fn var(&self, name: &str, c: Node<'_>) -> Option<(Option<&KtType>, &str)> {
         let var = |b: &Bound| matches!(b, Bound::Var(..));

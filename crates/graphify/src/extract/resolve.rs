@@ -2493,6 +2493,7 @@ fn resolve_all(
         java_arities(results)
     };
     let kt_sigs = kt_sigs(results.iter().map(|r| &**r));
+    let kt_types = KtTypes::new(results, &inherit, &id_file);
     let no_recursion: HashSet<&str> = results
         .iter()
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
@@ -2565,6 +2566,7 @@ fn resolve_all(
         java_types: &java_types,
         jovl: &jovl,
         kt_sigs: &kt_sigs,
+        kt_types: &kt_types,
         no_recursion: &no_recursion,
         rs_not_fn: &rs_not_fn,
         rs_trait_method: &rs_trait_method,
@@ -5537,6 +5539,86 @@ impl RsNamed<'_> {
     }
 }
 
+/// D-566: what the exact Kotlin calls of [`Binder::kt_exact`] are looked up in.
+struct KtTypes<'a> {
+    /// The bases and interfaces of each Java and Kotlin type.
+    supers: HashMap<String, Vec<String>>,
+    /// The types with a base or interface outside the corpus.
+    open: HashSet<String>,
+    /// Each enum and the name of a constant of it.
+    constants: HashSet<Key2>,
+    /// The types that a top-level extension function extends; overloads share one node.
+    extensions: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> KtTypes<'a> {
+    fn new(
+        results: &'a [Cow<'_, Result>],
+        inherit: &[Edge],
+        id_file: &HashMap<Text, Text>,
+    ) -> Self {
+        let mut out = KtTypes {
+            supers: HashMap::new(),
+            open: HashSet::new(),
+            constants: HashSet::new(),
+            extensions: HashMap::new(),
+        };
+        if !results.iter().any(|r| is_kotlin(&r.file)) {
+            return out;
+        }
+        for e in inherit {
+            if !matches!(e.relation.as_str(), "inherits" | "implements")
+                || !is_jvm(e.source_file.as_str())
+            {
+                continue;
+            }
+            let from = e.source.to_string();
+            if is_jvm(text(id_file, &e.target)) {
+                let bases = out.supers.entry(from).or_default();
+                if !contains(bases, &e.target) {
+                    bases.push(e.target.to_string());
+                }
+            } else {
+                out.open.insert(from);
+            }
+        }
+        for r in results.iter().filter(|r| is_jvm(&r.file)) {
+            let label: HashMap<&str, &str> = (r.nodes.iter())
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
+            for e in r.edges.iter().filter(|e| e.relation == Relation::CASE_OF) {
+                if let Some(l) = label.get(e.target.as_str()) {
+                    out.constants.insert(k2(&e.source, l));
+                }
+            }
+            for s in r.java_ovl.iter().filter_map(|s| s.strip_prefix("e\t")) {
+                if let Some((id, t)) = s.split_once('\t') {
+                    out.extensions.entry(id).or_default().push(t);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `ty` is `base` or has it above it.
+    fn is(&self, ty: &str, base: &str) -> bool {
+        let mut all = vec![ty];
+        let mut i = 0;
+        while i < all.len() {
+            if all[i] == base {
+                return true;
+            }
+            for b in ids(&self.supers, all[i]) {
+                if !all.contains(&b.as_str()) {
+                    all.push(b);
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
 struct Binder<'a, 'j> {
     fids: &'a FileIds<'a>,
     /// The [`Namesakes`] of the names of `global_c` and `global` with many definitions.
@@ -5615,6 +5697,7 @@ struct Binder<'a, 'j> {
     jovl: &'a Overloads,
     /// D-564: the parameters of each Kotlin method.
     kt_sigs: &'a HashMap<String, KtSig>,
+    kt_types: &'a KtTypes<'a>,
     /// #442: see `Result::no_recursion`.
     no_recursion: &'a HashSet<&'a str>,
     /// Rust, Python and Kotlin `Def`s whose node is not a function: a type that took the id of a
@@ -5757,6 +5840,153 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .is_none_or(|(args, sig)| sig.fits(args))
         };
         fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
+    }
+
+    /// D-566: the method of the type `k` or the nearest above it, interfaces included; "" for a tie
+    /// or an unknown base.
+    fn kt_method(&self, k: &str, name: &str, fits: &dyn Fn(&str) -> bool) -> String {
+        let KtTypes { supers, open, .. } = self.kt_types;
+        let sets = [self.nested, self.stubs];
+        self_target_where(k, name, false, self.methods, supers, open, sets, &|id| {
+            !self.rs_not_fn.contains(id) && fits(id)
+        })
+    }
+
+    /// The class around the Kotlin function `caller`, or the type that it is.
+    fn kt_class<'k>(&self, caller: &'k str) -> &'k str
+    where
+        'a: 'k,
+    {
+        if self.rs_not_fn.contains(caller) {
+            caller
+        } else {
+            text(self.owner, caller)
+        }
+    }
+
+    /// D-566: a Kotlin call whose receiver is a base in `super<Base>`, an enum constant
+    /// (`Status.OK`, `pkg.Status.OK`) or an object that has the method from a base, an interface or
+    /// an extension function of the file. `None` leaves the call to the other rules.
+    fn kt_exact(&self, r: &Result, c: &CallText, args: Option<&KtCall>) -> Option<String> {
+        if !is_kotlin(&r.file) || c.recv.is_empty() {
+            return None;
+        }
+        let types = self.kt_types;
+        let sets = [self.nested, self.stubs];
+        let declared = |k: &str, n: &str| {
+            let (supers, open) = (&types.supers, &types.open);
+            self_target(k, n, false, self.typed_methods, supers, open, sets)
+        };
+        let top = |n: &str| {
+            let id = kt_top_type(n, r, self.fqn, self.id_file, declared);
+            if !id.is_empty() || (r.imps.iter()).any(|i| i.spec.rsplit('.').next() == Some(n)) {
+                return id;
+            }
+            let wild = r.java_ovl.iter().filter_map(|s| s.strip_prefix("w "));
+            let all: Vec<&String> = wild
+                .flat_map(|p| ids(self.fqn, &format!("{p}.{n}")))
+                .collect();
+            unique(&all, |_| true)
+        };
+        let named = |path: &str| kt_path(path, &c.caller_id, self.owner, declared, top);
+        // `pkg.Type.rest`: the first segment written as a type ends the full name.
+        let find = |path: &str| -> Option<(String, bool)> {
+            let segs: Vec<&str> = path.split('.').collect();
+            let at = segs.iter().position(|s| kt_upper(s))?;
+            let mut ty = if at == 0 {
+                named(segs[0])
+            } else {
+                unique(ids(self.fqn, &segs[..=at].join(".")), |_| true)
+            };
+            for (i, s) in segs.iter().enumerate().skip(at + 1) {
+                if i + 1 == segs.len() && types.constants.contains(&k2(&ty, s)) {
+                    return Some((ty, true));
+                }
+                ty = declared(&ty, s);
+            }
+            Some((ty, false)).filter(|(ty, _)| !ty.is_empty())
+        };
+        if let Some(base) = c.recv.strip_prefix("super<") {
+            let base = find(base.strip_suffix('>')?)?.0;
+            let bases = ids(&types.supers, self.kt_class(&c.caller_id));
+            return contains(bases, &base).then(|| self.kt_method(&base, &c.callee, &|_| true));
+        }
+        let (ty, constant) = find(&c.recv)?;
+        let object = self.rs_not_fn.contains(&ty) && self.kt_static.contains(ty.as_str());
+        if !constant && !object {
+            return None;
+        }
+        let fits = |id: &str| self.kt_fits(id, args) && !(constant && self.kt_static.contains(id));
+        let mut tgt = self.kt_method(&ty, &c.callee, &fits);
+        // A member goes before an extension.
+        if tgt.is_empty() && open_jvm_chain(&ty, &types.supers, &types.open).is_none() {
+            tgt = unique(ids2(self.local, &r.file, &c.callee), |id| {
+                (types.extensions.get(id)).is_some_and(|on| {
+                    on.iter().any(|t| {
+                        let base = kt_path(t, "", self.owner, declared, top);
+                        !base.is_empty() && types.is(&ty, &base)
+                    })
+                })
+            });
+        }
+        // A method that the object itself declares is found by its name (D-097).
+        (!tgt.is_empty() && (constant || text(self.owner, &tgt) != ty)).then_some(tgt)
+    }
+
+    /// D-566: the function that the Kotlin reference `::name` means: a method of the class around
+    /// it or of its bases, else a top-level function of the file, an imported one or one of the
+    /// package; or "", also for one of several overloads.
+    fn kt_reference(&self, r: &Result, c: &CallText, imported: &ImportedSet<'_>) -> String {
+        let name = c.callee.as_str();
+        let seen = std::cell::Cell::new(false);
+        let method = |k: &str| {
+            self.kt_method(k, name, &|_| {
+                seen.set(true);
+                true
+            })
+        };
+        let mut tgt = match self.kt_call(r, c, None, imported) {
+            Some(id) => return self.kt_one(id),
+            None => method(self.kt_class(&c.caller_id)),
+        };
+        if tgt.is_empty() && !seen.get() {
+            let free = |id: &str| {
+                text(self.owner, id).is_empty()
+                    && !self.rs_not_fn.contains(id)
+                    && !self.kt_types.extensions.contains_key(id)
+                    && is_kotlin(text(self.id_file, id))
+            };
+            let full = |id: &str| {
+                let package = text(self.go_pkg_of, text(self.id_file, id));
+                [package, name]
+                    .join(".")
+                    .trim_start_matches('.')
+                    .to_string()
+            };
+            let here = keep(ids2(self.local, &r.file, name), free);
+            let all = keep(ids(self.global, name), free);
+            let named = |i: &&Imp| i.spec.rsplit('.').next() == Some(name);
+            tgt = if !here.is_empty() {
+                unique(&here, |_| true)
+            } else if r.imps.iter().any(|i| named(&i)) {
+                unique(&all, |id| {
+                    let full = full(id);
+                    r.imps.iter().any(|i| i.spec == full)
+                })
+            } else {
+                let own = jvm_fqn(r, name);
+                unique(&all, |id| full(id) == own)
+            };
+        }
+        self.kt_one(tgt)
+    }
+
+    /// The method `id`, or "" when it is one of several overloads.
+    fn kt_one(&self, id: String) -> String {
+        if self.jovl.get(&id).is_some_and(|g| g.len() > 1) {
+            return String::new();
+        }
+        id
     }
 
     /// D-394: a Kotlin call that a nested type makes or that names one: a bare name is a member of
@@ -6231,6 +6461,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             let has_values =
                 r.file.ends_with(".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
             let mut called: HashSet<(Text, Text)> = HashSet::new();
+            // The pairs of the calls of a Kotlin file.
+            let mut kt_called: HashSet<Key2> = HashSet::new();
             let var_recv: HashMap<usize, &str> = r
                 .go_recvs
                 .iter()
@@ -6925,7 +7157,17 @@ impl<'a, 'j> Binder<'a, 'j> {
                 } else {
                     None
                 };
-                let lexical = lexical.or_else(|| self.kt_call(r, &c, kt_calls.get(&i), &imported));
+                let kt_ref = ind && is_kotlin(&r.file);
+                let exact = self.kt_exact(r, &c, kt_calls.get(&i));
+                if exact.is_some() {
+                    conf = Confidence::EXTRACTED;
+                }
+                let lexical = lexical.or(exact).or_else(|| {
+                    if kt_ref {
+                        return Some(self.kt_reference(r, &c, &imported));
+                    }
+                    self.kt_call(r, &c, kt_calls.get(&i), &imported)
+                });
                 if !tgt.is_empty() {
                 } else if !fixture.is_empty() {
                     tgt = fixture;
@@ -7948,6 +8190,23 @@ impl<'a, 'j> Binder<'a, 'j> {
                 } else {
                     0.0
                 };
+                if kt_ref {
+                    late.push(Edge {
+                        source: c.caller_id.into(),
+                        target: tgt.into(),
+                        relation,
+                        confidence: conf,
+                        confidence_score: 0.85,
+                        source_file: rf,
+                        source_location: c.loc,
+                        context: "function_reference",
+                        ..Edge::default()
+                    });
+                    continue;
+                }
+                if !kt_calls.is_empty() {
+                    kt_called.insert(k2(&c.caller_id, &tgt));
+                }
                 // D-127: `new X(args)` also calls the constructor of X the arguments fit.
                 let ctor = argc
                     .filter(|_| {
@@ -8015,6 +8274,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 });
             }
             for e in late {
+                // D-566: one edge for a pair, the call.
+                if e.context == "function_reference" && !kt_called.insert(k2(&e.source, &e.target)) {
+                    continue;
+                }
                 add(&mut edges, e);
             }
         }

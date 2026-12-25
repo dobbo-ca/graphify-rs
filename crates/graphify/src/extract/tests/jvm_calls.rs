@@ -438,3 +438,311 @@ fn test_java_method_reference_edge() {
         ["Use.java:Use.go() > Svc.java:Svc.tick()"]
     );
 }
+
+/// The one file `A.kt`: its links as `source > target`, without the file.
+fn kt(src: &str) -> Vec<String> {
+    (links(&[("A.kt", src)]).iter())
+        .map(|l| l.replace("A.kt:", ""))
+        .collect()
+}
+
+#[test]
+fn test_kotlin_object_inherited_and_extension_members() {
+    for (src, want) in [
+        (
+            "interface Theme {\n    fun icon() = 1\n}\nobject Fallback : Theme {}\n",
+            "render() > Theme.icon()",
+        ),
+        (
+            "object Fallback : Base()\nopen class Base : Theme()\nopen class Theme {\n    fun icon() = 1\n}\n",
+            "render() > Theme.icon()",
+        ),
+        (
+            "object Fallback {}\nfun Fallback.icon() = 1\n",
+            "render() > icon()",
+        ),
+        (
+            "interface Theme\nobject Fallback : Theme {}\nfun Theme.icon() = 1\n",
+            "render() > icon()",
+        ),
+        // A member goes before an extension.
+        (
+            "object Fallback {\n    fun icon() = 1\n}\nfun Fallback.icon() = 1\n",
+            "render() > Fallback.icon()",
+        ),
+        (
+            "object Fallback {}\nclass Theme\nfun Theme.icon() = 1\n",
+            "",
+        ),
+        (
+            "object Fallback {}\nclass Theme {\n    fun icon() = 1\n}\n",
+            "",
+        ),
+        // What a base outside the corpus declares is not known.
+        (
+            "object Fallback : Missing() {}\nfun Fallback.icon() = 1\n",
+            "",
+        ),
+    ] {
+        let got = kt(&format!("{src}fun render() = Fallback.icon()\n"));
+        assert_eq!(got.join(", "), want, "{src}");
+    }
+    // The object and its interface in other files.
+    let theme = (
+        "a/Theme.kt",
+        "package a\ninterface Theme {\n    fun icon() = 1\n}\n",
+    );
+    let object = (
+        "b/Fallback.kt",
+        "package b\nimport a.Theme\nobject Fallback : Theme {}\n",
+    );
+    for import in ["b.Fallback", "b.*"] {
+        let main = format!("package c\nimport {import}\nfun render() = Fallback.icon()\n");
+        assert_eq!(
+            links(&[theme, object, ("Main.kt", &main)]),
+            ["Main.kt:render() > a/Theme.kt:Theme.icon()"]
+        );
+    }
+}
+
+#[test]
+fn test_kotlin_super_of_a_named_base() {
+    assert_eq!(
+        kt("open class B {
+    open fun f() {}
+}
+interface I {
+    fun g() {}
+    fun f() {}
+}
+interface J : I
+interface K {
+    fun g() {}
+}
+class S : B(), J, K {
+    override fun f() { super<B>.f() }
+    fun h() { super<J>.g() }
+    fun none() { super<I>.g(); super<Missing>.g() }
+}
+"),
+        ["S.f() > B.f()", "S.h() > I.g()"]
+    );
+}
+
+#[test]
+fn test_kotlin_explicit_backing_fields() {
+    let src = "package demo
+
+class Counter {
+    val count: Int
+        field = 0
+
+    fun bump(): Int = step()
+    fun step(): Int = 1
+}
+";
+    assert_eq!(kt(src), ["Counter.bump() > Counter.step()"]);
+    kinds::register_kinds();
+    // `field = v` in an accessor is no error, and a file that stays broken is left as it is.
+    for src in [
+        "class Box {\n    var value: Int = 0\n        set(v) {\n            field = v\n        }\n    fun read(): Int = value\n}\n",
+        "class A {\n    val x: Int\n        field = 0\n    fun oops( {\n}\n",
+    ] {
+        assert_eq!(
+            crate::extract::kotlin::kt_blank_backing_fields(src.as_bytes()),
+            None
+        );
+    }
+}
+
+#[test]
+fn test_kotlin_enum_constant_receivers() {
+    let status = (
+        "Status.kt",
+        "enum class Status {\n    OK, ERR;\n    fun log() {}\n}\n",
+    );
+    let main = (
+        "Main.kt",
+        "fun valid() { Status.OK.log() }
+fun missing() { Status.NOPE.log() }
+fun hidden(Status: Other) { Status.OK.log() }
+class Outer {
+    class Inner {
+        fun nested() { Status.OK.log() }
+    }
+}
+",
+    );
+    assert_eq!(
+        links(&[status, main]),
+        [
+            "Main.kt:Inner.nested() > Status.kt:Status.log()",
+            "Main.kt:valid() > Status.kt:Status.log()",
+        ]
+    );
+    let a = (
+        "a/Status.kt",
+        "package a\nenum class Status {\n    OK;\n    fun logA() {}\n    fun shared() {}\n}\n",
+    );
+    let b = (
+        "b/Status.kt",
+        "package b\nenum class Status {\n    OK;\n    fun shared() {}\n}\n",
+    );
+    let main = (
+        "Main.kt",
+        "fun qualified() { a.Status.OK.logA() }
+fun badConst() { a.Status.NOPE.logA() }
+fun ambiguous() { Status.OK.shared() }
+fun hidden(a: Other) { a.Status.OK.logA() }
+",
+    );
+    assert_eq!(
+        links(&[a, b, main]),
+        ["Main.kt:qualified() > a/Status.kt:Status.logA()"]
+    );
+    // A Java enum.
+    let java = ("Level.java", "enum Level { LOW; void set() {} }\n");
+    assert_eq!(
+        links(&[java, ("Main.kt", "fun go() { Level.LOW.set() }\n")]),
+        ["Main.kt:go() > Level.java:.set()"]
+    );
+}
+
+#[test]
+fn test_kotlin_negated_receivers() {
+    let rule = |pkg: &str, kind: &str| {
+        format!("package {pkg}\n{kind} Rule {{\n    fun ready(): Boolean = true\n}}\n")
+    };
+    let entry = (
+        "Use.kt",
+        "package ui
+import support.Rule
+class Entry {
+    fun positive() = Rule.ready()
+    fun negative() = !Rule.ready()
+    fun grouped() = !(Rule.ready())
+}
+",
+    );
+    assert_eq!(
+        links(&[
+            ("Other.kt", &rule("other", "object")),
+            ("Rule.kt", &rule("support", "object")),
+            entry
+        ]),
+        [
+            "Use.kt:Entry.grouped() > Rule.kt:Rule.ready()",
+            "Use.kt:Entry.negative() > Rule.kt:Rule.ready()",
+            "Use.kt:Entry.positive() > Rule.kt:Rule.ready()",
+        ]
+    );
+    let entry = (
+        "Use.kt",
+        "package support
+fun check(rule: Rule) = !rule.ready()
+fun grouped(rule: Boolean) = (!rule).ready()
+fun safe(rule: Rule?) = rule?.ready()
+",
+    );
+    assert_eq!(
+        links(&[("Rule.kt", &rule("support", "class")), entry]),
+        [
+            "Use.kt:check() > Rule.kt:Rule.ready()",
+            "Use.kt:safe() > Rule.kt:Rule.ready()",
+        ]
+    );
+}
+
+const IS_OK: &str = "fun isOk(x: Int): Boolean = x > 0\n";
+
+#[test]
+fn test_kotlin_function_references_in_a_file() {
+    for body in [
+        "fun go(xs: List<Int>): List<Int> { return xs.filter(::isOk) }",
+        "fun go(xs: List<Int>) = xs.filter(::isOk)",
+        "fun go() { val f = ::isOk }",
+        "fun go() { val f = listOf(::isOk) }",
+        "fun go(xs: List<Int>) { run { xs.filter(::isOk) } }",
+    ] {
+        let src = format!("{IS_OK}{body}\n");
+        assert_eq!(kt(&src), ["go() ~ isOk()"], "{body}");
+        let edges = full_edges(&[("A.kt", &src)]);
+        let e = &edges[0];
+        assert_eq!(
+            (e.confidence, e.confidence_score, e.context),
+            (Confidence::INFERRED, 0.85, "function_reference")
+        );
+    }
+    let base = "open class Base {\n  fun ping() {}\n}\n";
+    let child = "class C : Base() {\n  fun go() { exec(::ping) }\n}\n";
+    for (src, want) in [
+        (
+            "fun run() {}\nclass Other { fun run() {} }\nclass C {\n  fun run() {}\n  fun go() { exec(::run) }\n}\nfun top() { exec(::run) }\n".to_string(),
+            "C.go() ~ C.run(), top() ~ run()",
+        ),
+        (format!("{base}{child}"), "C.go() ~ Base.ping()"),
+        (format!("{child}{base}"), "C.go() ~ Base.ping()"),
+        (
+            format!("open class Root {{\n  fun ping() {{}}\n}}\nopen class Base : Root() {{\n  fun x() {{}}\n}}\n{child}"),
+            "C.go() ~ Root.ping()",
+        ),
+        (
+            format!("interface Base {{\n  fun ping() {{}}\n}}\n{}", child.replace("Base()", "Base")),
+            "C.go() ~ Base.ping()",
+        ),
+        (
+            format!("fun ping() {{}}\nclass D {{ fun ping() {{}} }}\n{base}{child}"),
+            "C.go() ~ Base.ping()",
+        ),
+        (
+            "class C {\n  val f = ::ping\n  fun ping() {}\n}\n".to_string(),
+            "C ~ C.ping()",
+        ),
+        // Another class's method is not in scope; a constructor and a class are no functions.
+        ("class D { fun ping() {} }\nfun go() { exec(::ping) }\n".to_string(), ""),
+        (
+            "class D\nfun go() { exec(::D); exec(D::class); exec(::missing) }\n".to_string(),
+            "",
+        ),
+        ("fun go() { exec(::go) }\n".to_string(), ""),
+        // One of two overloads, a local function, and an extension.
+        (
+            "class C {\n  fun a(x: Int) {}\n  fun a(x: String) {}\n  fun go() { exec(::a) }\n}\n".to_string(),
+            "",
+        ),
+        (format!("{IS_OK}fun go() {{\n  fun isOk(x: Int) = true\n  exec(::isOk)\n}}\n"), ""),
+        (
+            format!("{IS_OK}fun go() {{\n  isOk(1)\n  exec(::isOk)\n}}\n"),
+            "go() > isOk()",
+        ),
+    ] {
+        assert_eq!(kt(&src).join(", "), want, "{src}");
+    }
+}
+
+#[test]
+fn test_kotlin_function_references_across_files() {
+    let a = format!("package a\n{IS_OK}");
+    let b = "package b\nimport a.isOk\nclass D { fun isOk(x: Int) = false }\nfun go(xs: List<Int>) = xs.filter(::isOk)\n";
+    assert_eq!(
+        links(&[("A.kt", &a), ("B.kt", b)]),
+        ["B.kt:go() ~ A.kt:isOk()"]
+    );
+    let same = "package a\nfun go(xs: List<Int>) = xs.filter(::isOk)\n";
+    assert_eq!(
+        links(&[("A.kt", &a), ("B.kt", same)]),
+        ["B.kt:go() ~ A.kt:isOk()"]
+    );
+    let none = "package b\nfun go(xs: List<Int>) = xs.filter(::isOk)\n";
+    assert_eq!(links(&[("A.kt", &a), ("B.kt", none)]), [""; 0]);
+    let base = "package a\nopen class Base {\n  fun ping() {}\n}\n";
+    let child = "package b\nimport a.Base\nclass C : Base() {\n  fun go() { exec(::ping); exec(::isOk) }\n}\n";
+    let ok = format!("package b\n{IS_OK}");
+    assert_eq!(
+        links(&[("A.kt", base), ("B.kt", child), ("C.kt", &ok), ("D.kt", &a)]),
+        [
+            "B.kt:C.go() ~ A.kt:Base.ping()",
+            "B.kt:C.go() ~ C.kt:isOk()"
+        ]
+    );
+}
