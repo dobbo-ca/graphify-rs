@@ -319,3 +319,178 @@ fn a_factory_that_always_returns_new_types_its_result() {
         .collect();
     assert_eq!(typed, ["a()", "b()"], "{calls:?}");
 }
+
+const REPO: &str = "export class Repo { save() {} static staticSave() {} }";
+
+/// Who calls `Repo.staticSave()` of `repo.ts` in a file that holds `src`.
+fn static_callers(src: &str) -> Vec<String> {
+    let (_, calls) = graph(&[("repo.ts", REPO), ("a.ts", src)]);
+    calls.into_iter().map(|(s, _)| s).collect()
+}
+
+// Upstream 0.9.133 `test_ts_receiver_member_calls.py` (#5928).
+#[test]
+fn a_binding_of_the_name_hides_the_imported_class() {
+    for run in [
+        "export function run(Repo) { Repo.staticSave(); }",
+        "export function run(Repo: Missing) { Repo.staticSave(); }",
+        "export const run = (Repo) => { Repo.staticSave(); };",
+        "export function run() { const Repo = pick(); Repo.staticSave(); }",
+        "export function run(xs) { for (const Repo of xs) { Repo.staticSave(); } }",
+        "export function run(Repo) { xs.forEach(() => Repo.staticSave()); }",
+        "export function run() { try {} catch (Repo) { Repo.staticSave(); } }",
+        "export const run = function Repo() { Repo.staticSave(); };",
+        "export function run() { go(function Repo() { Repo.staticSave(); }); }",
+        "export function run() { go(function* Repo() { Repo.staticSave(); }); }",
+        "var Repo = pick();\nexport function run() { Repo.staticSave(); }",
+        "export var Repo = pick();\nexport function run() { Repo.staticSave(); }",
+        "function Repo() {}\nexport function run() { Repo.staticSave(); }",
+    ] {
+        let got = static_callers(&format!("import {{ Repo }} from './repo';\n{run}\n"));
+        assert!(got.is_empty(), "{run}: {got:?}");
+    }
+}
+
+#[test]
+fn a_name_that_can_be_the_class_still_binds() {
+    let run = "export function run() { Repo.staticSave(); }";
+    for src in [
+        format!("import {{ Repo }} from './repo';\n{run}"),
+        format!("import {{ Repo }} from './repo';\nfunction other(Repo) {{}}\n{run}"),
+        format!("const Repo = require('./repo').Repo;\n{run}"),
+        format!("const {{ Repo }} = require('./repo');\n{run}"),
+        format!("const lib = require('./repo');\nconst {{ Repo }} = lib;\nimport './repo';\n{run}"),
+        format!("import * as ns from './repo';\nconst Repo = ns.Repo;\n{run}"),
+        "import type { Repo } from './repo';\nexport async function run() { \
+         const { Repo } = await import('./repo'); Repo.staticSave(); }"
+            .to_string(),
+        // A decorator and a default value bind no name.
+        "import { Repo } from './repo';\nexport function run(a = Repo) { Repo.staticSave(); }"
+            .to_string(),
+    ] {
+        assert_eq!(static_callers(&src), ["run()"], "{src}");
+    }
+    let got = static_callers(
+        "import { Repo } from './repo';\n\
+         class S { constructor(@Inject(Repo) private r: any) { Repo.staticSave(); } }",
+    );
+    assert_eq!(got, ["S.constructor()"]);
+    // The class itself, inside it and in a namespace, and a member the file gives a value.
+    for (src, want) in [
+        (
+            "class Repo { static s() {} static run() { Repo.s(); } }",
+            call("Repo.run()", "Repo.s()"),
+        ),
+        (
+            "namespace N { export class Repo { static s() {} } export function run() { Repo.s(); } }",
+            call("run()", "Repo.s()"),
+        ),
+        (
+            "export const Api = {};\nApi.put = function () {};\nexport function run() { Api.put(); }",
+            call("run()", "Api.put()"),
+        ),
+    ] {
+        let (_, calls) = graph(&[("a.ts", src)]);
+        assert_eq!(calls, [want].into(), "{src}");
+    }
+}
+
+// Upstream 0.9.133 `test_capitalized_this_field_is_not_a_type_qualified_call` (#6124).
+#[test]
+fn a_capitalised_this_field_is_not_the_class_of_that_name() {
+    let (_, calls) = graph(&[
+        ("room.ts", "export class GameRoom { endGame() {} }"),
+        (
+            "manager.ts",
+            "import type { GameRoom } from './room';\n\
+             class Host { static endGame() {} }\n\
+             export class Manager {\n\
+               constructor(private Host: GameRoom) {}\n\
+               disconnect() { this.Host.endGame(); }\n\
+               direct() { Host.endGame(); }\n\
+             }\n\
+             export class Untyped { Host: any; run() { this.Host.endGame(); } }\n\
+             export function loose(this: any, Host: GameRoom) { this.Host.endGame(); }",
+        ),
+    ]);
+    assert_eq!(
+        calls,
+        [
+            call("Manager.disconnect()", "room.ts:GameRoom.endGame()"),
+            call("Manager.direct()", "Host.endGame()"),
+        ]
+        .into()
+    );
+}
+
+// Upstream 0.9.133 `test_ts_static_this_method_does_not_bind_instance_only_base_method` (#6056).
+#[test]
+fn an_inherited_member_of_a_static_this_is_static() {
+    let (_, calls) = graph(&[
+        (
+            "base.ts",
+            "export class Base { instanceOnly() {} static shared() {} }",
+        ),
+        (
+            "child.ts",
+            "import { Base } from './base';\n\
+             export class Child extends Base {\n\
+               static callInstance() { this.instanceOnly(); }\n\
+               static callStatic() { this.shared(); }\n\
+               run() { this.instanceOnly(); this.shared(); }\n\
+             }",
+        ),
+    ]);
+    assert_eq!(
+        calls,
+        [
+            call("Child.callStatic()", "base.ts:Base.shared()"),
+            call("Child.run()", "base.ts:Base.instanceOnly()"),
+        ]
+        .into()
+    );
+}
+
+// Upstream 0.9.133 `test_js_require_in_expression.py` (#5731, #5799).
+#[test]
+fn a_require_anywhere_in_a_function_is_the_functions_import() {
+    crate::extract::kinds::register_kinds();
+    let imports = |main: &str| {
+        let srcs = [
+            ("h.cjs", "module.exports = { name: 'h' };"),
+            ("main.cjs", main),
+        ];
+        let results: Vec<_> = srcs
+            .iter()
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let ext = resolve(&results, &srcs.map(|(f, _)| f.to_string()), 1);
+        let mut got: Vec<String> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "imports_from")
+            .map(|e| format!("{} {}", e.source, e.target))
+            .collect();
+        got.sort();
+        got
+    };
+    for body in [
+        "return require('./h.cjs');",
+        "use(require('./h.cjs'));",
+        "return [require('./h.cjs')];",
+        "require('./h.cjs');",
+        "const a = require('./h.cjs'); return a;",
+    ] {
+        let got = imports(&format!("function lazy() {{ {body} }}"));
+        assert_eq!(got, ["main_cjs_lazy h_cjs"], "{body}");
+    }
+    for top in [
+        "use(require('./h.cjs'));",
+        "const o = { f: require('./h.cjs') };",
+        "let g; g = require('./h.cjs').value;",
+    ] {
+        assert_eq!(imports(top), ["main_cjs h_cjs"], "{top}");
+    }
+    let none = "const mods = [require(name), require.resolve('./h.cjs'), o.require('./h.cjs')];";
+    assert_eq!(imports(none), Vec::<String>::new());
+}

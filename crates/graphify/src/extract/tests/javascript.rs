@@ -85,12 +85,8 @@ fn import_edges(srcs: &[(&str, &str)]) -> Vec<String> {
 #[test]
 fn test_js_import_forms_resolve_to_files() {
     crate::extract::kinds::register_kinds();
-    const CASES: [(&str, &str); 4] = [
+    const CASES: [(&str, &str); 3] = [
         ("require", "const lib = require('./lib');\n"),
-        (
-            "nested require",
-            "function f() {\n  return require(\"./lib\").x;\n}\n",
-        ),
         ("export star", "export * from './lib';\n"),
         ("export named", "export { thing } from './lib';\n"),
     ];
