@@ -922,3 +922,23 @@ fn test_python_underscore_def_two_levels_deep_ends() {
     let got = py_edges(&[("a.py", src)], &[Relation::CALLS]);
     assert_eq!(got, vec!["g() -calls-> x()"]);
 }
+
+// #371: the defs of a module and of each class are read once per file, and each by its own scope.
+#[test]
+fn test_python_return_annotations_of_two_scopes_371() {
+    let src = "class A:\n    def go(self): pass\n\nclass B:\n    def go(self): pass\n\n\
+               class K:\n    def make(self) -> A: pass\n    def f(self):\n        x = self.make()\n        x.go()\n\n\
+               class L:\n    def make(self) -> B: pass\n    def f(self):\n        x = self.make()\n        x.go()\n\n\
+               def make() -> B: pass\n\ndef one():\n    x = make()\n    x.go()\n\n\
+               def twice() -> A: pass\ndef twice() -> B: pass\n\ndef two():\n    x = twice()\n    x.go()\n";
+    let mut got = py_edges(&[("a.py", src)], &[Relation::CALLS]);
+    got.retain(|e| e.contains("go()"));
+    assert_eq!(
+        got,
+        [
+            "K.f() -calls-> A.go()",
+            "L.f() -calls-> B.go()",
+            "one() -calls-> B.go()"
+        ]
+    );
+}

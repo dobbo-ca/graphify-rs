@@ -5,6 +5,7 @@
 //! Go keeps `pyMods`, `pyTypeVars`, `pyOwn`, `pyBodies` and `jsLinked` on its one `builder`;
 //! here they are the fields of [`Py`], beside a `Builder`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
@@ -40,7 +41,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             js_linked: HashSet::new(),
             in_err: false,
             py_scope: Vec::new(),
-            py_scoped: HashSet::new(),
+            py_scoped: PyScoped::default(),
             py_marks: if py_is_test_module(rel) {
                 py_pytestmarks(root, src)
             } else {
@@ -154,8 +155,7 @@ struct Py<'t> {
     /// D-235: the nested classes (true) and the imports (false) each class body around the walk has
     /// so far, innermost last. A name in a class body sees those of that body alone.
     py_scope: Vec<HashMap<String, bool>>,
-    /// D-235: the nested classes an annotation of a method sees, by the start of its def.
-    py_scoped: HashSet<(u32, String)>,
+    py_scoped: PyScoped,
     /// D-236: the assignments of a test module to `pytestmark` or to a `parametrize` mark, each
     /// with the module or class around it.
     py_marks: Vec<(Node<'t>, Node<'t>)>,
@@ -484,7 +484,7 @@ impl<'t> Py<'t> {
             }
             self.py_refs(&mid, m, mdeco, src);
             for (t, _) in (self.py_scope.last().into_iter().flatten()).filter(|x| *x.1) {
-                self.py_scoped.insert((m.start_byte(), t.clone()));
+                self.py_scoped.classes.insert((m.start_byte(), t.clone()));
             }
             if mdeco.is_some_and(|d| py_is_property(d, src)) {
                 self.b.res.py_props.push(mid.clone());
@@ -692,7 +692,7 @@ impl<'t> Py<'t> {
         for (top, id) in std::mem::take(&mut self.py_tops) {
             let mut bound = HashSet::new();
             let mut local: HashMap<String, Vec<String>> = HashMap::new();
-            let mut mentions: Vec<(String, Loc)> = Vec::new();
+            let mut mentions: Vec<Node<'_>> = Vec::new();
             super::builder::walk(Some(top), |c| {
                 match c.kind() {
                     "import_statement" | "import_from_statement" => {
@@ -705,19 +705,7 @@ impl<'t> Py<'t> {
                         });
                         return false;
                     }
-                    "identifier" => {
-                        let skip = c.parent().is_some_and(|p| {
-                            let field = match p.kind() {
-                                "attribute" => "attribute",
-                                "keyword_argument" => "name",
-                                _ => return false,
-                            };
-                            p.child_by_field_name(field) == Some(c)
-                        });
-                        if !skip {
-                            mentions.push((node_text(c, src).into_owned(), line(c)));
-                        }
-                    }
+                    "identifier" => mentions.push(c),
                     "function_definition" | "class_definition" => {
                         py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
                     }
@@ -764,14 +752,29 @@ impl<'t> Py<'t> {
                 }
                 true
             });
-            for (name, loc) in mentions {
+            for c in mentions {
+                let name = node_text(c, src);
                 // An import of the def's own hides the module's.
-                let Some(from) = local.get(&name).or_else(|| module.get(&name)) else {
+                let Some(from) = local.get(&*name).or_else(|| module.get(&*name)) else {
                     continue;
                 };
-                if bound.insert(name.clone()) {
+                if bound.contains(&*name) {
+                    continue;
+                }
+                // The `b` of `a.b` and of `f(b=1)`. `parent()` walks down from the root, so ask
+                // it of the few names that an import binds.
+                let skip = c.parent().is_some_and(|p| {
+                    let field = match p.kind() {
+                        "attribute" => "attribute",
+                        "keyword_argument" => "name",
+                        _ => return false,
+                    };
+                    p.child_by_field_name(field) == Some(c)
+                });
+                if !skip {
+                    bound.insert(name.to_string());
                     let from = from.join(" ");
-                    self.b.ref_q(&id, &name, "uses", &from, loc);
+                    self.b.ref_q(&id, &name, "uses", &from, line(c));
                 }
             }
         }
@@ -1622,7 +1625,7 @@ fn py_local_typer<'t>(
     types: &mut HashMap<String, String>,
     src: &[u8],
     ret: &dyn Fn(Node<'_>) -> String,
-    scoped: &HashSet<(u32, String)>,
+    scoped: &PyScoped,
 ) -> Option<(Node<'t>, bool)> {
     let mut name: Option<Node<'t>> = None;
     match c.kind() {
@@ -1664,7 +1667,7 @@ fn py_local_typer<'t>(
         typ = String::new();
     } else if matches!(c.kind(), "typed_parameter" | "typed_default_parameter")
         && let Some(f) = c.parent().and_then(|p| p.parent())
-        && scoped.contains(&(f.start_byte(), typ.clone()))
+        && (scoped.classes).contains(&(f.start_byte(), typ.clone()))
     {
         typ.insert_str(0, PY_NESTED_RECV);
     }
@@ -1675,14 +1678,19 @@ fn py_local_typer<'t>(
 /// D-137: the class a call of `f` returns, from the return annotation of the one def of that
 /// name: a module-level def for `f()`, a method of the class around `func` for `self.f()`. A class
 /// `scoped` gives the def is marked as in [`py_local_typer`].
-fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &HashSet<(u32, String)>) -> String {
-    let (name, scope) = match f.kind() {
+fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
+    let mut memo = scoped.defs.borrow_mut();
+    let (name, defs) = match f.kind() {
+        // No class body starts at 0, so that is the key of the module.
         "identifier" => {
-            let mut top = func;
-            while let Some(p) = top.parent() {
-                top = p;
-            }
-            (node_text(f, src).into_owned(), top)
+            let defs = memo.entry(0).or_insert_with(|| {
+                let mut top = func;
+                while let Some(p) = top.parent() {
+                    top = p;
+                }
+                py_defs(top, src)
+            });
+            (node_text(f, src).into_owned(), defs)
         }
         "attribute"
             if f.child_by_field_name("object")
@@ -1695,30 +1703,50 @@ fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &HashSet<(u32, S
             let Some(body) = p.and_then(|k| k.child_by_field_name("body")) else {
                 return String::new();
             };
-            (field_text(f, "attribute", src), body)
+            let defs = (memo.entry(body.start_byte())).or_insert_with(|| py_defs(body, src));
+            (field_text(f, "attribute", src), defs)
         }
         _ => return String::new(),
     };
-    let mut found = Vec::new();
-    for i in 0..scope.named_child_count() {
-        let Some(mut d) = scope.named_child(i) else {
-            continue;
-        };
+    match defs.get(&name).map(Vec::as_slice) {
+        Some([d]) if scoped.classes.contains(d) => format!("{PY_NESTED_RECV}{}", d.1),
+        Some([(_, t)]) if PY_CLASS_NAME.match_string(t) => t.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The defs right in `scope`, a module or a class body, by name: the start and the return
+/// annotation of each.
+fn py_defs(scope: Node<'_>, src: &[u8]) -> PyDefs {
+    let mut out = PyDefs::new();
+    let mut kids = Vec::new();
+    scope.named_children(&mut kids);
+    for mut d in kids {
         if d.kind() == "decorated_definition" {
             let Some(x) = d.child_by_field_name("definition") else {
                 continue;
             };
             d = x;
         }
-        if d.kind() == "function_definition" && field_text(d, "name", src) == name {
-            found.push((d.start_byte(), field_text(d, "return_type", src)));
+        if d.kind() == "function_definition" {
+            (out.entry(field_text(d, "name", src)).or_default())
+                .push((d.start_byte(), field_text(d, "return_type", src)));
         }
     }
-    match found.as_slice() {
-        [d] if scoped.contains(d) => format!("{PY_NESTED_RECV}{}", d.1),
-        [(_, t)] if PY_CLASS_NAME.match_string(t) => t.clone(),
-        _ => String::new(),
-    }
+    out
+}
+
+/// [`py_defs`].
+type PyDefs = HashMap<String, Vec<(u32, String)>>;
+
+/// What [`py_local_typer`] and [`py_call_ret`] know of the file.
+#[derive(Default)]
+struct PyScoped {
+    /// D-235: the nested classes an annotation of a method sees, by the start of its def.
+    classes: HashSet<(u32, String)>,
+    /// The [`py_defs`] of each scope asked for so far, by its start: a scan of the module for
+    /// each `x = f()` is quadratic (#371).
+    defs: RefCell<HashMap<u32, PyDefs>>,
 }
 
 /// D-236: whether pytest collects the file (upstream `_python_is_test_module`).
@@ -2100,6 +2128,9 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], out: &mut PyShadows) {
             "as_pattern" => c.child_by_field_name("alias"),
             _ => None,
         };
+        if target.is_none() {
+            return true;
+        }
         let mut names = HashSet::new();
         py_plain_targets(target, src, &mut names);
         if let Some(value) = c
@@ -2319,12 +2350,12 @@ fn py_annotation_class(n: Node<'_>, src: &[u8]) -> Option<String> {
 /// D-236: the class the fixture `func` gives, as written (`X`, `mod.X`), or "" when that is not
 /// one class. A return annotation alone decides; else every `return` and `yield` of a value must
 /// name it, as `X()`, `mod.X()` or a local of one class.
-fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &HashSet<(u32, String)>) -> String {
+fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
     let class = |t: &str| PY_DOTTED_CLASS.match_string(t);
     let first = |t: &str| t.split('.').next().unwrap_or("").to_string();
     if let Some(ann) = func.child_by_field_name("return_type") {
         return py_annotation_class(ann, src)
-            .filter(|t| class(t) && !scoped.contains(&(func.start_byte(), first(t))))
+            .filter(|t| class(t) && !scoped.classes.contains(&(func.start_byte(), first(t))))
             .unwrap_or_default();
     }
     // The locals of the fixture's own scope, as py_local_typer types them; a parameter without
