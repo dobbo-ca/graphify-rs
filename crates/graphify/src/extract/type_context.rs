@@ -3,7 +3,7 @@
 //! reference then takes the context of its name on its line.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arborist::Node;
 
@@ -17,11 +17,78 @@ thread_local! {
     static NAMES: RefCell<Names> = RefCell::default();
 }
 
+/// What `note` asks of the name of a node kind, one bit for each question.
+mod is {
+    pub const SEEN: u16 = 1;
+    /// A body: the outer position ends here.
+    pub const BODY: u16 = 1 << 1;
+    pub const TYPE_ARGUMENTS: u16 = 1 << 2;
+    pub const TYPE_PARAMETER: u16 = 1 << 3;
+    pub const GENERIC_TYPE: u16 = 1 << 4;
+    pub const COMPONENTS: u16 = 1 << 5;
+    pub const PARAMETER_LIST: u16 = 1 << 6;
+    pub const TYPE_DECLARATION: u16 = 1 << 7;
+    pub const PARAMETER: u16 = 1 << 8;
+    pub const FIELD: u16 = 1 << 9;
+    pub const FUNCTION_TYPE: u16 = 1 << 10;
+    pub const FUNCTION: u16 = 1 << 11;
+    pub const CONSTRUCTOR: u16 = 1 << 12;
+    pub const FUNCTION_DECLARATION: u16 = 1 << 13;
+    pub const NAME: u16 = 1 << 14;
+}
+
+fn classify(kind: &str) -> u16 {
+    let has = |s: &str| kind.contains(s);
+    [
+        (
+            is::BODY,
+            matches!(
+                kind,
+                "block" | "body" | "compound_statement" | "statement_block" | "class_body"
+            ) || kind.ends_with("declaration_list"),
+        ),
+        (
+            is::TYPE_ARGUMENTS,
+            has("type_argument") || kind == "template_argument_list",
+        ),
+        (is::TYPE_PARAMETER, kind == "type_parameter"),
+        (is::GENERIC_TYPE, kind == "generic_type"),
+        (
+            is::COMPONENTS,
+            matches!(kind, "primary_constructor" | "class_parameters"),
+        ),
+        (
+            is::PARAMETER_LIST,
+            matches!(kind, "parameter_list" | "formal_parameters"),
+        ),
+        (
+            is::TYPE_DECLARATION,
+            matches!(
+                kind,
+                "class_declaration" | "struct_declaration" | "record_declaration"
+            ),
+        ),
+        (is::PARAMETER, has("parameter") && !has("type_parameter")),
+        (
+            is::FIELD,
+            has("field_declaration") || has("field_definition") || has("property"),
+        ),
+        (is::FUNCTION_TYPE, kind.ends_with("function_type")),
+        (is::FUNCTION, has("function") || has("method")),
+        (is::CONSTRUCTOR, has("constructor")),
+        (is::FUNCTION_DECLARATION, kind == "function_declaration"),
+        // PHP spells a type name `name`
+        (is::NAME, kind.ends_with("identifier") || kind == "name"),
+    ]
+    .iter()
+    .fold(is::SEEN, |all, &(bit, on)| if on { all | bit } else { all })
+}
+
 /// An enclosing node: where it ends and the context it gives.
 struct Open {
     end: u32,
     ctx: &'static str,
-    kind: &'static str,
+    kind: u16,
     /// Inside a function type of a typed position: the outer position names every type.
     frozen: bool,
     /// The line of the function whose signature this is in: the line its references carry.
@@ -36,93 +103,84 @@ const COMPONENTS: &str = "components";
 pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut stack: Vec<Open> = Vec::new();
     // The byte ranges that hold a function's return type.
-    let mut returns: HashSet<(u32, u32)> = HashSet::new();
+    let mut returns: Vec<(u32, u32)> = Vec::new();
+    // `classify` by symbol: a tree has many nodes of few kinds.
+    let mut kinds = [0u16; 1024];
     root.preorder(|n| {
         while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
             stack.pop();
         }
-        let kind = n.kind();
+        let kind = match kinds.get_mut(n.symbol() as usize) {
+            Some(k) => {
+                if *k == 0 {
+                    *k = classify(n.kind());
+                }
+                *k
+            }
+            None => classify(n.kind()),
+        };
         let (mut ctx, parent, mut frozen, mut func) = stack
             .last()
-            .map_or(("", "", false, None), |o| (o.ctx, o.kind, o.frozen, o.func));
-        if matches!(
-            kind,
-            "block" | "body" | "compound_statement" | "statement_block" | "class_body"
-        ) || kind.ends_with("declaration_list")
-        {
+            .map_or(("", 0, false, None), |o| (o.ctx, o.kind, o.frozen, o.func));
+        if kind & is::BODY != 0 {
             ctx = "";
             frozen = false;
             func = None;
-        } else if kind.contains("type_argument")
-            || kind == "template_argument_list"
+        } else if kind & is::TYPE_ARGUMENTS != 0
             // Python spells the arguments of `list[X]` as a type parameter
-            || (kind == "type_parameter" && parent == "generic_type")
+            || (kind & is::TYPE_PARAMETER != 0 && parent & is::GENERIC_TYPE != 0)
         {
             ctx = "generic_arg";
         } else if frozen {
-        } else if matches!(kind, "primary_constructor" | "class_parameters")
-            || matches!(kind, "parameter_list" | "formal_parameters")
-                && matches!(
-                    parent,
-                    "class_declaration" | "struct_declaration" | "record_declaration"
-                )
+        } else if kind & is::COMPONENTS != 0
+            || kind & is::PARAMETER_LIST != 0 && parent & is::TYPE_DECLARATION != 0
         {
             ctx = COMPONENTS;
         } else if returns.contains(&(n.start_byte(), n.end_byte())) {
             ctx = "return_type";
-        } else if matches!(ctx, "" | "field")
-            && kind.contains("parameter")
-            && !kind.contains("type_parameter")
-        {
+        } else if matches!(ctx, "" | "field") && kind & is::PARAMETER != 0 {
             ctx = "parameter_type";
-        } else if ctx.is_empty()
-            && (kind.contains("field_declaration")
-                || kind.contains("field_definition")
-                || kind.contains("property"))
-        {
+        } else if ctx.is_empty() && kind & is::FIELD != 0 {
             ctx = "field";
         }
-        if !ctx.is_empty() && kind.ends_with("function_type") {
+        if !ctx.is_empty() && kind & is::FUNCTION_TYPE != 0 {
             frozen = true;
         }
-        if !frozen && (kind.contains("function") || kind.contains("method")) {
+        if !frozen && kind & is::FUNCTION != 0 {
+            // starts only grow: a range that ends before this node matches no later one
+            returns.retain(|r| r.1 >= n.start_byte());
             for field in ["return_type", "result", "returns", "type"] {
                 if let Some(t) = n.child_by_field_name(field) {
-                    returns.insert((t.start_byte(), t.end_byte()));
+                    returns.push((t.start_byte(), t.end_byte()));
                 }
             }
         }
         // Kotlin has no field for it: the type after the value parameters.
-        if kind == "function_declaration" {
+        if kind & is::FUNCTION_DECLARATION != 0 {
             let after = (0..n.child_count())
                 .filter_map(|i| n.child(i))
                 .skip_while(|c| c.kind() != "function_value_parameters")
                 .skip(1)
                 .take_while(|c| c.kind() != "function_body");
             if let Some(t) = { after }.find(|c| c.kind().ends_with("_type")) {
-                returns.insert((t.start_byte(), t.end_byte()));
+                returns.push((t.start_byte(), t.end_byte()));
             }
         }
         // The outermost node of a signature: C has a `function_declarator` inside its
         // `function_definition`.
-        if ["function", "method", "constructor"]
-            .iter()
-            .any(|k| kind.contains(k))
-        {
+        if kind & (is::FUNCTION | is::CONSTRUCTOR) != 0 {
             func = func.or_else(|| Some(line(n)));
         }
-        stack.push(Open {
-            end: n.end_byte(),
-            ctx,
-            kind,
-            frozen,
-            func,
-        });
-        // PHP spells a type name `name`
-        if !ctx.is_empty()
-            && n.child_count() == 0
-            && (kind.ends_with("identifier") || kind == "name")
-        {
+        // The next node starts at the end of a leaf or after it, so a leaf never encloses.
+        if n.child_count() > 0 {
+            stack.push(Open {
+                end: n.end_byte(),
+                ctx,
+                kind,
+                frozen,
+                func,
+            });
+        } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
             NAMES.with_borrow_mut(|m| {
@@ -157,6 +215,34 @@ pub(super) fn apply(refs: &mut [TypeRef]) {
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         if let Some(ctx) = last_of.get(&(t.from_id.clone(), t.name.clone())) {
             t.context.clone_from(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bits of a kind are the answers of the name rules, and every kind has at least `SEEN`.
+    #[test]
+    fn a_kind_is_classified_by_its_name() {
+        for (kind, bits) in [
+            ("declaration_list", is::BODY),
+            ("template_argument_list", is::TYPE_ARGUMENTS),
+            ("type_parameter", is::TYPE_PARAMETER),
+            ("type_parameters", 0),
+            ("formal_parameters", is::PARAMETER_LIST | is::PARAMETER),
+            ("public_field_definition", is::FIELD),
+            ("function_type", is::FUNCTION_TYPE | is::FUNCTION),
+            (
+                "function_declaration",
+                is::FUNCTION | is::FUNCTION_DECLARATION,
+            ),
+            ("constructor_declaration", is::CONSTRUCTOR),
+            ("type_identifier", is::NAME),
+            ("(", 0),
+        ] {
+            assert_eq!(classify(kind), is::SEEN | bits, "{kind}");
         }
     }
 }
