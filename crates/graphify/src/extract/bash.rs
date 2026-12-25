@@ -1,5 +1,6 @@
 //! Port of `bash.go`. Filled by graphify-rs-ihc.35.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -9,7 +10,7 @@ use arborist_grammars::bash;
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::Result;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Relation, line as model_line, rel};
+use crate::model::{Confidence, Edge, Loc, Relation, line as model_line, rel};
 
 /// Go `bashFuncKinds` (`bash.go:43`): the mask of `function_definition`.
 static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
@@ -32,7 +33,11 @@ pub(super) fn extract_bash_with(
         // Collect all function names first so a command that invokes a script is not
         // mistaken for one, and a forward-defined function still shadows a runner.
         let funcs = collect_bash_funcs(root, src);
-        let set = collect_bash_sets(root, src);
+        let set = BashSets {
+            values: collect_bash_sets(root, src),
+            root,
+            calls: OnceCell::new(),
+        };
         // D-184: upstream's entry node `<name> script` (`extractors/bash.py:389-393`).
         let entry = format!("{}__entry", b.file_id);
         let label = format!("{} script", gostd::filepath::base(rel));
@@ -59,6 +64,15 @@ fn unquote(s: &str) -> &str {
     s.trim_matches(['`', '"', '\''])
 }
 
+/// What a script assigns and calls.
+struct BashSets<'t> {
+    /// See [`collect_bash_sets`].
+    values: HashMap<String, String>,
+    root: Node<'t>,
+    /// See [`bash_args`].
+    calls: OnceCell<HashMap<String, Vec<Vec<String>>>>,
+}
+
 /// Go `collectBashFuncs`: the function names defined anywhere in the file.
 fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mask = *BASH_FUNC_KINDS
@@ -77,15 +91,19 @@ fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
 
 /// D-238: the variables the file may point away from the script's own directory: assigned
 /// anything but a spelling of it, a `for`, a bare `local`/`declare`, `unset`, or a non-empty
-/// `${V:=d}` / `${V:-d}` default. #926: each with the one file name its values end in, else "".
+/// `${V:=d}` / `${V:-d}` default. #926: each with its one value, or `/` and the one file name its
+/// values end in, else "".
 // ponytail: `read V` and `printf -v V` are not seen.
 fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     let mut set = HashMap::new();
     let mut insert = |name: String, value: &str| {
-        let file = unquote(value).rsplit('/').next().unwrap_or("");
-        let old = set.entry(name).or_insert_with(|| file.to_string());
-        if old != file {
-            old.clear();
+        let file = |v: &str| unquote(v).rsplit('/').next().unwrap_or("").to_string();
+        let old = set.entry(name).or_insert_with(|| value.to_string());
+        if old != value {
+            *old = match file(value) {
+                f if !f.is_empty() && f == file(old) => format!("/{f}"),
+                _ => String::new(),
+            };
         }
     };
     n.preorder(|c| {
@@ -178,7 +196,7 @@ fn bash_items(
     n: Node<'_>,
     src: &[u8],
     funcs: &HashSet<String>,
-    set: &HashMap<String, String>,
+    set: &BashSets<'_>,
     // D-145: file-scope variables holding a directory relative to the script's own.
     mut vars: HashMap<String, String>,
 ) {
@@ -291,7 +309,7 @@ fn bash_command(
     caller_id: &str,
     funcs: &HashSet<String>,
     vars: &HashMap<String, String>,
-    set: &HashMap<String, String>,
+    set: &BashSets<'_>,
 ) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
@@ -311,16 +329,20 @@ fn bash_command(
         let unknown = spec
             .split('$')
             .skip(1)
-            .any(|v| set.contains_key(bash_var_name(v.trim_start_matches('{')).0));
-        let spec = if unknown {
-            // #926: only the name of the file is left, as evidence for a call.
-            let var = spec.trim_start_matches(['$', '{']).trim_end_matches('}');
-            let file = set
-                .get(var)
-                .map_or_else(|| gostd::path::base(&spec), String::clone);
-            format!("$/{file}")
+            .any(|v| (set.values).contains_key(bash_var_name(v.trim_start_matches('{')).0));
+        // #926: what is known of the files is left, as evidence for a call.
+        let found = if unknown || spec.match_indices('$').any(|(i, _)| i > 0) {
+            bash_sourced(n, src, &b.file, vars, set)
         } else {
-            spec
+            Vec::new()
+        };
+        let spec = match found.split_first() {
+            Some((first, more)) => {
+                more.iter().for_each(|s| bash_evidence(b, s, line(n)));
+                first.clone()
+            }
+            None if unknown => format!("$/{}", gostd::path::base(&spec)),
+            None => spec,
         };
         // D-107: a spec that leaves the scan root is dropped, not bound.
         if !spec.is_empty() && !leaves_root(&b.file, &spec) {
@@ -337,6 +359,22 @@ fn bash_command(
             }
         }
         return;
+    }
+    // #926: Bats `load helper` sources `helper.bash` beside the script.
+    if name == "load" && !funcs.contains("load") {
+        let word = first_arg(n, src).replace(['"', '\''], "");
+        let dirs = ["$BATS_TEST_DIRNAME/", "${BATS_TEST_DIRNAME}/"];
+        let path = dirs.iter().find_map(|d| word.strip_prefix(d));
+        let path = path.unwrap_or(&word);
+        let ext = if path.ends_with(".bash") || path.ends_with(".sh") {
+            ""
+        } else {
+            ".bash"
+        };
+        if !path.is_empty() && !path.contains('$') && !path.starts_with('/') {
+            let file = gostd::path::join(&[&gostd::path::dir(&b.file), path]);
+            bash_evidence(b, &format!("$/./{file}{ext}"), line(n));
+        }
     }
     // A command whose name shadows a defined function is that function, not a
     // program invoking another script: skip the script-invocation edge (#1756).
@@ -376,6 +414,175 @@ fn bash_command(
     }
     if !caller_id.is_empty() {
         b.call(caller_id, &name, line(n));
+    }
+}
+
+/// #926: records that the script sources `spec` (see [`bash_sourced`]), which draws no edge.
+fn bash_evidence(b: &mut Builder, spec: &str, loc: Loc) {
+    b.imp(spec, loc);
+    if let Some(im) = b.res.imps.last_mut() {
+        im.from_import = true;
+        im.up = vec![String::new()];
+    }
+}
+
+/// #926: what is known of the files that the `source` command `n` reads when its path has
+/// variables: each value of a `for` around it, each argument in the calls of the function
+/// around it, and else what the file assigns. `$/lib/x.sh` is the one script `x.sh`,
+/// of several the one with that path,
+/// `$/lib/*.sh` the scripts of the one such directory, and `$/./lib/*.sh` those of that path from
+/// the root. A `$` in a name stands for text that is not known: any one of the files.
+// ponytail: `while read`, an array, a `$(ls)`, a `[ab]` and a `{a,b}` name no file.
+fn bash_sourced(
+    n: Node<'_>,
+    src: &[u8],
+    file: &str,
+    vars: &HashMap<String, String>,
+    set: &BashSets<'_>,
+) -> Vec<String> {
+    let mut words = vec![first_arg(n, src).replace(['"', '\''], "")];
+    for up in std::iter::successors(n.parent(), |p| p.parent()) {
+        match up.kind() {
+            "for_statement" => {
+                let var = field_text(up, "variable", src);
+                let vals = (0..up.named_child_count()).filter_map(|i| up.named_child(i));
+                let vals: Vec<String> = vals
+                    .filter(|v| !matches!(v.kind(), "variable_name" | "do_group"))
+                    .map(|v| node_text(v, src).replace(['"', '\''], ""))
+                    .collect();
+                words = (words.iter())
+                    .flat_map(|w| bash_put(w, &var, &vals))
+                    .collect();
+            }
+            "function_definition" => {
+                let calls = set.calls.get_or_init(|| bash_args(set.root, src));
+                let calls = calls.get(&field_text(up, "name", src));
+                for i in 1..=9 {
+                    let args = calls.into_iter().flatten().filter_map(|c| c.get(i - 1));
+                    let args: Vec<String> = args.cloned().collect();
+                    words = (words.iter())
+                        .flat_map(|w| bash_put(w, &i.to_string(), &args))
+                        .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        let found = bash_pattern(w, file, vars, set);
+        out.extend(found.filter(|f| !out.contains(f)));
+    }
+    out
+}
+
+/// `word` with each of `vals` for the variable `var`; `word` itself when it has no `$var` or
+/// there are no values.
+fn bash_put(word: &str, var: &str, vals: &[String]) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut rest = word;
+    while let Some(i) = rest.find('$') {
+        let after = &rest[i + 1..];
+        let (name, end) = match after.strip_prefix('{') {
+            Some(b) => (b.split('}').next().unwrap_or(b), 2),
+            None if var.parse::<u8>().is_ok() && after.starts_with(var) => (var, 0),
+            None => (bash_var_name(after).0, 0),
+        };
+        let last = parts.len() - 1;
+        parts[last].push_str(&rest[..i]);
+        if name == var {
+            parts.push(String::new());
+            rest = after.get(name.len() + end..).unwrap_or("");
+        } else {
+            parts[last].push('$');
+            rest = after;
+        }
+    }
+    if parts.len() == 1 || vals.is_empty() {
+        return vec![word.to_string()];
+    }
+    let last = parts.len() - 1;
+    parts[last].push_str(rest);
+    vals.iter().map(|v| parts.join(v)).collect()
+}
+
+/// The arguments of each command of the file `root`, by the name of the command.
+fn bash_args(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<Vec<String>>> {
+    let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    root.preorder(|c| {
+        if c.kind() == "command" {
+            let args = (0..c.named_child_count()).filter_map(|i| c.named_child(i));
+            let args = args.filter(|a| a.kind() != "command_name");
+            let args = args.map(|a| node_text(a, src).replace(['"', '\''], ""));
+            let calls = out.entry(field_text(c, "name", src)).or_default();
+            calls.push(args.collect());
+        }
+        true
+    });
+    out
+}
+
+/// The spec of [`bash_sourced`] for one path.
+fn bash_pattern(
+    mut path: String,
+    file: &str,
+    vars: &HashMap<String, String>,
+    set: &BashSets<'_>,
+) -> Option<String> {
+    let mut exact = false;
+    // A value can start with a variable too.
+    for _ in 0..4 {
+        let Some(r) = path.strip_prefix('$') else {
+            break;
+        };
+        let (name, rest) = if r.starts_with('(') {
+            ("", &r[r.rfind(')')? + 1..])
+        } else if let Some(b) = r.strip_prefix('{') {
+            let (v, rest) = b.split_once('}')?;
+            (bash_var_name(v).0, rest)
+        } else {
+            bash_var_name(r)
+        };
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            break;
+        }
+        let value = set.values.get(name).filter(|v| !v.is_empty());
+        let dir = vars.get(name).filter(|_| !set.values.contains_key(name));
+        path = if let Some(dir) = dir {
+            exact = true;
+            gostd::path::join(&[&gostd::path::dir(file), dir, &rest[rest.len().min(1)..]])
+        } else if let Some(v) = value {
+            format!("{}{rest}", v.replace(['"', '\''], ""))
+        } else {
+            rest.to_string()
+        };
+    }
+    let mut known = String::new();
+    let mut rest = path.trim_start_matches("./").trim_start_matches('/');
+    while let Some((head, r)) = rest.split_once('$') {
+        known.push_str(head);
+        known.push('$');
+        rest = match r.strip_prefix('{') {
+            Some(b) => b.split_once('}').filter(|(v, _)| !v.contains('$'))?.1,
+            None if r.starts_with('(') => return None,
+            None if r.starts_with(|c: char| c.is_ascii_digit() || "@*#".contains(c)) => &r[1..],
+            None => bash_var_name(r).1,
+        };
+    }
+    known.push_str(rest);
+    let (dir, base) = known.rsplit_once('/').unwrap_or(("", &known));
+    if base.is_empty()
+        || known.contains(['?', '[', '{', '}', '(', ')', '`', '\\', '~', ' ', '\n'])
+        || known.split('/').any(|s| s == "..")
+    {
+        return None;
+    }
+    if exact {
+        Some(format!("$/./{known}"))
+    } else {
+        let named = |d: &str| !d.is_empty() && !d.contains(['*', '$']);
+        let ok = named(base) || dir.split('/').any(named);
+        ok.then(|| format!("$/{known}"))
     }
 }
 

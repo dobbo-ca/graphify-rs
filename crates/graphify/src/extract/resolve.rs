@@ -67,6 +67,8 @@ pub(crate) struct Corpus {
     py_modules: std::sync::OnceLock<HashMap<String, Vec<(String, bool)>>>,
     headers: std::sync::OnceLock<HashMap<String, Vec<String>>>,
     named: std::sync::OnceLock<HashMap<String, Vec<String>>>,
+    /// The shell scripts by the name of their directory.
+    scripts: OnceLock<HashMap<String, Vec<String>>>,
     dirs: std::sync::OnceLock<HashSet<String>>,
     pub(super) workspaces: Workspaces,
 }
@@ -178,6 +180,43 @@ impl Corpus {
             idx
         });
         named.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// #926: the shell scripts that the path `pat` matches, where `*` and `$` in a name stand for any
+    /// text: from the root for `./lib/*.sh`, else below the one directory that has such files.
+    fn scripts(&self, pat: &str) -> Vec<String> {
+        let exact = pat.strip_prefix("./");
+        let segs: Vec<&str> = exact.unwrap_or(pat).split('/').collect();
+        let dirs = self.scripts.get_or_init(|| {
+            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            for f in self.files.iter().filter(|f| langfamily::of(f) == "shell") {
+                let dir = f.rsplit('/').nth(1).unwrap_or("");
+                idx.entry(dir.to_string()).or_default().push(f.clone());
+            }
+            idx
+        });
+        let dir = segs.iter().rev().nth(1).copied().unwrap_or("");
+        let any = dir.contains(['*', '$']);
+        let one = dirs.get(dir).filter(|_| !any);
+        let all = dirs.values().filter(|_| any).flatten();
+        let mut below = None;
+        let mut out = Vec::new();
+        for f in one.into_iter().flatten().chain(all) {
+            let parts: Vec<&str> = f.split('/').collect();
+            let Some(at) = parts.len().checked_sub(segs.len()) else {
+                continue;
+            };
+            if exact.is_some() && at > 0 || !segs.iter().zip(&parts[at..]).all(|(p, s)| glob(p, s))
+            {
+                continue;
+            }
+            if *below.get_or_insert_with(|| parts[..at].join("/")) != parts[..at].join("/") {
+                return Vec::new();
+            }
+            out.push(f.clone());
+        }
+        out.sort();
+        out
     }
 
     /// The Python files named `stem` in any directory.
@@ -986,6 +1025,8 @@ fn resolve_all(
     let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     let mut external: HashMap<Key2, bool> = HashMap::new();
     let mut sh_sources: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut sh_maybe: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut sh_found: HashMap<&str, Vec<String>> = HashMap::new();
     let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
     let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
@@ -1005,13 +1046,31 @@ fn resolve_all(
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
             if langfamily::of(&r.file) == "shell" {
-                let of = sh_sources.entry(r.file.as_str()).or_default();
+                let pat = im.spec.strip_prefix("$/").unwrap_or("");
+                // A `$` in it: one of these files, and which is not known.
+                let of = if pat.contains('$') {
+                    &mut sh_maybe
+                } else {
+                    &mut sh_sources
+                };
+                let of = of.entry(r.file.as_str()).or_default();
                 of.extend(t.iter().cloned());
-                // `. "$LIB/api.sh"`: the one script of that name.
-                if t.is_empty() {
+                if let Some(path) = pat.strip_prefix("./").filter(|p| !p.contains(['*', '$'])) {
+                    of.extend(Some(path.to_string()).filter(|p| corpus.contains(p)));
+                } else if pat.contains(['*', '$']) {
+                    let found = sh_found.entry(pat);
+                    of.extend(found.or_insert_with(|| corpus.scripts(pat)).iter().cloned());
+                } else if t.is_empty() {
+                    // `. "$ROOT/lib/api.sh"`: the one script of that name, or of that path.
                     let named = corpus.named(&path::base(&im.spec)).iter();
-                    let mut named = named.filter(|f| langfamily::of(f) == "shell");
-                    if let (Some(f), None) = (named.next(), named.next()) {
+                    let mut named: Vec<_> =
+                        named.filter(|f| langfamily::of(f) == "shell").collect();
+                    if let (2.., Some((_, tail))) = (named.len(), im.spec.split_once('/')) {
+                        named.retain(|f| {
+                            (f.strip_suffix(tail)).is_some_and(|d| d.is_empty() || d.ends_with('/'))
+                        });
+                    }
+                    if let [f] = named[..] {
                         of.push(f.clone());
                     }
                 }
@@ -2655,7 +2714,9 @@ fn resolve_all(
         kt_ext: &kt_ext,
         private: &private,
         sh_sources: &sh_sources,
+        sh_maybe: &sh_maybe,
         sh_sourcers: OnceLock::new(),
+        sh_reach: Mutex::default(),
         stubs: &py_stubs,
         inner: &inner,
         owner: &owner,
@@ -5842,8 +5903,13 @@ struct Binder<'a, 'j> {
     private: &'a HashSet<&'a str>,
     /// #926: a shell script to the files it sources.
     sh_sources: &'a HashMap<&'a str, Vec<String>>,
-    /// The reverse of `sh_sources`.
+    /// A shell script to the files of which it sources some.
+    sh_maybe: &'a HashMap<&'a str, Vec<String>>,
+    /// The reverse of `sh_sources` and `sh_maybe`.
     sh_sourcers: OnceLock<HashMap<&'a str, Vec<&'a str>>>,
+    /// The files that scripts source, directly or not, and with `true` those that a script that
+    /// sources one of them, directly or not, does.
+    sh_reach: Mutex<HashMap<(bool, Vec<&'a str>), Arc<HashSet<&'a str>>>>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -5904,7 +5970,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// #926: the files whose functions the shell script `file` can call: those it sources,
     /// those they source in turn, and those of a script that sources `file`. The nearest of the
     /// three that has the function decides.
-    fn sh_scopes(&self, file: &str) -> [HashSet<&'a str>; 3] {
+    fn sh_scopes(&self, file: &str) -> [Arc<HashSet<&'a str>>; 3] {
         fn closure<'s>(
             from: Vec<&'s str>,
             next: impl Fn(&str) -> Vec<&'s str>,
@@ -5923,19 +5989,32 @@ impl<'a, 'j> Binder<'a, 'j> {
         };
         let by = self.sh_sourcers.get_or_init(|| {
             let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
-            for f in self.sh_sources.keys() {
-                for t in sources(f) {
+            for (f, of) in self.sh_sources.iter().chain(self.sh_maybe) {
+                for t in of {
                     by.entry(t).or_default().push(f);
                 }
             }
+            by.values_mut().for_each(|of| of.sort_unstable());
             by
         });
         let sourcers = |f: &str| by.get(f).cloned().unwrap_or_default();
-        let around = closure(sourcers(file), sourcers);
+        // Many files have the same sources or the same sourcers.
+        let mut memo = (self.sh_reach.lock()).unwrap_or_else(PoisonError::into_inner);
+        let mut reach = |up: bool, from: Vec<&'a str>| -> Arc<HashSet<&'a str>> {
+            let set = memo.entry((up, from)).or_insert_with_key(|(up, from)| {
+                let from = if *up {
+                    closure(from.clone(), sourcers).into_iter().collect()
+                } else {
+                    from.clone()
+                };
+                closure(from, sources).into()
+            });
+            set.clone()
+        };
         [
-            sources(file).into_iter().collect(),
-            closure(sources(file), sources),
-            closure(around.into_iter().collect(), sources),
+            Arc::new(sources(file).into_iter().collect()),
+            reach(false, sources(file)),
+            reach(true, sourcers(file)),
         ]
     }
 
@@ -6707,7 +6786,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
-            let sh_scopes: OnceCell<[HashSet<&str>; 3]> = OnceCell::new();
+            let sh_scopes: OnceCell<[Arc<HashSet<&str>>; 3]> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -11558,6 +11637,31 @@ pub(crate) fn workspace_target(im: &Imp, corpus: &Corpus) -> String {
     let spec = js_spec_path(&im.file, &im.spec);
     let t = corpus.workspaces.resolve(&im.file, spec, corpus);
     if t == im.file { String::new() } else { t }
+}
+
+/// Whether `name` is `pat`, where a `*` or `$` stands for any text. As in a shell, neither gives a
+/// hidden file.
+fn glob(pat: &str, name: &str) -> bool {
+    let (first, last) = match (pat.split_once(['*', '$']), pat.rsplit_once(['*', '$'])) {
+        (Some((a, _)), Some((_, z))) => (a, z),
+        _ => return pat == name,
+    };
+    if first.is_empty() && name.starts_with('.') {
+        return false;
+    }
+    let Some(mut rest) = name.strip_prefix(first).and_then(|r| r.strip_suffix(last)) else {
+        return false;
+    };
+    let mid = pat
+        .get(first.len() + 1..pat.len() - last.len() - 1)
+        .unwrap_or("");
+    mid.split(['*', '$']).all(|p| match rest.split_once(p) {
+        Some((_, r)) => {
+            rest = r;
+            true
+        }
+        None => p.is_empty(),
+    })
 }
 
 /// The directories whose angle includes are the system's.
