@@ -172,3 +172,34 @@ fn diagnose_text_drops_control_characters_from_ids() {
     assert!(text.contains("\n  - [2Jx -> y edges=2 "), "{text:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// #793: Python's `json` reads `NaN` and `±Infinity`, so `diagnose` does too.
+#[test]
+fn diagnose_reads_nan_and_infinity() {
+    let dir = std::env::temp_dir().join(format!("graphify-diagnose-nan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("g.json"),
+        r#"{"nodes":[{"id":"a"},{"id":"b"}],
+"links":[{"source":"a","target":"b","weight":NaN},{"source":"a","target":"b","weight":-Infinity},
+{"source":"a","target":"b","context":"NaN","weight":Infinity}]}"#,
+    )
+    .unwrap();
+    let text = graphify(&dir, &["diagnose", "multigraph", "--graph", "g.json"]);
+    assert!(text.contains("raw_edges: 3"), "{text}");
+    for bad in [
+        r#"{"nodes":[-NaN]}"#,
+        r#"{"nodes":[1NaN]}"#,
+        r#"{NaN:1}"#,
+        r#"{"a":"\"#,
+    ] {
+        std::fs::write(dir.join("bad.json"), bad).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_graphify"))
+            .args(["diagnose", "multigraph", "--graph", "bad.json"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
