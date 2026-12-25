@@ -7345,7 +7345,9 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                     if cs_bare.is_some_and(|(ids, _)| !contains(&ids, &tgt))
-                        || c.recv.is_empty() && self.cs.explicit(&tgt)
+                        || c.recv.is_empty()
+                            && (self.cs.explicit(&tgt)
+                                || self.cs.not_own(&c.caller_id, &c.callee, &tgt))
                     {
                         tgt.clear();
                     }

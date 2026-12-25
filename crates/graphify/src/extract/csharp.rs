@@ -573,6 +573,10 @@ impl Ex<'_> {
             return;
         };
         for m in kids(body) {
+            // #870: an initializer runs when the type or an instance is set up.
+            for v in cs_init_values(m) {
+                self.cs_calls(v, &type_id, &fields, &tps);
+            }
             match m.kind() {
                 "field_declaration" => {
                     for v in named(m) {
@@ -759,7 +763,11 @@ impl Ex<'_> {
         let src = self.src;
         // #442: a bare call of the method's own name whose arguments its parameters cannot take
         // calls another function. Outside a type the overloads share one node.
-        let own_name = field_text(fn_node, "name", src);
+        let own_name = if cs_is_value(fn_node) {
+            String::new()
+        } else {
+            field_text(fn_node, "name", src)
+        };
         let (low, arity, variadic) = cs_shape(fn_node.child_by_field_name("parameters"), src);
         let mut skip = tps.clone();
         skip.extend(self.own_nested.iter().cloned());
@@ -993,6 +1001,10 @@ impl Ex<'_> {
         let mut values: HashMap<String, String> = HashMap::new();
         for m in kids(body) {
             cs_field(&mut values, m, &tps, src);
+            for v in cs_init_values(m) {
+                self.cs_nested_calls(v, &type_id, &path);
+                self.cs_calls(v, &type_id, &HashMap::new(), &tps);
+            }
             unseen |= m.kind() == "method_declaration" && cs_explicit(m);
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
@@ -1423,7 +1435,7 @@ fn cs_recv(
             }
             match inner.kind() {
                 "this" | "this_expression" => {
-                    return cs_named(&node_text(f, src), at, type_at);
+                    return cs_named(&node_text(f, src), THIS_FIELD, type_at);
                 }
                 "identifier" => {
                     let t = type_at(&node_text(inner, src), at);
@@ -1537,6 +1549,9 @@ struct CsScope<'f> {
     locals: HashMap<String, Vec<(u32, u32)>>,
 }
 
+/// Where `type_at` reads the field, whatever local hides its name: `this.x`.
+const THIS_FIELD: u32 = 0;
+
 impl CsScope<'_> {
     /// D-392: whether `name` at byte `at` is a local, a parameter or a local function.
     fn local(&self, name: &str, at: u32) -> bool {
@@ -1567,7 +1582,7 @@ impl CsScope<'_> {
             j -= 1;
         }
         if j < 0 {
-            if self.poison.contains(name) {
+            if self.poison.contains(name) && at != THIS_FIELD {
                 return String::new();
             }
             return self.fields.get(name).cloned().unwrap_or_default();
@@ -1619,14 +1634,26 @@ fn cs_scope_of<'f>(
         poison: HashSet::new(),
         locals: HashMap::new(),
     };
+    let value = cs_is_value(fn_node);
+    // A property or indexer has no `body` field: its whole node is the scope.
+    let body = (!value)
+        .then(|| fn_node.child_by_field_name("body"))
+        .flatten()
+        .unwrap_or(fn_node);
     let bind = |s: &mut CsScope, name: &str, typ: &str, scope: Node<'_>, elem: &str| {
         if name.is_empty() {
             return;
         }
         let elem_name = format!("{name}[]");
         for (k, v) in [(name, typ), (elem_name.as_str(), elem)] {
+            // A lambda or a block hides the field only inside itself (#870).
             if let Some(f) = fields.get(k)
                 && f != v
+                && (scope.start_byte(), scope.end_byte()) == (body.start_byte(), body.end_byte())
+                && !matches!(
+                    scope.kind(),
+                    "lambda_expression" | "anonymous_method_expression"
+                )
             {
                 s.poison.insert(k.to_string());
             }
@@ -1657,18 +1684,19 @@ fn cs_scope_of<'f>(
         }
     };
     let mut loops: Vec<Loop<'_>> = Vec::new();
-    // A property or indexer has no `body` field: its whole node is the scope.
-    let body = fn_node.child_by_field_name("body").unwrap_or(fn_node);
-    bind_params(&mut s, fn_node.child_by_field_name("parameters"), body);
-    for p in fn_node
-        .child_by_field_name("parameters")
-        .into_iter()
-        .flat_map(named)
-    {
+    let params = (!value)
+        .then(|| fn_node.child_by_field_name("parameters"))
+        .flatten();
+    bind_params(&mut s, params, body);
+    for p in params.into_iter().flat_map(named) {
         s.declare(field_text(p, "name", src), body);
     }
     // (node, scope, D-392: scope of the locals), popped in preorder.
-    let mut stack: Vec<_> = kids(body).map(|c| (c, body, body)).collect();
+    let mut stack: Vec<_> = if value {
+        vec![(body, body, body)]
+    } else {
+        kids(body).map(|c| (c, body, body)).collect()
+    };
     stack.reverse();
     while let Some((n, mut scope, mut names)) = stack.pop() {
         cs_declare(&mut s, n, names, src);
@@ -1677,7 +1705,7 @@ fn cs_scope_of<'f>(
         }
         match n.kind() {
             k if is_type_decl(k) => continue,
-            "lambda_expression" => {
+            "lambda_expression" | "anonymous_method_expression" => {
                 let ps = n.child_by_field_name("parameters");
                 match ps {
                     Some(ps) if ps.kind() == "implicit_parameter" => {
@@ -1744,14 +1772,22 @@ fn cs_scope_of<'f>(
                     && name.kind() == "identifier"
                 {
                     let typ = cs_recv_type(n.child_by_field_name("type"), src);
-                    bind(&mut s, &node_text(name, src), &typ, scope, "");
+                    let name = node_text(name, src);
+                    // Its scope is a branch, not all of `scope`.
+                    if fields.get(name.as_ref()).is_some_and(|f| *f != typ) {
+                        s.poison.insert(name.to_string());
+                    }
+                    bind(&mut s, &name, &typ, scope, "");
                 }
             }
             _ => {}
         }
         if matches!(
             n.kind(),
-            "block" | "lambda_expression" | "local_function_statement"
+            "block"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+                | "local_function_statement"
         ) {
             scope = n;
         }
@@ -3134,6 +3170,34 @@ fn cs_mask(src: &[u8]) -> (Vec<u8>, Vec<bool>) {
     (m, dirs)
 }
 
+/// Upstream 0.9.133 `_csharp_initializer_values` (#6262, #870): each `= value` of the field, event
+/// or property declaration `m`. A property's `=> value` runs on every read: it is a body.
+fn cs_init_values(m: Node<'_>) -> Vec<Node<'_>> {
+    match m.kind() {
+        "property_declaration" => m
+            .child_by_field_name("value")
+            .filter(|v| v.kind() != "arrow_expression_clause")
+            .into_iter()
+            .collect(),
+        "field_declaration" | "event_field_declaration" => named(m)
+            .filter(|v| v.kind() == "variable_declaration")
+            .flat_map(named)
+            .filter(|d| d.kind() == "variable_declarator")
+            .filter_map(|d| {
+                kids(d)
+                    .skip_while(|k| k.kind() != "=")
+                    .find(|k| k.is_named() && k.kind() != "comment")
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the calls of `n` are those of an initializer value, not of a declaration's body.
+fn cs_is_value(n: Node<'_>) -> bool {
+    !n.kind().ends_with("_declaration") && n.kind() != "local_function_statement"
+}
+
 #[cfg(test)]
 #[path = "tests/csharp.rs"]
 mod csharp_tests;
@@ -3169,6 +3233,9 @@ mod csharp_ext_methods_tests;
 #[cfg(test)]
 #[path = "tests/csharp_bare_calls.rs"]
 mod csharp_bare_calls_tests;
+#[cfg(test)]
+#[path = "tests/csharp_initializers.rs"]
+mod csharp_initializers_tests;
 
 #[cfg(test)]
 #[path = "tests/csharp_overloads.rs"]
@@ -3181,6 +3248,9 @@ mod csharp_qualified_recv_tests;
 /// The nodes holding the calls of a method, property or indexer: its `body`, or else its accessor
 /// lists and expression bodies.
 fn cs_bodies(fn_node: Node<'_>) -> Vec<Node<'_>> {
+    if cs_is_value(fn_node) {
+        return vec![fn_node];
+    }
     match fn_node.child_by_field_name("body") {
         Some(body) => vec![body],
         None => kids(fn_node)
