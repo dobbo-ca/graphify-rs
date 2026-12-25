@@ -596,9 +596,10 @@ fn resolve_all(
         .collect();
     let mut value: HashSet<Text> = HashSet::new();
     let mut nested: HashSet<Text> = HashSet::new();
-    // D-394: see `Def::inner` and `Def::is_static`.
+    // D-394: see `Def::inner`, `Def::is_static` and `Def::extension`.
     let mut kt_inner: HashSet<&str> = HashSet::new();
     let mut kt_static: HashSet<&str> = HashSet::new();
+    let mut kt_ext: HashSet<&str> = HashSet::new();
     let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
     // out: a name alone reaches none, and one there would tie with the top-level definition meant.
@@ -620,6 +621,9 @@ fn resolve_all(
                 }
                 if d.is_static {
                     kt_static.insert(&d.id);
+                }
+                if d.extension {
+                    kt_ext.insert(&d.id);
                 }
                 // D-242: nor does one reach the members of a Java anonymous class; D-394: nor a
                 // nested Kotlin type or its members.
@@ -1132,9 +1136,17 @@ fn resolve_all(
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    // D-394: the superclass of each Kotlin type, as its name is written there.
+    // D-394: the superclass of each Kotlin and Java type, as its name is written there.
     let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
-    let kt_member = |k: &str, n: &str| unique(ids(&methods, &format!("{k}\0{n}")), is_type);
+    let kt_member = |k: &str, n: &str| {
+        let key = format!("{k}\0{n}");
+        let id = unique(ids(&methods, &key), is_type);
+        if id.is_empty() {
+            unique(ids(&java_types, &key), |_| true)
+        } else {
+            id
+        }
+    };
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1320,7 +1332,12 @@ fn resolve_all(
             let kt_type = if kt_in {
                 let bases = kt_bases.get_or_init(|| {
                     let mut m: HashMap<String, Vec<String>> = HashMap::new();
-                    for r in results.iter().filter(|r| is_kotlin(&r.file)) {
+                    let mut in_java: HashMap<&str, Vec<String>> = HashMap::new();
+                    for (k, v) in &java_types {
+                        let name = k.split('\0').nth(1).unwrap_or_default();
+                        in_java.entry(name).or_default().extend_from_slice(v);
+                    }
+                    for r in results.iter().filter(|r| is_jvm(&r.file)) {
                         for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
                             let path = [t.qual.as_str(), &t.name].join(".");
                             let path = path.trim_start_matches('.');
@@ -1332,6 +1349,11 @@ fn resolve_all(
                                 && kt_import(&t.name, r, &fqn, true, kt_member).is_none()
                             {
                                 id = unique(ids(&global, &t.name), is_type);
+                                // A Java base is recorded without its qualifier (`Box.Item`).
+                                if id.is_empty() && !is_kotlin(&r.file) {
+                                    let all = in_java.get(t.name.as_str());
+                                    id = unique(all.map_or(&[][..], Vec::as_slice), |_| true);
+                                }
                             }
                             if !id.is_empty() {
                                 m.entry(t.from_id.clone()).or_default().push(id);
@@ -1344,17 +1366,14 @@ fn resolve_all(
                 let none = HashSet::new();
                 let on = |k: &str, n: &str| {
                     let sets = [&nested, &none];
-                    self_target_where(k, n, false, &methods, bases, &none, sets, &is_type)
+                    let id = self_target_where(k, n, false, &methods, bases, &none, sets, &is_type);
+                    if !id.is_empty() || java_types.is_empty() {
+                        return id;
+                    }
+                    self_target(k, n, false, &java_types, bases, &none, sets)
                 };
-                // One inherited from a Java type has no def, so no reference binds to it.
-                let java = |k| {
-                    let sets = [&none, &none];
-                    !self_target(k, &t.name, false, &java_types, bases, &none, sets).is_empty()
-                };
-                let java =
-                    bare && !java_types.is_empty() && kt_scopes(&t.from_id, &owner).any(java);
                 let top = |n: &str| {
-                    if (kt_base || !bare) && !java {
+                    if kt_base || !bare {
                         kt_top_type(n, r, &fqn, &id_file, on)
                     } else {
                         String::new()
@@ -1362,13 +1381,19 @@ fn resolve_all(
                 };
                 let path = [t.qual.as_str(), &t.name].join(".");
                 let id = kt_path(path.trim_start_matches('.'), &t.from_id, &owner, on, top);
-                if !bare || !id.is_empty() {
+                let id = if !bare || !id.is_empty() {
                     Some(id)
-                } else if java {
-                    Some(String::new())
                 } else {
                     kt_import(&t.name, r, &fqn, false, on)
-                }
+                };
+                // One nested in a Java type has no def, so no reference binds to it.
+                id.map(|id| {
+                    if id_file.contains_key(&id) {
+                        id
+                    } else {
+                        String::new()
+                    }
+                })
             } else {
                 None
             };
@@ -2174,6 +2199,7 @@ fn resolve_all(
         nested: &nested,
         kt_inner: &kt_inner,
         kt_static: &kt_static,
+        kt_ext: &kt_ext,
         stubs: &py_stubs,
         inner: &inner,
         owner: &owner,
@@ -4542,6 +4568,8 @@ struct Binder<'a, 'j> {
     kt_inner: &'a HashSet<&'a str>,
     /// D-394: the Kotlin `object`s and the functions of the companions.
     kt_static: &'a HashSet<&'a str>,
+    /// D-394: the Kotlin extension functions that a type declares.
+    kt_ext: &'a HashSet<&'a str>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -4769,7 +4797,7 @@ impl<'a> Binder<'a, '_> {
         if tgt.is_empty() && known {
             // An extension function (`fun Box.Item.f()`) records no receiver: by the path token.
             tgt = by_name(&|id| {
-                text(self.owner, id).is_empty()
+                (text(self.owner, id).is_empty() || self.kt_ext.contains(id))
                     && !is_type(id)
                     && is_kotlin(text(self.id_file, id))
                     && qual_has(self.quals, id, q)

@@ -318,6 +318,7 @@ impl Builder {
             id: (&mid).into(),
             name: mname.into(),
             file: (&self.file).into(),
+            extension: (0..m.child_count()).any(|i| m.child(i).is_some_and(|c| c.kind() == ".")),
             ..Def::default()
         });
         self.kt_signature(&mid, m, &scope.skip, src);

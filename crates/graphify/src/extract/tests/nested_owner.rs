@@ -944,6 +944,31 @@ fn test_kotlin_extension_function_on_a_nested_type() {
     assert_eq!(none, set(&[]));
 }
 
+/// #433 (D-394): so does an extension that the type around, its companion or its interface declares;
+/// an ordinary method of the name does not.
+#[test]
+fn test_kotlin_member_extension_function_on_a_nested_type() {
+    let calls = |file: &str, src: &str| kt_edges(&[(file, src)], &["calls"]);
+    let kind = "class KindHolder {\n enum class Kind { X, Y }\n fun Kind.isOp() {}\n fun check(k: Kind) {\n  k.isOp()\n }\n}\n";
+    let want = ["kind_kt_kindholder_check calls kind_kt_kindholder_isop"];
+    assert_eq!(calls("Kind.kt", kind), set(&want));
+    let nullable = kind.replace("fun Kind.", "private fun <T> KindHolder.Kind?.");
+    assert_eq!(calls("Kind.kt", &nullable), set(&want));
+    let state = "class StateBox {\n class State\n companion object {\n  fun State.render() {}\n }\n fun check(k: State) {\n  k.render()\n }\n}\n";
+    assert_eq!(
+        calls("State.kt", state),
+        set(&["state_kt_statebox_check calls state_kt_statebox_render"])
+    );
+    let vm = "interface Labels {\n fun Vm.State.label() {}\n}\nclass Vm : Labels {\n class State {\n  fun x() {}\n }\n fun show(s: State) {\n  s.label()\n }\n}\n";
+    assert_eq!(
+        calls("State.kt", vm),
+        set(&["state_kt_vm_show calls state_kt_labels_label"])
+    );
+    // `close` is one of a base outside the corpus.
+    let plain = "class Holder {\n class State : Ext()\n fun close(s: State) {\n  s.close()\n }\n fun end(s: State) {\n  s.close()\n }\n}\n";
+    assert_eq!(calls("State.kt", plain), set(&[]));
+}
+
 /// #433 (D-394): a nested type calls through a type nested in a Java type of the corpus, by path, by
 /// import or as a declared type, and not through a namesake of it.
 #[test]
@@ -1022,6 +1047,40 @@ fn test_kotlin_nested_reference_to_an_inherited_type() {
             .any(|e| e.starts_with("sub") && e.contains("b_kt_item")),
         "{got:?}"
     );
+}
+
+/// #433 (D-394): a type inherited from a Java superclass of a Java superclass goes before a
+/// top-level namesake too: a reference to it is a stub.
+#[test]
+fn test_kotlin_nested_reference_to_a_type_of_a_farther_java_base() {
+    let base = "package p;\npublic class JBase {\n public static class Item {\n  public void size() {}\n }\n}\n";
+    let sub = "package p;\npublic class JSub extends JBase { }\n";
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let user = "package p\nclass K : JSub() {\n class In {\n  fun f(i: Item) {\n   i.size()\n  }\n }\n class Own : Item() {\n  fun go() {\n   size()\n  }\n }\n}\n";
+    let edges = |base: &str, sub: &str, user: &str| {
+        let srcs = [
+            ("JBase.java", base),
+            ("JSub.java", sub),
+            ("Item.kt", item),
+            ("Use.kt", user),
+        ];
+        let mut got = kt_edges(&srcs, &["calls", "references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_") && !e.contains(" use_kt"));
+        got
+    };
+    let want = set(&["use_kt_k_in_f calls jbase_java_jbase_item_size"]);
+    assert_eq!(edges(base, sub, user), want);
+    // Java types nested in Java types, a qualified base.
+    let base = base.replace("JBase {", "Box {\n public static class JBase {") + "}\n";
+    let sub =
+        "package p;\npublic class Out {\n public static class JSub extends Box.JBase { }\n}\n";
+    let got = edges(&base, sub, &user.replace("JSub()", "Out.JSub()"));
+    assert!(!got.iter().any(|e| e.contains(" item_kt")), "{got:?}");
+    // The nearest type around that has the name.
+    let near = "package p\nclass Top {\n open class Item\n class K : JBase() {\n  class In : Item()\n }\n}\n";
+    let base = "package p;\npublic class JBase {\n public static class Item {}\n}\n";
+    let got = kt_edges(&[("JBase.java", base), ("Use.kt", near)], &["inherits"]);
+    assert!(!got.iter().any(|e| e.ends_with("top_item")), "{got:?}");
 }
 
 /// #433 (D-394): below 64 levels a nested type has a node only for the calls of its initializers,
