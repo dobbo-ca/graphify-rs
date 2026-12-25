@@ -239,6 +239,10 @@ pub fn isolated_nodes(g: &Graph) -> Vec<&String> {
         .collect()
 }
 
+/// The searches of [`betweenness`] that run at once. Each holds about 32 bytes per node, so a
+/// machine with many cores must not have one for each.
+const MAX_SEARCHES: usize = 8;
+
 /// Normalized betweenness centrality by node position (Brandes, undirected, unweighted), as
 /// networkx. Above [`SAMPLE_ABOVE`] nodes only [`SAMPLES`] sources are searched: evenly spaced
 /// ones, where upstream draws them with Python's seeded generator (D-467).
@@ -250,7 +254,7 @@ fn betweenness(g: &Graph) -> Vec<f64> {
     // Each search has its own state; the scores are added in the order of the sources, so the sums
     // do not depend on the threads. A small graph is not worth a thread.
     let workers = if n > SAMPLE_ABOVE {
-        std::thread::available_parallelism().map_or(1, |w| w.get())
+        std::thread::available_parallelism().map_or(1, |w| w.get().min(MAX_SEARCHES))
     } else {
         1
     };
