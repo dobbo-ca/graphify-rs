@@ -1031,6 +1031,29 @@ fn resolve_all(
         targets.push(per);
     }
     drop(node_ids);
+    // #927: `use A\B\C;` imports the class of that full name.
+    let php_types = php_types(results);
+    let mut php_imps: Vec<Edge> = Vec::new();
+    for r in results.iter().filter(|r| langfamily::of(&r.file) == "php") {
+        let mut seen: HashSet<Text> = HashSet::new();
+        for im in r.imps.iter().filter(|im| im.binds.is_empty()) {
+            let [id] = php_class(&php_types, &im.spec, &r.file)[..] else {
+                continue;
+            };
+            jvm_hit.insert(k2(&r.file, &im.spec));
+            if text(&id_file, &id) != r.file && seen.insert(id) {
+                php_imps.push(Edge {
+                    source: (&im.file_id).into(),
+                    target: id,
+                    relation: Relation::IMPORTS,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&im.file),
+                    source_location: im.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
     let (imp_nodes, imp_edges) = import_edges(results, &targets, &jvm_hit, &corpus, &cs_decls);
     drop(targets);
@@ -1507,8 +1530,15 @@ fn resolve_all(
             let is_ref = matches!(t.relation.as_str(), "references" | "embeds" | "calls");
             let name = t.name;
             let ext = to_lower(lang_ext(&t.file));
-            let qual_files = ext == ".java" || ext == ".php";
+            let qual_files = ext == ".java";
             let php_new = t.relation == "calls";
+            let php = !php_new && langfamily::of(&t.file) == "php";
+            // #927: the class of the full name, or `None` for a plain name that its namespace
+            // lacks, which binds by name.
+            let php_id = (php && !t.qual.is_empty())
+                .then(|| php_class(&php_types, &t.qual, &t.file))
+                .filter(|ids| t.qual.starts_with('\\') || !ids.is_empty())
+                .map(|ids| disambiguate(&ids, &t.file, &id_file, &imported));
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
             // A supertype or a type position names a type; a decorator can name a function.
             let cands = |ids: &[Text], name: &str| -> Vec<Text> {
@@ -1516,7 +1546,7 @@ fn resolve_all(
                 if is_ref && !t.deco {
                     ids = keep(&ids, is_type);
                 }
-                // `org.x.Bar`, `\\Ext\\Lib\\Base`: only a type whose file or directory has the
+                // `org.x.Bar`: only a type whose file or directory has the
                 // name of the last qualifier is meant.
                 if php_new {
                     // #869: `new Foo` names the one full name PHP gives it.
@@ -1530,7 +1560,7 @@ fn resolve_all(
                         equal_fold(ns.get(id).copied().unwrap_or_default(), &t.qual)
                     });
                 } else if qual_files && !t.qual.is_empty() {
-                    let q = to_lower(&t.qual[t.qual.rfind(['.', '\\']).map_or(0, |i| i + 1)..]);
+                    let q = to_lower(&t.qual[t.qual.rfind('.').map_or(0, |i| i + 1)..]);
                     ids = keep(&ids, |id| {
                         let f = text(&id_file, id);
                         to_lower(&stem_name(f)) == q || to_lower(&path::base(&path::dir(f))) == q
@@ -1641,7 +1671,7 @@ fn resolve_all(
                 tgt.clone_from(id);
             } else if let Some(id) = jvm_id {
                 tgt.clone_from(id);
-            } else if let Some(id) = py_type {
+            } else if let Some(id) = py_type.or(php_id) {
                 tgt = id;
                 stub_only = true;
             } else if js && is_ref && !t.deco {
@@ -2620,6 +2650,7 @@ fn resolve_all(
         new_pos: &new_pos,
         refd: &refd,
         jvm_imp: &jvm_imp,
+        php_types: &php_types,
         fqn: &fqn,
         java_types: &java_types,
         jovl: &jovl,
@@ -2731,6 +2762,7 @@ fn resolve_all(
         }
     }
     edges.push(jvm_edges);
+    edges.push(php_imps);
     edges.push(jm.edges(&mut |s: &str| file_of(s)));
     edges.push(py_syms);
     edges.push(rs_syms);
@@ -5805,6 +5837,8 @@ struct Binder<'a, 'j> {
     refd: &'a HashSet<Key2>,
     /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
     jvm_imp: &'a HashMap<Key2, String>,
+    /// #927: see [`php_types`].
+    php_types: &'a PhpTypes,
     /// The top-level types of the Java and Kotlin files by `pkg.Type`.
     fqn: &'a HashMap<String, Vec<String>>,
     /// D-394: the types nested in a Java type, by owner and name.
@@ -6578,6 +6612,7 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
         let mut kept: HashMap<String, Vec<Text>> = HashMap::new(); // callee\0qualifier
         let mut bare_js: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_php: HashMap<String, Vec<Text>> = HashMap::new();
         let mut bare_go: HashMap<String, Vec<Text>> = HashMap::new();
         let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
@@ -7192,6 +7227,24 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
                     let mut cls: Vec<Text> = ids2(self.local, typed_file, typed).to_vec();
+                    // #927: PHP gives the full name ([`php_class`]). A plain one that its
+                    // namespace lacks is the last segment, below; `Foo::m()` then binds by name.
+                    let php = langfamily::of(&r.file) == "php";
+                    let php_static =
+                        php && !c.recv.starts_with('$') && self_recv(&c.recv).is_none();
+                    let php_cls = if php {
+                        php_class(self.php_types, typed, &r.file)
+                    } else {
+                        Vec::new()
+                    };
+                    let php_sure = php && (typed.starts_with('\\') || !php_cls.is_empty());
+                    let typed = if php { php_last(typed) } else { typed };
+                    if php {
+                        cls = match php_sure || php_static {
+                            true => php_cls,
+                            false => ids2(self.local, &r.file, typed).to_vec(),
+                        };
+                    }
                     // #863: the import of the name says which class it is.
                     let by_import = (cls.is_empty()
                         && typed_file == r.file
@@ -7216,7 +7269,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // #347, D-234: PHP has no import of a class; its one class of the corpus
                     // by that name, as upstream.
                     // ponytail: the name matches by case, upstream folds it.
-                    if cls.is_empty() && langfamily::of(&r.file) == "php" {
+                    if cls.is_empty() && php && !php_sure && !php_static {
                         cls = keep(ids(self.global, typed), |id| {
                             langfamily::of(text(id_file, id)) == "php"
                         });
@@ -7244,8 +7297,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                                 k,
                                 &c.callee,
                                 // `parent::m()` in a PHP closure (#869).
-                                sup && langfamily::of(&r.file) == "php",
-                                self.typed_methods,
+                                sup && php,
+                                // D-144: with those of the traits.
+                                if php {
+                                    self.methods
+                                } else {
+                                    self.typed_methods
+                                },
                                 self.supers,
                                 self.open_super,
                                 [self.nested, self.stubs],
@@ -7274,6 +7332,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                             continue;
                         }
                         tgt.clone_from(&hits[0]);
+                        if php_static {
+                            conf = Confidence::EXTRACTED;
+                        }
+                    }
+                    // The class is known and has no such method: the name alone is no evidence.
+                    if php_sure && cls.len() < 2 && tgt.is_empty() {
+                        continue;
                     }
                     if rust && rs_typed && cls.len() == 1 && hits.is_empty() {
                         let rs = &self.rs_crates;
@@ -7521,6 +7586,17 @@ impl<'a, 'j> Binder<'a, 'j> {
                             bare_rs.insert(c.callee.clone(), self.rs_named(&all));
                         }
                         rs_bare = bare_rs.get(&c.callee);
+                    }
+                    if c.recv.is_empty() && fam == "php" {
+                        // #927: `f()` and `\f()` name no method.
+                        let free = |id: &str| text(owner, id).is_empty();
+                        here = Cow::Owned(keep(&here, free));
+                        all = Cow::Borrowed(
+                            bare_php
+                                .entry(c.callee.clone())
+                                .or_insert_with(|| keep(&all, free))
+                                .as_slice(),
+                        );
                     }
                     if c.recv.is_empty() && langfamily::of(&r.file) == "jsts" {
                         // A bare JS/TS call names no class method; a member of an exported
@@ -9352,6 +9428,45 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
         }
     }
     owner
+}
+
+/// #927: the PHP types by lower-case full name: the id and the file of each.
+type PhpTypes = HashMap<String, Vec<(Text, Text)>>;
+
+fn php_types(results: &[Cow<'_, Result>]) -> PhpTypes {
+    let mut out = PhpTypes::new();
+    for r in (results.iter()).filter(|r| langfamily::of(&r.file) == "php") {
+        // The label of a function is `f()`, of a method `T.m()`.
+        let types: HashSet<(&str, &str)> = (r.nodes.iter())
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for d in (r.defs.iter()).filter(|d| types.contains(&(d.id.as_str(), d.name.as_str()))) {
+            let full = to_lower(&format!("{}\\{}", d.mods, d.name));
+            let at = out.entry(full.trim_start_matches('\\').into()).or_default();
+            if !at.contains(&(d.id, d.file)) {
+                at.push((d.id, d.file));
+            }
+        }
+    }
+    out
+}
+
+/// #927: the types of the full name `name`, a leading `\\` aside; those of `file` when it has one.
+fn php_class(types: &PhpTypes, name: &str, file: &str) -> Vec<Text> {
+    let all = types
+        .get(&to_lower(name.trim_start_matches('\\')))
+        .map_or(&[][..], Vec::as_slice);
+    let own = |own: bool| {
+        let ids = all.iter().filter(|(_, f)| !own || f == file);
+        ids.map(|(id, _)| *id).collect::<Vec<_>>()
+    };
+    let here = own(true);
+    if here.is_empty() { own(false) } else { here }
+}
+
+/// The last segment of a PHP name.
+fn php_last(name: &str) -> &str {
+    name.rsplit('\\').next().unwrap_or(name)
 }
 
 /// 0gc.95 (D-144): a PHP type has the methods of the traits it uses (nearest `use` first,

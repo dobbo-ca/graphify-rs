@@ -45,6 +45,18 @@ impl Cx {
         }
     }
 
+    /// #927: the full name of the class written as `name`, with a leading `\\` when a `use` or a
+    /// qualifier spells it out: it is that class or none of the corpus. A plain name is the class
+    /// of its namespace, else a guess is left to the resolver.
+    fn class_ref(&self, name: &str) -> String {
+        let full = self.full_name(name);
+        if name.contains('\\') || self.uses.contains_key(&to_lower(name)) {
+            format!("\\{full}")
+        } else {
+            full
+        }
+    }
+
     /// The class imports of a `use` declaration, from its text: `use A\B, C as D;`,
     /// `use A\{B, C as D};`.
     fn import(&mut self, text: &str) {
@@ -88,7 +100,7 @@ pub(crate) fn extract_php(rel: &str, src: &[u8]) -> Option<Result> {
 /// Go `phpItems`: handles each statement directly under `n` (the program root or a
 /// namespace_definition body), going into braced namespace blocks. Go recurses into a namespace
 /// body in the middle of its loop; the explicit stack keeps that order. Any other statement is
-/// searched for closures (B45).
+/// searched for closures (B45) and for the declarations in it (#927).
 fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     let mut stack: Vec<(Node<'_>, u32)> = vec![(n, 0)];
     while let Some(top) = stack.last_mut() {
@@ -150,7 +162,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     if let Some(d) = b.res.defs.last_mut() {
         d.mods = cx.ns.as_str().into();
     }
-    php_bases(b, &type_id, n, src);
+    php_bases(b, cx, &type_id, n, src);
 
     let Some(body) = n.child_by_field_name("body") else {
         return;
@@ -158,7 +170,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     for i in 0..body.child_count() {
         let Some(m) = body.child(i) else { continue };
         if m.kind() == "property_declaration" {
-            php_type_refs(b, &type_id, m.child_by_field_name("type"), src);
+            php_type_refs(b, cx, &type_id, m.child_by_field_name("type"), src);
         }
         if matches!(m.kind(), "const_declaration" | "property_declaration") {
             php_consts(cx, &type_id, Some(m), src);
@@ -206,15 +218,21 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
 /// Go `phpUse`: records the qualified path of each clause in a `use` declaration as an import
 /// (e.g. `use App\Models\User;` records App\Models\User).
 fn php_use(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+    let other = |n: Node<'_>| kids(n).any(|c| matches!(c.kind(), "function" | "const"));
     for i in 0..n.child_count() {
         let Some(c) = n.child(i) else { continue };
         if c.kind() != "namespace_use_clause" {
             continue;
         }
+        let class = !other(n) && !other(c);
         for j in 0..c.child_count() {
             let Some(nm) = c.child(j) else { continue };
             if nm.kind() == "qualified_name" || nm.kind() == "name" {
                 b.imp(&node_text(nm, src), line(n));
+                // #927: `use function f` names no class.
+                if let Some(im) = b.res.imps.last_mut().filter(|_| !class) {
+                    im.binds = vec!["function".into()];
+                }
                 break;
             }
         }
@@ -232,13 +250,21 @@ fn php_construct(name: &str) -> bool {
 /// Go `phpCallKinds` (`php.go:117`).
 static PHP_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 
+const PHP_TYPES: [&str; 4] = [
+    "class_declaration",
+    "interface_declaration",
+    "trait_declaration",
+    "enum_declaration",
+];
+
 /// The kinds `php_closures` looks for (B45).
 static PHP_CLOSURE_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// B45: a node for every `function () {}` and `fn () =>` under `n`, in document order, with the
 /// calls of its body (a nested closure's excepted) credited to it. A closure passed to a routing
 /// call is named `VERB /path`, any other `{closure#N}`; both are labelled `name()`. `owner` is the
-/// class and the method around them.
+/// class and the method around them. #927: a function or a type declared there (`if
+/// (!function_exists('f')) { function f() {} }`) is one of the file.
 fn php_closures(
     b: &mut Builder,
     cx: &mut Cx,
@@ -249,6 +275,17 @@ fn php_closures(
     let mask = *PHP_CLOSURE_KINDS.get().expect("register_kinds");
     let mut rebinds = None;
     walk_kinds(n, mask, |c| {
+        match c.kind() {
+            "function_definition" => {
+                php_func(b, cx, c, src);
+                return false;
+            }
+            k if PHP_TYPES.contains(&k) => {
+                php_type(b, cx, c, src);
+                return false;
+            }
+            _ => {}
+        }
         let name = php_route_name(c, src).unwrap_or_else(|| {
             cx.closures += 1;
             format!("{{closure#{}}}", cx.closures)
@@ -676,7 +713,8 @@ fn php_const_edges(b: &mut Builder, cx: Cx) {
 
 /// Go `phpCalls`: walks a function/method body and records each call site. Direct calls (`f()`),
 /// method calls (`$x->f()`, `$x?->f()`), and static calls (`C::f()`) all record the trailing
-/// simple name. A closure is its own caller (B45), so its body is left to `php_closures`; a
+/// simple name. A closure is its own caller (B45), and so is a function declared in the body
+/// (#927), so theirs are left to `php_closures`; a
 /// `Scope::MEMBER` is a reference from the caller (B46). `owner` is the type enclosing a closure
 /// caller: a `$this`/`self`/`static`/`parent` receiver that names it is
 /// recorded with that type, since the closure has no type of its own for the resolver to look up.
@@ -694,7 +732,8 @@ fn php_calls(
     let mask = *PHP_CALL_KINDS.get().expect("register_kinds");
     walk_kinds(body, mask, |c| {
         match c.kind() {
-            "anonymous_function" | "arrow_function" => return false,
+            "anonymous_function" | "arrow_function" | "function_definition" => return false,
+            k if PHP_TYPES.contains(&k) => return false,
             "class_constant_access_expression" => {
                 if let Some(name) = php_const_scope(c, src) {
                     cx.consts.push((caller_id.to_string(), name, line(c)));
@@ -728,7 +767,15 @@ fn php_calls(
                             _ => false,
                         }
                     {
-                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", o.name);
+                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", cx.full_name(o.name));
+                    } else if c.child_by_field_name("scope").is_some_and(|s| {
+                        // #927: `Foo::m()`.
+                        matches!(s.kind(), "name" | "qualified_name")
+                    }) && !matches!(
+                        to_lower(&recv).as_str(),
+                        "self" | "static" | "parent"
+                    ) {
+                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", cx.class_ref(&recv));
                     }
                     // #347: `$g->m()` or `$this->g->m()` with `g` written down as one class.
                     if c.kind() != "scoped_call_expression"
@@ -736,7 +783,7 @@ fn php_calls(
                             .child_by_field_name("object")
                             .and_then(|o| cx.recv_types.get(&o.end_byte()))
                     {
-                        recv = format!("{TS_TYPED_RECV}{t}\0{recv}");
+                        recv = format!("{TS_TYPED_RECV}{}\0{recv}", cx.class_ref(t));
                     }
                     b.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                 }
@@ -834,7 +881,7 @@ fn php_declared(n: Node<'_>, src: &[u8]) -> Option<String> {
         };
         (c.kind() == "named_type")
             .then(|| kids(c).find(|c| matches!(c.kind(), "name" | "qualified_name")))?
-            .map(|c| php_last(c, src))
+            .map(|c| node_text(c, src).into_owned())
     })
 }
 
@@ -842,7 +889,7 @@ fn php_declared(n: Node<'_>, src: &[u8]) -> Option<String> {
 fn php_new_class(n: Node<'_>, src: &[u8]) -> Option<String> {
     (n.kind() == "object_creation_expression")
         .then(|| kids(n).find(|c| matches!(c.kind(), "name" | "qualified_name")))?
-        .map(|c| php_last(c, src))
+        .map(|c| node_text(c, src).into_owned())
         .filter(|t| !matches!(to_lower(t).as_str(), "self" | "static" | "parent"))
 }
 
@@ -1150,12 +1197,12 @@ fn php_name(n: Node<'_>, src: &[u8]) -> String {
 }
 
 /// Go `phpBases`: records extends as inherits, implements, and trait use as mixes_in.
-fn php_bases(b: &mut Builder, type_id: &str, n: Node<'_>, src: &[u8]) {
+fn php_bases(b: &mut Builder, cx: &Cx, type_id: &str, n: Node<'_>, src: &[u8]) {
     for i in 0..n.named_child_count() {
         let Some(c) = n.named_child(i) else { continue };
         match c.kind() {
-            "base_clause" => php_base(b, type_id, c, "inherits", src),
-            "class_interface_clause" => php_base(b, type_id, c, "implements", src),
+            "base_clause" => php_base(b, cx, type_id, c, "inherits", src),
+            "class_interface_clause" => php_base(b, cx, type_id, c, "implements", src),
             _ => {}
         }
     }
@@ -1164,14 +1211,14 @@ fn php_bases(b: &mut Builder, type_id: &str, n: Node<'_>, src: &[u8]) {
             if let Some(c) = body.named_child(i)
                 && c.kind() == "use_declaration"
             {
-                php_base(b, type_id, c, "mixes_in", src);
+                php_base(b, cx, type_id, c, "mixes_in", src);
             }
         }
     }
 }
 
 /// The `base` closure of Go `phpBases`: each name in `list` is a `rel` of `type_id`.
-fn php_base(b: &mut Builder, type_id: &str, list: Node<'_>, rel: &str, src: &[u8]) {
+fn php_base(b: &mut Builder, cx: &Cx, type_id: &str, list: Node<'_>, rel: &str, src: &[u8]) {
     for i in 0..list.named_child_count() {
         if let Some(c) = list.named_child(i)
             && (c.kind() == "name" || c.kind() == "qualified_name")
@@ -1180,7 +1227,7 @@ fn php_base(b: &mut Builder, type_id: &str, list: Node<'_>, rel: &str, src: &[u8
                 type_id,
                 &php_last(c, src),
                 rel,
-                &php_qual(c, src),
+                &cx.class_ref(&node_text(c, src)),
                 line(list),
             );
         }
@@ -1201,7 +1248,7 @@ fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node
                 // a promoted parameter is a field of the class (upstream `context`)
                 "property_promotion_parameter" => {
                     let before = b.res.type_refs.len();
-                    php_type_refs(b, owner_id, p.child_by_field_name("type"), src);
+                    php_type_refs(b, cx, owner_id, p.child_by_field_name("type"), src);
                     for r in &mut b.res.type_refs[before..] {
                         r.context = "field".into();
                     }
@@ -1214,17 +1261,17 @@ fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node
                 Some(p),
                 src,
             );
-            php_type_refs(b, id, p.child_by_field_name("type"), src);
+            php_type_refs(b, cx, id, p.child_by_field_name("type"), src);
         }
     }
-    php_type_refs(b, id, n.child_by_field_name("return_type"), src);
+    php_type_refs(b, cx, id, n.child_by_field_name("return_type"), src);
 }
 
 /// Go `phpTypeRefs`: records a reference from `id` to each class `t` names. Builtin types give
 /// nothing; D-201: `self` is a name like any other (upstream `_php_collect_type_refs`), Go skipped
 /// it; `static` and `parent` still give nothing. Go recurses into the named children; the
 /// explicit stack visits them in the same preorder.
-fn php_type_refs(b: &mut Builder, id: &str, t: Option<Node<'_>>, src: &[u8]) {
+fn php_type_refs(b: &mut Builder, cx: &Cx, id: &str, t: Option<Node<'_>>, src: &[u8]) {
     let Some(t) = t else { return };
     if id.is_empty() {
         return;
@@ -1236,7 +1283,8 @@ fn php_type_refs(b: &mut Builder, id: &str, t: Option<Node<'_>>, src: &[u8]) {
             "name" | "qualified_name" => {
                 let name = php_last(t, src);
                 if !matches!(to_lower(&name).as_str(), "static" | "parent") {
-                    b.ref_q(id, &name, "references", &php_qual(t, src), line(t));
+                    let class = cx.class_ref(&node_text(t, src));
+                    b.ref_q(id, &name, "references", &class, line(t));
                 }
             }
             _ => {
@@ -1248,13 +1296,6 @@ fn php_type_refs(b: &mut Builder, id: &str, t: Option<Node<'_>>, src: &[u8]) {
             }
         }
     }
-}
-
-/// Go `phpQual`: the namespace a qualified name is written with, or "".
-fn php_qual(n: Node<'_>, src: &[u8]) -> String {
-    let t = node_text(n, src);
-    let end = t.rfind('\\').map_or(0, |i| i + 1);
-    t[..end].trim_matches('\\').to_string()
 }
 
 /// Go `phpLast`: the last segment of a possibly qualified name.
@@ -1275,10 +1316,21 @@ pub(super) fn register_kinds() {
         "anonymous_function",
         "arrow_function",
         "object_creation_expression",
+        "function_definition",
+        "class_declaration",
+        "interface_declaration",
+        "trait_declaration",
+        "enum_declaration",
     ]));
-    let _ = PHP_CLOSURE_KINDS.set(
-        arborist_grammars::php::language().kind_mask(&["anonymous_function", "arrow_function"]),
-    );
+    let _ = PHP_CLOSURE_KINDS.set(arborist_grammars::php::language().kind_mask(&[
+        "anonymous_function",
+        "arrow_function",
+        "function_definition",
+        "class_declaration",
+        "interface_declaration",
+        "trait_declaration",
+        "enum_declaration",
+    ]));
 }
 
 #[cfg(test)]

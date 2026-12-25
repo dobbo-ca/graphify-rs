@@ -1125,7 +1125,7 @@ fn test_two_classes_of_the_same_name_resolve_to_neither() {
     assert!(!greet_edge(&ext), "{:?}", pairs(&ext, "calls"));
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
+// #927: EXTRACTED, as upstream (Go: INFERRED)
 // php test (ihc.34): needs resolve
 #[test]
 fn test_a_static_call_keeps_its_own_path() {
@@ -1141,16 +1141,16 @@ fn test_a_static_call_keeps_its_own_path() {
     ]);
     let edge = find_edge(&ext, "App.run()", "calls", "Helper.format()")
         .unwrap_or_else(|| panic!("{:?}", pairs(&ext, "calls")));
-    assert_eq!(edge.confidence, Confidence::INFERRED);
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
 }
 
 // test_php_static_call_resolution.py (#3872): a scoped call binds to the method named by the
-// scope text, or by `self`, `static` and `parent`; Go marks each such edge INFERRED.
+// scope text, EXTRACTED, or by `self`, `static` and `parent`, INFERRED.
 
 const HELPER: &str = "<?php\nnamespace App;\nclass Helper {\n\
     \x20   public static function sanitize($x) { return $x; }\n}\n";
 
-// pins Go v0.12.0 (INFERRED, confidence_score 0.0); upstream 0.9.107 emits EXTRACTED 1.0 -> P3
+// #927: EXTRACTED, as upstream (Go: INFERRED)
 // php test (ihc.34): needs resolve
 #[test]
 fn test_same_namespace_static_call_is_extracted_not_inferred() {
@@ -1164,7 +1164,7 @@ fn test_same_namespace_static_call_is_extracted_not_inferred() {
     ]);
     let edge = find_edge(&ext, "Caller.run()", "calls", "Helper.sanitize()")
         .unwrap_or_else(|| panic!("{:?}", pairs(&ext, "calls")));
-    assert_eq!(edge.confidence, Confidence::INFERRED);
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
     assert_eq!(edge.confidence_score, 0.0);
 }
 
@@ -1248,7 +1248,7 @@ fn test_dynamic_scope_produces_no_phantom_edge() {
     assert!(!calls.iter().any(|(s, _)| s == "Caller.run()"), "{calls:?}");
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
+// #927: EXTRACTED, as upstream (Go: INFERRED)
 // php test (ihc.34): needs resolve
 #[test]
 fn test_lowercase_class_name_still_resolves() {
@@ -1266,10 +1266,10 @@ fn test_lowercase_class_name_still_resolves() {
     ]);
     let edge = find_edge(&ext, "Caller.run()", "calls", "helper.sanitize()")
         .unwrap_or_else(|| panic!("{:?}", pairs(&ext, "calls")));
-    assert_eq!(edge.confidence, Confidence::INFERRED);
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
+// #927: EXTRACTED, as upstream (Go: INFERRED)
 // php test (ihc.34): needs resolve
 #[test]
 fn test_fully_qualified_scope_resolves_by_last_segment() {
@@ -1283,13 +1283,11 @@ fn test_fully_qualified_scope_resolves_by_last_segment() {
     ]);
     let edge = find_edge(&ext, "Caller.run()", "calls", "Helper.sanitize()")
         .unwrap_or_else(|| panic!("{:?}", pairs(&ext, "calls")));
-    assert_eq!(edge.confidence, Confidence::INFERRED);
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
 }
 
-// test_php_type_resolution.py. Go binds a base class by its name alone: the one corpus
-// definition, else the one in the importing file's directory or named by the qualifier's last
-// segment. It reads no `use` clause for a base (the `use` is an import to an external node
-// labelled with the full name, never to a corpus class).
+// test_php_type_resolution.py. #927: a base class is the one its `use` or its qualifier names, else
+// the one of the file's namespace, else the one the name alone finds.
 
 /// The nodes labelled `label` that have a source file: the corpus definitions, not stubs.
 fn class_defs<'a>(ext: &'a Extraction, label: &str) -> Vec<&'a crate::model::Node> {
@@ -1312,7 +1310,7 @@ fn edges_from<'a>(ext: &'a Extraction, src: &str, relation: &str) -> Vec<&'a Edg
         .collect()
 }
 
-// pins Go v0.12.0 (inherits binds the one internal `Page` by name; the `use Filament\Pages\Page` is not read); upstream 0.9.107 emits an external stub `Filament\Pages\Page` -> P3
+// #927: the `use` names a class outside the corpus: a stub (upstream labels it by its full name).
 // php test (ihc.34): needs resolve
 #[test]
 fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
@@ -1340,7 +1338,7 @@ fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
         "expected an inherits edge from ManageSiteSettings"
     );
     for e in &inherits {
-        assert_eq!(e.target, internal_page_id);
+        assert_ne!(e.target, internal_page_id);
     }
 
     // The file-level import edge does not target the internal Page.
@@ -1352,7 +1350,6 @@ fn test_php_external_namespaced_base_does_not_collapse_onto_internal_class() {
     }
 }
 
-// Go binds the `Page` of the importing file's directory, not the one the `use` names.
 // php test (ihc.34): needs resolve
 #[test]
 fn test_php_ambiguous_base_disambiguated_by_use() {
@@ -1443,7 +1440,7 @@ fn test_php_distinct_aliases_for_same_named_classes_do_not_collapse() {
     );
 }
 
-// pins Go v0.12.0 (the base `Baz` is a stub node with no source file: `use ... as` is not read); upstream 0.9.107 binds `Baz` to `Foo\Bar` -> P3
+// #927: Go read no `use ... as`.
 // php test (ihc.34): needs resolve
 #[test]
 fn test_php_use_alias_resolves() {
@@ -1459,8 +1456,8 @@ fn test_php_use_alias_resolves() {
     let inherits = edges_from(&ext, "X", "inherits");
     assert!(!inherits.is_empty());
     let tgt = node_by_id(&ext, &inherits[0].target).expect("inherits target node");
-    assert_eq!(tgt.label, "Baz");
-    assert!(tgt.source_file.is_empty());
+    assert_eq!(tgt.label, "Bar");
+    assert_eq!(tgt.source_file, "src/Foo/Bar.php");
 }
 
 // php test (ihc.34): needs resolve
@@ -1505,7 +1502,7 @@ fn test_php_plain_no_namespace_inheritance_preserved() {
     assert_eq!(tgt.label, "Base");
 }
 
-// pins Go v0.12.0 (the `use` is an import of an external node `App\Entities\Pivot`, never of the corpus class `Pivot`); upstream 0.9.107 targets the `Pivot` class node -> P3
+// #927: the import is an edge to the corpus class.
 // php test (ihc.34): needs resolve
 #[test]
 fn test_php_import_resolves_when_target_name_prefixes_sibling_classes() {
@@ -1537,10 +1534,7 @@ fn test_php_import_resolves_when_target_name_prefixes_sibling_classes() {
     let pivot_id = class_defs(&ext, "Pivot")[0].id;
     let imports = edges_from(&ext, "ModelWithRelation.php", "imports");
     assert_eq!(imports.len(), 1);
-    assert_ne!(imports[0].target, pivot_id);
-    let tgt = node_by_id(&ext, &imports[0].target).expect("import target node");
-    assert_eq!(tgt.label, "App\\Entities\\Pivot");
-    assert!(tgt.source_file.is_empty());
+    assert_eq!(imports[0].target, pivot_id);
 }
 
 /// The literal `(rel, src)` PHP sources of the tests above and of the PHP files of the
@@ -2789,4 +2783,141 @@ fn test_new_follows_the_namespace_and_the_imports() {
             .collect();
         assert_eq!(got.first().map(String::as_str), want, "{uses} {new}");
     }
+}
+
+// ---- #927 ----
+
+fn calls(srcs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    pairs(&run(srcs), "calls")
+}
+
+fn want(pairs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    let own = |(a, b): &(&str, &str)| ((*a).to_string(), (*b).to_string());
+    pairs.iter().map(own).collect()
+}
+
+#[test]
+fn test_a_function_call_names_no_method_927() {
+    let got = calls(&[
+        (
+            "Queue.php",
+            "<?php\nnamespace App;\nclass Queue implements \\Countable { public function count(): int { return 0; } public function rewind(): void {} }\nfunction foo() {}\n",
+        ),
+        (
+            "Other.php",
+            "<?php\nnamespace App;\nclass Other { public function size(array $a): int { return \\count($a) + count($a); } public function rw($r) { \\rewind($r); rewind($r); \\App\\foo(); } }\n",
+        ),
+    ]);
+    assert_eq!(got, want(&[("Other.rw()", "foo()")]));
+}
+
+#[test]
+fn test_a_declaration_in_a_statement_is_one_of_the_file_927() {
+    let ext = run(&[(
+        "a.php",
+        "<?php\n\
+         if (!function_exists('app')) {\n    function app($x) { return inner($x); }\n}\n\
+         if (!class_exists('Poly')) {\n    class Poly { public function go() { return app(1); } }\n}\n\
+         function inner($x) { return $x; }\n\
+         function main() { return app(1); }\n\
+         try { function intry() { return main(); } } catch (Exception $e) {}\n\
+         function outer($a) { function nested() { return outer(1); } return fn () => nested(); }\n",
+    )]);
+    assert_eq!(
+        pairs(&ext, "calls"),
+        want(&[
+            ("Poly.go()", "app()"),
+            ("app()", "inner()"),
+            ("intry()", "main()"),
+            ("main()", "app()"),
+            ("nested()", "outer()"),
+            ("{closure#1}()", "nested()"),
+        ])
+    );
+    for l in ["app()", "Poly", "intry()", "nested()"] {
+        assert!(has_edge(&ext, "a.php", "contains", l), "{l}");
+    }
+    assert!(has_edge(&ext, "Poly", "method", "Poly.go()"));
+}
+
+/// The files of the ends of the edges of `relation` from the node `src`; "" is a stub.
+fn ends<'a>(ext: &'a Extraction, src: &str, relation: &str) -> Vec<&'a str> {
+    let ends = edges_from(ext, src, relation).into_iter();
+    ends.map(|e| node_by_id(ext, &e.target).unwrap().source_file.as_str())
+        .collect()
+}
+
+#[test]
+fn test_a_use_binds_the_class_of_its_full_name_927() {
+    let ext = run(&[
+        (
+            "Models/User.php",
+            "<?php\nnamespace Acme\\Models;\nclass User { public function go() {} public static function make() {} }\n",
+        ),
+        (
+            "Http/User.php",
+            "<?php\nnamespace Acme\\Http;\nclass User { public function go() {} public static function make() {} }\n",
+        ),
+        (
+            "A.php",
+            "<?php\nnamespace Acme;\nuse Acme\\Models\\User;\nclass A extends User { public function f(User $u) { $u->go(); User::make(); } }\n",
+        ),
+        (
+            "B.php",
+            "<?php\nnamespace Acme;\nuse Acme\\Models\\User as Account;\nclass B extends Account { public function f(Account $u) { $u->go(); Account::make(); } }\n",
+        ),
+        (
+            "C.php",
+            "<?php\nnamespace Acme;\nuse Vendor\\User;\nuse function Acme\\Http\\User as f;\nclass C extends User { public function f(User $u) { $u->go(); User::make(); } }\n",
+        ),
+    ]);
+    for (class, file) in [
+        ("A", "Models/User.php"),
+        ("B", "Models/User.php"),
+        ("C", ""),
+    ] {
+        let f = format!("{class}.f()");
+        assert_eq!(ends(&ext, class, "inherits"), [file], "{class}");
+        assert_eq!(ends(&ext, &f, "references"), [file], "{class}");
+        let calls = if file.is_empty() {
+            vec![]
+        } else {
+            vec![file; 2]
+        };
+        assert_eq!(ends(&ext, &f, "calls"), calls, "{class}");
+        let imports = ends(&ext, &format!("{class}.php"), "imports");
+        assert_eq!(
+            imports,
+            vec![file; if class == "C" { 2 } else { 1 }],
+            "{class}"
+        );
+    }
+}
+
+#[test]
+fn test_trait_and_static_methods_are_looked_up_the_chain_927() {
+    let ext = run(&[
+        (
+            "T.php",
+            "<?php\nnamespace App;\ntrait Fmt { public function setFmt($f) {} }\ntrait Deep { use Fmt; }\nabstract class Base { use Deep; }\n",
+        ),
+        (
+            "H.php",
+            "<?php\nnamespace App;\nclass H extends Base {}\nclass D { use Fmt; }\nclass T { private H $h; public function go(H $p) { $p->setFmt(1); } public function d() { $d = new D(); $d->setFmt(1); } public function th() { $this->h->setFmt(2); } }\n",
+        ),
+        (
+            "M.php",
+            "<?php\nabstract class Model { public static function make(): static {} }\nclass U extends Model {}\nclass S { public function a() { return U::make(); } public function b() { return U::none(); } }\n",
+        ),
+    ]);
+    for (from, to, how) in [
+        ("T.go()", "Fmt.setFmt()", Confidence::INFERRED),
+        ("T.d()", "Fmt.setFmt()", Confidence::INFERRED),
+        ("T.th()", "Fmt.setFmt()", Confidence::INFERRED),
+        ("S.a()", "Model.make()", Confidence::EXTRACTED),
+    ] {
+        let e = find_edge(&ext, from, "calls", to).unwrap_or_else(|| panic!("{from}"));
+        assert_eq!(e.confidence, how, "{from}");
+    }
+    assert!(edges_from(&ext, "S.b()", "calls").is_empty());
 }
