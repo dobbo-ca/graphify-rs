@@ -259,3 +259,44 @@ fn redact_secrets_keeps_benign_text() {
         assert_eq!(redact_secrets(s), s);
     }
 }
+
+/// #371: the texts that let a pattern run miss no shape of it.
+#[test]
+fn redact_secrets_runs_for_every_token_prefix() {
+    use crate::security::redact_secrets;
+    let tail = "0A1B2C3D4E5F6G7H";
+    for head in ["AKIA", "ASIA"] {
+        assert_eq!(redact_secrets(&format!("x {head}{tail}")), "x [redacted]");
+    }
+    let tail = "0a1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g7";
+    for head in [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxa-",
+        "xoxe-",
+        "xoxe.xoxb-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "AIza",
+        "sk-",
+        "eyJhbGci.eyJzdWIi.",
+    ] {
+        assert_eq!(
+            redact_secrets(&format!("x {head}{tail}")),
+            "x [redacted]",
+            "{head}"
+        );
+    }
+    for head in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+        let got = redact_secrets(&format!("{head} {tail}"));
+        assert_eq!(got, format!("{head} [redacted]"));
+    }
+    let pem = "a\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nb";
+    assert_eq!(redact_secrets(pem), "a\n[redacted]\nb");
+}

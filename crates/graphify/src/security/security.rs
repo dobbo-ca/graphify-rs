@@ -203,13 +203,17 @@ pub fn sanitize_label(s: &str) -> String {
 /// to a name and still counts). RE2 has no lookbehind, so the byte is captured and put back.
 const SECRET_START: &str = r"(^|[^A-Za-z0-9])";
 
-/// `RedactSecrets` patterns in order, each with its replacement.
-static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
+/// `RedactSecrets` patterns in order: the texts one of which every match holds (in lower case for
+/// a pattern that ignores case), the pattern and its replacement. The texts save most labels six
+/// regex scans (#371): a new shape in a pattern needs its text here.
+type SecretPattern = (&'static [&'static str], Regexp, String);
+static SECRET_PATTERNS: LazyLock<Vec<SecretPattern>> = LazyLock::new(|| {
     let start = |body: &str| Regexp::must_compile(&format!("{SECRET_START}(?:{body})"));
     let keep = "${1}[redacted]".to_string();
     vec![
         // A PEM block: the header, the body and the footer (or the rest of the text).
         (
+            &["-----BEGIN "],
             Regexp::must_compile(
                 r"-----BEGIN [A-Z0-9 ]+-----(?s:.*?)(?:-----END [A-Z0-9 ]+-----|\z)",
             ),
@@ -218,17 +222,33 @@ static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
         // URL userinfo `user:password` (user may be empty, the password may hold `/` and `@`):
         // up to the last `@` that is followed by a host.
         (
+            &["://"],
             Regexp::must_compile(r"(://)[^\s/@]*:[^\s?#]*(@[^\s@/?#]+)"),
             "${1}[redacted]${2}".to_string(),
         ),
         // A JWT, with a short or empty signature too.
         (
+            &["eyJ"],
             start(r"eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?"),
             keep.clone(),
         ),
         // AWS key ids, GitHub tokens, Slack tokens, Stripe keys, sk- keys (OpenAI, Anthropic)
         // and Google API keys.
         (
+            &[
+                "AKIA",
+                "ASIA",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "xox",
+                "sk_",
+                "rk_",
+                "AIza",
+            ],
             start(
                 r"(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox(?:e\.xox)?[a-z]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{35}",
             ),
@@ -236,6 +256,7 @@ static SECRET_PATTERNS: LazyLock<Vec<(Regexp, String)>> = LazyLock::new(|| {
         ),
         // `Bearer <16 or more token characters>`.
         (
+            &["bearer"],
             Regexp::must_compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
             "${1}[redacted]".to_string(),
         ),
@@ -251,8 +272,14 @@ static SK_KEY: LazyLock<Regexp> =
 /// Bearer tokens) replaced with `[redacted]`. 40-hex SHAs and UUIDs are left alone.
 pub fn redact_secrets(s: &str) -> String {
     let mut out = s.to_string();
-    for (re, repl) in SECRET_PATTERNS.iter() {
-        out = re.replace_all_string(&out, repl);
+    let lower = s.to_ascii_lowercase();
+    for (texts, re, repl) in SECRET_PATTERNS.iter() {
+        if (texts.iter()).any(|t| s.contains(t) || lower.contains(t)) {
+            out = re.replace_all_string(&out, repl);
+        }
+    }
+    if !s.contains("sk-") {
+        return out;
     }
     // `sk-` keys (OpenAI, Anthropic) must contain a digit, so prose such as
     // `sk-learn-compatible-estimator-wrapper` survives. RE2 has no lookahead, so check here.
