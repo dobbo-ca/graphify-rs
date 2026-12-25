@@ -1164,6 +1164,77 @@ fn test_path_qualified_mention_872() {
     }
 }
 
+// #872: a field, a namespace or a route is no rival of the definition of its last name, and no
+// span names one by it
+#[test]
+fn test_path_qualified_mention_reads_whole_labels_872() {
+    let go = "package p\ntype Config struct { Port int }\ntype App struct { Config Config }\n\
+              func Run() {}\ntype Hooks struct { Run func() }\n";
+    let ts = "export class Pool { run: number = 0; }\nexport function run() {}\n";
+    let rs = "pub struct App { pub run: u8, pub solo: u8 }\npub fn run() {}\n";
+    let widget = "namespace Acme.Widget;\npublic class Widget { public void Draw() {} }\n";
+    let service = "namespace Shop.Orders;\npublic class Service { public void Go() {} }\n";
+    let php = "<?php\nRoute::get('/sitemap.xml', function () {});\n\
+               Route::get('/users/:id', function () {});\n";
+    let rb = "module Mod\n  class Rb\n    def im; end\n  end\nend\n";
+    let files = [
+        ("app.go", go),
+        ("a.ts", ts),
+        ("lib.rs", rs),
+        ("Widget.cs", widget),
+        ("Service.cs", service),
+        ("web.php", php),
+        ("r.rb", rb),
+    ];
+    for (span, want) in [
+        ("app.go::Config", vec![("app.go", "Config")]),
+        ("app.go::Run", vec![("app.go", "Run")]),
+        ("a.ts::run", vec![("a.ts", "run")]),
+        ("lib.rs::run", vec![("lib.rs", "run")]),
+        ("Widget.cs::Widget", vec![("Widget.cs", "Widget")]),
+        ("Widget.cs::Widget::Draw", vec![("Widget.cs", "Draw")]),
+        ("r.rb::Rb", vec![("r.rb", "Rb")]),
+        ("r.rb::Mod::Rb::im", vec![("r.rb", "im")]),
+        ("app.go::Port", vec![]),
+        ("lib.rs::solo", vec![]),
+        ("Service.cs::Orders", vec![]),
+        ("web.php::xml", vec![]),
+        ("web.php::id", vec![]),
+    ] {
+        let want: Vec<String> = want.iter().map(|(f, n)| run(&files).def(f, n)).collect();
+        assert_eq!(span_refs(&files, span), set(&want), "{span}");
+    }
+}
+
+// #872: a dotted type before `::` names no file, so the span binds by its qualifiers (D-158)
+#[test]
+fn test_dotted_type_before_a_member_is_no_file_872() {
+    let java = "package com.example;\npublic class Widget {\n  void render() {}\n  \
+                static class Entry { String getKey() { return null; } }\n}\n";
+    let files = [("com/example/Widget.java", java)];
+    let r = run(&files);
+    let of = |n| vec![r.def("com/example/Widget.java", n)];
+    for (span, want) in [
+        ("com.example.Widget::render", of("render")),
+        ("com.example.Widget::render()", of("render")),
+        ("Widget.Entry::getKey", of("getKey")),
+        ("com.example.widget::render", vec![]),
+    ] {
+        assert_eq!(span_refs(&files, span), set(&want), "{span}");
+    }
+}
+
+// #872: a predicate belongs to the link right after its `::` only
+#[test]
+fn test_predicate_of_a_skipped_link_goes_to_no_other_872() {
+    let r = run(&[
+        ("a.md", "supports:: [[#sec]] [[other]]\n"),
+        ("other.md", "# O\n"),
+    ]);
+    let e = r.ext.edges.iter().find(|e| e.target == "other").unwrap();
+    assert_eq!(e.predicates, "");
+}
+
 // #872 (upstream #5887): an image embed of a document or a source file is no link
 #[test]
 fn test_image_embed_of_a_non_image_is_no_reference_872() {
