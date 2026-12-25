@@ -242,7 +242,7 @@ usage:
   graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)
   graphify hook <install|uninstall|status> [path]  manage git hooks that update the graph after commits
   graphify hook-guard search   Claude Code PreToolUse hook: reads the tool call on stdin and points a code search at the graph; always exits 0
-  graphify install [--uninstall]  copy the graphify skill into ~/.claude/skills (Claude Code; $CLAUDE_CONFIG_DIR/skills when set)
+  graphify install [--uninstall] [--platform P]  copy the graphify skill into ~/.claude/skills (Claude Code; $CLAUDE_CONFIG_DIR/skills when set), or where agent P (codex, opencode, copilot, aider, ...; --help lists all) reads skills
   graphify claude <install|uninstall>  add the search hook to ./.claude/settings.json and a ## graphify section to ./CLAUDE.md (this project only)
   graphify query <pattern>     find nodes by name (regex, case-insensitive) [--no-docs --no-tests]; exit 4 when nothing matches
   graphify ask "<question>"    NL retrieval: relevant subgraph as text [--dfs --budget N --context REL --graph path]

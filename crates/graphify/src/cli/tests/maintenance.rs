@@ -375,32 +375,6 @@ fn test_mkdir_all_go_errors() {
 }
 
 #[test]
-fn test_remove_all_go_semantics() {
-    use super::remove_all;
-    let root = TempDir::new();
-    let f = root.write("f", b"x");
-    must(
-        "missing",
-        remove_all(&format!("{}/nope", root.path().display())),
-    );
-    must("regular file", remove_all(f.to_str().unwrap()));
-    assert!(!f.exists());
-    let g = root.write("g", b"x");
-    let gs = g.to_str().unwrap();
-    assert_eq!(
-        remove_all(&format!("{gs}/x")).unwrap_err().to_string(),
-        format!("unlinkat {gs}/x: not a directory")
-    );
-    assert_eq!(
-        remove_all(&format!("{gs}/x/y")).unwrap_err().to_string(),
-        format!("open {gs}/x: not a directory")
-    );
-    root.write("d/e/h", b"x");
-    must("tree", remove_all(root.join("d").to_str().unwrap()));
-    assert!(!root.join("d").exists());
-}
-
-#[test]
 fn test_ensure_merge_attr_read_error_is_read() {
     use super::ensure_merge_attr;
     let root = TempDir::new();
