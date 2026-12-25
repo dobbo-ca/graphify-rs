@@ -70,3 +70,37 @@ fn update_moves_hyperedge_members_onto_the_surviving_concept() {
     let want = r#""nodes":["concept_flux"],"source_file":"other.md""#;
     assert!(graph.contains(want), "{graph}");
 }
+
+// `update` says how many concepts it folded; `--no-dedup` folds none, also over a folded graph.
+#[test]
+fn update_no_dedup_keeps_both_concepts() {
+    let t = TempDir::new();
+    write(&t.join("doc.md"), "# Doc\n\ntext\n");
+    run(&t, &["build", "."]);
+    write(
+        &t.join("graphify-out/.graphify_semantic.json"),
+        r#"{"doc":{"hash":"old","nodes":[{"id":"concept_flux","label":"Flux Capacitor"},
+{"id":"concept_flux_two","label":"flux capacitor"}],
+"edges":[{"source":"doc","target":"concept_flux","relation":"cites"},
+{"source":"doc","target":"concept_flux_two","relation":"cites"}]}}"#,
+    );
+    let update = |args: &[&str]| {
+        let out = graphify(args)
+            .current_dir(t.join("."))
+            .output()
+            .expect("run graphify");
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).expect("utf-8 stdout")
+    };
+    // The cache changed and no file did: `--force` makes `update` read it.
+    let said = update(&["update", ".", "--force"]);
+    assert!(
+        said.contains("[graphify] Deduplicated 1 node(s) (1 exact).\n"),
+        "{said}"
+    );
+    // No `--force`: the flag alone must defeat the nothing-changed shortcut.
+    let said = update(&["update", ".", "--no-dedup"]);
+    assert!(!said.contains("Deduplicated"), "{said}");
+    let graph = std::fs::read_to_string(t.join("graphify-out/graph.json")).expect("graph.json");
+    assert!(graph.contains("concept_flux_two"), "{graph}");
+}

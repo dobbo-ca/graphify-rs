@@ -115,13 +115,15 @@ fn fill(keep: &mut Node, lose: &Node) {
 }
 
 /// Folds duplicate semantic entities into one node each and rewires `parts` onto the survivors.
-/// Returns folded id to surviving id, for [`remap_members`].
-pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> HashMap<String, String> {
+/// Returns folded id to surviving id, for [`remap_members`], and how many of the folds were
+/// exact.
+pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> (HashMap<String, String>, usize) {
     // The semantic stage emits each id once, and never one of an extractor node.
     let entities: Vec<&Node> = nodes.iter().flatten().filter(|n| is_entity(n)).collect();
 
     let mut uf = Union::new(entities.len());
     exact_pass(&entities, &mut uf);
+    let exact = (0..entities.len()).filter(|&i| uf.find(i) != i).count();
     fuzzy_pass(&entities, &mut uf);
 
     let mut groups: HashMap<usize, Vec<&Node>> = HashMap::new();
@@ -142,7 +144,7 @@ pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> HashMap<String
         enriched.insert(winner.id.clone(), merged);
     }
     if remap.is_empty() {
-        return remap;
+        return (remap, exact);
     }
 
     for part in nodes {
@@ -167,7 +169,7 @@ pub fn dedup(nodes: &mut [Vec<Node>], parts: &mut [Vec<Edge>]) -> HashMap<String
             was_loop || e.source != e.target
         });
     }
-    remap
+    (remap, exact)
 }
 
 /// Moves hyperedge members of a folded id onto its survivor, once each.

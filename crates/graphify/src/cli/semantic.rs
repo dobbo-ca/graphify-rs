@@ -32,6 +32,8 @@ pub(crate) struct SemanticOpts {
     pub backend: String,
     /// `update`: keep what the last `--semantic` run cached (#444).
     pub keep: bool,
+    /// `--no-dedup`: the semantic entities are not folded.
+    pub no_dedup: bool,
 }
 
 /// The hyperedges of this run's semantic layer, and the files whose layer it holds.
