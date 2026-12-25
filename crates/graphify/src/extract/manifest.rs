@@ -51,6 +51,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
     // collision, deterministic given the sorted file order).
     let mut modules: BTreeMap<String, ManifestInfo> = BTreeMap::new();
     let mut go_mods: BTreeMap<String, String> = BTreeMap::new();
+    let mut libs = Vec::new();
     for rel in &files {
         let Some(eco) = manifest_ecosystem(&gostd::filepath::base(rel)) else {
             continue;
@@ -60,6 +61,16 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
             continue;
         }
         let id = make_id(&["pkg", &name]);
+        // `[lib] name`: what a `use` of the library writes, when it is not the package name.
+        if eco == "cargo"
+            && let Ok(src) = std::fs::read(root.join(rel))
+            && let Ok(data) = toml::decode(&src)
+        {
+            let lib = as_str(as_table(data.get("lib")).and_then(|l| l.get("name")));
+            if !lib.is_empty() {
+                libs.push(format!(".L\t{lib}\t{rel}"));
+            }
+        }
         if eco == "go" {
             go_mods.insert(gostd::filepath::dir(rel), name.clone());
         }
@@ -78,6 +89,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
 
     let mut res = Result {
         go_mods,
+        rs_mods: libs,
         js_workspaces: super::jsworkspace::members(root, &files),
         ..Result::default()
     };
