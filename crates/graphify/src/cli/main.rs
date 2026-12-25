@@ -818,11 +818,24 @@ pub(crate) fn write_outputs(
     }
     // Only the semantic layer makes nodes that dedup may fold (D-471). `update` replays it from
     // the cache, so it folds it as `build --semantic` did.
-    let folded = if sem.enabled || sem.keep {
-        graph::dedup(&mut nodes, &mut edges)
-    } else {
-        HashMap::new()
-    };
+    let mut folded = HashMap::new();
+    if (sem.enabled || sem.keep) && !sem.no_dedup {
+        let exact;
+        (folded, exact) = graph::dedup(&mut nodes, &mut edges);
+        if !folded.is_empty() {
+            let counts: Vec<String> = [(exact, "exact"), (folded.len() - exact, "fuzzy")]
+                .iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, pass)| format!("{n} {pass}"))
+                .collect();
+            w!(
+                stdout,
+                "[graphify] Deduplicated {} node(s) ({}).\n",
+                folded.len(),
+                counts.join(", ")
+            )?;
+        }
+    }
     let mut g = graph::build_parts(nodes, edges, workers);
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
@@ -1023,7 +1036,7 @@ fn no_files(root: &str) -> Error {
 }
 
 /// Go `cmdBuild`: `build [path] [--cargo] [--no-manifests] [--force] [--no-cluster]
-/// [--semantic --backend X] [--resolution X] [--exclude-hubs P]`.
+/// [--no-dedup] [--semantic --backend X] [--resolution X] [--exclude-hubs P]`.
 pub fn cmd_build(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     cmd_build_with(args, workers(), stdout, stderr)
 }
@@ -1066,6 +1079,7 @@ pub(crate) fn cmd_build_with(
         opts.no_manifests,
         opts.cargo,
         opts.no_cluster,
+        opts.no_dedup,
         opts.knobs,
         &results,
     );
@@ -1109,6 +1123,7 @@ pub(crate) struct BuildOpts {
     pub backend: String,
     pub force: bool,
     pub no_cluster: bool,
+    pub no_dedup: bool,
     pub knobs: Knobs,
 }
 
@@ -1154,6 +1169,7 @@ impl BuildOpts {
             enabled: self.semantic,
             backend: self.backend.clone(),
             keep: false,
+            no_dedup: self.no_dedup,
         }
     }
 }
@@ -1180,6 +1196,7 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
             "--no-manifests" => opts.no_manifests = true,
             "--force" => opts.force = true,
             "--no-cluster" => opts.no_cluster = true,
+            "--no-dedup" => opts.no_dedup = true,
             "--semantic" => opts.semantic = true,
             "--backend" => {
                 let Some(v) = args.get(i + 1) else {
@@ -1419,7 +1436,8 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             continue;
         }
         match a {
-            "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--semantic" => {}
+            "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--no-dedup"
+            | "--semantic" => {}
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
@@ -1442,8 +1460,13 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let workers = workers();
     reject_update_args("update", args, stderr)?;
     let (opts, _) = parse_build_opts_partial(args);
-    let (cargo, no_manifests, force, no_cluster) =
-        (opts.cargo, opts.no_manifests, opts.force, opts.no_cluster);
+    let (cargo, no_manifests, force, no_cluster, no_dedup) = (
+        opts.cargo,
+        opts.no_manifests,
+        opts.force,
+        opts.no_cluster,
+        opts.no_dedup,
+    );
     let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
     let out_dir = out_dir_for(&root);
     // Does not wait here: a run with nothing to write needs no lock.
@@ -1463,7 +1486,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             && same_files(files, &prev_stat)
             // Fall through on a manifest error: the full path reports it.
             && let Ok(mres) = manifests.append(Vec::new())
-            && let flags = out_flags(no_manifests, cargo, no_cluster, opts.knobs, &mres)
+            && let flags = out_flags(no_manifests, cargo, no_cluster, no_dedup, opts.knobs, &mres)
             && (outputs_current(&root, &rep, out, &flags)
                 // this one writes, so only under the lock
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
@@ -1527,7 +1550,14 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     // no other, so encoding it again would write the same.
     let keep_cache = prev.is_some() && stats.parsed == 0 && stats.dropped == 0;
     drop(prev);
-    let flags = out_flags(no_manifests, cargo, no_cluster, opts.knobs, &results);
+    let flags = out_flags(
+        no_manifests,
+        cargo,
+        no_cluster,
+        no_dedup,
+        opts.knobs,
+        &results,
+    );
     let (g, communities) = write_outputs(
         &root,
         &rep,
@@ -1536,6 +1566,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         new_stat,
         &SemanticOpts {
             keep: true,
+            no_dedup,
             ..SemanticOpts::default()
         },
         force,

@@ -54,6 +54,7 @@ pub(crate) fn out_flags(
     no_manifests: bool,
     cargo: bool,
     no_cluster: bool,
+    no_dedup: bool,
     knobs: Knobs,
     results: &[ExtractResult],
 ) -> String {
@@ -65,6 +66,9 @@ pub(crate) fn out_flags(
         results,
     );
     // Added only when set, so the fingerprint of a run without them stays.
+    if no_dedup {
+        flags.push_str(" nodedup");
+    }
     if knobs != Knobs::default() {
         let _ = write!(flags, " {knobs:?}");
     }
