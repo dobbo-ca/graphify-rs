@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::extract::resolve::{IMP_PART, self_target};
+use crate::extract::resolve::{IMP_PART, holds_path, self_target};
 use crate::extract::tests::util::want_edges;
 use crate::extract::{Call, Def, Imp, MdRef, ModRef, Result, resolve, resolve_parts};
 use crate::idutil::make_id;
@@ -936,4 +936,28 @@ fn test_resolve_go_bare_call_never_binds_to_method() {
         &[c("f()", "C.len()")],
         &[],
     );
+}
+
+/// #371: the lookup of each run of path parts says the same as a scan of the paths.
+#[test]
+fn holds_path_matches_whole_parts() {
+    for p in [
+        "b.rs",
+        "a/b.rs",
+        "src/a/b.rs",
+        "a",
+        "src",
+        "xb.rs",
+        "/b.rs",
+        "c/b.rs",
+        "src/b.rs",
+        "",
+    ] {
+        let paths = HashSet::from([p.to_string(), "other.rs".to_string()]);
+        for file in ["src/a/b.rs", "b.rs", "/src/a/b.rs", "src/axb.rs"] {
+            let scan = (paths.iter()).any(|p| format!("/{file}/").contains(&format!("/{p}/")));
+            assert_eq!(holds_path(&paths, file), scan, "{p} in {file}");
+        }
+    }
+    assert!(!holds_path(&HashSet::new(), "src/a/b.rs"));
 }
