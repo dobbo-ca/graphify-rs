@@ -300,53 +300,6 @@ pub(super) fn mkdir_all(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Go `os.RemoveAll`: `Remove` (unlink, then rmdir) first; a missing path is not an error; else
-/// the parent is opened and the entry removed from it.
-pub(super) fn remove_all(path: &str) -> Result<(), Error> {
-    if path.is_empty() {
-        return Ok(());
-    }
-    let p = Path::new(path);
-    let e = match fs::remove_file(p) {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
-    };
-    let e = match fs::remove_dir(p) {
-        Ok(()) => return Ok(()),
-        // Go `Remove`: the rmdir error, unless it is ENOTDIR.
-        Err(e1) if e1.raw_os_error() != Some(20) => e1,
-        Err(_) => e,
-    };
-    if e.kind() == ErrorKind::NotFound {
-        return Ok(());
-    }
-    // Go `splitPath`.
-    let t = path.trim_end_matches('/');
-    let t = if t.is_empty() { &path[..1] } else { t };
-    let (parent, base) = match t.rfind('/') {
-        Some(0) => ("/", &t[1..]),
-        Some(i) => (&t[..i], &t[i + 1..]),
-        None => (".", t),
-    };
-    let f = match fs::File::open(parent) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(path_error("open", Path::new(parent), &e)),
-    };
-    // unlinkat on a parent that is not a directory fails with ENOTDIR.
-    if f.metadata().is_ok_and(|m| !m.is_dir()) {
-        return Err(path_error(
-            "unlinkat",
-            Path::new(&format!("{parent}/{base}")),
-            &io::Error::from_raw_os_error(20),
-        ));
-    }
-    match fs::remove_dir_all(p) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(path_error("unlinkat", p, &e)),
-        _ => Ok(()),
-    }
-}
-
 /// Go `cmdHook`: `hook install|uninstall|status [path]`.
 pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let Some(sub) = args.first() else {
