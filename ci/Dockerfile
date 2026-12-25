@@ -217,6 +217,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # The benchmark image (bench.yml): `sh parity/bench.sh` times the Go oracle against the Rust bench
 # example, then graphify-go against graphify on the seven corpora of the P4 gate (#371). The script
 # fetches those corpora when it runs: as layers they would be gigabytes of build cache.
+# graphify is built with the `dist` profile, as release.yml builds what we ship. The parity stages
+# keep the faster --release build of `graphify-rs-bin`.
 FROM toolchain AS bench
 RUN apt-get update && apt-get install -y --no-install-recommends time jq && rm -rf /var/lib/apt/lists/*
 COPY . .
@@ -224,11 +226,11 @@ COPY --from=go-oracle /out/oracle /usr/local/bin/oracle
 COPY --from=bench-data /inputs /inputs
 COPY --from=bench-data /corpus.txt /corpus.txt
 COPY --from=graphify-go /out/graphify /usr/local/bin/graphify-go
-COPY --from=graphify-rs-bin /out/graphify /usr/local/bin/graphify
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && cargo build --locked --release -p gostd --example bench \
-    && cp target/release/examples/bench /usr/local/bin/bench
+    && cp target/release/examples/bench /usr/local/bin/bench \
+    && cargo build --locked --profile dist -p graphify && cp target/dist/graphify /usr/local/bin/graphify
 
 # Corpora: one stage each, one RUN holding the URL and the full SHA, no repo file copied in, so
 # the BuildKit cache key is the SHA alone.
