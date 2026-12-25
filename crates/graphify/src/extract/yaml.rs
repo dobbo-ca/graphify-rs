@@ -5,13 +5,17 @@
 //! OpenAPI spec, a JSON Schema, a flat key/value bundle) and a malformed, oversized or scalar file
 //! give an empty result, like `extract_json`.
 //!
-//! Not ported: the GitHub Actions `run:` steps parsed as bash (upstream #5565).
+//! The `run:` steps of a GitHub Actions workflow or composite action that a bash shell runs are
+//! read as bash (upstream #5565): the workflow file gets the edges to the scripts they run or
+//! `source`. Nothing is read from disk, so a target that is not in the corpus gives no edge.
 
+use gostd::strings::{fields, trim_space};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use yaml_rs::{Node, Value};
 
+use super::bash::extract_bash_with;
 use super::extract::Result;
 use crate::idutil::{make_id, normalize_id};
 use crate::model::{Confidence, Edge, Loc, file_of, line, rel as model_rel};
@@ -334,5 +338,253 @@ pub(crate) fn extract_yaml(rel: &str, src: &[u8]) -> Option<Result> {
             out.walk(tree, &file_id, None, 0);
         }
     }
+    // A workflow or action is one document.
+    if let Some(tree) = trees.first() {
+        out.run_steps(text, tree, &file_id);
+    }
     Some(out.res)
 }
+
+/// Upstream `_GHA_BASH_SHELLS`.
+const BASH_SHELLS: [&str; 5] = ["bash", "sh", "zsh", "ksh", "dash"];
+
+/// The value of `key` in the mapping `node`.
+fn get(node: &Node, key: &str) -> Option<Rc<Node>> {
+    node.is_mapping()
+        .then(|| mapping_pairs(node))?
+        .into_iter()
+        .find(|(k, _, _)| k == key)
+        .map(|(_, _, v)| v)
+}
+
+/// Upstream `_scalar_str`: the value of a string scalar.
+fn text_of(node: &Node) -> Option<&str> {
+    (node.tag == "tag:yaml.org,2002:str")
+        .then(|| node.as_scalar())
+        .flatten()
+}
+
+/// Upstream `_runs_on_defaults_to_bash`: `runs-on` names, with no expression, a runner that is
+/// not Windows.
+fn runs_on_bash(node: &Node) -> bool {
+    /// The label cleaned, when it names no Windows runner and holds no expression.
+    fn label(node: &Node) -> Option<String> {
+        let l = gostd::strings::to_lower(trim_space(text_of(node)?));
+        let windows = l.starts_with("windows")
+            || l.split(|c: char| "-_/ ".contains(c))
+                .any(|w| w == "windows");
+        (!l.is_empty() && !l.contains('$') && !windows).then_some(l)
+    }
+    let is_os = |l: &str| !["self-hosted", "x64", "x86", "arm", "arm64"].contains(&l);
+    if node.is_mapping() {
+        if let Some(group) = get(node, "group")
+            && !text_of(&group).is_some_and(|g| !g.is_empty() && !g.contains('$'))
+        {
+            return false;
+        }
+        return get(node, "labels").is_some_and(|l| !l.is_mapping() && runs_on_bash(&l));
+    }
+    if let Some(items) = node.items() {
+        let mut labels = Vec::new();
+        for item in items {
+            match label(item) {
+                Some(l) => labels.push(l),
+                None => return false,
+            }
+        }
+        return labels.iter().any(|l| is_os(l));
+    }
+    label(node).is_some_and(|l| is_os(&l))
+}
+
+/// Upstream `_is_bash_shell`: `shell` names a POSIX shell, or is unset where bash is the default.
+fn is_bash_shell(shell: Option<&Node>, default_is_bash: bool) -> bool {
+    let Some(shell) = shell else {
+        return default_is_bash;
+    };
+    let Some(shell) = text_of(shell).filter(|s| !s.contains(['$', '\0'])) else {
+        return false;
+    };
+    let base = |w: &str| gostd::strings::to_lower(w.rsplit('/').next().unwrap_or(w));
+    let mut words = fields(shell).into_iter();
+    let Some(mut exe) = words.next().map(base) else {
+        return false;
+    };
+    if exe == "env" {
+        exe = words
+            .find(|w| !w.starts_with('-') && !w.contains('='))
+            .map(base)
+            .unwrap_or_default();
+    }
+    BASH_SHELLS.contains(&exe.as_str())
+}
+
+/// `${{ ... }}` as a variable no step sets, so no path with one is guessed; the line count
+/// stays.
+fn neutralize_expressions(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("${{") {
+        out.push_str(&rest[..i]);
+        let body = &rest[i + 3..];
+        // `}}` inside a single-quoted string does not end the expression.
+        let mut quoted = false;
+        let mut end = body.len();
+        for (k, c) in body.char_indices() {
+            if c == '\'' {
+                quoted = !quoted;
+            } else if !quoted && body[k..].starts_with("}}") {
+                end = k + 2;
+                break;
+            }
+        }
+        out.push_str("${__GHA_EXPR__}");
+        out.extend(body[..end].matches('\n'));
+        rest = &body[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+impl Out {
+    /// Upstream `_extract_workflow_run_edges`, for the workflow or composite action `tree`.
+    fn run_steps(&mut self, text: &str, tree: &Node, file_id: &str) {
+        let parts: Vec<&str> = self.rel.split('/').collect();
+        let n = parts.len();
+        let name = gostd::strings::to_lower(parts[n - 1]);
+        let github = parts
+            .iter()
+            .rposition(|p| p.eq_ignore_ascii_case(".github"));
+        let workflow =
+            n >= 3 && github == Some(n - 3) && parts[n - 2].eq_ignore_ascii_case("workflows");
+        if !workflow && name != "action.yml" && name != "action.yaml" {
+            return;
+        }
+        // The repository the steps run in: the directory holding `.github`, else the scan root.
+        let repo = parts[..github.unwrap_or(0)].join("/");
+        // (steps, bash is the default, default shell, default working directory)
+        type Group = (Rc<Node>, bool, Option<Rc<Node>>, Option<Rc<Node>>);
+        let defaults = |node: &Node| {
+            let run = get(node, "defaults").and_then(|d| get(&d, "run"));
+            let pick = |k| run.as_ref().and_then(|r| get(r, k));
+            (pick("shell"), pick("working-directory"))
+        };
+        let mut groups: Vec<Group> = Vec::new();
+        if workflow {
+            let (shell, dir) = defaults(tree);
+            let jobs = get(tree, "jobs").filter(|j| j.is_mapping());
+            for (_, _, job) in jobs.iter().flat_map(|j| mapping_pairs(j)) {
+                let Some(steps) = get(&job, "steps") else {
+                    continue;
+                };
+                let (job_shell, job_dir) = defaults(&job);
+                let bash = get(&job, "runs-on").is_some_and(|r| runs_on_bash(&r));
+                groups.push((
+                    steps,
+                    bash,
+                    job_shell.or_else(|| shell.clone()),
+                    job_dir.or_else(|| dir.clone()),
+                ));
+            }
+        } else if let Some(runs) = get(tree, "runs")
+            && get(&runs, "using").is_some_and(|u| {
+                text_of(&u).is_some_and(|u| trim_space(u).eq_ignore_ascii_case("composite"))
+            })
+            && let Some(steps) = get(&runs, "steps")
+        {
+            groups.push((steps, false, None, None));
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (steps, default_is_bash, shell, dir) in groups {
+            for step in steps.items().into_iter().flatten() {
+                let Some(run) = get(step, "run") else {
+                    continue;
+                };
+                let Some(script) = text_of(&run).filter(|s| !trim_space(s).is_empty()) else {
+                    continue;
+                };
+                let shell = get(step, "shell").or_else(|| shell.clone());
+                if !is_bash_shell(shell.as_deref(), default_is_bash) {
+                    continue;
+                }
+                let wd = match get(step, "working-directory").or_else(|| dir.clone()) {
+                    None => String::new(),
+                    Some(d) => match text_of(&d).map(trim_space) {
+                        Some(d)
+                            if !d.is_empty()
+                                && !d.starts_with(['/', '\\'])
+                                && !d.contains(['$', '\0'])
+                                && !d.split('/').any(|s| s == "..") =>
+                        {
+                            gostd::path::join(&[d])
+                        }
+                        _ => continue,
+                    },
+                };
+                let wd = if wd == "." { "" } else { &wd };
+                // The step as a script in its working directory, so its paths resolve there.
+                let virtual_rel = gostd::path::join(&[&repo, wd, "__step__.sh"]);
+                let up = wd.split('/').filter(|s| !s.is_empty()).map(|_| "..");
+                let vars = HashMap::from([(
+                    "GITHUB_WORKSPACE".to_string(),
+                    up.collect::<Vec<_>>().join("/"),
+                )]);
+                let script = neutralize_expressions(script);
+                let Some(res) = extract_bash_with(&virtual_rel, script.as_bytes(), vars) else {
+                    continue;
+                };
+                let at = &run.start;
+                let block = lines
+                    .get(at.line)
+                    .and_then(|l| l.chars().nth(at.column))
+                    .is_some_and(|c| c == '|' || c == '>');
+                let first = at.line as i64 + i64::from(block);
+                // `Loc` holds the line number plus one.
+                let moved = |loc: Loc| line(first + i64::from(loc.0) - 1);
+                for mut e in res.edges {
+                    let relation = e.relation.as_str();
+                    if relation != "calls" && relation != "invokes" {
+                        continue;
+                    }
+                    e.source = file_id.to_string();
+                    e.source_file = file_of(&self.rel);
+                    e.source_location = moved(e.source_location);
+                    self.add_run_edge(e);
+                }
+                for im in res.imps {
+                    // an absolute path or an unknown variable names no corpus file
+                    // Without an extension the id of the path is also the one of a page
+                    // (`scripts/env.md` for `scripts/env`), and nothing here reads the disk.
+                    let stem_ext = gostd::filepath::base(&im.spec);
+                    if im.spec.starts_with('/')
+                        || im.spec.contains('$')
+                        || !stem_ext.get(1..).is_some_and(|s| s.contains('.'))
+                    {
+                        continue;
+                    }
+                    let at = gostd::path::join(&[&gostd::path::dir(&virtual_rel), &im.spec]);
+                    self.add_run_edge(Edge {
+                        source: file_id.to_string(),
+                        target: make_id(&[&at]),
+                        relation: model_rel("imports_from"),
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&self.rel),
+                        source_location: moved(im.loc),
+                        ..Edge::default()
+                    });
+                }
+            }
+        }
+    }
+
+    fn add_run_edge(&mut self, e: Edge) {
+        let key = (e.source.clone(), e.target.clone(), e.relation.to_string());
+        if e.source != e.target && self.seen_edge.insert(key) {
+            self.res.edges.push(e);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/yaml_run.rs"]
+mod yaml_run_tests;
