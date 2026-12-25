@@ -1451,7 +1451,10 @@ fn resolve_all(
         let java_owner: HashMap<Text, Text> = (results.iter())
             .filter(|r| has_ext(&r.file, ".java"))
             .flat_map(|r| &r.edges)
-            .filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
+            .filter(|e| {
+                use Relation as R;
+                matches!(e.relation, R::CONTAINS | R::METHOD | R::CASE_OF)
+            })
             .map(|e| (e.target, e.source))
             .collect();
         // The superclasses of each type, and those with the interfaces of the Java types, where a
@@ -1543,8 +1546,12 @@ fn resolve_all(
                             let at = written.entry(r.file.as_str()).or_default();
                             at.insert(i, id.clone());
                         }
-                    } else if java && !id.is_empty() && !id_file.contains_key(id.as_str()) {
-                        // #931: a base named without a qualifier: a member type in scope.
+                    } else if java
+                        && !id.is_empty()
+                        && (t.bare || !id_file.contains_key(id.as_str()))
+                    {
+                        // #931: a base named without a qualifier: a member type in scope. A
+                        // bare name may also be nested out of scope: then the top-level type.
                         let at = written.entry(r.file.as_str()).or_default();
                         at.insert(i, id.clone());
                     }
@@ -1641,7 +1648,7 @@ fn resolve_all(
         .then(|| kt_bases.get_or_init(kt_bases_of).1.get(r.file.as_str()))
         .flatten();
         for (at, t) in r.type_refs.iter().enumerate() {
-            // A Java name of a nested type in scope means that type, never a namesake or a stub.
+            // A Java name that a nested type has binds what Java's scopes name, or nothing.
             if t.bare
                 && has_ext(&t.file, ".java")
                 && !written

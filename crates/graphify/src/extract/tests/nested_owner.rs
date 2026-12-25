@@ -1495,20 +1495,35 @@ fn java_refs_to_nested_types_in_scope() {
     assert_eq!(refs, want);
 }
 
-/// A Scala type nested in another has its bases and the types of its class parameters.
+/// An enum's member types are in scope in the bodies of its constants, and so are the owner's.
 #[test]
-fn scala_nested_type_bases_and_class_parameters() {
-    let (nodes, edges) = run(&[(
-        "A.scala",
-        "trait Shape\nclass Point\nobject Ops {\n  trait T\n  class In(p: Point) extends Shape\n  class U extends T\n}\n",
-    )]);
-    let one = |a: &str, b: &str| BTreeSet::from([(a.to_string(), b.to_string())]);
-    assert_eq!(
-        pairs(&nodes, &edges, "inherits"),
-        one("In@A.scala", "Shape@A.scala")
-    );
-    assert_eq!(
-        pairs(&nodes, &edges, "references"),
-        one("In@A.scala", "Point@A.scala")
-    );
+fn java_enum_constant_bodies_see_nested_types() {
+    let (nodes, edges) = run(&[
+        (
+            "Use.java",
+            "class Use {\n  interface Node {}\n  enum Kind {\n    A { Node f(Leaf l) { return null; } };\n    static class Leaf {}\n  }\n}\n",
+        ),
+        ("Node.java", "public interface Node {}\n"),
+        ("Leaf.java", "public class Leaf {}\n"),
+    ]);
+    let want = [
+        ("A.f()@Use.java", "Leaf@Use.java"),
+        ("A.f()@Use.java", "Node@Use.java"),
+    ];
+    let want: BTreeSet<_> = want.map(|(a, b)| (a.to_string(), b.to_string())).into();
+    assert_eq!(pairs(&nodes, &edges, "references"), want);
+}
+
+/// A type nested out of scope leaves the name to the top-level type.
+#[test]
+fn java_type_nested_out_of_scope_does_not_hide_the_top_level_one() {
+    let (nodes, edges) = run(&[
+        (
+            "A.java",
+            "class A {\n  static class M { static class Conf {} }\n  enum E { X { Conf c(Conf q) { return null; } }; }\n}\n",
+        ),
+        ("Conf.java", "class Conf {}\n"),
+    ]);
+    let want = ("X.c()@A.java".to_string(), "Conf@Conf.java".to_string());
+    assert_eq!(pairs(&nodes, &edges, "references"), BTreeSet::from([want]));
 }

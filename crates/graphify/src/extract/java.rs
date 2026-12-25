@@ -1858,20 +1858,24 @@ fn java_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
     // An anonymous class's body is a plain child.
     let body = n.child_by_field_name("body");
     if let Some(body) = body.or_else(|| child_by_kind(n, "class_body")) {
-        for i in 0..body.named_child_count() {
-            let Some(c) = body.named_child(i) else {
-                continue;
-            };
-            if matches!(
-                c.kind(),
-                "class_declaration"
-                    | "interface_declaration"
-                    | "enum_declaration"
-                    | "record_declaration"
-                    | "annotation_type_declaration"
-            ) {
-                out.insert(field_text(c, "name", src));
-                java_nested_types(c, src, out);
+        // An enum's members after its constants are one level down.
+        let decls = child_by_kind(body, "enum_body_declarations");
+        for body in std::iter::once(body).chain(decls) {
+            for i in 0..body.named_child_count() {
+                let Some(c) = body.named_child(i) else {
+                    continue;
+                };
+                if matches!(
+                    c.kind(),
+                    "class_declaration"
+                        | "interface_declaration"
+                        | "enum_declaration"
+                        | "record_declaration"
+                        | "annotation_type_declaration"
+                ) {
+                    out.insert(field_text(c, "name", src));
+                    java_nested_types(c, src, out);
+                }
             }
         }
     }

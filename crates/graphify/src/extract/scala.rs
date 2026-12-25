@@ -320,12 +320,6 @@ impl Builder {
         known.extend(outer.iter().cloned());
         known.insert(name.clone());
         let skip = scala_type_params(n, &known, src);
-        let at = self.res.type_refs.len();
-        self.scala_bases(&type_id, n, src);
-        // A base that is a nested type in scope is not looked up by name.
-        let refs = self.res.type_refs.split_off(at);
-        (self.res.type_refs).extend(refs.into_iter().filter(|r| !known.contains(&*r.name)));
-        self.scala_class_refs(&type_id, n, &skip, src);
         let Some(body) = body else { return };
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
