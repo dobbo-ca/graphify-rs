@@ -619,3 +619,43 @@ fn test_lua_long_require_chain_is_quick() {
     assert!(has_edge(&ext, "m.lua", "imports", "a.lua"));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+// #788: a `require` is no evidence for a call, and `x.require` in a `local` is an import.
+#[test]
+fn test_lua_require_gives_no_call_evidence() {
+    let ext = run(&[
+        (
+            "x/main.lua",
+            "local a = require(\"lib.a\")\nlocal function go()\n  log()\nend\n",
+        ),
+        ("lib/a.lua", "local function log() end\n"),
+        ("x/b.lua", "function log() end\n"),
+        ("x/c.lua", "local m = lazy.require(\"lib.a\")\n"),
+    ]);
+    let calls: Vec<_> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(calls, ["x_b_lua_log"], "{:?}", ext.edges);
+    assert!(has_edge(&ext, "c.lua", "imports", "a.lua"));
+}
+
+// #788: a relative or computed name finds no file, as upstream.
+#[test]
+fn test_lua_require_of_a_relative_or_computed_name_finds_no_file() {
+    let ext = run(&[
+        (
+            "app/main.lua",
+            "local b = require(\"../b\")\nrequire(p .. \".config\")\n",
+        ),
+        ("app/b.lua", "-- b\n"),
+        ("app/config.lua", "-- config\n"),
+    ]);
+    for file in ["b.lua", "config.lua"] {
+        assert!(
+            !has_edge(&ext, "main.lua", "imports", file),
+            "{file}: {:?}",
+            pairs(&ext, "imports")
+        );
+    }
+}

@@ -7625,6 +7625,11 @@ impl<'a> ImportedSet<'a> {
 
     /// Go `s.of(file)[t]`.
     fn has(&self, file: &str, t: &str) -> bool {
+        // A Lua `require` brings no name into scope, and upstream takes call evidence from
+        // `imports_from` only (`extract.py:14431`).
+        if matches!(path::ext(file), ".lua" | ".luau") {
+            return false;
+        }
         let mut memo = self.memo.borrow_mut();
         if memo.as_ref().is_none_or(|(f, _)| f != file) {
             let mut set = HashSet::new();
@@ -7822,6 +7827,10 @@ fn resolve_lua_module(from: &str, module: &str, corpus: &Corpus) -> String {
         return String::new();
     }
     let rel = module.replace('.', "/");
+    // `../b` becomes `///b`, an absolute path to upstream, which finds nothing there.
+    if rel.starts_with('/') {
+        return String::new();
+    }
     let mut dir = path::dir(from);
     for _ in 0..6 {
         for tail in [".lua", ".luau", "/init.lua", "/init.luau"] {

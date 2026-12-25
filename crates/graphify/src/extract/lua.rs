@@ -125,9 +125,11 @@ fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) 
 /// upstream mints for a `require` where it differs from the call's own string. Upstream's
 /// walker does not enter a function declaration, so a `require` in one makes no edge (empty
 /// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
-/// declaration, which takes the first `require` of it. `None`: the call's own string.
+/// declaration, which takes the first `require` of it, and a `require` statement the same way
+/// over itself (`require(p .. ".x")` is `p`). `None`: the call's own string.
 fn lua_upstream(
     b: &Builder,
+    c: Node<'_>,
     caller_id: &str,
     decl: Option<&mut (Node<'_>, Option<String>)>,
     src: &[u8],
@@ -135,7 +137,9 @@ fn lua_upstream(
     if caller_id != b.file_id {
         return Some(String::new());
     }
-    let (n, first) = decl?;
+    let Some((n, first)) = decl else {
+        return lua_first_require(&node_text(c, src));
+    };
     let first =
         first.get_or_insert_with(|| lua_first_require(&node_text(*n, src)).unwrap_or_default());
     Some(first.clone())
@@ -211,12 +215,14 @@ fn lua_call(
         return;
     };
     let mut callee = lua_callee_name(name, src);
-    // Upstream `_lua_is_require_call`: the bare name only, never `x.require` or `x:require`.
-    if callee == "require" && matches!(name.kind(), "identifier" | "variable") {
+    // Upstream: a statement is an import only for the bare name (`_lua_is_require_call`), but
+    // the regex over a `local` declaration takes `x.require("m")` too.
+    let bare = matches!(name.kind(), "identifier" | "variable");
+    if callee == "require" && (bare || decl.is_some()) {
         let spec = lua_require_spec(c, src);
         if !spec.is_empty() {
             b.imp(&spec, line(c));
-            if let Some(up) = lua_upstream(b, caller_id, decl, src)
+            if let Some(up) = lua_upstream(b, c, caller_id, decl, src)
                 && let Some(imp) = b.res.imps.last_mut()
             {
                 imp.up = vec![up];
