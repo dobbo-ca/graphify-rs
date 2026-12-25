@@ -201,8 +201,8 @@ fn importers_finds_an_external_module_by_its_source_name() {
     for (name, want) in [
         ("encoding/json", "a.go:4"),
         ("testing", "a.go:5"),
-        // `os.py` is still found by the stem of `os.path`.
-        ("os.path", "p.py:1\nq.py:3"),
+        // The file `os.py` is not `os.path` (#876).
+        ("os.path", "p.py:1"),
         ("react", "w.ts:1"),
         ("@scope/pkg", "w.ts:2"),
         ("encoding_json", "q.py:1"),
@@ -365,7 +365,11 @@ fn outline_and_the_file_filter_agree_on_bare_names() {
         ],
         &[],
     );
-    assert_eq!(go(&d, &["outline", "app"]).code, Some(4));
+    // No file is named `app`: both have it as their stem (#876, upstream #5946).
+    assert_eq!(
+        go(&d, &["outline", "app"]).stdout,
+        "js/app.ts:1  f()\npy/app.py:1  g()\n"
+    );
     assert_eq!(
         go(&d, &["outline", "app.py"]).stdout.trim(),
         "py/app.py:1  g()"

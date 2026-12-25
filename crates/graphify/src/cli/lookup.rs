@@ -919,9 +919,12 @@ fn is_target(n: &Node, target: &str) -> bool {
                 && (path_matches(&n.source_file, t) || path_matches(no_ext(&n.source_file), t)));
     }
     let bn = base_name(&n.source_file);
+    // Of `unittest.mock` the first part too, but only of a module with no file here, as upstream:
+    // `pkg.js` is not `pkg.mod`.
+    let first = if bn.is_empty() { stem(target) } else { target };
     [n.id.as_str(), &n.label, stem(&n.label), bn, stem(bn)]
         .iter()
-        .any(|c| !c.is_empty() && *c == target)
+        .any(|c| !c.is_empty() && (*c == target || *c == first))
 }
 
 /// The import links of the external module `target` names as the source writes it

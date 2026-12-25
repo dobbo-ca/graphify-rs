@@ -6520,6 +6520,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             // functions share; a list of candidates to the nearest of them.
             let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
             let mut nearest: HashMap<(*const Text, usize), String> = HashMap::new();
+            // Rust: what each factory that a receiver names returns ([`Binder::rs_made`]).
+            let mut rs_mades: HashMap<String, Option<(&str, &str)>> = HashMap::new();
             let all_modules = || ws_modules.get_or_init(|| self.jm().modules(r, true));
             // #863: the class that `C` or `ns.C` is in a JS/TS file: its own, else the one an
             // import binds. "" is a name an import takes from outside the corpus.
@@ -6818,7 +6820,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // Rust: `Foo::new().m()`: the receiver is what `Foo::new` returns.
                 let mut made_here = false;
                 if rs_typed && let Some(rest) = typed.strip_prefix(RS_MADE) {
-                    let made = self.rs_made(&r.file, rest, corpus);
+                    let new = || self.rs_made(&r.file, rest, corpus);
+                    let made = *rs_mades.entry(rest.to_string()).or_insert_with(new);
                     rs_typed = made.is_some();
                     let (ty, file) = made.unwrap_or(("", &r.file));
                     typed = ty.to_string();
