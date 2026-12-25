@@ -2380,7 +2380,7 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Resu
     Ok(())
 }
 
-/// Go `cmdExport`: `export <graphml|dot|csv|okf|neo4j|falkordb|wiki> [path]` (`run` checks the format is there).
+/// Go `cmdExport`: `export <graphml|dot|csv|okf|neo4j|falkordb|wiki|obsidian> [path]` (`run` checks the format is there).
 /// Upstream's `--graph PATH` (#412) reads that graph.json and writes beside it.
 /// `neo4j|falkordb --push URI [--user U] [--password P]` loads a running database instead.
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
@@ -2394,10 +2394,12 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     }
     let (mut root, mut graph) = (".", None);
     let (mut push, mut user, mut password) = (None, None, None);
-    let mut labels = None;
+    let (mut labels, mut vault) = (None, None);
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
-        if a == "--labels" {
+        if a == "--dir" {
+            vault = rest.next().cloned();
+        } else if a == "--labels" {
             labels = rest.next().cloned();
         } else if a == "--push" {
             push = rest.next().cloned();
@@ -2435,7 +2437,7 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             // D-310: only for the directory named, as `out_dir_for` never walks upward.
             if matches!(
                 format,
-                "graphml" | "dot" | "csv" | "okf" | "neo4j" | "falkordb" | "wiki"
+                "graphml" | "dot" | "csv" | "okf" | "neo4j" | "falkordb" | "wiki" | "obsidian"
             ) && fs::metadata(&json_path).is_err()
                 && let Some(d) = worktree_to_build(root)
             {
@@ -2520,13 +2522,32 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 "Wiki: {n} articles written to {wiki}/\n  {wiki}/index.md  ->  agent entry point\n"
             )
         }
+        "obsidian" => {
+            let named = vault.is_some();
+            let vault = vault.unwrap_or_else(|| join(&[&out_dir, "obsidian"]));
+            let done =
+                export::obsidian_from_json(jp, labels, Path::new(&vault), named).map_err(msg)?;
+            if !done.skipped.is_empty() {
+                w!(
+                    stderr,
+                    "[graphify] WARNING: skipped {} file(s) graphify did not create: {}\n",
+                    done.skipped.len(),
+                    done.skipped[..done.skipped.len().min(5)].join(", ")
+                )?;
+            }
+            w!(
+                stdout,
+                "Obsidian vault: {} notes in {vault}/\nCanvas: {vault}/graph.canvas\nOpen {vault}/ as a vault in Obsidian.\n",
+                done.notes
+            )
+        }
         "okf" => {
             let bundle = join(&[&out_dir, "okf"]);
             export::okf_from_json(jp, Path::new(&bundle)).map_err(msg)?;
             w!(stdout, "wrote OKF bundle to {bundle}\n")
         }
         _ => Err(Error::Msg(format!(
-            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki)",
+            "unknown export format {} (want: graphml, dot, csv, okf, neo4j, falkordb, wiki, obsidian)",
             quote(format.as_bytes())
         ))),
     }

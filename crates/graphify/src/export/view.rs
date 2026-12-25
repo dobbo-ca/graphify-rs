@@ -107,6 +107,11 @@ impl View {
         })
     }
 
+    /// The `(neighbor, edge)` pairs of node `i`, outgoing ones only when the graph is directed.
+    pub(super) fn neighbors(&self, i: usize) -> &[(usize, usize)] {
+        &self.out[i]
+    }
+
     pub(super) fn degree(&self, i: usize) -> usize {
         // networkx counts a self-loop twice.
         let loops = self.out[i].iter().filter(|(n, _)| *n == i).count();
