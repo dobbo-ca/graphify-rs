@@ -2622,6 +2622,9 @@ fn resolve_all(
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
     drop(binder);
+    // Only the calls needed these, and the copies of the nodes and edges come next (#764).
+    drop((quals, typed_methods, global, global_c, local_c));
+    drop((export, refd, imp_targets, go_fields, go_vars, returns, labels));
     let mut jm = jm_lock
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
