@@ -5,8 +5,10 @@
 //! `DeclIdRegistry`, #2810, #4854, #4904). Run/run in JS merges upstream into one node with a
 //! `run -> run` self-loop; here it is two nodes (the self-loop is wrong).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 
+use crate::extract::idsalt::salt_file_collisions;
 use crate::extract::{file_from_bytes, kinds, resolve};
 use crate::model::Extraction;
 
@@ -533,4 +535,22 @@ fn test_salted_cpp_functions_keep_their_facts() {
         ]
         .into()
     );
+}
+
+/// #764: a collision copies the two files that take part in it, not the whole result set.
+#[test]
+fn a_collision_copies_only_the_renamed_files() {
+    kinds::register_kinds();
+    let results: Vec<_> = [
+        ("z/a-b.h", "int f(void);\n"),
+        ("z/a_b.h", "int g(void);\n"),
+        ("z/other.h", "int h(void);\n"),
+    ]
+    .iter()
+    .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+    .collect();
+    let views: Vec<_> = results.iter().map(Cow::Borrowed).collect();
+    let out = salt_file_collisions(&views).expect("the two paths fold to one id");
+    let owned: Vec<bool> = out.iter().map(|r| matches!(r, Cow::Owned(_))).collect();
+    assert_eq!(owned, [true, true, false]);
 }

@@ -7,6 +7,7 @@
 //! closure `of` that memo's `of` method is (a path to its `File`), so this file does not
 //! depend on a type `resolve.rs` has not got yet.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
@@ -37,7 +38,7 @@ struct JsRe {
 
 /// Go `jsMods`: resolves what the import and export statements of JS/TS files name.
 pub(crate) struct JsMods<'a> {
-    results: &'a [Result],
+    results: &'a [Cow<'a, Result>],
     corpus: &'a Corpus,
     local: &'a HashMap<[String; 2], Vec<String>>,
     id_file: &'a HashMap<String, String>,
@@ -59,7 +60,7 @@ pub(crate) struct JsMods<'a> {
 impl<'a> JsMods<'a> {
     /// Go `newJSMods`.
     pub(crate) fn new(
-        results: &'a [Result],
+        results: &'a [Cow<'a, Result>],
         corpus: &'a Corpus,
         local: &'a HashMap<[String; 2], Vec<String>>,
         id_file: &'a HashMap<String, String>,

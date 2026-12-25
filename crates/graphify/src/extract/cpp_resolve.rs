@@ -12,6 +12,7 @@
 //! - the class is defined more than once (two `Impl` structs in two files);
 //! - the call goes through a smart pointer with `.` (`p.reset()` is the pointer's own).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -120,7 +121,7 @@ const LIBC_HEADERS: &str = " aio.h alloca.h assert.h byteswap.h complex.h conio.
     windows.h winsock.h winsock2.h wordexp.h ws2tcpip.h ";
 
 impl<'a> CIncludes<'a> {
-    pub(crate) fn new(results: &'a [Result]) -> CIncludes<'a> {
+    pub(crate) fn new(results: &'a [Cow<'_, Result>]) -> CIncludes<'a> {
         let base = |f: &'a str| f.rsplit('/').next().unwrap_or(f);
         let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
         for r in results {
@@ -234,7 +235,7 @@ fn anon(path: &str, file: &str) -> String {
 /// the root of the corpus (`"table/block.h"`) is.
 // ponytail: only the folds pass `root`: for `visible` and `fn_kind` it could move a call edge.
 fn include_closure(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     skip: &HashSet<(&str, &str)>,
     root: bool,
 ) -> HashMap<String, Vec<String>> {
@@ -331,7 +332,7 @@ fn line_of(loc: Loc) -> u32 {
 }
 
 impl CppTypes {
-    pub(crate) fn new(results: &[Result]) -> CppTypes {
+    pub(crate) fn new(results: &[Cow<'_, Result>]) -> CppTypes {
         let mut x = CppTypes::default();
         let (mut decls, mut defs): (Vec<Fact>, Vec<MemberDef>) = (Vec::new(), Vec::new());
         // D-260: `(file, full path)` of each class definition (`K`).
@@ -506,7 +507,7 @@ impl CppTypes {
     }
 
     /// #493: the owner paths of the nested classes (a class a class contains) and their methods.
-    fn nested_types(&mut self, results: &[Result]) {
+    fn nested_types(&mut self, results: &[Cow<'_, Result>]) {
         let mut parent: HashMap<&str, &str> = HashMap::new();
         let mut label: HashMap<&str, &str> = HashMap::new();
         let mut methods: Vec<(&str, &str)> = Vec::new();

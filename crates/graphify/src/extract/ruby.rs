@@ -5,6 +5,7 @@
 //!
 //! Go keeps `rubyMethods` on its one `builder`; here it is a field of [`Rb`], beside a `Builder`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -644,7 +645,7 @@ fn rb_segments(s: &str) -> Vec<String> {
 }
 
 impl RbConsts {
-    pub(crate) fn new(results: &[Result]) -> Self {
+    pub(crate) fn new(results: &[Cow<'_, Result>]) -> Self {
         let mut c = RbConsts::default();
         for r in results.iter().filter(|r| langfamily::of(&r.file) == "ruby") {
             for e in &r.edges {
@@ -712,7 +713,7 @@ impl RbConsts {
 /// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
 /// one (`::Repo` is it). None or several bind nothing, nor does one in a namespace that does not
 /// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`.
-pub(crate) fn ruby_new_calls(results: &[Result]) -> Vec<Edge> {
+pub(crate) fn ruby_new_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
     let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
     // last segment -> (path, id) of each class
     let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
