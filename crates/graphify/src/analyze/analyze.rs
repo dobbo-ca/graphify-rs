@@ -40,8 +40,8 @@ gostd::json_fields!(GodNode, "analyze.GodNode", {
 });
 
 /// Go `GodNodes` (`analyze.go:32`): the `top_n` most-connected real entities (file hubs, concept
-/// nodes and generic JSON keys excluded), optionally without nodes above the degree percentile
-/// `exclude_hubs_percentile` (1-100; 0 keeps the historical ranking).
+/// nodes, generic JSON keys, and prose and media nodes excluded), optionally without nodes above
+/// the degree percentile `exclude_hubs_percentile` (1-100; 0 keeps the historical ranking).
 pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<GodNode> {
     let ids = g.node_ids();
     let (mut hub_threshold, mut has_threshold) = (0, false);
@@ -74,6 +74,11 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
         if is_file_node(g, id) || is_concept_node(g, id) || is_json_key_node(g, id) {
             continue;
         }
+        // Upstream #6184: a changelog's title is not a code abstraction.
+        let n = node_of(g, id);
+        if n.is_heading() || matches!(n.file_type.as_str(), "document" | "paper" | "image") {
+            continue;
+        }
         let mut at = out.len();
         while at > 0 && out[at - 1].degree < d {
             at -= 1;
@@ -82,7 +87,7 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
             at,
             GodNode {
                 id: id.to_string(),
-                label: node_of(g, id).label.to_string(),
+                label: n.label.to_string(),
                 degree: d,
             },
         );

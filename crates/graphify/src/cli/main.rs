@@ -2335,7 +2335,7 @@ pub fn cmd_god_nodes(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Res
         if let Some(v) = hub_val {
             // Upstream takes a float percentile; analyze::god_nodes takes Go's int (#410).
             hubs = match v.parse::<f64>() {
-                Ok(p) if p.fract() == 0.0 => p as i64,
+                Ok(p) if p.fract() == 0.0 && (0.0..=100.0).contains(&p) => p as i64,
                 _ => {
                     let e = "--exclude-hubs must be a number (percentile 0-100)";
                     return Err(Error::Msg(e.to_string()));
