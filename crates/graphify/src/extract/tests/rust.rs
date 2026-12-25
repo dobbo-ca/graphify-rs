@@ -6253,6 +6253,80 @@ fn test_rust_wrapper_impl_with_a_met_bound_takes_the_call() {
     }
 }
 
+// D-412 (#836): a blanket method comes before an inherent one that `rustc` tries later, by the
+// `self` of each and of the receiver.
+#[test]
+fn test_rust_blanket_impl_comes_before_a_later_inherent_method() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn owned(mut p: Pg) { p.flush(); }\nfn by_mut(p: &mut Pg) { p.flush(); }\n";
+    let value = "pub trait G: Sized { fn flush(self); }\nimpl<T> G for T { fn flush(self) {} }";
+    let default = "pub trait G: Sized { fn flush(self) {} }\nimpl<T> G for T {}";
+    let by_ref = "pub trait G { fn flush(&self); }\nimpl<T> G for T { fn flush(&self) {} }";
+    let mutable = "pub trait G { fn flush(&mut self) {} }\nimpl<T> G for T {}";
+    let excluded =
+        "pub trait G: Sized { fn flush(self) {} }\npub trait B {}\nimpl<T: B> G for T {}";
+    for (ext, inherent, owned, by_mut) in [
+        (value, "&self", false, false),
+        (default, "&self", false, false),
+        (by_ref, "&self", true, true),
+        (by_ref, "&mut self", false, true),
+        (mutable, "&self", true, false),
+        (mutable, "self", true, false),
+        (excluded, "&self", true, true),
+    ] {
+        let db = format!("pub struct Pg;\nimpl Pg {{ pub fn flush({inherent}) {{}} }}\n");
+        let files = [
+            lib,
+            ("src/db.rs", &db),
+            ("src/ext.rs", ext),
+            ("src/app.rs", app),
+        ];
+        for (caller, binds) in [("owned()", owned), ("by_mut()", by_mut)] {
+            let want = if binds { vec!["src/db.rs"] } else { vec![] };
+            assert_eq!(
+                call_files(&files, caller),
+                want,
+                "{ext} {inherent} {caller}"
+            );
+        }
+    }
+}
+
+// D-412 (#836): a blanket trait has each name a re-export gives it, and a blanket bound under an
+// `impl` on a wrapper is one on the type inside.
+#[test]
+fn test_rust_wrapper_impl_is_found_by_a_renamed_trait_and_a_chain_of_bounds() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod ext;\npub mod prelude;\npub mod app;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let prelude = ("src/prelude.rs", "pub use crate::ext::G as X;\n");
+    let g = "pub trait G { fn flush(&self) {} }\n";
+    let chain =
+        "pub trait A {}\nimpl A for crate::db::Pg {}\npub trait B {}\nimpl<T: A> B for T {}\n";
+    for (ext, import) in [
+        (
+            "impl<T> G for T {}".to_string(),
+            "use crate::prelude::X as _;",
+        ),
+        (
+            format!("{chain}impl<T: B> G for std::sync::Arc<T> {{}}"),
+            "use crate::ext::G;",
+        ),
+    ] {
+        let ext = format!("{g}{ext}\n");
+        let app = format!(
+            "use std::sync::Arc;\nuse crate::db::Pg;\n{import}\nfn go(p: Arc<Pg>) {{ p.flush(); }}\n"
+        );
+        let files = [lib, db, prelude, ("src/ext.rs", &ext), ("src/app.rs", &app)];
+        assert_eq!(call_files(&files, "go()"), Vec::<&str>::new(), "{ext}");
+    }
+}
+
 // D-412 (#751): `impl<T> Tr for &T` comes before the deref, but only for a method that takes
 // `self` by value.
 #[test]

@@ -3128,7 +3128,8 @@ impl Ex<'_> {
         }
         // `.w`: a trait's `impl` as the wrapper check reads it: whether the type is written from
         // `std`, whether it is a type parameter (`1`, `impl<T> Tr for T`) or a reference to one
-        // (`2`, `for &T`), its methods, and the bounds of the parameter behind the wrappers.
+        // (`2`, `for &T`), its methods, each after its `self` (see `rust_self_kind`), and the
+        // bounds of the parameter behind the wrappers.
         if let (Some(tr), Some(t)) = (&trait_, n.child_by_field_name("type")) {
             let mut inner = t;
             while inner.kind() == "reference_type"
@@ -3146,10 +3147,10 @@ impl Ex<'_> {
                 _ => 0,
             };
             // A reference gives a wrapper only what takes `self` by value.
-            let methods: Vec<&str> = written_methods
+            let methods: Vec<String> = written_methods
                 .iter()
                 .filter(|(_, on)| blanket != 2 || *on == 'v')
-                .map(|(m, _)| m.as_str())
+                .map(|(m, on)| format!("{on}{m}"))
                 .collect();
             let methods = methods.join(",");
             let mut arg = inner;
