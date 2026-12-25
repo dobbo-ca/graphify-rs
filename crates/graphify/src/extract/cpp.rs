@@ -26,8 +26,8 @@ struct Cpp {
     late_fields: Vec<LateField>,
     /// The method declarations seen so far, emitted with the data members.
     late_decls: Vec<LateDecl>,
-    /// The names of the members this file defines outside their class.
-    out_of_line: HashSet<String>,
+    /// The members this file defines outside their class, as (class name, member name).
+    out_of_line: HashSet<(String, String)>,
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
@@ -653,7 +653,8 @@ impl Cpp {
         }
         if !scope.is_empty() {
             let scope_name = scope.clone();
-            self.out_of_line.insert(name.clone());
+            let class = scope.rsplit("::").next().unwrap_or(&scope);
+            self.out_of_line.insert((class.to_string(), name.clone()));
             let mid = self.b.id(&[&scope, &name]);
             // D-203: upstream labels the out-of-line definition of a constructor or destructor
             // `Scope::name()` (the class body makes no method of them). An ordinary method
@@ -665,18 +666,19 @@ impl Cpp {
             // The full qualifier (`net::io` for `net::io::f`): the function lies there if it is a
             // namespace.
             self.qual = cpp_scope_chain(n.child_by_field_name("declarator"), src);
+            // B12: a definition of a member a header declares may fold into the declaration
+            // (`Y` facts, see `cpp_resolve`). Every one counts, also where the file declares
+            // the class: the resolver drops those of a file that defines it.
+            let sig = cpp_member_sig(n, src);
+            let ns = self.nsp.join("::");
+            self.b
+                .res
+                .cpp_types
+                .push(format!("Y\tf\t{mid}\t{ns}\t{}\t{name}\t{sig}", self.qual));
             let type_id = self.b.id(&[&scope]);
             if !self.b.seen.contains(&type_id) {
                 // class is in a header: Resolve finds it
                 self.b.contains(&mid, line(n));
-                // B12: a definition of a member a header declares may fold into the declaration
-                // (`Y` facts, see `cpp_resolve`).
-                let sig = cpp_member_sig(n, src);
-                let ns = self.nsp.join("::");
-                self.b
-                    .res
-                    .cpp_types
-                    .push(format!("Y\tf\t{mid}\t{ns}\t{}\t{name}\t{sig}", self.qual));
                 self.b.res.defs.push(Def {
                     id: (&mid).into(),
                     name: name.into(),
@@ -1421,6 +1423,9 @@ impl Cpp {
                 continue;
             }
             let label = format!("{}.{}()", d.owner, d.name);
+            let out_of_line = self
+                .out_of_line
+                .contains(&(d.owner.clone(), d.name.clone()));
             let plain = self.b.plain_id(&[&d.key, &d.name]);
             // D-203: an out-of-line constructor or destructor is labelled `Owner::name()`.
             let scoped = format!("{}::{}()", d.owner, d.name);
@@ -1440,7 +1445,7 @@ impl Cpp {
                     f.strip_prefix("K\t")
                         .is_some_and(|p| p != d.path && p.rsplit("::").next() == Some(&d.owner))
                 });
-                let mid = (!other_class && !self.out_of_line.contains(&d.name)).then_some(plain);
+                let mid = (!other_class && !out_of_line).then_some(plain);
                 if let Some(mid) = &mid {
                     self.b
                         .res
@@ -1457,11 +1462,15 @@ impl Cpp {
             );
             self.b.add_node(&mid, &label, d.loc);
             self.b.res.cpp_types.push(format!("M\t{mid}\t{}", d.owner));
-            self.b
-                .res
-                .cpp_types
-                .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
-            done.insert(key, Some(mid.clone()));
+            // A body outside the class is missed above when names differ by case only.
+            let fold = (!out_of_line).then(|| mid.clone());
+            if let Some(mid) = &fold {
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
+            }
+            done.insert(key, fold);
             self.b.res.edges.push(Edge {
                 source: d.type_id.into(),
                 target: (&mid).into(),

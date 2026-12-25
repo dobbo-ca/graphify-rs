@@ -703,6 +703,10 @@ impl CppTypes {
                 }
             }
         }
+        let defines: HashSet<(&str, String)> = bodies
+            .iter()
+            .map(|&(file, path)| (file, self.class_path(path, file)))
+            .collect();
         let mut defined: Members = BTreeMap::new();
         for d in defs {
             let mut paths = vec![d.qual.to_string()];
@@ -723,6 +727,10 @@ impl CppTypes {
                 [one] => one.clone(),
                 _ => own,
             };
+            // A body in the file that defines the class is that file's own node.
+            if defines.contains(&(d.file, path.clone())) {
+                continue;
+            }
             defined
                 .entry((path, d.name))
                 .or_default()

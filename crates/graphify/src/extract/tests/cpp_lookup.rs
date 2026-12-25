@@ -1893,6 +1893,26 @@ fn a_header_body_lends_its_node_to_no_other_class_or_alternative() {
     assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
 }
 
+// #840: a definition counts wherever its file does not define the class, also after a
+// forward declaration, so two alternatives stay apart.
+#[test]
+fn a_definition_after_a_forward_declaration_is_an_alternative() {
+    let fwd = "struct Svc;\nvoid Svc::Put(int n) {}\n";
+    let plain = "void Svc::Put(int n) {}\n";
+    let h = "struct Svc { void Put(int n); };\n#ifdef _WIN32\n#include \"win.hpp\"\n#else\n#include \"posix.hpp\"\n#endif\n";
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("win.hpp", fwd), ("posix.hpp", plain)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    let h = "struct Svc { void Put(double d) {} void Put(int n); };\n";
+    let inc = "#include \"svc.hpp\"\n";
+    let (win, posix) = (format!("{inc}{fwd}"), format!("{inc}{plain}"));
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("win.cpp", &win), ("posix.cpp", &posix)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    // Names that differ by case share an id: the header's own `Put` still counts.
+    let h = "struct Svc { void put(int n); void Put(int n); };\n#ifdef _WIN32\ninline void Svc::Put(int n) {}\n#endif\n";
+    let (nodes, _) = node_attrs(&[("svc.hpp", h), ("posix.cpp", &posix)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+}
+
 // #840: an export macro is read as the return type, and a header includes its `.inl.hpp`.
 #[test]
 fn a_definition_folds_past_an_export_macro_and_from_an_included_inline_file() {
