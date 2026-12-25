@@ -3671,10 +3671,19 @@ impl RsCrates {
             .filter(|f| path::base(f) == "Cargo.toml")
             .map(|f| path::dir(f))
             .collect();
-        let pkgs: Vec<&Node> = results
-            .iter()
-            .flat_map(|r| &r.nodes)
+        // D-522: of the manifests of one package name, only the last is a package here.
+        let nodes = || results.iter().flat_map(|r| &r.nodes);
+        let holders = || nodes().filter(|n| n.is_package() && n.file_type == "code");
+        let last: HashMap<String, &str> = holders()
+            .map(|n| (make_id(&["pkg", &n.label]), n.source_file.as_str()))
+            .collect();
+        let mut shadowed: HashSet<&str> = holders().map(|n| n.source_file.as_str()).collect();
+        for f in last.values() {
+            shadowed.remove(f);
+        }
+        let pkgs: Vec<&Node> = nodes()
             .filter(|n| n.is_package() && path::base(&n.source_file) == "Cargo.toml")
+            .filter(|n| !shadowed.contains(n.source_file.as_str()))
             .collect();
         for n in &pkgs {
             dirs.insert(path::dir(&n.source_file));
