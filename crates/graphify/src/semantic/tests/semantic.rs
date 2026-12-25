@@ -475,3 +475,44 @@ fn test_salted_page_takes_the_cache_entry_of_its_plain_id() {
     let (_, used) = replay(base, &both, &cache);
     assert_eq!(used.keys().collect::<Vec<_>>(), ["x"]);
 }
+
+/// #826: a cache entry is the note's by its file. An id that another file now has gives that
+/// file nothing.
+#[test]
+fn test_cache_entry_follows_its_file_when_an_id_changes_owner() {
+    let be = FakeBackend::with(|n: &Note| {
+        let c = format!("concept_{}", n.content);
+        (
+            vec![node(&c, &n.content, "concept")],
+            vec![edge(&n.id, &c, Relation::CITES, Confidence::INFERRED)],
+        )
+    });
+    let cfg = Config { backend: Some(&be) };
+    let note = |id: &str, file: &str, content: &str| Note {
+        id: id.to_string(),
+        file: file.to_string(),
+        content: content.to_string(),
+    };
+    let base = base_extraction();
+    let (_, cache) = enrich(
+        &cfg,
+        base.clone(),
+        &[note("foo", "foo.mdx", "old")],
+        Cache::new(),
+    )
+    .expect("Enrich");
+
+    let now = [
+        note("foo", "foo.md", "new"),
+        note("foo_salt", "foo.mdx", "old"),
+    ];
+    let (out, used) = replay(base, &now, &cache);
+    assert_eq!(used.keys().collect::<Vec<_>>(), ["foo_salt"]);
+    let sources: Vec<&str> = out
+        .edges
+        .iter()
+        .filter(|e| e.target == "concept_old")
+        .map(|e| e.source.as_str())
+        .collect();
+    assert_eq!(sources, ["foo_salt"]);
+}

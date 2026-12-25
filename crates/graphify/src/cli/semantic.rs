@@ -16,6 +16,7 @@ use crate::semantic::{self, Backend, BedrockBackend, Config, Note};
 // own, and only this file persists it.
 gostd::json_fields!(decode semantic::Entry, "semantic.Entry", {
     hash => "hash",
+    file => "file" omitempty,
     nodes => "nodes",
     edges => "edges",
     hyperedges => "hyperedges" omitempty,
@@ -107,6 +108,7 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
             continue;
         };
         let entry = out.entry(note.id.clone()).or_default();
+        entry.file.clone_from(&note.file);
         // A link that would get the whole note refused is left out, so that the note cannot
         // take a shared concept with it. Past the edge limit nothing is read.
         for &e in edges
@@ -141,13 +143,20 @@ pub(crate) fn keep(
         return (ext, Hyper::default());
     }
     let notes = collect_notes(root, raw, &ext);
-    let missing: Vec<&Note> = notes.iter().filter(|n| !prev.contains_key(&n.id)).collect();
-    let mut stored = match graph {
+    let lookup = semantic::Lookup::new(&prev, &notes);
+    let missing: Vec<&Note> = notes.iter().filter(|n| lookup.get(n).is_none()).collect();
+    let stored = match graph {
         Some(data) if !missing.is_empty() => layer_of(&data, &missing),
         _ => semantic::Cache::new(),
     };
     let from_graph: Vec<String> = stored.keys().cloned().collect();
-    prev.append(&mut stored);
+    // The note's id can be the key of another file's entry, which stays (#826).
+    for (mut id, entry) in stored {
+        if prev.contains_key(&id) {
+            id.push('\0');
+        }
+        prev.insert(id, entry);
+    }
     let (out, mut used) = semantic::replay(ext, &notes, &prev);
     // A file whose layer came from graph.json keeps the hyperedges graph.json has for it.
     for id in from_graph {
