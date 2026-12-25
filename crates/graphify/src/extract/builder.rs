@@ -144,8 +144,8 @@ impl Builder {
             let id = self.value_node(plain, &label, MEMBER_VALUE, kind, loc, &stubs);
             self.res.rust_only.push(id.clone());
             self.res.edges.push(Edge {
-                source: owner_id,
-                target: id,
+                source: owner_id.into(),
+                target: id.into(),
                 relation: rel("defines"),
                 confidence: Confidence::EXTRACTED,
                 source_file: self.src,

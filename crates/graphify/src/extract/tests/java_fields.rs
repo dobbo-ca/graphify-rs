@@ -14,7 +14,7 @@ record P(int x) { static int N; }
 fn fields_and_constants_are_nodes() {
     crate::extract::kinds::register_kinds();
     let r = file_from_bytes("x.java", SRC.as_bytes());
-    let defs: Vec<String> = r.defs.iter().map(|d| d.id.clone()).collect();
+    let defs: Vec<_> = r.defs.iter().map(|d| d.id).collect();
     let g = resolve(&[r], &["x.java".to_string()], 1);
     let id = |label: &str| {
         let n = g.nodes.iter().find(|n| n.label == label);
@@ -42,11 +42,11 @@ fn fields_and_constants_are_nodes() {
             n.label
         );
     }
-    let dispatch: Vec<(String, String)> = g
+    let dispatch: Vec<_> = g
         .edges
         .iter()
         .filter(|e| e.relation.as_str() == "dispatches_to")
-        .map(|e| (e.source.clone(), e.target.clone()))
+        .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
     assert_eq!(dispatch, [(id("Limits.size()"), id("Impl.size()"))]);
 }
