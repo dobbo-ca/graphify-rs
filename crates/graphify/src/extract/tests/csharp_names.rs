@@ -16,7 +16,7 @@ fn edges(files: &[(&str, &str)]) -> BTreeSet<String> {
         root.write(rel, src.as_bytes());
         rels.push(rel);
     }
-    rels.sort_unstable();
+    rels.sort();
     let results: Vec<_> = rels
         .iter()
         .map(|rel| file(root.path(), rel).unwrap_or_else(|e| panic!("File({rel}): {e}")))
