@@ -1,6 +1,5 @@
 //! Port of `cmd/graphify/semantic.go`: the opt-in `--semantic` stage of `build`.
 
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +10,7 @@ use super::main::{StoredGraph, out_dir_for};
 use super::{Error, Out, msg, path_error};
 use crate::detect::go_lossy;
 use crate::model::{Confidence, Edge, Extraction, File, Node};
-use crate::semantic::{self, Backend, BedrockBackend, Config, Fragments, Note};
+use crate::semantic::{self, Backend, BedrockBackend, Config, Note};
 
 // Go marshals `semantic.Cache` by reflection; the semantic package gives `Entry` no JSON of its
 // own, and only this file persists it.
@@ -46,25 +45,8 @@ pub(crate) struct Hyper {
     pub sources: BTreeSet<String>,
     /// Concept ids that took a salted id this run (#824).
     pub salted: HashMap<String, String>,
-    /// The backend refused a note, so the layer is not complete.
+    /// A note was refused, so the layer is not complete.
     pub failed: bool,
-}
-
-/// `inner`, recording whether a note failed.
-struct Watched(Box<dyn Backend>, Cell<bool>);
-
-impl Backend for Watched {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn prompt(&self) -> String {
-        self.0.prompt()
-    }
-
-    fn extract(&self, n: &Note) -> Result<Fragments, semantic::Error> {
-        self.0.extract(n).inspect_err(|_| self.1.set(true))
-    }
 }
 
 fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
@@ -204,7 +186,7 @@ pub(crate) fn enrich(
     stdout: Out<'_>,
     stderr: Out<'_>,
 ) -> Result<(Extraction, Hyper), Error> {
-    let backend = Watched(new_semantic_backend(&opts.backend)?, Cell::new(false));
+    let backend = new_semantic_backend(&opts.backend)?;
     let notes = collect_notes(root, raw, &ext);
     if notes.is_empty() {
         return Ok((ext, Hyper::default()));
@@ -212,7 +194,7 @@ pub(crate) fn enrich(
     let cache_path = join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]);
     let prev = load_semantic_cache(&cache_path);
     let cfg = Config {
-        backend: Some(&backend),
+        backend: Some(&*backend),
     };
     let (out, new_cache) = semantic::enrich(&cfg, ext, &notes, prev).map_err(msg)?;
     if let Err(e) = save_semantic_cache(&cache_path, &new_cache) {
@@ -227,7 +209,7 @@ pub(crate) fn enrich(
     )?;
     let mut hyper = hyper(&notes, &new_cache);
     hyper.salted = semantic::salted_ids(&out, new_cache.values());
-    hyper.failed = backend.1.get();
+    hyper.failed = !semantic::complete(&backend.prompt(), &notes, &new_cache);
     Ok((out, hyper))
 }
 

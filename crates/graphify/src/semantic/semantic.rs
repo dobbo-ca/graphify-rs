@@ -133,7 +133,7 @@ pub fn enrich(
             continue;
         }
 
-        let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
+        let hash = note_hash(&prompt, note);
 
         let last = lookup.get(note);
         let last = last.as_deref();
@@ -175,6 +175,23 @@ pub fn enrich(
     }
 
     Ok((merge(base, entries), new_cache))
+}
+
+fn note_hash(prompt: &str, note: &Note) -> String {
+    hash_bytes(format!("{prompt}\0{}", note.content).as_bytes())
+}
+
+/// Whether `cache`, as [`enrich`] returned it, holds every note it reads as that note is now. A
+/// note the backend or the validation refused is missing, or under its old hash (D-465).
+pub fn complete(prompt: &str, notes: &[Note], cache: &Cache) -> bool {
+    notes
+        .iter()
+        .filter(|n| !is_sensitive(&n.file) && n.content.len() <= MAX_NOTE_BYTES)
+        .all(|n| {
+            cache
+                .get(&n.id)
+                .is_some_and(|e| e.hash == note_hash(prompt, n))
+        })
 }
 
 /// Upstream keeps the semantic layer on an AST-only update (#444): the cached fragments of every

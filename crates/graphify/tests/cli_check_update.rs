@@ -77,6 +77,7 @@ fn watch_flags_a_changed_document_and_not_changed_code() {
     let mut cmd = common::graphify(&["watch", "."]);
     cmd.current_dir(d.join("repo"))
         .env("GRAPHIFY_OUT", "")
+        .env("HOME", d.path())
         .stdout(Stdio::piped());
     let mut watch = Watch(cmd.spawn().expect("spawn watch"));
     let out = watch.0.stdout.take().expect("stdout");
