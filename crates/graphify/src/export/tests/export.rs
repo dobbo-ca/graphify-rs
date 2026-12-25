@@ -11,7 +11,7 @@ use super::to_json_at;
 use crate::export::export::{JsonGraph, norm_label, to_json_link};
 use crate::export::{Error, check_shrink};
 use crate::idutil::salt_id;
-use crate::model::{Confidence, Edge, Graph, Node, Relation, Text, line, rel};
+use crate::model::{Confidence, Edge, EdgeExtra, Graph, Node, Relation, Text, line, rel};
 use crate::testutil::TempDir;
 
 /// A `code` node in `source_file`, label = id.
@@ -1055,7 +1055,10 @@ fn test_link_declared_predicates() {
         source: ids[0],
         target: ids[1],
         relation: Relation::REFERENCES,
-        predicates: "supports L3 is_a L4".into(),
+        extra: Some(Box::new(EdgeExtra {
+            predicates: "supports L3 is_a L4".into(),
+            ..EdgeExtra::default()
+        })),
         ..Edge::default()
     });
     let d = TempDir::new();

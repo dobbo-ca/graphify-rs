@@ -465,7 +465,7 @@ pub(super) fn write_json(
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
         let e = &edges[i];
-        append_json_link(b, &to_json_link(e), &e.predicates, &e.also_seen)
+        append_json_link(b, &to_json_link(e), e.predicates(), e.also_seen())
     })?;
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;

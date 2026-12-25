@@ -9671,7 +9671,7 @@ fn resolve_markdown(
     }
 
     for (at, p) in declared {
-        out[at].predicates = p.join(" ").into();
+        out[at].extra.get_or_insert_default().predicates = p.join(" ").into();
     }
 
     // dir index.md --contains--> each sibling markdown concept in that directory.

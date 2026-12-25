@@ -2,7 +2,7 @@
 //! Rust's `add_edges_at` takes the edges by value, so Go's checks that the caller's edges are not
 //! written and that some edges are kept in place (pointer identity) have no Rust form.
 
-use crate::model::{Edge, Graph, NO_NODE, Node, rel};
+use crate::model::{Edge, Graph, NO_NODE, Node, file_of, line, rel};
 use crate::testutil::Rng;
 
 fn node(id: &str) -> Node {
@@ -19,6 +19,27 @@ fn edge(source: &str, target: &str, relation: &str) -> Edge {
         relation: rel(relation),
         ..Edge::default()
     }
+}
+
+/// #764: the box of the rare fields is made only for something to hold, so that `==` holds.
+#[test]
+fn an_edge_with_no_rare_field_has_no_box() {
+    let at = |n| Edge {
+        source_file: file_of("a.py"),
+        source_location: line(n),
+        ..edge("a", "b", "calls")
+    };
+    let mut g = Graph::new();
+    for id in ["a", "b"] {
+        g.add_node(node(id));
+    }
+    g.add_edge(at(1));
+    g.add_edge(at(1));
+    assert_eq!(g.edges()[0].extra, None);
+    g.add_edge(at(2));
+    assert_eq!(g.edges()[0].also_seen(), [line(2)]);
+    let read: Edge = gostd::json::unmarshal(br#"{"also_seen":[]}"#).unwrap();
+    assert_eq!(read, Edge::default());
 }
 
 /// Edges whose ids hold NUL collided under the joined dedup key of v0.10.1.
