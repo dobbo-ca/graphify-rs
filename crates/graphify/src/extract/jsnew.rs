@@ -50,6 +50,12 @@ pub(super) struct JsNews {
     nested_fns: HashMap<Span, HashSet<String>>,
     /// Every function declaration by name, at any depth: the start byte of each.
     fn_decls: HashMap<String, Vec<u32>>,
+    /// #862: per scope, the names it binds, and whether to a value that cannot be a class
+    /// declared elsewhere (upstream `_js_type_receiver_shadowed`). A name read from a module
+    /// (`const { Repo } = require('./m')`) can. The file's own scope holds values only.
+    hides: HashMap<Span, HashMap<String, bool>>,
+    /// Names that hold a module: `import * as ns`, and what is read from a module.
+    modules: HashSet<String>,
 }
 
 fn is_function(kind: &str) -> bool {
@@ -113,10 +119,27 @@ fn local_require(d: Node<'_>, v: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// Every name a binding or assignment pattern holds. A property or element target
-/// (`app.x = 1`, `a[0] = 1`) names no variable, so the walk stops at it.
+/// (`app.x = 1`, `a[0] = 1`) names no variable, so the walk stops at it; nor do a decorator, a
+/// type, a computed key or a default value.
 fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     match n.kind() {
-        "member_expression" | "subscript_expression" => return,
+        "member_expression"
+        | "subscript_expression"
+        | "decorator"
+        | "type_annotation"
+        | "computed_property_name" => return,
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(l) = n.child_by_field_name("left") {
+                pattern_names(l, src, out);
+            }
+            return;
+        }
+        "required_parameter" | "optional_parameter" => {
+            if let Some(p) = n.child_by_field_name("pattern") {
+                pattern_names(p, src, out);
+            }
+            return;
+        }
         "identifier" | "shorthand_property_identifier_pattern" => {
             out.push(node_text(n, src).into_owned());
         }
@@ -127,6 +150,17 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             pattern_names(c, src, out);
         }
     }
+}
+
+/// The node that holds the declaration `n`, exported or not: `program` for one of the file
+/// itself, `internal_module` or `module` for one of a TS namespace.
+fn holder(n: Node<'_>) -> Option<&'static str> {
+    let up = n.parent().filter(|p| p.kind() == "export_statement");
+    let p = up.unwrap_or(n).parent()?;
+    p.parent()
+        .filter(|g| matches!(g.kind(), "internal_module" | "module"))
+        .or(Some(p))
+        .map(|p| p.kind())
 }
 
 /// The value of each `return` of `n` itself, not of a function or class in it.
@@ -192,6 +226,53 @@ impl JsNews {
         }
     }
 
+    /// Records that `scope` binds `name`, and whether that hides a class of the name.
+    fn hide(&mut self, scope: Span, name: &str, hides: bool) {
+        let names = self.hides.entry(scope).or_default();
+        *names.entry(name.to_string()).or_default() |= hides;
+    }
+
+    /// Whether `v` reads a module: `require('./m').X`, `await import('./m')`, `ns.X`.
+    fn reads_module(&self, v: Option<Node<'_>>, src: &[u8]) -> bool {
+        let Some(v) = v else { return false };
+        match v.kind() {
+            "identifier" => self.modules.contains(node_text(v, src).as_ref()),
+            "member_expression" => self.reads_module(v.child_by_field_name("object"), src),
+            "call_expression" => v
+                .child_by_field_name("function")
+                .is_some_and(|f| matches!(node_text(f, src).as_ref(), "require" | "import")),
+            "await_expression" | "parenthesized_expression" | "as_expression" => {
+                self.reads_module(v.named_child(0), src)
+            }
+            _ => false,
+        }
+    }
+
+    /// Records what the declarator `n` in `at` hides.
+    fn hide_declarator(&mut self, n: Node<'_>, at: Span, src: &[u8]) {
+        let Some((nm, decl)) = n.child_by_field_name("name").zip(n.parent()) else {
+            return;
+        };
+        let value = n.child_by_field_name("value");
+        let module = self.reads_module(value, src);
+        let mut names = Vec::new();
+        pattern_names(nm, src, &mut names);
+        if module {
+            self.modules.extend(names.iter().cloned());
+        }
+        // A class of a namespace, and a class value of the file, is still the class.
+        let holder = holder(decl);
+        if matches!(holder, Some("internal_module" | "module"))
+            || at == self.root
+                && (holder != Some("program") || value.is_some_and(|v| v.kind() == "class"))
+        {
+            return;
+        }
+        for x in names {
+            self.hide(at, &x, !module);
+        }
+    }
+
     fn clear(&mut self, scope: Span, name: &str) {
         bind_type(self.scopes.entry(scope).or_default(), name, "");
     }
@@ -228,6 +309,7 @@ impl JsNews {
             }
             for nm in names {
                 self.clear(scope, &nm);
+                self.hide(scope, &nm, true);
             }
             // `(r: Repo)`: a plain parameter with a simple class annotation is that class.
             if let Some(ps) = n.child_by_field_name("parameters") {
@@ -259,8 +341,16 @@ impl JsNews {
         {
             let nm = node_text(nm, src).into_owned();
             self.clear(scope, &nm);
+            if kind != "class" {
+                self.hide(scope, &nm, true);
+            }
         }
         match kind {
+            "namespace_import" => {
+                if let Some(nm) = n.named_child(0) {
+                    self.modules.insert(node_text(nm, src).into_owned());
+                }
+            }
             "variable_declarator" => {
                 // `var` hoists to the function; `let` and `const` stay in their block.
                 let is_var = n
@@ -268,6 +358,7 @@ impl JsNews {
                     .is_some_and(|p| p.kind() == "variable_declaration");
                 let at = if is_var { func } else { scope };
                 self.declarator(n, at, src);
+                self.hide_declarator(n, at, src);
             }
             "assignment_expression" | "augmented_assignment_expression" | "update_expression" => {
                 let mut names = Vec::new();
@@ -293,6 +384,9 @@ impl JsNews {
                     };
                     for x in names {
                         self.clear(at, &x);
+                        if at != self.root {
+                            self.hide(at, &x, true);
+                        }
                     }
                 } else {
                     // `for (x of xs)`: assigns an outer variable.
@@ -308,6 +402,7 @@ impl JsNews {
                 let body = n.child_by_field_name("body").map_or(scope, span);
                 for x in names {
                     self.clear(body, &x);
+                    self.hide(body, &x, true);
                 }
             }
             // Declarations that bind a name in the enclosing scope. A `namespace a.b` binds `a`;
@@ -344,6 +439,14 @@ impl JsNews {
                         ""
                     };
                     bind_type(self.scopes.entry(outer).or_default(), &nm, typ);
+                    // A class of the file or of a namespace is the class.
+                    if match kind {
+                        "class_declaration" | "abstract_class_declaration" => outer != self.root,
+                        _ => typ == "!fn" || kind == "enum_declaration",
+                    } && !matches!(holder(n), Some("internal_module" | "module"))
+                    {
+                        self.hide(outer, &nm, true);
+                    }
                     if typ == "!fn" {
                         self.fn_decls
                             .entry(nm.clone())
@@ -502,6 +605,18 @@ impl JsNews {
             .find_map(|o| self.scopes.get(&o.span)?.get(name))
             .map(String::as_str)
             .filter(|t| !t.is_empty())
+    }
+
+    /// Whether the innermost scope that binds `name` at `call` hides a class of that name:
+    /// `Some(true)` for a value of the file itself, `Some(false)` for one of a function or block.
+    pub(super) fn hides(&self, call: Node<'_>, name: &str) -> Option<bool> {
+        self.around(call)
+            .find_map(|o| {
+                let hides = self.hides.get(&o.span)?.get(name)?;
+                Some((o.kind == "program", *hides))
+            })
+            .filter(|(_, hides)| *hides)
+            .map(|(top, _)| top)
     }
 
     /// The class `name` holds at `call`, or `None` when the innermost scope that binds it does

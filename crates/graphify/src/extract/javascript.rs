@@ -20,6 +20,7 @@ use super::golang::{field_text, unquote};
 use super::jsnew::JsNews;
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
+use super::resolve::recv_tail;
 use crate::idutil::{make_id, normalize_id};
 use crate::model::{
     Confidence, Edge, JS_VALUE, Loc, Node as ModelNode, Relation, line as model_line, rel,
@@ -837,8 +838,8 @@ impl Js {
     }
 
     /// Go `jsCallImport`: records `require("m")` and `import("m")` as imports; `caller` is the
-    /// function holding the call. A computed spec names no file. A declared `require` in a
-    /// function is that function's import (#428, upstream `_require_imports_js`).
+    /// function holding the call. A computed spec names no file. A `require` in a function is
+    /// that function's import (#428, #862, upstream `_js_require_import_edge`).
     fn js_call_import(&mut self, n: Node<'_>, src: &[u8], mut caller: String, body: &JsBody) {
         if n.kind() != "call_expression" {
             return;
@@ -860,14 +861,10 @@ impl Js {
             if let Some(a) = one {
                 self.b.imp(&unquote(&node_text(a, src)), line(n));
                 self.js_require_names(n, src);
-                // D-181: upstream reads only `const x = require('m')` and `require('m').y`.
-                let declared = js_require_declared(n);
-                if let Some(im) = self.b.res.imps.last_mut() {
-                    if !declared {
-                        im.up = vec![String::new()];
-                    } else if !caller.is_empty() {
-                        im.file_id = caller;
-                    }
+                if let Some(im) = self.b.res.imps.last_mut()
+                    && !caller.is_empty()
+                {
+                    im.file_id = caller;
                 }
             }
         } else if f.kind() == "import" {
@@ -1333,6 +1330,7 @@ impl Js {
                     name: (&mname).into(),
                     file: (&self.b.file).into(),
                     is_abstract: m.kind() != "method_definition" && !field_fn,
+                    is_static: child_by_kind(m, "static").is_some(),
                     ..Def::default()
                 });
             } else if m.kind() == "method_definition" || field_fn {
@@ -2775,6 +2773,7 @@ impl Js {
                     && !(body.returned && js_this_rooted(f))
                 {
                     let mut recv = recv_text(Some(f), Some(p), src);
+                    let mut hidden = self.js_hides_class(c, f, &recv, &node_text(p, src));
                     // `s.get()` with `const s = new Store()`: the receiver is the class.
                     if f.child_by_field_name("object")
                         .is_some_and(|o| o.kind() == "identifier")
@@ -2786,6 +2785,7 @@ impl Js {
                         recv = if t.starts_with(TS_TYPED_RECV) {
                             format!("{t}\x00{recv}")
                         } else {
+                            hidden = false;
                             t.to_string()
                         };
                     } else if f
@@ -2798,6 +2798,11 @@ impl Js {
                         // resolve from binding it through the import (the qualifier is the
                         // same, `recv_tail` skips the mark).
                         recv.insert(0, '#');
+                    }
+                    // #862: only the type of the receiver binds it. A text with no last
+                    // identifier (`Repo()`) names nothing in the resolver.
+                    if hidden {
+                        recv.push_str("()");
                     }
                     // D-373 (#321): `const s = makeSvc(); s.run()`: the resolver reads what
                     // `makeSvc` returns.
@@ -2858,6 +2863,30 @@ impl Js {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// #862: whether the capitalised name that ends the receiver of `recv.method()`, the callee
+    /// `f` of `c`, is no class of that name: a field (`this.Host`), or a parameter, a local or a
+    /// module-level value (upstream `_js_type_receiver_shadowed`). A module-level value still
+    /// names the members this file gives it (`Api.get = function () {}`).
+    fn js_hides_class(&self, c: Node<'_>, f: Node<'_>, recv: &str, method: &str) -> bool {
+        let name = recv_tail(recv);
+        if !name.starts_with(char::is_uppercase) {
+            return false;
+        }
+        let Some(o) = f.child_by_field_name("object") else {
+            return false;
+        };
+        if o.kind() != "identifier" {
+            return js_this_rooted(o);
+        }
+        match self.js_news.hides(c, name) {
+            Some(true) => {
+                let id = self.b.plain_id(&[name, method]);
+                !self.b.res.defs.iter().any(|d| d.id == id)
+            }
+            hidden => hidden.is_some(),
         }
     }
 
@@ -3457,20 +3486,6 @@ fn js_const_value(d: Node<'_>, val: Node<'_>, exported: bool, src: &[u8]) -> boo
     exported
         && d.child_by_field_name("name")
             .is_some_and(|nm| nm.kind() == "identifier")
-}
-
-/// Whether the `require` call `n` is the value of a declarator, or the object of a member chain
-/// that is (upstream `_find_require_call`).
-fn js_require_declared(n: Node<'_>) -> bool {
-    let mut cur = n;
-    while let Some(p) = cur.parent() {
-        match p.kind() {
-            "member_expression" if p.child_by_field_name("object") == Some(cur) => cur = p,
-            "variable_declarator" => return p.child_by_field_name("value") == Some(cur),
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// Whether `v` is `require('lit')`, the call `js_call_import` records as an import.
