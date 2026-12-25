@@ -245,6 +245,11 @@ static CPP_STRING_TEST_RE: LazyLock<gostd::regexp::Regexp> = LazyLock::new(|| {
     )
 });
 
+/// Whether `src` holds `s`; a text that is not UTF-8 may.
+fn has_text(src: &[u8], s: &str) -> bool {
+    std::str::from_utf8(src).map_or(true, |t| t.contains(s))
+}
+
 /// Go `blankCppExportMacros` (`cpp.go:36`): the ALL-CAPS export macros between `class`/`struct`
 /// and the type name (`class Q_CORE_EXPORT Widget`) become spaces: the grammar otherwise reads
 /// the macro as the type and the class as a function. Newlines are kept so offsets and line
@@ -827,6 +832,10 @@ impl Cpp {
     /// D-197, upstream `_augment_cpp_string_tests` (`extract.py:3531`): a node labelled with the
     /// quoted name for each `TEST_CASE("name")` line, contained by the file.
     fn cpp_string_tests(&mut self, src: &[u8]) {
+        // Few files have one, and the regexp steps over every byte.
+        if !has_text(src, "TEST_CASE") && !has_text(src, "SCENARIO") {
+            return;
+        }
         for m in CPP_STRING_TEST_RE.find_all_submatch_index(src, -1) {
             let (Some((at, _)), Some((a, z))) = (m[0], m[1]) else {
                 continue;
@@ -1860,6 +1869,16 @@ impl Cpp {
             true
         });
         let shadows = self.cpp_shadows(body, src);
+        let (bs, be) = body.map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
+        // The functions and classes in the body.
+        let mut inner: Vec<(u32, u32)> = Vec::new();
+        let local = *CPP_LOCAL_KINDS.get().expect("register_kinds");
+        walk_kinds(body, local, |n| {
+            if (n.start_byte(), n.end_byte()) != (bs, be) {
+                inner.push((n.start_byte(), n.end_byte()));
+            }
+            true
+        });
         let mask = *CPP_CALL_KINDS.get().expect("register_kinds");
         walk_kinds(body, mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
@@ -1867,30 +1886,17 @@ impl Cpp {
             };
             // A call anywhere inside a local class (member function, initializer, base specifier):
             // its names are that class's own, so the receiver gets no type (`X`).
-            let (bs, be) = body.map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
-            let mut up = c.parent();
-            while let Some(p) = up
-                && (p.start_byte(), p.end_byte()) != (bs, be)
+            if func.kind() == "field_expression"
+                && let Some(f) = func.child_by_field_name("field")
+                && inner
+                    .iter()
+                    .any(|&(from, to)| from <= c.start_byte() && c.end_byte() <= to)
             {
-                if matches!(
-                    p.kind(),
-                    "function_definition"
-                        | "class_specifier"
-                        | "struct_specifier"
-                        | "union_specifier"
-                ) {
-                    if func.kind() == "field_expression"
-                        && let Some(f) = func.child_by_field_name("field")
-                    {
-                        let recv = recv_text(Some(func), Some(f), src);
-                        self.b
-                            .res
-                            .cpp_types
-                            .push(format!("X\t{caller_id}\t{}\t{recv}", cpp_span(c).0));
-                    }
-                    break;
-                }
-                up = p.parent();
+                let recv = recv_text(Some(func), Some(f), src);
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("X\t{caller_id}\t{}\t{recv}", cpp_span(c).0));
             }
             match func.kind() {
                 "identifier" => {
@@ -2366,6 +2372,7 @@ fn cpp_name_text(n: Option<Node<'_>>, src: &[u8]) -> String {
 /// Go `cppCallKinds` (`cpp.go:399`).
 static CPP_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_USING_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_LOCAL_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `trimDelims`: strips a single leading open and trailing close delimiter if both are
 /// present (e.g. `"foo.h"` -> foo.h, `<vector>` -> vector).
@@ -2380,6 +2387,12 @@ fn trim_delims(s: &str, open: u8, close: u8) -> &str {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     let _ = CPP_CALL_KINDS.set(arborist_grammars::cpp::language().kind_mask(&["call_expression"]));
+    let _ = CPP_LOCAL_KINDS.set(arborist_grammars::cpp::language().kind_mask(&[
+        "function_definition",
+        "class_specifier",
+        "struct_specifier",
+        "union_specifier",
+    ]));
     let _ = CPP_USING_KINDS.set(
         arborist_grammars::cpp::language()
             .kind_mask(&["using_declaration", "namespace_alias_definition"]),
