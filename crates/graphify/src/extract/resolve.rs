@@ -2872,6 +2872,18 @@ fn rs_visible(caller: &str, callee: &str) -> bool {
     caller == callee || rs_scope(caller).is_some_and(|c| rs_scope(callee) == Some(c))
 }
 
+/// Whether a run of whole parts of the path `file` is in `paths`. One lookup per run: a scan of
+/// `paths` for each call was most of the resolve time of a Rust corpus (#371).
+pub(crate) fn holds_path(paths: &HashSet<String>, file: &str) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let file = format!("/{file}/");
+    let cuts: Vec<usize> = file.match_indices('/').map(|(i, _)| i).collect();
+    (cuts.iter().enumerate())
+        .any(|(n, &a)| (cuts[n + 1..].iter()).any(|&b| paths.contains(&file[a + 1..b])))
+}
+
 /// The Cargo packages of the corpus (graphify-rs-0gc.5, 0gc.26).
 #[derive(Default)]
 struct RsCrates {
@@ -3613,8 +3625,7 @@ impl RsCrates {
 
     /// Whether a `#[path]` may mount `file`: its place in the tree then says nothing.
     fn path_mounted(&self, file: &str) -> bool {
-        let file = format!("/{file}/");
-        self.paths.iter().any(|p| file.contains(&format!("/{p}/")))
+        holds_path(&self.paths, file)
     }
 
     /// Each way that `mod` declarations lead from `lib.rs` or `main.rs` to `file`: the files
