@@ -139,6 +139,8 @@ pub struct Node {
     pub attributes: BTreeMap<String, String>,
     /// Of a file node: `{error_line, symbols_extracted}` when a syntax error lost symbols.
     pub partial_extraction: Value,
+    /// The repo a node of a merged or global graph is from (`merge-graphs`).
+    pub repo: String,
 }
 
 impl Node {
@@ -183,6 +185,7 @@ gostd::json_fields!(decode Node, "query.Node", {
     computed_name => "computed_name",
     attributes => "attributes",
     partial_extraction => "partial_extraction",
+    repo => "repo",
 });
 
 /// Go `Link`: a graph.json edge.
@@ -201,7 +204,19 @@ pub struct Link {
     pub deferred: bool,
     /// Upstream's `context`, so that an update keeps it.
     pub context: Context,
+    /// The other lines of a repeated Python call (`model::Edge::also_seen`).
+    pub also_seen: Vec<CallSite>,
 }
+
+/// An entry of a link's `also_seen`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallSite {
+    pub source_location: String,
+}
+
+gostd::json_fields!(decode CallSite, "query.CallSite", {
+    source_location => "source_location",
+});
 
 /// #845: a Rust construction `Point(1, 2)`: a `references` edge, and a call to every command
 /// that asks for calls.
@@ -215,6 +230,12 @@ pub(crate) fn is_call(relation: &str, context: &str) -> bool {
 }
 
 impl Link {
+    /// Every location the edge was seen at: its own, then each `also_seen`.
+    pub(crate) fn locations(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.source_location.as_str())
+            .chain(self.also_seen.iter().map(|s| s.source_location.as_str()))
+    }
+
     pub(crate) fn is_call(&self) -> bool {
         is_call(&self.relation, &self.context)
     }
@@ -269,6 +290,7 @@ gostd::json_fields!(decode Link, "query.Link", {
     type_only => "type_only",
     deferred => "deferred",
     context => "context",
+    also_seen => "also_seen",
 });
 
 impl Graph {
@@ -1157,6 +1179,12 @@ pub(super) fn ambiguous(s: &str, hits: &[&Node], total: usize) -> AmbiguousError
         let l = loc(n);
         if !l.is_empty() {
             c = format!("{c} ({l})");
+        }
+        // Two repos of a merged graph that would read the same: name the repo and the id.
+        if !n.repo.is_empty()
+            && (hits.iter()).any(|m| m.id != n.id && m.label == n.label && loc(m) == l)
+        {
+            c = format!("{} ({}/{l}, id {})", n.label, n.repo, n.id);
         }
         e.candidates.push(sanitize_label(&c));
     }

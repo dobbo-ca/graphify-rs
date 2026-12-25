@@ -40,6 +40,7 @@ fn full() -> Result {
         context: "",
         // only a resolved edge has any
         predicates: "".into(),
+        also_seen: Vec::new(),
     };
     let s = |n: u32| format!("s{n}");
     Result {

@@ -70,6 +70,12 @@ fn read_section(n: &query::Node, root: &Path, max_chars: usize) -> Result<String
             "'{label}' is not a Markdown heading. get_section reads Markdown sections only."
         ));
     }
+    // Its `source_file` is in another repo's tree: the file of that path here is not it.
+    if !n.repo.is_empty() {
+        return Err(format!(
+            "'{label}' comes from a merged multi-repo graph. Read it from that repo's own graph."
+        ));
+    }
     let outside = || format!("Refusing to read '{source_file}': it is outside the project.");
     let root = root.canonicalize().map_err(|_| outside())?;
     let path = root

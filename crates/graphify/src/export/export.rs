@@ -462,7 +462,8 @@ pub(super) fn write_json(
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
-        append_json_link(b, &to_json_link(&edges[i]), &edges[i].predicates)
+        let e = &edges[i];
+        append_json_link(b, &to_json_link(e), &e.predicates, &e.also_seen)
     })?;
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
@@ -602,9 +603,14 @@ fn append_json_node(
     Ok(())
 }
 
-/// Go `appendJSONLink` (`export.go:253`). `predicates` is [`Edge::predicates`]; no export reads
-/// them back, so [`JsonLink`] does not decode them.
-fn append_json_link(b: &mut Vec<u8>, l: &JsonLink, predicates: &str) -> Result<(), JsonError> {
+/// Go `appendJSONLink` (`export.go:253`). `predicates` is [`Edge::predicates`] and `also_seen`
+/// [`Edge::also_seen`]; no export reads them back, so [`JsonLink`] does not decode them.
+fn append_json_link(
+    b: &mut Vec<u8>,
+    l: &JsonLink,
+    predicates: &str,
+    also_seen: &[Loc],
+) -> Result<(), JsonError> {
     b.extend_from_slice(b",\n    {\n      \"source\": ");
     append_json_string(b, &l.source);
     b.extend_from_slice(b",\n      \"target\": ");
@@ -627,6 +633,18 @@ fn append_json_link(b: &mut Vec<u8>, l: &JsonLink, predicates: &str) -> Result<(
             append_json_string(b, p);
             b.extend_from_slice(b",\n          \"source_location\": ");
             append_json_string(b, at);
+            b.extend_from_slice(b"\n        }");
+            sep = ",";
+        }
+        b.extend_from_slice(b"\n      ]");
+    }
+    if !also_seen.is_empty() {
+        b.extend_from_slice(b",\n      \"also_seen\": [");
+        let mut sep = "";
+        for at in also_seen {
+            b.extend_from_slice(sep.as_bytes());
+            b.extend_from_slice(b"\n        {\n          \"source_location\": ");
+            at.append_json(b);
             b.extend_from_slice(b"\n        }");
             sep = ",";
         }

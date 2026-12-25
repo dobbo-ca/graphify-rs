@@ -572,21 +572,14 @@ impl McpServer {
         };
         let g = &self.ctx.g;
         let (mut files, mut seeds) = (Vec::new(), Vec::new());
-        if super::main::is_file_seed(g, target) {
-            files.push(target.to_string());
-        } else {
-            let mut err = Vec::new();
-            match super::lookup::resolve_seed(g, target, &mut err) {
-                Ok(ids) => seeds = ids,
-                Err(_) => {
-                    let e = go_lossy(&err).trim_end_matches('\n').to_string();
-                    return if e.is_empty() {
-                        format!("No unique node match for {target}")
-                    } else {
-                        e
-                    };
-                }
-            }
+        let mut err = Vec::new();
+        if super::lookup::affected_seed(g, target, &mut files, &mut seeds, &mut err).is_err() {
+            let e = go_lossy(&err).trim_end_matches('\n').to_string();
+            return if e.is_empty() {
+                format!("No unique node match for {target}")
+            } else {
+                e
+            };
         }
         let opts = query::AffectedOptions { depth, relations };
         let out = super::main::affected_text(g, &files, &seeds, &opts);

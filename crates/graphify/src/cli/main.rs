@@ -2943,20 +2943,12 @@ pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
         .collect()
 }
 
-/// Whether an `affected` argument names a file: a corpus `source_file`, a file on disk, or a path
-/// (has `/` or `\`, no `:`), so a deleted file is skipped as in Go, not looked up as a symbol.
-pub(super) fn is_file_seed(g: &query::Graph, a: &str) -> bool {
-    let a = a.strip_prefix("./").unwrap_or(a);
-    Path::new(a).exists()
-        || g.nodes.iter().any(|n| n.source_file == a)
-        || (a.contains(['/', '\\']) && !a.contains(':'))
-}
-
 /// Go `cmdAffected`:`affected [file...|-] [--depth N] [--relation R]`.
 pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let (mut files, mut relations, mut depth) = (Vec::new(), Vec::new(), 0);
     let (mut seeds, mut names) = (Vec::new(), Vec::new());
+    let mut from_stdin = false;
     let depth_of =
         |s: &str| atoi(s).map_err(|_| Error::Msg("--depth must be an integer".to_string()));
     let mut i = 0;
@@ -2974,6 +2966,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         } else if let Some(v) = a.strip_prefix("--relation=") {
             relations.push(v.to_string());
         } else if a == "-" {
+            from_stdin = true;
             files.extend(read_path_list(io::stdin().lock()));
         } else {
             names.push(args[i].clone());
@@ -2981,7 +2974,7 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         i += 1;
     }
     // Stdin and git are read before the graph: with nothing to do, a worktree is not built.
-    if files.is_empty() && names.is_empty() && git_changed_files(".").is_empty() {
+    if files.is_empty() && names.is_empty() && git_changed_files(".", false).is_empty() {
         return Err(Error::Msg(
             "no files given and no uncommitted changes detected (usage: graphify affected [file...|-] [--depth N] [--relation R])"
                 .to_string(),
@@ -2990,16 +2983,14 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
     let graph = default_graph_path();
     ensure_graph(&graph, &names, stderr)?;
     let g = query_load(&graph)?;
+    files = super::lookup::graph_files(&g, files);
     for a in &names {
-        if is_file_seed(&g, a) {
-            files.push(a.clone());
-        } else {
-            // not a corpus file nor a file on disk: a symbol (exit 3 ambiguous, 4 no match)
-            seeds.extend(super::lookup::resolve_seed(&g, a, stderr)?);
-        }
+        // exit 3 ambiguous, 4 no match
+        super::lookup::affected_seed(&g, a, &mut files, &mut seeds, stderr)?;
     }
     if files.is_empty() && seeds.is_empty() {
-        files = git_changed_files(".");
+        // Relative to the scan root, as `source_file` is: it may be below the git top.
+        files = git_changed_files(&super::lookup::source_root(&graph), true);
         if files.is_empty() {
             return Err(Error::Msg(
                 "no files given and no uncommitted changes detected (usage: graphify affected [file...|-] [--depth N] [--relation R])"
@@ -3009,8 +3000,16 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
         w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
     }
     let opts = query::AffectedOptions { depth, relations };
-    w!(stdout, "{}", affected_text(&g, &files, &seeds, &opts))
+    let report = affected_text(&g, &files, &seeds, &opts);
+    // A mistyped name is no "nothing is impacted"; a list from stdin or git may name deleted files.
+    if !names.is_empty() && !from_stdin && report == NO_CHANGED_NODES {
+        w!(stderr, "not found: {NO_CHANGED_NODES}")?;
+        return Err(Error::Exit(super::lookup::EXIT_NOT_FOUND));
+    }
+    w!(stdout, "{report}")
 }
+
+const NO_CHANGED_NODES: &str = "no graph nodes are defined in those files\n";
 
 /// The `changed`/`impacted` report of `affected` (also the MCP `affected` tool, #376).
 pub(super) fn affected_text(
@@ -3021,7 +3020,7 @@ pub(super) fn affected_text(
 ) -> String {
     let res = query::affected_seeds(g, files, seeds, opts);
     if res.changed.is_empty() {
-        return "no graph nodes are defined in those files\n".to_string();
+        return NO_CHANGED_NODES.to_string();
     }
     let mut out = String::new();
     for (title, ns) in [("changed", &res.changed), ("impacted", &res.impacted)] {
@@ -3152,7 +3151,7 @@ fn validate_report(
 
 /// Go `gitChangedFiles`: the files that differ from HEAD in the working tree; none if git fails.
 /// The repository is untrusted (D-440): no filter or hook runs, and a submodule is not entered.
-fn git_changed_files(root: &str) -> Vec<String> {
+fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     let dir = Path::new(root);
     let Some(off) = programs_off(dir).filter(|_| !git_may_fetch(dir)) else {
         return Vec::new();
@@ -3165,6 +3164,9 @@ fn git_changed_files(root: &str) -> Vec<String> {
         "--ignore-submodules=dirty",
         "HEAD",
     ]);
+    if relative {
+        cmd.arg("--relative");
+    }
     let Ok(out) = output_within(&mut cmd, GIT_TIMEOUT) else {
         return Vec::new();
     };
