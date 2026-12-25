@@ -122,7 +122,7 @@ fn stat_sig_fresh(prev: &StatEntry, size: i64, mtime: i64, granularity_ns: i64) 
 pub type StatIndex = BTreeMap<String, StatEntry>;
 
 /// Go `schema` (cache.go:106): the on-disk cache layout revision.
-const SCHEMA: u32 = 311;
+const SCHEMA: u32 = 320;
 
 /// Go `cache.Stamp` (cache.go:112): the cache identity for a binary, its version plus the
 /// on-disk schema revision (`<version>-s<schema>`).

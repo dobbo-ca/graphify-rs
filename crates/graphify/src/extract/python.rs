@@ -134,7 +134,7 @@ struct PyBody<'t> {
 struct Py<'t> {
     b: Builder,
     /// Go `pyMods`: `None` is Go's nil map (a star import).
-    py_mods: Option<HashMap<String, (String, bool)>>,
+    py_mods: Option<HashMap<String, PyImported>>,
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
@@ -285,7 +285,9 @@ impl<'t> Py<'t> {
             .py_mods
             .as_ref()
             .and_then(|m| m.get(recv.as_ref()))
-            .map(|(v, _)| v.clone())
+            // A table holds the attribute itself, which None does not have (D-367).
+            .filter(|m| !m.fallback)
+            .map(|m| m.val.clone())
             .filter(|v| !v.is_empty())
         else {
             return;
@@ -1056,7 +1058,7 @@ impl<'t> Py<'t> {
                 .py_mods
                 .as_ref()
                 .and_then(|m| m.get(name))
-                .map(|(v, _)| v.clone())
+                .map(|m| m.val.clone())
                 .unwrap_or_default();
             (val, false)
         };
@@ -1125,7 +1127,7 @@ impl<'t> Py<'t> {
                 modname = val.clone();
                 let once = (self.py_mods.as_ref())
                     .and_then(|m| m.get(&recv))
-                    .is_some_and(|m| m.1);
+                    .is_some_and(|m| m.once);
                 if !modname.is_empty()
                     && (!ext || in_fn || !once || c.caller != caller_id || val.contains(':'))
                 {
@@ -2654,22 +2656,33 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
 /// Maps each local name that the imports of the module, those in a block included, bind to one
 /// thing, and that nothing else binds there, to what it names (`py_import_names`); true when that
 /// is one import outside any block (D-367). `None` is Go's nil map.
-fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, (String, bool)>> {
-    let mut mods: HashMap<String, (String, bool)> = HashMap::new();
+fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>> {
+    let mut mods: HashMap<String, PyImported> = HashMap::new();
+    // #742: the names an `except` clause sets to None.
+    let mut fallback: HashSet<String> = HashSet::new();
     let mut bound: HashSet<String> = HashSet::new();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
         // `parent()` walks down from the root: ask it of imports alone, or it is quadratic.
         let top = matches!(c.kind(), "import_statement" | "import_from_statement")
             && c.parent() == Some(root);
+        if let Some(name) = py_except_none(c, src) {
+            fallback.insert(name);
+            return false;
+        }
         let named = py_import_names(c, src, &mut |local, val| {
             let old = mods.get(local);
             // The same import twice (`try`/`else`) still names one thing.
-            if val.is_empty() || old.is_some_and(|(v, _)| v != val) {
+            if val.is_empty() || old.is_some_and(|m| m.val != val) {
                 bound.insert(local.to_string());
             }
             let once = top && old.is_none();
-            mods.insert(local.to_string(), (val.to_string(), once));
+            let m = PyImported {
+                val: val.to_string(),
+                once,
+                fallback: false,
+            };
+            mods.insert(local.to_string(), m);
         });
         !named && py_bind(c, src, false, &mut bound)
     });
@@ -2680,7 +2693,34 @@ fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, (String, boo
     for name in &bound {
         mods.remove(name);
     }
+    for name in &fallback {
+        if let Some(m) = mods.get_mut(name) {
+            (m.once, m.fallback) = (false, true);
+        }
+    }
     Some(mods)
+}
+
+/// What an import of the module binds a name to (`py_modules`).
+struct PyImported {
+    /// As `py_import_names` gives it.
+    val: String,
+    /// One import outside any block.
+    once: bool,
+    /// #742: an `except` clause sets the name to None, the fallback of a failed import.
+    fallback: bool,
+}
+
+/// The name of an `m = None` that is a statement of an `except` clause.
+fn py_except_none(n: Node<'_>, src: &[u8]) -> Option<String> {
+    if n.kind() != "assignment" || n.child_by_field_name("right")?.kind() != "none" {
+        return None;
+    }
+    let left = n
+        .child_by_field_name("left")
+        .filter(|l| l.kind() == "identifier")?;
+    let clause = n.parent()?.parent()?.parent()?;
+    (clause.kind() == "except_clause").then(|| node_text(left, src).into_owned())
 }
 
 /// Go `pyImportNames`: calls `f` for each name the import statement st binds, with what it
