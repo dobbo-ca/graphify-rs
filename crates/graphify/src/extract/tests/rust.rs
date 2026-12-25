@@ -6587,3 +6587,18 @@ fn test_rust_root_rename_of_a_name_that_the_root_binds_makes_no_edge() {
         );
     }
 }
+
+/// #850: each leaf of a grouped `use` took a copy of the whole head.
+#[test]
+fn test_rust_long_grouped_use_head_stays_linear() {
+    let leaves: Vec<String> = (0..500).map(|i| format!("b{i}")).collect();
+    let src = format!(
+        "use crate::{}::{{{}}};\n",
+        "a".repeat(10_000),
+        leaves.join(", ")
+    );
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let kept: usize = r.rs_mods.iter().map(String::len).sum::<usize>()
+        + r.imps.iter().map(|i| i.spec.len()).sum::<usize>();
+    assert!(kept < 4 * src.len(), "{kept} bytes of facts");
+}

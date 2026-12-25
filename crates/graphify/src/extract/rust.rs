@@ -351,6 +351,25 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
+/// Each leaf of a grouped `use` takes a copy of the path before its `{..}`. Past 256 bytes only
+/// its first segment (`crate`, `self`, `super`) and its last one are kept, around `?`, which names
+/// no module: the copies then stay linear in the source.
+fn rs_head(head: String) -> String {
+    if head.len() <= 256 {
+        return head;
+    }
+    let first = head
+        .split("::")
+        .next()
+        .filter(|s| matches!(*s, "crate" | "self" | "super"));
+    let last = head.rsplit("::").next().filter(|s| s.len() <= 64);
+    [first, Some("?"), last]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 /// The names a `use` argument imports from this crate (its path starts at `crate`, `self` or
 /// `super`), each with the module path it is imported from (`crate::a` for `use crate::a::Foo`):
 /// the file of that module must declare the type, or a re-export hides a namesake. An alias
@@ -390,7 +409,7 @@ fn crate_imports(
             let Some(path) = n.child_by_field_name("path") else {
                 return;
             };
-            let path = joined(path);
+            let path = rs_head(joined(path));
             if rooted(&path)
                 && let Some(list) = n.child_by_field_name("list")
             {
@@ -458,7 +477,7 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
                 .child_by_field_name("path")
                 .map_or_else(|| prefix.to_string(), |p| joined(&node_text(p, src)));
             if let Some(list) = n.child_by_field_name("list") {
-                use_leaves(list, &pre, src, out);
+                use_leaves(list, &rs_head(pre), src, out);
             }
         }
         "use_list" => {
@@ -740,7 +759,7 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8])
         "scoped_use_list" => {
             let pre = n
                 .child_by_field_name("path")
-                .map(|p| join(prefix, &node_text(p, src)))
+                .map(|p| rs_head(join(prefix, &node_text(p, src))))
                 .unwrap_or_else(|| prefix.to_string());
             (0..n.child_count())
                 .filter_map(|i| n.child(i))
@@ -983,6 +1002,7 @@ fn use_roots(n: Node<'_>, root: Option<&str>, src: &[u8], out: &mut Vec<(String,
             .unwrap_or("")
             .to_string()
     };
+    let first = |p: Node<'_>| rs_head(first(p));
     let root_of = |n: Node<'_>| {
         root.map(str::to_string)
             .or_else(|| n.child_by_field_name("path").map(first))
@@ -1260,10 +1280,10 @@ fn rs_plain_bound(b: Node<'_>, src: &[u8]) -> bool {
 fn field_type_name(
     t: Node<'_>,
     tparams: &HashSet<String>,
-    local: &HashSet<String>,
+    local: &dyn Names,
     src: &[u8],
 ) -> Option<String> {
-    let user = |n: &str| !tparams.contains(n) && local.contains(n);
+    let user = |n: &str| !tparams.contains(n) && local.has(n);
     match t.kind() {
         "type_identifier" => {
             let n = node_text(t, src);
@@ -1300,7 +1320,7 @@ fn field_type_name(
                 }
                 _ => Cow::Borrowed(""),
             };
-            if RS_DEREF_TYPES.contains(&&*wrapper) && !local.contains(&*wrapper) {
+            if RS_DEREF_TYPES.contains(&&*wrapper) && !local.has(&wrapper) {
                 let args = t.child_by_field_name("type_arguments")?;
                 let first = (0..args.named_child_count())
                     .filter_map(|i| args.named_child(i))
@@ -1691,6 +1711,42 @@ struct Scope {
     bound: HashSet<String>,
     /// Its child `mod`s.
     mods: HashSet<String>,
+}
+
+/// A set of type names.
+trait Names {
+    fn has(&self, name: &str) -> bool;
+}
+
+impl Names for HashSet<String> {
+    fn has(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+}
+
+/// The type names that code in `scope` can write: what the scope declares or imports, and `more`.
+/// A view, not a copy: n functions beside n types would else copy n² names (#851).
+#[derive(Clone)]
+struct Known<'s> {
+    scope: &'s Scope,
+    more: HashSet<String>,
+}
+
+impl<'s> Known<'s> {
+    fn new(scope: &'s Scope) -> Self {
+        Known {
+            scope,
+            more: HashSet::new(),
+        }
+    }
+}
+
+impl Names for Known<'_> {
+    fn has(&self, name: &str) -> bool {
+        self.more.contains(name)
+            || self.scope.decls.contains(name)
+            || self.scope.imports.contains_key(name)
+    }
 }
 
 /// Go `builder` plus the fields `rust.go` adds to it.
@@ -2341,7 +2397,7 @@ impl Ex<'_> {
         &self,
         bounds: &[Node<'_>],
         scope: &Scope,
-        corpus: &HashSet<String>,
+        corpus: &Known<'_>,
         depth: usize,
     ) -> String {
         let none = HashSet::new();
@@ -2392,14 +2448,9 @@ impl Ex<'_> {
         let Some(bs) = arg.and_then(|a| bounds.get(&*node_text(a, self.src))) else {
             return String::new();
         };
-        let mut corpus: HashSet<String> = scope
-            .decls
-            .iter()
-            .chain(scope.imports.keys())
-            .cloned()
-            .collect();
+        let mut corpus = Known::new(scope);
         for b in bs {
-            self.glob_known(*b, scope, &mut corpus);
+            self.glob_known(*b, scope, &mut corpus.more);
         }
         self.bound_key(bs, scope, &corpus, mod_depth(f))
     }
@@ -2412,14 +2463,9 @@ impl Ex<'_> {
         };
         let bounds = rs_bounds(&[Some(n)], self.src);
         let none = HashSet::new();
-        let mut corpus: HashSet<String> = scope
-            .decls
-            .iter()
-            .chain(scope.imports.keys())
-            .cloned()
-            .collect();
+        let mut corpus = Known::new(scope);
         for b in bounds.values().flatten() {
-            self.glob_known(*b, scope, &mut corpus);
+            self.glob_known(*b, scope, &mut corpus.more);
         }
         let Some(args) = n
             .child_by_field_name("type")
@@ -2437,7 +2483,7 @@ impl Ex<'_> {
                     return self.bound_key(b, scope, &corpus, mod_depth(n));
                 }
                 let mut known = corpus.clone();
-                self.glob_known(a, scope, &mut known);
+                self.glob_known(a, scope, &mut known.more);
                 let key = field_type_name(a, &none, &known, self.src)
                     .map(|t| self.type_key(t, scope, mod_depth(n)))
                     .unwrap_or_default();
@@ -2527,21 +2573,22 @@ impl Ex<'_> {
         let Some(scope) = field_scope(item.unwrap_or(f)).and_then(|s| self.scopes.get(&s)) else {
             return out;
         };
-        let (imports, decls) = (&scope.imports, &scope.decls);
+        let decls = &scope.decls;
         let bounds = rs_bounds(&[item, Some(f)], src);
         let none = HashSet::new();
-        let mut corpus: HashSet<String> = decls.iter().chain(imports.keys()).cloned().collect();
+        let mut corpus = Known::new(scope);
         for b in bounds.values().flatten() {
-            self.glob_known(*b, scope, &mut corpus);
+            self.glob_known(*b, scope, &mut corpus.more);
         }
-        let known: HashSet<String> = corpus.iter().chain(bounds.keys()).cloned().collect();
+        let mut known = corpus.clone();
+        known.more.extend(bounds.keys().cloned());
         let own_type = item
             .filter(|i| i.kind() == "impl_item")
             .and_then(|i| i.child_by_field_name("type"));
         let type_of = |t: Node<'_>| -> String {
             let written = t;
             let mut known = known.clone();
-            self.glob_known(t, scope, &mut known);
+            self.glob_known(t, scope, &mut known.more);
             let Some(ty) = field_type_name(t, &none, &known, src) else {
                 let params = bounds.keys().cloned().collect();
                 return self.undeclared(t, scope, &params).unwrap_or_default();
@@ -2703,13 +2750,8 @@ impl Ex<'_> {
             &HashSet::new(),
             self.src,
         );
-        let mut known: HashSet<String> = names
-            .decls
-            .iter()
-            .chain(names.imports.keys())
-            .cloned()
-            .collect();
-        self.glob_known(body, names, &mut known);
+        let mut known = Known::new(names);
+        self.glob_known(body, names, &mut known.more);
         let defaults: Vec<Option<Node<'_>>> = n
             .child_by_field_name("type_parameters")
             .into_iter()
@@ -3199,7 +3241,12 @@ impl Ex<'_> {
             self.b.imp(&node_text(arg, src), line(n));
             return;
         };
-        self.b.imp(&node_text(p, src), line(n));
+        let mut spec = node_text(p, src).into_owned();
+        // Each name of a group is resolved through the spec.
+        if arg.kind() == "scoped_use_list" {
+            spec = rs_head(spec);
+        }
+        self.b.imp(&spec, line(n));
         // Go indexes `Imps[len-1]`, the previous one if `imp` took an empty spec.
         let Some(imp) = self.b.res.imps.last_mut() else {
             return;
@@ -3596,8 +3643,14 @@ fn rust_use_bindings(
         let (path, group) = (n.child_by_field_name("path"), n.child_by_field_name("list"));
         if let Some(group) = group {
             let between = &src[n.start_byte() as usize..group.start_byte() as usize];
-            let lead = format!("{prefix}{}", go_text(between));
-            let owner = path.map_or_else(String::new, |p| format!("{prefix}{}", node_text(p, src)));
+            let mut lead = format!("{prefix}{}", go_text(between));
+            if lead.len() > 256 {
+                let head = lead.rsplit_once("::").map_or("", |(h, _)| h).to_string();
+                lead = rs_head(head) + "::";
+            }
+            let owner = path.map_or_else(String::new, |p| {
+                rs_head(format!("{prefix}{}", node_text(p, src)))
+            });
             rust_use_bindings(group, src, &lead, &owner, out);
         }
         return;

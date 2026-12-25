@@ -3425,6 +3425,11 @@ struct RsCrates {
     named: HashMap<(String, String), Vec<String>>,
     /// The globs at the top of each file.
     globs: HashMap<String, Vec<RsUse>>,
+    /// [`RsCrates::find_type`] by asker, path and name: many typed calls ask the same, and each
+    /// answer reads every glob on the way.
+    // ponytail: still one pass over the globs of a file for each name asked. An index of what a
+    // file's globs bring, if distinct names times distinct globs ever matters.
+    found: Mutex<HashMap<[String; 3], Option<RsTypes>>>,
     /// The files with a macro call among their items.
     macros: HashSet<String>,
     /// A file, a struct at its top and a field to the key of the field's type.
@@ -3440,6 +3445,9 @@ struct RsCrates {
     /// A package and `T.m` to the `impl`s of it in files that declare no `T` of their own.
     foreign: HashMap<(String, String), Vec<(String, RsImpl)>>,
 }
+
+/// Types, each as the file that declares it and its name there.
+type RsTypes = HashSet<(String, String)>;
 
 /// A binding of a `use` at the top of a file: the path (empty out of the crate) and the name
 /// there, `pub` and under `cfg`.
@@ -4646,13 +4654,19 @@ impl RsCrates {
     /// The type `name` that `from` takes from the module or, after `*`, from the globs `path`: the
     /// files that declare it, each with its name there; none when one of them leaves the answer
     /// open. `None` as [`RsCrates::module_of`].
-    fn find_type(
-        &self,
-        from: &str,
-        path: &str,
-        name: &str,
-        corpus: &Corpus,
-    ) -> Option<HashSet<(String, String)>> {
+    fn find_type(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Option<RsTypes> {
+        let key = [from, path, name].map(str::to_string);
+        let known = || self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = known().get(&key) {
+            return found.clone();
+        }
+        let found = self.look_type(from, path, name, corpus);
+        known().insert(key, found.clone());
+        found
+    }
+
+    /// [`RsCrates::find_type`] without its memo.
+    fn look_type(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Option<RsTypes> {
         let mut out = HashSet::new();
         let mut seen = HashSet::new();
         let (glob, paths) = match path.strip_prefix('*') {
