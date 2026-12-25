@@ -57,6 +57,7 @@ fn a_ruby_member_answers_only_when_nothing_else_does() {
 }
 
 // `ask NAME` keeps the start node it had: a member never ties with it or takes its place.
+// A qualified name also seeds its owner after it, as upstream 0.9.133 (#876, compound words).
 #[test]
 fn ask_does_not_count_a_ruby_member_as_a_tie() {
     let d = TempDir::new();
@@ -74,7 +75,8 @@ fn ask_does_not_count_a_ruby_member_as_a_tie() {
         let r = run(&["ask", q]);
         assert_eq!(r.code, Some(0), "{q}: {}", r.stderr);
         assert!(
-            r.stdout.contains("Start: ['App::Conf.style_to_link()'] |"),
+            r.stdout.contains("Start: ['App::Conf.style_to_link()'")
+                && !r.stdout.contains("STYLE_TO_LINK"),
             "{q}: {}",
             r.stdout
         );
