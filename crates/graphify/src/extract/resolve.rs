@@ -7949,13 +7949,13 @@ impl<'a> CsScopes<'a> {
 /// `t`, then the first by file, as upstream `_build_csharp_type_def_index`. Else "", also when
 /// the nearest ones lie in several directories. `scopes` are those of its file.
 fn cs_first_decl(
-    ids: &[String],
+    ids: &[Text],
     t: &TypeRef,
     scopes: &CsScopes<'_>,
     (kinds, nested): &CsDecls<'_>,
-    id_file: &HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
 ) -> String {
-    let kind = |id: &String| kinds.get(id.as_str()).copied().flatten();
+    let kind = |id: &Text| kinds.get(id.as_str()).copied().flatten();
     let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
     let Some((ns, arity)) = kind(&ids[0]) else {
         return String::new();
@@ -7987,8 +7987,8 @@ fn cs_first_decl(
         return String::new();
     }
     let dir = path::dir(&t.file);
-    let dir_of = |id: &String| path::dir(text(id_file, id));
-    let shared = |id: &String| {
+    let dir_of = |id: &Text| path::dir(text(id_file, id));
+    let shared = |id: &Text| {
         let d = dir_of(id);
         let same = dir.split('/').zip(d.split('/')).take_while(|(a, b)| a == b);
         same.count()
@@ -7999,9 +7999,9 @@ fn cs_first_decl(
     // Copies in several projects, none nearer to the referrer: as likely a type of a package.
     // ponytail: a lone nearest one can be of another project (`src/a` from `src/c`, beside
     // `lib/b`); read the `.csproj` files if those edges are wrong too often.
-    let rival = |b: &String, id: &String| shared(id) == shared(b) && dir_of(id) != dir_of(b);
+    let rival = |b: &Text, id: &Text| shared(id) == shared(b) && dir_of(id) != dir_of(b);
     best.filter(|b| !ids.iter().any(|id| rival(b, id)))
-        .cloned()
+        .map(Text::to_string)
         .unwrap_or_default()
 }
 
