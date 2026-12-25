@@ -28,24 +28,21 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
 
     // A normalised form of every node id maps back to the real id, so an edge endpoint that
     // differs only in punctuation or case still connects. A later id wins, as Go's map does.
-    let norm_to_id: HashMap<String, String> = g
-        .node_ids()
-        .iter()
-        .map(|id| (normalize_id(id), id.clone()))
+    let norm_to_at: HashMap<String, u32> = (0..)
+        .zip(g.node_ids())
+        .map(|(i, id)| (normalize_id(id), i))
         .collect();
-    let node = |id: &str| -> Option<&Node> {
-        g.node(id).or_else(|| {
-            norm_to_id
-                .get(&normalize_id(id))
-                .and_then(|real| g.node(real))
-        })
+    let at = |id: &str| {
+        g.index(id)
+            .or_else(|| norm_to_at.get(&normalize_id(id)).copied())
     };
 
     let (mut src, mut tgt) = (vec![NO_NODE; edges.len()], vec![0u32; edges.len()]);
     for (i, e) in edges.iter().enumerate() {
-        let (Some(s), Some(t)) = (node(&e.source), node(&e.target)) else {
+        let (Some(s_at), Some(t_at)) = (at(&e.source), at(&e.target)) else {
             continue; // a dangling edge to an external or stdlib node: expected
         };
+        let (s, t) = (g.node_at(s_at), g.node_at(t_at));
         let component =
             || langfamily::component(&s.source_file) || langfamily::component(&t.source_file);
         let cross = || langfamily::cross(&s.source_file, &t.source_file) && !component();
@@ -67,8 +64,7 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
         if phantom {
             continue;
         }
-        src[i] = g.index(&s.id).expect("a found node has an index");
-        tgt[i] = g.index(&t.id).expect("a found node has an index");
+        (src[i], tgt[i]) = (s_at, t_at);
     }
     g.add_edges_at(edges, &order, &src, &tgt);
     disambiguate_file_labels(&mut g);
