@@ -16,7 +16,8 @@ use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, trim_space};
 
 use super::builder::{
-    Builder, base_type_name, bind_type, go_text, line, node_text, parse_root, recv_text, walk_kinds,
+    Builder, base_type_name, bind_type, go_text, line, node_text, parse_root, py_word, recv_text,
+    walk_kinds,
 };
 use super::extract::{Def, INDIRECT_RECV, ImportAlias, Result};
 use super::golang::field_text;
@@ -1173,7 +1174,7 @@ impl<'t> Py<'t> {
                         continue;
                     }
                     let (val, in_fn) = imported(&c.caller, &first, own);
-                    let name = |s: &str| s.chars().all(|c| c == '_' || c.is_alphanumeric());
+                    let name = |s: &str| s.chars().all(py_word);
                     if !own && recv.contains('.') && recv.split('.').all(name) {
                         // `a.b.f()`: `a.b` is the path of an `import a.b`, or an attribute of
                         // what `a` names. With no one binding of `a` it is neither.
