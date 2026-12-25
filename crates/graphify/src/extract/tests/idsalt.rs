@@ -595,3 +595,23 @@ fn test_markdown_node_does_not_take_a_code_file_id() {
     }
     assert!(has_edge(&ext, "deploy", "defines", "run()"), "{edges:?}");
 }
+
+/// D-482: a Dart concept node has a bare id; the page and the heading that meet it move.
+#[test]
+fn test_markdown_does_not_take_a_dart_concept_id() {
+    let c = run(&[
+        (
+            "a.dart",
+            "@riverpod\nclass Cart {\n  void go(c) {\n    c.push('/home');\n  }\n}\n",
+        ),
+        ("cartProvider.md", "text\n"),
+        ("route.md", "# Route\n## Home\n"),
+    ]);
+    assert_unique_ids(&c);
+    let l = labels(&c);
+    for want in ["cartProvider", "cartProvider.md", "Route /home", "Home"] {
+        assert!(l.contains(want), "{want}: {l:?}");
+    }
+    assert!(has_edge(&c, "Cart", "defines", "cartProvider"));
+    assert!(has_edge(&c, "go", "navigates", "Route /home"));
+}

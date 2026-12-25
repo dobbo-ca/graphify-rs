@@ -162,6 +162,13 @@ fn test_generate_over_budget_line() {
         out.contains(&format!("{LINE}\n## ")),
         "the line is not the last of the Summary block"
     );
+    // D-482: a skipped Dart file does not name a variable that cannot lift its limit.
+    g.over_budget_dart = 2;
+    let out = generate(&g, &communities, "testroot", "", &Corpus::default());
+    assert!(!out.contains("GRAPHIFY_PARSE_BUDGET"), "{out}");
+    assert!(out.contains(
+        "- 2 Dart file(s) skipped: unclosed brackets past the Dart extractor's fixed limit\n"
+    ));
 }
 
 // Upstream `test_report.py`. Python builds its graph from `fixtures/extraction.json` and passes

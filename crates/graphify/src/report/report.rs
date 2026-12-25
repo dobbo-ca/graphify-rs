@@ -89,11 +89,19 @@ pub fn generate_excluding(
     )
     .unwrap();
     writeln!(b, "- {confidence}").unwrap();
-    if g.over_budget > 0 {
+    let parser_skips = g.over_budget - g.over_budget_dart;
+    if parser_skips > 0 {
         writeln!(
             b,
-            "- {} file(s) skipped: parser made no progress (GRAPHIFY_PARSE_BUDGET)",
-            g.over_budget
+            "- {parser_skips} file(s) skipped: parser made no progress (GRAPHIFY_PARSE_BUDGET)"
+        )
+        .unwrap();
+    }
+    if g.over_budget_dart > 0 {
+        writeln!(
+            b,
+            "- {} Dart file(s) skipped: unclosed brackets past the Dart extractor's fixed limit",
+            g.over_budget_dart
         )
         .unwrap();
     }

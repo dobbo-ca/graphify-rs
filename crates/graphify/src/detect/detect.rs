@@ -229,6 +229,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".swift",
     ".css",
     ".liquid",
+    ".dart",
     ".md",
     ".mdx",
     ".qmd",
