@@ -81,6 +81,7 @@ mod ref_context_487;
 mod references;
 mod resolve;
 mod resultjson;
+mod robot;
 mod self_recursion;
 mod sourceless_stubs;
 mod swift;

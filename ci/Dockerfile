@@ -355,7 +355,8 @@ RUN set -e; args=; for d in /go/corpus/*/; do c=$(basename "$d"); \
 # <dir>/graphify-out/graph.json), on the unfiltered-by-group corpora (graphify-corpus-full). A corpus
 # it fails on is logged and skipped. nonutf8 is skipped: Python cannot walk those file names.
 FROM python:3.12-slim-bookworm AS upstream-run
-RUN pip install --no-cache-dir graphifyy==0.9.126
+# robotframework: without it upstream extract_robot returns no nodes (D-484).
+RUN pip install --no-cache-dir graphifyy==0.9.126 robotframework==7.5.1
 COPY --from=graphify-corpus-full /corpus /corpus
 ENV GRAPHIFY_NO_TIPS=1
 RUN mkdir /up; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \

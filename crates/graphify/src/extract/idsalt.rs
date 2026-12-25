@@ -12,7 +12,7 @@ use super::extract::{Result, is_kotlin};
 use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
-use crate::model::{Edge, Node, Text};
+use crate::model::{Edge, Node, Relation, Text};
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides. Only a file
 /// with a renamed id is copied (#764). A code file node keeps its id.
@@ -163,12 +163,66 @@ pub(crate) fn salt_file_collisions<'a>(
             }
         }
     }
-    if renames.is_empty() {
+    // Robot keyword names and library stubs are bare ids. One that two files hold is split by
+    // path, as upstream `_disambiguate_colliding_node_ids`: a call from a third file is ambiguous
+    // and its edge dangles. A page that meets one moved above. A keyword that alone holds an id
+    // moved above when another file's id took it: calls from the other Robot files follow it.
+    let robot = |r: &Result| {
+        let ext = gostd::strings::to_lower(gostd::filepath::ext(&r.file));
+        matches!(ext.as_str(), ".robot" | ".resource")
+    };
+    // id -> the first result that holds it, and whether another file does
+    let mut bare: HashMap<&str, (usize, bool)> = HashMap::new();
+    for (i, r) in results.iter().enumerate().filter(|(_, r)| robot(r)) {
+        for n in r.nodes.iter().skip(1) {
+            let held = bare.entry(&n.id).or_insert((i, false));
+            held.1 |= results[held.0].file != r.file;
+        }
+    }
+    // One map and one pass per file: `rename` once per id is quadratic in a large resource file.
+    let split: Vec<(usize, HashMap<&str, String>)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| robot(r))
+        .filter_map(|(i, r)| {
+            let calls = r.edges.iter().filter(|e| e.relation == Relation::CALLS);
+            let map: HashMap<&str, String> = (r.nodes.iter().skip(1).map(|n| &n.id))
+                .chain(calls.map(|e| &e.target))
+                .filter_map(|id| {
+                    let &(holder, many) = bare.get(id.as_str())?;
+                    let by = if many {
+                        &r.file
+                    } else if owner.get(id.as_str()).is_some_and(|&o| o != holder) {
+                        &results[holder].file
+                    } else {
+                        return None;
+                    };
+                    Some((id.as_str(), salt_id(id, by)))
+                })
+                .collect();
+            (!map.is_empty()).then_some((i, map))
+        })
+        .collect();
+    if renames.is_empty() && split.is_empty() {
         return None;
     }
     let mut out = results.to_vec();
     for (i, old, new) in renames {
         rename(out[i].to_mut(), old, &new);
+    }
+    // A Robot result holds ids in its nodes and edges only.
+    for (i, map) in split {
+        let fix = |s: &mut Text| {
+            if let Some(new) = map.get(s.as_str()) {
+                *s = Text::from(new.as_str());
+            }
+        };
+        let r = out[i].to_mut();
+        r.nodes.iter_mut().for_each(|n| fix(&mut n.id));
+        for e in &mut r.edges {
+            fix(&mut e.source);
+            fix(&mut e.target);
+        }
     }
     Some(out)
 }

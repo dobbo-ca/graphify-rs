@@ -732,6 +732,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".rb" | ".rake" => super::ruby::extract_ruby(rel, src),
         ".php" | ".phtml" => super::php::extract_php(rel, src),
         ".sh" | ".bash" => super::bash::extract_bash(rel, src),
+        ".robot" | ".resource" => super::robot::extract_robot(rel, src),
         ".scala" | ".sc" => super::scala::extract_scala(rel, src),
         ".jl" => super::julia::extract_julia(rel, src),
         ".v" | ".sv" | ".svh" | ".vh" => super::verilog::extract_verilog(rel, src),

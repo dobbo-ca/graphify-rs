@@ -58,18 +58,27 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
             gostd::filepath::ext(&s.source_file) == ".toc"
                 && langfamily::of(&t.source_file) == "lua"
         };
+        // D-484: a Robot call names a bare id, so only a Robot keyword can be its target, and no
+        // other language calls one. A Robot `Library` import does name a Python file.
+        let robot = |file: &str| langfamily::of(file) == "robot";
         let phantom = match e.relation {
-            Relation::CALLS => e.confidence == Confidence::INFERRED && call_cross(),
+            Relation::CALLS => {
+                robot(&s.source_file) != robot(&t.source_file)
+                    || (e.confidence == Confidence::INFERRED && call_cross())
+            }
             // The same guard for EXTRACTED imports and references: an unresolved `import time`
             // must not bind by bare stem onto a `time.ts` across a language boundary (#1749).
             // A non-code endpoint has no family, so config/manifest/md -> code edges stay.
             // A `.liquid` file legitimately places assets of other languages: its extractor emits
             // only file-verified edges (D-483).
             Relation::IMPORTS => {
-                cross() && !toc_lua() && langfamily::of(&s.source_file) != "liquid"
+                cross()
+                    && !toc_lua()
+                    && langfamily::of(&s.source_file) != "liquid"
+                    && !robot(&s.source_file)
             }
             Relation::IMPORTS_FROM | Relation::REFERENCES => {
-                cross() && langfamily::of(&s.source_file) != "liquid"
+                cross() && langfamily::of(&s.source_file) != "liquid" && !robot(&s.source_file)
             }
             _ => false,
         };

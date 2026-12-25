@@ -50,6 +50,7 @@ mod python;
 mod razor;
 mod resolve;
 mod resultjson;
+mod robot;
 mod ruby;
 mod rust;
 mod scala;

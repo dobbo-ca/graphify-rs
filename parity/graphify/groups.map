@@ -81,6 +81,8 @@
 .inc pascal
 .dfm pascal
 .lfm pascal
+.robot robot
+.resource robot
 .swift swift
 .css css
 .liquid liquid
