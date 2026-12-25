@@ -119,6 +119,11 @@ pub(crate) struct CsIndex<'a> {
     ctors: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
     foreign: OnceLock<HashMap<String, usize>>,
+    /// #349: each half of a nested `partial` type -> the half its node becomes
+    halves: &'a HashMap<String, String>,
+    /// #349: that half\0cs_key of method name -> (method id, file, fewest, most arguments) of all
+    /// the halves
+    half_methods: HashMap<String, Vec<(String, &'a str, usize, usize)>>,
     results: &'a [Cow<'a, Result>],
     /// test files, by upstream's rule
     test: HashMap<String, bool>,
@@ -143,6 +148,7 @@ pub(crate) fn new_cs_index<'a>(
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     unsure: &'a HashSet<String>,
+    halves: &'a HashMap<String, String>,
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
         ns: HashMap::new(),
@@ -187,6 +193,8 @@ pub(crate) fn new_cs_index<'a>(
         ctors: HashMap::new(),
         returns: HashMap::new(),
         foreign: OnceLock::new(),
+        halves,
+        half_methods: HashMap::new(),
         results,
         test: HashMap::new(),
     };
@@ -385,6 +393,18 @@ pub(crate) fn new_cs_index<'a>(
                     let ids = x.mkey.entry(format!("{t}\0{}", cs_key(n))).or_default();
                     if !contains(ids, id) {
                         ids.push(id.to_string());
+                    }
+                }
+                ["S", t, n, rest] => {
+                    let shape = rest.split(' ').collect::<Vec<_>>();
+                    if let (Some(canon), [id, low, max]) = (halves.get(t), &shape[..]) {
+                        let key = format!("{canon}\0{}", cs_key(n));
+                        x.half_methods.entry(key).or_default().push((
+                            id.to_string(),
+                            &r.file,
+                            low.parse().unwrap_or(0),
+                            max.parse().unwrap_or(usize::MAX),
+                        ));
                     }
                 }
                 _ => {}
@@ -611,11 +631,6 @@ impl CsIndex<'_> {
         argc: Option<usize>,
     ) -> (String, Confidence) {
         let enc = text(self.owner, caller);
-        let mut t = String::new();
-        let mut conf = Confidence::INFERRED;
-        let mut tw: Twin = None;
-        // D-102: a `!Name` receiver with no declared type names a type in source, never a value.
-        let mut untyped = false;
         if recv == "new" || recv.starts_with("new ") {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
@@ -636,7 +651,33 @@ impl CsIndex<'_> {
                 }
             };
             return (self.ctor(&t, argc.unwrap_or(0)), Confidence::EXTRACTED);
-        } else if !self.on {
+        }
+        let (t, conf, tw, untyped) = self.recv_type(caller, recv);
+        if t.is_empty() || t == "^" {
+            return (String::new(), conf);
+        }
+        let key = cs_key(callee);
+        let hit = self.lookup(&t, tw, &key, &self.mkey, argc);
+        if hit.is_empty() && !untyped {
+            let ext = self.extension(&t, &key, enc, argc);
+            if !ext.is_empty() {
+                return (ext, Confidence::INFERRED);
+            }
+        }
+        (hit, conf)
+    }
+
+    /// The type the receiver code `recv` of a member call in the method `caller` names, "" or "^"
+    /// for none, the confidence of a call through it, its twin, and whether the receiver is only a
+    /// name in source.
+    fn recv_type(&self, caller: &str, recv: &str) -> (String, Confidence, Twin, bool) {
+        let enc = text(self.owner, caller);
+        let mut t = String::new();
+        let mut conf = Confidence::INFERRED;
+        let mut tw: Twin = None;
+        // D-102: a `!Name` receiver with no declared type names a type in source, never a value.
+        let mut untyped = false;
+        if !self.on {
             // Only member calls need a .cs file.
         } else if recv == "this" {
             t = enc.to_string();
@@ -712,18 +753,48 @@ impl CsIndex<'_> {
                 t = self.resolve_type(typ, o);
             }
         }
-        if t.is_empty() || t == "^" {
-            return (String::new(), conf);
+        (t, conf, tw, untyped)
+    }
+
+    /// #349: the target of a C# call that nothing else bound: the one method `callee` that the
+    /// arguments fit of the other halves of the nested `partial` type it is made on. A bare or
+    /// `this.` call takes only a half in its own directory (D-252).
+    pub(crate) fn other_half(
+        &self,
+        file: &str,
+        caller: &str,
+        callee: &str,
+        recv: &str,
+        argc: Option<usize>,
+    ) -> (String, Confidence) {
+        let none = (String::new(), Confidence::INFERRED);
+        if self.halves.is_empty() || ["new", "ctor"].contains(&recv.split(' ').next().unwrap_or(""))
+        {
+            return none;
         }
-        let key = cs_key(callee);
-        let hit = self.lookup(&t, tw, &key, &self.mkey, argc);
-        if hit.is_empty() && !untyped {
-            let ext = self.extension(&t, &key, enc, argc);
-            if !ext.is_empty() {
-                return (ext, Confidence::INFERRED);
-            }
+        let (t, conf) = if recv.is_empty() {
+            (text(self.owner, caller).to_string(), Confidence::INFERRED)
+        } else {
+            let (t, conf, ..) = self.recv_type(caller, recv);
+            (t, conf)
+        };
+        let Some(canon) = self.halves.get(&t) else {
+            return none;
+        };
+        let near = |f: &str| !matches!(recv, "" | "this") || path::dir(f) == path::dir(file);
+        let mut hits: Vec<&String> = (self.half_methods)
+            .get(&format!("{canon}\0{}", cs_key(callee)))
+            .into_iter()
+            .flatten()
+            .filter(|(_, f, low, max)| near(f) && argc.is_none_or(|n| *low <= n && n <= *max))
+            .map(|(id, ..)| id)
+            .collect();
+        hits.sort();
+        hits.dedup();
+        match hits[..] {
+            [id] => (id.clone(), conf),
+            _ => none,
         }
-        (hit, conf)
     }
 
     /// #364: the type `var v = recv.M<A>()` gives `v` in type `enc`: the declared return type of

@@ -2044,6 +2044,7 @@ fn resolve_all(
         ms.entry(name).or_default().extend(v);
     }
 
+    let cs_halves = super::idsalt::cs_nested_halves(results);
     let cs = new_cs_index(
         results,
         &owner,
@@ -2053,6 +2054,7 @@ fn resolve_all(
         &supers,
         &open_super,
         &cs_unsure,
+        &cs_halves,
     );
 
     // #466: the Julia methods that extend `Base` (`Base.length(x::Mine) = 1`).
@@ -2694,6 +2696,7 @@ fn resolve_all(
     nodes.push(pas_nodes);
     edges.push(pas_edges);
     drop_taken_py_values(&mut nodes, &mut edges);
+    super::idsalt::fold_cs_nested(&cs_halves, &mut nodes, &mut edges);
     (nodes, edges)
 }
 
@@ -6538,6 +6541,28 @@ impl<'a> Binder<'a, '_> {
                             confidence: conf,
                             source_file: rf,
                             source_location: c.loc,
+                            ..Edge::default()
+                        });
+                    }
+                    continue;
+                }
+                // #349: a method in another half of a nested C# `partial` type.
+                if tgt.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
+                    let (target, confidence) =
+                        (self.cs).other_half(&r.file, &c.caller_id, &c.callee, &c.recv, argc);
+                    if !target.is_empty() && target != c.caller_id {
+                        late.push(Edge {
+                            source: c.caller_id,
+                            target,
+                            relation: Relation::CALLS,
+                            confidence,
+                            source_file: rf,
+                            source_location: c.loc,
+                            confidence_score: if confidence == Confidence::INFERRED {
+                                0.85
+                            } else {
+                                0.0
+                            },
                             ..Edge::default()
                         });
                     }

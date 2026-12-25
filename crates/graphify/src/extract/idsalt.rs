@@ -9,7 +9,7 @@ use super::extract::{Result, is_kotlin};
 use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
-use crate::model::{Node, Text};
+use crate::model::{Edge, Node, Text};
 
 /// `results` with each colliding symbol renamed, or `None` when nothing collides. Only a file
 /// with a renamed id is copied (#764). A code file node keeps its id.
@@ -225,6 +225,87 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
         r.defs.retain(|d| d.id != canon);
     }
     Some(out)
+}
+
+/// #349, D-233: each half of a C# `partial` type nested in `partial` types to the half whose node
+/// the type keeps: the first by (file, location, id). Halves meet by namespace and path, with
+/// arities. An id that stands for anything else too (`Cfg` and `Cfg<T>` of one file, a node of a
+/// file whose path spells the same) is no half.
+pub(crate) fn cs_nested_halves(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
+    // id -> its namespace and path, `None` when it is no half
+    let mut types: HashMap<&str, Option<&str>> = HashMap::new();
+    for e in results.iter().flat_map(|r| &r.cs_nested) {
+        if let ["N", id, path] = e.splitn(3, ' ').collect::<Vec<_>>()[..] {
+            let at = types.entry(id).or_insert(Some(path));
+            if *at != Some(path) {
+                *at = None;
+            }
+        }
+    }
+    if types.is_empty() {
+        return HashMap::new();
+    }
+    for r in results {
+        // id -> how many nested types of the file have it, less those that are halves
+        let mut others: HashMap<&str, i32> = HashMap::new();
+        for e in &r.cs_nested {
+            match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
+                ["T", _, _, id] => *others.entry(id).or_default() += 1,
+                ["N", id, ..] => *others.entry(id).or_default() -= 1,
+                _ => {}
+            }
+        }
+        for n in &r.nodes {
+            if let Some(at) = types.get_mut(n.id.as_str())
+                && others.get(n.id.as_str()) != Some(&0)
+            {
+                *at = None;
+            }
+        }
+    }
+    // namespace and path -> (file, location, id) of each half
+    let mut groups: HashMap<&str, Vec<[&str; 3]>> = HashMap::new();
+    for n in results.iter().flat_map(|r| &r.nodes) {
+        if let Some(&Some(path)) = types.get(n.id.as_str()) {
+            let half = [&*n.source_file, &*n.source_location, &*n.id];
+            groups.entry(path).or_default().push(half);
+        }
+    }
+    let mut to = HashMap::new();
+    for halves in groups.values_mut().filter(|h| h.len() > 1) {
+        halves.sort();
+        for h in halves.iter() {
+            to.insert(h[2].to_string(), halves[0][2].to_string());
+        }
+    }
+    to
+}
+
+/// #349, D-233: makes the halves `to` maps ([`cs_nested_halves`]) one node each. This runs last:
+/// one type before the calls are bound would lose those that two halves declare a target of
+/// (D-252). An edge between two halves goes; it would be a self-loop.
+pub(crate) fn fold_cs_nested(
+    to: &HashMap<String, String>,
+    nodes: &mut [Vec<Node>],
+    edges: &mut [Vec<Edge>],
+) {
+    if to.is_empty() {
+        return;
+    }
+    for part in nodes {
+        part.retain(|n| to.get(&n.id).is_none_or(|c| *c == n.id));
+    }
+    for e in edges {
+        e.retain_mut(|e| {
+            let own = e.source == e.target;
+            for end in [&mut e.source, &mut e.target] {
+                if let Some(c) = to.get(end) {
+                    end.clone_from(c);
+                }
+            }
+            own || e.source != e.target
+        });
+    }
 }
 
 /// Every id of one file's result that names `old`. ponytail: `call_text` also holds callee

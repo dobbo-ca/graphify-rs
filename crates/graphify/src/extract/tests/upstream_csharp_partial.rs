@@ -1,7 +1,7 @@
-//! D-233 (#349): the top-level cases of upstream `test_csharp_partial_classes.py`. Not ported:
-//! the nested-type cases (a nested partial type stays one node per half here) and the assembly
-//! cases (no `.csproj` split here), and the recursive-call ones (a self-call is dropped in every
-//! language here, #442).
+//! D-233 (#349): the cases of upstream `test_csharp_partial_classes.py`. Not ported: the assembly
+//! cases (no `.csproj` split here), the recursive-call ones (a self-call is dropped in every
+//! language here, #442), and `test_nested_partial_base_call_resolves_into_the_other_half` (no
+//! `using static` here).
 
 use super::csharp_tests::{has_edge, run};
 use crate::model::Extraction;
@@ -210,4 +210,176 @@ fn a_half_in_another_directory_does_not_beat_the_base_class() {
     ]);
     assert!(has_edge(&ext, "Form1.Go()", "calls", "BaseForm.LoadData()"));
     assert!(!has_edge(&ext, "Form1.Go()", "calls", "Form1.LoadData()"));
+}
+
+/// The methods of each node labelled `label` that a file declares, sorted.
+fn declared(ext: &Extraction, label: &str) -> Vec<Vec<String>> {
+    let mut v = owned(ext, label);
+    v.retain(|m| !m.is_empty());
+    v
+}
+
+/// `partial` types nested in each other, the last with `body`.
+fn nest(path: &[&str], body: &str) -> String {
+    let open: String = (path.iter())
+        .map(|n| format!("public partial class {n} {{ "))
+        .collect();
+    format!(
+        "namespace App {{ {open}{body}{} }}\n",
+        " }".repeat(path.len())
+    )
+}
+
+/// The labels of the methods `from` calls, sorted.
+fn called(ext: &Extraction, from: &str) -> Vec<String> {
+    let label = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id).expect(id);
+        format!("{} {}", n.label, n.source_file)
+    };
+    let mut v: Vec<String> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .filter(|e| {
+            ext.nodes
+                .iter()
+                .any(|n| n.id == e.source && n.label == from)
+        })
+        .map(|e| label(&e.target))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn nested_partial_halves_are_one_node_and_lose_no_call() {
+    let h1 = nest(
+        &["O", "Cfg"],
+        "public void Alpha() {} public void W(int a) {}",
+    );
+    let h2 = nest(
+        &["O", "Cfg"],
+        "public void Gamma() { Alpha(); } public void W(string a) {}",
+    );
+    let user = "namespace App { public class User { public void Go(O.Cfg c) { c.Alpha(); c.Gamma(); c.W(1); } } }\n";
+    let ext = run(&[("H1.cs", &h1), ("H2.cs", &h2), ("User.cs", user)]);
+    assert_eq!(
+        declared(&ext, "Cfg"),
+        [["Cfg.Alpha()", "Cfg.Gamma()", "Cfg.W()", "Cfg.W()"]]
+    );
+    assert_eq!(called(&ext, "Cfg.Gamma()"), ["Cfg.Alpha() H1.cs"]);
+    // The overloads of two halves: the one that bound alone still does.
+    assert_eq!(
+        called(&ext, "User.Go()"),
+        ["Cfg.Alpha() H1.cs", "Cfg.Gamma() H2.cs", "Cfg.W() H2.cs"]
+    );
+    let (o, cfg) = (ids(&ext, "O"), "h1_cs_o_cfg");
+    assert_eq!(o.len(), 1);
+    assert!(
+        (ext.edges.iter())
+            .any(|e| { e.relation.as_str() == "contains" && e.source == o[0] && e.target == cfg })
+    );
+    let known = |id: &str| ext.nodes.iter().any(|n| n.id == id);
+    assert!(
+        ext.edges
+            .iter()
+            .all(|e| known(&e.source) && known(&e.target))
+    );
+}
+
+#[test]
+fn a_call_to_another_nested_half_counts_the_arguments() {
+    let h1 = nest(&["O", "Cfg"], "public void A(int a) {}");
+    let h2 = nest(&["O", "Cfg"], "public void A(int a, int b = 0) {}");
+    let h3 = nest(
+        &["O", "Cfg"],
+        "public void One() { A(1); } public void Two() { this.A(1, 2); } public void No() { A(); }",
+    );
+    let ext = run(&[("H1.cs", &h1), ("H2.cs", &h2), ("H3.cs", &h3)]);
+    let none: [&str; 0] = [];
+    assert_eq!(called(&ext, "Cfg.One()"), none, "two halves fit");
+    assert_eq!(called(&ext, "Cfg.Two()"), ["Cfg.A() H2.cs"]);
+    assert_eq!(called(&ext, "Cfg.No()"), none);
+    // A bare call takes no half of another directory: it can be another assembly's.
+    let ext = run(&[("P/H1.cs", &h1), ("H3.cs", &h3)]);
+    assert_eq!(called(&ext, "Cfg.One()"), none);
+    assert_eq!(declared(&ext, "Cfg").len(), 1);
+}
+
+#[test]
+fn test_same_named_nested_partials_under_different_outers_not_merged() {
+    let half = |outer: &str, m: &str| nest(&[outer, "Inner"], &format!("public void {m}() {{}}"));
+    let srcs = [
+        ("OuterA", "A1"),
+        ("OuterA", "A2"),
+        ("OuterB", "B1"),
+        ("OuterB", "B2"),
+    ]
+    .map(|(o, m)| (format!("{m}.cs"), half(o, m)));
+    let srcs: Vec<(&str, &str)> = srcs.iter().map(|(f, s)| (&**f, &**s)).collect();
+    assert_eq!(
+        declared(&run(&srcs), "Inner"),
+        [["Inner.A1()", "Inner.A2()"], ["Inner.B1()", "Inner.B2()"]]
+    );
+}
+
+#[test]
+fn test_deeply_nested_partials_key_on_the_whole_enclosing_chain() {
+    let half =
+        |mid: &str, m: &str| nest(&["Outer", mid, "Inner"], &format!("public void {m}() {{}}"));
+    let ext = run(&[
+        ("M1a.cs", &half("Mid1", "One")),
+        ("M1b.cs", &half("Mid1", "Two")),
+        ("M2.cs", &half("Mid2", "Three")),
+    ]);
+    assert_eq!(
+        declared(&ext, "Inner"),
+        [vec!["Inner.One()", "Inner.Two()"], vec!["Inner.Three()"]]
+    );
+}
+
+#[test]
+fn a_nested_partial_type_meets_only_its_own_halves() {
+    let half = |t: &str, m: &str| nest(&["O", t], &format!("public void {m}() {{}}"));
+    // Another arity in a file of its own is another type.
+    let ext = run(&[
+        ("A.cs", &half("Cfg", "A")),
+        ("B.cs", &half("Cfg<T>", "B")),
+        ("C.cs", &half("Cfg", "C")),
+    ]);
+    assert_eq!(
+        declared(&ext, "Cfg"),
+        [vec!["Cfg.A()", "Cfg.C()"], vec!["Cfg.B()"]]
+    );
+    // `Cfg` and `Cfg<T>` of one file are one node, the half of neither.
+    let both = |t: &str| {
+        let twin = "public partial class Cfg { public void A() {} }";
+        nest(
+            &["O"],
+            &format!("{twin} public {t}class Cfg<T> {{ public void B() {{}} }}"),
+        )
+    };
+    for t in ["partial ", ""] {
+        let ext = run(&[("A.cs", &both(t)), ("C.cs", &half("Cfg", "C"))]);
+        assert_eq!(declared(&ext, "Cfg").len(), 2, "{t}");
+    }
+    // The outer type is not partial: two types.
+    let whole = |m: &str| half("Cfg", m).replacen("partial ", "", 1);
+    let ext = run(&[("A.cs", &whole("A")), ("C.cs", &whole("C"))]);
+    assert_eq!(declared(&ext, "Cfg").len(), 2);
+}
+
+#[test]
+fn test_merge_does_not_delete_an_unrelated_node_sharing_a_half_id() {
+    // `O.Cfg` of `b.cs` and `O_Cfg` of `_b.cs` have one id.
+    let half = |m: &str| nest(&["O", "Cfg"], &format!("public void {m}() {{}}"));
+    let other = "namespace App { public class O_Cfg { public void X() {} } }\n";
+    let srcs = [
+        ("a.cs", half("A")),
+        ("b.cs", half("B")),
+        ("_b.cs", other.to_string()),
+    ];
+    let srcs: Vec<(&str, &str)> = srcs.iter().map(|(f, s)| (*f, &**s)).collect();
+    let ext = run(&srcs);
+    // That id is no half: `a.cs`'s type does not meet it.
+    let owner = &ids(&ext, "O_Cfg")[0];
+    assert_eq!(methods_of(&ext, owner), ["Cfg.B()", "O_Cfg.X()"]);
 }
