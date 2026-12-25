@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::{FakeBackend, base_extraction, edge, node, notes};
 use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line, rel};
-use crate::semantic::{Cache, Config, MAX_NOTE_BYTES, Note, enrich};
+use crate::semantic::{Cache, Config, MAX_NOTE_BYTES, Note, enrich, replay};
 
 #[test]
 fn test_enrich_is_additive() {
@@ -429,4 +429,49 @@ fn test_enrich_sanitizes_a_cached_fragment() {
     let n = out.nodes.iter().find(|n| n.id == "forged").expect("node");
     assert_eq!(n.file_type, "semantic_concept");
     assert_eq!(n.source_file, "");
+}
+
+/// #810: a page that now takes a salted id finds the cache entry of its plain id, with no
+/// backend and with no new call to one. A plain id that another note has is that note's.
+#[test]
+fn test_salted_page_takes_the_cache_entry_of_its_plain_id() {
+    let be = FakeBackend::with(|n: &Note| {
+        (
+            vec![node("concept_a", "A", "concept")],
+            vec![edge(
+                &n.id,
+                "concept_a",
+                Relation::CITES,
+                Confidence::INFERRED,
+            )],
+        )
+    });
+    let cfg = Config { backend: Some(&be) };
+    let note = |id: &str, file: &str| Note {
+        id: id.to_string(),
+        file: file.to_string(),
+        content: "# py\n".to_string(),
+    };
+    let base = base_extraction();
+    let (_, cache) =
+        enrich(&cfg, base.clone(), &[note("x", "x.md")], Cache::new()).expect("Enrich");
+
+    let salted = [note("x_0123456789ab", "x.md")];
+    let (kept, used) = replay(base.clone(), &salted, &cache);
+    let (again, new_cache) = enrich(&cfg, base.clone(), &salted, cache.clone()).expect("Enrich");
+    assert_eq!(be.calls.borrow().len(), 1, "the salted page was read again");
+    for out in [&kept, &again] {
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.source == "x_0123456789ab" && e.target == "concept_a"),
+            "{:?}",
+            out.edges
+        );
+    }
+    assert!(used.contains_key("x_0123456789ab") && new_cache.contains_key("x_0123456789ab"));
+
+    let both = [note("x", "x.md"), note("x_0123456789ab", "x.mdx")];
+    let (_, used) = replay(base, &both, &cache);
+    assert_eq!(used.keys().collect::<Vec<_>>(), ["x"]);
 }
