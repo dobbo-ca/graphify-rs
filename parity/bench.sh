@@ -131,8 +131,10 @@ echo "$corpora" | while read -r name url sha; do
   if [ -f "$w/out-go/graph.json" ] && [ -f "$w/out-rs/graph.json" ]; then
     # shellcheck disable=SC2046 # two words each: the time and the memory
     python3 "$here/breakdown.py" "$name" "$w/src" "$w/out-go/graph.json" "$w/out-rs/graph.json" \
-      $(cat "$w/go.med.build" "$w/rs.med.build") >>"$w/breakdown"
-    python3 "$here/breakdown.py" --shared "$w/out-go/graph.json" "$w/out-rs/graph.json" >"$w/one-side"
+      $(cat "$w/go.med.build" "$w/rs.med.build") >>"$w/breakdown" ||
+      echo "breakdown of $name failed" >>"$w/breakdown"
+    python3 "$here/breakdown.py" --shared "$w/out-go/graph.json" "$w/out-rs/graph.json" >"$w/one-side" ||
+      : >"$w/one-side"
     removed=0
     while read -r f; do
       if [ -f "$w/src/$f" ]; then
