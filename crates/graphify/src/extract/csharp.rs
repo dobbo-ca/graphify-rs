@@ -1351,9 +1351,7 @@ fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
     if name.contains('/') {
         // A comment is no part of the name (`A./* x */B`).
         let masked = cs_mask(name.as_bytes()).0;
-        name = String::from_utf8_lossy(&masked)
-            .split_whitespace()
-            .collect();
+        name = gostd::strings::fields(&crate::detect::go_lossy(&masked)).concat();
     }
     // Spaces split CsTypes codes.
     let name = name.replace(' ', "\t");
