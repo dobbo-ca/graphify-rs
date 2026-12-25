@@ -15,7 +15,7 @@ use crate::extract::{
     Call, Def, Imp, ImportAlias, LabelInputs, MdRef, ModInvoke, ModRef, NullLabelRef, Result,
     SegVal, TypeRef,
 };
-use crate::model::{Edge, Node, conf, file_of, line, rel};
+use crate::model::{Attributes, Edge, Node, conf, file_of, line, rel};
 
 /// Go's `fillJSON` result: every field of `Result` and of everything under it is non-zero.
 fn full() -> Result {
@@ -26,7 +26,7 @@ fn full() -> Result {
         source_file: format!("f{n}.go").into(),
         source_location: format!("L{n}").into(),
         computed_name: format!("cn{n}").into(),
-        attributes: BTreeMap::from([(format!("k{n}"), format!("v{n}"))]),
+        attributes: Attributes::from_iter([(format!("k{n}"), format!("v{n}"))]),
     };
     let edge = |n: u32| Edge {
         source: format!("s{n}").into(),
@@ -322,7 +322,7 @@ fn test_result_append_json_matches_marshal() {
                     },
                     Node::default(),
                     Node {
-                        attributes: BTreeMap::from([
+                        attributes: Attributes::from_iter([
                             ("b".to_string(), odd.to_string()),
                             ("a".to_string(), "1".to_string()),
                         ]),

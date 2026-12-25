@@ -1707,7 +1707,7 @@ fn node_attrs(files: &[(&str, &str)]) -> (Attrs, BTreeSet<(String, String, Strin
                 n.id.to_string(),
                 n.attributes
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             )
         })

@@ -10,7 +10,7 @@ use gostd::strings::{to_lower, trim_space};
 use super::builder::{go_text, itoa};
 use super::extract::{MdRef, Result};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, NODE_KIND, Node, Relation, file_of, line};
+use crate::model::{Attributes, Confidence, Edge, Loc, NODE_KIND, Node, Relation, file_of, line};
 
 /// Go `mdLink`: an inline link `[text](target)`; the target is `<...>` or runs to the first
 /// space or `)`. With the first group it is an image embed, no link (#872).
@@ -91,8 +91,8 @@ static MD_CODE_SPAN: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile("`
 
 /// Go `extractMarkdown` (no parse, so no parse budget).
 /// D-421: upstream's `node_kind`, under `attributes`.
-fn kind(k: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([(NODE_KIND.to_string(), k.to_string())])
+fn kind(k: &str) -> Attributes {
+    [(NODE_KIND, k)].into_iter().collect()
 }
 
 pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {

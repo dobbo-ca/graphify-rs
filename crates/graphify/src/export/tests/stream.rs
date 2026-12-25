@@ -6,7 +6,7 @@ use crate::cluster::{label_communities_by_hub, node_community};
 use crate::export::export::{
     CompactWriter, JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
 };
-use crate::model::{Edge, Graph, Node, Text, conf, file_of, line, rel};
+use crate::model::{Attributes, Edge, Graph, Node, Text, conf, file_of, line, rel};
 
 /// Go `wholeJSON`: the pre-streaming encoder, one MarshalIndent of the document.
 fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<Text>>, commit: &str) -> Vec<u8> {
@@ -76,11 +76,11 @@ fn stream_graph(n: usize, m: usize) -> (Graph, BTreeMap<i64, Vec<Text>>) {
         match i % 4 {
             1 => {
                 node.source_location = format!("L{i}").into();
-                node.attributes = BTreeMap::new();
+                node.attributes = Attributes::new();
             }
             2 => {
                 node.computed_name = format!("computed {}", labels[(i + 1) % labels.len()]).into();
-                node.attributes = BTreeMap::from([
+                node.attributes = Attributes::from_iter([
                     ("z".to_string(), "<1>".to_string()),
                     ("a".to_string(), "é".to_string()),
                     ("\"nodes\": null,".to_string(), "x".to_string()),

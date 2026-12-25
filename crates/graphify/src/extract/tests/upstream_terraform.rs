@@ -12,7 +12,7 @@ use super::REDACTED_VALUE;
 use crate::extract::Result as Extracted;
 use crate::extract::resolve;
 use crate::extract::tests::util::extract_bytes;
-use crate::model::{Node, Relation};
+use crate::model::{Attributes, Node, Relation};
 
 /// Upstream `_write` + `extract_terraform`: `src` extracted as the file `rel`.
 fn extract(rel: &str, src: &str) -> Extracted {
@@ -53,8 +53,8 @@ fn node<'a>(r: &'a Extracted, label: &str) -> &'a Node {
 }
 
 /// Go's `m[k]` on a string map: "" when absent.
-fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> &'a str {
-    m.get(k).map_or("", String::as_str)
+fn get<'a>(m: &'a Attributes, k: &str) -> &'a str {
+    m.get(k).unwrap_or_default()
 }
 
 /// Upstream's `secret not in json.dumps(node)`: no node holds any of `secrets`.
@@ -404,7 +404,7 @@ output "bucket_name" {
 }
 "#;
     let r = extract("vars.tf", body);
-    let by_label: BTreeMap<&str, &BTreeMap<String, String>> = r
+    let by_label: BTreeMap<&str, &Attributes> = r
         .nodes
         .iter()
         .map(|n| (n.label.as_str(), &n.attributes))

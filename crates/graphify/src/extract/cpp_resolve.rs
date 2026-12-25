@@ -860,10 +860,8 @@ impl CppTypes {
         }
         for n in nodes.iter_mut().flatten() {
             if let Some((file, loc)) = at.get(n.id.as_str()) {
-                n.attributes
-                    .insert("definition_file".to_string(), file.to_string());
-                n.attributes
-                    .insert("definition_location".to_string(), loc.clone());
+                n.attributes.insert("definition_file", *file);
+                n.attributes.insert("definition_location", loc);
             }
         }
         for part in edges.iter_mut() {

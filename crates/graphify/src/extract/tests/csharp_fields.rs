@@ -34,7 +34,7 @@ fn fields_consts_and_events_are_nodes() {
     let kind = |label: &str| {
         let n = g.nodes.iter().find(|n| n.label == label);
         n.and_then(|n| n.attributes.get("member_value"))
-            .map_or("", String::as_str)
+            .unwrap_or_default()
     };
     assert_eq!(kind("Holder.Max"), "const");
     assert_eq!(kind("Holder.size"), "field");

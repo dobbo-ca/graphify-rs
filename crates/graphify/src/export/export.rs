@@ -124,7 +124,7 @@ pub(super) struct JsonNode {
     pub(super) community_name: String,
     pub(super) norm_label: String,
     pub(super) computed_name: String,
-    pub(super) attributes: BTreeMap<String, String>,
+    pub(super) attributes: crate::model::Attributes,
 }
 
 gostd::json_fields!(decode JsonNode, "export.jsonNode", {

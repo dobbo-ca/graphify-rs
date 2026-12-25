@@ -8,8 +8,8 @@ use gostd::json::{
     write_field,
 };
 
-use super::Text;
 use super::code::{Confidence, File, LOC_DEFERRED, LOC_FLAGS, LOC_TYPE_ONLY, Loc, Relation};
+use super::{Attributes, Text};
 
 /// D-265: the attribute of a Python variable, field or Enum member (`var`, `field`, `member`). No
 /// name lookup lets one tie with another node.
@@ -23,10 +23,10 @@ pub const JS_VALUE: &str = "js_value";
 pub const MEMBER_VALUE: &str = "member_value";
 
 /// A node marked [`PY_VALUE`], [`JS_VALUE`] or [`MEMBER_VALUE`], by its attributes.
-pub fn is_value(attributes: &BTreeMap<String, String>) -> bool {
+pub fn is_value(attributes: &Attributes) -> bool {
     [PY_VALUE, JS_VALUE, MEMBER_VALUE]
         .iter()
-        .any(|k| attributes.contains_key(*k))
+        .any(|k| attributes.contains_key(k))
 }
 
 /// Go `model.Node`. JSON keys: `id`, `label`, `file_type`, `source_file`,
@@ -41,7 +41,7 @@ pub struct Node {
     pub computed_name: Text,
     /// A Terraform block's literal key/value pairs, a C++ member's `definition_file` (D-260), or
     /// [`PY_VALUE`], [`JS_VALUE`] or [`MEMBER_VALUE`].
-    pub attributes: BTreeMap<String, String>,
+    pub attributes: Attributes,
 }
 
 /// The attribute of a Markdown node: `page` or `heading` (D-421).
@@ -68,7 +68,7 @@ impl Node {
 /// one is left out, as is an `attributes` that is no object.
 pub(crate) fn read_attributes(
     d: &mut DecodeState<'_>,
-    out: &mut BTreeMap<String, String>,
+    out: &mut Attributes,
 ) -> Result<(), JsonError> {
     let mut raw = RawMessage::default();
     d.value(&mut raw)?;
@@ -76,7 +76,7 @@ pub(crate) fn read_attributes(
         return Ok(());
     }
     for (k, v) in json::unmarshal::<BTreeMap<String, RawMessage>>(&raw.0)? {
-        let text = match v.0.first() {
+        let text: String = match v.0.first() {
             None | Some(b'n') => continue,
             Some(b'"') => json::unmarshal(&v.0)?,
             Some(_) => {

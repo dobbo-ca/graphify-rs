@@ -2624,7 +2624,8 @@ fn resolve_all(
     drop(binder);
     // Only the calls needed these, and the copies of the nodes and edges come next (#764).
     drop((quals, typed_methods, global, global_c, local_c));
-    drop((export, refd, imp_targets, go_fields, go_vars, returns, labels));
+    drop((go_fields, go_vars, export, imp_targets));
+    drop((refd, returns, labels));
     let mut jm = jm_lock
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

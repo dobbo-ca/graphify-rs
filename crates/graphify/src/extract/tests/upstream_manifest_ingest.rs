@@ -109,7 +109,7 @@ fn test_pom_namespace_spellings_preserve_identity_properties_and_scopes() {
             ("ecosystem", "maven"),
             ("version", "1.2"),
         ] {
-            assert_eq!(package.attributes[key], want, "{case} {key}");
+            assert_eq!(package.attributes.get(key), Some(want), "{case} {key}");
         }
         assert!(result.nodes[1..].iter().all(|n| n.attributes.is_empty()));
         // B06 / D-042: upstream 0.9.107 emits com.acme:core and com.acme:profile only (Go v0.12.0

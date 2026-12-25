@@ -274,7 +274,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 && !attrs.is_empty()
                 && let Some(n) = t.res.nodes.iter_mut().find(|n| n.id == owner)
             {
-                n.attributes = attrs;
+                n.attributes = attrs.into_iter().collect();
             }
         }
         t.res

@@ -87,7 +87,7 @@ impl Text {
     pub const EMPTY: Text = Text(&EMPTY);
 
     pub fn as_str(self) -> &'static str {
-        *self.0
+        self.0
     }
 }
 

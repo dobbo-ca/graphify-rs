@@ -1,6 +1,6 @@
 //! graphify-go `internal/extract/terraform_test.go`. The `nulllabel_test.go` tests are in
 //! `nulllabel.rs`; the upstream cases are in `upstream_terraform.rs` and
-//! `upstream_terraform_modules.rs`. A block's attributes are a `BTreeMap` here where Go has a
+//! `upstream_terraform_modules.rs`. A block's attributes are an [`Attributes`] here where Go has a
 //! `map` that is nil when empty, so "no attributes" is an empty map.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::REDACTED_VALUE;
 use crate::extract::tests::util::extract_bytes;
 use crate::extract::{file, file_from_bytes, kinds, resolve};
-use crate::model::{Edge, Node};
+use crate::model::{Attributes, Edge, Node};
 use crate::testutil::testdata;
 
 /// Go `Resolve` of `results` with `files` (GOMAXPROCS workers).
@@ -37,7 +37,7 @@ fn has(nodes: &[Node], edges: &[Edge], src: &str, rel: &str, tgt: &str) -> bool 
 }
 
 /// The Go tests' `byLabel`: each node's attributes by its label.
-fn by_label(nodes: &[Node]) -> BTreeMap<&str, &BTreeMap<String, String>> {
+fn by_label(nodes: &[Node]) -> BTreeMap<&str, &Attributes> {
     nodes
         .iter()
         .map(|n| (n.label.as_str(), &n.attributes))
@@ -45,8 +45,8 @@ fn by_label(nodes: &[Node]) -> BTreeMap<&str, &BTreeMap<String, String>> {
 }
 
 /// Go's `m[k]` on a string map: "" when absent.
-fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> &'a str {
-    m.get(k).map_or("", String::as_str)
+fn get<'a>(m: &'a Attributes, k: &str) -> &'a str {
+    m.get(k).unwrap_or_default()
 }
 
 #[test]
@@ -281,7 +281,7 @@ locals {
 }
 "#;
     let res = extract_bytes("main.tf", src);
-    let mut got: Option<&BTreeMap<String, String>> = None;
+    let mut got: Option<&Attributes> = None;
     for n in &res.nodes {
         if n.label == "aws_instance.web" {
             got = Some(&n.attributes);
@@ -325,7 +325,7 @@ fn test_extract_terraform_attribute_redaction() {
 }
 "#;
     let res = extract_bytes("main.tf", src);
-    let mut got = &BTreeMap::new();
+    let mut got = &Attributes::new();
     for n in &res.nodes {
         if n.label == "x.y" {
             got = &n.attributes;
@@ -374,7 +374,7 @@ resource "aws_instance" "web" {
 "#;
     let res = extract_bytes("main.tf", src);
     let by_label = by_label(&res.nodes);
-    let empty = BTreeMap::new();
+    let empty = Attributes::new();
     let attrs = |label: &str| *by_label.get(label).unwrap_or(&&empty);
     for (label, key) in [
         ("var.db_password", "default"),
@@ -416,7 +416,7 @@ resource "aws_instance" "web" {
 "#;
     let res = extract_bytes("main.tf", src);
     let by_label = by_label(&res.nodes);
-    let empty = BTreeMap::new();
+    let empty = Attributes::new();
     let attrs = |label: &str| *by_label.get(label).unwrap_or(&&empty);
     assert_eq!(
         get(attrs("var.thing"), "default"),
@@ -457,7 +457,7 @@ resource "x_thing" "s" {
 "#;
     let res = extract_bytes("main.tf", src);
     for n in &res.nodes {
-        for (k, v) in &n.attributes {
+        for (k, v) in n.attributes.iter() {
             assert!(
                 !v.contains("hunter2"),
                 "{}.{k} leaks secret: {v:?}",
@@ -1140,7 +1140,7 @@ fn test_terraform_keyword_free_secrets_and_benign_references() {
     let res = extract_bytes("main.tf", src);
     let by_label = by_label(&res.nodes);
     let got = by_label["aws_instance.web"];
-    for (k, v) in got {
+    for (k, v) in got.iter() {
         for leak in ["hunter4", "s3cr3t", "hunter5"] {
             assert!(!v.contains(leak), "{k} leaks: {v:?}");
         }

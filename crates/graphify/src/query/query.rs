@@ -137,7 +137,7 @@ pub struct Node {
     pub community_name: String,
     pub norm_label: String,
     pub computed_name: String,
-    pub attributes: BTreeMap<String, String>,
+    pub attributes: crate::model::Attributes,
     /// Of a file node: `{error_line, symbols_extracted}` when a syntax error lost symbols.
     pub partial_extraction: Value,
     /// The repo a node of a merged or global graph is from (`merge-graphs`).

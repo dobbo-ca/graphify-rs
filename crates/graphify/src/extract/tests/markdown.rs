@@ -286,7 +286,7 @@ fn test_extract_markdown_headings_refs() {
         );
     }
 
-    assert_eq!(nodes["notes"].attributes["node_kind"], "page");
+    assert_eq!(nodes["notes"].attributes.get("node_kind"), Some("page"));
 
     let has_contain = |src: &str, tgt: &str| {
         r.edges

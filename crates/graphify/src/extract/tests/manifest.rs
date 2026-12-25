@@ -403,7 +403,7 @@ fn apm_numeric_version() {
     let root = TempDir::new();
     write_manifest_file(&root, "apm.yml", "name: m\nversion: 1.0\n");
     let res = introspect(root.path(), &["apm.yml"]);
-    assert_eq!(res.nodes[0].attributes["version"], "1.0");
+    assert_eq!(res.nodes[0].attributes.get("version"), Some("1.0"));
 }
 
 /// D-522: two manifests of one package name both keep their node and dependencies. A dependency
