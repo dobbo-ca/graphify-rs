@@ -71,11 +71,20 @@ RUN /out/oracle -gen /inputs && /out/oracle /inputs /go-out \
     && echo "$(find /inputs -type f | wc -l) inputs, $(find /go-out -type f | wc -l) outputs"
 
 # The checks run in the build, so a red check fails the build; a rerun of the same source is a
-# BuildKit cache hit.
-FROM src AS ci
+# BuildKit cache hit. `lint` and `ci` are two CI jobs, to keep each one short.
+FROM src AS lint
 # Build (go vet + go build) the Go oracle on every PR, so an oracle compile error shows on the PR.
 # Running it against Rust (`parity`) stays a main-only stage; BuildKit builds this in parallel.
 COPY --from=go-oracle /out/oracle /tmp/go-oracle-built
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,sharing=private \
+    sh ci/fresh.sh && cargo clippy --locked --workspace --all-targets -- -D warnings
+# aarch64-only code (NEON kernels, unsigned C char) is not compiled for x86_64, so lint it too.
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,sharing=private \
+    sh ci/fresh.sh && cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+
+FROM src AS ci
 # Informational: prints "sha_ni" if the CI host has SHA-NI, so the log shows whether the x86 SHA kernel can run here.
 RUN grep -o -m1 -w sha_ni /proc/cpuinfo || true
 RUN cargo fmt --all --check
@@ -84,13 +93,6 @@ RUN --mount=type=bind,from=gen-build,source=/out,target=/gen \
     { cmp /gen/ucd.lock crates/gostd-gen/ucd.lock \
       && diff -r --exclude=mod.rs --exclude=ucd.lock /gen crates/gostd/src/tables; } \
     || { echo 'crates/gostd/src/tables or ucd.lock differ from the gostd-gen output: commit the gen job artifact'; exit 1; }
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo clippy --locked --workspace --all-targets -- -D warnings
-# aarch64-only code (NEON kernels, unsigned C char) is not compiled for x86_64, so lint it too.
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target,sharing=private \
-    sh ci/fresh.sh && cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 # No C in the build graph: the ban list in deny.toml.
 COPY --from=deny /usr/local/cargo/bin/cargo-deny /usr/local/cargo/bin/
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
@@ -372,6 +374,11 @@ RUN mkdir /rsup; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] 
       ( cd "$d" && timeout 1500 graphify update . ) > "/rsup/$c.log" 2>&1 \
         && cp "$d/graphify-out/graph.json" "/rsup/$c.json" \
         || echo "rs failed on $c: $(tail -3 "/rsup/$c.log")"; done
+
+# Upstream's graphs and logs alone. They do not depend on the PR: ci.yml's `upstream-py` job builds
+# this and caches it, and `upstream` then passes it back as the build context `upstream-run`.
+FROM scratch AS upstream-py-export
+COPY --from=upstream-run /up /up
 
 # Upstream against graphify-rs by (label, source_file). With parity/upstream-baseline.txt (the
 # summary of an earlier run) it fails when a number grew; without it, it only records. README.md is
