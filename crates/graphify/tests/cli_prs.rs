@@ -27,7 +27,8 @@ case "$1 $2" in
 END
 ;;
 "pr view") echo '{"number":1,"title":"one","baseRefName":"main","author":{"login":"ann"}}' ;;
-"pr diff") [ -e "$HOME/fail$3" ] && exit 1; echo 'src/a.py' ;;
+"pr diff") [ -e "$HOME/fail$3" ] && exit 1; [ -e "$HOME/diff$3" ] && exec cat "$HOME/diff$3"
+  printf 'diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-rename to x\n+y\n' ;;
 *) exit 1 ;;
 esac
 "#;
@@ -42,7 +43,8 @@ esac
 
 /// The second node's values have the wrong types: only they are dropped.
 const GRAPH: &str = r#"{"nodes":[{"id":"a","label":"Alpha","source_file":"src/a.py","community":"7"},
-{"id":"b","label":404,"source_file":123,"community":true},"junk"],"links":[]}"#;
+{"id":"b","label":404,"source_file":123,"community":true},"junk",
+{"id":"c","source_file":"src/café.py","community":8}],"links":[]}"#;
 const SERVED: &str =
     r#"{"nodes":[{"id":"a","label":"Alpha","source_file":"src/a.py","community":7}],"links":[]}"#;
 
@@ -147,6 +149,45 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
         "{out}"
     );
     for n in [3, 4, 5, 6] {
+        std::fs::remove_file(root.join(format!("fail{n}"))).expect("remove");
+    }
+
+    // A rename counts under its old name too, and a C-quoted name is read.
+    write(
+        &root.join("diff3"),
+        "diff --git a/src/a.py b/src/new.py\nsimilarity index 100%\nrename from src/a.py\nrename to src/new.py\n",
+    );
+    write(
+        &root.join("diff4"),
+        "diff --git \"a/src/caf\\303\\251.py\" \"b/src/caf\\303\\251.py\"\nold mode 100644\nnew mode 100755\n",
+    );
+    let out = run(&["prs", "3"], "");
+    assert!(out.contains("files changed: 2"), "{out}");
+    assert!(out.contains("src/a.py"), "{out}");
+    assert!(out.contains("src/new.py"), "{out}");
+    let out = run(&["prs", "4"], "");
+    assert!(out.contains("communities: [8]"), "{out}");
+    assert!(out.contains("src/café.py\n"), "{out}");
+    for n in [3, 4] {
+        std::fs::remove_file(root.join(format!("diff{n}"))).expect("remove");
+    }
+
+    // No list at all: the graph is not blamed.
+    for n in [1, 3, 4, 5, 6] {
+        write(&root.join(format!("fail{n}")), "");
+    }
+    let out = run(&["prs", "--conflicts"], "");
+    assert!(out.contains("file list of PR #1, #3, #4, #5, #6:"), "{out}");
+    assert!(!out.contains("valid graph.json"), "{out}");
+    let out = run(
+        &["serve", s(&root.join("ext/graph.json"))],
+        concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr_impact","arguments":{"pr_number":1}}}"#,
+            "\n"
+        ),
+    );
+    assert!(out.contains("PR #1: could not read its file list"), "{out}");
+    for n in [1, 3, 4, 5, 6] {
         std::fs::remove_file(root.join(format!("fail{n}"))).expect("remove");
     }
 

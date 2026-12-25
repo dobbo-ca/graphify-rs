@@ -315,16 +315,68 @@ fn fetch_prs(repo: Option<&str>, base: &str, cwd: Option<&Path>) -> Option<Vec<P
     Some(prs)
 }
 
-/// The files a PR changes; `None` when `gh` fails or times out.
+/// A path as a git diff header writes it: C-quoted when it has unusual bytes.
+fn unquote(s: &str) -> String {
+    let Some(q) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut out = Vec::new();
+    let mut bytes = q.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        out.push(match bytes.next() {
+            Some(b'a') => 7,
+            Some(b'b') => 8,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 11,
+            Some(b'f') => 12,
+            Some(b'r') => b'\r',
+            Some(d @ b'0'..=b'7') => bytes.by_ref().take(2).fold(d - b'0', |n, d| {
+                n.wrapping_mul(8).wrapping_add(d.wrapping_sub(b'0'))
+            }),
+            Some(c) => c,
+            None => break,
+        });
+    }
+    go_lossy(&out)
+}
+
+/// The paths a git diff changes, both names of a rename. Only header lines start with these words:
+/// a line of a hunk starts with a space, `+`, `-` or `\`.
+fn diff_files(diff: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in diff.lines() {
+        let path = if let Some(rest) = line.strip_prefix("diff --git ") {
+            // `a/P b/P`: two halves. A rename has its own two lines.
+            let mid = rest.len() / 2;
+            let side =
+                |s: Option<&str>, prefix| Some(unquote(s?).strip_prefix(prefix)?.to_string());
+            let a = side(rest.get(..mid), "a/");
+            a.filter(|a| side(rest.get(mid + 1..), "b/").as_ref() == Some(a))
+        } else {
+            ["rename from ", "rename to ", "copy to "]
+                .iter()
+                .find_map(|k| line.strip_prefix(k))
+                .map(unquote)
+        };
+        files.extend(path.map(|f| clean(&f)).filter(|f| !f.is_empty()));
+    }
+    files
+}
+
+/// The files a PR changes; `None` when `gh` fails or times out. Not `--name-only`: it keeps git's
+/// quoting and drops the old name of a rename.
 fn fetch_files(number: i64, repo: Option<&str>, cwd: Option<&Path>) -> Option<Vec<String>> {
     let n = number.to_string();
-    let mut args = vec!["pr", "diff", &n, "--name-only"];
+    let mut args = vec!["pr", "diff", &n];
     if let Some(r) = repo {
         args.extend(["--repo", r]);
     }
-    let out = go_lossy(&gh(cwd, &args)?);
-    let lines = out.lines().map(|l| clean(l.trim()));
-    Some(lines.filter(|l| !l.is_empty()).collect())
+    Some(diff_files(&go_lossy(&gh(cwd, &args)?)))
 }
 
 /// Branch to worktree path.
@@ -658,6 +710,10 @@ fn render_conflicts(
         w!(out, "{}\n", p.yellow(&t))?;
     }
     if !any {
+        // Unread lists, said above, are why: the graph is not at fault.
+        if !unread.is_empty() {
+            return w!(out, "\n");
+        }
         let t = "\n  No graph impact data - run with a valid graph.json to detect conflicts.\n";
         return w!(out, "{}\n", p.dim(t));
     }
@@ -916,7 +972,11 @@ pub(super) fn impact_text(
     let Some(pr) = gh_json(cwd, &args, repo).and_then(|v| parse_pr(&v, "")) else {
         return format!("Error: PR #{number} not found or gh not authenticated.");
     };
-    let files = fetch_files(number, repo, cwd).unwrap_or_default();
+    let Some(files) = fetch_files(number, repo, cwd) else {
+        return format!(
+            "PR #{number}: could not read its file list (gh pr diff failed or timed out); graph impact is unknown."
+        );
+    };
     if files.is_empty() {
         return format!("PR #{number}: no changed files found (may require gh auth).");
     }
