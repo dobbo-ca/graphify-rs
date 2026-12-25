@@ -8781,7 +8781,14 @@ impl Py<'_> {
                 a.spec.strip_suffix('.').unwrap_or(&a.spec),
                 a.imported
             );
-            if live.next().is_some() || self.module(&f, &sub).is_some() || !seen.insert(key) {
+            // The name is a module, unless a star import of the package can hide it.
+            let star = |p: &String| {
+                let mut imps = self.imps.get(p.as_str()).into_iter().copied().flatten();
+                imps.any(|im| im.from_import && im.names.is_empty())
+            };
+            let module = self.module(&f, &sub).is_some()
+                && !self.module(&f, &a.spec).is_some_and(|p| star(&p));
+            if live.next().is_some() || module || !seen.insert(key) {
                 return true;
             }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());

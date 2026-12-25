@@ -200,6 +200,23 @@ fn test_an_import_for_type_checkers_binds_no_attribute() {
     }
 }
 
+/// numpy: `_core/__init__.py` has `from .memmap import *`, which hides the module by its class.
+#[test]
+fn test_a_star_import_hides_the_submodule_of_that_name() {
+    let ext = graph(&[
+        ("pkg/__init__.py", "from .sub import helper\n"),
+        ("pkg/sub/__init__.py", "from .helper import *\n"),
+        ("pkg/sub/helper.py", DEF),
+        (
+            "main.py",
+            "from pkg import helper\n\ndef go():\n    helper()\n",
+        ),
+    ]);
+    let calls = ext.edges.iter().filter(|e| e.relation == Relation::CALLS);
+    let targets: Vec<_> = calls.map(|e| e.target.to_string()).collect();
+    assert_eq!(targets, ["pkg_sub_helper_py_helper"]);
+}
+
 #[test]
 fn test_a_type_alias_rebinds_a_reexport() {
     for alias in ["type helper = list\n", "type helper[T] = list[T]\n"] {
