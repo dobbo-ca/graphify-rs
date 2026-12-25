@@ -5596,23 +5596,101 @@ fn test_rust_default_method_self_and_guard_bind() {
     }
 }
 
-// D-412: an `impl` for another crate's type binds only with its trait in scope, for that crate.
+// D-412: a trait's method of an outside type makes no edge: the type may have its own.
 #[test]
-fn test_rust_impl_for_an_outside_type_needs_its_trait_and_crate() {
+fn test_rust_extension_of_an_outside_type_makes_no_edge() {
     let lib = ("src/lib.rs", "pub mod ext;\npub mod app;\n");
     let ext = (
         "src/ext.rs",
-        "use toml::Value;\npub trait Look { fn get(&self) {} fn at(&self); }\n\
-         impl Look for Value { fn at(&self) {} }\n",
+        "use toml::Value;\nuse std::fs::File;\nuse std::time::SystemTime;\n\
+         pub trait Look { fn at(&self); }\npub trait Own { fn own(&self) {} fn mine(&self); }\n\
+         pub struct Client;\n\
+         impl Look for Value { fn at(&self) {} }\n\
+         impl Look for SystemTime { fn now(&self) {} }\n\
+         impl Look for File { fn sync_all(&self) {} }\n\
+         impl Look for reqwest::Client { fn send(&self) {} }\n\
+         impl Look for [Row] { fn sliced(&self) {} }\n\
+         impl Look for Wrapping<u8> { fn add(&self) {} fn both(&self) { self.add(); } }\n\
+         impl<T> Own for T { fn mine(&self) {} }\n\
+         impl Own for Client { fn mine(&self) {} }\n",
     );
-    let go = |app| call_files(&[lib, ext, ("src/app.rs", app)], "go()");
-    let app = "use toml::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n";
-    assert_eq!(go(app), ["src/ext.rs"]);
     for app in [
-        "use toml::Value;\nfn go(v: &Value) { v.at(); }\n",
-        "use serde_json::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n",
+        "use toml::Value;\nuse crate::ext::Look;\nfn go(v: &Value) { v.at(); }\n",
+        "use toml::Value;\nfn go() { Value::at(); }\n",
+        "use std::time::SystemTime;\nfn go() { SystemTime::now(); }\n",
+        "use std::fs::File;\nfn go(f: &File) { File::sync_all(f); }\n",
+        "fn go() { Client::send(); }\n",
+        "fn go() { Row::sliced(); }\n",
+        "fn go() { add(); }\n",
     ] {
-        assert!(go(app).is_empty(), "{app}");
+        let files = [lib, ext, ("src/app.rs", app)];
+        assert!(call_files(&files, "go()").is_empty(), "{app}");
+    }
+    let files = [lib, ext, ("src/app.rs", "")];
+    assert!(call_files(&files, "Wrapping.both()").is_empty());
+    // A type the corpus declares, and a blanket `impl`, keep their edges.
+    for app in [
+        "use crate::ext::{Client, Own};\nfn go(c: &Client) { c.mine(); }\n",
+        "fn go() { T::mine(); }\n",
+    ] {
+        let files = [lib, ext, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), ["src/ext.rs"], "{app}");
+    }
+    // As does a type that an item macro may declare, in its file or in another, unless a `use`
+    // takes the name from outside.
+    let ext = (
+        "src/ext.rs",
+        "use sys::*;\ndeclare! { Row, RowRef }\npub trait Look { fn at(&self); }\nimpl Look for Row { fn at(&self) {} }\n",
+    );
+    let files = [lib, ext, ("src/app.rs", "fn go() { Row::at(); }\n")];
+    assert_eq!(call_files(&files, "go()"), ["src/ext.rs"]);
+    let rules = "macro_rules! def { () => { pub struct Row; } }\ndef!();\npub trait Look { fn at(&self); }\nimpl Look for Row { fn at(&self) {} }\n";
+    let files = [
+        lib,
+        ("src/ext.rs", rules),
+        ("src/app.rs", "fn go() { Row::at(); }\n"),
+    ];
+    assert_eq!(call_files(&files, "go()"), ["src/ext.rs"]);
+    let app = "use crate::ext::Row;\npub trait On { fn on(&self); }\nimpl On for Row { fn on(&self) {} }\nfn go() { Row::on(); }\n";
+    let files = [lib, ext, ("src/app.rs", app)];
+    assert_eq!(call_files(&files, "go()"), ["src/app.rs"]);
+    for bring in ["use sys::Row;", "use sys::*;"] {
+        let app = format!(
+            "{bring}\npub trait On {{ fn on(&self); }}\nimpl On for Row {{ fn on(&self) {{}} }}\nfn go() {{ Row::on(); }}\n"
+        );
+        let files = [lib, ext, ("src/app.rs", app.as_str())];
+        assert!(call_files(&files, "go()").is_empty(), "{bring}");
+    }
+}
+
+// D-412: an associated `type` of a struct's name declares no second type: the field keeps its
+// type, and the call binds nothing by the name of the file.
+#[test]
+fn test_rust_associated_type_is_no_second_declaration() {
+    let vec = (
+        "src/vec.rs",
+        "pub struct Pg;\nimpl Pg { pub fn get(&self) {} }\n\
+         pub struct Other;\nimpl Other { pub fn push(&mut self, x: u8) {} }\n\
+         pub struct IntoIter { vec: Vec<u8>, db: Pg }\n\
+         impl IntoIter { pub fn own(&mut self) { self.vec.push(1); } pub fn go(&self) { self.db.get(); } }\n\
+         impl IntoIterator for W { type IntoIter = IntoIter; }\n",
+    );
+    let files = [("src/lib.rs", "mod vec;\n"), vec];
+    assert!(call_files(&files, "IntoIter.own()").is_empty());
+    assert_eq!(call_files(&files, "IntoIter.go()"), ["src/vec.rs"]);
+}
+
+// D-412: a path call on a type that a macro of the block is given is not the outer type's.
+#[test]
+fn test_rust_path_call_on_a_type_a_block_macro_declares() {
+    let lib = "pub struct Row;\nimpl Row { pub fn new() {} }\n\
+               pub fn d() { mk! { struct Row; } Row::new(); }\n\
+               pub fn u() { use crate::Row; Row::new(); }\n\
+               pub fn g() { check! { Row::new }; Row::new(); }\n";
+    let files = [("src/lib.rs", lib)];
+    assert!(call_files(&files, "d()").is_empty());
+    for caller in ["u()", "g()"] {
+        assert_eq!(call_files(&files, caller), ["src/lib.rs"], "{caller}");
     }
 }
 
@@ -5853,25 +5931,25 @@ fn test_rust_trait_on_a_guard_comes_before_the_inner_method() {
     }
 }
 
-// D-412 (#751): a trait method that calls `self.m()` shows that the outside type has its own `m`.
+// D-412 (#751): a trait method that calls `self.m()` shows that the macro-declared type has its own
+// `m`.
 #[test]
-fn test_rust_delegating_impl_of_an_outside_type_makes_no_edge() {
+fn test_rust_delegating_impl_of_a_macro_declared_type_makes_no_edge() {
     let lib = ("src/lib.rs", "pub mod http;\npub mod app;\n");
     let app = (
         "src/app.rs",
-        "use reqwest::Client;\nuse crate::http::Http;\npub fn go(client: Client) { client.get(); }\n",
+        "use crate::http::{Client, Http};\npub fn go(client: Client) { client.get(); }\n",
     );
     for (body, want) in [
         ("self.get();", vec![]),
         ("Client::get(self);", vec![]),
-        ("reqwest::Client::get(&self);", vec![]),
         ("Self::get(self);", vec![]),
         ("Http::get(self);", vec!["src/http.rs"]),
         ("self.inner.get();", vec!["src/http.rs"]),
         ("self.send();", vec!["src/http.rs"]),
     ] {
         let http = format!(
-            "use reqwest::Client;\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
+            "def! {{ pub struct Client; }}\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
         );
         let files = [lib, ("src/http.rs", http.as_str()), app];
         assert_eq!(call_files(&files, "go()"), want, "{body}");

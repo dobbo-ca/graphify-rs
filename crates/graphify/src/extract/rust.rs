@@ -5,7 +5,7 @@
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -80,7 +80,23 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             scopes: HashMap::new(),
             mod_depth: 0,
         };
+        let mut given = BTreeSet::new();
         walk(Some(root), |cv| {
+            // D-412: an item macro may declare a type of any name it is given or writes.
+            if matches!(cv.kind(), "macro_invocation" | "macro_definition")
+                && cv
+                    .parent()
+                    .filter(|p| p.kind() != "expression_statement")
+                    .or_else(|| cv.parent()?.parent())
+                    .is_some_and(|p| matches!(p.kind(), "source_file" | "declaration_list"))
+            {
+                walk(Some(cv), |t| {
+                    if t.kind() == "identifier" {
+                        given.insert(node_text(t, src).into_owned());
+                    }
+                    true
+                });
+            }
             // A `use` of a module or a function body binds in that scope only: ignored here.
             if cv.kind() == "use_declaration"
                 && cv.parent().is_some_and(|p| p.kind() == "source_file")
@@ -155,6 +171,9 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             .rs_mods
             .extend(types.iter().map(|t| format!(".t\t{t}")));
         rs_top_facts(root, src, &mut ex.b.res.rs_mods);
+        ex.b.res
+            .rs_mods
+            .extend(given.iter().map(|g| format!(".M\t{g}")));
         ex.no_cfg_items = rs_no_cfg_items(root, src);
         ex.rust_field_pass(root);
         ex.field_facts(root.start_byte());
@@ -811,8 +830,9 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
 
 /// Whether a block of `ups` may give a name of the type `t` another meaning than the file does: a
 /// `use` there binds it (`use crate::fake as db;` for `db::Pg`), or a statement macro is given it
-/// (`mk! { struct Row; }`).
-fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
+/// (`mk! { struct Row; }`). For a `path_call`, only a macro that writes the declaration counts: a
+/// block's `use` still names the type, and a macro is often just given it.
+fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8], path_call: bool) -> bool {
     let mut names = HashSet::new();
     walk(Some(t), |x| {
         if matches!(x.kind(), "identifier" | "type_identifier") {
@@ -824,7 +844,7 @@ fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
         let mut items = Vec::new();
         a.children(&mut items);
         items.into_iter().any(|s| {
-            if s.kind() == "use_declaration" {
+            if !path_call && s.kind() == "use_declaration" {
                 let mut leaves = Vec::new();
                 if let Some(arg) = s.child_by_field_name("argument") {
                     use_leaves(arg, "", src, &mut leaves);
@@ -845,9 +865,17 @@ fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
             }
             let mut given = false;
             walk(Some(m), |x| {
-                given |= x.kind() == "identifier"
-                    && x.parent().is_some_and(|p| p.kind() == "token_tree")
-                    && names.contains(&*node_text(x, src));
+                if x.kind() == "token_tree" {
+                    // Whether the token before writes a declaration.
+                    let mut declares = false;
+                    for t in (0..x.child_count()).filter_map(|i| x.child(i)) {
+                        let text = node_text(t, src);
+                        given |= t.kind() == "identifier"
+                            && (!path_call || declares)
+                            && names.contains(&*text);
+                        declares = matches!(&*text, "struct" | "enum" | "union" | "type");
+                    }
+                }
                 !given
             });
             given
@@ -1181,10 +1209,17 @@ fn field_scope(n: Node<'_>) -> Option<u32> {
 
 /// Counts the declarations of each type name under `n`: struct, enum, union, trait and `type`.
 fn count_type_decls(n: Node<'_>, src: &[u8], out: &mut HashMap<String, usize>) {
+    // An associated `type` of an `impl` or a `trait` declares no type of the file.
+    let associated = || {
+        n.parent()
+            .and_then(|p| p.parent())
+            .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item"))
+    };
     if matches!(
         n.kind(),
         "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
-    ) {
+    ) && !(n.kind() == "type_item" && associated())
+    {
         *out.entry(field_text(n, "name", src).into_owned())
             .or_default() += 1;
     }
@@ -2605,7 +2640,7 @@ impl Ex<'_> {
                             // The body may bind the type name, or the type parameter, itself.
                             let ups = climb_in(f, &outer, n);
                             if n.kind() == "let_declaration"
-                                && (rs_block_hides(&ups, t, src)
+                                && (rs_block_hides(&ups, t, src, false)
                                     || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)
                                     || bounds.contains_key(&written)
@@ -2982,6 +3017,7 @@ impl Ex<'_> {
                                 || self.tparams.contains(&*node_text(a, self.src))
                         })
                 });
+        let away = self.written_away(n, type_name);
         // The methods the `impl` writes, for `.w`.
         let mut written_methods = Vec::new();
         // A `cfg` above a method, or an inner one of the body.
@@ -3042,6 +3078,9 @@ impl Ex<'_> {
                 if scoped {
                     mods.push(format!(".s\t{type_name}.{name}"));
                 }
+                if trait_.is_some() && !away.is_empty() {
+                    mods.push(format!(".e\t{type_name}.{name}\t{away}"));
+                }
                 if trait_.is_some() && rs_delegates(m, type_name, &name, self.src) {
                     mods.push(format!(".r\t{type_name}.{name}"));
                 }
@@ -3093,6 +3132,38 @@ impl Ex<'_> {
             self.b.res.rs_mods.push(format!(
                 ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}\t{bounds}"
             ));
+        }
+    }
+
+    /// D-412: what the type that the `impl` `n` writes says about where it is from: `=` for a
+    /// type parameter (a blanket `impl`), `[` for a slice, array, pointer, tuple or `fn`, the first
+    /// segment of a path out of the file, else empty.
+    fn written_away(&self, n: Node<'_>, type_name: &str) -> String {
+        let mut t = n.child_by_field_name("type");
+        while let Some(x) = t.filter(|t| matches!(t.kind(), "reference_type" | "dynamic_type")) {
+            let field = if x.kind() == "dynamic_type" {
+                "trait"
+            } else {
+                "type"
+            };
+            t = x.child_by_field_name(field);
+        }
+        let Some(t) = t else { return String::new() };
+        if matches!(
+            t.kind(),
+            "array_type" | "pointer_type" | "tuple_type" | "function_type"
+        ) {
+            return "[".to_string();
+        }
+        let text = node_text(t, self.src);
+        let path = text.split('<').next().unwrap_or("").trim_start_matches(':');
+        let head = path.split("::").next().unwrap_or("");
+        if self.tparams.contains(type_name) || self.tparams.contains(head) {
+            "=".to_string()
+        } else if rs_own_path(path, &self.b.file, mod_depth(n)) {
+            String::new()
+        } else {
+            head.to_string()
         }
     }
 
@@ -3319,7 +3390,13 @@ impl Ex<'_> {
                     match f.kind() {
                         "identifier" => self.bare_call(f, c, &ups, caller_id),
                         "scoped_identifier" => {
-                            if let Some(name) = f.child_by_field_name("name") {
+                            // D-412: `Row::new()` beside `mk! { struct Row; }` is that `Row`.
+                            let hidden = f.child_by_field_name("path").is_some_and(|p| {
+                                p.kind() == "identifier"
+                                    && node_text(p, src).starts_with(gostd::unicode::is_upper)
+                                    && rs_block_hides(&ups, p, src, true)
+                            });
+                            if !hidden && let Some(name) = f.child_by_field_name("name") {
                                 let mut recv = recv_text(Some(f), Some(name), src);
                                 if rs_root_path(&recv) {
                                     let Some(root) = file_root(&recv, mods_in(&ups)) else {

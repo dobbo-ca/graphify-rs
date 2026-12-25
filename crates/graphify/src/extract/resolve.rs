@@ -3397,6 +3397,10 @@ struct RsCrates {
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
     /// The methods of a trait's `impl` that call the type's own method of their name.
     delegates: HashSet<String>,
+    /// A name that an item macro is given, or a `macro_rules!` writes (`.M`), to those files.
+    macro_given: HashMap<String, HashSet<String>>,
+    /// D-412: the method ids that only a trait's `impl` of an outside type gives.
+    extensions: HashSet<String>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
     /// A type name to the files that declare it.
@@ -3490,6 +3494,8 @@ struct RsImpl {
     scoped: bool,
     /// The key of the type, for a plain `impl` of a type of another file.
     owner: Option<String>,
+    /// How a trait's `impl` writes a type that is not bare or of the file (`.e`).
+    away: String,
 }
 
 impl RsCrates {
@@ -3617,6 +3623,17 @@ impl RsCrates {
             }
         }
         me.wrapper_methods(corpus);
+        me.extensions = me
+            .methods
+            .iter()
+            .filter(|(_, (file, label, impls))| {
+                let ty = label.split('.').next().unwrap_or("");
+                impls
+                    .iter()
+                    .all(|i| !i.of.is_empty() && me.outside_type(file, ty, &i.away))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         me
     }
 
@@ -3800,6 +3817,44 @@ impl RsCrates {
                 .is_some_and(|f| !f.is_empty() && f.is_disjoint(&self.aliases))
     }
 
+    /// D-412: whether the type `ty` of a trait's `impl` in `file`, written as `away` says, is
+    /// one out of the corpus: a `std` type, a primitive, or a type of another crate. A type that
+    /// a file declares is not, unless the path or a `use` takes it from outside. Nor is one whose
+    /// name a macro of `file` is given or writes, which may declare it; a macro of another file
+    /// counts when no glob of `file` can bring the name from outside.
+    fn outside_type(&self, file: &str, ty: &str, away: &str) -> bool {
+        match away {
+            "=" => return false,
+            "[" => return true,
+            _ => {}
+        }
+        let out =
+            |u: &RsUse| u.path.is_empty() && !u.root.is_empty() && !self.in_corpus(file, &u.root);
+        let used = |name: &str| self.uses.get(&(file.to_string(), name.to_string()));
+        let away_path = match away {
+            "" | "crate" | "self" | "super" => false,
+            "std" | "core" | "alloc" => true,
+            head => match used(head) {
+                Some(u) => u.iter().any(out),
+                None => !self.in_corpus(file, head),
+            },
+        };
+        away_path
+            || used(ty).is_some_and(|u| u.iter().any(out))
+            || !self.type_files.contains_key(ty)
+                && (rust_builtin(ty)
+                    || !self.macro_given.get(ty).is_some_and(|files| {
+                        files.contains(file)
+                            || used(ty).is_some()
+                            || !self
+                                .globs
+                                .get(file)
+                                .into_iter()
+                                .flatten()
+                                .any(|g| g.path.is_empty() && !self.in_corpus(file, &g.root))
+                    }))
+    }
+
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
@@ -3876,6 +3931,16 @@ impl RsCrates {
                     };
                     self.trait_impls.push((r.file.clone(), i));
                 }
+                // The `.e` of a method follows its `.m`. A path through a child `mod` stays here.
+                (Some(".e"), Some(label)) => {
+                    let away = p.next().unwrap_or("");
+                    let child = |m: &String| m.trim_start_matches(['!', '?']) == away;
+                    if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut())
+                        && !r.rs_mods.iter().any(child)
+                    {
+                        i.away = away.to_string();
+                    }
+                }
                 (Some(".P"), Some(name)) => {
                     self.procs.insert((r.file.clone(), name.to_string()));
                 }
@@ -3901,6 +3966,10 @@ impl RsCrates {
                 (Some(".c"), Some(m)) => {
                     self.cfg_mods.insert((r.file.clone(), m.to_string()));
                 }
+                (Some(".M"), Some(name)) => {
+                    let files = self.macro_given.entry(name.to_string()).or_default();
+                    files.insert(r.file.clone());
+                }
                 (Some(".x"), None) => {
                     self.macros.insert(r.file.clone());
                 }
@@ -3924,6 +3993,7 @@ impl RsCrates {
                         seen,
                         scoped: false,
                         owner: None,
+                        away: String::new(),
                     });
                 }
                 // The `.s` of a method follows its `.m`.
@@ -4186,9 +4256,8 @@ impl RsCrates {
     }
 
     /// The one method `name` of an `impl` of the type that the key `recv` names, when no file of
-    /// the corpus declares it and it is no `std` type: a macro declares it, or it is a type of
-    /// another crate that the corpus extends. A trait's needs the trait in scope, and the `impl`
-    /// must not take the type name from another crate than the receiver does. Empty otherwise.
+    /// the corpus declares it and it is no `std` type or type of another crate: a macro declares
+    /// it. A trait's needs the trait in scope. Empty otherwise.
     fn undeclared_method(
         &self,
         recv: &str,
@@ -4205,6 +4274,8 @@ impl RsCrates {
             || rust_builtin(ty)
             || matches!(head, "std" | "core" | "alloc")
             || self.type_files.contains_key(ty)
+            // Another crate's type (D-412).
+            || !matches!(head, "" | "crate" | "self" | "super") && !self.in_corpus(caller, head)
         {
             return String::new();
         }
@@ -4218,36 +4289,28 @@ impl RsCrates {
         let Some((file, _, impls)) = self.methods.get(id) else {
             return String::new();
         };
-        let uses = self.uses.get(&(file.clone(), ty.to_string()));
-        let outside = !head.is_empty()
-            && !matches!(head, "crate" | "self" | "super")
-            && !self.in_corpus(caller, head);
-        let same =
-            if outside {
-                // An outside type: the `impl` file takes the name by the same path.
-                let from = from.trim_start_matches(':');
-                uses.is_some_and(|u| u.iter().all(|u| u.root.trim_start_matches(':') == from))
-            } else {
-                // A macro declares it, in the file of the `impl`: the receiver must be in that
-                // file, or name it by a path. A re-export or a glob can bring another type.
-                uses.is_none()
-                    && match from {
-                        // Bare: no `use` of the caller's file, by name or an outside glob, can
-                        // bring another type.
-                        "" => {
-                            file == caller
-                                || !self
-                                    .uses
-                                    .contains_key(&(caller.to_string(), ty.to_string()))
-                                    && !self.globs.get(caller).into_iter().flatten().any(|g| {
-                                        g.path.is_empty() && !self.in_corpus(caller, &g.root)
-                                    })
-                        }
-                        p => p.trim_start_matches('*').split('|').any(|p| {
-                            self.module_of(caller, p, corpus)
-                                .is_some_and(|f| f.contains(file))
-                        }),
-                    }
+        // A macro declares it, in the file of the `impl`: the receiver must be in that file, or
+        // name it by a path. A re-export or a glob can bring another type.
+        let same = !self.uses.contains_key(&(file.clone(), ty.to_string()))
+            && match from {
+                // Bare: no `use` of the caller's file, by name or an outside glob, can bring
+                // another type.
+                "" => {
+                    file == caller
+                        || !self
+                            .uses
+                            .contains_key(&(caller.to_string(), ty.to_string()))
+                            && !self
+                                .globs
+                                .get(caller)
+                                .into_iter()
+                                .flatten()
+                                .any(|g| g.path.is_empty() && !self.in_corpus(caller, &g.root))
+                }
+                p => p.trim_start_matches('*').split('|').any(|p| {
+                    self.module_of(caller, p, corpus)
+                        .is_some_and(|f| f.contains(file))
+                }),
             };
         if !same
             || self.delegates.contains(id)
@@ -7066,6 +7129,11 @@ impl<'a> Binder<'a, '_> {
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
                 {
+                    continue;
+                }
+                // D-412: a trait's method of an outside type makes no edge: the type may have
+                // its own of that name.
+                if self.rs_crates.extensions.contains(&tgt) {
                     continue;
                 }
                 if rs_macro
