@@ -1,10 +1,9 @@
 name: oracle-probe
 # Runs a Go probe from parity/probe/<bead>/ inside graphify-go at the oracle's pinned commit and
 # prints what Go gives, so a pinned Go value is read from Go, not from reading its source.
+# Run it on a branch: gh workflow run oracle-probe.yml --ref <branch>
 on:
   workflow_dispatch: {}
-  # GitHub dispatches only workflows already on main, so a PR that adds or changes a probe runs it.
-  pull_request: { paths: [parity/probe/**, .github/workflows/oracle-probe.yml] }
 permissions:
   contents: read
 jobs:
