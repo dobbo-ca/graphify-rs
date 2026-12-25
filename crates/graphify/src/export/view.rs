@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use gostd::json::{Value, marshal_indent};
+use gostd::json::{Encoder, Value};
 
 use super::cypher::{Row, py_str, read_graph, text};
 use super::export::{Error, write_file};
@@ -182,56 +182,92 @@ impl View {
 
 /// Upstream `watch.py` (`label_still_applies`, #2298): drops from the labels file each name
 /// whose community changed, so a new community does not take a deleted one's name (#911). A name
-/// stays when the members shared by the old and the new community of its id are a strict
-/// majority of both. Its signature in the `.sig` sidecar goes with it. Returns the ids dropped.
+/// goes to the new community that shares with its old one a strict majority of both, whatever
+/// its id now is. After a graph without communities, a name goes to the community with its saved
+/// signature; without a `.sig` all names stay if the community count is the same, else none.
+/// Its signature in the `.sig` sidecar goes with it. Returns the number of names dropped.
 pub fn prune_labels(
     labels: &Path,
     old: &BTreeMap<String, i64>,
     new: &BTreeMap<i64, Vec<Text>>,
 ) -> Result<usize, Error> {
-    // Without the old communities nothing says which names are stale.
-    if old.is_empty() || !labels.exists() {
+    if !labels.exists() {
         return Ok(0);
     }
-    let mut was: HashMap<i64, usize> = HashMap::new();
-    for &c in old.values() {
-        *was.entry(c).or_default() += 1;
-    }
-    let applies = |c: &i64| {
-        new.get(c).is_some_and(|now| {
-            let shared = now.iter().filter(|&id| old.get(id.as_str()) == Some(c));
-            let shared = shared.count();
-            shared * 2 > now.len() && shared * 2 > was.get(c).copied().unwrap_or(0)
-        })
-    };
-    let mut names = read_object(labels)?;
-    let stale: Vec<String> = names
-        .keys()
-        .filter(|k| k.parse().is_ok_and(|c| !applies(&c)))
-        .cloned()
-        .collect();
-    if stale.is_empty() {
-        return Ok(0);
-    }
+    let names = read_object(labels)?;
     let sig = labels.with_file_name(format!(
         "{}.sig",
         labels.file_name().unwrap_or_default().to_string_lossy()
     ));
     // A `.sig` that does not parse is left: upstream reads it as none.
-    let mut sigs = read_object(&sig).unwrap_or_default();
-    for k in &stale {
-        names.remove(k);
-        sigs.remove(k);
+    let sigs = read_object(&sig).ok();
+    // The new id of each old one.
+    let mut moved: HashMap<i64, i64> = HashMap::new();
+    if !old.is_empty() {
+        let mut was: HashMap<i64, usize> = HashMap::new();
+        for &c in old.values() {
+            *was.entry(c).or_default() += 1;
+        }
+        for (&k, now) in new {
+            let mut shared: HashMap<i64, usize> = HashMap::new();
+            for c in now.iter().filter_map(|id| old.get(id.as_str())) {
+                *shared.entry(*c).or_default() += 1;
+            }
+            moved.extend(
+                shared
+                    .into_iter()
+                    .filter(|&(c, n)| n * 2 > now.len() && n * 2 > was[&c])
+                    .map(|(c, _)| (c, k)),
+            );
+        }
+    } else if let Some(saved) = sigs.as_ref().filter(|s| !s.is_empty()) {
+        let current: HashMap<String, i64> = new.iter().map(|(&k, m)| (member_sig(m), k)).collect();
+        for (c, v) in saved {
+            if let (Ok(c), Value::String(v)) = (c.parse(), v)
+                && let Some(&k) = current.get(v)
+            {
+                moved.insert(c, k);
+            }
+        }
+    } else if names.len() == new.len() {
+        return Ok(0);
     }
+    let ids = || names.keys().filter_map(|k| k.parse::<i64>().ok());
+    if ids().all(|c| moved.get(&c) == Some(&c)) {
+        return Ok(0);
+    }
+    let dropped = ids().filter(|c| !moved.contains_key(c)).count();
     let write = |path: &Path, m: BTreeMap<String, Value>| {
-        let mut data = marshal_indent(&Value::Object(m), "", "  ").map_err(Error::Json)?;
-        data.push(b'\n');
+        let m: BTreeMap<String, Value> = m
+            .into_iter()
+            .filter_map(|(k, v)| match k.parse::<i64>() {
+                Ok(c) => moved.get(&c).map(|n| (n.to_string(), v)),
+                Err(_) => Some((k, v)),
+            })
+            .collect();
+        let mut data = Vec::new();
+        let mut enc = Encoder::new(&mut data);
+        enc.set_indent("", "  ");
+        // As upstream: the names the user wrote keep their `<`, `>` and `&`.
+        enc.set_escape_html(false);
+        enc.encode(&Value::Object(m)).map_err(Error::Json)?;
         write_file(path, &data)
     };
     // Labels first, as upstream: a signature that trails reads as stale.
     write(labels, names)?;
-    if sig.exists() && !sigs.is_empty() {
+    if let Some(sigs) = sigs {
         write(&sig, sigs)?;
     }
-    Ok(stale.len())
+    Ok(dropped)
+}
+
+/// Upstream `cluster.py` `community_member_sigs`.
+fn member_sig(members: &[Text]) -> String {
+    let mut ids: Vec<&str> = members.iter().map(|m| m.as_str()).collect();
+    ids.sort();
+    let raw: String = ids.iter().flat_map(|id| [id, "\0"]).collect();
+    gostd::sha256::sum256(raw.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

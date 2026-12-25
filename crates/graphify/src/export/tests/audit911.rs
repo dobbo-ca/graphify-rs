@@ -124,3 +124,54 @@ fn a_changed_community_loses_its_name() {
     assert!(left.contains("Billing") && !left.contains("Auth"), "{left}");
     assert!(!fs::read_to_string(sig).expect("read").contains("\"0\""));
 }
+
+#[test]
+fn a_name_follows_its_community_to_a_new_id() {
+    let d = TempDir::new();
+    let labels = d.write(
+        "labels.json",
+        br#"{"0":"Auth & <Co>","1":"Bill","2":"Cart"}"#,
+    );
+    let sig = d.write("labels.json.sig", br#"{"0":"a","1":"b","2":"c"}"#);
+    let old: BTreeMap<String, i64> = [("auth", 0), ("bill", 1), ("cart", 2)]
+        .map(|(n, c)| (n.to_string(), c))
+        .into();
+    let new = BTreeMap::from([(0, vec!["bill".into()]), (1, vec!["auth".into()])]);
+    assert_eq!(prune_labels(&labels, &old, &new).expect("prune"), 1);
+    assert_eq!(
+        fs::read_to_string(&labels).expect("read"),
+        "{\n  \"0\": \"Bill\",\n  \"1\": \"Auth & <Co>\"\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&sig).expect("read"),
+        "{\n  \"0\": \"b\",\n  \"1\": \"a\"\n}\n"
+    );
+    // Every name dropped: the `.sig` empties too.
+    let old = BTreeMap::from([("gone".to_string(), 0)]);
+    assert_eq!(prune_labels(&labels, &old, &new).expect("prune"), 2);
+    assert_eq!(fs::read_to_string(&sig).expect("read"), "{}\n");
+}
+
+#[test]
+fn after_an_unclustered_graph_only_a_signature_keeps_a_name() {
+    let d = TempDir::new();
+    let labels = d.write("labels.json", br#"{"0":"Auth","1":"Billing"}"#);
+    // Upstream `community_member_sigs({0: ["bill"]})`.
+    let sig = d.write("labels.json.sig", br#"{"0":"x","1":"8f7144435bc58680"}"#);
+    let new = BTreeMap::from([(0, vec!["search".into()]), (1, vec!["bill".into()])]);
+    assert_eq!(
+        prune_labels(&labels, &BTreeMap::new(), &new).expect("prune"),
+        1
+    );
+    let left = fs::read_to_string(&labels).expect("read");
+    assert!(
+        left.contains(r#""1": "Billing""#) && !left.contains("Auth"),
+        "{left}"
+    );
+    // No `.sig` and another count: none stays.
+    fs::remove_file(sig).expect("remove");
+    assert_eq!(
+        prune_labels(&labels, &BTreeMap::new(), &new).expect("prune"),
+        1
+    );
+}
