@@ -773,8 +773,8 @@ impl CsIndex<'_> {
     }
 
     /// #349: the target of a C# call that nothing else bound: the one method `callee` that the
-    /// arguments fit of the other halves of the nested `partial` type it is made on. A bare or
-    /// `this.` call takes only a half in its own directory (D-252). Another receiver takes none
+    /// arguments fit of the other halves of the nested `partial` type it is made on, in its own
+    /// directory: another one can be another assembly's (D-252). A receiver but `this` takes none
     /// when its type has a generic twin, as it may name that one.
     pub(crate) fn other_half(
         &self,
@@ -801,7 +801,7 @@ impl CsIndex<'_> {
         let Some(canon) = self.halves.get(&t) else {
             return none;
         };
-        let near = |f: &str| !matches!(recv, "" | "this") || path::dir(f) == path::dir(file);
+        let near = |f: &str| path::dir(f) == path::dir(file);
         let mut hits: Vec<&String> = (self.half_methods)
             .get(&format!("{canon}\0{}", cs_key(callee)))
             .into_iter()

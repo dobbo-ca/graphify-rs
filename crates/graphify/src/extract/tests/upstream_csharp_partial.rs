@@ -444,3 +444,26 @@ fn nested_halves_fold_beside_salted_and_merged_files() {
     assert_eq!(methods_of(&ext, &cfg[0]), ["Cfg.A()", "Cfg.B()"]);
     assert_eq!(called(&ext, "Cfg.A()"), ["Cfg.B() b.cs"]);
 }
+
+/// Two projects can each have a `Program.Options`: no receiver takes the half of another directory.
+#[test]
+fn a_receiver_takes_no_half_of_another_directory() {
+    let none: [&str; 0] = [];
+    let p1 = "public partial class Program { public partial class Options { public void Parse(int a) {} } }\n";
+    let p2 = "public partial class Program { public partial class Options : OptionsBase { public void Dump() {} } static void Main() { Options o = new Options(); o.Dump(); o.Parse(1); } }\n";
+    let ext = run(&[("P1/Program.cs", p1), ("P2/Program.cs", p2)]);
+    let dump = called(&ext, "Program.Main()");
+    assert!(dump.contains(&"Options.Dump() P2/Program.cs".to_string()));
+    assert!(
+        !dump.contains(&"Options.Parse() P1/Program.cs".to_string()),
+        "{dump:?}"
+    );
+    // Nor when it is a type path.
+    let user = "class User { void Go() { Program.Options.Make(1); } }\n";
+    let make = p1.replace("public void Parse", "public static void Make");
+    let bare = p2.replace(" : OptionsBase", "");
+    let ext = run(&[("P1/A.cs", &make), ("P2/B.cs", &bare), ("P2/U.cs", user)]);
+    assert_eq!(called(&ext, "User.Go()"), none);
+    let ext = run(&[("P2/A.cs", &make), ("P2/B.cs", &bare), ("P2/U.cs", user)]);
+    assert_eq!(called(&ext, "User.Go()"), ["Options.Make() P2/A.cs"]);
+}
