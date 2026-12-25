@@ -220,7 +220,7 @@ fn classify(kind: &str) -> u32 {
                     | "trailing_return_type"
                     | "noexcept"
                     | "requires_clause"
-            ),
+            ) || has("comment"),
         ),
         // PHP spells a type name `name`
         (is::NAME, kind.ends_with("identifier") || kind == "name"),
@@ -245,6 +245,8 @@ struct Open {
     /// `TYPE` or `METHOD`: what declares the names here.
     source: usize,
     closure: bool,
+    /// A position upstream does not read: its names give way to the others of the line.
+    weak: bool,
 }
 
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
@@ -267,6 +269,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let (mut muted, mut bases) = (0, 0);
     // The return type of a Java or C# method, which upstream emits after the parameters.
     let mut late = 0..0;
+    // Kotlin's receiver types, and the arguments of Python's `X[..]` in a typed position.
+    let (mut receivers, mut generics): (Vec<u32>, Vec<u32>) = Default::default();
     // The roots by which `extends_clause` and `class_parameter` are Scala's and Kotlin's.
     let (scala, kotlin) = (
         root.kind() == "compilation_unit",
@@ -311,6 +315,19 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                     o.ctx, o.kind, o.frozen, o.func, o.depth, o.source, o.closure,
                 )
             });
+        // upstream reads no attribute argument, and no type of a Kotlin receiver or a Kotlin or
+        // Scala callback's parameters
+        let weak = stack.last().is_some_and(|o| o.weak)
+            || ctx == "attribute"
+                && kind & is::TYPE_ARGUMENTS == 0
+                && n.kind().contains("argument")
+            || n.kind() == "parameter_types"
+            || n.kind() == "function_type"
+                && ctx != "generic_arg"
+                && (0..n.child_count())
+                    .filter_map(|i| n.child(i))
+                    .any(|c| c.kind() == "function_type_parameters")
+            || receivers.contains(&n.start_byte());
         if kind & is::MEMBERS != 0 {
             (source, closure) = (TYPE, false);
         } else if kind & is::DECLARED_FUNCTION != 0 {
@@ -329,7 +346,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             func = None;
         } else if n.kind() == "context_bound" {
             ctx = "type_bound";
-        } else if kind & is::TYPE_ARGUMENTS != 0
+        } else if generics.contains(&n.start_byte())
+            || kind & is::TYPE_ARGUMENTS != 0
             // Python spells the arguments of `list[X]` as a type parameter
             || (kind & is::TYPE_PARAMETER != 0 && parent & is::GENERIC_TYPE != 0)
         {
@@ -377,6 +395,11 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 .filter(|c| c.kind() == "parameters");
             unread.extend(lists.skip(1).map(|c| c.start_byte()));
         }
+        if n.kind() == "subscript" && !ctx.is_empty() {
+            let value = n.child_by_field_name("value").map(|v| v.start_byte());
+            let args = (0..n.named_child_count()).filter_map(|i| n.named_child(i));
+            generics.extend(args.map(|c| c.start_byte()).filter(|at| Some(*at) != value));
+        }
         // Kotlin has no field for it: the type after the value parameters.
         if kind & is::FUNCTION_DECLARATION != 0 {
             let after = (0..n.child_count())
@@ -386,6 +409,14 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 .take_while(|c| c.kind() != "function_body");
             if let Some(t) = { after }.find(|c| c.kind().ends_with("_type")) {
                 returns.push((t.start_byte(), t.end_byte()));
+            }
+            let mut before = (0..n.child_count()).filter_map(|i| n.child(i));
+            if kotlin && before.any(|c| c.kind() == ".") {
+                let types = (0..n.child_count())
+                    .filter_map(|i| n.child(i))
+                    .take_while(|c| c.kind() != ".")
+                    .filter(|c| c.kind().ends_with("_type"));
+                receivers.extend(types.map(|c| c.start_byte()));
             }
         }
         // The outermost node of a signature: C has a `function_declarator` inside its
@@ -412,6 +443,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 depth,
                 source,
                 closure,
+                weak,
             });
         } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
@@ -424,9 +456,15 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 _ => 1,
             };
             let rank = phase << 32 | u64::from(n.start_byte());
+            // upstream takes the last part of `a.Foo`, but the first of Kotlin's and Swift's
+            let rest = src[n.end_byte() as usize..].trim_ascii_start();
+            let qualifier = !kotlin
+                && (rest.starts_with(b"::") || rest.starts_with(b".") && !rest.starts_with(b".."));
+            // a name that upstream does not read gives way as one in a body does
+            let depth = depth * 2 + u32::from(weak || qualifier);
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
-                let mut put = |at, decl| {
+                let mut put = |at, decl: Option<(Loc, bool)>| {
                     let seen = m.entry((at, name.clone())).or_default();
                     for (i, old) in seen.iter_mut().enumerate() {
                         if !(i == source || closure && i == CLOSURE)
@@ -438,7 +476,9 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                             old.ctxs.clear();
                         }
                         old.depth = depth;
-                        old.decl = decl;
+                        // a component keeps its line when a base on it names the same type
+                        let component = old.decl.is_some_and(|d| d.1);
+                        old.decl = decl.map(|(at, c)| (at, c || component));
                         match old.ctxs.iter_mut().find(|c| c.0 == ctx) {
                             Some(c) => (c.1, c.2) = (c.1.min(rank), c.2.max(rank)),
                             None => old.ctxs.push((ctx, rank, rank)),
@@ -516,7 +556,13 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
                 | "astro"
         );
         if !t.context.is_empty() && (!js || js_seen.insert((t.from_id, t.name, t.context))) {
-            last_of.insert((t.from_id, t.name), t.context);
+            // Upstream gives each Java or C# overload a node, and the graph keeps the first edge:
+            // a later signature does not replace the first one, as a type argument in a body does.
+            let signature = |c: &str| c == "parameter_type" || c == "return_type";
+            let last = last_of.entry((t.from_id, t.name)).or_insert(t.context);
+            if !(matches!(ext, "java" | "cs") && signature(last) && signature(&t.context)) {
+                *last = t.context;
+            }
         }
     }
     for t in refs.iter_mut().filter(|t| t.relation == "references") {

@@ -629,3 +629,103 @@ fn test_references_context_over_a_signature() {
         ),
     ]);
 }
+
+// #487: a position upstream does not read, a comment before an initializer and a base on a
+// component's line leave the context of the signature as it is.
+#[test]
+fn test_references_context_beside_a_position_upstream_does_not_read() {
+    let (g, p) = ("generic_arg", "parameter_type");
+    assert_context(&[
+        (
+            "A.java",
+            "class Foo {}\nrecord A(\n    Foo first,\n    List<Foo> rest) implements H<Foo> {\n}\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "a.cs",
+            "class Foo {}\n[Collection(nameof(Foo))]\nclass A : H<Foo>\n{\n}\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "A.java",
+            "class Foo {}\nclass A {\n  void m(\n      Foo a,\n      @Named(Foo.class) String b) {}\n}\n",
+            ".m()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A {\n  void M(\n      Foo a,\n      [Binder(typeof(Foo))] string b) {}\n}\n",
+            ".M()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.kt",
+            "class Foo\nfun m(\n    xs: List<Foo>,\n    f: (Foo) -> Boolean\n) {}\n",
+            "m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "class Foo\nobject O {\n  def m(xs: List[Foo], f: Foo => Boolean): List[Foo] = xs\n}\n",
+            ".m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.py",
+            "class Foo:\n    pass\ndef f(\n    a: dict[Foo, int],\n    b: str | Callable[[Foo], Foo],\n):\n    pass\n",
+            "f()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "class Foo\nobject O {\n  def f(\n    a: Foo\n  ): Foo.Aux[Int] = a\n}\n",
+            ".f()",
+            "Foo",
+            p,
+        ),
+        (
+            "A.java",
+            "class Foo {}\nclass A {\n  void m(\n      List<Foo> xs,\n      Foo.Kind k) {}\n}\n",
+            ".m()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.py",
+            "class datetime:\n    pass\ndef f(\n    a: list[datetime.datetime], tz: datetime.tzinfo\n) -> list[datetime.datetime]:\n    pass\n",
+            "f()",
+            "datetime",
+            g,
+        ),
+        (
+            "a.kt",
+            "class Foo\nfun List<Foo>.plus(m: Foo): List<Foo> = this\n",
+            "plus()",
+            "Foo",
+            g,
+        ),
+        (
+            "a.scala",
+            "class Foo\nclass A {\n  val x: List[Foo] =\n    // note\n    List(new Foo)\n}\n",
+            "A",
+            "Foo",
+            g,
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A {\n  void V(IEnumerable<Foo> s) {}\n  IEnumerable<U> V<U>(IEnumerable<Foo> s) => null;\n}\n",
+            ".V()",
+            "IEnumerable",
+            p,
+        ),
+    ]);
+}
