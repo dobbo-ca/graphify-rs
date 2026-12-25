@@ -8996,7 +8996,10 @@ fn resolve_markdown(
             hits.push((tgt, id, gated));
         }
         for ((m, (tgt, id, gated)), &sec) in r.md_refs.iter().zip(hits).zip(&sections) {
-            if m.cite_only {
+            // #934 (upstream #4804): a definition links a document; a source file is linked where
+            // the definition is used.
+            let document = tgt.is_empty() || is_markdown(&tgt);
+            if m.cite_only && document || m.definition && !document {
                 continue;
             }
             if !tgt.is_empty() {

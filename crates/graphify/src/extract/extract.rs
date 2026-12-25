@@ -406,9 +406,10 @@ pub struct MdRef {
     pub loc: Loc,
     /// D-158: the reference is a `[[wikilink]]`, which also resolves anywhere in the vault.
     pub wiki: bool,
-    /// #567: the use of a reference definition: evidence for its section, no edge.
+    /// #567: the use of a reference definition: evidence for its section, and an edge only to a
+    /// file that is no document (#934).
     pub cite_only: bool,
-    /// A reference definition line: an edge, no evidence.
+    /// A reference definition line: an edge to a document, no evidence.
     pub definition: bool,
     /// #872: the `predicate` of `predicate:: [[target]]`.
     pub predicate: String,

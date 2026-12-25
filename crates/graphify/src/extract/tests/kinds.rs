@@ -38,6 +38,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("jsnew", include_str!("../jsnew.rs")),
     ("jsmodules", include_str!("../jsmodules.rs")),
     ("json", include_str!("../json.rs")),
+    ("json_resolve", include_str!("../json_resolve.rs")),
     ("jsworkspace", include_str!("../jsworkspace.rs")),
     ("julia", include_str!("../julia.rs")),
     ("kinds", include_str!("../kinds.rs")),

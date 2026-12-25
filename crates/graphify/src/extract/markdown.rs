@@ -135,6 +135,20 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         .map(|m| (to_lower(m[1].unwrap_or("")), m[2].unwrap_or("").to_string()))
         .collect();
 
+    // #934: the links in the frontmatter (`related: "[[plan]]"`) are the page's.
+    for (i, line_text) in s.split('\n').take(offset).enumerate() {
+        let loc = line(i as i64 + 1);
+        add_links(&mut res.md_refs, &concept_id, rel, line_text, loc);
+        add_ref_uses(
+            &mut res.md_refs,
+            &concept_id,
+            rel,
+            line_text,
+            loc,
+            &ref_defs,
+        );
+    }
+
     for (i, line_text) in body.split('\n').enumerate() {
         let n = (offset + i + 1) as i64;
         let loc = line(n);
@@ -145,44 +159,14 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
         // References anywhere in the doc (scanned on heading lines too). Inline `code` spans are
         // candidate references to a bare symbol name.
         let refs = &mut res.md_refs;
-        for m in MD_LINK.find_all_string_submatch(line_text, -1) {
-            if m[1].is_some() {
-                continue;
-            }
-            let target = format!("{}{}", m[2].unwrap_or(""), m[3].unwrap_or(""));
-            add_ref(refs, &concept_id, rel, &target, loc, false);
-        }
-        let mut predicate = MD_WIKILINK
-            .find_string_index(line_text)
-            .and_then(|(at, _)| MD_PREDICATE.find_string_submatch(&line_text[..at]))
-            .and_then(|m| m[1]);
-        for m in MD_WIKILINK.find_all_string_submatch(line_text, -1) {
-            let had = refs.len();
-            add_ref(refs, &concept_id, rel, m[1].unwrap_or(""), loc, true);
-            if let (Some(p), Some(r)) = (predicate.take(), refs.get_mut(had)) {
-                r.predicate = p.to_string();
-            }
-        }
+        add_links(refs, &concept_id, rel, line_text, loc);
         if let Some(m) = MD_REF_DEF.find_string_submatch(line_text) {
             add_ref(refs, &concept_id, rel, m[2].unwrap_or(""), loc, false);
             if let Some(r) = refs.last_mut() {
                 r.definition = true;
             }
         }
-        // #567 (upstream `evidence_owner`): a reference used here is evidence here, though
-        // its definition line lies in another section.
-        for m in MD_REF_USE.find_all_string_submatch(line_text, -1) {
-            if m[1].is_some() {
-                continue;
-            }
-            let label = m[3].filter(|l| !l.is_empty()).or(m[2]).unwrap_or("");
-            if let Some(target) = ref_defs.get(&to_lower(label)) {
-                add_ref(refs, &concept_id, rel, target, loc, false);
-                if let Some(r) = refs.last_mut() {
-                    r.cite_only = true;
-                }
-            }
-        }
+        add_ref_uses(refs, &concept_id, rel, line_text, loc, &ref_defs);
         for m in MD_CODE_SPAN.find_all_string_submatch(line_text, -1) {
             let sym = trim_space(m[1].unwrap_or(""));
             if !sym.is_empty() && !sym.contains([' ', '\t']) {
@@ -261,6 +245,52 @@ pub(crate) fn headings(s: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Records the inline links and the wikilinks of a line.
+fn add_links(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, line_text: &str, loc: Loc) {
+    for m in MD_LINK.find_all_string_submatch(line_text, -1) {
+        if m[1].is_some() {
+            continue;
+        }
+        let target = format!("{}{}", m[2].unwrap_or(""), m[3].unwrap_or(""));
+        add_ref(refs, from_id, rel, &target, loc, false);
+    }
+    let mut predicate = MD_WIKILINK
+        .find_string_index(line_text)
+        .and_then(|(at, _)| MD_PREDICATE.find_string_submatch(&line_text[..at]))
+        .and_then(|m| m[1]);
+    for m in MD_WIKILINK.find_all_string_submatch(line_text, -1) {
+        let had = refs.len();
+        add_ref(refs, from_id, rel, m[1].unwrap_or(""), loc, true);
+        if let (Some(p), Some(r)) = (predicate.take(), refs.get_mut(had)) {
+            r.predicate = p.to_string();
+        }
+    }
+}
+
+/// #567 (upstream `evidence_owner`): a reference used in a line is evidence there, though its
+/// definition line lies in another section.
+fn add_ref_uses(
+    refs: &mut Vec<MdRef>,
+    from_id: &str,
+    rel: &str,
+    line_text: &str,
+    loc: Loc,
+    ref_defs: &BTreeMap<String, String>,
+) {
+    for m in MD_REF_USE.find_all_string_submatch(line_text, -1) {
+        if m[1].is_some() {
+            continue;
+        }
+        let label = m[3].filter(|l| !l.is_empty()).or(m[2]).unwrap_or("");
+        if let Some(target) = ref_defs.get(&to_lower(label)) {
+            add_ref(refs, from_id, rel, target, loc, false);
+            if let Some(r) = refs.last_mut() {
+                r.cite_only = true;
+            }
+        }
+    }
+}
+
 /// Go `addRef`: records `target`, trimmed, as an MDRef of the concept node unless it is empty.
 fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: Loc, wiki: bool) {
     let target = trim_space(target);
@@ -278,13 +308,14 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
     }
 }
 
-/// Go `splitFrontmatter`: the flat keys of a leading `---` YAML block and the body after it (an
+/// Go `splitFrontmatter`: the flat keys of a leading `---` YAML block, closed by `---` or `...`
+/// (#934), and the body after it (an
 /// exact suffix of `src`). With no block, or an unterminated one, no keys and all of `src`.
 pub(crate) fn split_frontmatter(src: &str) -> (BTreeMap<String, String>, &str) {
     let mut fm = BTreeMap::new();
     let mut lines = src.split('\n');
     let first = lines.next().unwrap_or("");
-    if first.trim_end_matches('\r') != "---" {
+    if first.trim_end() != "---" {
         return (fm, src);
     }
     // `end` is the offset of the '\n' after the current line (Go joins lines[i+1:] with "\n",
@@ -293,8 +324,8 @@ pub(crate) fn split_frontmatter(src: &str) -> (BTreeMap<String, String>, &str) {
     for l in lines {
         let start = end + 1;
         end = start + l.len();
-        let l = l.trim_end_matches('\r');
-        if l == "---" {
+        let l = l.trim_end();
+        if matches!(l, "---" | "...") {
             return (fm, src.get(end + 1..).unwrap_or(""));
         }
         let Some((key, val)) = l.split_once(':') else {
