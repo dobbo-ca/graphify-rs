@@ -137,7 +137,11 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             }
             true
         });
-        count_type_decls(root, src, &mut ex.type_decls);
+        let mut associated = HashMap::new();
+        count_type_decls(root, src, &mut ex.type_decls, &mut associated);
+        for (name, n) in associated {
+            ex.type_decls.entry(name).or_insert(n);
+        }
         ex.top_decls = (0..root.child_count())
             .filter_map(|i| root.child(i))
             .filter(|c| {
@@ -1200,17 +1204,34 @@ fn field_scope(n: Node<'_>) -> Option<u32> {
 }
 
 /// Counts the declarations of each type name under `n`: struct, enum, union, trait and `type`.
-fn count_type_decls(n: Node<'_>, src: &[u8], out: &mut HashMap<String, usize>) {
+/// An associated `type` of an `impl` or a `trait` goes to `associated`: it counts only for a name
+/// that the file declares no other way.
+fn count_type_decls(
+    n: Node<'_>,
+    src: &[u8],
+    out: &mut HashMap<String, usize>,
+    associated: &mut HashMap<String, usize>,
+) {
     if matches!(
         n.kind(),
         "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
     ) {
-        *out.entry(field_text(n, "name", src).into_owned())
+        let in_item = || {
+            n.parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item"))
+        };
+        let at = if n.kind() == "type_item" && in_item() {
+            &mut *associated
+        } else {
+            &mut *out
+        };
+        *at.entry(field_text(n, "name", src).into_owned())
             .or_default() += 1;
     }
     for i in 0..n.child_count() {
         if let Some(c) = n.child(i) {
-            count_type_decls(c, src, out);
+            count_type_decls(c, src, out, associated);
         }
     }
 }
