@@ -997,7 +997,8 @@ impl CsIndex<'_> {
     /// declares the name decides: `(ids, fit)`, where one id that fits is the target, and any
     /// other set is the only candidates (none when a delegate has the name; those that do not fit
     /// as the count may be misread, `[Optional]`). `None`: undecided, for no type declares it or
-    /// one of them is not fully known.
+    /// one of them is not fully known. Past 64 enclosing types or 64 bases of one it is undecided
+    /// too: a climb per call of a deeper (generated) nesting takes minutes.
     pub(crate) fn bare(
         &self,
         file: &str,
@@ -1008,7 +1009,10 @@ impl CsIndex<'_> {
         let (key, dir) = (cs_key(name), path::dir(file));
         let mut enc = text(self.owner, caller);
         let mut around: HashSet<&str> = HashSet::new();
-        while around.insert(enc) && (self.ns.contains_key(enc) || self.nested_ids.contains(enc)) {
+        while around.len() < 64
+            && around.insert(enc)
+            && (self.ns.contains_key(enc) || self.nested_ids.contains(enc))
+        {
             let mut hits: Vec<String> = Vec::new();
             let mut unfit: Vec<String> = Vec::new();
             let mut declared = false;
@@ -1017,6 +1021,9 @@ impl CsIndex<'_> {
             while let Some(t) = q.pop() {
                 if !seen.insert(t.clone()) {
                     continue;
+                }
+                if seen.len() > 64 {
+                    return None;
                 }
                 let own = t == enc;
                 let at = format!("{t}\0{key}");
@@ -1108,7 +1115,11 @@ impl CsIndex<'_> {
     /// D-392: whether `typ`, read in type `t`, is a delegate of the corpus or one of .NET's.
     fn is_delegate(&self, typ: &str, t: &str) -> bool {
         let mut at = t;
-        while !self.ns.contains_key(at) && !at.is_empty() {
+        // 64, as in `bare`.
+        for _ in 0..64 {
+            if self.ns.contains_key(at) || at.is_empty() {
+                break;
+            }
             if let Some(id) = self.nested_id.get(&format!("{at}\0{typ}")) {
                 return self.delegates.contains(id);
             }

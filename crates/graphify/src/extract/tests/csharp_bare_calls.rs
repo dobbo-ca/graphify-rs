@@ -495,3 +495,30 @@ fn a_class_inherits_no_interface_method() {
     let explicit = "class A : Page { void Page.M(){} void Go(){ M(); } }\n";
     assert_eq!(cs_call_edges(&[("A.cs", explicit), ("P.cs", page)]), NONE);
 }
+
+/// The climb through the enclosing types, and the walk of the bases, stop at 64 (they
+/// took 23 s and 14 s in a debug build).
+#[test]
+fn a_bare_call_in_deep_types_stays_fast() {
+    kinds::register_kinds();
+    let calls = |n: usize| (0..n).map(|i| format!("g{i}(); ")).collect::<String>();
+    let nest: String = (0..1000).map(|i| format!("class N{i} {{ ")).collect();
+    let deep = format!("{nest}void F() {{ {} }}{}\n", calls(500), " }".repeat(1000));
+    let bases: String = (1..1500)
+        .map(|i| format!("class C{i} : C{} {{ }}\n", i - 1))
+        .collect();
+    let last = format!("class D : C1499 {{ void F() {{ {} }} }}\n", calls(5000));
+    let time = |src: String| {
+        // A debug build walks 1000 levels on a larger stack only.
+        let run = move || {
+            let r = crate::extract::file_from_bytes("A.cs", src.as_bytes());
+            let start = std::time::Instant::now();
+            resolve(&[r], &["A.cs".to_string()], 1);
+            start.elapsed()
+        };
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread.spawn(run).expect("a thread").join().expect("a time")
+    };
+    let times = [time(deep), time(format!("class C0 {{ }}\n{bases}{last}"))];
+    assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
+}
