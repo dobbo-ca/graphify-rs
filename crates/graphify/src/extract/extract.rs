@@ -12,6 +12,7 @@ use gostd::json::{DecodeState, EncodeState, Error as JsonError, Marshal, Unmarsh
 
 use super::builder::Builder;
 use super::nulllabel::SegState;
+use crate::langfamily::{has_ext, lang_ext};
 use crate::model::{Edge, Loc, Node, Text};
 
 /// Go `extract.Def`: a definition a call or reference can bind to.
@@ -56,13 +57,13 @@ impl Def {
     /// D-235, D-394: a nested Python or Kotlin definition is no rival of another language's type
     /// of its name.
     pub(crate) fn no_rival(&self) -> bool {
-        self.nested && (self.file.ends_with(".py") || is_kotlin(&self.file))
+        self.nested && (has_ext(&self.file, ".py") || is_kotlin(&self.file))
     }
 }
 
 /// A Kotlin file.
 pub(crate) fn is_kotlin(file: &str) -> bool {
-    file.ends_with(".kt") || file.ends_with(".kts")
+    matches!(lang_ext(file), ".kt" | ".kts")
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -725,7 +726,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     if super::mcpconfig::is_mcp_config_path(rel) {
         return Some(super::mcpconfig::extract_mcp_config(rel, src));
     }
-    let mut ext = gostd::strings::to_lower(gostd::filepath::ext(rel));
+    let mut ext = gostd::strings::to_lower(lang_ext(rel));
     if ext.is_empty() {
         ext = crate::detect::shebang_ext(src).to_string();
     }

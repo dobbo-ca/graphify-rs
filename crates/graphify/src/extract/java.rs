@@ -2047,7 +2047,7 @@ pub(crate) fn resolve_java_chains(
     }
     let mut chains: Vec<ChainCall> = Vec::new();
     for r in results {
-        if !r.file.ends_with(".java") {
+        if !crate::langfamily::has_ext(&r.file, ".java") {
             continue;
         }
         let argc = if ovl.is_empty() {
@@ -2091,7 +2091,10 @@ pub(crate) fn resolve_java_chains(
         types.insert(type_tail(root).to_string(), Vec::new());
     }
     // The types whose members a file with an initializer imports.
-    for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+    for r in results
+        .iter()
+        .filter(|r| crate::langfamily::has_ext(&r.file, ".java"))
+    {
         if r.calls.iter().any(|n| r.call_text[n.recv as usize] == "#") {
             let owners = r.imps.iter().filter_map(|i| i.spec.rsplit('.').nth(1));
             types.extend(owners.map(|t| (t.to_string(), Vec::new())));

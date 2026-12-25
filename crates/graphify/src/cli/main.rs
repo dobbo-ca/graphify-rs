@@ -33,8 +33,11 @@ use super::semantic::{Hyper, SemanticOpts, enrich, has_layer, keep as semantic_k
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
-use crate::detect::{self, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within};
+use crate::detect::{
+    self, Scope, WalkReport, git_may_fetch, go_lossy, hardened_git, output_within,
+};
 use crate::extract::{self, Result as ExtractResult};
+use crate::langfamily;
 use crate::model::{Graph, Text};
 use crate::{STACK_BYTES, analyze, cluster, export, fsutil, graph, query, report, security, ts};
 
@@ -248,12 +251,24 @@ pub(super) fn build_worktree(root: &str, stderr: Out<'_>) -> Result<(), Error> {
     built
 }
 
-/// The first link at or below `p` whose target is not inside `top`, a dangling one included.
-#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+/// The first link at or below `p` whose target is not inside `top`, a dangling one included. A
+/// link to a directory inside `top` is looked into.
 fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
+    link_out_past(p, top, &mut BTreeSet::new())
+}
+
+/// [`link_out_of`]; `seen` holds the link targets that were looked into.
+#[allow(clippy::disallowed_methods)] // any such link refuses, in any order
+fn link_out_past(p: &Path, top: &Path, seen: &mut BTreeSet<PathBuf>) -> Option<PathBuf> {
     let m = fs::symlink_metadata(p).ok()?;
     if m.is_symlink() {
-        return (!fs::canonicalize(p).is_ok_and(|t| t.starts_with(top))).then(|| p.to_path_buf());
+        let Some(to) = fs::canonicalize(p).ok().filter(|t| t.starts_with(top)) else {
+            return Some(p.to_path_buf());
+        };
+        if !seen.insert(to.clone()) {
+            return None;
+        }
+        return link_out_past(&to, top, seen);
     }
     if !m.is_dir() {
         return None;
@@ -261,7 +276,23 @@ fn link_out_of(p: &Path, top: &Path) -> Option<PathBuf> {
     fs::read_dir(p)
         .ok()?
         .flatten()
-        .find_map(|e| link_out_of(&e.path(), top))
+        .find_map(|e| link_out_past(&e.path(), top, seen))
+}
+
+/// [`link_out_of`] of `out`, the output directory in `dir`, or a link that leaves `dir` on the way
+/// to it (`GRAPHIFY_OUT=build/graph`). A `..` of the user's own `GRAPHIFY_OUT` is no link.
+fn link_out_to(dir: &str, out: &str) -> Option<PathBuf> {
+    let top = fs::canonicalize(dir).ok()?;
+    let inside = |p: &Path| fs::canonicalize(p).is_ok_and(|p| p.starts_with(&top));
+    let mut at = PathBuf::from(dir);
+    for c in Path::new(out).strip_prefix(dir).ok()?.components() {
+        let in_dir = inside(&at);
+        at.push(c);
+        if in_dir && at.is_symlink() && !inside(&at) {
+            return Some(at);
+        }
+    }
+    link_out_of(Path::new(out), &top)
 }
 
 /// The error of a read command with no graph at `graph`.
@@ -294,6 +325,112 @@ pub(crate) fn out_dir_for(root: &str) -> String {
         return v;
     }
     join(&[root, "graphify-out"])
+}
+
+/// The output directory of `build --out <dir>`: the `GRAPHIFY_OUT` name, else `graphify-out`, in
+/// `dir`. An absolute `GRAPHIFY_OUT` wins, as upstream.
+pub(super) fn out_dir_under(dir: &str) -> String {
+    let v = env_out();
+    let name = if v.is_empty() { "graphify-out" } else { &v };
+    path_str(&Path::new(dir).join(name))
+}
+
+/// Upstream `_BUILD_CONFIG_FILENAME`: the options of `build` that later runs must keep, beside
+/// graph.json, in upstream's form. Besides upstream's keys, `out` is true for a graph that
+/// `--out` wrote outside the scanned tree.
+const BUILD_FILE_NAME: &str = ".graphify_build.json";
+
+type BuildConfig = BTreeMap<String, Value>;
+
+/// The saved options in `out_dir`; empty when there are none or they cannot be read. The file can
+/// be repository content, so it must be a regular one of a sane size: [`write_scope`] copies the
+/// keys it does not know, and must not copy them from the target of a link.
+fn read_build_config(out_dir: &str) -> BuildConfig {
+    let path = join(&[out_dir, BUILD_FILE_NAME]);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+        return BuildConfig::new();
+    }
+    let v = fs::read(&path)
+        .ok()
+        .and_then(|b| gostd::json::unmarshal::<Value>(&b).ok());
+    match v {
+        Some(Value::Object(ref m)) => m.clone(),
+        _ => BuildConfig::new(),
+    }
+}
+
+/// Upstream `_read_build_excludes` and `_read_build_gitignore`: the scope that every rebuild of
+/// the graph in `out_dir` keeps.
+pub(super) fn read_scope(out_dir: &str) -> Scope {
+    let config = read_build_config(out_dir);
+    let excludes = match config.get("excludes") {
+        Some(Value::Array(a)) => a.as_slice(),
+        _ => &[],
+    };
+    Scope {
+        excludes: (excludes.iter())
+            .filter_map(|v| match v {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        no_gitignore: matches!(config.get("gitignore"), Some(Value::Bool(false))),
+    }
+}
+
+/// Upstream `_write_build_config`: an option that is not given keeps its saved value.
+fn write_scope(out_dir: &str, opts: &BuildOpts) -> Result<(), Error> {
+    let old = read_build_config(out_dir);
+    let new_dir = !opts.excludes.is_empty() || opts.no_gitignore || opts.out.is_some();
+    if new_dir {
+        fs::create_dir_all(out_dir).map_err(|e| path_error("mkdir", Path::new(out_dir), &e))?;
+    }
+    let mut config = old.clone();
+    if !opts.excludes.is_empty() {
+        let set = opts.excludes.iter().cloned().map(Value::String).collect();
+        config.insert("excludes".to_string(), Value::Array(set));
+    }
+    if opts.no_gitignore {
+        config.insert("gitignore".to_string(), Value::Bool(false));
+    }
+    config.remove("out");
+    if opts.out.is_some() && !same_path(out_dir, &out_dir_for(&opts.root)) {
+        config.insert("out".to_string(), Value::Bool(true));
+    }
+    if config == old {
+        return Ok(());
+    }
+    let data = gostd::json::marshal(&Value::Object(config)).map_err(msg)?;
+    // Atomic: a link committed as the file is replaced, not written through.
+    fsutil::write_file_atomic(Path::new(&join(&[out_dir, BUILD_FILE_NAME])), &data, 0o644)
+        .map_err(msg)
+}
+
+/// Whether two paths name one existing file or directory.
+fn same_path(a: &str, b: &str) -> bool {
+    fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
+}
+
+/// Upstream `activate_language_overrides`: the `language.<ext>=` lines of `<root>/.graphifyrc`
+/// hold for this run. As upstream, a file with an error counts for nothing, and is warned about
+/// once.
+pub(super) fn activate_languages(root: &str, stderr: Out<'_>) -> Result<(), Error> {
+    static WARNED: Mutex<String> = Mutex::new(String::new());
+    let path = join(&[root, ".graphifyrc"]);
+    let (languages, warning) = match ask_rc(&path) {
+        Ok(rc) => (rc.languages, String::new()),
+        Err(e) => (BTreeMap::new(), e),
+    };
+    langfamily::set_declared(languages.into_iter().collect());
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !warning.is_empty() && *warned != warning {
+        w!(
+            stderr,
+            "[graphify] warning: ignoring .graphifyrc: {warning}\n"
+        )?;
+    }
+    *warned = warning;
+    Ok(())
 }
 
 /// Go `defaultGraphPath`.
@@ -666,9 +803,14 @@ pub(crate) fn large_first(
     big
 }
 
-/// Go `cacheStamp`: `cache::stamp(VERSION)` plus `-b<parse budget>`.
+/// Go `cacheStamp`: `cache::stamp(VERSION)` plus `-b<parse budget>`, and the declared languages:
+/// the same bytes give other facts under another extractor.
 pub(crate) fn cache_stamp() -> String {
-    format!("{}-b{}", cache::stamp(VERSION), ts::budget())
+    let mut stamp = format!("{}-b{}", cache::stamp(VERSION), ts::budget());
+    for (ext, to) in langfamily::all_declared() {
+        stamp.push_str(&format!("-l{ext}={to}"));
+    }
+    stamp
 }
 
 /// The cache encode of [`write_outputs`], running beside the build (Go's `saved` channel).
@@ -757,7 +899,7 @@ pub(crate) fn write_outputs(
     stderr: Out<'_>,
 ) -> Result<Option<Written>, Error> {
     let files = &walk.files;
-    let out_dir = out_dir_for(root);
+    let out_dir = sem.out_dir(root);
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
     // A first build has no directory before its scan, so it locks only here.
     let _lock = lock_current(held, &out_dir, stderr)?;
@@ -1012,6 +1154,7 @@ pub(crate) fn write_outputs(
     // A changed output means another run raced this one. Over-budget warnings must repeat each
     // update.
     let out = (!sem.enabled
+        && sem.out.is_none()
         && over_budget == 0
         && sig_of(Path::new(&graph_path)) == json_sig
         && sig_of(Path::new(&report_path)) == report_sig)
@@ -1063,7 +1206,9 @@ pub(crate) fn write_outputs(
     };
     if sem.enabled && !hyper.failed && !unread() {
         // A link is removed, not followed; with no flag there is nothing to do.
-        let _ = fs::remove_file(needs_update_path(Path::new(root)));
+        let _ = fs::remove_file(needs_update_path(Path::new(
+            sem.out.as_deref().unwrap_or(root),
+        )));
     }
     Ok(Some((g, communities)))
 }
@@ -1088,7 +1233,19 @@ fn skipped_files(files: &[String], new_cache: &Hashes) -> BTreeSet<String> {
 
 /// Go `warnWalkReport`: a warning per unreadable directory, and a note counting the files with
 /// no extractor.
-fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
+/// `scope` is the scope of the walk.
+fn warn_walk_report(rep: &WalkReport, scope: &Scope, stderr: Out<'_>) -> Result<(), Error> {
+    let declared = langfamily::all_declared();
+    if !declared.is_empty() {
+        let shown: Vec<String> = (declared.iter())
+            .map(|(ext, to)| format!("{} -> {to}", ext.escape_debug()))
+            .collect();
+        w!(
+            stderr,
+            "[graphify] language overrides (.graphifyrc): {}\n",
+            shown.join(", ")
+        )?;
+    }
     for we in &rep.walk_errors {
         w!(
             stderr,
@@ -1113,9 +1270,15 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
             0..=3 => String::new(),
             n => format!(" (+{} more)", n - 3),
         };
+        let rules = match (scope.no_gitignore, scope.excludes.is_empty()) {
+            (false, true) => ".gitignore and .graphifyignore",
+            (false, false) => ".gitignore, .graphifyignore and the saved --exclude patterns",
+            (true, true) => ".graphifyignore",
+            (true, false) => ".graphifyignore and the saved --exclude patterns",
+        };
         w!(
             stderr,
-            "[graphify] {} path(s) ignored by ignore rules (pruned directories count once): {}{more}\n[graphify] Review .gitignore and .graphifyignore if source is missing.\n",
+            "[graphify] {} path(s) ignored by ignore rules (pruned directories count once): {}{more}\n[graphify] Review {rules} if source is missing.\n",
             ignored.len(),
             shown.join(", ")
         )?;
@@ -1139,7 +1302,8 @@ fn no_files(root: &str) -> Error {
 }
 
 /// Go `cmdBuild`: `build [path] [--cargo] [--no-manifests] [--force] [--no-cluster]
-/// [--no-dedup] [--semantic --backend X] [--resolution X] [--exclude-hubs P]`.
+/// [--no-dedup] [--semantic --backend X] [--resolution X] [--exclude-hubs P]`, and upstream's
+/// `[--exclude PATTERN]... [--no-gitignore] [--out DIR]`.
 pub fn cmd_build(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     cmd_build_with(args, workers(), stdout, stderr)
 }
@@ -1155,17 +1319,37 @@ pub(crate) fn cmd_build_with(
     reject_update_args("build", args, stderr)?;
     let opts = parse_build_opts(args)?;
     let root = &opts.root;
-    let held = lock_out(&out_dir_for(root), stderr)?;
-    let mut rep = detect::collect_files_report(Path::new(root), workers).map_err(msg)?;
+    let sem = opts.semantic_opts();
+    let out_dir = sem.out_dir(root);
+    // As in `build_worktree`: no write where a link committed in DIR points.
+    if let Some(d) = &opts.out
+        && !is_abs(&env_out())
+        && let Some(link) = link_out_to(d, &out_dir)
+    {
+        return Err(Error::Msg(format!(
+            "not building {out_dir}: {} is a link that leaves {d}",
+            path_str(&link)
+        )));
+    }
+    let held = lock_out(&out_dir, stderr)?;
+    activate_languages(root, stderr)?;
+    // A given list replaces the saved one, as upstream.
+    let mut scope = read_scope(&out_dir);
+    scope.no_gitignore |= opts.no_gitignore;
+    if !opts.excludes.is_empty() {
+        scope.excludes.clone_from(&opts.excludes);
+    }
+    let mut rep = detect::collect_files_in_scope(Path::new(root), workers, &scope).map_err(msg)?;
     if opts.semantic {
         rep.count_docs_as_read();
     }
     let files = &rep.files;
-    warn_walk_report(&rep, stderr)?;
+    warn_walk_report(&rep, &scope, stderr)?;
     if files.is_empty() && !(opts.semantic && !rep.docs.is_empty()) {
         return Err(no_files(root));
     }
-    let mut manifests = start_manifests(root, opts.no_manifests);
+    write_scope(&out_dir, &opts)?;
+    let mut manifests = start_manifests(root, opts.no_manifests, &scope);
     let (mut results, new_cache, new_stat, stats) = assemble(
         Path::new(root),
         files,
@@ -1178,7 +1362,7 @@ pub(crate) fn cmd_build_with(
         w!(stderr, "{w}")?;
     }
     if opts.cargo {
-        results = with_cargo(root, results)?;
+        results = with_cargo(root, results, &scope)?;
     }
     let results = manifests.append(results)?;
     let flags = out_flags(
@@ -1195,7 +1379,7 @@ pub(crate) fn cmd_build_with(
         results,
         new_cache,
         new_stat,
-        &opts.semantic_opts(),
+        &sem,
         opts.force,
         opts.no_cluster,
         opts.knobs,
@@ -1207,7 +1391,7 @@ pub(crate) fn cmd_build_with(
         stderr,
     )?
     else {
-        return not_written(&out_dir_for(root), stderr);
+        return not_written(&out_dir, stderr);
     };
     w!(
         stdout,
@@ -1216,7 +1400,7 @@ pub(crate) fn cmd_build_with(
         g.num_nodes(),
         g.num_edges(),
         communities.len(),
-        out_dir_for(root)
+        out_dir
     )
 }
 
@@ -1234,6 +1418,11 @@ pub(crate) struct BuildOpts {
     pub no_cluster: bool,
     pub no_dedup: bool,
     pub knobs: Knobs,
+    /// `--exclude`, one pattern each.
+    pub excludes: Vec<String>,
+    pub no_gitignore: bool,
+    /// `--out` (`--output`).
+    pub out: Option<String>,
 }
 
 /// The value of `--resolution` or `--exclude-hubs` (`flag`) into `knobs`.
@@ -1252,6 +1441,23 @@ fn set_knob(knobs: &mut Knobs, flag: &str, v: &str) -> Result<(), &'static str> 
         knobs.exclude_hubs = n as i64;
     }
     Ok(())
+}
+
+/// The flag and the value of `--exclude`, `--out` or `--output` at `args[*i]`; `None` in the pair
+/// when the value is missing. `*i` moves past a separate value.
+fn scope_flag<'a>(args: &'a [String], i: &mut usize) -> Option<(&'a str, Option<&'a str>)> {
+    let (flag, v) = match args[*i].split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (args[*i].as_str(), None),
+    };
+    if !matches!(flag, "--exclude" | "--out" | "--output") {
+        return None;
+    }
+    let v = v.or_else(|| {
+        *i += 1;
+        args.get(*i).map(String::as_str)
+    });
+    Some((flag, v))
 }
 
 /// `--resolution` or `--exclude-hubs` at `args[*i]`, as `--flag V` or `--flag=V`: the flag and
@@ -1279,6 +1485,7 @@ impl BuildOpts {
             backend: self.backend.clone(),
             keep: false,
             no_dedup: self.no_dedup,
+            out: self.out.clone(),
         }
     }
 }
@@ -1300,7 +1507,20 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
             i += 1;
             continue;
         }
+        if let Some((flag, v)) = scope_flag(&args, &mut i) {
+            let Some(v) = v.filter(|v| !v.is_empty()) else {
+                return (opts, Some(Error::Msg(format!("{flag} requires a value"))));
+            };
+            if flag == "--exclude" {
+                opts.excludes.push(v.to_string());
+            } else {
+                opts.out = Some(v.to_string());
+            }
+            i += 1;
+            continue;
+        }
         match a {
+            "--no-gitignore" => opts.no_gitignore = true,
             "--cargo" => opts.cargo = true,
             "--no-manifests" => opts.no_manifests = true,
             "--force" => opts.force = true,
@@ -1349,8 +1569,12 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> (String, bool, bool, bool, 
 }
 
 /// Go `withCargo`: the Cargo pass's result appended to `results`.
-fn with_cargo(root: &str, mut results: Vec<ExtractResult>) -> Result<Vec<ExtractResult>, Error> {
-    results.push(extract::introspect_cargo(Path::new(root)).map_err(msg)?);
+fn with_cargo(
+    root: &str,
+    mut results: Vec<ExtractResult>,
+    scope: &Scope,
+) -> Result<Vec<ExtractResult>, Error> {
+    results.push(extract::introspect_cargo_in(Path::new(root), scope).map_err(msg)?);
     Ok(results)
 }
 
@@ -1361,12 +1585,12 @@ struct Manifests {
     done: Option<Result<ExtractResult, String>>,
 }
 
-fn start_manifests(root: &str, skip: bool) -> Manifests {
-    let root = root.to_string();
+fn start_manifests(root: &str, skip: bool, scope: &Scope) -> Manifests {
+    let (root, scope) = (root.to_string(), scope.clone());
     let run = (!skip).then(|| {
         spawn_big(move || {
             let root = Path::new(&root);
-            let files = detect::collect_manifests(root).map_err(|e| e.to_string())?;
+            let files = detect::collect_manifests_in(root, &scope).map_err(|e| e.to_string())?;
             Ok(extract::introspect_manifests(root, &files))
         })
     });
@@ -1549,6 +1773,10 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             i += 1;
             continue;
         }
+        if cmd == "build" && (a == "--no-gitignore" || scope_flag(&args, &mut i).is_some()) {
+            i += 1;
+            continue;
+        }
         match a {
             // #842: `update` replays the semantic cache and calls no model. Taking the flags
             // and exiting 0 reads as a stage that ran.
@@ -1564,11 +1792,12 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             _ if a.starts_with('-') => {
-                // D-664: upstream's scope flags, with what does the same here.
+                // D-664: the scope flags are for `build`, as upstream.
                 let hint = match a.split('=').next().unwrap_or_default() {
-                    "--exclude" => " (add the pattern to .graphifyignore)",
-                    "--no-gitignore" => " (negate the path in .graphifyignore, e.g. `!gen/`)",
-                    "--out" => " (set GRAPHIFY_OUT to the output directory)",
+                    "--exclude" | "--no-gitignore" => {
+                        " (`graphify build` takes it, and update keeps it)"
+                    }
+                    "--out" | "--output" => " (set GRAPHIFY_OUT to the output directory)",
                     _ => "",
                 };
                 w!(stderr, "error: unknown {cmd} option: {a}{hint}\n")?;
@@ -1599,13 +1828,29 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     );
     let root = update_root(&opts.root, opts.root_set, force || env_force(), stderr)?;
     let out_dir = out_dir_for(&root);
+    let rec = read_root_marker(&join(&[&out_dir, ROOT_FILE_NAME]));
+    // The tree around the output is not the one `build --out` read.
+    if !(force || env_force())
+        && matches!(
+            read_build_config(&out_dir).get("out"),
+            Some(Value::Bool(true))
+        )
+        && !same_path(&rec, &root)
+    {
+        return Err(Error::Msg(format!(
+            "{out_dir} holds the graph of {}, written by `build --out`; nothing was written. Run `graphify build` with that path and --out again, or `graphify update` with that path and GRAPHIFY_OUT set to {out_dir}",
+            quote(rec.as_bytes())
+        )));
+    }
+    activate_languages(&root, stderr)?;
     // Does not wait here: a run with nothing to write needs no lock.
     let mut held = try_lock_out(&out_dir);
-    let (mut manifests, rep) = loop {
+    let (mut manifests, rep, scope) = loop {
+        let scope = read_scope(&out_dir);
         // Started here so the walk and the cache load hide it.
         let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
-        let mut manifests = start_manifests(&root, no_manifests);
-        let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
+        let mut manifests = start_manifests(&root, no_manifests, &scope);
+        let rep = detect::collect_files_in_scope(Path::new(&root), workers, &scope).map_err(msg)?;
         let files = &rep.files;
         // A tree of documents only is updated when there is a layer to keep. With a graph and a
         // complete walk, an empty tree empties it; the shrink guard still decides.
@@ -1614,7 +1859,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             && !(rep.walk_errors.is_empty()
                 && fs::metadata(join(&[&out_dir, "graph.json"])).is_ok())
         {
-            warn_walk_report(&rep, stderr)?;
+            warn_walk_report(&rep, &scope, stderr)?;
             return Err(no_files(&root));
         }
         let (prev_stat, out) = check.map(|h| joined(h.join())).unwrap_or_default();
@@ -1631,7 +1876,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                         super::pages::refresh(&out_dir, !no_cluster, !no_cluster, stderr).is_ok()
                     })))
         {
-            warn_walk_report(&rep, stderr)?;
+            warn_walk_report(&rep, &scope, stderr)?;
             return w!(
                 stdout,
                 "updated graph: {} files (0 reparsed, {} reused, 0 removed) · {} nodes · {} edges · {} communities → {}\n",
@@ -1651,8 +1896,8 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 continue;
             }
         }
-        warn_walk_report(&rep, stderr)?;
-        break (manifests, rep);
+        warn_walk_report(&rep, &scope, stderr)?;
+        break (manifests, rep, scope);
     };
     let files = &rep.files;
     let cache_path = join(&[&out_dir, cache::FILE_NAME]);
@@ -1682,7 +1927,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         w!(stderr, "{w}")?;
     }
     if cargo {
-        results = with_cargo(&root, results)?;
+        results = with_cargo(&root, results, &scope)?;
     }
     let results = manifests.append(results)?;
     // Nothing parsed and nothing dropped: every entry came from the cache file and the file has
@@ -1808,6 +2053,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     fs::create_dir_all(&out_dir).map_err(|e| path_error("mkdir", Path::new(&out_dir), &e))?;
     // The one-writer lock of `write_outputs`.
     let _lock = lock_out(&out_dir, stderr)?;
+    activate_languages(&root, stderr)?;
     let old = query_load(&graph)?;
     let data = fs::read(&graph).map_err(|e| path_error("open", Path::new(&graph), &e))?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
@@ -2010,6 +2256,8 @@ pub(super) struct AskRc {
     demote_docs: Option<bool>,
     /// `export html`: whether the page starts with the hyperedges drawn.
     pub(super) viz_hulls: Option<bool>,
+    /// `language.<ext>=`: a lowercased extension and the one its files are read as.
+    languages: BTreeMap<String, &'static str>,
 }
 
 /// Upstream `paths.graph_root_for`: an absolute `.graphify_root` marker beside the graph that
@@ -2057,17 +2305,26 @@ pub(super) fn rc_for(graph_path: &str, stderr: Out<'_>) -> AskRc {
     })
 }
 
+/// The text of the `.graphifyrc` at `path`, "" when there is none. The repository may not be the
+/// user's own: a link out of it is not read, as the warnings quote the line at fault.
+pub(super) fn read_rc(path: &str) -> Result<String, String> {
+    // A FIFO must not hold up the build.
+    if !Path::new(path).is_file() {
+        return Ok(String::new());
+    }
+    if fs::canonicalize(path)
+        .is_ok_and(|p| !fs::canonicalize(dir(path)).is_ok_and(|root| p.starts_with(root)))
+    {
+        return Err(format!("{path} is a link that leaves the project"));
+    }
+    Ok(fs::read(path).map_or_else(|_| String::new(), |b| go_lossy(&b)))
+}
+
 fn ask_rc(path: &str) -> Result<AskRc, String> {
     let mut rc = AskRc::default();
-    let Ok(b) = fs::read(path) else {
-        return Ok(rc);
-    };
+    let text = read_rc(path)?;
     let (mut demote, mut alias) = (None, None);
-    for (n, raw) in go_lossy(&b)
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .enumerate()
-    {
+    for (n, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = trim_space(raw);
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -2106,7 +2363,22 @@ fn ask_rc(path: &str) -> Result<AskRc, String> {
                     _ => alias = Some(v),
                 }
             }
-            _ => {}
+            _ => {
+                let Some(ext) = key.strip_prefix("language.").map(trim_space) else {
+                    continue;
+                };
+                if ext.is_empty() || ext.contains(gostd::unicode::is_space) {
+                    return Err(format!(
+                        "Invalid language key in {path} at line {}: {key:?} (expected language.<ext>=<language>)",
+                        n + 1
+                    ));
+                }
+                let to = detect::parse_language(val)
+                    .map_err(|e| format!("Invalid {key:?} in {path} at line {}: {e}", n + 1))?;
+                let ext = gostd::strings::to_lower(ext);
+                let dot = if ext.starts_with('.') { "" } else { "." };
+                rc.languages.insert(format!("{dot}{ext}"), to);
+            }
         }
     }
     rc.demote_docs = demote.or(alias);
@@ -2595,13 +2867,14 @@ pub(super) fn load_graph_at(graph_path: String) -> Result<query::Graph, Error> {
 }
 
 /// Go `cmdExtract`: `extract <file>` (`run` checks the file is there).
-pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, _stderr: Out<'_>) -> Result<(), Error> {
+pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let file = go_lossy(args[0].as_encoded_bytes());
     let (mut root, mut name) = (".".to_string(), file.clone());
     let d = dir(&file);
     if d != "." {
         (root, name) = (d, gostd::filepath::base(&file));
     }
+    activate_languages(&root, stderr)?;
     let r = extract::file(Path::new(&root), &name).map_err(msg)?;
     let ext = extract::resolve(&[r], &[name], workers());
     for n in &ext.nodes {

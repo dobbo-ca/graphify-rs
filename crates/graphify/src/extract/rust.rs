@@ -1591,7 +1591,8 @@ fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
     if head == "self" || head == vec!["super"; depth.max(1)].join("::") && depth > 0 {
         return true;
     }
-    let rel = file.rsplit_once("src/").map_or(file, |(_, r)| r);
+    let file = crate::langfamily::native_name(file);
+    let rel = file.rsplit_once("src/").map_or(&*file, |(_, r)| r);
     let module = rel
         .trim_end_matches(".rs")
         .trim_end_matches("/mod")

@@ -1132,7 +1132,7 @@ pub(crate) fn bind_files(
     nodes: &mut [Vec<Node>],
     edges: &mut [Vec<Edge>],
 ) {
-    let is_dart = |f: &str| gostd::filepath::ext(f).eq_ignore_ascii_case(".dart");
+    let is_dart = |f: &str| crate::langfamily::lang_ext(f).eq_ignore_ascii_case(".dart");
     let files: HashSet<String> = results
         .iter()
         .filter(|r| is_dart(&r.file))

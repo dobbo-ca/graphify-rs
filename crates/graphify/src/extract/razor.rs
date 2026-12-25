@@ -240,7 +240,7 @@ pub(crate) fn bind_csharp(
     nodes: &mut [Vec<Node>],
     edges: &mut [Vec<Edge>],
 ) {
-    let razor = |f: &str| matches!(gostd::filepath::ext(f), ".razor" | ".cshtml");
+    let razor = |f: &str| matches!(langfamily::lang_ext(f), ".razor" | ".cshtml");
     // (file, name) -> the line and qualifier of each `@inject` of that name. The file holds one
     // edge to the stub for all of them, or only the `calls` of a `<Name>` tag.
     let mut injects: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
@@ -385,7 +385,7 @@ pub(crate) fn bind_csharp(
 /// The same pass binds the bare-name stubs of Dart files (`dart.rs`).
 pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     let razor = |f: &str| {
-        let ext = gostd::strings::to_lower(gostd::filepath::ext(f));
+        let ext = gostd::strings::to_lower(langfamily::lang_ext(f));
         matches!(ext.as_str(), ".razor" | ".cshtml" | ".dart")
     };
     let stubs: HashMap<&str, &str> = nodes
@@ -437,7 +437,7 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
             continue;
         }
         if let Some((to, to_file)) = remap.get(e.target.as_str())
-            && gostd::filepath::ext(to_file) != ".cs"
+            && langfamily::lang_ext(to_file) != ".cs"
             && !langfamily::cross(f, to_file)
         {
             e.target = to.into();

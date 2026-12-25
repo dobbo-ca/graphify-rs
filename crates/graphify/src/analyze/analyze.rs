@@ -181,7 +181,7 @@ pub struct Surprise {
 
 /// The suffixes of upstream `CODE_EXTENSIONS` that no extractor here reads: a graph.json that
 /// Python built has such files.
-const UPSTREAM_CODE_EXTS: &[&str] = &[
+pub(crate) const UPSTREAM_CODE_EXTS: &[&str] = &[
     ".asd", ".cl", ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".erl", ".escript", ".ets", ".ex",
     ".exs", ".f", ".f03", ".f08", ".f90", ".f95", ".hrl", ".ino", ".lisp", ".lsp", ".m", ".ml",
     ".mli", ".mm", ".ps1", ".psd1", ".psm1", ".r", ".sol", ".sql", ".vb",
@@ -189,9 +189,9 @@ const UPSTREAM_CODE_EXTS: &[&str] = &[
 
 /// Upstream `_file_category`.
 fn file_category(path: &str) -> &'static str {
-    let ext = path
-        .rfind('.')
-        .map_or_else(String::new, |i| strings::to_lower(&path[i..]));
+    // The last dot of the whole path, unless the project declares the extension.
+    let ext = path.rfind('.').map_or("", |i| &path[i..]);
+    let ext = strings::to_lower(crate::langfamily::lang_ext(ext));
     match ext.as_str() {
         ".pdf" => "paper",
         ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" => "image",

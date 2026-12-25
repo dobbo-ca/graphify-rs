@@ -522,8 +522,18 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
         t.relation == "references"
             && t.context.is_empty()
             && matches!(
-                t.file.rsplit('.').next().unwrap_or(""),
-                "ts" | "tsx" | "mts" | "cts" | "swift" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "h"
+                crate::langfamily::lang_ext(&t.file),
+                ".ts"
+                    | ".tsx"
+                    | ".mts"
+                    | ".cts"
+                    | ".swift"
+                    | ".cpp"
+                    | ".cc"
+                    | ".cxx"
+                    | ".hpp"
+                    | ".hh"
+                    | ".h"
             )
     }) {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);

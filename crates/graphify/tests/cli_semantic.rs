@@ -65,3 +65,28 @@ fn semantic_build_sends_no_credentials() {
     let want = r"Deploy with token [redacted] and\npostgres://[redacted]@db.internal/prod\nAWS [redacted]\n";
     assert!(body.contains(want), "{body}");
 }
+
+/// The output directory can be repository content: a link there is replaced, not written through.
+#[test]
+fn the_semantic_cache_is_not_written_through_a_link() {
+    let t = TempDir::new();
+    t.write("a.md", "# Notes\n\nSome text.\n");
+    let victim = t.write("victim.txt", "PRECIOUS=1");
+    let cache = t.join("graphify-out/.graphify_semantic.json");
+    std::fs::create_dir(t.join("graphify-out")).expect("mkdir");
+    std::os::unix::fs::symlink(&victim, &cache).expect("symlink");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || serve_one(&listener));
+    let out = graphify(&["build", ".", "--semantic", "--backend", "bedrock"])
+        .current_dir(t.path())
+        .env("AWS_BEARER_TOKEN_BEDROCK", "dummy")
+        .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", url)
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .expect("run graphify");
+    assert!(out.status.success(), "{out:?}");
+    server.join().expect("server");
+    assert_eq!(common::read(&victim), "PRECIOUS=1");
+    assert!(cache.symlink_metadata().expect("cache").is_file());
+}

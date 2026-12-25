@@ -176,7 +176,7 @@ fn note_call_site(kept: &mut Edge, dup: &Edge) {
     let file = kept.source_file;
     if kept.relation != Relation::CALLS
         || dup.source_file != file
-        || !(file.as_str().ends_with(".py") || file.as_str().ends_with(".pyi"))
+        || !matches!(crate::langfamily::lang_ext(file.as_str()), ".py" | ".pyi")
     {
         return;
     }

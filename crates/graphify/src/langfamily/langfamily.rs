@@ -3,8 +3,69 @@
 //! edge across families is a phantom label collision. Unknown extensions are `""`: [`cross`]
 //! never filters them, but `graph::build` drops an INFERRED call from or to a known family.
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock};
+
 use gostd::filepath::ext;
 use gostd::strings::to_lower;
+
+/// The `language.<ext>=` lines of the project's `.graphifyrc`: a lowercased extension and the one
+/// its files are read as, sorted. One for the process, like `extract::set_scan`: a run builds one
+/// project.
+static DECLARED: RwLock<Vec<(String, &'static str)>> = RwLock::new(Vec::new());
+/// Whether `DECLARED` has an entry, so that a run without one takes no lock.
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// Upstream `set_language_overrides`. `declared` must be sorted by extension.
+pub fn set_declared(declared: Vec<(String, &'static str)>) {
+    ANY.store(!declared.is_empty(), Ordering::SeqCst);
+    *DECLARED.write().unwrap_or_else(PoisonError::into_inner) = declared;
+}
+
+/// Upstream `get_language_overrides`.
+pub fn all_declared() -> Vec<(String, &'static str)> {
+    if !ANY.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    (DECLARED.read().unwrap_or_else(PoisonError::into_inner)).clone()
+}
+
+/// The extensions declared to be one of `langs` (upstream `_declared_language_suffixes`). A key
+/// such as `tpl/../x.ts` is no extension.
+pub fn declared(langs: &[&str]) -> Vec<String> {
+    let mut all = all_declared();
+    all.retain(|(e, to)| langs.contains(to) && ext(e) == e);
+    all.into_iter().map(|(e, _)| e).collect()
+}
+
+/// Upstream `effective_suffix`: the extension `file` is read as, the declared one or its own
+/// (case kept).
+pub fn lang_ext(file: &str) -> &str {
+    let own = ext(file);
+    if !ANY.load(Ordering::Relaxed) {
+        return own;
+    }
+    let low = to_lower(own);
+    (DECLARED.read().unwrap_or_else(PoisonError::into_inner))
+        .iter()
+        .find(|(e, _)| *e == low)
+        .map_or(own, |&(_, to)| to)
+}
+
+/// `file` with the extension it is read as: `src/mod.rs` for a `src/mod.rsx` declared as Rust.
+pub fn native_name(file: &str) -> Cow<'_, str> {
+    let (own, to) = (ext(file), lang_ext(file));
+    if own == to {
+        return Cow::Borrowed(file);
+    }
+    Cow::Owned(format!("{}{to}", &file[..file.len() - own.len()]))
+}
+
+/// Whether [`lang_ext`] of `file` is `want`.
+pub fn has_ext(file: &str, want: &str) -> bool {
+    lang_ext(file) == want
+}
 
 /// Go `byExt` (`langfamily.go:21-55`).
 fn by_ext(e: &str) -> &'static str {
@@ -53,7 +114,7 @@ pub fn of(source_file: &str) -> &'static str {
     if source_file.is_empty() {
         return "";
     }
-    let e = ext(source_file);
+    let e = lang_ext(source_file);
     // Resolve asks this for each candidate of each call: the usual extension copies nothing.
     if e.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
         return by_ext(e);
@@ -70,7 +131,7 @@ pub fn cross(a: &str, b: &str) -> bool {
 /// Go `langfamily.Component`: a single-file component (`.vue`, `.svelte`, `.astro`, `.ejs`).
 pub fn component(source_file: &str) -> bool {
     matches!(
-        to_lower(ext(source_file)).as_str(),
+        to_lower(lang_ext(source_file)).as_str(),
         ".vue" | ".svelte" | ".astro" | ".ejs"
     )
 }

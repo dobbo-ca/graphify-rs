@@ -12,6 +12,12 @@ brew install dobbo-ca/taps/graphify-rs
 
 This conflicts with `graphify-go`: both install a `graphify` binary. Or download `graphify-rs-<version>-<os>-<arch>.tar.gz` (os `darwin` or `linux`, arch `arm64` or `amd64`) from the [releases](https://github.com/dobbo-ca/graphify-rs/releases), check it against the `.sha256` file, and put `graphify` on your PATH. A release is a pushed `vX.Y.Z` tag (`.github/workflows/release.yml`).
 
+## Choosing files
+
+`graphify build --exclude <pattern>` (repeatable, `.gitignore` syntax) leaves files out, and `--no-gitignore` does not read git's ignore files. Both are kept in `graphify-out/.graphify_build.json` for `update`, `watch` and the hooks: a new `--exclude` list replaces the old one, and deleting the file resets both. `.graphifyignore` always applies. `--out <dir>` writes `<dir>/graphify-out`; to update that graph, run the same `build` again or set `GRAPHIFY_OUT`.
+
+A line such as `language.inc=php` in the project's `.graphifyrc` reads `.inc` files as PHP. The value is a language or an extension (`.php`).
+
 ## Git hooks
 
 `graphify hook install` adds post-commit, post-merge, post-checkout and post-rewrite hooks that update the graph in the background after `graphify build` made one (log: `~/.cache/graphify-rebuild.log`). A hook you already have keeps its commands. `GRAPHIFY_SKIP_HOOK=1` skips one git command; `graphify hook uninstall` removes graphify's part.

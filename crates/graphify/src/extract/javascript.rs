@@ -768,7 +768,7 @@ impl Js {
     /// Go `jsMaskedImport`: reports an import() in the type arguments of a generic call that
     /// tree-sitter takes for `a < b > (c)`. Upstream blanks it before parsing.
     fn js_masked_import(&self, n: Node<'_>, src: &[u8]) -> bool {
-        let e = gostd::path::ext(&self.b.file);
+        let e = crate::langfamily::lang_ext(&self.b.file);
         if e == ".js" || e == ".jsx" || e == ".mjs" || e == ".cjs" {
             return false;
         }

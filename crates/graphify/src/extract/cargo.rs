@@ -11,6 +11,7 @@ use gostd::toml::{self, Table, Value};
 
 use super::extract::Result;
 use super::manifest::as_table;
+use crate::detect::Scope;
 use crate::goerr::path_error;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
@@ -52,10 +53,18 @@ fn abs_string(p: &str) -> std::result::Result<String, Error> {
 /// no `root/Cargo.toml` it takes the shallowest `Cargo.toml` that `detect::collect_manifests`
 /// keeps. A TOML syntax error in any manifest is an error.
 pub fn introspect_cargo(root: &Path) -> std::result::Result<Result, Error> {
+    introspect_cargo_in(root, &Scope::default())
+}
+
+/// [`introspect_cargo`] of a scan with `scope`.
+pub(crate) fn introspect_cargo_in(
+    root: &Path,
+    scope: &Scope,
+) -> std::result::Result<Result, Error> {
     let root = path_string(root);
     let mut root_manifest = join(&[&root, "Cargo.toml"]);
     if std::fs::metadata(&root_manifest).is_err()
-        && let Some(found) = shallowest_cargo(&root)
+        && let Some(found) = shallowest_cargo(&root, scope)
     {
         root_manifest = found;
     }
@@ -169,8 +178,8 @@ fn spec_path(spec: Option<&Table>) -> &str {
 /// Go `shallowestCargo`: the least-nested `Cargo.toml` under `root` that detect keeps (so ignore
 /// rules apply), ties broken by path; `None` when there is none or the walk fails (Go's caller
 /// ignores both).
-fn shallowest_cargo(root: &str) -> Option<String> {
-    let files = crate::detect::collect_manifests(Path::new(root)).ok()?;
+fn shallowest_cargo(root: &str, scope: &Scope) -> Option<String> {
+    let files = crate::detect::collect_manifests_in(Path::new(root), scope).ok()?;
     let mut best = "";
     for f in &files {
         if gostd::filepath::base(f) != "Cargo.toml" {

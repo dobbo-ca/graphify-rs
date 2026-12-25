@@ -21,7 +21,10 @@ pub(super) fn rewire(
     // and make_id(simple name) -> simple name, for the `imports` edges.
     type Names = HashMap<String, String>;
     let mut imports: HashMap<File, (Names, Names)> = HashMap::new();
-    for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+    for r in results
+        .iter()
+        .filter(|r| crate::langfamily::has_ext(&r.file, ".java"))
+    {
         let (mut m, mut ids) = (HashMap::new(), HashMap::new());
         for im in &r.imps {
             let (spec, wild) = (&im.spec, format!("w {}", im.spec));

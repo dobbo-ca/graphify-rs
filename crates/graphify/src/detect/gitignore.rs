@@ -30,6 +30,8 @@ pub(super) struct Ignorer {
     cache: Mutex<HashMap<String, Option<Arc<IgnoreFile>>>>,
     /// Go `ancOnce`, `anc` and `ceilingRoot`.
     anc: OnceLock<Ancestors>,
+    /// `--exclude`: rules at the root that come after those of every ignore file.
+    excludes: Vec<IgnoreRule>,
     /// Read the first time a git rule drops something.
     tracked: OnceLock<Tracked>,
 }
@@ -55,6 +57,9 @@ pub(super) fn new_ignorer(root: &Path, env: &Env) -> Ignorer {
     Ignorer {
         root: root.to_path_buf(),
         io_root: env.io(root),
+        excludes: (env.scope.excludes.iter())
+            .flat_map(|p| parse_ignore("", p).rules)
+            .collect(),
         env,
         cache: Mutex::new(HashMap::new()),
         anc: OnceLock::new(),
@@ -199,7 +204,7 @@ impl Ignorer {
             };
             decision = apply_rules(&f.rules[rules(&f)..], sub, is_dir, decision);
         }
-        decision
+        apply_rules(&self.excludes, rel, is_dir, decision)
     }
 
     /// Upstream `_git_tracked_path_keys`: empty without a git repo or a `git` that works, and
@@ -380,7 +385,8 @@ fn dir_rules(io: &Path, base: &str, vcs_root: bool, env: &Env) -> IgnoreFile {
             f.rules.extend(parse_ignore("", &decode(&path, data)).rules);
         }
     };
-    if vcs_root {
+    let git = !env.scope.no_gitignore;
+    if vcs_root && git {
         for path in [global_excludes_of(io, env), info_exclude_of(io)]
             .into_iter()
             .flatten()
@@ -388,7 +394,9 @@ fn dir_rules(io: &Path, base: &str, vcs_root: bool, env: &Env) -> IgnoreFile {
             add(&mut f, path);
         }
     }
-    add(&mut f, join(&[bytes(io), b".gitignore"]));
+    if git {
+        add(&mut f, join(&[bytes(io), b".gitignore"]));
+    }
     f.graphify_from = f.rules.len();
     add(&mut f, join(&[bytes(io), b".graphifyignore"]));
     f

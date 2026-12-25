@@ -703,11 +703,8 @@ pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
 /// The `context` upstream writes on an edge, where the relation and the language of the source
 /// file give it (#487). Any other comes from extraction.
 fn link_context(relation: &str, file: &str) -> &'static str {
-    let ext = &file
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()[..];
+    let ext = crate::langfamily::lang_ext(file).to_ascii_lowercase();
+    let ext = ext.trim_start_matches('.');
     let cobol = crate::extract::cobol::is_cobol(file);
     match relation {
         // upstream's zig and razor extractors write none, nor its zig and verilog imports, a
@@ -898,7 +895,7 @@ fn is_renamed_or_external(n: &OldNode, g: &Graph) -> bool {
     if n.id == make_id(&["ext", &n.source_file]) {
         return true;
     }
-    let ext = to_lower(gostd::filepath::ext(&n.source_file));
+    let ext = to_lower(crate::langfamily::lang_ext(&n.source_file));
     if n.id == make_id(&[&n.source_file])
         && (!detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str())
             || detect::is_sensitive(&n.source_file)

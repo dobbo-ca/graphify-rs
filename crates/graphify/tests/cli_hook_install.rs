@@ -108,13 +108,13 @@ fn an_exported_work_tree_is_the_top() {
     assert!(common::read(&home.join(".gitattributes")).contains("merge=graphify"));
 }
 
-/// D-664: a scope flag of upstream names what does the same here.
+/// D-664: `update` names what takes a scope flag of `build`.
 #[test]
 fn an_upstream_scope_flag_gets_a_hint() {
     let d = TempDir::new();
-    let r = run_in(d.path(), &["build", ".", "--no-gitignore"], &[]);
+    let r = run_in(d.path(), &["update", ".", "--no-gitignore"], &[]);
     assert_eq!(r.code, Some(2));
-    assert!(r.stderr.contains(".graphifyignore"), "{}", r.stderr);
+    assert!(r.stderr.contains("graphify build"), "{}", r.stderr);
 }
 
 /// The merge line names the graph `build` writes, however `GRAPHIFY_OUT` is spelled.

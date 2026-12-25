@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use gostd::filepath::join;
 use gostd::json::Value;
 
-use super::main::{StoredGraph, out_dir_for};
-use super::{Error, Out, msg, path_error};
+use super::main::{StoredGraph, out_dir_for, out_dir_under};
+use super::{Error, Out, msg};
 use crate::detect::{doc_node_ids, go_lossy};
+use crate::fsutil;
 use crate::model::{Confidence, Edge, Extraction, File, Node};
 use crate::semantic::{
     self, Backend, BedrockBackend, Config, MAX_NOTE_BYTES, MAX_OFFICE_BYTES, Media, Note,
@@ -40,6 +41,15 @@ pub(crate) struct SemanticOpts {
     pub keep: bool,
     /// `--no-dedup`: the semantic entities are not folded.
     pub no_dedup: bool,
+    /// `build --out DIR`: the directory the output directory is in, instead of the root.
+    pub out: Option<String>,
+}
+
+impl SemanticOpts {
+    /// The output directory of a build of `root`.
+    pub fn out_dir(&self, root: &str) -> String {
+        (self.out.as_deref()).map_or_else(|| out_dir_for(root), out_dir_under)
+    }
 }
 
 /// The hyperedges of this run's semantic layer, and the files whose layer it holds.
@@ -274,7 +284,7 @@ pub(crate) fn enrich(
         report_skipped(docs, &seen, stderr)?;
         return Ok((ext, Hyper::default()));
     }
-    let cache_path = join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]);
+    let cache_path = join(&[&opts.out_dir(root), SEMANTIC_CACHE_FILE]);
     let prev = load_semantic_cache(&cache_path);
     let cfg = Config {
         backend: Some(&*backend),
@@ -484,5 +494,6 @@ fn load_semantic_cache(path: &str) -> semantic::Cache {
 /// Go `saveSemanticCache`.
 fn save_semantic_cache(path: &str, c: &semantic::Cache) -> Result<(), Error> {
     let data = gostd::json::marshal(c).map_err(msg)?;
-    std::fs::write(path, data).map_err(|e| path_error("open", Path::new(path), &e))
+    // Atomic: a link committed as the file is replaced, not written through.
+    fsutil::write_file_atomic(Path::new(path), &data, 0o644).map_err(msg)
 }

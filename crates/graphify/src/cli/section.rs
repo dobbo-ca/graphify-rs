@@ -2,12 +2,13 @@
 //! from its source file, and the file-level import cycles of a graph.json.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gostd::strconv::atoi;
 
 use super::main::{
-    encode_indented, ensure_graph, load_graph_at, lookup_err, model_of, parse_graph_flag, strs,
+    activate_languages, encode_indented, ensure_graph, load_graph_at, lookup_err, model_of,
+    parse_graph_flag, strs,
 };
 use super::{Error, Out, querylog};
 use crate::{analyze, query, security};
@@ -51,12 +52,14 @@ pub fn cmd_section(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
         i += 1;
     }
     ensure_graph(&graph_path, std::slice::from_ref(label), stderr)?;
+    let root = super::lookup::source_root(&graph_path);
+    // A file of a declared extension can be Markdown.
+    activate_languages(&root, stderr)?;
     let g = load_graph_at(graph_path.clone())?;
     let n = query::resolve_section(&g, label).map_err(|e| lookup_err(e, stderr))?;
     // Reads stay inside the project root of the graph (its `.graphify_root` marker, else the
     // parent of graphify-out), as `explain` and `lookup` resolve it.
-    let root = PathBuf::from(super::lookup::source_root(&graph_path));
-    let text = read_section(n, &root, max_chars).map_err(Error::Msg)?;
+    let text = read_section(n, Path::new(&root), max_chars).map_err(Error::Msg)?;
     w!(stdout, "{text}\n")?;
     querylog::log_query("section", label, &g.path, None, Some(1), Vec::new());
     Ok(())

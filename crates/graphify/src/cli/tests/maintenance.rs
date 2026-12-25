@@ -161,7 +161,12 @@ fn test_watch_tick() {
     let root_arg = [root.path().as_os_str().to_owned()];
     let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
     let mut docs = std::collections::HashMap::new();
-    let mut tick = || must("watch_tick", watch_tick(root.path(), &mut docs));
+    let mut tick = || {
+        must(
+            "watch_tick",
+            watch_tick(root.path(), &mut docs, &mut Vec::new()),
+        )
+    };
     write("a.go", "package p\n\nfunc A() {}\n");
     must("build", cmd_build(&root_arg, &mut out, &mut err));
 
