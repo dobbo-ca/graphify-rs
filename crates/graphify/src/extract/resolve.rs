@@ -39,8 +39,8 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MODULE_RECV, RS_POINTER_METHODS, RS_SHADOWED_RECV,
-    RS_USED_RECV, rs_root_path, rust_builtin,
+    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV, RS_POINTER_METHODS,
+    RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -2975,6 +2975,8 @@ struct RsCrates {
     names: HashMap<String, Vec<String>>,
     /// A free function's id to the inline modules around it (`b::c`).
     mods: HashMap<String, String>,
+    /// (file, name) of each `#[proc_macro]` function: all that a macro call can bind.
+    procs: HashSet<(String, String)>,
     /// (manifest directory, name) to the directories of the packages a bare `pub use` of the
     /// crate takes the name from.
     imported: HashMap<(String, String), Vec<String>>,
@@ -3199,6 +3201,9 @@ impl RsCrates {
                     if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut()) {
                         i.owner = Some(key.to_string());
                     }
+                }
+                (Some(".P"), Some(name)) => {
+                    self.procs.insert((r.file.clone(), name.to_string()));
                 }
                 (Some(".C"), None) => {
                     self.inner_cfg.insert(r.file.clone());
@@ -4692,7 +4697,8 @@ impl<'a> Binder<'a, '_> {
                     c.recv = orig.to_string();
                 }
                 // `module::f()`: the callee is a free function.
-                let shadowed_name = c.recv == RS_SHADOWED_RECV;
+                let rs_macro = c.recv == RS_MACRO_RECV;
+                let shadowed_name = rs_macro || c.recv == RS_SHADOWED_RECV;
                 let local_var = shadowed_name || c.recv == RS_LOCAL_RECV;
                 if local_var {
                     c.recv.clear();
@@ -5963,6 +5969,14 @@ impl<'a> Binder<'a, '_> {
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
                     || (ind && self.rs_not_fn.contains(tgt.as_str()))
+                {
+                    continue;
+                }
+                if rs_macro
+                    && !self
+                        .rs_crates
+                        .procs
+                        .contains(&(text(id_file, &tgt).to_string(), c.callee.clone()))
                 {
                     continue;
                 }
