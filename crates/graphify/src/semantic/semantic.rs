@@ -1,5 +1,6 @@
 //! Port of `semantic.go`: the opt-in enrichment stage (`Enrich`, `sanitize`, `collect`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
@@ -9,6 +10,7 @@ use gostd::json::Value;
 use super::cleanup::validate_fragment;
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
+use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Extraction, File, Loc, Node};
 
 /// Go `ConceptType`: the file_type of semantic concept nodes.
@@ -126,6 +128,7 @@ pub fn enrich(
     // twice.
     let mut emitted: HashSet<String> = HashSet::new();
     let prompt = backend.prompt();
+    let ids: HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
 
     for note in notes {
         if is_sensitive(&note.file) {
@@ -137,7 +140,8 @@ pub fn enrich(
 
         let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
 
-        let last = prev.get(&note.id);
+        let last = cached(&prev, note, &ids);
+        let last = last.as_deref();
         let answer = match last {
             Some(e) if e.hash == hash => valid(checked(note, e)),
             _ => backend
@@ -198,14 +202,15 @@ pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction
     let (mut add_nodes, mut add_edges) = (Vec::new(), Vec::new());
     let mut emitted = HashSet::new();
     let mut used = Cache::new();
+    let ids: HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
     for note in notes {
-        let Some(e) = prev.get(&note.id) else {
+        let Some(e) = cached(prev, note, &ids) else {
             continue;
         };
         if is_sensitive(&note.file) {
             continue;
         }
-        let entry = match valid(checked(note, e)) {
+        let entry = match valid(checked(note, &e)) {
             Ok(entry) => entry,
             Err(why) => {
                 skip(note, &why);
@@ -225,6 +230,25 @@ pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction
     base.nodes.extend(add_nodes);
     base.edges.extend(add_edges);
     (base, used)
+}
+
+/// The cache entry of `note`. A page whose id now meets a code id has a salted id (#810), and
+/// an older cache holds it under the plain one: that entry is taken, with its edges moved to the
+/// new id, unless another note has the plain id.
+fn cached<'a>(prev: &'a Cache, note: &Note, ids: &HashSet<&str>) -> Option<Cow<'a, Entry>> {
+    if let Some(e) = prev.get(&note.id) {
+        return Some(Cow::Borrowed(e));
+    }
+    let ext = gostd::filepath::ext(&note.file);
+    let plain = make_id(&[note.file.strip_suffix(ext).unwrap_or(&note.file)]);
+    if ids.contains(plain.as_str()) {
+        return None;
+    }
+    let mut e = prev.get(&plain)?.clone();
+    for edge in e.edges.iter_mut().filter(|x| x.source == plain) {
+        edge.source.clone_from(&note.id);
+    }
+    Some(Cow::Owned(e))
 }
 
 /// A cache entry whose hash was not checked: the cache file is in the tree, so it is sanitized
