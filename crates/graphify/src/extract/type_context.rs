@@ -345,6 +345,16 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     });
 }
 
+/// The context of the name `name` on the line `loc` of the file in work, "" for none: for a
+/// reference whose extractor gives it another name than the source has (Python, D-366).
+pub(super) fn context_at(loc: Loc, name: &str) -> &'static str {
+    NAMES.with_borrow(|names| {
+        let seen = names.get(&(loc, name.to_string()));
+        seen.and_then(|s| s[METHOD].or(s[TYPE]))
+            .map_or("", |(ctx, _)| ctx)
+    })
+}
+
 /// Gives each `references` of one file its context, unless its extractor set one, and forgets the
 /// names noted so far.
 pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {

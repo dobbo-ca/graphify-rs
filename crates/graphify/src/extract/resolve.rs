@@ -1043,6 +1043,7 @@ fn resolve_all(
         classes: &classes,
         imps: &py_imps,
         objects: &py_objects,
+        root_names: &OnceLock::new(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -8392,6 +8393,8 @@ struct Py<'a> {
     imps: &'a HashMap<&'a str, &'a [Imp]>,
     /// D-368: (file, name) of each Python module-level name bound once, to an object.
     objects: &'a HashSet<Key2>,
+    /// D-366: see [`Py::root_names`].
+    root_names: &'a OnceLock<HashSet<String>>,
 }
 
 impl Py<'_> {
@@ -8682,6 +8685,60 @@ impl Py<'_> {
         }
     }
 
+    /// D-366: the file of the module `rel` (`a/b`, "" for the package itself) at the scan root.
+    fn at_root(&self, rel: &str) -> Option<String> {
+        let base = if rel.is_empty() { "" } else { "/" };
+        [format!("{rel}{base}__init__.py"), format!("{rel}.py")]
+            .into_iter()
+            .find(|f| self.corpus.contains(f))
+    }
+
+    /// D-366: the dotted names that the corpus imports the scan root itself by (`myapp`, where the
+    /// scan is of the directory `myapp`). The path of the scan does not reach the resolver, so the
+    /// imports decide: most modules imported under the name are files at the scan root, two of
+    /// them for a name of several parts.
+    fn root_names(&self) -> &HashSet<String> {
+        self.root_names.get_or_init(|| {
+            let specs: HashSet<&str> = (self.imps.values().copied().flatten())
+                .map(|im| im.spec.as_str())
+                .filter(|m| !PY_STDLIB.contains(&m.split('.').next().unwrap_or("")))
+                .collect();
+            let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+            for m in specs {
+                // ponytail: a scan root more than four packages deep is not found.
+                for (i, _) in m.match_indices('.').take(4).filter(|(i, _)| *i > 0) {
+                    let hit = self.at_root(&m[i + 1..].replace('.', "/")).is_some();
+                    let (hits, misses) = seen.entry(&m[..i]).or_default();
+                    *(if hit { hits } else { misses }) += 1;
+                }
+            }
+            (seen.into_iter())
+                .filter(|(name, (hits, misses))| {
+                    hits > misses && *hits >= if name.contains('.') { 2 } else { 1 }
+                })
+                .map(|(name, _)| name.to_string())
+                .collect()
+        })
+    }
+
+    /// D-366: whether the module `m` is a file of the package that the scan root is, and that file
+    /// binds `name`.
+    fn in_root_package(&self, m: &str, name: &str) -> bool {
+        let ends = m.match_indices('.').map(|(i, _)| i).chain([m.len()]);
+        ends.take(5).any(|i| {
+            self.root_names().contains(&m[..i])
+                && (self.at_root(&m.get(i + 1..).unwrap_or("").replace('.', "/"))).is_some_and(
+                    |f| {
+                        let imps = self.imps.get(f.as_str()).copied().unwrap_or_default();
+                        !ids2(self.local, &f, name).is_empty()
+                            || self.reexports.contains_key(&k2(&f, name))
+                            // `import *`
+                            || imps.iter().any(|im| im.from_import && im.names.is_empty())
+                    },
+                )
+        })
+    }
+
     /// D-366 (upstream #6176): whether the imports of `r` that bind the first name of the type
     /// reference `t` all name modules that no file of the corpus is, under any root.
     fn outside(&self, r: &Result, t: &TypeRef) -> bool {
@@ -8691,17 +8748,22 @@ impl Py<'_> {
         } else {
             first
         };
-        // The module of each import, and the dotted path that `qual` is by it.
+        // The module of each import, the name it takes of it, and the dotted path that `qual` is
+        // by it.
         let from = (r.import_aliases.iter())
             .filter(|a| a.in_func == t.scoped && a.local == first)
-            .map(|a| (a.spec.clone(), format!("{}.{}.{rest}", a.spec, a.imported)));
+            .map(|a| {
+                let path = format!("{}.{}.{rest}", a.spec, a.imported);
+                (a.spec.clone(), a.imported.as_str(), path)
+            });
         let plain = (r.imps.iter())
             .filter(|im| !im.from_import && !t.scoped)
             .filter_map(|im| match im.binds.as_slice() {
                 // `import a.b` binds a, `import a.b as m` binds a.b.
                 [] => (im.spec.split('.').next() == Some(first))
-                    .then(|| (im.spec.clone(), t.qual.to_string())),
-                b => contains(b, first).then(|| (im.spec.clone(), format!("{}.{rest}", im.spec))),
+                    .then(|| (im.spec.clone(), &*t.name, t.qual.to_string())),
+                b => contains(b, first)
+                    .then(|| (im.spec.clone(), &*t.name, format!("{}.{rest}", im.spec))),
             });
         let in_corpus = |m: &str| {
             let rel = m.replace('.', "/");
@@ -8711,11 +8773,19 @@ impl Py<'_> {
         };
         let mut mods = from.chain(plain).peekable();
         mods.peek().is_some()
-            && mods.all(|(module, path)| {
+            && mods.all(|(module, name, path)| {
                 !module.starts_with('.')
-                    && [module.as_str(), path.trim_end_matches('.')]
-                        .iter()
-                        .all(|m| m.is_empty() || self.module(&r.file, m).is_none() && !in_corpus(m))
+                    && [
+                        (module.as_str(), name),
+                        (path.trim_end_matches('.'), &t.name),
+                    ]
+                    .iter()
+                    .all(|(m, name)| {
+                        m.is_empty()
+                            || self.module(&r.file, m).is_none()
+                                && !in_corpus(m)
+                                && !self.in_root_package(m, name)
+                    })
             })
     }
 

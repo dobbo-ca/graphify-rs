@@ -323,3 +323,113 @@ fn test_an_annotation_follows_a_module_rebinding() {
         }
     }
 }
+
+#[test]
+fn test_an_annotation_finds_a_module_of_the_package_that_is_the_scan_root() {
+    let user = "class User: pass\n";
+    let (init, models, db) = ("__init__.py", "models.py", "db/models.py");
+    let sig = "def f(u: User) -> list[User]: pass\n";
+    let qual = |q: &str| format!("def f(u: {q}.User): pass\n");
+    let from = |m: &str| format!("from {m} import User\n{sig}");
+    let own = "import myapp.models\n";
+    for (files, app, want) in [
+        (
+            vec![(init, ""), (models, user)],
+            from("myapp.models"),
+            models,
+        ),
+        (vec![(models, user)], from("myapp.models"), models),
+        (vec![(init, ""), (db, user)], from("myapp.db.models"), db),
+        (
+            vec![(init, "from .models import User\n"), (models, user)],
+            format!("{own}{}", from("myapp")),
+            models,
+        ),
+        (
+            vec![(models, user)],
+            format!("{own}{}", qual("myapp.models")),
+            models,
+        ),
+        (
+            vec![(models, user)],
+            format!("{own}from myapp import models\n{}", qual("models")),
+            models,
+        ),
+        // `a.b` is the scan root when two modules of it are.
+        (
+            vec![(models, user), ("util.py", "")],
+            format!("import a.b.util\n{}", from("a.b.models")),
+            models,
+        ),
+        // Most modules of `ext` are no file at the root.
+        (
+            vec![(models, user)],
+            format!("import ext.requests\n{}", from("ext.models")),
+            "",
+        ),
+        // The module of the root has no such name.
+        (
+            vec![(models, ""), ("other.py", user)],
+            from("ext.models"),
+            "",
+        ),
+        (vec![(models, user)], from("django.db.models"), ""),
+        (vec![(init, user)], from("ext"), ""),
+        (vec![("path.py", user)], from("os.path"), ""),
+    ] {
+        let mut srcs = files;
+        srcs.push(("app.py", &app));
+        let ext = graph(&srcs);
+        let got: Vec<&str> = (ext.edges.iter())
+            .filter(|e| e.relation == Relation::REFERENCES && e.source == "app_py_f")
+            .filter_map(|e| ext.nodes.iter().find(|n| n.id == e.target))
+            .map(|n| &*n.source_file)
+            .collect();
+        assert!(
+            !got.is_empty() && got.iter().all(|f| *f == want),
+            "{app}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn test_a_renamed_annotation_keeps_its_context() {
+    for (binding, want) in [
+        (
+            "from models import Local\nConfig = Local\n",
+            "models_py_local",
+        ),
+        ("import models\nConfig = models.Local\n", "models_py_local"),
+        ("Config = Gone\n", "app_py_gone"),
+    ] {
+        for (sig, context) in [
+            ("def handle(c: Config): pass\n", "parameter_type"),
+            ("def handle() -> Config: pass\n", "return_type"),
+            (
+                "def handle(\n    c: list[Config],\n): pass\n",
+                "generic_arg",
+            ),
+        ] {
+            let app = format!("from ext import Config\n{binding}{sig}");
+            let ext = graph(&[("app.py", &app), ("models.py", MODELS)]);
+            let got: Vec<(&str, &str)> = (ext.edges.iter())
+                .filter(|e| e.relation == Relation::REFERENCES)
+                .map(|e| (&*e.target, &*e.context))
+                .collect();
+            assert_eq!(got, [(want, context)], "{app}");
+        }
+    }
+}
+
+/// A name with an import in each of many branches: a scan of all its bindings for each import
+/// takes minutes here.
+#[test]
+fn test_many_exclusive_imports_of_a_name_take_linear_time() {
+    let mut src = String::from("if a: from a import x\n");
+    src.push_str(&"elif b: from a import x\n".repeat(60_000));
+    let start = std::time::Instant::now();
+    let r = file_from_bytes("app.py", src.as_bytes());
+    assert_eq!(r.import_aliases.len(), 60_001);
+    assert!(r.import_aliases.iter().all(|a| a.lost == 0));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
