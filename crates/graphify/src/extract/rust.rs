@@ -127,6 +127,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 }
                 _ => {}
             }
+            rs_alias_facts(cv, src, &mut ex.b.res.rs_mods);
             if matches!(cv.kind(), "struct_item" | "enum_item" | "trait_item") {
                 ex.local.insert(field_text(cv, "name", src).into_owned());
             }
@@ -482,6 +483,54 @@ fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
     }
 }
 
+/// Each name that a `use` of the scope `n` binds, with its path in this crate: `db` to `crate::db`
+/// for `use crate::db;`. Empty for a path out of this crate, a `use` under `cfg`, or two paths.
+fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut cfg = false;
+    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+        match c.kind() {
+            "attribute_item" => cfg |= rs_names_cfg(c, src),
+            "line_comment" | "block_comment" => {}
+            "use_declaration" => {
+                let chosen = std::mem::take(&mut cfg);
+                let mut leaves = Vec::new();
+                if let Some(a) = c.child_by_field_name("argument") {
+                    use_leaves(a, "", src, &mut leaves);
+                }
+                for (name, path, orig) in leaves {
+                    // A child `mod` of the name is what a path means.
+                    if name == "*" || mods.contains(&name) {
+                        continue;
+                    }
+                    // Each `use` through the name takes a copy: a path past 256 bytes is not
+                    // followed, so that the facts stay linear in the source.
+                    let full = rs_rooted(&path, mods)
+                        .filter(|p| !chosen && p.len() + orig.len() <= 256)
+                        .map(|p| format!("{p}::{orig}"))
+                        .unwrap_or_default();
+                    let at = out.entry(name).or_insert_with(|| full.clone());
+                    if *at != full {
+                        at.clear();
+                    }
+                }
+            }
+            _ => cfg = false,
+        }
+    }
+    out
+}
+
+/// The `use` path `path` with its first segment read through `heads` ([`rs_use_heads`]): `db::sub`
+/// beside `use crate::db;` is `crate::db::sub`, not a crate out of the corpus.
+fn rs_through(path: String, heads: &HashMap<String, String>) -> String {
+    let (head, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
+    match heads.get(head).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}{rest}"),
+        None => path,
+    }
+}
+
 /// Whether the `use` or type path `path` starts in `std`.
 fn rs_std_path(path: &str) -> bool {
     let head = path.trim_start_matches(':').split("::").next();
@@ -535,9 +584,40 @@ fn rs_names_cfg(a: Node<'_>, src: &[u8]) -> bool {
     body.starts_with("cfg(") || body.starts_with("cfg_attr(") && body.contains(",cfg(")
 }
 
+/// The `.y` facts of [`Result::rs_mods`] of the node `n`: each other name that a `type` alias or a
+/// `use .. as` of any scope gives a type, and what it stands for (`1`: a `type` declares it).
+fn rs_alias_facts(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match n.kind() {
+        // An associated type names nothing outside its `impl`.
+        "type_item"
+            if !n
+                .parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| matches!(p.kind(), "impl_item" | "trait_item")) =>
+        {
+            let name = field_text(n, "name", src);
+            let of = rust_type_name(n.child_by_field_name("type"), src);
+            out.push(format!(".y\t{name}\t{of}\t1"));
+        }
+        "use_declaration" => {
+            let mut leaves = Vec::new();
+            if let Some(a) = n.child_by_field_name("argument") {
+                use_leaves(a, "", src, &mut leaves);
+            }
+            for (name, _, orig) in leaves {
+                if name != orig && !matches!(name.as_str(), "_" | "*") {
+                    out.push(format!(".y\t{name}\t{orig}\t0"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The `.T`, `.u` and `.g` facts of [`Result::rs_mods`] of the file `root`.
 fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let mods = rs_child_mods(root, src);
+    let heads = rs_use_heads(root, src, &mods);
     let mut cfg = false;
     let mut proc = false;
     for c in (0..root.child_count()).filter_map(|i| root.child(i)) {
@@ -612,6 +692,7 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                             use_leaves(a, "", src, &mut leaves);
                         }
                         for (mut name, path, orig) in leaves {
+                            let path = rs_through(path, &heads);
                             let written = path.clone();
                             // Two `as _` of one file are two traits, not one name.
                             if name == "_" {
@@ -726,6 +807,52 @@ fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -
         }
     }
     out
+}
+
+/// Whether a block of `ups` may give a name of the type `t` another meaning than the file does: a
+/// `use` there binds it (`use crate::fake as db;` for `db::Pg`), or a statement macro is given it
+/// (`mk! { struct Row; }`).
+fn rs_block_hides(ups: &[Node<'_>], t: Node<'_>, src: &[u8]) -> bool {
+    let mut names = HashSet::new();
+    walk(Some(t), |x| {
+        if matches!(x.kind(), "identifier" | "type_identifier") {
+            names.insert(node_text(x, src).into_owned());
+        }
+        true
+    });
+    ups.iter().filter(|a| a.kind() == "block").any(|a| {
+        let mut items = Vec::new();
+        a.children(&mut items);
+        items.into_iter().any(|s| {
+            if s.kind() == "use_declaration" {
+                let mut leaves = Vec::new();
+                if let Some(arg) = s.child_by_field_name("argument") {
+                    use_leaves(arg, "", src, &mut leaves);
+                }
+                return leaves.iter().any(|(name, ..)| names.contains(name));
+            }
+            let m = match s.kind() {
+                "expression_statement" => s.named_child(0),
+                _ => Some(s),
+            };
+            let Some(m) = m.filter(|m| m.kind() == "macro_invocation") else {
+                return false;
+            };
+            let name = field_text(m, "macro", src);
+            let name = name.rsplit("::").next().unwrap_or("");
+            if macro_args_are_exprs(name) || macro_binds_nothing(name) {
+                return false;
+            }
+            let mut given = false;
+            walk(Some(m), |x| {
+                given |= x.kind() == "identifier"
+                    && x.parent().is_some_and(|p| p.kind() == "token_tree")
+                    && names.contains(&*node_text(x, src));
+                !given
+            });
+            given
+        })
+    })
 }
 
 /// Whether every segment of the path is `crate`, `self` or `super`.
@@ -1293,7 +1420,7 @@ const RS_GUARD_METHODS: [&str; 9] = [
 ];
 
 /// The `std` types that deref to their argument: a method call goes through them.
-const RS_DEREF_TYPES: [&str; 10] = [
+pub(crate) const RS_DEREF_TYPES: [&str; 10] = [
     "Arc",
     "Rc",
     "Box",
@@ -1450,6 +1577,94 @@ fn rs_wrapped(mut t: Node<'_>, src: &[u8]) -> bool {
             .is_some_and(|n| RS_DEREF_TYPES.contains(&n))
 }
 
+/// A pointer (`Arc`, `Rc`, `Box`) is among the wrappers of a receiver.
+pub(crate) const RS_POINTER: u8 = 1;
+/// Another type of [`RS_DEREF_TYPES`] is among them.
+pub(crate) const RS_OTHER_DEREF: u8 = 2;
+
+/// The kinds of the wrappers that a receiver of the type `t` derefs through.
+fn rs_wrappers(mut t: Node<'_>, src: &[u8]) -> u8 {
+    let mut kinds = 0;
+    loop {
+        if t.kind() == "generic_type" && rs_wrapped(t, src) {
+            let name = field_text(t, "type", src);
+            kinds |= match name.rsplit("::").next() {
+                Some("Arc" | "Rc" | "Box") => RS_POINTER,
+                _ => RS_OTHER_DEREF,
+            };
+        }
+        let Some(inner) = rs_behind(t, src) else {
+            return kinds;
+        };
+        t = inner;
+    }
+}
+
+/// The wrapper kinds of the receiver key `key`, and the key without their mark: `\x02` for a
+/// pointer, `\x02\x0e` for another wrapper, `\x02\x0f` for both.
+pub(crate) fn rs_unmark(key: &str) -> (u8, &str) {
+    let Some(rest) = key.strip_prefix('\x02') else {
+        return (0, key);
+    };
+    if let Some(rest) = rest.strip_prefix('\x0e') {
+        (RS_OTHER_DEREF, rest)
+    } else if let Some(rest) = rest.strip_prefix('\x0f') {
+        (RS_POINTER | RS_OTHER_DEREF, rest)
+    } else {
+        (RS_POINTER, rest)
+    }
+}
+
+/// `key` with the wrapper kinds `kinds` added to its mark. A key that names no type stays.
+fn rs_mark(kinds: u8, key: &str) -> String {
+    let (old, bare) = rs_unmark(key);
+    let mark = match kinds | old {
+        _ if bare.is_empty() => return key.to_string(),
+        0 => "",
+        RS_POINTER => "\x02",
+        RS_OTHER_DEREF => "\x02\x0e",
+        _ => "\x02\x0f",
+    };
+    format!("{mark}{bare}")
+}
+
+/// Whether the method `m` of an `impl Tr for ty` calls `name` of `self` again: `self.name()`,
+/// `ty::name(self)`. Unless it is a recursion, `ty` then has a method of that name of its own,
+/// which `rustc` takes before the trait's.
+fn rs_delegates(m: Node<'_>, ty: &str, name: &str, src: &[u8]) -> bool {
+    let is_self = |x: Node<'_>| {
+        node_text(x, src)
+            .trim_start_matches(['(', '&', '*'])
+            .trim_end_matches(')')
+            == "self"
+    };
+    let mut hit = false;
+    walk(m.child_by_field_name("body"), |c| {
+        if c.kind() == "call_expression"
+            && let Some(f) = c.child_by_field_name("function")
+        {
+            hit |= match f.kind() {
+                "field_expression" => {
+                    field_text(f, "field", src) == name
+                        && f.child_by_field_name("value").is_some_and(is_self)
+                }
+                "scoped_identifier" => {
+                    let path = field_text(f, "path", src);
+                    let last = path.split('<').next().unwrap_or("").rsplit("::").next();
+                    field_text(f, "name", src) == name
+                        && (last == Some(ty) || path == "Self")
+                        && c.child_by_field_name("arguments")
+                            .and_then(|a| a.named_child(0))
+                            .is_some_and(is_self)
+                }
+                _ => false,
+            };
+        }
+        !hit
+    });
+    hit
+}
+
 /// Whether a node with the [`climb`] `ups` sits inside an `impl` or a trait declared within
 /// `body`: there `self` is another type than the one of the method that holds `body`.
 fn nested_impl(ups: &[Node<'_>], body: Node<'_>) -> bool {
@@ -1509,7 +1724,7 @@ struct Ex<'a> {
     near_uses: HashMap<u32, String>,
     /// `scope\0Struct\0field` of a field of a type parameter to the place of the parameter, and
     /// whether an `Arc`, `Rc` or `Box` holds it.
-    generic_fields: HashMap<String, (usize, bool, String)>,
+    generic_fields: HashMap<String, (usize, u8, String)>,
     /// What each field of the table was declared as: one declared twice differently (`cfg`)
     /// has no type.
     declared: HashMap<String, String>,
@@ -1879,6 +2094,7 @@ impl Ex<'_> {
         let mut twice = Vec::new();
         let (mut cfg, mut glob, mut chosen) = (false, false, Vec::new());
         let mods = rs_child_mods(n, self.src);
+        let heads = rs_use_heads(n, self.src, &mods);
         // An item-level macro can declare what a glob would otherwise bring.
         let (mut globs, mut unsure) = (Vec::new(), false);
         for i in 0..n.child_count() {
@@ -1911,6 +2127,7 @@ impl Ex<'_> {
                 let mut leaves = Vec::new();
                 use_leaves(arg, "", self.src, &mut leaves);
                 for (name, path, orig) in leaves {
+                    let path = rs_through(path, &heads);
                     let path = match rs_rooted(&path, &mods) {
                         // Under an inline `mod`, `self` and `super` start at that module.
                         Some(p) => match rs_from_file(&p, self.mod_depth as usize) {
@@ -2097,10 +2314,17 @@ impl Ex<'_> {
         let (layers, inner) = self.layered.get(&at)?;
         ops.reverse();
         // `\x04`: the type inside or nothing.
-        let guard = !layers.ends_with('o')
-            && f.child_by_field_name("field")
-                .is_some_and(|m| RS_GUARD_METHODS.contains(&&*node_text(m, self.src)));
-        rs_opens(layers, &ops).then(|| format!("\x04{}", if guard { "" } else { inner }))
+        let guard = !layers.ends_with('o');
+        let method = field_text(f, "field", self.src);
+        let inner = match guard && RS_GUARD_METHODS.contains(&&*method) {
+            true => "",
+            false => inner,
+        };
+        // The guard is the receiver, so a trait's method on it comes first, as on a pointer. A
+        // `clone` and the like the guard passes on.
+        let held = guard && !RS_POINTER_METHODS.contains(&&*method);
+        let held = if held { RS_OTHER_DEREF } else { 0 };
+        rs_opens(layers, &ops).then(|| format!("\x04{}", rs_mark(held, inner)))
     }
 
     /// The type that the one bound of `bounds` naming a trait of the corpus gives, as a key;
@@ -2206,13 +2430,10 @@ impl Ex<'_> {
                 }
                 let mut known = corpus.clone();
                 self.glob_known(a, scope, &mut known);
-                let mut key = field_type_name(a, &none, &known, self.src)
+                let key = field_type_name(a, &none, &known, self.src)
                     .map(|t| self.type_key(t, scope, mod_depth(n)))
                     .unwrap_or_default();
-                if !key.is_empty() && rs_wrapped(a, self.src) {
-                    key.insert(0, '\x02');
-                }
-                key
+                rs_mark(rs_wrappers(a, self.src), &key)
             })
             .collect()
     }
@@ -2322,8 +2543,7 @@ impl Ex<'_> {
                 // `\x02`: a generic receiver with no certain trait binds to nothing by name.
                 return match key.is_empty() {
                     true => "\x02".to_string(),
-                    false if rs_wrapped(written, src) => format!("\x02{key}"),
-                    false => key,
+                    false => rs_mark(rs_wrappers(written, src), &key),
                 };
             }
             // `T::Item` of a type parameter names no module.
@@ -2333,10 +2553,7 @@ impl Ex<'_> {
                 return "\x02".to_string();
             }
             let key = self.type_key(ty, scope, mod_depth(f));
-            if !key.is_empty() && rs_wrapped(written, src) {
-                return format!("\x02{key}");
-            }
-            key
+            rs_mark(rs_wrappers(written, src), &key)
         };
         let mut rest = Vec::new();
         let mut hidden = Vec::new();
@@ -2365,17 +2582,21 @@ impl Ex<'_> {
                                 t = own;
                             }
                             let mut ty = type_of(t);
-                            let bare = ty.rsplit(['\x01', '\x02']).next().unwrap_or("");
+                            let bare = ty
+                                .rsplit(['\x01', '\x02', '\x0e', '\x0f'])
+                                .next()
+                                .unwrap_or("");
                             let written = rust_type_name(Some(t), src);
                             // The body may bind the type name, or the type parameter, itself.
                             let ups = climb_in(f, &outer, n);
                             if n.kind() == "let_declaration"
-                                && (use_in_scope(&ups, bare, src)
+                                && (rs_block_hides(&ups, t, src)
+                                    || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)
                                     || bounds.contains_key(&written)
                                         && self.type_decls.contains_key(&written)
                                     || !decls.contains(bare)
-                                        && !ty.trim_start_matches('\x02').starts_with('*')
+                                        && !rs_unmark(&ty).1.starts_with('*')
                                         && self.type_decls.contains_key(bare))
                             {
                                 ty.clear();
@@ -2497,11 +2718,8 @@ impl Ex<'_> {
                 .and_then(|t| field_type_name(t, &own, &known, self.src))
                 .unwrap_or_default();
             let mut ty = self.type_key(ty, names, self.mod_depth as usize);
-            if !ty.is_empty()
-                && f.child_by_field_name("type")
-                    .is_some_and(|t| rs_wrapped(t, self.src))
-            {
-                ty.insert(0, '\x02');
+            if let Some(t) = f.child_by_field_name("type") {
+                ty = rs_mark(rs_wrappers(t, self.src), &ty);
             }
             if ty.is_empty()
                 && let Some(t) = f.child_by_field_name("type")
@@ -2523,11 +2741,8 @@ impl Ex<'_> {
                 if !layers.is_empty() {
                     let inner = field_type_name(inner, &own, &known, self.src)
                         .map(|ty| {
-                            let mut key = self.type_key(ty, names, self.mod_depth as usize);
-                            if !key.is_empty() && rs_wrapped(inner, self.src) {
-                                key.insert(0, '\x02');
-                            }
-                            key
+                            let key = self.type_key(ty, names, self.mod_depth as usize);
+                            rs_mark(rs_wrappers(inner, self.src), &key)
                         })
                         .unwrap_or_default();
                     self.layered.insert(at.clone(), (layers, inner));
@@ -2538,7 +2753,7 @@ impl Ex<'_> {
                 }
                 let base = node_text(base, self.src);
                 if let Some(i) = params.iter().position(|p| *p == base) {
-                    let wrapped = rs_wrapped(t, self.src);
+                    let wrapped = rs_wrappers(t, self.src);
                     // `<R = Pg>`: what an `impl S` without arguments means.
                     let default = defaults
                         .get(i)
@@ -2546,11 +2761,8 @@ impl Ex<'_> {
                         .flatten()
                         .and_then(|d| {
                             let ty = field_type_name(d, &own, &known, self.src)?;
-                            let mut key = self.type_key(ty, names, self.mod_depth as usize);
-                            if !key.is_empty() && rs_wrapped(d, self.src) {
-                                key.insert(0, '\x02');
-                            }
-                            Some(key)
+                            let key = self.type_key(ty, names, self.mod_depth as usize);
+                            Some(rs_mark(rs_wrappers(d, self.src), &key))
                         })
                         .unwrap_or_default();
                     self.generic_fields
@@ -2639,6 +2851,12 @@ impl Ex<'_> {
                             && matches!(m.kind(), "function_item" | "function_signature_item")
                         {
                             self.rust_method(&name, &id, m, true);
+                            // `.D`: a default that a method call can reach, at any depth.
+                            let on = rust_self_kind(m, self.src);
+                            if m.kind() == "function_item" && on != 'n' {
+                                let m = field_text(m, "name", self.src);
+                                self.b.res.rs_mods.push(format!(".D\t{name}\t{m}\t{on}"));
+                            }
                         }
                     }
                     self.tparams = outer;
@@ -2741,6 +2959,8 @@ impl Ex<'_> {
                                 || self.tparams.contains(&*node_text(a, self.src))
                         })
                 });
+        // The methods the `impl` writes, for `.w`.
+        let mut written_methods = Vec::new();
         // A `cfg` above a method, or an inner one of the body.
         let (mut cfg, mut cfg_body) = (false, false);
         for i in 0..body.child_count() {
@@ -2758,6 +2978,7 @@ impl Ex<'_> {
                 let name = field_text(m, "name", self.src);
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
+                written_methods.push((name.to_string(), on));
                 let seen_by = (0..m.child_count())
                     .filter_map(|i| m.child(i))
                     .find(|c| c.kind() == "visibility_modifier")
@@ -2798,7 +3019,57 @@ impl Ex<'_> {
                 if scoped {
                     mods.push(format!(".s\t{type_name}.{name}"));
                 }
+                if trait_.is_some() && rs_delegates(m, type_name, &name, self.src) {
+                    mods.push(format!(".r\t{type_name}.{name}"));
+                }
             }
+        }
+        // `.w`: a trait's `impl` as the wrapper check reads it: whether the type is written from
+        // `std`, whether it is a type parameter (`1`, `impl<T> Tr for T`) or a reference to one
+        // (`2`, `for &T`), its methods, and the bounds of the parameter behind the wrappers.
+        if let (Some(tr), Some(t)) = (&trait_, n.child_by_field_name("type")) {
+            let mut inner = t;
+            while inner.kind() == "reference_type"
+                && let Some(x) = inner.child_by_field_name("type")
+            {
+                inner = x;
+            }
+            let std = u8::from(rs_std_path(&node_text(inner, self.src)));
+            let param = |x: Node<'_>| {
+                x.kind() == "type_identifier" && self.tparams.contains(&*node_text(x, self.src))
+            };
+            let blanket = match (param(t), param(inner)) {
+                (true, _) => 1,
+                (_, true) => 2,
+                _ => 0,
+            };
+            // A reference gives a wrapper only what takes `self` by value.
+            let methods: Vec<&str> = written_methods
+                .iter()
+                .filter(|(_, on)| blanket != 2 || *on == 'v')
+                .map(|(m, _)| m.as_str())
+                .collect();
+            let methods = methods.join(",");
+            let mut arg = inner;
+            while let Some(x) = rs_behind(arg, self.src) {
+                arg = x;
+            }
+            let bounds: Vec<String> = rs_bounds(&[Some(n)], self.src)
+                .get(&*node_text(arg, self.src))
+                .into_iter()
+                .flatten()
+                .filter(|b| {
+                    !matches!(
+                        b.kind(),
+                        "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
+                    ) && !rs_std_path(&node_text(**b, self.src))
+                })
+                .map(|b| rust_type_name(Some(*b), self.src))
+                .collect();
+            let bounds = bounds.join(",");
+            self.b.res.rs_mods.push(format!(
+                ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}\t{bounds}"
+            ));
         }
     }
 
@@ -2874,9 +3145,7 @@ impl Ex<'_> {
             if key.is_empty() {
                 key = self.method_bound(f, i);
             }
-            let pointer = wrapped && !key.is_empty() && !key.starts_with('\x02');
-            let pointer = if pointer { "\x02" } else { "" };
-            return Some(format!("\x04{pointer}{key}"));
+            return Some(format!("\x04{}", rs_mark(wrapped, &key)));
         }
         let ty = self.field_types.get(&at).filter(|t| !t.is_empty()).cloned();
         // A declared field of a type that does not bind (`HashMap`, a clash): no edge.

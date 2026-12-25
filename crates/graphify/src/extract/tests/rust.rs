@@ -5810,3 +5810,476 @@ fn test_rust_pub_crate_method_stops_at_its_package() {
     assert!(has_edge(&got, "inner()", "calls", "T.t()"));
     assert!(!has_edge(&got, "out()", "calls", "Pg.own()"));
 }
+
+// D-412 (#751): a corpus trait on a guard comes before the method of the type inside.
+#[test]
+fn test_rust_trait_on_a_guard_comes_before_the_inner_method() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} pub fn get(&self) {} }\n",
+    );
+    let ext = (
+        "src/ext.rs",
+        "use std::sync::MutexGuard;\npub trait G { fn flush(&mut self); }\nimpl<T> G for MutexGuard<'_, T> { fn flush(&mut self) {} }\n",
+    );
+    let head = "use std::sync::{Mutex, MutexGuard};\nuse crate::db::Pg;\nuse crate::ext::G;\n";
+    let chain = "pub struct S { db: Mutex<Pg> }\nimpl S { pub fn go(&self) { self.db.lock().unwrap().METHOD(); } }\n";
+    for (app, want) in [
+        (chain.replace("METHOD", "flush"), vec![]),
+        (chain.replace("METHOD", "get"), vec!["src/db.rs"]),
+        (
+            "fn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n".to_string(),
+            vec![],
+        ),
+    ] {
+        let app = format!("{head}{app}");
+        let files = [lib, db, ext, ("src/app.rs", app.as_str())];
+        let mut got = call_files(&files, "S.go()");
+        got.extend(call_files(&files, "go()"));
+        assert_eq!(got, want, "{app}");
+    }
+}
+
+// D-412 (#751): a trait method that calls `self.m()` shows that the outside type has its own `m`.
+#[test]
+fn test_rust_delegating_impl_of_an_outside_type_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod http;\npub mod app;\n");
+    let app = (
+        "src/app.rs",
+        "use reqwest::Client;\nuse crate::http::Http;\npub fn go(client: Client) { client.get(); }\n",
+    );
+    for (body, want) in [
+        ("self.get();", vec![]),
+        ("Client::get(self);", vec![]),
+        ("reqwest::Client::get(&self);", vec![]),
+        ("Self::get(self);", vec![]),
+        ("Http::get(self);", vec!["src/http.rs"]),
+        ("self.inner.get();", vec!["src/http.rs"]),
+        ("self.send();", vec!["src/http.rs"]),
+    ] {
+        let http = format!(
+            "use reqwest::Client;\npub trait Http {{ fn get(&self); }}\nimpl Http for Client {{ fn get(&self) {{ {body} }} }}\n"
+        );
+        let files = [lib, ("src/http.rs", http.as_str()), app];
+        assert_eq!(call_files(&files, "go()"), want, "{body}");
+    }
+}
+
+// D-413 (#751): a `use` through a name that another `use` binds, and one in a block.
+#[test]
+fn test_rust_use_through_a_used_name_or_in_a_block() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod fake;\npub mod other;\npub mod app;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\npub trait Repo { fn flush(&self); }\nimpl Repo for Pg { fn flush(&self) {} }\n",
+    );
+    let fake = ("src/fake.rs", "pub struct Pg;\n");
+    // The inherent method of another file, which `rustc` takes before the trait's.
+    let other = (
+        "src/other.rs",
+        "use crate::db;\nuse db::Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for (app, want) in [
+        (
+            "use crate::db::{Pg, Repo};\nfn go(p: Pg) { p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+        (
+            "use crate::db;\nuse db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+        (
+            "use crate::db;\nfn go() { use crate::fake as db; let p: db::Pg = make(); p.flush(); }\n",
+            vec![],
+        ),
+        (
+            "use crate::db;\nfn go() { let p: db::Pg = make(); p.flush(); }\n",
+            vec!["src/other.rs"],
+        ),
+    ] {
+        let files = [lib, db, fake, other, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), want, "{app}");
+    }
+}
+
+// D-412 (#751): a type that a macro in a function body declares hides the one outside.
+#[test]
+fn test_rust_type_declared_by_a_macro_in_a_body_hides_the_outer_one() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Row;\nimpl Row { pub fn save(&self) {} }\n",
+    );
+    for (body, want) in [
+        ("mk! { struct Row; }", vec![]),
+        ("mk!(Row);", vec![]),
+        ("if a { mk! { struct Row(u8); } }", vec!["src/db.rs"]),
+        ("println!(\"{}\", Row);", vec!["src/db.rs"]),
+        ("trace!(n = 1);", vec!["src/db.rs"]),
+    ] {
+        let app =
+            format!("use crate::db::Row;\nfn go() {{ {body} let r: Row = make(); r.save(); }}\n");
+        let files = [lib, db, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, "go()"), want, "{body}");
+    }
+}
+
+// D-413 (#751): a `use` under `cfg` says nothing about what a later `use` through its name means.
+#[test]
+fn test_rust_use_through_a_cfg_name_makes_no_edge() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for (head, want) in [
+        (
+            "#[cfg(test)] use crate::db as m;\n#[cfg(not(test))] use sqlx_pg as m;\n",
+            vec![],
+        ),
+        (
+            "#[cfg(loom)] use loom::m;\n#[cfg(not(loom))] use crate::db as m;\n",
+            vec![],
+        ),
+        ("#[cfg(test)]\n// mock\nuse crate::db as m;\n", vec![]),
+        ("use crate::db as m;\nuse sqlx_pg as m;\n", vec![]),
+        (
+            "#[cfg(test)] mod t {}\nuse crate::db as m;\n",
+            vec!["src/db.rs"],
+        ),
+    ] {
+        let app = format!("{head}use m::Pg;\nfn go(p: &Pg) {{ p.flush(); }}\n");
+        let files = [lib, db, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, "go()"), want, "{head}");
+    }
+}
+
+// D-412 (#751): an `impl` on a pointer is none of a guard's, and the other way round.
+#[test]
+fn test_rust_wrapper_impl_counts_only_for_its_kind_of_wrapper() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let head = "use std::sync::{Arc, Mutex, MutexGuard};\nuse crate::db::Pg;\nuse crate::ext::G;\n";
+    let chain = "pub struct S { db: TY }\nimpl S { pub fn go(&self) { self.db.lock().unwrap().flush(); } }\n";
+    for (on, app, binds) in [
+        ("Arc<T>", chain.replace("TY", "Mutex<Pg>"), true),
+        ("Box<T>", chain.replace("TY", "Arc<Mutex<Pg>>"), true),
+        ("Box<T>", chain.replace("TY", "Mutex<Box<Pg>>"), false),
+        (
+            "MutexGuard<'_, T>",
+            chain.replace("TY", "Mutex<Box<Pg>>"),
+            false,
+        ),
+        (
+            "MutexGuard<'_, T>",
+            "fn go(p: Arc<Pg>) { p.flush(); }\n".to_string(),
+            true,
+        ),
+        (
+            "Arc<T>",
+            "fn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n".to_string(),
+            true,
+        ),
+        (
+            "MutexGuard<'_, T>",
+            "fn go(p: Box<MutexGuard<'_, Pg>>) { p.flush(); }\n".to_string(),
+            false,
+        ),
+        (
+            "Arc<T>",
+            "fn go(p: &Arc<Pg>) { p.flush(); }\n".to_string(),
+            false,
+        ),
+    ] {
+        let ext = format!(
+            "use std::sync::{{Arc, MutexGuard}};\npub trait G {{ fn flush(&self); }}\nimpl<T> G for {on} {{ fn flush(&self) {{}} }}\n"
+        );
+        let app = format!("{head}{app}");
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", &app)];
+        let mut got = call_files(&files, "S.go()");
+        got.extend(call_files(&files, "go()"));
+        assert_eq!(got.contains(&"src/db.rs".to_string()), binds, "{on}: {app}");
+    }
+}
+
+// D-412 (#751): a guard's `impl` takes the method from the trait's default, also a blanket one.
+#[test]
+fn test_rust_trait_default_on_a_wrapper_comes_before_the_inner_method() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} pub fn get(&self) {} }\n",
+    );
+    let chain = "pub struct S { db: Mutex<Pg> }\nimpl S { pub fn go(&self) { self.db.lock().unwrap().METHOD(); } }\n";
+    let guard = "fn go(g: MutexGuard<'_, Pg>) { g.METHOD(); }\n";
+    let arc = "fn go(g: Arc<Pg>) { g.METHOD(); }\n";
+    let tr = "pub trait G { fn flush(&self) {} fn get() {} }\n";
+    let nested = format!("mod m {{ {tr} }}\npub use m::G;\n");
+    for (ext, app) in [
+        (format!("{tr}impl<T> G for MutexGuard<'_, T> {{}}\n"), guard),
+        (format!("{tr}impl<T> G for MutexGuard<'_, T> {{}}\n"), chain),
+        (format!("{tr}impl G for Arc<Pg> {{}}\n"), arc),
+        (
+            format!("{tr}mod m {{ impl<T> super::G for MutexGuard<'_, T> {{}} }}\n"),
+            guard,
+        ),
+        (
+            format!("{nested}impl<T> G for MutexGuard<'_, T> {{}}\n"),
+            guard,
+        ),
+        (
+            format!("{tr}use self::G as H;\nimpl<T> H for MutexGuard<'_, T> {{}}\n"),
+            guard,
+        ),
+        (format!("{tr}impl<T> G for T {{}}\n"), guard),
+        (format!("{tr}impl<T> G for T {{}}\n"), arc),
+    ] {
+        let ext = format!("use std::sync::{{Arc, MutexGuard}};\n{ext}");
+        // `get` takes no `self`, so no method call reaches it.
+        for (method, want) in [("flush", vec![]), ("get", vec!["src/db.rs"])] {
+            let app = format!(
+                "use std::sync::{{Arc, Mutex, MutexGuard}};\nuse crate::db::Pg;\nuse crate::ext::G;\n{}",
+                app.replace("METHOD", method)
+            );
+            let files = [lib, db, ("src/ext.rs", ext.as_str()), ("src/app.rs", &app)];
+            let mut got = call_files(&files, "S.go()");
+            got.extend(call_files(&files, "go()"));
+            assert_eq!(got, want, "{ext}{app}");
+        }
+    }
+}
+
+// D-412 (#751): the wrapper is told by the `impl`'s file, through aliases and past namesakes.
+#[test]
+fn test_rust_wrapper_impl_is_read_through_aliases_and_past_namesakes() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod git;\npub mod ty;\npub mod ext;\npub mod app;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let git = ("src/git.rs", "pub struct Ref;\n");
+    let ty = (
+        "src/ty.rs",
+        "use std::sync::MutexGuard;\nuse crate::db::Pg;\npub type DbGuard<'a> = MutexGuard<'a, Pg>;\npub type Held<'a> = DbGuard<'a>;\n",
+    );
+    let imp = "{ fn flush(&self) {} }";
+    let cell = "fn go(g: Ref<'_, Pg>) { g.flush(); }\n";
+    let guard = "fn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n";
+    for (ext, app, binds) in [
+        (
+            format!("impl<T> G for std::cell::Ref<'_, T> {imp}"),
+            cell,
+            false,
+        ),
+        (
+            format!("use std::cell::Ref;\nimpl<T> G for Ref<'_, T> {imp}"),
+            cell,
+            false,
+        ),
+        (
+            format!(
+                "use std::sync::MutexGuard;\ntype Db<'a> = MutexGuard<'a, u8>;\nimpl G for Db<'_> {imp}"
+            ),
+            guard,
+            false,
+        ),
+        (
+            format!("use crate::ty::DbGuard;\nimpl G for DbGuard<'_> {imp}"),
+            guard,
+            false,
+        ),
+        (
+            format!("use crate::ty::Held as H;\nimpl G for H<'_> {imp}"),
+            guard,
+            false,
+        ),
+        (
+            format!("use std::sync::MutexGuard as M;\nimpl<T> G for M<'_, T> {imp}"),
+            guard,
+            false,
+        ),
+        // The corpus's own `Ref` is not the `std` one.
+        (
+            format!("use crate::git::Ref;\nimpl G for Ref {imp}"),
+            cell,
+            true,
+        ),
+        (
+            format!("pub struct Cow;\nimpl G for Cow {imp}"),
+            guard,
+            true,
+        ),
+    ] {
+        let ext = format!("pub trait G {{ fn flush(&self); }}\n{ext}\n");
+        let app = format!(
+            "use std::cell::Ref;\nuse std::sync::MutexGuard;\nuse crate::db::Pg;\nuse crate::ext::G;\n{app}"
+        );
+        let files = [lib, db, git, ty, ("src/ext.rs", &ext), ("src/app.rs", &app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{ext}");
+    }
+}
+
+// D-412 (#751): the block's macro hides a bare name that nothing of the file declares, too.
+#[test]
+fn test_rust_type_declared_by_a_macro_in_a_body_hides_an_unimported_one() {
+    let lib = ("src/lib.rs", "pub mod rows;\npub mod app;\n");
+    let rows = (
+        "src/rows.rs",
+        "table! { struct Row; }\nimpl Row { pub fn save(&self) {} }\n",
+    );
+    for (body, want) in [("mk! { struct Row; }", vec![]), ("", vec!["src/rows.rs"])] {
+        let app = format!("fn go() {{ {body} let r: Row = make(); r.save(); }}\n");
+        let files = [lib, rows, ("src/app.rs", app.as_str())];
+        assert_eq!(call_files(&files, "go()"), want, "{body}");
+    }
+}
+
+// D-412 (#751): an `impl` on a wrapper takes a call only when `rustc` can pick it there: not from
+// its own trait's method, past an unmet bound, or for a trait the caller cannot name.
+#[test]
+fn test_rust_wrapper_impl_takes_no_call_it_cannot_answer() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod ext;\npub mod app;\npub mod store;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn close(&self) {} pub fn flush(&self) {} }\n",
+    );
+    let store = (
+        "src/store.rs",
+        "pub trait Store { fn get(&self); }\npub trait StoreExt: Store { fn get_all(&self) {} }\nimpl<T: Store + ?Sized> StoreExt for T {}\npub trait Repo { fn find(&self); fn find_all(&self) { self.find() } }\nimpl<T: Repo + ?Sized> Repo for std::sync::Arc<T> { fn find(&self) {} }\n",
+    );
+    let ext = (
+        "src/ext.rs",
+        "pub trait Service { fn close(&self) {} }\nimpl<S: Service + ?Sized> Service for Box<S> {}\npub trait Sink { fn flush(&self) {} }\nimpl<T: Clone> Sink for T {}\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use std::sync::{Arc, Mutex};\nuse crate::db::Pg;\nuse crate::store::{Repo, StoreExt};\nuse crate::ext::Service;\nfn generic<T: StoreExt>(s: Arc<T>) { s.get_all(); }\nfn boxed(s: Box<dyn StoreExt>) { s.get_all(); }\nfn locked(s: Mutex<Box<dyn StoreExt>>) { s.lock().unwrap().get_all(); }\npub struct S { s: Arc<dyn StoreExt>, m: Mutex<Box<dyn StoreExt>> }\nimpl S { fn field(&self) { self.s.get_all(); } fn chain(&self) { self.m.lock().unwrap().get_all(); } }\nfn all(r: Arc<dyn Repo>) { r.find_all(); }\nfn find(r: Arc<dyn Repo>) { r.find(); }\nfn close(p: Arc<Pg>) { p.close(); }\nfn flush(p: Arc<Pg>) { p.flush(); }\n",
+    );
+    let files = [lib, db, store, ext, app];
+    for (caller, want) in [
+        ("generic()", "src/store.rs"),
+        ("boxed()", "src/store.rs"),
+        ("S.field()", "src/store.rs"),
+        ("S.chain()", "src/store.rs"),
+        ("all()", "src/store.rs"),
+        ("find()", "src/store.rs"),
+        ("close()", "src/db.rs"),
+        ("flush()", "src/db.rs"),
+    ] {
+        assert_eq!(call_files(&files, caller), [want], "{caller}");
+    }
+}
+
+// D-412 (#751): a bound that is met, or a trait that the caller can name, still takes the call.
+#[test]
+fn test_rust_wrapper_impl_with_a_met_bound_takes_the_call() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let g = "pub trait G { fn flush(&self) {} }\n";
+    let base = "use std::sync::Arc;\nuse crate::db::Pg;\npub trait B {}\n";
+    let app = "use std::sync::Arc;\nuse crate::db::Pg;\nuse crate::ext::G;\nfn go(p: Arc<Pg>) { p.flush(); }\n";
+    let glob = "use std::sync::Arc;\nuse crate::db::Pg;\nuse crate::ext::*;\nfn go(p: Arc<Pg>) { p.flush(); }\n";
+    for (ext, app, binds) in [
+        ("impl<T: B> G for Arc<T> {}", app, true),
+        ("impl<T: B> G for Arc<T> {}\nimpl B for Pg {}", app, false),
+        (
+            "impl<T> G for Arc<T> where T: B {}\nimpl<T: Clone> B for T {}",
+            app,
+            false,
+        ),
+        ("impl<T: B> G for T {}", app, true),
+        ("impl<T: B> G for T {}\nimpl<T> B for Arc<T> {}", app, false),
+        ("impl<T: std::io::Read> G for Arc<T> {}", app, false),
+        ("impl<T> G for T {}", glob, false),
+    ] {
+        let ext = format!("{base}{g}{ext}\n");
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{ext}");
+    }
+}
+
+// D-412 (#751): `impl<T> Tr for &T` comes before the deref, but only for a method that takes
+// `self` by value.
+#[test]
+fn test_rust_reference_impl_takes_a_by_value_call_on_a_wrapper() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let app = "use std::sync::MutexGuard;\nuse crate::db::Pg;\nuse crate::ext::G;\nfn go(p: MutexGuard<'_, Pg>) { p.flush(); }\n";
+    for (ext, binds) in [
+        (
+            "pub trait G: Sized { fn flush(self) {} }\nimpl<T> G for &T {}",
+            false,
+        ),
+        (
+            "pub trait G { fn flush(self); }\nimpl<T> G for &T { fn flush(self) {} }",
+            false,
+        ),
+        (
+            "pub trait G { fn flush(&self) {} }\nimpl<T> G for &T {}",
+            true,
+        ),
+        (
+            "pub trait G { fn flush(&self); }\nimpl<T> G for &T { fn flush(&self) {} }",
+            true,
+        ),
+    ] {
+        let files = [lib, db, ("src/ext.rs", ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{ext}");
+    }
+}
+
+// D-413 (#751): a long `use` head is not copied into each `use` that goes through it.
+#[test]
+fn test_rust_long_use_head_is_not_copied_into_every_use() {
+    let mut src = format!("use crate::{} as z;\n", "a".repeat(10_000));
+    for i in 0..1000 {
+        src.push_str(&format!("use z::b{i};\n"));
+    }
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).unwrap();
+    let facts: usize = r.rs_mods.iter().map(String::len).sum();
+    assert!(facts < 4 * src.len(), "{facts} for {}", src.len());
+}
+
+// D-412 (#751): the type of a file's wrapper `impl`s is looked up once, not once for each through
+// every glob of the file that it comes from.
+#[test]
+fn test_rust_wrapper_namesake_of_many_impls_is_looked_up_once() {
+    let n = 3000;
+    let b = "pub use crate::c::*;\n".repeat(n);
+    let mut d = "use crate::b::Arc;\n".to_string();
+    for i in 0..n {
+        d.push_str(&format!("impl T{i} for Arc {{}}\n"));
+    }
+    let files = [
+        ("src/lib.rs", "pub mod b;\npub mod c;\npub mod d;\n"),
+        ("src/b.rs", b.as_str()),
+        ("src/c.rs", "pub struct Arc;\n"),
+        ("src/d.rs", d.as_str()),
+    ];
+    let start = std::time::Instant::now();
+    run(&files);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}

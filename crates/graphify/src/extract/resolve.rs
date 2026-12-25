@@ -41,8 +41,9 @@ use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV, RS_POINTER_METHODS,
-    RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path, rust_builtin,
+    RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
+    RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path,
+    rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -3336,10 +3337,26 @@ struct RsCrates {
     rebound: HashSet<(String, String)>,
     /// The ids that two definitions share (`fn f` and `mod t { fn f }`).
     twice: HashSet<String>,
-    /// The method names that an `impl` of the corpus gives `Arc`, `Rc` or `Box`.
+    /// A file and a name that a `type` of it declares.
+    aliases: HashSet<(String, String)>,
+    /// A name and what a `type` or a `use .. as` of the corpus makes it stand for.
+    renames: Vec<(String, String)>,
+    /// A default method that takes `self` to each trait that has it, and how it takes `self`.
+    default_traits: HashMap<String, Vec<(String, char)>>,
+    /// Each `impl` of a trait, with its file.
+    trait_impls: Vec<(String, RsTraitImpl)>,
+    /// The method names that an inherent `impl` of the corpus gives `Arc`, `Rc` or `Box`.
     pointer_methods: HashSet<String>,
+    /// A method name to the [`RsCrates::trait_impls`] that write it on a wrapper.
+    written: HashMap<String, Vec<usize>>,
+    /// A trait name to the [`RsCrates::trait_impls`] of it on a wrapper or on every type.
+    of_trait: HashMap<String, Vec<usize>>,
+    /// A type and a trait that an `impl` of that type gives it.
+    concrete: HashSet<(String, String)>,
     /// D-410: a method id to its file, `T.m` and each `impl` that gives it.
     methods: HashMap<String, (String, String, Vec<RsImpl>)>,
+    /// The methods of a trait's `impl` that call the type's own method of their name.
+    delegates: HashSet<String>,
     /// A file and a type it declares.
     types: HashSet<(String, String)>,
     /// A type name to the files that declare it.
@@ -3381,6 +3398,41 @@ struct RsUse {
     cfg: bool,
     /// The module path of a name out of the crate.
     root: String,
+}
+
+/// The wrapper kinds of each name that `edges` lead to from `todo`, the start names and kinds.
+fn rs_spread<'a>(
+    mut todo: Vec<(&'a str, u8)>,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashMap<&'a str, u8> {
+    let mut kinds: HashMap<&str, u8> = HashMap::new();
+    while let Some((name, kind)) = todo.pop() {
+        let at = kinds.entry(name).or_default();
+        if *at | kind != *at {
+            *at |= kind;
+            todo.extend(edges.get(name).into_iter().flatten().map(|n| (*n, kind)));
+        }
+    }
+    kinds
+}
+
+/// The `.w` fact of an `impl Tr for T`.
+struct RsTraitImpl {
+    ty: String,
+    of: String,
+    /// The type is written from `std`.
+    std: bool,
+    /// 1: the type is a type parameter, so every type and every wrapper. 2: it is a reference to
+    /// one (`&T`), which reaches a wrapper only by a method that takes `self` by value.
+    blanket: u8,
+    methods: Vec<String>,
+    /// The traits that the type parameter must have: the type itself when `blanket`, else the one
+    /// inside the wrapper.
+    bounds: Vec<String>,
+    /// The wrapper kinds it is on, and `of` with each name `of` may be renamed from; both set by
+    /// [`RsCrates::wrapper_methods`].
+    kinds: u8,
+    traits: Vec<String>,
 }
 
 /// The methods a `derive` gives.
@@ -3460,12 +3512,6 @@ impl RsCrates {
             }
             me.mount(r, corpus);
             me.impls(r);
-            me.pointer_methods.extend(r.nodes.iter().filter_map(|n| {
-                let m = ["Arc.", "Rc.", "Box."]
-                    .iter()
-                    .find_map(|p| n.label.strip_prefix(p))?;
-                Some(m.strip_suffix("()")?.to_string())
-            }));
             let mut seen = HashSet::new();
             for d in &r.defs {
                 if !seen.insert(&d.id) {
@@ -3502,12 +3548,204 @@ impl RsCrates {
                 }
             }
         }
+        for (label, ids) in &me.by_label {
+            if let Some(("Arc" | "Rc" | "Box", m)) = label.split_once('.')
+                && ids.iter().any(|id| {
+                    let impls = me.methods.get(id).map(|(.., v)| v);
+                    impls.is_some_and(|v| v.iter().any(|i| i.of.is_empty()))
+                })
+            {
+                me.pointer_methods.insert(m.to_string());
+            }
+        }
+        me.wrapper_methods(corpus);
         me
+    }
+
+    /// Reads which trait `impl`s are on a wrapper, and indexes what they give it. A wrapper is a
+    /// name of [`RS_DEREF_TYPES`], or one that stands for such a name, unless the file of the
+    /// `impl` means a corpus type.
+    // ponytail: by kind, not by type: an `impl` on `Cow` also takes a call through a guard. Mark
+    // each wrapper in the key if a corpus loses an edge to it.
+    fn wrapper_methods(&mut self, corpus: &Corpus) {
+        let mut impls = std::mem::take(&mut self.trait_impls);
+        let mut stands_for: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut named_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, of) in &self.renames {
+            stands_for.entry(name).or_default().push(of);
+            named_by.entry(of).or_default().push(name);
+        }
+        let std_types = RS_DEREF_TYPES.iter().map(|t| match *t {
+            "Arc" | "Rc" | "Box" => (*t, RS_POINTER),
+            _ => (*t, RS_OTHER_DEREF),
+        });
+        let kinds = rs_spread(std_types.collect(), &named_by);
+        // One lookup for each file and name: many `impl`s of one file take the same `use`.
+        let mut own: HashMap<(String, String), bool> = HashMap::new();
+        for (at, (file, i)) in impls.iter_mut().enumerate() {
+            i.kinds = match kinds.get(i.ty.as_str()) {
+                _ if i.blanket != 0 => RS_POINTER | RS_OTHER_DEREF,
+                Some(k)
+                    if i.std
+                        || !*own
+                            .entry((file.clone(), i.ty.clone()))
+                            .or_insert_with(|| self.corpus_type(file, &i.ty, corpus)) =>
+                {
+                    *k
+                }
+                // The corpus's own `Arc`: what its `impl` writes is the pointer's.
+                _ if matches!(i.ty.as_str(), "Arc" | "Rc" | "Box") => RS_POINTER,
+                _ => 0,
+            };
+            if i.blanket == 0 {
+                self.concrete.insert((i.ty.clone(), i.of.clone()));
+            }
+            // A `type` or `use .. as` chain of 16 names at most.
+            i.traits = vec![i.of.clone()];
+            let mut next = 0;
+            while next < i.traits.len() && i.traits.len() < 16 {
+                for of in stands_for
+                    .get(i.traits[next].as_str())
+                    .into_iter()
+                    .flatten()
+                {
+                    if !i.traits.iter().any(|t| t == of) {
+                        i.traits.push((*of).to_string());
+                    }
+                }
+                next += 1;
+            }
+            if i.kinds != 0 {
+                for t in &i.traits {
+                    self.of_trait.entry(t.clone()).or_default().push(at);
+                }
+                for m in &i.methods {
+                    self.written.entry(m.clone()).or_default().push(at);
+                }
+            }
+        }
+        self.trait_impls = impls;
+    }
+
+    /// Whether the receiver of `m`, of the type `ty` behind wrappers of `kinds`, has `m` on a
+    /// wrapper before `rustc` derefs to the method `tgt` of `ty`: an inherent `impl` of a corpus
+    /// pointer, or an `impl` of another trait whose bounds hold.
+    fn wrapper_takes(
+        &self,
+        kinds: u8,
+        ty: &str,
+        m: &str,
+        tgt: &str,
+        caller: &str,
+        near: &[(&str, &str)],
+    ) -> bool {
+        if kinds & RS_POINTER != 0 && self.pointer_methods.contains(m) {
+            return true;
+        }
+        let written = self.written.get(m).into_iter().flatten();
+        let defaults = self
+            .default_traits
+            .get(m)
+            .into_iter()
+            .flatten()
+            .flat_map(|(tr, on)| {
+                let impls = self.of_trait.get(tr).into_iter().flatten();
+                impls.filter(move |at| *on == 'v' || self.trait_impls[**at].1.blanket != 2)
+            });
+        let mut memo = HashMap::new();
+        written.chain(defaults).any(|at| {
+            let (file, i) = &self.trait_impls[*at];
+            i.kinds & kinds != 0
+                // The same trait's method: right whichever `Self` `rustc` picks.
+                && !i.traits.iter().any(|tr| {
+                    let key = (tr.clone(), m.to_string());
+                    ty == tr
+                        || self.methods.get(tgt).is_some_and(|(.., v)| v.iter().any(|x| x.of == *tr))
+                        || self.default_ids.get(&key).is_some_and(|d| d.iter().any(|d| d.0 == tgt))
+                })
+                // A blanket one only of a trait that the caller can name.
+                && (i.blanket == 0 || self.may_name(caller, file, &i.traits, near))
+                && self.meets(i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
+        })
+    }
+
+    /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
+    /// nothing of it can bring the name: no declaration, `use`, glob or item macro.
+    fn may_name(&self, caller: &str, from: &str, traits: &[String], near: &[(&str, &str)]) -> bool {
+        caller == from
+            || self.globs.contains_key(caller)
+            || self.macros.contains(caller)
+            || near
+                .iter()
+                .any(|(_, n)| *n == "*" || traits.iter().any(|t| t == n))
+            || traits.iter().any(|t| {
+                let key = (caller.to_string(), t.clone());
+                self.types.contains(&key) || self.named.contains_key(&key)
+            })
+    }
+
+    /// Whether every trait of `bounds` holds for `ty` (`wrapper`: for a wrapper of `kinds` around
+    /// it). A trait out of the corpus may hold for any type.
+    fn meets<'a>(
+        &'a self,
+        wrapper: bool,
+        kinds: u8,
+        ty: &str,
+        bounds: &'a [String],
+        memo: &mut HashMap<(bool, &'a str), bool>,
+    ) -> bool {
+        bounds.iter().all(|b| {
+            if !self.type_files.contains_key(b) || !wrapper && ty == b {
+                return true;
+            }
+            if let Some(known) = memo.get(&(wrapper, b.as_str())) {
+                return *known;
+            }
+            // Too long a chain of bounds is not followed.
+            if memo.len() >= 64 {
+                return true;
+            }
+            // A cycle of bounds holds for nothing.
+            memo.insert((wrapper, b), false);
+            let held = !wrapper && self.concrete.contains(&(ty.to_string(), b.clone()))
+                || self.of_trait.get(b).into_iter().flatten().any(|at| {
+                    let i = &self.trait_impls[*at].1;
+                    let on = match wrapper {
+                        true => i.kinds & kinds != 0 && i.blanket != 2,
+                        false => i.blanket == 1,
+                    };
+                    on && self.meets(i.blanket != 0, kinds, ty, &i.bounds, memo)
+                });
+            memo.insert((wrapper, b), held);
+            held
+        })
+    }
+
+    /// Whether `ty` in `file` is for certain a type that the corpus declares, not a `std` one of
+    /// its name: the file declares it, or its one `use` of the name leads to a declaration.
+    fn corpus_type(&self, file: &str, ty: &str, corpus: &Corpus) -> bool {
+        let key = (file.to_string(), ty.to_string());
+        if self.types.contains(&key) {
+            return !self.aliases.contains(&key);
+        }
+        let Some([u]) = self.uses.get(&key).map(Vec::as_slice) else {
+            return false;
+        };
+        let at = match u.path.is_empty() {
+            true if self.in_corpus(&u.root) => &u.root,
+            _ => &u.path,
+        };
+        !u.cfg
+            && !at.is_empty()
+            && self
+                .find_type(file, at, &u.orig, corpus)
+                .is_some_and(|f| !f.is_empty() && f.is_disjoint(&self.aliases))
     }
 
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
     fn impls(&mut self, r: &Result) {
         let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
+        let mut delegating: HashSet<&str> = HashSet::new();
         for m in &r.rs_mods {
             let mut p = m.split('\t');
             match (p.next(), p.next()) {
@@ -3546,6 +3784,39 @@ impl RsCrates {
                     if let Some(i) = of.get_mut(label).and_then(|v| v.last_mut()) {
                         i.owner = Some(key.to_string());
                     }
+                }
+                (Some(".r"), Some(label)) => {
+                    delegating.insert(label);
+                }
+                (Some(".y"), Some(name)) => {
+                    let of = p.next().unwrap_or("").to_string();
+                    if p.next() == Some("1") {
+                        self.aliases.insert((r.file.clone(), name.to_string()));
+                    }
+                    self.renames.push((name.to_string(), of));
+                }
+                (Some(".D"), Some(tr)) => {
+                    let m = p.next().unwrap_or("").to_string();
+                    let on = p.next().and_then(|s| s.chars().next()).unwrap_or('n');
+                    let traits = self.default_traits.entry(m).or_default();
+                    traits.push((tr.to_string(), on));
+                }
+                (Some(".w"), Some(ty)) => {
+                    let list = |s: Option<&str>| {
+                        let s = s.unwrap_or("").split_terminator(',');
+                        s.map(str::to_string).collect::<Vec<_>>()
+                    };
+                    let i = RsTraitImpl {
+                        ty: ty.to_string(),
+                        of: p.next().unwrap_or("").to_string(),
+                        std: p.next() == Some("1"),
+                        blanket: p.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                        methods: list(p.next()),
+                        bounds: list(p.next()),
+                        kinds: 0,
+                        traits: Vec::new(),
+                    };
+                    self.trait_impls.push((r.file.clone(), i));
                 }
                 (Some(".P"), Some(name)) => {
                     self.procs.insert((r.file.clone(), name.to_string()));
@@ -3614,6 +3885,9 @@ impl RsCrates {
                 let ids = self.by_label.entry(label.to_string()).or_default();
                 if !contains(ids, &n.id) {
                     ids.push(n.id.to_string());
+                }
+                if delegating.contains(label) {
+                    self.delegates.insert(n.id.to_string());
                 }
                 self.methods.insert(
                     n.id.to_string(),
@@ -3850,7 +4124,7 @@ impl RsCrates {
         near: &[(&str, &str)],
         corpus: &Corpus,
     ) -> String {
-        let recv = recv.trim_start_matches(['\x02', '\x04', '\x07']);
+        let recv = recv.trim_start_matches(['\x02', '\x0e', '\x0f', '\x04', '\x07']);
         let (from, ty) = recv.rsplit_once('\x01').unwrap_or(("", recv));
         let head = from.trim_start_matches(['*', ':']);
         let head = head.split("::").next().unwrap_or("");
@@ -3905,6 +4179,7 @@ impl RsCrates {
                 }
         };
         if !same
+            || self.delegates.contains(id)
             || !impls.iter().any(|i| {
                 i.on != 'n'
                     && (i.of.is_empty() || self.trait_seen(caller, file, &i.of, near, corpus))
@@ -5535,12 +5810,14 @@ impl<'a> Binder<'a, '_> {
                         continue;
                     }
                 }
+                // Rust: the wrapper kinds of a receiver whose type was looked up.
+                let mut behind = 0;
                 if tgt.is_empty() && !typed.is_empty() {
                     // Rust: `module\x01Type`, the type the file imports through the path of `module`.
-                    // Rust: `\x02` marks a type behind `Arc`, `Rc` or `Box`. A method that the
-                    // corpus implements on one of them is the pointer's, not the type's.
-                    let wrapped = typed.starts_with('\x02');
-                    let typed = typed.trim_start_matches('\x02');
+                    // Rust: `\x02` marks a type behind a `std` type that derefs ([`rs_unmark`]).
+                    // A method that the corpus implements on such a wrapper is the wrapper's, not
+                    // the type's.
+                    let (kinds, typed) = rs_unmark(&typed);
                     let (hint, typed) = typed.split_once('\x01').unwrap_or(("", typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
@@ -5595,15 +5872,12 @@ impl<'a> Binder<'a, '_> {
                         })
                         .filter(|t| !t.is_empty())
                         .collect();
-                    // Rust: a pointer's own method, or one `rustc` may not pick, binds to
-                    // nothing, by type or by name.
+                    // Rust: a wrapper with no type inside binds to nothing, by type or by name.
                     let rust = langfamily::of(&r.file) == "rust";
-                    if rust
-                        && wrapped
-                        && (typed.is_empty() || self.rs_crates.pointer_methods.contains(&c.callee))
-                    {
+                    if rust && kinds != 0 && typed.is_empty() {
                         continue;
                     }
+                    behind = if rust { kinds } else { 0 };
                     // Rust: two `impl`s give the type the method: neither is picked, by type or
                     // by name.
                     if rust
@@ -5629,6 +5903,15 @@ impl<'a> Binder<'a, '_> {
                 if rs_typed && tgt.is_empty() {
                     let rs = &self.rs_crates;
                     tgt = rs.undeclared_method(&typed, &c.callee, &r.file, &near, corpus);
+                }
+                // Rust: a wrapper's own method, which `rustc` takes before the type's.
+                if behind != 0 && !tgt.is_empty() {
+                    let ty = rs_unmark(&typed).1;
+                    let ty = ty.rsplit_once('\x01').map_or(ty, |(_, t)| t);
+                    let rs = &self.rs_crates;
+                    if rs.wrapper_takes(behind, ty, &c.callee, &tgt, &r.file, &near) {
+                        continue;
+                    }
                 }
                 // Rust: a receiver of a written type takes no method by name: a `std` or outside
                 // type, a method the type lacks, or a layout that does not bind makes no edge.
