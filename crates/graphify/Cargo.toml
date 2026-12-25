@@ -22,6 +22,10 @@ deflate = { git = "https://github.com/dobbo-ca/deflate-rs", rev = "ae5a0e743fd71
 
 # yaml-rs (pure-Rust YAML loader with PyYAML safe_load semantics and node marks), pinned by rev.
 yaml-rs = { git = "https://github.com/dobbo-ca/yaml-rs", rev = "ec1a93623daf9523aa6e85b63bf88b7754120b23" }
+# TLS of `export neo4j --push` (#375), as in crates/bedrock: no crate more in Cargo.lock.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
+webpki-roots = "1"
 
 [lints]
 workspace = true
