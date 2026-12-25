@@ -18,9 +18,9 @@ use super::extract::{CallText, Def, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
-use super::resolve::{MD_BUILTIN_GLOBALS, contains, keep};
+use super::resolve::{MD_BUILTIN_GLOBALS, NamesIn, contains, keep, text};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, File, Relation, file_of};
+use crate::model::{Confidence, Edge, File, Relation, Text, file_of};
 
 /// D-242: the relation of the reference from an anonymous class to the type after its `new`. The
 /// resolver takes it as the class's base and makes no edge; it also marks the node as anonymous.
@@ -1656,9 +1656,9 @@ fn java_class_literals(
 /// order of `chains`.
 pub(crate) fn resolve_java_chains(
     results: &[Cow<'_, Result>],
-    owner: &HashMap<String, String>,
-    id_file: &HashMap<String, String>,
-    methods: &HashMap<String, Vec<String>>,
+    owner: &HashMap<Text, Text>,
+    id_file: &HashMap<Text, Text>,
+    methods: &NamesIn,
     supers: &HashMap<String, Vec<String>>,
     edged_super: &HashSet<String>,
     edges: &[Vec<Edge>],
@@ -1903,7 +1903,7 @@ pub(crate) fn resolve_java_chains(
     // The answer by name and near file: a name such as `Builder` has many definitions.
     let named: RefCell<HashMap<(String, String), String>> = RefCell::default();
     let type_named = |name: &str, near: &str| -> String {
-        let near_file = id_file.get(near).map_or("", String::as_str);
+        let near_file = text(id_file, near);
         let mut named = named.borrow_mut();
         (named.entry((name.to_string(), near_file.to_string())))
             .or_insert_with(|| find_type(name, near_file))
@@ -1915,7 +1915,7 @@ pub(crate) fn resolve_java_chains(
         }
         let bases = supers.get(t).cloned().unwrap_or_default();
         for b in &bases {
-            if b == t || crate::langfamily::of(id_file.get(b).map_or("", String::as_str)) != "jvm" {
+            if b == t || crate::langfamily::of(text(id_file, b)) != "jvm" {
                 return None;
             }
         }
@@ -1930,12 +1930,12 @@ pub(crate) fn resolve_java_chains(
             if !seen.insert(nid.clone()) {
                 continue;
             }
-            if let Some(declared) = methods.get(&format!("{nid}\x00{name}"))
+            if let Some(declared) = methods.get(nid.as_str()).and_then(|m| m.get(name))
                 && !declared.is_empty()
             {
                 for id in declared {
                     if !contains(&hits, id) {
-                        hits.push(id.clone());
+                        hits.push(id.to_string());
                     }
                 }
                 continue;
@@ -1961,7 +1961,7 @@ pub(crate) fn resolve_java_chains(
     };
     let chain_type = |enc: &str, caller: &str| -> String {
         let links: Vec<&str> = enc.split('.').collect();
-        let mut t = owner.get(caller).cloned().unwrap_or_default();
+        let mut t = text(owner, caller).to_string();
         match links[0] {
             "" | "this" => {}
             "super" => {

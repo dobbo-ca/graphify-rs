@@ -11,9 +11,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
-use super::resolve::{Corpus, import_targets, type_defs, workspace_target};
+use super::resolve::{Corpus, NamesIn, ids2, import_targets, text, type_defs, workspace_target};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, File, Relation};
+use crate::model::{Confidence, Edge, File, Relation, Text};
 
 /// Go `jsLike`: reports whether a file's imports are JS/TS ones (see `js_imp`).
 pub(crate) fn js_like(file: &str) -> bool {
@@ -40,8 +40,8 @@ struct JsRe {
 pub(crate) struct JsMods<'a> {
     results: &'a [Cow<'a, Result>],
     corpus: &'a Corpus,
-    local: &'a HashMap<[String; 2], Vec<String>>,
-    id_file: &'a HashMap<String, String>,
+    local: &'a NamesIn,
+    id_file: &'a HashMap<Text, Text>,
     /// File -> local name of its default export.
     defaults: HashMap<String, String>,
     /// File -> (method name -> id) of its anonymous default object literal.
@@ -62,8 +62,8 @@ impl<'a> JsMods<'a> {
     pub(crate) fn new(
         results: &'a [Cow<'a, Result>],
         corpus: &'a Corpus,
-        local: &'a HashMap<[String; 2], Vec<String>>,
-        id_file: &'a HashMap<String, String>,
+        local: &'a NamesIn,
+        id_file: &'a HashMap<Text, Text>,
     ) -> JsMods<'a> {
         let mut m = JsMods {
             results,
@@ -145,10 +145,8 @@ impl<'a> JsMods<'a> {
     }
 
     /// Go `m.local[[2]string{file, name}]`: nil when there is none.
-    fn local_of(&self, file: &str, name: &str) -> &'a [String] {
-        self.local
-            .get(&[file.to_string(), name.to_string()])
-            .map_or(&[][..], Vec::as_slice)
+    fn local_of(&self, file: &str, name: &str) -> &'a [Text] {
+        ids2(self.local, file, name)
     }
 
     /// Go `exports`: finds the names `export { x as y }` of `r` takes from its imports and files
@@ -215,7 +213,7 @@ impl<'a> JsMods<'a> {
         };
         let ids = type_defs(self.local_of(file, &own), &own, self.id_file);
         if !own.is_empty() && !ids.is_empty() {
-            return ids[0].clone();
+            return ids[0].to_string();
         }
         let reex = self.reex.get(file).map_or(&[][..], Vec::as_slice);
         // D-240: with the workspaces, a name that no `export {..} from` a package takes is first
@@ -465,7 +463,7 @@ impl<'a> JsMods<'a> {
     ) -> String {
         let ids = type_defs(self.local_of(&t.file, &t.name), &t.name, self.id_file);
         let id = if !ids.is_empty() {
-            ids[0].clone()
+            ids[0].to_string()
         } else {
             let mut id = bound.get(t.name.as_str()).cloned().unwrap_or_default();
             if id.is_empty()
@@ -494,7 +492,7 @@ impl<'a> JsMods<'a> {
                 .map(|(i, r)| (r.file.clone(), i))
                 .collect()
         });
-        let file = self.id_file.get(id).map_or("", String::as_str);
+        let file = text(self.id_file, id);
         let i = by_file.get(file).copied().unwrap_or(0);
         for n in &results[i].nodes {
             if n.id == id {

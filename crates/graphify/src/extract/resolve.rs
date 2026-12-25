@@ -7,9 +7,10 @@
 //! never reaches the output: every map below is only looked up (`jm.bound` is ranged over into a
 //! set).
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use gostd::path;
@@ -177,18 +178,25 @@ fn k2(a: &str, b: &str) -> Key2 {
 }
 
 /// `m[k]` of a Go `map[string][]string`: empty when absent.
-fn ids<'m>(m: &'m HashMap<String, Vec<String>>, k: &str) -> &'m [String] {
+fn ids<'m, K: Borrow<str> + Eq + Hash, T>(m: &'m HashMap<K, Vec<T>>, k: &str) -> &'m [T] {
     m.get(k).map_or(&[], Vec::as_slice)
 }
 
+/// The definitions of each name, by file or by owner: Go's `map[[2]string][]string`. A lookup
+/// builds no key.
+pub(crate) type NamesIn = HashMap<Text, HashMap<Text, Vec<Text>>>;
+
 /// `m[[2]string{a, b}]` of a Go `map[[2]string][]string`.
-fn ids2<'m>(m: &'m HashMap<Key2, Vec<String>>, a: &str, b: &str) -> &'m [String] {
-    m.get(&k2(a, b)).map_or(&[], Vec::as_slice)
+pub(crate) fn ids2<'m>(m: &'m NamesIn, a: &str, b: &str) -> &'m [Text] {
+    m.get(a).map_or(&[], |m| ids(m, b))
 }
 
 /// `m[k]` of a Go `map[string]string`: "" when absent.
-fn text<'m>(m: &'m HashMap<String, String>, k: &str) -> &'m str {
-    m.get(k).map_or("", String::as_str)
+pub(crate) fn text<'m, K: Borrow<str> + Eq + Hash>(
+    m: &'m HashMap<K, impl AsRef<str>>,
+    k: &str,
+) -> &'m str {
+    m.get(k).map_or("", AsRef::as_ref)
 }
 
 /// The extensions of an extensionless JS/TS import, in upstream `_JS_RESOLVE_EXTS` order (#428).
@@ -493,16 +501,16 @@ fn resolve_all(
 
     let mut quals = def_qualifiers(results);
     let owner = def_owners(results);
-    let mut methods: HashMap<String, Vec<String>> = HashMap::new(); // owner\0name -> method ids
+    let mut methods = NamesIn::new(); // owner, name -> method ids
     for r in results {
         for d in &r.defs {
             let o = text(&owner, &d.id);
             if o.is_empty() {
                 continue;
             }
-            let ms = methods.entry(format!("{o}\x00{}", d.name)).or_default();
+            let ms = (methods.entry(o.into()).or_default().entry(d.name)).or_default();
             if !contains(ms, &d.id) {
-                ms.push(d.id.to_string());
+                ms.push(d.id);
             }
         }
     }
@@ -528,11 +536,10 @@ fn resolve_all(
                     .and_then(|x| x.strip_prefix('.'))
                     .and_then(|x| x.strip_suffix("()"))
             {
-                let ms = typed_methods
-                    .entry(format!("{}\x00{name}", e.source))
-                    .or_default();
+                let ms = typed_methods.entry(e.source).or_default();
+                let ms = ms.entry(name.into()).or_default();
                 if !contains(ms, &e.target) && !jlater.contains(e.target.as_str()) {
-                    ms.push(e.target.to_string());
+                    ms.push(e.target);
                 }
             }
         }
@@ -552,41 +559,43 @@ fn resolve_all(
         }
         for (file, ty, name, id) in &outside {
             if let Some([cls]) = types.get(&(file.as_str(), ty.as_str())).map(Vec::as_slice) {
-                let ms = typed_methods.entry(format!("{cls}\x00{name}")).or_default();
+                let ms = typed_methods.entry((*cls).into()).or_default();
+                let ms = ms.entry(name.into()).or_default();
                 if !contains(ms, id) {
-                    ms.push(id.clone());
+                    ms.push(id.into());
                 }
             }
         }
-        for ms in typed_methods.values_mut().filter(|ms| ms.len() > 1) {
-            if let Some(one) = rs_crates.inherent_of(ms).cloned() {
+        let all = typed_methods.values_mut().flat_map(HashMap::values_mut);
+        for ms in all.filter(|ms| ms.len() > 1) {
+            if let Some(one) = rs_crates.inherent_of(ms) {
                 *ms = vec![one];
             }
         }
     }
 
     // Definitions by name (global) and by file and name (local); each definition's file.
-    let mut global: HashMap<String, Vec<String>> = HashMap::new();
-    let mut local: HashMap<Key2, Vec<String>> = HashMap::new();
-    let mut id_file: HashMap<String, String> = HashMap::new();
+    let mut global: HashMap<Text, Vec<Text>> = HashMap::new();
+    let mut local: NamesIn = HashMap::new();
+    let mut id_file: HashMap<Text, Text> = HashMap::new();
     // Concrete-only indexes, kept for names that have a bodiless declaration.
-    let mut local_c: HashMap<Key2, Vec<String>> = HashMap::new();
-    let mut global_c: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local_c: NamesIn = HashMap::new();
+    let mut global_c: HashMap<Text, Vec<Text>> = HashMap::new();
     // Go interface method id -> its interface: a receiver binds to it only by that name.
-    let mut abs_go: HashMap<String, String> = HashMap::new();
+    let mut abs_go: HashMap<Text, Text> = HashMap::new();
     // Go file -> the name in its `package` clause.
     let go_pkg_of: HashMap<String, String> = results
         .iter()
         .filter(|r| !r.go_pkg.is_empty())
         .map(|r| (r.file.clone(), r.go_pkg.clone()))
         .collect();
-    let mut value: HashSet<String> = HashSet::new();
-    let mut nested: HashSet<String> = HashSet::new();
-    let mut py_stubs: HashSet<String> = HashSet::new();
+    let mut value: HashSet<Text> = HashSet::new();
+    let mut nested: HashSet<Text> = HashSet::new();
+    let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
     // out: a name alone reaches none, and one there would tie with the top-level definition meant.
-    let mut inner: HashMap<String, Vec<String>> = HashMap::new();
-    let mut export: HashSet<String> = HashSet::new();
+    let mut inner: HashMap<Text, Vec<Text>> = HashMap::new();
+    let mut export: HashSet<Text> = HashSet::new();
     {
         let mut abstract_: HashSet<&str> = HashSet::new();
         for r in results {
@@ -598,52 +607,45 @@ fn resolve_all(
         }
         for r in results {
             for d in &r.defs {
-                let key = k2(&d.file, &d.name);
                 // D-242: nor does one reach the members of a Java anonymous class.
                 if d.nested && (d.file.ends_with(".py") || d.file.ends_with(".java")) {
-                    id_file.insert(d.id.to_string(), d.file.to_string());
-                    nested.insert(d.id.to_string());
+                    id_file.insert(d.id, d.file);
+                    nested.insert(d.id);
                     if d.is_abstract {
-                        py_stubs.insert(d.id.to_string());
+                        py_stubs.insert(d.id);
                     }
                     if d.file.ends_with(".py") {
-                        let v = inner.entry(d.name.to_string()).or_default();
+                        let v = inner.entry(d.name).or_default();
                         if !contains(v, &d.id) {
-                            v.push(d.id.to_string());
+                            v.push(d.id);
                         }
                     }
                     continue;
                 }
                 // One definition in both branches of an #ifdef is one candidate.
-                let l = local.entry(key.clone()).or_default();
+                let l = (local.entry(d.file).or_default().entry(d.name)).or_default();
                 if !contains(l, &d.id) {
-                    l.push(d.id.to_string());
-                    global
-                        .entry(d.name.to_string())
-                        .or_default()
-                        .push(d.id.to_string());
+                    l.push(d.id);
+                    global.entry(d.name).or_default().push(d.id);
                 }
-                id_file.insert(d.id.to_string(), d.file.to_string());
+                id_file.insert(d.id, d.file);
                 if d.is_abstract && !d.owner.is_empty() && d.file.ends_with(".go") {
-                    abs_go.insert(d.id.to_string(), d.owner.to_string());
+                    abs_go.insert(d.id, d.owner);
                 }
                 if d.value {
-                    value.insert(d.id.to_string());
+                    value.insert(d.id);
                 }
                 if d.nested {
-                    nested.insert(d.id.to_string());
+                    nested.insert(d.id);
                 }
                 if d.export {
-                    export.insert(d.id.to_string());
+                    export.insert(d.id);
                 }
                 if !d.is_abstract && abstract_.contains(d.name.as_str()) {
-                    let lc = local_c.entry(key).or_default();
+                    let lc = (local_c.entry(d.file).or_default().entry(d.name)).or_default();
                     if !contains(lc, &d.id) {
-                        lc.push(d.id.to_string());
-                        global_c
-                            .entry(d.name.to_string())
-                            .or_default()
-                            .push(d.id.to_string());
+                        lc.push(d.id);
+                        global_c.entry(d.name).or_default().push(d.id);
                     }
                 }
             }
@@ -651,14 +653,11 @@ fn resolve_all(
     }
 
     // D-263: the Go methods with type parameters of their own by name; `global` leaves them out.
-    let mut go_generics: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_generics: HashMap<Text, Vec<Text>> = HashMap::new();
     for r in results {
         for [id, _, name] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
-            id_file.insert(id.to_string(), r.file.clone());
-            go_generics
-                .entry(name.to_string())
-                .or_default()
-                .push(id.to_string());
+            id_file.insert(id.into(), (&r.file).into());
+            go_generics.entry(name.into()).or_default().push(id.into());
         }
     }
 
@@ -992,10 +991,10 @@ fn resolve_all(
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
     // Upstream indexes all nodes, not defs (Go `newIndex`).
-    let mut new_ids: HashMap<String, Vec<String>> = HashMap::new();
-    let mut new_file: HashMap<String, String> = HashMap::new();
-    let mut new_pos: HashMap<String, usize> = HashMap::new();
-    let mut new_here: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut new_ids: HashMap<Text, Vec<Text>> = HashMap::new();
+    let mut new_file: HashMap<Text, Text> = HashMap::new();
+    let mut new_pos: HashMap<Text, usize> = HashMap::new();
+    let mut new_here: NamesIn = HashMap::new();
     let mut new_callers: HashSet<String> = HashSet::new();
     {
         let mut names: HashSet<&str> = HashSet::new();
@@ -1018,33 +1017,31 @@ fn resolve_all(
             // member labels carry the owner
             for d in &r.defs {
                 if names.contains(d.name.as_str()) && !new_file.contains_key(d.id.as_str()) {
-                    new_ids
-                        .entry(d.name.to_string())
-                        .or_default()
-                        .push(d.id.to_string());
+                    new_ids.entry(d.name).or_default().push(d.id);
                     new_here
-                        .entry(k2(&r.file, &d.name))
+                        .entry((&r.file).into())
                         .or_default()
-                        .push(d.id.to_string());
-                    new_file.insert(d.id.to_string(), r.file.clone());
+                        .entry(d.name)
+                        .or_default()
+                        .push(d.id);
+                    new_file.insert(d.id, (&r.file).into());
                 }
             }
             for (i, n) in r.nodes.iter().enumerate() {
                 if new_file.contains_key(n.id.as_str()) {
-                    new_pos.insert(n.id.to_string(), i);
+                    new_pos.insert(n.id, i);
                 } else if n.file_type != "rationale" {
                     let l = n.label.trim_matches(['(', ')']).trim_start_matches('.');
                     if names.contains(l) {
-                        new_ids
-                            .entry(l.to_string())
-                            .or_default()
-                            .push(n.id.to_string());
+                        new_ids.entry(l.into()).or_default().push(n.id);
                         new_here
-                            .entry(k2(&r.file, l))
+                            .entry((&r.file).into())
                             .or_default()
-                            .push(n.id.to_string());
-                        new_file.insert(n.id.to_string(), r.file.clone());
-                        new_pos.insert(n.id.to_string(), i);
+                            .entry(l.into())
+                            .or_default()
+                            .push(n.id);
+                        new_file.insert(n.id, (&r.file).into());
+                        new_pos.insert(n.id, i);
                     }
                 }
             }
@@ -1114,7 +1111,7 @@ fn resolve_all(
     let jm = || jm_lock.lock().unwrap_or_else(PoisonError::into_inner);
     // The types of each name with many definitions: with functions for a decorator or a supertype,
     // and without.
-    type Tops<'a> = [OnceLock<(Vec<String>, Namesakes<'a>)>; 2];
+    type Tops<'a> = [OnceLock<(Vec<Text>, Namesakes<'a>)>; 2];
     let tops: HashMap<&str, Tops<'_>> = (many(&global)).map(|n| (n, Tops::default())).collect();
     let bind_refs = |r: &Result,
                      out: &mut TypeRefs,
@@ -1208,7 +1205,7 @@ fn resolve_all(
             let qual_files = ext == ".java" || ext == ".php";
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
             // A supertype or a type position names a type; a decorator can name a function.
-            let cands = |ids: &[String], name: &str| -> Vec<String> {
+            let cands = |ids: &[Text], name: &str| -> Vec<Text> {
                 let mut ids = type_defs(ids, name, &id_file);
                 if is_ref && !t.deco {
                     ids = keep(&ids, is_type);
@@ -1298,7 +1295,7 @@ fn resolve_all(
                 // corpus.
                 let own_ids = type_defs(own, &name, &id_file);
                 if let Some(id) = own_ids.first() {
-                    tgt = id.clone();
+                    tgt = id.to_string();
                 } else {
                     tgt = bound.get(t.name.as_str()).cloned().unwrap_or_default();
                     if tgt.is_empty() {
@@ -1313,7 +1310,7 @@ fn resolve_all(
                         }
                         let g = type_defs(ids(&global, &name), &name, &id_file);
                         if tgt.is_empty() && g.len() == 1 {
-                            tgt = g[0].clone();
+                            tgt = g[0].to_string();
                         }
                     }
                 }
@@ -1348,9 +1345,9 @@ fn resolve_all(
                     && matches!((npos.get(c[0].as_str()), npos.get(t.from_id.as_str())),
                         (Some(d), Some(f)) if d > f);
                 if c.len() == 1 && !go_ahead {
-                    tgt = c[0].clone();
+                    tgt = c[0].to_string();
                 } else if !own_fn.is_empty() {
-                    tgt.clone_from(&own_fn);
+                    tgt = own_fn.to_string();
                 } else if !type_defs(own, &name, &id_file).is_empty() && !c_fam {
                     // The file's own N is no type: N names nothing elsewhere.
                     stub_only = c.is_empty();
@@ -1491,7 +1488,7 @@ fn resolve_all(
                         node(id) == Some(true)
                     });
                     if fns.len() == 1 {
-                        fns[0].clone()
+                        fns[0].to_string()
                     } else {
                         String::new()
                     }
@@ -1510,7 +1507,7 @@ fn resolve_all(
                         .filter(|id| is_type(id))
                         .map(|id| (text(&id_file, &id).to_string(), id))
                         .filter(|(f, _)| plain_c.contains(f.as_str()) || cpp.has_body(f, tag))
-                        .map(|(f, id)| (id, f))
+                        .map(|(f, id)| (id.to_string(), f))
                         .collect()
                 };
                 tgt = cpp.c_typedef(&t.file, &name, bodies, |from, to| cpp.reaches(from, to));
@@ -1792,10 +1789,12 @@ fn resolve_all(
         .flat_map(|r| &r.nodes)
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
-    for (k, v) in php_trait_methods(&methods, &php_traits) {
-        if let Some((cls, _)) = k.split_once('\x00')
-            && let Some(l) = labels.get(cls)
-        {
+    let from_traits: Vec<(Text, Text, Vec<Text>)> = php_trait_methods(&methods, &php_traits)
+        .into_iter()
+        .map(|(cls, name, v)| (cls.into(), name.into(), v))
+        .collect();
+    for (cls, name, v) in from_traits {
+        if let Some(l) = labels.get(cls.as_str()) {
             for id in v.iter().filter(|_| v.len() == 1) {
                 if let Some(q) = quals.get_mut(id)
                     && !contains(&q.own, l)
@@ -1804,7 +1803,8 @@ fn resolve_all(
                 }
             }
         }
-        methods.entry(k).or_default().extend(v);
+        let ms = methods.entry(cls).or_default();
+        ms.entry(name).or_default().extend(v);
     }
 
     let cs = new_cs_index(
@@ -1895,12 +1895,12 @@ fn resolve_all(
                         && !nested.contains(id)
                         && !rs_crates.mods.contains_key(id)
                 });
-                if decl.len() != 1 || !seen.insert(decl[0].clone()) {
+                if decl.len() != 1 || !seen.insert(decl[0].to_string()) {
                     continue;
                 }
                 rs_syms.push(Edge {
                     source: make_id(&[&r.file]).into(),
-                    target: (&decl[0]).into(),
+                    target: decl[0],
                     relation: Relation::IMPORTS_FROM,
                     confidence: Confidence::EXTRACTED,
                     source_file: file_of(&r.file),
@@ -2023,7 +2023,7 @@ fn resolve_all(
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
         .collect();
     let mut path_files: HashMap<&str, Vec<&str>> = HashMap::new();
-    for f in id_file.values().map(String::as_str).collect::<HashSet<_>>() {
+    for f in id_file.values().map(|f| f.as_str()).collect::<HashSet<_>>() {
         for tok in path_tokens(f).collect::<HashSet<_>>() {
             path_files.entry(tok).or_default().push(f);
         }
@@ -3717,8 +3717,8 @@ impl RsCrates {
 
     /// Of the methods two `impl`s give one type, the inherent one that every trait's gives way
     /// to: the same `self`, so `rustc` takes it first.
-    fn inherent_of<'i>(&self, ids: &'i [String]) -> Option<&'i String> {
-        let impls = |id: &String| self.methods.get(id).map(|(.., v)| v.as_slice());
+    fn inherent_of(&self, ids: &[Text]) -> Option<Text> {
+        let impls = |id: &Text| self.methods.get(id.as_str()).map(|(.., v)| v.as_slice());
         let mut inherent = ids
             .iter()
             .filter(|id| impls(id).is_some_and(|v| v.iter().any(|i| i.of.is_empty())));
@@ -3728,7 +3728,7 @@ impl RsCrates {
         let on: HashSet<char> = impls(one)?.iter().map(|i| i.on).collect();
         ids.iter()
             .all(|id| impls(id).is_some_and(|v| v.iter().all(|i| on.contains(&i.on))))
-            .then_some(one)
+            .then_some(*one)
     }
 
     /// The crate roots whose `mod` declarations lead to `file`.
@@ -4302,10 +4302,10 @@ struct Namesakes<'a> {
 
 impl<'a> Namesakes<'a> {
     fn new(
-        ids: &[String],
-        id_file: &'a HashMap<String, String>,
-        quals: &'a HashMap<String, QualSet>,
-        owner: &'a HashMap<String, String>,
+        ids: &[Text],
+        id_file: &'a HashMap<Text, Text>,
+        quals: &'a HashMap<Text, QualSet>,
+        owner: &'a HashMap<Text, Text>,
     ) -> Self {
         let mut s = Namesakes::default();
         for (i, id) in (0..).zip(ids) {
@@ -4325,14 +4325,9 @@ impl<'a> Namesakes<'a> {
     }
 
     /// [`keep`] of the candidates `ids` at the positions `at`.
-    fn pick(
-        &self,
-        ids: &[String],
-        at: Option<&Vec<u32>>,
-        pred: impl Fn(&str) -> bool,
-    ) -> Vec<String> {
+    fn pick(&self, ids: &[Text], at: Option<&Vec<u32>>, pred: impl Fn(&str) -> bool) -> Vec<Text> {
         let ids = at.into_iter().flatten().map(|&i| &ids[i as usize]);
-        ids.filter(|id| pred(id)).cloned().collect()
+        ids.filter(|id| pred(id)).copied().collect()
     }
 
     /// The positions, in order, of the candidates that answer to the qualifier `q`: by a label or
@@ -4346,9 +4341,9 @@ impl<'a> Namesakes<'a> {
     /// another language family.
     fn nearest(
         &self,
-        ids: &[String],
+        ids: &[Text],
         caller_file: &str,
-        id_file: &HashMap<String, String>,
+        id_file: &HashMap<Text, Text>,
         imported: &ImportedSet<'_>,
         foreign: bool,
     ) -> String {
@@ -4358,7 +4353,7 @@ impl<'a> Namesakes<'a> {
             .flatten();
         match (at.next(), at.next()) {
             (None, _) => return String::new(),
-            (Some(&i), None) => return ids[i as usize].clone(),
+            (Some(&i), None) => return ids[i as usize].to_string(),
             _ => {}
         }
         let files = imported.of(caller_file);
@@ -4373,7 +4368,7 @@ impl<'a> Namesakes<'a> {
 }
 
 /// The names of `index` with so many definitions that a [`Namesakes`] pays.
-fn many(index: &HashMap<String, Vec<String>>) -> impl Iterator<Item = &str> {
+fn many(index: &HashMap<Text, Vec<Text>>) -> impl Iterator<Item = &str> {
     (index.iter().filter(|(_, ids)| ids.len() >= 8)).map(|(name, _)| name.as_str())
 }
 
@@ -4386,9 +4381,11 @@ fn in_order<'p>(lists: impl Iterator<Item = &'p Vec<u32>>) -> Vec<u32> {
 }
 
 /// The id at the one position in `at`, if it holds just one.
-fn lone<'p>(ids: &[String], mut at: impl Iterator<Item = &'p u32>) -> Option<String> {
+fn lone<'p>(ids: &[Text], mut at: impl Iterator<Item = &'p u32>) -> Option<String> {
     let first = at.next()?;
-    at.next().is_none().then(|| ids[*first as usize].clone())
+    at.next()
+        .is_none()
+        .then(|| ids[*first as usize].to_string())
 }
 
 struct Binder<'a, 'j> {
@@ -4402,34 +4399,34 @@ struct Binder<'a, 'j> {
     anon: &'a HashSet<&'a str>,
     /// D-242: see [`java_arities`]; empty without an anonymous class.
     arities: &'a HashMap<String, Vec<(usize, bool)>>,
-    abs_go: &'a HashMap<String, String>,
+    abs_go: &'a HashMap<Text, Text>,
     go_fields: &'a HashMap<String, String>,
     go_vars: &'a HashMap<String, String>,
-    go_generics: &'a HashMap<String, Vec<String>>,
+    go_generics: &'a HashMap<Text, Vec<Text>>,
     /// #491: `class\0k\0field` to the field's type; `class\0k` for each class with a typed field.
     ts_fields: &'a HashMap<String, String>,
     go_pkg_of: &'a HashMap<String, String>,
     go_pkgs: &'a HashMap<String, Vec<String>>,
     resolved: &'a HashSet<CallSite>,
     py: Py<'a>,
-    global: &'a HashMap<String, Vec<String>>,
-    local: &'a HashMap<Key2, Vec<String>>,
-    global_c: &'a HashMap<String, Vec<String>>,
-    local_c: &'a HashMap<Key2, Vec<String>>,
-    id_file: &'a HashMap<String, String>,
+    global: &'a HashMap<Text, Vec<Text>>,
+    local: &'a NamesIn,
+    global_c: &'a HashMap<Text, Vec<Text>>,
+    local_c: &'a NamesIn,
+    id_file: &'a HashMap<Text, Text>,
     /// D-373: function id -> the class it returns.
     returns: &'a HashMap<&'a str, &'a str>,
-    nested: &'a HashSet<String>,
+    nested: &'a HashSet<Text>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
-    stubs: &'a HashSet<String>,
+    stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
-    inner: &'a HashMap<String, Vec<String>>,
-    owner: &'a HashMap<String, String>,
-    export: &'a HashSet<String>,
-    quals: &'a HashMap<String, QualSet>,
-    methods: &'a HashMap<String, Vec<String>>,
+    inner: &'a HashMap<Text, Vec<Text>>,
+    owner: &'a HashMap<Text, Text>,
+    export: &'a HashSet<Text>,
+    quals: &'a HashMap<Text, QualSet>,
+    methods: &'a NamesIn,
     /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
-    typed_methods: &'a HashMap<String, Vec<String>>,
+    typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
@@ -4440,10 +4437,10 @@ struct Binder<'a, 'j> {
     cpp: &'a CppTypes,
     js_alias: &'a HashMap<Key2, String>,
     ws_names: &'a WsNames,
-    new_ids: &'a HashMap<String, Vec<String>>,
-    new_here: &'a HashMap<Key2, Vec<String>>,
-    new_file: &'a HashMap<String, String>,
-    new_pos: &'a HashMap<String, usize>,
+    new_ids: &'a HashMap<Text, Vec<Text>>,
+    new_here: &'a NamesIn,
+    new_file: &'a HashMap<Text, Text>,
+    new_pos: &'a HashMap<Text, usize>,
     refd: &'a HashSet<Key2>,
     /// graphify-rs-0gc.24: (file, simple name) -> the corpus type a Java or Kotlin import names.
     jvm_imp: &'a HashMap<Key2, String>,
@@ -4463,7 +4460,7 @@ struct Binder<'a, 'j> {
 
 impl<'a> Binder<'a, '_> {
     /// The index of `all`, when that is every definition of `name` and they are many.
-    fn namesakes(&self, name: &str, all: &[String]) -> Option<&Namesakes<'a>> {
+    fn namesakes(&self, name: &str, all: &[Text]) -> Option<&Namesakes<'a>> {
         let i = [self.global_c, self.global]
             .iter()
             .position(|index| std::ptr::eq(ids(index, name), all))?;
@@ -4493,7 +4490,7 @@ impl<'a> Binder<'a, '_> {
 
     /// D-242: the class around the class `k`; for an anonymous one, the class of its method.
     fn class_around(&self, k: &str) -> &'a str {
-        let owner: &'a HashMap<String, String> = self.owner;
+        let owner: &'a HashMap<Text, Text> = self.owner;
         let o = text(owner, k);
         if self.anon.contains(k) {
             text(owner, o)
@@ -4652,7 +4649,7 @@ impl<'a> Binder<'a, '_> {
     }
 
     /// The one method of `among` that the type `typ` of the scope declares; else "".
-    fn go_declared(&self, among: &[String], typ: &str, scope: &GoScope) -> String {
+    fn go_declared(&self, among: &[Text], typ: &str, scope: &GoScope) -> String {
         unique(among, |id| {
             let of = text(self.owner, id).rsplit_once('\0');
             !typ.is_empty()
@@ -4678,11 +4675,11 @@ impl<'a> Binder<'a, '_> {
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let imported = ImportedSet::new(self.imp_targets);
         let mut py_mod: HashMap<Key2, String> = HashMap::new();
-        let mut kept: HashMap<String, Vec<String>> = HashMap::new(); // callee\0qualifier
-        let mut bare_js: HashMap<String, Vec<String>> = HashMap::new();
-        let mut bare_go: HashMap<String, Vec<String>> = HashMap::new();
-        let mut bare_rs: HashMap<String, Vec<String>> = HashMap::new();
-        let mut bare_cpp: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        let mut kept: HashMap<String, Vec<Text>> = HashMap::new(); // callee\0qualifier
+        let mut bare_js: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_go: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_rs: HashMap<String, Vec<Text>> = HashMap::new();
+        let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
         let mut csm = CsMemo::default();
         for r in results {
             let rf = file_of(&r.file);
@@ -5170,7 +5167,7 @@ impl<'a> Binder<'a, '_> {
                     let (hint, typed) = typed.split_once('\x01').unwrap_or(("", typed));
                     // Only a type the file declares or imports binds; a name that nothing here
                     // brings in (an external package's type) makes no edge.
-                    let mut cls: Vec<String> = ids2(self.local, typed_file, typed).to_vec();
+                    let mut cls: Vec<Text> = ids2(self.local, typed_file, typed).to_vec();
                     // Rust: with a path, the file it names picks the class below, also past a
                     // namesake of the caller's file (`use crate::db::Pg as Db; struct Pg;`).
                     if cls.is_empty() || !hint.is_empty() {
@@ -5201,7 +5198,7 @@ impl<'a> Binder<'a, '_> {
                             .filter(|_| found.len() == 1)
                             .flat_map(|(f, name)| ids2(self.local, f, name))
                             .filter(|id| !self.nested.contains(*id))
-                            .cloned()
+                            .copied()
                             .collect();
                     }
                     // Exactly one visible type, as upstream: two of one name bind to nothing.
@@ -5235,7 +5232,7 @@ impl<'a> Binder<'a, '_> {
                     if rust
                         && hits.is_empty()
                         && cls.len() == 1
-                        && ids(self.typed_methods, &format!("{}\x00{}", cls[0], c.callee)).len() > 1
+                        && ids2(self.typed_methods, &cls[0], &c.callee).len() > 1
                     {
                         continue;
                     }
@@ -5403,9 +5400,9 @@ impl<'a> Binder<'a, '_> {
                     let foreign =
                         |id: &str| fam != "jsts" && langfamily::cross(&r.file, text(id_file, id));
                     let lkey = k2(&r.file, &c.callee);
-                    let mut here: Cow<'_, [String]> =
+                    let mut here: Cow<'_, [Text]> =
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
-                    let mut all: Cow<'_, [String]> = Cow::Borrowed(ids(self.global_c, &c.callee));
+                    let mut all: Cow<'_, [Text]> = Cow::Borrowed(ids(self.global_c, &c.callee));
                     // A Go receiver typed as an interface binds to the interface method.
                     if all.iter().all(|id| foreign(id)) || r.file.ends_with(".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
@@ -5434,8 +5431,7 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                     // The candidates of a Rust `module::f()`, before any narrowing.
-                    let rs_cands: Vec<String> = if module_path && langfamily::of(&r.file) == "rust"
-                    {
+                    let rs_cands: Vec<Text> = if module_path && langfamily::of(&r.file) == "rust" {
                         all.to_vec()
                     } else {
                         Vec::new()
@@ -5501,18 +5497,18 @@ impl<'a> Binder<'a, '_> {
                         // narrowed set stands only when every definition is settled and every
                         // candidate in it is visible to the caller; otherwise the call keeps
                         // main's set. A set of methods only narrows to none.
-                        let narrow = |ids: &[String]| -> Option<Vec<String>> {
+                        let narrow = |ids: &[Text]| -> Option<Vec<Text>> {
                             let mut kept = Vec::new();
                             for id in ids {
                                 match self.cpp.fn_kind(id, text(owner, id), text(id_file, id)) {
-                                    FnKind::Free => kept.push(id.clone()),
+                                    FnKind::Free => kept.push(*id),
                                     FnKind::Method => {}
                                     FnKind::Unsettled => return None,
                                 }
                             }
                             Some(kept)
                         };
-                        let seen = |ids: &[String]| {
+                        let seen = |ids: &[Text]| {
                             ids.iter().all(|id| {
                                 self.cpp.visible(
                                     id,
@@ -5550,7 +5546,7 @@ impl<'a> Binder<'a, '_> {
                         // a declaration. Otherwise the set stands.
                         let class = self.cpp.class_of(&c.caller_id);
                         let own = |id: &str| self.cpp.class_of(id) == class;
-                        let pick = |concrete: &[String], full: &[String]| -> Vec<String> {
+                        let pick = |concrete: &[Text], full: &[Text]| -> Vec<Text> {
                             let m = keep(concrete, own);
                             if m.is_empty() { keep(full, own) } else { m }
                         };
@@ -5626,7 +5622,7 @@ impl<'a> Binder<'a, '_> {
                     }
                     if is_new {
                         all = Cow::Borrowed(ids(self.new_ids, &c.callee));
-                        here = Cow::Borrowed(self.new_here.get(&lkey).map_or(&[], Vec::as_slice));
+                        here = Cow::Borrowed(ids2(self.new_here, &r.file, &c.callee));
                         if here.len() > 1 {
                             // upstream: last same-label node wins
                             let ns_prefix = format!("{}_", make_id(&[&r.file, "ns"]));
@@ -5642,7 +5638,7 @@ impl<'a> Binder<'a, '_> {
                                     best = id;
                                 }
                             }
-                            let best = best.clone();
+                            let best = *best;
                             here = Cow::Owned(vec![best]);
                         }
                     }
@@ -5724,7 +5720,9 @@ impl<'a> Binder<'a, '_> {
                         );
                         // D-253: a field call names the interface method only where no concrete
                         // method answers (`service.Create` beside `Service.Create`, one folded id).
-                        if go_typed.is_none() && all.iter().any(|id| self.abs_go.contains_key(id)) {
+                        if go_typed.is_none()
+                            && all.iter().any(|id| self.abs_go.contains_key(id.as_str()))
+                        {
                             let concrete = |id: &str| !self.abs_go.contains_key(id);
                             if all.iter().any(|id| concrete(id)) {
                                 here = Cow::Owned(keep(&here, concrete));
@@ -5836,8 +5834,8 @@ impl<'a> Binder<'a, '_> {
                             let own = keep(&own, |id| {
                                 path::dir(text(id_file, id)) == path::dir(&r.file)
                             });
-                            if own.len() == 1 {
-                                all = Cow::Owned(own);
+                            if let [one] = own.as_slice() {
+                                all = Cow::Owned(vec![one.into()]);
                             }
                         }
                     }
@@ -5949,7 +5947,7 @@ impl<'a> Binder<'a, '_> {
                         }
                     }
                     if tgt.is_empty() && here.len() == 1 {
-                        tgt = here[0].clone();
+                        tgt = here[0].to_string();
                     }
                     if tgt.is_empty() && is_new && all.len() > 1 {
                         // no directory tie-break upstream
@@ -6030,9 +6028,9 @@ impl<'a> Binder<'a, '_> {
                             if !own.is_empty() {
                                 let cls = self.py.class_of(r, &c.recv);
                                 tgt = unique(&own, |id| {
-                                    text(owner, id) == cls && !self.nested.contains(&cls)
+                                    text(owner, id) == cls && !self.nested.contains(cls.as_str())
                                 });
-                                if self.stubs.contains(&tgt) {
+                                if self.stubs.contains(tgt.as_str()) {
                                     tgt = self_target(
                                         &cls,
                                         &c.callee,
@@ -6528,7 +6526,7 @@ fn md_evidence(
     id: &str,
     defs: &HashMap<&str, &Def>,
     of_name: &HashMap<&str, Vec<&Def>>,
-    owner: &HashMap<String, String>,
+    owner: &HashMap<Text, Text>,
     cited_ids: &[&HashSet<String>],
     cited_files: &[&HashSet<String>],
 ) -> bool {
@@ -6565,10 +6563,10 @@ fn resolve_markdown(
     results: &[Cow<'_, Result>],
     files: &[String],
     corpus: &Corpus,
-    quals: &HashMap<String, QualSet>,
-    sym_defs: [&HashMap<String, Vec<String>>; 2],
-    value: &HashSet<String>,
-    owner: &HashMap<String, String>,
+    quals: &HashMap<Text, QualSet>,
+    sym_defs: [&HashMap<Text, Vec<Text>>; 2],
+    value: &HashSet<Text>,
+    owner: &HashMap<Text, Text>,
 ) -> Vec<Edge> {
     let mut out = Vec::new();
     let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
@@ -6801,7 +6799,7 @@ impl QualSet {
 }
 
 /// Go `quals[id].has(q)`: a missing id answers to nothing.
-fn qual_has(quals: &HashMap<String, QualSet>, id: &str, q: &str) -> bool {
+fn qual_has(quals: &HashMap<Text, QualSet>, id: &str, q: &str) -> bool {
     quals.get(id).is_some_and(|s| s.has(q))
 }
 
@@ -6812,7 +6810,7 @@ fn path_tokens(file: &str) -> impl Iterator<Item = &str> {
 
 /// Go `defQualifiers`: each code definition id to the tokens a qualified mention may cite it
 /// by: the labels of the nodes containing it and the segments of its source path.
-fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
+fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<Text, QualSet> {
     let mut label: HashMap<&str, &str> = HashMap::new();
     let mut parent: HashMap<&str, &str> = HashMap::new(); // contained id -> containing id
     for r in results {
@@ -6854,7 +6852,7 @@ fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
             if !d.owner.is_empty() && !contains(&toks.own, &d.owner) {
                 toks.own.push(d.owner.to_string());
             }
-            out.insert(d.id.to_string(), toks);
+            out.insert(d.id, toks);
         }
     }
     out
@@ -6950,8 +6948,8 @@ fn go_generic(line: &str) -> Option<[&str; 3]> {
 
 /// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
 /// method its receiver type within the package directory.
-fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
-    let mut owner: HashMap<String, String> = HashMap::new();
+fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
+    let mut owner: HashMap<Text, Text> = HashMap::new();
     // path without extension, type name -> top-level types of that name, for the owner names
     // only: foo.cpp finds its class in foo.h.
     let mut sibling: HashMap<Key2, Vec<&super::extract::Def>> = HashMap::new();
@@ -6983,21 +6981,22 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
             if matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
                 || (equal_fold(path::ext(&r.file), ".cs") && e.relation == rel("defines"))
             {
-                owner.insert(e.target.to_string(), e.source.to_string());
+                owner.insert(e.target, e.source);
             }
         }
         for d in &r.defs {
             if !d.owner.is_empty() {
                 owner.insert(
-                    d.id.to_string(),
+                    d.id,
                     format!(
                         "{}\x00{}",
                         go_owner_dir(&d.file, pkg_of(&d.file), &clauses),
                         d.owner
-                    ),
+                    )
+                    .into(),
                 );
                 let fam = langfamily::of(&d.file);
-                let mut found: Vec<String> = Vec::new();
+                let mut found: Vec<Text> = Vec::new();
                 for s in sibling
                     .get(&k2(no_ext(&d.file), &d.owner))
                     .map_or(&[][..], Vec::as_slice)
@@ -7008,11 +7007,11 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
                         && fam == langfamily::of(&s.file)
                         && !contains(&found, &s.id)
                     {
-                        found.push(s.id.to_string());
+                        found.push(s.id);
                     }
                 }
                 if found.len() == 1 {
-                    owner.insert(d.id.to_string(), found.swap_remove(0));
+                    owner.insert(d.id, found[0]);
                 }
             } else if is_plain_or_salted(text(&owner, &d.id), &make_id(&[&d.file])) {
                 owner.remove(d.id.as_str());
@@ -7020,7 +7019,7 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
         }
         for [id, of, _] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
             let dir = go_owner_dir(&r.file, &r.go_pkg, &clauses);
-            owner.insert(id.to_string(), format!("{dir}\x00{of}"));
+            owner.insert(id.into(), format!("{dir}\x00{of}").into());
         }
     }
     owner
@@ -7029,41 +7028,25 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
 /// 0gc.95 (D-144): a PHP type has the methods of the traits it uses (nearest `use` first,
 /// through traits that use traits) unless it declares the name itself, so `$this->m()` finds them
 /// before the parent's. Two traits on one level that declare a name leave both: a tie.
-fn php_trait_methods(
-    methods: &HashMap<String, Vec<String>>,
-    traits: &HashMap<String, Vec<String>>,
-) -> Vec<(String, Vec<String>)> {
-    let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
-    for k in methods.keys() {
-        if let Some((o, n)) = k.split_once('\x00') {
-            names.entry(o).or_default().push(n);
-        }
-    }
-    let mut add: Vec<(String, Vec<String>)> = Vec::new();
+fn php_trait_methods<'m>(
+    methods: &'m NamesIn,
+    traits: &'m HashMap<String, Vec<String>>,
+) -> Vec<(&'m str, &'m str, Vec<Text>)> {
+    let mut add: Vec<(&str, &str, Vec<Text>)> = Vec::new();
     for (cls, used) in traits {
         let mut seen: HashSet<&str> = HashSet::from([cls.as_str()]);
         let mut level: Vec<&str> = used.iter().map(String::as_str).collect();
-        let mut got: HashSet<&str> = names
-            .get(cls.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
+        let names = |t: &str| methods.get(t).into_iter().flatten();
+        let mut got: HashSet<&str> = names(cls).map(|(n, _)| n.as_str()).collect();
         // Bounded so a cyclic `use` chain can't hang.
         for _ in 0..16 {
             level.retain(|t| seen.insert(t));
             if level.is_empty() {
                 break;
             }
-            let mut found: Vec<(&str, Vec<String>)> = Vec::new();
+            let mut found: Vec<(&str, Vec<Text>)> = Vec::new();
             for t in &level {
-                for n in names
-                    .get(t)
-                    .into_iter()
-                    .flatten()
-                    .filter(|n| !got.contains(*n))
-                {
-                    let ids = ids(methods, &format!("{t}\x00{n}"));
+                for (n, ids) in names(t).filter(|(n, _)| !got.contains(n.as_str())) {
                     match found.iter_mut().find(|(m, _)| m == n) {
                         Some((_, v)) => v.extend_from_slice(ids),
                         None => found.push((n, ids.to_vec())),
@@ -7073,7 +7056,7 @@ fn php_trait_methods(
             let mut next: Vec<&str> = Vec::new();
             for (n, v) in found {
                 got.insert(n);
-                add.push((format!("{cls}\x00{n}"), v));
+                add.push((cls.as_str(), n, v));
             }
             for t in &level {
                 next.extend(traits.get(*t).into_iter().flatten().map(String::as_str));
@@ -7134,10 +7117,10 @@ pub(crate) fn self_target(
     cls: &str,
     name: &str,
     super_call: bool,
-    methods: &HashMap<String, Vec<String>>,
+    methods: &NamesIn,
     supers: &HashMap<String, Vec<String>>,
     open_super: &HashSet<String>,
-    sets: [&HashSet<String>; 2],
+    sets: [&HashSet<Text>; 2],
 ) -> String {
     let fits = |_: &str| true;
     self_target_where(
@@ -7151,10 +7134,10 @@ fn self_target_where(
     cls: &str,
     name: &str,
     super_call: bool,
-    methods: &HashMap<String, Vec<String>>,
+    methods: &NamesIn,
     supers: &HashMap<String, Vec<String>>,
     open_super: &HashSet<String>,
-    [nested, stubs]: [&HashSet<String>; 2],
+    [nested, stubs]: [&HashSet<Text>; 2],
     fits: &dyn Fn(&str) -> bool,
 ) -> String {
     let mut level: Vec<&str> = vec![cls];
@@ -7164,11 +7147,11 @@ fn self_target_where(
     let mut depth = 0;
     let mut stub = String::new();
     while !cls.is_empty() && !level.is_empty() && depth < 16 {
-        let mut hits: Vec<String> = Vec::new();
+        let mut hits: Vec<Text> = Vec::new();
         for c in &level {
-            for id in ids(methods, &format!("{c}\x00{name}")) {
+            for id in ids2(methods, c, name) {
                 if !contains(&hits, id) && fits(id) {
-                    hits.push(id.clone());
+                    hits.push(*id);
                 }
             }
         }
@@ -7188,7 +7171,7 @@ fn self_target_where(
             }
         }
         if hits.len() == 1 {
-            return hits.swap_remove(0);
+            return hits[0].to_string();
         }
         if hits.len() > 1 {
             return String::new();
@@ -7243,8 +7226,9 @@ fn open_jvm_chain<'a>(
 }
 
 /// Go `keep` (`resolve.go:1309`): the ids `pred` holds for, in order.
-pub(crate) fn keep(ids: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
-    ids.iter().filter(|id| pred(id)).cloned().collect()
+pub(crate) fn keep<T: AsRef<str> + Clone>(ids: &[T], pred: impl Fn(&str) -> bool) -> Vec<T> {
+    let ids = ids.iter().filter(|id| pred(id.as_ref()));
+    ids.cloned().collect()
 }
 
 /// Go `uniqueCodeDef`: the one code definition a backtick span names, or "" when the span is
@@ -7254,9 +7238,9 @@ pub(crate) fn keep(ids: &[String], pred: impl Fn(&str) -> bool) -> Vec<String> {
 /// D-235: the second index is asked only when no definition of the first matches.
 fn unique_code_def(
     sym: &str,
-    index: [&HashMap<String, Vec<String>>; 2],
-    quals: &HashMap<String, QualSet>,
-    value: &HashSet<String>,
+    index: [&HashMap<Text, Vec<Text>>; 2],
+    quals: &HashMap<Text, QualSet>,
+    value: &HashSet<Text>,
 ) -> String {
     if !MD_CODE_SYMBOL.match_string(sym) {
         return String::new();
@@ -7409,12 +7393,12 @@ fn agreed(hits: Vec<PyName>) -> PyName {
 #[derive(Clone, Copy)]
 struct Py<'a> {
     corpus: &'a Corpus,
-    local: &'a HashMap<Key2, Vec<String>>,
-    owner: &'a HashMap<String, String>,
+    local: &'a NamesIn,
+    owner: &'a HashMap<Text, Text>,
     /// file, name -> the module-level from-imports of the name, in order
     reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
-    methods: &'a HashMap<String, Vec<String>>,
-    nested: &'a HashSet<String>,
+    methods: &'a NamesIn,
+    nested: &'a HashSet<Text>,
     /// D-235: the classes, by id.
     classes: &'a HashSet<&'a str>,
     /// D-235: file -> its module-level imports.
@@ -7489,7 +7473,7 @@ impl Py<'_> {
         });
         let def = match own.as_slice() {
             [] => None,
-            [id] => Some(PyName::Def(id.clone())),
+            [id] => Some(PyName::Def(id.to_string())),
             _ => Some(PyName::Unknown),
         };
         if !seen.insert(key.clone()) {
@@ -7575,7 +7559,7 @@ impl Py<'_> {
 
     /// D-235: the class `name` nested in the class `cls`, or "".
     fn nested_in(&self, cls: &str, name: &str) -> String {
-        unique(ids(self.methods, &format!("{cls}\0{name}")), |id| {
+        unique(ids2(self.methods, cls, name), |id| {
             self.nested.contains(id) && self.classes.contains(id)
         })
     }
@@ -7669,8 +7653,8 @@ impl Py<'_> {
 fn py_self_def<'a>(
     r: &Result,
     mut caller: &'a str,
-    id_file: &HashMap<String, String>,
-    owner: &'a HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
+    owner: &'a HashMap<Text, Text>,
 ) -> &'a str {
     let mut k = 0;
     while path::ext(&r.file) == ".py"
@@ -7688,7 +7672,7 @@ fn py_self_def<'a>(
 /// `from M import N [as L]` evidence, and the call sites it bound.
 fn resolve_import_guided(
     results: &[Cow<'_, Result>],
-    id_file: &HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
     py: Py<'_>,
 ) -> (Vec<Edge>, HashSet<CallSite>) {
     let mut py_mod: HashMap<Key2, String> = HashMap::new();
@@ -7811,13 +7795,9 @@ fn is_local_source(s: &str) -> bool {
 /// Go `typeDefs` (`resolve.go:1570`): the ids that are `make_id(file of id, name)`, i.e. a type
 /// `name` defined at the top of its file, in order. An id with no file is `make_id("", name)`.
 /// A salted id (`<plain>_<12 hex>`, D-040 and D-041) counts as its plain id.
-pub(crate) fn type_defs(
-    ids: &[String],
-    name: &str,
-    id_file: &HashMap<String, String>,
-) -> Vec<String> {
+pub(crate) fn type_defs(ids: &[Text], name: &str, id_file: &HashMap<Text, Text>) -> Vec<Text> {
     keep(ids, |id| {
-        let file = id_file.get(id).map_or("", String::as_str);
+        let file = text(id_file, id);
         is_plain_or_salted(id, &make_id(&[file, name]))
     })
 }
@@ -7835,14 +7815,14 @@ fn is_plain_or_salted(id: &str, plain: &str) -> bool {
 /// Go `disambiguate`: one candidate wins outright; among several, a unique one in a file the
 /// caller imports, then a unique one in the caller's directory; else "".
 fn disambiguate(
-    ids: &[String],
+    ids: &[Text],
     caller_file: &str,
-    id_file: &HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
     imported: &ImportedSet<'_>,
 ) -> String {
     match ids.len() {
         0 => return String::new(),
-        1 => return ids[0].clone(),
+        1 => return ids[0].to_string(),
         _ => {}
     }
     nearby(ids, caller_file, id_file, imported)
@@ -7850,9 +7830,9 @@ fn disambiguate(
 
 /// The one candidate in a file the caller imports, else the one in its directory.
 fn nearby(
-    ids: &[String],
+    ids: &[Text],
     caller_file: &str,
-    id_file: &HashMap<String, String>,
+    id_file: &HashMap<Text, Text>,
     imported: &ImportedSet<'_>,
 ) -> String {
     let id = unique(ids, |id| imported.has(caller_file, text(id_file, id)));
@@ -7932,14 +7912,14 @@ pub(crate) fn is_c_family(file: &str) -> bool {
 }
 
 /// Go `contains` (`resolve.go:1643`): whether `ids` holds `id`.
-pub(crate) fn contains(ids: &[String], id: &str) -> bool {
-    ids.iter().any(|x| x == id)
+pub(crate) fn contains(ids: &[impl AsRef<str>], id: &str) -> bool {
+    ids.iter().any(|x| x.as_ref() == id)
 }
 
 /// Go `unique`: the only id matching `pred`, or "" if zero or more than one do.
-fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
+pub(crate) fn unique(ids: &[impl AsRef<str>], pred: impl Fn(&str) -> bool) -> String {
     let mut found = "";
-    for id in ids {
+    for id in ids.iter().map(AsRef::as_ref) {
         if pred(id) {
             if !found.is_empty() {
                 return String::new();
