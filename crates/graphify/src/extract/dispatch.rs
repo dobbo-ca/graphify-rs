@@ -10,7 +10,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::kotlin_calls::{KtSig, kt_overrides};
-use super::resolve::{contains, keep};
+use super::resolve::contains;
 use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, loc_of, rel};
 
 /// Go `resolveCSharpDispatch` (`dispatch.go:27`): links a C# interface's method to the
@@ -34,31 +34,32 @@ use crate::model::{Confidence, Edge, Node, Relation, Text, file_of, is_value, lo
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 ///
 /// #930: a nested type implements an interface only when no other type does, as in D-394. An
-/// explicit member (`int IFoo.M()`) implements that of `IFoo` alone, before a public `M()`.
+/// explicit member (`int IFoo.M()`) implements that of `IFoo` alone, before a public `M()`:
+/// `explicit` gives the interface of each.
 pub(crate) fn resolve_c_sharp_dispatch(
     results: &[Cow<'_, Result>],
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
+    explicit: &HashMap<&str, Text>,
 ) -> Vec<Edge> {
-    let (mut nested, mut explicit) = (HashSet::new(), HashMap::new());
-    for e in results.iter().flat_map(|r| &r.cs_nested) {
-        match e.split(' ').collect::<Vec<_>>()[..] {
-            ["T", _, _, id] => _ = nested.insert(id.into()),
-            ["X", id, iface] => _ = explicit.insert(id, iface),
-            _ => {}
-        }
-    }
-    let of = Members::Explicit(&explicit);
+    let nested = (results.iter().flat_map(|r| &r.cs_nested))
+        .filter_map(|e| Some(e.strip_prefix("T ")?.split(' ').nth(2)?.into()))
+        .collect();
+    let of = Members::Explicit(explicit);
     resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new(), &nested, of)
 }
+
+/// [`Members::Explicit`]: the interface is not known.
+pub(crate) const UNSURE: &str = "?";
 
 /// How the members of an interface pair with those of the type that implements it.
 #[derive(Clone, Copy)]
 enum Members<'a> {
     /// one with one, by name
     One,
-    /// the same, but for the C# ones in the map: each is of that interface alone
-    Explicit(&'a HashMap<&'a str, &'a str>),
+    /// the same, but each C# one in the map is of the interface with that id alone; "" is one that
+    /// the type does not list
+    Explicit(&'a HashMap<&'a str, Text>),
     Kotlin(&'a HashMap<String, KtSig>),
 }
 
@@ -130,7 +131,7 @@ fn resolve_dispatch(
 
     // interface id -> implementer ids
     let mut implementers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    // owner id -> bare name -> method ids
+    // owner id -> bare name (of an explicit C# one: interface id, NUL, name) -> method ids
     let mut methods: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPLEMENTS {
@@ -148,12 +149,22 @@ fn resolve_dispatch(
             if name.is_empty() {
                 continue;
             }
+            let iface = match of {
+                Members::Explicit(x) => x.get(e.target.as_str()).map(|id| id.as_str()),
+                _ => None,
+            };
+            let key = match iface {
+                Some("") => continue,
+                Some(id) => format!("{id}\0{name}"),
+                None => name.to_string(),
+            };
             let ids = methods
                 .entry(&e.source)
                 .or_default()
-                .entry(name.to_string())
+                .entry(key)
                 .or_default();
-            if !contains(ids, &e.target) {
+            // One of the unknown is enough.
+            if ids.is_empty() || iface != Some(UNSURE) && !contains(ids, &e.target) {
                 ids.push(e.target.to_string());
             }
         }
@@ -179,19 +190,17 @@ fn resolve_dispatch(
             continue;
         };
         for (name, declared) in declared_by_name {
-            let candidates: &[String] = methods
-                .get(impl_id)
-                .and_then(|m| m.get(name))
-                .map_or(&[], Vec::as_slice);
-            let own;
-            let candidates = if let Members::Explicit(x) = of {
-                let iface = node[*iface_id].label.as_str();
-                let by = |of: Option<&str>| keep(candidates, |c| x.get(c).copied() == of);
-                own = Some(by(Some(iface))).filter(|own| !own.is_empty());
-                &own.unwrap_or_else(|| by(None))
-            } else {
-                candidates
-            };
+            let own = |name: &str| methods.get(impl_id).and_then(|m| m.get(name));
+            let mut candidates = own(name);
+            if let Members::Explicit(_) = of {
+                // An interface can implement a member of its base explicitly too.
+                let (iface, name) = name.split_once('\0').unwrap_or((iface_id, name));
+                candidates = own(&format!("{iface}\0{name}")).or_else(|| {
+                    let unsure = iface == UNSURE || own(&format!("{UNSURE}\0{name}")).is_some();
+                    own(name).filter(|_| !unsure)
+                });
+            }
+            let candidates = candidates.map_or(&[][..], Vec::as_slice);
             let pairs = match (&declared[..], candidates, of) {
                 (_, _, Members::Kotlin(sigs)) => kt_overrides(declared, candidates, sigs),
                 ([d], [c], _) => vec![(d, c)],

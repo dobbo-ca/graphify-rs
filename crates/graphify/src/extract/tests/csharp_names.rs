@@ -268,3 +268,122 @@ namespace App { public class Y : Models.Foo { } public class Z : Foo { } }";
     ];
     assert_eq!(got, want.iter().map(|w| w.to_string()).collect());
 }
+
+#[test]
+fn a_base_of_a_nested_type_does_not_hide_a_new() {
+    // Upstream has no call here, as its base of the nested type is a stub too.
+    let a = "namespace App.Resources;
+public class LanguageManager { public string GetString(string k) { return k; } }";
+    let t = "namespace App.Tests;
+public class LanguageManagerTests {
+  public void Direct() { var m = new LanguageManager(); }
+  public class CustomLanguageManager : LanguageManager { }
+}";
+    let want = [
+        "LanguageManagerTests.Direct()@T.cs:L3 calls LanguageManager@A.cs:L2",
+        "CustomLanguageManager@T.cs:L4 inherits LanguageManager@A.cs:L2",
+    ];
+    let relative = t.replacen(';', "; using Resources;", 1);
+    check(&[("A.cs", a), ("T.cs", &relative)], &want);
+    let global = "global using App.Resources;";
+    check(
+        &[("A.cs", a), ("GlobalUsings.cs", global), ("T.cs", t)],
+        &want,
+    );
+}
+
+/// The `dispatches_to` edges.
+fn dispatches(files: &[(&str, &str)]) -> Vec<String> {
+    let got = edges(files).into_iter();
+    got.filter(|e| e.contains(" dispatches_to ")).collect()
+}
+
+#[test]
+fn an_explicit_member_is_of_the_interface_with_that_arity() {
+    let one = "namespace N; public interface IHandler { void Handle(object o); }";
+    let of = "namespace N; public interface IHandler<T> { void Handle(T o); }";
+    let c = "namespace N; public class OrderHandler : IHandler, IHandler<int> {
+  void IHandler.Handle(object o) { Handle((int)o); }
+  public void Handle(int o) { }
+}";
+    assert_eq!(
+        dispatches(&[("I.cs", one), ("IT.cs", of), ("Impl.cs", c)]),
+        [
+            "IHandler.Handle()@I.cs:L1 dispatches_to OrderHandler.Handle()@Impl.cs:L2",
+            "IHandler.Handle()@IT.cs:L1 dispatches_to OrderHandler.Handle()@Impl.cs:L3",
+        ]
+    );
+}
+
+#[test]
+fn an_explicit_member_is_of_the_interface_of_that_namespace() {
+    let a = "namespace A { public interface IFoo { void M(); } }";
+    let b = "namespace B { public interface IFoo { void M(); } }";
+    let c = |bases: &str, of: &str| {
+        format!(
+            "public class Impl : {bases} {{\n  void {of}.M() {{ }}\n  public void M() {{ }}\n}}"
+        )
+    };
+    let (to_a, to_b) = (
+        "IFoo.M()@A.cs:L1 dispatches_to Impl.M()@C.cs:",
+        "IFoo.M()@B.cs:L1 dispatches_to Impl.M()@C.cs:",
+    );
+    let got = |c: &str| dispatches(&[("A.cs", a), ("B.cs", b), ("C.cs", c)]);
+    let both = [format!("{to_a}L2"), format!("{to_b}L3")];
+    assert_eq!(got(&c("A.IFoo, B.IFoo", "A.IFoo")), both);
+    // An alias in one of the two places, or in both.
+    let alias = |c: String| format!("using IBar = A.IFoo; {c}");
+    assert_eq!(got(&alias(c("IBar", "IBar"))), both[..1]);
+    assert_eq!(got(&alias(c("A.IFoo, B.IFoo", "IBar"))), both);
+    assert_eq!(got(&alias(c("IBar, B.IFoo", "A.IFoo"))), both);
+    // One of the two, but not known which: none.
+    assert_eq!(got(&c("A.IFoo, B.IFoo", "IFoo")), Vec::<String>::new());
+}
+
+#[test]
+fn an_attribute_is_no_other_class_of_the_name() {
+    // `Route` is the `RouteAttribute` of ASP.NET. Upstream links the model.
+    let models = "namespace App.Models { public class Route { } public class MyAttribute { } }";
+    let maps = "namespace App.Maps { public class Route { } public class MyAttribute { } }";
+    let users = "using Microsoft.AspNetCore.Mvc; using App.Models;
+namespace App.Controllers { public class Users { [Route(\"x\")] [MyAttribute] public void Get() { } } }";
+    check(
+        &[
+            ("Models.cs", models),
+            ("Maps.cs", maps),
+            ("Web/Users.cs", users),
+        ],
+        &[
+            "Users.Get()@Web/Users.cs:L2 references Route@?",
+            "Users.Get()@Web/Users.cs:L2 references MyAttribute@Models.cs:L1",
+        ],
+    );
+}
+
+#[test]
+fn a_long_base_path_is_not_read() {
+    let src = |n: usize| {
+        let path = "A.".repeat(n);
+        format!(
+            "namespace N {{ class Out {{ class T {{ }} }} class O {{ class C : {path}T {{ }} }} }}"
+        )
+    };
+    let got = edges(&[("A.cs", &src(200_000))]);
+    assert_eq!(got, ["C@A.cs:L1 inherits T@?".to_string()].into());
+}
+
+#[test]
+fn many_explicit_members_of_one_name() {
+    // Each interface reads its own member only: this took minutes.
+    let n = 10_000;
+    let ifaces: String = (0..n)
+        .map(|i| format!("interface I{i} {{ void M(); }}\n"))
+        .collect();
+    let bases: Vec<String> = (0..n).map(|i| format!("I{i}")).collect();
+    let members: String = (0..n).map(|i| format!("void I{i}.M() {{ }}\n")).collect();
+    let src = format!(
+        "namespace N {{ {ifaces} class C : {} {{ {members} }} }}",
+        bases.join(", ")
+    );
+    assert_eq!(dispatches(&[("A.cs", &src)]).len(), n);
+}

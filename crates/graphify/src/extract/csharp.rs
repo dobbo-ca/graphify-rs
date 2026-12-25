@@ -1220,11 +1220,15 @@ impl Ex<'_> {
         mid
     }
 
-    /// #930: records the interface whose member the member `id` implements explicitly: `X id IFoo`.
+    /// #930: records the interface whose member the member `id` implements explicitly, with its
+    /// `TypeRef::qual`: `X id IFoo N.Outer`.
     fn cs_explicit_of(&mut self, id: &str, m: Node<'_>) {
         if let Some(e) = cs_explicit(m) {
             let of = cs_base_name(e.named_child(0), self.src);
-            self.b.res.cs_nested.push(format!("X {id} {of}"));
+            let qual = e
+                .named_child(0)
+                .map_or_else(String::new, |n| cs_qual(n, self.src));
+            self.b.res.cs_nested.push(format!("X {id} {of} {qual}"));
         }
     }
 }

@@ -488,7 +488,8 @@ pub(crate) fn new_cs_index<'a>(
             }
         }
         for t in &r.type_refs {
-            if !t.arg {
+            // #930: a base of a nested type does not hide what `new X()` elsewhere names.
+            if !t.arg && !x.nested_ids.contains(t.from_id.as_str()) {
                 x.stubs.insert([r.file.clone(), t.name.to_string()]);
             }
         }

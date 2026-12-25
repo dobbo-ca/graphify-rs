@@ -22,7 +22,8 @@ use super::builder::base_type_name;
 use super::cpp_resolve::{CIncludes, CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
-    resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch, resolve_swift_dispatch,
+    UNSURE, resolve_c_sharp_dispatch, resolve_go_dispatch, resolve_jvm_dispatch,
+    resolve_swift_dispatch,
 };
 use super::extract::{
     CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
@@ -495,6 +496,8 @@ struct TypeRefs {
     edged_super: HashSet<String>,
     /// D-392: the C# types with a base no C# name lookup from there finds.
     cs_unsure: HashSet<String>,
+    /// #930: C# type, `TypeRef::qual` and name of a base -> what it binds to, "" for none
+    cs_bases: HashMap<[Text; 3], Text>,
     /// 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
     php_traits: Vec<(String, String)>,
     /// D-361: (class, base) where the source itself names the base.
@@ -526,6 +529,7 @@ impl TypeRefs {
             all.open_super.extend(p.open_super);
             all.edged_super.extend(p.edged_super);
             all.cs_unsure.extend(p.cs_unsure);
+            all.cs_bases.extend(p.cs_bases);
             all.php_traits.extend(p.php_traits);
             all.py_bases.extend(p.py_bases);
             for n in p.stubs {
@@ -2141,6 +2145,10 @@ fn resolve_all(
             } else {
                 t
             };
+            if has_ext(&t.file, ".cs") && matches!(t.relation.as_str(), "inherits" | "implements") {
+                let written = [t.from_id, t.qual, t.name];
+                out.cs_bases.insert(written, tgt.as_str().into());
+            }
             let mut bound = false;
             if tgt.is_empty()
                 || tgt == t.from_id
@@ -2344,6 +2352,7 @@ fn resolve_all(
         open_super,
         edged_super,
         cs_unsure,
+        cs_bases,
         php_traits: trait_list,
         py_bases,
         stubs,
@@ -2361,6 +2370,8 @@ fn resolve_all(
         out
     }));
     drop(tops);
+    let explicit = cs_explicit(results, &cs_bases, &cs_decls, &global, &id_file);
+    drop(cs_bases);
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     for (from, base, once) in super_list {
         // D-233: two halves of a partial type can name one base.
@@ -3127,7 +3138,7 @@ fn resolve_all(
 
     // C# interface dispatch: join a single-implementer interface's method to the implementing
     // method so directed walks do not stop at the interface.
-    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges);
+    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
     // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
     dispatch.extend(resolve_jvm_dispatch(
@@ -11215,6 +11226,10 @@ fn cs_nested_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -
     {
         return CsNested::No;
     }
+    // Each prefix of the path is read.
+    if qual.len() > CS_PATH {
+        return CsNested::Unsure;
+    }
     let mut path: Vec<&str> = qual.split('.').filter(|q| !q.is_empty()).collect();
     path.push(&t.name);
     // The type that `path[i..]` names in the type `at`.
@@ -11254,11 +11269,74 @@ fn cs_nested_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -
 /// #930, #921: the top-level type that `t` names, as C# finds it: see [`cs_seen_path`].
 fn cs_seen_type<'a>(t: &TypeRef, scopes: &CsScopes<'_>, decls: &CsDecls<'a>) -> Option<CsDecl<'a>> {
     let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    // `[Route]` is `RouteAttribute` too, and never a type that is no attribute.
+    if t.context == "attribute" && !t.name.ends_with("Attribute") {
+        return None;
+    }
     let path = match qual {
         "" => t.name.to_string(),
         q => format!("{q}.{}", t.name),
     };
     cs_seen_path(&path, args, t, scopes, decls)
+}
+
+/// #930: the C# member that implements an interface member explicitly -> the id of that interface:
+/// the base of its type written the same, else the one that C# finds for the name. "" for one that
+/// is no base of the type, [`UNSURE`] when in doubt.
+fn cs_explicit<'a>(
+    results: &'a [Cow<'_, Result>],
+    bases: &HashMap<[Text; 3], Text>,
+    decls: &OnceLock<CsDecls<'a>>,
+    global: &HashMap<Text, Vec<Text>>,
+    id_file: &HashMap<Text, Text>,
+) -> HashMap<&'a str, Text> {
+    let arity = |qual: &str| qual.rsplit_once('`').map(|(_, n)| Text::from(n));
+    // The bases of a type by id, and by name and arity.
+    let sets: OnceCell<(HashSet<_>, HashSet<_>)> = OnceCell::new();
+    let mut out = HashMap::new();
+    for r in results {
+        let mut scopes = None;
+        for e in &r.cs_nested {
+            let ["X", id, name, qual] = e.splitn(4, ' ').collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            let scopes = scopes.get_or_insert_with(|| CsScopes::new(r));
+            let owner: Text = scopes.up.get(id).copied().unwrap_or("").into();
+            let written = [owner, qual.into(), name.into()];
+            if let Some(iface) = bases.get(&written) {
+                out.insert(id, *iface);
+                continue;
+            }
+            let t = TypeRef {
+                from_id: owner,
+                name: name.into(),
+                file: r.file.as_str().into(),
+                qual: qual.into(),
+                ..TypeRef::default()
+            };
+            let decls = decls.get_or_init(|| cs_decls_of(results));
+            let (by_id, by_name) = sets.get_or_init(|| {
+                let by_name = bases.keys().map(|[of, q, name]| (*of, *name, arity(q)));
+                (
+                    bases.iter().map(|(k, id)| (k[0], *id)).collect(),
+                    by_name.collect(),
+                )
+            });
+            let seen = cs_seen_type(&t, scopes, decls)
+                .map(|d| d.0)
+                .or_else(|| cs_alias_type(&t, ids(global, name), scopes, decls, id_file));
+            let head = qual.split(['.', ':', '`']).next().filter(|h| !h.is_empty());
+            let head = head.unwrap_or(name);
+            let iface = match seen.map(Text::from) {
+                Some(iface) if by_id.contains(&(owner, iface)) => iface,
+                _ if by_name.contains(&(owner, t.name, arity(qual))) => UNSURE.into(),
+                None if scopes.of(&owner).iter().any(|s| s.aliases.contains(head)) => UNSURE.into(),
+                _ => Text::default(),
+            };
+            out.insert(id, iface);
+        }
+    }
+    out
 }
 
 /// #930, #921: the top-level type that the name `path` with `args` type arguments is in the scope
@@ -11276,7 +11354,8 @@ fn cs_seen_path<'a>(
     let path = cs_plain(path);
     let full = path.strip_prefix("global::");
     let head = path.split('.').next()?;
-    if full.unwrap_or(&path).contains([':', '<', '/'])
+    if path.len() > CS_PATH
+        || full.unwrap_or(&path).contains([':', '<', '/'])
         || full.is_none() && decls.nested.contains_key(head)
         || decls.unsure.contains(t.file.as_str())
         || own.iter().any(|s| s.long || s.aliases.contains(head))
