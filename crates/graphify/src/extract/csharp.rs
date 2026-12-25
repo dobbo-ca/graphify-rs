@@ -356,13 +356,11 @@ impl Ex<'_> {
                 "ERROR" => self.cs_items(c, ifaces, ns.clone(), uses.clone()),
                 "using_directive" => {
                     self.cs_using(c);
-                    let text = node_text(c, src);
-                    let u = cs_use_code(&text);
+                    let u = cs_use_code(&node_text(c, src));
                     if let Some((a, _)) = u.strip_prefix('&').and_then(|a| a.split_once('=')) {
-                        self.unsure |= in_if;
-                        if text.starts_with("global") {
-                            self.b.res.cs_nested.push(format!("G {a}"));
-                        }
+                        // A comment or `unsafe` is read as a part of the name.
+                        let odd = |c| matches!(c, '/' | '\\') || gostd::unicode::is_space(c);
+                        self.unsure |= in_if || a.contains(odd);
                     }
                     if !u.is_empty() {
                         // #674: the namespace that the `using`s after it are in.
@@ -2486,7 +2484,8 @@ fn cs_ref(b: &mut Builder, id: &str, name: &str, qual: &str, skip: &HashSet<Stri
     }
 }
 
-/// D-393: the `TypeRef::qual` of the type name `t`; `X::` of an `X::T`.
+/// D-393: the `TypeRef::qual` of the type name `t`; `X::` of an `X::T`. It starts with `?` when the
+/// name after the last dot, which the reference takes, is a type argument's (`A.B<C.D<int>>`).
 fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
     let mut q = field_text(t, "qualifier", src);
     if t.kind() == "alias_qualified_name" {
@@ -2497,6 +2496,9 @@ fn cs_qual(t: Node<'_>, src: &[u8]) -> String {
     let n = args.iter().filter(|a| a.kind() != "comment").count();
     if n > 0 {
         q.push_str(&format!("`{n}"));
+    }
+    if t.kind() == "qualified_name" && node_text(name, src).contains('.') {
+        q.insert(0, '?');
     }
     q
 }
@@ -2550,8 +2552,10 @@ fn cs_type_refs(
             cs_type_refs(b, id, t.child_by_field_name("alias"), skip, src);
             let at = b.res.type_refs.len();
             cs_type_refs(b, id, t.child_by_field_name("name"), skip, src);
-            // The name comes before its type arguments.
-            if let Some(r) = b.res.type_refs.get_mut(at) {
+            // The name comes before its type arguments; one in `skip` has no reference.
+            let name = field_text(t, "name", src);
+            let name = gostd::strings::trim_space(cut_before(&name, "<"));
+            if let Some(r) = (b.res.type_refs.get_mut(at)).filter(|r| r.name == name) {
                 r.qual = cs_qual(t, src).into();
             }
         }

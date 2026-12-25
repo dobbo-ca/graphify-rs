@@ -472,9 +472,8 @@ pub struct Result {
     /// `H type name x` an event (`!`, private `-`) or a nested type's field of type `x`. #349:
     /// `P id ns path` a `partial` half, `N id ns path` a nested one whose outer types are all
     /// `partial`, `A id ns path` any other nested type, and `S type name id fewest most` the
-    /// arguments a method of such a half takes. #674: `G alias` a `global using` alias (a
-    /// `.csproj` file's too), and `E` for a file with a parse error or with a namespace, a
-    /// type or an alias in an `#if`.
+    /// arguments a method of such a half takes. #674: `E` a file with a parse error, with a
+    /// namespace, a type or an alias in an `#if`, or with an alias whose name is not read.
     pub cs_nested: Vec<String>,
     /// A Go interface declared in the file, as `Iface` (its own methods are `Def`s owned by
     /// it), `Iface +Embedded` for an embedded type name and `Iface !` for a type-set or other

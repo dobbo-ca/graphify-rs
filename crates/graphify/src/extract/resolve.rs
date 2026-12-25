@@ -8745,8 +8745,6 @@ struct CsDecls<'a> {
     kinds: CsKinds<'a>,
     /// the names of the nested types
     nested: HashSet<&'a str>,
-    /// #674: the names of the `global using` aliases
-    global: HashSet<&'a str>,
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
 }
@@ -8767,9 +8765,6 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     let nested = (results.iter().flat_map(|r| &r.cs_nested))
         .filter_map(|e| e.strip_prefix("T ")?.split(' ').nth(1))
         .collect();
-    let global = (results.iter().flat_map(|r| &r.cs_nested))
-        .filter_map(|e| e.strip_prefix("G "))
-        .collect();
     let unsure = (results.iter())
         .filter(|r| r.cs_nested.iter().any(|e| e == "E"))
         .map(|r| r.file.as_str())
@@ -8777,7 +8772,6 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
     CsDecls {
         kinds,
         nested,
-        global,
         unsure,
     }
 }
@@ -8915,7 +8909,8 @@ fn cs_sure_base(
 // ponytail: a `using` of the file and one inside its namespace count the same, and a
 // `global using` counts for its own file only; record both if the lost edges matter.
 fn cs_sees(t: &TypeRef, scopes: &CsScopes<'_>, (ns, arity): CsKind<'_>) -> bool {
-    let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
+    let qual = t.qual.trim_start_matches('?');
+    let (qual, args) = qual.rsplit_once('`').unwrap_or((qual, ""));
     if arity != args {
         return false;
     }
@@ -8941,7 +8936,7 @@ fn cs_sees(t: &TypeRef, scopes: &CsScopes<'_>, (ns, arity): CsKind<'_>) -> bool 
 /// #674: whether the reference `t`, bound to the type `tgt` by its name alone, names another type
 /// as it is written: another arity, a `using` alias of something else, or a qualifier that no
 /// reading makes the namespace of `tgt`. Whether `t` sees that namespace is not asked: the `using`
-/// can be in another file or in the project. `false` when in doubt.
+/// can be in another file or in the project, and so can an alias. `false` when in doubt.
 fn cs_names_other(
     tgt: &str,
     t: &TypeRef,
@@ -8954,17 +8949,20 @@ fn cs_names_other(
         return false;
     };
     if own.is_empty()
+        || t.qual.starts_with('?')
         || decls.unsure.contains(t.file.as_str())
         || decls.unsure.contains(text(id_file, tgt))
     {
         return false;
     }
     let name = t.name.as_str();
-    // An alias stands for a type with its arguments, and takes none.
-    let aliased = t.qual.is_empty()
-        && (decls.global.contains(name) || own.iter().any(|s| s.aliases.contains(name)));
     let (qual, args) = t.qual.rsplit_once('`').unwrap_or((&t.qual, ""));
-    if !aliased && (arity != args || qual.is_empty()) {
+    // An alias stands for a type with its arguments, and takes none.
+    if t.qual.is_empty() {
+        if !own.iter().any(|s| s.aliases.contains(name)) {
+            return false;
+        }
+    } else if arity != args || qual.is_empty() {
         return arity != args;
     }
     let path = match qual {
@@ -8975,7 +8973,7 @@ fn cs_names_other(
     let full = cs_plain(&format!("{ns}.{name}"));
     let full = full.trim_start_matches('.');
     let mut scopes = own.iter();
-    !scopes.any(|s| s.can_name(&path, full, usize::MAX, &decls.global))
+    !scopes.any(|s| s.can_name(&path, full, usize::MAX))
 }
 
 /// A C# dotted name without its white space and the `@` of a verbatim identifier.
@@ -8985,50 +8983,57 @@ fn cs_plain(s: &str) -> String {
 
 impl CsScope<'_> {
     /// #674: whether the type name `path` written here can be the type `full`. It reads the
-    /// aliases of the namespaces shorter than `below`: one does not see those beside it. What a
-    /// `global` one stands for is not known.
-    fn can_name(&self, path: &str, full: &str, below: usize, global: &HashSet<&str>) -> bool {
-        if let Some(p) = path.strip_prefix("global::") {
-            return p == full;
-        }
+    /// aliases of the namespaces shorter than `below`: one does not see those beside it.
+    fn can_name(&self, path: &str, full: &str, below: usize) -> bool {
         // An array, a pointer, a tuple, a comment or an escape is not read.
         if path.contains(['[', '?', '*', '(', '/', '\\']) {
             return true;
         }
+        if let Some(p) = path.strip_prefix("global::") {
+            return p == full;
+        }
         let bare = path.split_once("::").map_or(path, |(_, p)| p);
         let path = path.replacen("::", ".", 1);
         let head = path.split('.').next().unwrap_or("");
-        if global.contains(head) {
-            return true;
-        }
-        let mut aliases = (self.uses.iter())
+        let tail = &path[head.len()..];
+        let own = cs_plain(self.ns);
+        // The nearest alias decides alone.
+        let alias = (self.uses.iter())
             .filter(|(at, _)| *at < below)
             .filter_map(|(at, u)| {
                 let (a, to) = u.strip_prefix('&')?.split_once('=')?;
                 (cs_plain(a) == head).then(|| (*at, cs_plain(to)))
             })
-            .peekable();
-        if aliases.peek().is_none() {
+            .max_by_key(|(at, _)| *at);
+        let Some((at, to)) = alias else {
             // Relative to any namespace: which of them has the first name is not known.
             let rest = full.strip_suffix(bare);
-            return rest.is_some_and(|r| r.is_empty() || r.ends_with('.'));
-        }
+            if rest.is_some_and(|r| r.is_empty() || r.ends_with('.')) {
+                return true;
+            }
+            // Or the first name is an alias of the project that no file read here declares (a
+            // `global using`, a `<Using Alias="..">` of a `.props` file). A `using` of the file
+            // does not see it, it has no type arguments, and it is no namespace known to be there.
+            let around = own.get(..below).unwrap_or(&own).split('.');
+            let known = (around.chain(full.split('.').take(1))).chain(["System", "Microsoft"]);
+            return below > 0
+                && full.ends_with(tail)
+                && !head.contains('<')
+                && !known.into_iter().any(|k| k == head);
+        };
+        // C# looks first in the namespaces inside the one of the alias,
         let ns = full.strip_suffix(&path).and_then(|p| p.strip_suffix('.'));
-        let own = cs_plain(self.ns);
-        aliases.any(|(at, to)| {
-            // C# looks first in the namespaces inside the one of the alias,
-            ns.is_some_and(|ns| {
-                let around = own.strip_prefix(ns);
-                ns.len() > at && around.is_some_and(|r| r.is_empty() || r.starts_with('.'))
-            })
-            // then, for a lone name, at what their `using`s bring in.
-            || path == head
-                && self.uses.iter().any(|(lv, u)| {
-                    let u = u.strip_prefix('+').filter(|_| *lv > at).map(cs_plain);
-                    u.is_some_and(|u| self.can_name(&format!("{u}.{path}"), full, *lv, global))
-                })
-            || self.can_name(&format!("{to}{}", &path[head.len()..]), full, at, global)
+        ns.is_some_and(|ns| {
+            let around = own.strip_prefix(ns);
+            ns.len() > at && around.is_some_and(|r| r.is_empty() || r.starts_with('.'))
         })
+        // then, for a lone name, at what their `using`s bring in.
+        || tail.is_empty()
+            && self.uses.iter().any(|(lv, u)| {
+                let u = u.strip_prefix('+').filter(|_| *lv > at).map(cs_plain);
+                u.is_some_and(|u| self.can_name(&format!("{u}.{path}"), full, *lv))
+            })
+        || self.can_name(&format!("{to}{tail}"), full, at)
     }
 }
 

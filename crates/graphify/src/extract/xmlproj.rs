@@ -446,10 +446,6 @@ pub(crate) fn extract_csproj(rel: &str, src: &[u8]) -> Option<Result> {
         o.node(&id, &gostd::filepath::base(&path), "code", &sf, none);
         o.edge(&file_id, &id, Relation::IMPORTS, none);
     }
-    // #674: a `global using` alias of the project.
-    for a in (tree.iter_tag(&ns, "Using").iter()).filter_map(|u| u.get("Alias")) {
-        o.res.cs_nested.push(format!("G {}", trim_space(a)));
-    }
     if let Some(sdk) = tree.get("Sdk").filter(|s| !s.is_empty()) {
         concept(&mut o, "sdk", sdk);
     }
