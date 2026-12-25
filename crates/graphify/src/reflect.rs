@@ -378,7 +378,7 @@ fn one_line(s: &str) -> Cow<'_, str> {
     if !s.contains(breaks) {
         return Cow::Borrowed(s);
     }
-    let words = s.split(|c: char| c.is_whitespace() || breaks(c));
+    let words = s.split(|c: char| gostd::unicode::is_space(c) || breaks(c));
     words
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()

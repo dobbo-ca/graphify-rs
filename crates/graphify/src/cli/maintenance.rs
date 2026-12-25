@@ -240,7 +240,11 @@ fn is_attr_line(line: &[u8]) -> bool {
     let line = go_lossy(line);
     trim_space(&line)
         .strip_suffix(" merge=graphify")
-        .is_some_and(|p| p.trim_end().trim_end_matches('"').ends_with("graph.json"))
+        .is_some_and(|p| {
+            p.trim_end_matches(gostd::unicode::is_space)
+                .trim_end_matches('"')
+                .ends_with("graph.json")
+        })
 }
 
 /// D-325: the `.gitattributes` line of `dir` for the graph under `out` (`GRAPHIFY_OUT`): a
