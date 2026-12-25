@@ -26,6 +26,8 @@ struct Cpp {
     late_fields: Vec<LateField>,
     /// The method declarations seen so far, emitted with the data members.
     late_decls: Vec<LateDecl>,
+    /// The names of the members this file defines outside their class.
+    out_of_line: HashSet<String>,
     /// The ids of the stub nodes resolve makes for the types this file names and does not define
     /// (`make_id(stem, Name)`): a member never takes one.
     stub_ids: HashSet<String>,
@@ -180,6 +182,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             t_params: HashSet::new(),
             late_fields: Vec::new(),
             late_decls: Vec::new(),
+            out_of_line: HashSet::new(),
             stub_ids: HashSet::new(),
             late_enums: Vec::new(),
             late_globals: Vec::new(),
@@ -650,6 +653,7 @@ impl Cpp {
         }
         if !scope.is_empty() {
             let scope_name = scope.clone();
+            self.out_of_line.insert(name.clone());
             let mid = self.b.id(&[&scope, &name]);
             // D-203: upstream labels the out-of-line definition of a constructor or destructor
             // `Scope::name()` (the class body makes no method of them). An ordinary method
@@ -1402,16 +1406,18 @@ impl Cpp {
     /// there (an overload, or the inline definition) is the node already. `Counter();` and
     /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
     fn cpp_flush_decls(&mut self) {
-        // The id of the node of the declarations.
-        let mut done: HashMap<(String, String), String> = HashMap::new();
+        // The id of the node of the declarations, `None` when they must not fold.
+        let mut done: HashMap<(String, String), Option<String>> = HashMap::new();
         for d in std::mem::take(&mut self.late_decls) {
             let key = (d.type_id.clone(), d.name.clone());
             if let Some(mid) = done.get(&key) {
                 // An overload: one more declaration of the same node.
-                self.b
-                    .res
-                    .cpp_types
-                    .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
+                if let Some(mid) = mid {
+                    self.b
+                        .res
+                        .cpp_types
+                        .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
+                }
                 continue;
             }
             let label = format!("{}.{}()", d.owner, d.name);
@@ -1425,13 +1431,23 @@ impl Cpp {
                 .iter()
                 .any(|n| n.id == plain && (n.label == label || n.label == scoped))
             {
-                // The inline definition is the node: the overloads declared beside it
-                // can still be defined elsewhere, so their signatures are kept.
-                self.b
-                    .res
-                    .cpp_types
-                    .push(format!("Y\td\t{plain}\t{}\t{}\t{}", d.path, d.name, d.sig));
-                done.insert(key, plain);
+                // A body in this file is the node. The overloads declared beside an in-class
+                // body can still be defined elsewhere. Not so if the node can be that of
+                // another class of this name (the id ignores the namespace), or if the file
+                // defines the member outside the class: `#ifdef` can make that one of two
+                // alternatives.
+                let other_class = self.b.res.cpp_types.iter().any(|f| {
+                    f.strip_prefix("K\t")
+                        .is_some_and(|p| p != d.path && p.rsplit("::").next() == Some(&d.owner))
+                });
+                let mid = (!other_class && !self.out_of_line.contains(&d.name)).then_some(plain);
+                if let Some(mid) = &mid {
+                    self.b
+                        .res
+                        .cpp_types
+                        .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
+                }
+                done.insert(key, mid);
                 continue;
             }
             let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
@@ -1445,7 +1461,7 @@ impl Cpp {
                 .res
                 .cpp_types
                 .push(format!("Y\td\t{mid}\t{}\t{}\t{}", d.path, d.name, d.sig));
-            done.insert(key, mid.clone());
+            done.insert(key, Some(mid.clone()));
             self.b.res.edges.push(Edge {
                 source: d.type_id.into(),
                 target: (&mid).into(),

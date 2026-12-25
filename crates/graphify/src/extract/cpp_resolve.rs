@@ -669,8 +669,9 @@ impl CppTypes {
     /// B12, D-260: the out-of-line definitions that are the definitions of the declarations of
     /// one member. A definition names its class by the namespace blocks around it and its
     /// qualifier, or at file level by a `using namespace` of its file. The member folds when the
-    /// corpus defines that class once, its declarations lie in one file, each definition file
-    /// includes that header or is included by it, and the two sides have the same signatures
+    /// corpus defines that class once, its declarations lie in one file and its definitions in
+    /// another, which includes that header or is included by it, and the two sides have the same
+    /// signatures
     /// (return type, parameter types, cv/ref, `noexcept`): each overload declared without a body
     /// is defined once, and no other (#840).
     fn prove_folds(
@@ -741,16 +742,17 @@ impl CppTypes {
                 continue;
             };
             let (dfile, did, _) = decl[0];
+            let (file, id, _) = group[0];
             if did.is_empty()
                 || uses[did] != 1
+                || uses[id] != 1
                 || classes.get(&key.0) != Some(&1)
                 || decl.iter().any(|m| m.0 != dfile || m.1 != did)
-                // Each definition file sees the header, or the header sees it (`x.inl.hpp`).
-                || group.iter().any(|&(file, id, _)| {
-                    file == dfile
-                        || uses[id] != 1
-                        || !(closure.has(file, dfile) || closure.has(dfile, file))
-                })
+                // One definition file: the node records one (`definition_file`).
+                || group.iter().any(|m| m.0 != file || m.1 != id)
+                || file == dfile
+                // It sees the header, or the header sees it (`x.inl.hpp`).
+                || !(closure.has(file, dfile) || closure.has(dfile, file))
             {
                 continue;
             }
@@ -770,14 +772,7 @@ impl CppTypes {
                 (sigs.len() == g.len() && g.iter().all(|m| !m.2.is_empty())).then_some(sigs)
             };
             if sigs(group).is_some_and(|s| Some(s) == sigs(decl)) {
-                // One definition file per id: the header's one node may take several.
-                let mut seen = HashSet::new();
-                out.extend(
-                    group
-                        .iter()
-                        .filter(|m| seen.insert(m.1))
-                        .map(|m| (m.1.to_string(), did.to_string(), m.0.to_string())),
-                );
+                out.push((id.to_string(), did.to_string(), file.to_string()));
             }
         }
         out

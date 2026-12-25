@@ -1866,15 +1866,31 @@ fn overloads_fold_only_as_a_whole() {
     let two = format!("{inc}void Svc::Put(double b) {{}}\n");
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
-    // #840: the overloads can lie in two files, and one can have its body in the class.
+    // #840: a node records one definition file, so overloads defined in two stay apart.
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one), ("b.cpp", &two)]);
-    assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+    // #840: one overload can have its body in the class.
     let inline = h.replace("(int a);", "(int a) {}");
     let (nodes, _) = node_attrs(&[("svc.h", &inline), ("svc.cpp", &two)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
     // Two files that define one overload each way are two candidates: no fold.
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &both), ("b.cpp", &two)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+}
+
+// #840: the node of a header's own body stands for the declaration only in its own class, and
+// not where the header also defines the member outside the class.
+#[test]
+fn a_header_body_lends_its_node_to_no_other_class_or_alternative() {
+    let cpp = "#include \"svc.h\"\nvoid a::Svc::Put(int n) {}\n";
+    let two = "namespace a { struct Svc { void Put(int n); }; }\nnamespace b { struct Svc { void Put(int n) {} }; }\n";
+    let (nodes, _) = node_attrs(&[("svc.h", two), ("a.cpp", cpp)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    let h =
+        "struct Svc { void Put(int n); };\n#ifdef _WIN32\ninline void Svc::Put(int n) {}\n#endif\n";
+    let cpp = "#include \"svc.h\"\nvoid Svc::Put(int n) {}\n";
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("posix.cpp", cpp)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
 }
 
 // #840: an export macro is read as the return type, and a header includes its `.inl.hpp`.
