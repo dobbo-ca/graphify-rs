@@ -6,7 +6,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gostd::json::{self, DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value};
+use gostd::json::{
+    self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
+};
 use gostd::regexp::Regexp;
 use gostd::strconv::quote;
 use gostd::strings::{equal_fold, to_lower};
@@ -75,16 +77,37 @@ impl Unmarshal for Graph {
     const GO_TYPE: &'static str = "query.Graph";
 
     fn unmarshal_json(&mut self, d: &mut DecodeState<'_>) -> Result<(), JsonError> {
+        // A file with `edges` and no `links` (or `"links": null`) has its links there.
+        let (mut has_links, mut edges) = (false, RawMessage::default());
         d.read_struct(
-            &["nodes", "links", "graph", "built_at_commit", "-"],
+            &["nodes", "links", "edges", "graph", "built_at_commit", "-"],
             |d, key| match key {
                 "nodes" => d.value(&mut self.nodes),
-                "links" => d.value(&mut self.links),
+                "links" => {
+                    has_links = !d.peek_null();
+                    d.value(&mut self.links)
+                }
+                "edges" => d.value(&mut edges),
                 "graph" => d.value(&mut self.attrs),
                 _ => d.value(&mut self.built_at_commit),
             },
-        )
+        )?;
+        if !has_links && let Some(links) = edges_list(&edges)? {
+            self.links = links;
+        }
+        Ok(())
     }
+}
+
+/// The `edges` key of a graph.json, the older name of `links`. Callers parse it only when
+/// `links` is absent or `null`: beside a `links` list it may hold anything.
+pub(crate) fn edges_list<T: Unmarshal + Default + Send>(
+    edges: &RawMessage,
+) -> Result<Option<T>, JsonError> {
+    if edges.0.is_empty() {
+        return Ok(None);
+    }
+    json::unmarshal(&edges.0)
 }
 
 /// Go `GraphAttrs`: graph.json's graph-level counters.
@@ -579,30 +602,6 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
     g.path = path.to_path_buf();
     g.reindex();
     Ok(g)
-}
-
-/// The `edges` key of a raw extraction, and whether `links` is there too.
-#[derive(Default)]
-struct EdgesAlias {
-    links: Option<Vec<Link>>,
-    edges: Option<Vec<Link>>,
-}
-
-gostd::json_fields!(decode EdgesAlias, "query.EdgesAlias", {
-    links => "links",
-    edges => "edges",
-});
-
-/// Upstream `serve._read_graph`: a file with `edges` and no `links` has its links there.
-pub(crate) fn edges_as_links(g: &mut Graph) -> Result<(), Error> {
-    let data = read_file(&g.path)?;
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    let alias: EdgesAlias = json::unmarshal(data).map_err(|e| parsing(&g.path, &e))?;
-    if let (None, Some(edges)) = (alias.links, alias.edges) {
-        g.links = edges;
-        g.reindex();
-    }
-    Ok(())
 }
 
 impl Graph {

@@ -4,8 +4,8 @@
 //! Upstream's `validate_extraction` checks an extraction (`nodes`, `edges`, the `file_type` and
 //! `confidence` enums, required fields); Go's `validate` checks a graph.json (`nodes`, `links`):
 //! dangling endpoints, duplicate and empty ids, and the decode error of anything that is not a
-//! `query.Graph`. Each row is upstream's input with `edges` renamed `links` (Go's key; an `edges`
-//! key is ignored). Rows marked "pins Go v0.12.0" assert Go's value where upstream asserts
+//! `query.Graph`. Each row is upstream's input with `edges` renamed `links` (Go's key; this port
+//! reads `edges` only when `links` is absent or `null`, D-520). Rows marked "pins Go v0.12.0" assert Go's value where upstream asserts
 //! another. The JSON error texts follow gostd's Go 1.27 rules (see `added.rs`).
 
 use super::write_graph_json;

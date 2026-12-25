@@ -1621,13 +1621,26 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
 #[derive(Default)]
 pub(crate) struct StoredGraph {
     pub(crate) nodes: Vec<crate::model::Node>,
-    pub(crate) links: Vec<crate::model::Edge>,
+    pub(crate) links: Option<Vec<crate::model::Edge>>,
+    /// The older name of `links`; [`StoredGraph::read`] parses it into an absent `links`.
+    edges: gostd::json::RawMessage,
 }
 
 gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {
     nodes => "nodes",
     links => "links",
+    edges => "edges" omitempty,
 });
+
+impl StoredGraph {
+    pub(crate) fn read(data: &[u8]) -> Result<Self, gostd::json::Error> {
+        let mut g: Self = gostd::json::unmarshal(data)?;
+        if g.links.is_none() {
+            g.links = query::edges_list(&g.edges)?;
+        }
+        Ok(g)
+    }
+}
 
 /// Upstream `cluster-only` (cli.py, without its LLM labels):
 /// `cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]` clusters graph.json
@@ -1678,13 +1691,13 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let old = query_load(&graph)?;
     let data = fs::read(&graph).map_err(|e| path_error("open", Path::new(&graph), &e))?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    let stored: StoredGraph = gostd::json::unmarshal(data).map_err(msg)?;
+    let stored = StoredGraph::read(data).map_err(msg)?;
     let doc: gostd::json::Value = gostd::json::unmarshal(data).map_err(msg)?;
     let mut g = Graph::new();
     for n in stored.nodes {
         g.add_node(n);
     }
-    for e in stored.links {
+    for e in stored.links.unwrap_or_default() {
         g.add_edge(e);
     }
     g.unclassified = old.attrs.unclassified_exts.clone();
@@ -2648,6 +2661,13 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(msg(e)),
                     _ => return w!(stdout, "--no-viz: skipped graph.html\n"),
                 }
+            }
+            if limit > export::MAX_NODES_FOR_VIZ {
+                w!(
+                    stderr,
+                    "--node-limit {limit} clamped to {}\n",
+                    export::MAX_NODES_FOR_VIZ
+                )?;
             }
             match export::html_from_json(jp, labels, Path::new(&out), limit).map_err(msg)? {
                 export::Html::Full => w!(

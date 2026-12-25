@@ -11,8 +11,10 @@ use gostd::json::{Value, marshal, unmarshal};
 use gostd::strconv::format_float;
 use gostd::xml::{HEADER, Node, marshal_indent};
 
+use super::cypher::read_graph;
 use super::export::{Error, JsonGraph, path_err, write_file};
 use crate::fsutil::write_atomic;
+use crate::query::edges_list;
 use crate::security::check_graph_file_size;
 
 // Additional export formats derived from a built graph.json. They read the canonical artifact
@@ -22,7 +24,11 @@ use crate::security::check_graph_file_size;
 
 /// Go `readGraphJSON` (`formats.go:18`).
 pub(super) fn read_graph_json(path: &Path) -> Result<JsonGraph, Error> {
-    unmarshal::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)
+    let mut g = unmarshal::<JsonGraph>(&read_bytes(path)?).map_err(Error::Json)?;
+    if g.links.is_none() {
+        g.links = edges_list(&g.edges).map_err(Error::Json)?;
+    }
+    Ok(g)
 }
 
 /// Go `os.ReadFile`: an open error is "open <path>", anything after it "read <path>" (a
@@ -154,14 +160,12 @@ fn gml_scope(
 /// `to_graphml` does (#404): nodes, edges and the `graph` object (plus `hyperedges` when
 /// non-empty), minus `_`-prefixed keys; `community` is -1 when unassigned.
 pub fn graphml_from_json(json_path: &Path, out_path: &Path) -> Result<(), Error> {
-    let top = read_object(json_path)?;
-    let mut nodes = rows(&top, "nodes");
+    let (top, mut nodes, links) = read_graph(json_path)?;
     for n in &mut nodes {
         if matches!(n.get("community"), None | Some(Value::Null)) {
             n.insert("community".to_string(), Value::Number(-1.0));
         }
     }
-    let links = rows(&top, "links");
     let mut graph_attrs = match top.get("graph") {
         Some(Value::Object(m)) => m.clone(),
         _ => BTreeMap::new(),

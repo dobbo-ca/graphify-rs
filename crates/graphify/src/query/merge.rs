@@ -5,7 +5,7 @@ use std::path::Path;
 
 use gostd::json::{self, RawMessage, Value};
 
-use super::query::{Error, parsing, read_file};
+use super::query::{Error, edges_list, parsing, read_file};
 use crate::export::hyperedge_source;
 use crate::goerr::path_error;
 
@@ -24,6 +24,8 @@ struct RawGraph {
     graph: RawMessage,
     nodes: Option<Vec<RawMessage>>,
     links: Option<Vec<RawMessage>>,
+    /// Read when `links` is absent or `null`; never written.
+    edges: RawMessage,
     hyperedges: RawMessage,
     built_at_commit: RawMessage,
 }
@@ -34,6 +36,7 @@ gostd::json_fields!(decode RawGraph, "query.rawGraph", {
     graph => "graph",
     nodes => "nodes",
     links => "links",
+    edges => "edges" omitempty,
     hyperedges => "hyperedges" omitempty,
     built_at_commit => "built_at_commit" omitempty,
 });
@@ -200,7 +203,12 @@ pub fn merge(base: &Path, current: &Path, other: &Path) -> Result<(), Error> {
 
     let mut links = Vec::new();
     let mut seen_link = HashSet::new();
-    for raw in [&cur.links, &oth.links].into_iter().flatten().flatten() {
+    let list = |path: &Path, g: &RawGraph| match &g.links {
+        Some(links) => Ok(Some(links.clone())),
+        None => edges_list::<Vec<RawMessage>>(&g.edges).map_err(|e| parsing(path, &e)),
+    };
+    let lists = [list(current, &cur)?, list(other, &oth)?];
+    for raw in lists.iter().flatten().flatten() {
         let k: LinkKey =
             json::unmarshal(&raw.0).map_err(|e| Error::Other(format!("parsing link: {e}")))?;
         if seen_link.insert((k.source, k.target, k.relation)) {
@@ -234,6 +242,7 @@ pub fn merge(base: &Path, current: &Path, other: &Path) -> Result<(), Error> {
         // Go appends to nil slices: none is `null`.
         nodes: (!nodes.is_empty()).then_some(nodes),
         links: (!links.is_empty()).then_some(links),
+        edges: RawMessage::default(),
         hyperedges: top,
         built_at_commit: cur.built_at_commit,
     };

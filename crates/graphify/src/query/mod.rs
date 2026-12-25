@@ -20,7 +20,7 @@ pub use query::{
     Match, MaxHopsError, Neighbor, Node, PathEdge, PathResult, SameNodeError, explain,
     is_section_node, load, path_edges, query, query_where, resolve_section,
 };
-pub(crate) use query::{edges_as_links, prefer_named};
+pub(crate) use query::{edges_list, prefer_named};
 pub use validate::validate;
 
 #[cfg(test)]
