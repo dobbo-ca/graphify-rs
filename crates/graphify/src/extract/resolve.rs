@@ -3048,7 +3048,7 @@ struct RsImpl {
     /// The trait, empty for an inherent `impl`.
     of: String,
     on: char,
-    /// 1: `pub` or `pub(crate)`; 2: `pub(super)`; 0: private.
+    /// 1: `pub`; 3: `pub(crate)`; 2: `pub(super)`; 0: private.
     seen: u8,
     scoped: bool,
     /// The key of the type, for a plain `impl` of a type of another file.
@@ -3358,6 +3358,10 @@ impl RsCrates {
         impls.iter().any(|i| {
             !i.of.is_empty()
                 || i.seen == 1
+                // A `Cargo.toml` below `src/` (a template) makes no other crate.
+                || i.seen == 3
+                    && (self.of(caller) == self.of(file)
+                        || file.starts_with(&path::join(&[&self.of(caller), "src/"])))
                 || rs_below(caller, file)
                 || i.seen == 2 && rs_in_parent(caller, file)
         })
